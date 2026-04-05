@@ -1,5 +1,30 @@
 # Changelog
 
+## Beta 14: Add Rust derivation crate with C ABI
+
+- **Rust derivation crate with a C ABI** (new `core/`, crate
+  `spectra_derivation` as a static library)
+  - `spectra_derivation_derive` takes chain, network, curve, output flags,
+    algorithm and script-type ids plus UTF-8 buffers for seed phrase, path,
+    passphrase, HMAC key and wordlist, and returns optional address, public key
+    and private key hex or an error; `spectra_derivation_response_free` and
+    `spectra_derivation_buffer_free` release it.
+  - Bitcoin only: BIP-32 secp256k1 with P2PKH, P2SH-P2WPKH, P2WPKH or P2TR,
+    inferred from the path purpose when not given (an unknown purpose is
+    refused); default path `m/84'/0'/0'/0/0`; testnet, testnet4 and signet use
+    testnet addresses.
+  - Refused: Ethereum and Solana (ids reserved), an iteration count other than 0
+    (default) or 2048, a custom HMAC key, a non-English wordlist, ed25519 or
+    SLIP-0010 for Bitcoin.
+- Docs: `core/README.md` (new):
+  migration plan from the app's engine, ownership split, frozen FFI ids.
+- Total: 1 .rs file changed (1 new), +595 −0 lines; data and config files:
+  `core/Cargo.lock`, `core/Cargo.toml`; dependencies: added
+  bech32 0.11, bip39 2, bitcoin 0.32, bs58 0.5, curve25519-dalek 4,
+  ed25519-dalek 2, hex 0.4, hmac 0.12, pbkdf2 0.12, secp256k1 0.29, secrecy
+  0.8, serde 1, serde_json 1, sha2 0.10, slip10 0.4, tiny-keccak 2, zeroize 1
+  (`core/Cargo.toml`); `#[test]` functions unchanged at 0.
+
 ## Beta 0: Add README and contributor guidance
 
 - **Project README and agent guidance** (`README.md`, `AGENTS.md`)

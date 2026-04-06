@@ -1,5 +1,33 @@
 # Changelog
 
+## Beta 16: Add derivation for 22 chains
+
+- **Derivation for 22 chains** (`src/lib.rs`; chain ids 3–21)
+  - secp256k1 (BIP-32): Bitcoin, Bitcoin Cash and Bitcoin SV (legacy P2PKH),
+    Litecoin, Dogecoin, the EVM chains (Ethereum, Ethereum Classic, Arbitrum,
+    Optimism, Avalanche, Hyperliquid), Tron, XRP.
+  - ed25519 (SLIP-0010): Solana, Stellar, Cardano, Sui, Aptos, TON, Internet
+    Computer, NEAR, Polkadot; Cardano, TON, ICP and Polkadot addresses are ad
+    hoc encodings of the public key (e.g. Cardano `addr1` + hex SHA-256), not
+    those chains' standard formats.
+  - Each chain requires its curve and derivation algorithm; Bitcoin accepts all
+    four networks, Dogecoin mainnet and testnet, the rest mainnet only.
+- **BIP-39 seed computed directly** (PBKDF2-HMAC-SHA512 over NFKD text)
+  - Any iteration count is accepted (0 means 2048; 1 is refused).
+  - An HMAC key other than "Bitcoin seed" or "ed25519 seed" is refused.
+- **Unknown output flags are refused** (`src/lib.rs`)
+- **`.gitignore` added**
+- Tests: 1 new
+  - Derivation 1: a supported chain failing to derive.
+- Docs: `core/README.md` rewritten as "Rust Derivation Core":
+  the app calls Rust for every chain over the C ABI, safety model, ownership
+  split.
+- Total: 1 .rs file changed, +622 −101 lines; data and config files:
+  `.gitignore`, `core/Cargo.lock`,
+  `core/Cargo.toml`; dependencies: added
+  unicode-normalization 0.1 (`core/Cargo.toml`); `#[test]`
+  functions 0 → 1.
+
 ## Beta 15: Zeroize secrets after derivation
 
 - **Secrets zeroized after derivation** (`src/lib.rs`): the parsed request

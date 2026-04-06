@@ -1,75 +1,41 @@
-# Rust Derivation Foundation
+# Rust Derivation Core
 
-This crate is the migration target for the app's derivation core.
+This crate is the runtime derivation core behind the app.
 
-## Current state
+## Current State
 
-- The app's own derivation engine is still the active implementation.
-- The Rust crate has an early Bitcoin-only implementation draft.
-- The exported C ABI is intentionally small and binary-based.
-- The app now includes a live Rust FFI bridge for Bitcoin derivation calls.
+- The app's derivation entry points call into Rust through FFI.
+- Rust supports the full current `SeedDerivationChain` set in the bridge.
+- The boundary is raw C ABI (not JSON).
+- The Rust library is built and linked during app builds.
 
-## Why this exists
+## Boundary
 
-The migration goal is:
+- Symbols:
+  - `spectra_derivation_derive`
+  - `spectra_derivation_response_free`
+  - `spectra_derivation_buffer_free`
 
-- keep the app as the user-facing layer
-- move seed derivation and key derivation internals into Rust
-- avoid JSON across the runtime FFI boundary
-- keep all secret-bearing runtime inputs in binary form
+## Safety Model
 
-## Planned ownership split
+- Secret fields are passed as UTF-8 byte buffers over FFI.
+- The caller zeroizes temporary UTF-8 seed/passphrase/hmac buffers after call.
+- Rust zeroizes sensitive owned strings on drop and zeroizes derived seed bytes.
+- Rust allocates response buffers and the caller must free with `spectra_derivation_response_free`.
 
-The app keeps:
+## Ownership Split
 
-- presets
-- user-facing validation
-- request assembly
-- migration fallback to the current WalletCore-backed path
+- The app owns:
+  - presets/catalog selection
+  - request assembly
+  - UI-facing validation/normalization behavior
+- Rust owns:
+  - mnemonic normalization/parsing
+  - seed derivation
+  - key derivation
+  - address/public/private output derivation
 
-Rust will own:
+## Important Rule
 
-- mnemonic normalization
-- mnemonic -> seed
-- seed -> master key
-- derivation path walking
-- private/public key derivation
-- address derivation
-
-## Expected migration order
-
-1. Make the ABI stable.
-2. Make Bitcoin compile and behave correctly in Rust.
-3. Implement Ethereum in Rust.
-4. Implement Solana in Rust.
-5. Switch the app to call Rust behind the existing engine surface.
-6. Remove WalletCore-backed internals only after parity is proven.
-
-## Current Rust scope
-
-- Bitcoin
-
-## Deferred after Bitcoin compiles cleanly
-
-- Ethereum-family
-- Solana
-
-## Important note
-
-The FFI ids are now frozen.
-Do not change those values casually once the app starts calling the Rust core.
-
-## Bridge Notes
-
-- This integration is currently C-ABI based, not UniFFI-generated bindings.
-- The app calls Rust symbols directly (`spectra_derivation_derive` and `spectra_derivation_response_free`).
-- The app has no fallback derivation path.
-- The Rust library must be linked for app builds to succeed.
-
-## Seed Safety Notes
-
-- Secret-bearing request fields are passed as UTF-8 byte buffers over FFI, not JSON.
-- The caller zeroizes temporary UTF-8 seed/passphrase/hmac buffers immediately after the Rust call returns.
-- Rust allocates response buffers and the caller always calls `spectra_derivation_response_free` to prevent leaks.
-- Rust normalizes mnemonic whitespace and enforces BIP-39 parsing before derivation.
-- Rust zeroizes in-memory seed/passphrase/hmac/path strings (via `Drop`) and explicit BIP-39 seed bytes after derivation.
+FFI numeric IDs are treated as stable contract values.
+Do not change them casually.

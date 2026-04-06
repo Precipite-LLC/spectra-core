@@ -1,0 +1,21 @@
+# macOS
+.DS_Store
+
+# Rust
+**/target/
+.rust-build/
+**/*.rs.bk
+
+# Test / diagnostics
+*.log
+*.tmp
+*.swp
+*.swo
+*.orig
+
+# Local secrets / environment files
+.env
+.env.*
+*.pem
+*.key
+*.p12

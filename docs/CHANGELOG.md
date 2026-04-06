@@ -1,5 +1,17 @@
 # Changelog
 
+## Beta 18: Derive addresses from raw private keys
+
+- **Addresses from a raw private key**
+  (`spectra_derivation_derive_from_private_key`,
+  `SpectraPrivateKeyDerivationRequest`;
+  `src/lib.rs`): the key is exactly 64 hex characters and its curve must match
+  the chain; addresses for all 22 chains, with P2WPKH as the Bitcoin default.
+- Total: 1 .rs file changed, +254 −0 lines; data and config files:
+  `core/Cargo.lock`, `core/Cargo.toml`; dependencies: added
+  elliptic-curve 0.13 (`core/Cargo.toml`); `#[test]`
+  functions unchanged at 1.
+
 ## Beta 16: Add derivation for 22 chains
 
 - **Derivation for 22 chains** (`src/lib.rs`; chain ids 3–21)

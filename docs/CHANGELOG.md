@@ -1,5 +1,15 @@
 # Changelog
 
+## Beta 15: Zeroize secrets after derivation
+
+- **Secrets zeroized after derivation** (`src/lib.rs`): the parsed request
+  clears seed phrase, passphrase, HMAC key, wordlist and path on drop, and the
+  BIP-39 seed bytes are cleared after the master key is built.
+- Docs: `core/README.md` "Bridge Notes" (the app calls the C
+  symbols directly, with no fallback) and "Seed Safety Notes".
+- Total: 1 .rs file changed, +43 −9 lines; data and config files: none;
+  dependencies unchanged; `#[test]` functions unchanged at 0.
+
 ## Beta 14: Add Rust derivation crate with C ABI
 
 - **Rust derivation crate with a C ABI** (new `core/`, crate

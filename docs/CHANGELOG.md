@@ -1,5 +1,20 @@
 # Changelog
 
+## Beta 22: Require explicit derivation parameters from callers
+
+- **Rust no longer fills in derivation defaults** (`src/main.rs`)
+  - A derivation path is required (before: a default path per chain).
+  - Derivation algorithm, address algorithm, public key format and script type
+    must be explicit; `Auto` is refused.
+  - The Bitcoin script type is no longer inferred from the path purpose and must
+    be P2PKH, P2SH-P2WPKH, P2WPKH or P2TR.
+- **The derivation runtime moves from `src/lib.rs` to `src/main.rs`**, which
+  `lib.rs` includes as a module.
+- **Derivation request presets parse from JSON** (`src/lib.rs`
+  `DerivationRequestPreset`, `parse_derivation_request_presets_json`)
+- Total: 2 .rs files changed (1 new), +1463 −1398 lines; data and config files:
+  none; dependencies unchanged; `#[test]` functions unchanged at 1.
+
 ## Beta 18: Derive addresses from raw private keys
 
 - **Addresses from a raw private key**

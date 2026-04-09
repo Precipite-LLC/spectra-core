@@ -1,5 +1,45 @@
 # Changelog
 
+## Beta 23: Add app-core catalog queries and core domain module
+
+- **App-core catalog queries over the C ABI** (new `src/app_core.rs`,
+  `spectra_app_core_*_json`, `SpectraJsonResponse`): chain presets and
+  request-compilation presets, derivation path resolution and per-account seed
+  paths, endpoint records by id, chain and role bitmask, grouped settings
+  entries, diagnostics checks, explorer entries, Bitcoin Esplora and EVM RPC
+  endpoints, broadcast providers, chain backends and descriptors; embedded from
+  the app's `Catalog/DerivationPresets.json`,
+  `Catalog/DerivationRequestCompilationPresets.json` and
+  `ProviderCatalog/Registry/AppEndpointDirectory.json`.
+- **Core domain module** (new `src/core/`, `spectra_core_*_json` in
+  `core/ffi.rs`)
+  - Bootstrap with capabilities, chains and locales (`catalog.rs`, `types.rs`).
+  - Localization documents for 7 tables in Base, en, zh-Hans and zh-Hant,
+    falling back from a regional locale to its base and to Base
+    (`localization.rs`).
+  - State reducer over wallets, selection, locale, fiat currency and diagnostics
+    (`state.rs`).
+  - Legacy app wallet store converted to and from core state (`migration.rs`).
+  - Wallet import plans for multi-chain seed and watch-only imports, including a
+    Bitcoin xpub (`import.rs`).
+  - Maintenance, chain refresh and history refresh plans (`refresh.rs`); history
+    normalization deduplicated by hash, preferring confirmed (`history.rs`);
+    transaction merge per chain family (UTXO, Dogecoin, account-based, EVM)
+    (`transactions.rs`).
+  - Interfaces only for balance and history providers, transfer planning,
+    broadcast and secret storage (`fetch.rs`, `send.rs`, `store.rs`).
+- Tests: 14 new
+  - Presets and paths 3: the catalog not loading, a wrong Taproot or Bitcoin SV
+    default path.
+  - Bootstrap 1, localization 2: missing capabilities, no fallback for a
+    regional or missing locale.
+  - State, migration, import, refresh 5: the first wallet not selected, the
+    legacy store not round-tripping, wrong import or refresh plans.
+  - History and transaction merge 3: duplicates kept, unconfirmed preferred,
+    existing creation times overwritten.
+- Total: 17 .rs files changed (15 new), +5507 −87 lines; data and config files:
+  `core/embedded/` (31 new); dependencies unchanged; `#[test]` functions 1 → 15.
+
 ## Beta 22: Require explicit derivation parameters from callers
 
 - **Rust no longer fills in derivation defaults** (`src/main.rs`)

@@ -1,5 +1,39 @@
 # Changelog
 
+## Beta 27: Remove C ABI and add address validation
+
+- **The C ABI is removed; the app calls core only through UniFFI**
+  (every `extern "C"` function and
+  response struct removed from `main.rs`, `app_core.rs`, `core/ffi.rs`)
+- **Signing material export** (`derivation_build_material_json`,
+  `derivation_build_material_from_private_key_json` in `core/src/main.rs`):
+  address, private key hex, path, and account, branch and index parsed from the
+  path.
+- **Address and identifier validation** (new `core/src/core/addressing.rs`;
+  `core_validate_address_json`, `core_validate_string_identifier_json`):
+  per-chain validators and normalization for 18 address kinds (the EVM chains
+  share one), Monero included; Aptos token types validated.
+- **Endpoint reliability ordering** (new
+  `core/src/core/endpoint_reliability.rs`;
+  `core_order_endpoints_by_reliability_json`,
+  `core_record_endpoint_attempt_json`): endpoints sorted by success ratio, then
+  name.
+- **More planning exports** (`core_plan_balance_refresh_health_json`,
+  `core_merge_bitcoin_history_snapshots_json`,
+  `core_plan_store_derived_state_json`): refresh health for partial results,
+  Bitcoin snapshots merged into net entries, portfolio grouping.
+- Tests: 9 new
+  - Addressing 4: EVM or Aptos addresses not normalized, an invalid NEAR address
+    or Aptos token type accepted.
+  - Endpoint reliability 2: wrong ordering, an attempt not counted.
+  - Planning 3: partial refresh results misreported, snapshots not netted,
+    unstable grouping.
+- Docs: `core/README.md` rewritten as "Rust Core": UniFFI boundary, the app's
+  generated bindings and bridge adapters, ownership split.
+- Total: 11 .rs files changed (2 new), +1331 −1185 lines; data and config
+  files: none; dependencies unchanged;
+  `#[test]` functions 36 → 45.
+
 ## Beta 26: Add UniFFI exports beside the C ABI
 
 - **UniFFI 0.29 exports beside the C ABI** (`core/src/lib.rs`

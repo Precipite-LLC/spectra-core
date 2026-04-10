@@ -1,5 +1,27 @@
 # Changelog
 
+## Beta 26: Add UniFFI exports beside the C ABI
+
+- **UniFFI 0.29 exports beside the C ABI** (`core/src/lib.rs`
+  `uniffi::setup_scaffolding!`, `SpectraBridgeError`; `core/src/app_core.rs`,
+  `core/src/core/ffi.rs`)
+  - Each `spectra_app_core_*_json` and `spectra_core_*_json` C function gets a
+    `#[uniffi::export]` counterpart returning `Result<String,
+    SpectraBridgeError>`.
+  - `derivation_derive_json` and `derivation_derive_from_private_key_json` take
+    the derivation request as JSON, seed phrase included; zero or unknown output
+    flags are refused.
+- **The crate builds as staticlib and cdylib** (`core/Cargo.toml`; before:
+  staticlib only)
+- **New `core/tools/uniffi-bindgen/` binary** runs `uniffi_bindgen_main`.
+- Total: 5 .rs files changed (1 new), +560 −8 lines; data and config files:
+  `core/Cargo.lock`, `core/Cargo.toml`,
+  `core/tools/uniffi-bindgen/Cargo.lock`,
+  `core/tools/uniffi-bindgen/Cargo.toml`; dependencies: added thiserror 2,
+  uniffi 0.29 (`core/Cargo.toml`); uniffi 0.29
+  (`core/tools/uniffi-bindgen/Cargo.toml`); `#[test]` functions unchanged at
+  36.
+
 ## Beta 24: Add send planning and UTXO coin selection
 
 - **Embedded static resources** (new `core/src/core/resources.rs`;

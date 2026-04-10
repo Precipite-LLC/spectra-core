@@ -1,5 +1,44 @@
 # Changelog
 
+## Beta 24: Add send planning and UTXO coin selection
+
+- **Embedded static resources** (new `core/src/core/resources.rs`;
+  `spectra_core_static_resource_json`,
+  `spectra_core_static_text_resource_utf8`): token and chain visual registries,
+  buy-crypto providers, built-in token registry, BIP-39 English wordlist.
+- **Persisted snapshot and secret index** (`core/src/core/store.rs`;
+  `spectra_core_build_persisted_snapshot_json`,
+  `spectra_core_wallet_secret_index_json`): which wallets have signing material,
+  a private key or a password; a bare core-state JSON loads as a snapshot with
+  no secrets.
+- **Refresh target planning** (`core/src/core/fetch.rs`; EVM targets grouped by
+  normalized address, Dogecoin targets, wallet balance refresh needing an xpub
+  or EVM address)
+- **Send planning** (new `transfer.rs`, `send.rs`; transfer availability, asset
+  routing to a chain's preview and submit, preview routing, submit preflight): a
+  live chain is not sendable without signing material; preflight refuses a
+  missing wallet, asset, destination or valid amount, or an amount above the
+  balance, but allows a zero native EVM amount.
+- **UTXO fee preview and coin selection** (new `core/src/core/utxo.rs`;
+  `spectra_core_plan_utxo_preview_json`, `spectra_core_plan_utxo_spend_json`):
+  sat/vB and per-kB fee models with relay minimum and absolute minimum fee,
+  fewest inputs with change when above dust; refuses an amount below dust, a fee
+  below relay policy, an oversized transaction and insufficient funds.
+- Tests: 21 new
+  - Refresh targets 5: EVM targets not grouped or lost in load-more mode,
+    ineligible Dogecoin wallets kept, a refresh planned without an xpub or EVM
+    address.
+  - Resources 2: an embedded resource missing.
+  - Send routing and preflight 4: wrong routing for EVM native or Solana assets,
+    a zero amount accepted on non-EVM chains.
+  - Snapshot and secret index 3: wallets missing from the secret catalog or
+    index, older state not upgraded.
+  - Transfer availability 2: a holding sendable without signing material.
+  - UTXO 5: fees below the minimum, more inputs than needed, a dust target
+    accepted, insufficient funds not reported.
+- Total: 9 .rs files changed (3 new), +1813 −4 lines; data and config files:
+  `core/embedded/` (5 new); dependencies unchanged; `#[test]` functions 15 → 36.
+
 ## Beta 23: Add app-core catalog queries and core domain module
 
 - **App-core catalog queries over the C ABI** (new `src/app_core.rs`,

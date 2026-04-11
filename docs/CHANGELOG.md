@@ -1,5 +1,38 @@
 # Changelog
 
+## Beta 28: Add fetch, sign and broadcast for 22 chains
+
+- **`WalletService` fetches, estimates fees, signs and broadcasts for 22
+  chains** (new `core/src/core/service.rs`, a UniFFI object; per-chain clients
+  in new `core/src/core/chains/`)
+  - Methods `new(endpoints_json)`, `update_endpoints`, `fetch_balance`,
+    `fetch_history`, `fetch_fee_estimate`, `sign_and_send`, returning JSON;
+    async on tokio.
+  - Its own frozen chain-id table (0 Bitcoin … 21 Ethereum Classic, with Monero
+    19 and Base 20), distinct from the derivation ids.
+  - The service holds no secrets: the private key is passed in per call.
+  - Bitcoin through Esplora (P2PKH, P2SH-P2WPKH, P2WPKH, P2TR); Litecoin,
+    Dogecoin and Bitcoin Cash (`SIGHASH_FORKID`) through Blockbook; EVM EIP-1559
+    over JSON-RPC; Solana, XRP, Stellar (Horizon, XDR), Tron, Sui, Aptos (BCS),
+    NEAR (Borsh), TON (toncenter v2, wallet v4R2), ICP (Rosetta).
+  - Cardano through Blockfrost with a minimal CBOR encoder for ADA-only
+    transfers; Polkadot through Subscan and RPC, signed with ed25519 instead of
+    sr25519; Monero through `monero-wallet-rpc` `transfer`.
+- **Shared HTTP client with retry profiles** (new `core/src/core/http.rs`): one
+  `reqwest` client, retry and backoff per profile, with fallback across a
+  chain's endpoints.
+- **Owned-address, receive and self-send planning** (`core/src/core/store.rs`;
+  `core_aggregate_owned_addresses_json`, `core_plan_receive_selection_json`,
+  `core_plan_self_send_confirmation_json`)
+- Tests: 3 new
+  - Store planning 3: owned addresses duplicated or reordered, a non-native
+    receive holding preferred, a pending self-send confirmation not consumed.
+- Total: 24 .rs files changed (20 new), +8216 −6 lines; data and config files:
+  `core/Cargo.lock`, `core/Cargo.toml`; dependencies: added async-trait 0.1,
+  base64 0.22, blake2 0.10, borsh 1, chrono 0.4, getrandom 0.2, once_cell 1,
+  rand 0.8, reqwest 0.12, ripemd 0.1, sha3 0.10, tokio 1, uuid 1
+  (`core/Cargo.toml`); `#[test]` functions 45 → 48.
+
 ## Beta 27: Remove C ABI and add address validation
 
 - **The C ABI is removed; the app calls core only through UniFFI**

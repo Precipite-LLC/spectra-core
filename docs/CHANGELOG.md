@@ -1,5 +1,38 @@
 # Changelog
 
+## Beta 29: Add token transfers, prices and xpub wallets
+
+- **Token transfers** (`core/src/core/chains/`;
+  `WalletService::fetch_token_balance`, `sign_and_send_token`): ERC-20 on EVM
+  chains, SPL on Solana (associated token accounts, `TransferChecked`), TRC-20
+  on Tron, NEP-141 on NEAR, issued assets on Stellar.
+- **EVM additions** (`chains/evm.rs`): fee-bumped replacement sends with
+  overrides, ENS resolution, receipts, contract code, transaction nonce, token
+  metadata and transfer history, paged history, batch token balances and send
+  preview.
+- **Bitcoin HD wallets from an extended public key** (new
+  `chains/bitcoin_hd.rs`; `derive_bitcoin_account_xpub`,
+  `derive_bitcoin_hd_addresses`, `fetch_bitcoin_xpub_balance`,
+  `fetch_bitcoin_next_unused_address`): xpub, ypub and zpub, receive and change
+  legs, balance summed over Esplora.
+- **Bitcoin SV client** (new `chains/bitcoin_sv.rs`, WhatsOnChain; service chain
+  id 22, BNB Chain 23); fee rates and history for Bitcoin Cash and Litecoin.
+- **Prices and fiat rates** (new `core/src/core/price.rs`; `fetch_prices`,
+  `fetch_fiat_rates`): providers CoinGecko, Binance, Coinbase Exchange,
+  CoinPaprika, CoinLore, and fiat providers `OpenER`, `ExchangeRateHost`,
+  `Frankfurter`, `FawazAhmed` (ported from the app's `LivePriceService` and
+  `FiatRateService`).
+- **SQLite state blobs** (`WalletService::load_state`, `save_state`: a JSON
+  value per key in a database file).
+- **Mnemonic helpers** (`generate_mnemonic` for 12–24 words, 12 by default;
+  `validate_mnemonic`; `bip39_english_wordlist`)
+- **Raw broadcast and send previews on `WalletService`** (`broadcast_raw`,
+  `fetch_utxo_fee_preview`, `fetch_evm_send_preview`,
+  `fetch_tron_send_preview`)
+- Total: 23 .rs files changed (3 new), +5321 −84 lines; data and config files:
+  `core/Cargo.lock`, `core/Cargo.toml`; dependencies: added rusqlite 0.31
+  (`core/Cargo.toml`); `#[test]` functions unchanged at 48.
+
 ## Beta 28: Add fetch, sign and broadcast for 22 chains
 
 - **`WalletService` fetches, estimates fees, signs and broadcasts for 22

@@ -1,5 +1,26 @@
 # Changelog
 
+## Beta 31: Add send state machine and balance caches
+
+- **Send flow state machine** (new `core/src/core/send_machine.rs`,
+  `SendStateMachine`): the app applies events (asset, address, amount, fee
+  request, confirm, result) and gets the new state and the effects to run, from
+  idle through fee preview and confirmation to submitting.
+- **Keychain access through a callback** (new `core/src/core/secret_store.rs`
+  `SecretStore`; `WalletService::set_secret_store`, `load_secret`,
+  `save_secret`, `delete_secret`, `list_secret_keys`)
+- **Balance and history caches** (new `balance_cache.rs`, 30 s TTL;
+  `history_cache.rs`, 5 min TTL; `fetch_balance_cached`, `fetch_history_cached`
+  and cache get, set and invalidate methods)
+- **Wallet snapshot and app settings persisted** (`save_wallet_snapshot`,
+  `load_wallet_snapshot` under key `wallets.snapshot.v1`; `save_app_settings`,
+  `load_app_settings`)
+- **Token balances for Aptos and Sui coin types and TON jettons**
+  (`chains/aptos.rs`, `sui.rs` `fetch_coin_balance`; `chains/ton.rs`
+  `fetch_jetton_balances` through TonCenter v3)
+- Total: 9 .rs files changed (4 new), +959 −0 lines; data and config files:
+  none; dependencies unchanged; `#[test]` functions unchanged at 48.
+
 ## Beta 30: Add built-in token registry and unified history
 
 - **Built-in token registry in `core/tokens.toml`** (84 tokens over 12 chains,

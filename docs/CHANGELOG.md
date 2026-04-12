@@ -1,5 +1,23 @@
 # Changelog
 
+## Beta 30: Add built-in token registry and unified history
+
+- **Built-in token registry in `core/tokens.toml`** (84 tokens over 12 chains,
+  Ethereum 28 and Solana 15 the largest; new `core/src/core/tokens.rs`,
+  `list_builtin_tokens_json`, `WalletService::list_builtin_tokens`):
+  `BuiltInTokenRegistry.json` is no longer embedded.
+- **Unified native-and-token history** (`chains/solana.rs` SOL and SPL;
+  `chains/tron.rs` TRX and TRC-20 from TronScan)
+- **Balances for a list of tokens in one call**
+  (`WalletService::fetch_token_balances`): TRC-20 and NEP-141 fetched in
+  parallel, SPL in one batch (`fetch_spl_balances`).
+- **Transaction status for UTXO chains** (`fetch_tx_status` in Bitcoin, Bitcoin
+  Cash, Bitcoin SV, Dogecoin, Litecoin; `WalletService::fetch_utxo_tx_status`)
+- Total: 12 .rs files changed (1 new), +961 −20 lines; data and config files:
+  `core/` (3), `core/embedded/BuiltInTokenRegistry.json` (deleted);
+  dependencies: added futures 0.3, toml 0.8 (`core/Cargo.toml`); `#[test]`
+  functions unchanged at 48.
+
 ## Beta 29: Add token transfers, prices and xpub wallets
 
 - **Token transfers** (`core/src/core/chains/`;

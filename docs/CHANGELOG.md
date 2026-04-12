@@ -1,5 +1,30 @@
 # Changelog
 
+## Beta 32: Add balance refresh engine and SQLite keypool
+
+- **Rust-driven balance refresh** (new `core/src/core/refresh_engine.rs`
+  `BalanceRefreshEngine`, `balance_observer.rs` `BalanceObserver`): the app
+  registers an observer and the entries, Rust runs the timer loop and reports
+  each balance and each completed cycle; `fetch_balance_auto` accepts an
+  xpub/ypub/zpub as the address.
+- **History pagination state in core** (new `core/src/core/history_store.rs`;
+  `WalletService` cursor, page, exhausted and reset methods): per chain and
+  wallet, replacing the app's cursor variables.
+- **Keypool and owned addresses in SQLite** (new `core/src/core/wallet_db.rs`,
+  tables `wallet_keypool` and `wallet_owned_addresses`; save, load and delete
+  methods on `WalletService`): replace four of the app's UserDefaults snapshots.
+- **`derivation_derive_all_addresses_json`** (`core/src/main.rs`): derives one
+  address per chain from a chain-name → path map with each chain's default
+  algorithms; the Bitcoin script type follows the path purpose (44, 49, 84, 86;
+  P2PKH otherwise); an unknown chain or failed derivation gives `null`.
+- Tests: 12 new
+  - Pagination 6: a cursor or page not advancing, exhaustion not set, a reset
+    clearing other wallets or chains.
+  - Wallet database 6: keypool or address rows not round-tripping, upsert
+    duplicating, wallet deletion leaving rows.
+- Total: 7 .rs files changed (4 new), +1503 −0 lines; data and config files:
+  none; dependencies unchanged; `#[test]` functions 48 → 60.
+
 ## Beta 31: Add send state machine and balance caches
 
 - **Send flow state machine** (new `core/src/core/send_machine.rs`,

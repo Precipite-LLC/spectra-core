@@ -1,5 +1,27 @@
 # Changelog
 
+## Beta 35: Rename crate to spectra_core and persist history
+
+- **Crate renamed `spectra_derivation` → `spectra_core`** (`core/Cargo.toml`,
+  package and library)
+- **High-risk send warnings** (`core_evaluate_high_risk_send_reasons_json` in
+  `core/src/core/ffi.rs`): codes `invalid_format`, `new_address`,
+  `ens_resolved`, `large_send`, `chain_mismatch`, `eth_on_utxo`,
+  `non_evm_on_evm`, `non_solana`, `non_tron`, `non_xrp`, `non_monero`, from the
+  destination, address book, past transaction addresses and amounts.
+- **`WalletService::fetch_simple_chain_send_preview`**: fee, balance and max
+  sendable for Solana, XRP, Stellar, Cardano, Polkadot, Sui, Aptos, TON, NEAR,
+  ICP and Monero.
+- **Transaction history persisted in SQLite** (`core/src/core/wallet_db.rs`, new
+  `history_records` table; `upsert_history_records`,
+  `fetch_all_history_records`, `delete_history_records`,
+  `replace_all_history_records`, `delete_history_records_for_wallet`,
+  `clear_all_history_records`): rows carry id, wallet, chain, hash, creation
+  time and the app's record as a base64 payload.
+- Total: 3 .rs files changed, +565 −1 lines; data and config files:
+  `core/Cargo.lock`, `core/Cargo.toml`; dependencies unchanged; `#[test]`
+  functions unchanged at 60.
+
 ## Beta 33: Track wallets and native holdings in WalletService
 
 - **`WalletService` holds the wallet list and native holdings**

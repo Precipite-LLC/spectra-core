@@ -1,5 +1,17 @@
 # Changelog
 
+## Beta 38: Flatten core modules into the crate root
+
+- **`core/src/core/*` flattened into `core/src/`** (`lib.rs` declares each
+  module; `crate::core::` paths become `crate::`); behaviour unchanged.
+- **The nested `core/tools/uniffi-bindgen/` removed** in favour of the
+  workspace one.
+- Total: 53 .rs files changed (2 deleted), +140 −145 lines; data and config
+  files: `core/tools/uniffi-bindgen/Cargo.lock`,
+  `core/tools/uniffi-bindgen/Cargo.toml`; dependencies: removed uniffi
+  (`core/tools/uniffi-bindgen/Cargo.toml`); `#[test]` functions unchanged at
+  60.
+
 ## Beta 37: Set up Cargo workspace with separate FFI crate
 
 - **Cargo workspace with a separate FFI crate** (root `Cargo.toml` with members

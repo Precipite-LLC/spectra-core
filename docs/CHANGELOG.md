@@ -1,5 +1,20 @@
 # Changelog
 
+## Beta 36: Add normalized history and route NEAR token sends
+
+- **`WalletService::fetch_normalized_history_json`**
+  (`core/src/core/service.rs`, `history::normalize_chain_history`): fetches and
+  normalizes history into `ChainHistoryEntry` rows for the 17 non-EVM chains;
+  EVM chains keep the paged `fetch_evm_history_page`.
+- **`WalletService::upsert_asset_holdings`**: holdings match by chain and
+  contract address for tokens, or chain and symbol for native coins, and the
+  whole holding is replaced (before: matched by symbol and chain, only the
+  amount updated).
+- **NEAR token sends route to the NEAR flow** (`core/src/core/send.rs`,
+  `supports_near_token_send`)
+- Total: 3 .rs files changed, +429 −7 lines; data and config files: none;
+  dependencies unchanged; `#[test]` functions unchanged at 60.
+
 ## Beta 35: Rename crate to spectra_core and persist history
 
 - **Crate renamed `spectra_derivation` → `spectra_core`** (`core/Cargo.toml`,

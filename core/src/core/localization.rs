@@ -111,9 +111,7 @@ const EMBEDDED_DOCUMENTS: &[EmbeddedDocument] = &[
     EmbeddedDocument {
         locale: "zh-Hans",
         table: "DiagnosticsContent",
-        json: include_str!(
-            "../../embedded/Localization/zh-Hans/DiagnosticsContent.zh-Hans.json"
-        ),
+        json: include_str!("../../embedded/Localization/zh-Hans/DiagnosticsContent.zh-Hans.json"),
     },
     EmbeddedDocument {
         locale: "zh-Hans",
@@ -128,9 +126,7 @@ const EMBEDDED_DOCUMENTS: &[EmbeddedDocument] = &[
     EmbeddedDocument {
         locale: "zh-Hans",
         table: "ImportFlowContent",
-        json: include_str!(
-            "../../embedded/Localization/zh-Hans/ImportFlowContent.zh-Hans.json"
-        ),
+        json: include_str!("../../embedded/Localization/zh-Hans/ImportFlowContent.zh-Hans.json"),
     },
     EmbeddedDocument {
         locale: "zh-Hans",
@@ -150,9 +146,7 @@ const EMBEDDED_DOCUMENTS: &[EmbeddedDocument] = &[
     EmbeddedDocument {
         locale: "zh-Hant",
         table: "DiagnosticsContent",
-        json: include_str!(
-            "../../embedded/Localization/zh-Hant/DiagnosticsContent.zh-Hant.json"
-        ),
+        json: include_str!("../../embedded/Localization/zh-Hant/DiagnosticsContent.zh-Hant.json"),
     },
     EmbeddedDocument {
         locale: "zh-Hant",
@@ -167,9 +161,7 @@ const EMBEDDED_DOCUMENTS: &[EmbeddedDocument] = &[
     EmbeddedDocument {
         locale: "zh-Hant",
         table: "ImportFlowContent",
-        json: include_str!(
-            "../../embedded/Localization/zh-Hant/ImportFlowContent.zh-Hant.json"
-        ),
+        json: include_str!("../../embedded/Localization/zh-Hant/ImportFlowContent.zh-Hant.json"),
     },
     EmbeddedDocument {
         locale: "zh-Hant",

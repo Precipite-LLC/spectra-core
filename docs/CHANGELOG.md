@@ -1,5 +1,25 @@
 # Changelog
 
+## Beta 37: Set up Cargo workspace with separate FFI crate
+
+- **Cargo workspace with a separate FFI crate** (root `Cargo.toml` with members
+  `core`, `ffi`, `tools/uniffi-bindgen`; new `ffi/` crate `spectra_core_ffi`,
+  library `spectra_core`, staticlib and cdylib, re-exporting core;
+  `tools/uniffi-bindgen/`)
+  - `core/Cargo.toml` no longer builds static or dynamic libraries, and the
+    release profile (LTO, one codegen unit, stripped) moves to the workspace.
+  - New root `Makefile`: `test` (`cargo test -p spectra_core`), `check`,
+    `clean`.
+- **Planning exports become typed** (`core/src/core/ffi.rs`): each
+  `core_*_json(String) -> String` becomes `core_*` taking and returning
+  `uniffi::Record` types, with `usize` fields as `u64`; persisted state and
+  high-risk send evaluation stay JSON.
+- Total: 19 .rs files changed (2 new), +373 −331 lines; data and config files:
+  `tools/uniffi-bindgen/` (2), `Cargo.lock`, `Cargo.toml`, `core/` (1),
+  `Makefile`, `ffi/` (1); dependencies: added spectra_core (path), uniffi 0.29
+  (`ffi/Cargo.toml`); uniffi 0.29 (`tools/uniffi-bindgen/Cargo.toml`); `#[test]`
+  functions unchanged at 60.
+
 ## Beta 36: Add normalized history and route NEAR token sends
 
 - **`WalletService::fetch_normalized_history_json`**

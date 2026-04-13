@@ -135,9 +135,9 @@ fn load_core_catalog() -> Result<CoreCatalog, String> {
             curve: preset.curve,
             default_network,
             default_derivation_path,
-            endpoint_count: counts.0,
-            settings_visible_endpoint_count: counts.1,
-            explorer_endpoint_count: counts.2,
+            endpoint_count: counts.0 as u64,
+            settings_visible_endpoint_count: counts.1 as u64,
+            explorer_endpoint_count: counts.2 as u64,
         });
     }
 

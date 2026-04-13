@@ -1,5 +1,15 @@
 # Changelog
 
+## Beta 33: Track wallets and native holdings in WalletService
+
+- **`WalletService` holds the wallet list and native holdings**
+  (`core/src/core/service.rs`): `init_wallet_state`, `list_wallets_json`,
+  `upsert_wallet_json`, `remove_wallet_json`; `update_native_balance` decodes a
+  chain's balance JSON into the native holding, `set_native_balance` sets it
+  directly.
+- Total: 1 .rs file changed, +207 −0 lines; data and config files: none;
+  dependencies unchanged; `#[test]` functions unchanged at 60.
+
 ## Beta 32: Add balance refresh engine and SQLite keypool
 
 - **Rust-driven balance refresh** (new `core/src/core/refresh_engine.rs`

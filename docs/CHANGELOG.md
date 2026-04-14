@@ -1,5 +1,106 @@
 # Changelog
 
+## Beta 40: Add app-state modules, event bus, HTTP exports and self-tests
+
+- **App-state logic lifted from the app's `AppState` into core** (27 new files
+  under `core/src/`)
+  - Canonical wallets, transactions and address-book collections
+    (`store/app_state/store.rs`), derived caches (`store/app_state/caches.rs`),
+    scalar shell state (`store/app_shell_state.rs`), token and endpoint
+    normalization (`store/app_state/token_helpers.rs`).
+  - EVM send: destination and amount validation, native or ERC-20 request
+    assembly, preview decoding with custom fee and nonce overrides
+    (`send/ethereum.rs`).
+  - Send previews of the 17 non-EVM chains decoded from fetched JSON
+    (`send/preview_decode.rs`); per-chain send payloads with
+    decimal-to-raw-unit conversion and broadcast-result classification
+    (`send/payload.rs`).
+  - Per-chain send-preview record types (`store/wallet_core.rs`).
+  - Send helpers: ENS-name detection, Ethereum and Tron error messages,
+    address-book validation, EVM chain context, rebroadcast dispatch, risk-probe
+    messages (`send/flow.rs`, `send/flow_helpers.rs`); broadcast verification
+    notices (`send/verification.rs`).
+  - Receive-address messages per chain, wallet display names and private-key
+    import support (`receive.rs`); amount input as a positive decimal with a
+    maximum fractional digit count (`send/amount_input.rs`).
+  - Diagnostics: record types matching the app's export bundle, a per-wallet
+    registry per chain, aggregation of probe and history JSON (`diagnostics/`);
+    redaction of hex private keys, extended private keys and seed-word runs
+    (`diagnostics_sanitizer.rs`).
+  - History and balance decoders (`fetch/history_decode.rs`,
+    `fetch/balance_decoder.rs`), asset-decimal and status formatting
+    (`formatting.rs`), persisted-model and domain types matching the app's
+    `Codable` shapes (`store/persistence/models.rs`, `store/wallet_domain.rs`).
+- **AppState event bus** (new `core/src/store/app_state/events.rs`): every
+  write to the wallets, transactions and address-book collections publishes a
+  typed event; a registered app `AppStateObserver` receives them through a pump
+  task, and unregistering stops it.
+- **Per-chain diagnostics JSON builders** (new
+  `core/src/diagnostics/export.rs`): the app's export-bundle shapes (EVM, UTXO
+  with optional network mode, Tron send errors, Solana RPC count, simple-address
+  chains).
+- **HTTP for the app** (new `core/src/fetch/http_ffi.rs`)
+  - `http_request` with retry profiles and `http_probe` single-shot
+    reachability, replacing the app's URLSession retry stack.
+  - `http_get` and `http_post_json` single-shot text wrappers, and
+    `diagnostics_probe_jsonrpc` doing transport and parse in one call.
+- **Shared HTTP client settings** (`core/src/fetch/http.rs`)
+  - HTTPS is no longer enforced by the client (before: `https_only`).
+  - Request timeout 20 s → 30 s, with a 10 s connect timeout.
+  - User agent `spectra-core/<version>` (before: `Spectra/1.0`).
+- **EVM send preflight and fee bump** (`core/src/send/flow_helpers.rs`):
+  contract-recipient and missing-token detection, probe-failure reporting,
+  replacement fee bump with defaults and a floor, insufficient-funds and
+  insufficient-fee messages.
+- **Chain self-tests** (new `core/src/self_tests.rs`,
+  `self_tests_run_chain_json`, `self_tests_run_all_json`): per chain, address
+  accept and reject cases and derivation checks.
+- **JSON exports added for app call sites** (`core/src/ffi.rs`)
+  - Address and identifier validation, endpoint reliability ordering and
+    attempt recording, as JSON twins of the typed exports.
+  - `core_encode_history_records_json`, and encode/decode of persisted
+    price-alert, address-book and transaction records.
+- **History and transaction types renamed with a `Core` prefix**
+  (`CoreNormalizedHistoryEntry`, `CoreBitcoinHistorySnapshot`, …)
+- **Modules grouped into `derivation/`, `fetch/`, `send/` and `store/`** (e.g.
+  `main.rs` → `derivation/runtime.rs`, `send_machine.rs` → `send/machine.rs`,
+  `wallet_db.rs` → `store/wallet_db.rs`); the crate root re-exports each
+  module under its old path; behaviour unchanged.
+- Tests: 160 new
+  - Receive 15: wrong receive message per chain and seed or watch-only state,
+    wrong wallet names.
+  - Send helpers 16: unmapped Ethereum or Tron errors, wrong EVM context or
+    chain titles, rebroadcast to the wrong chain, ENS false positives.
+  - Send previews and payloads 17: a preview field misread, max sendable not
+    computed, wrong raw units, payload JSON not escaped.
+  - EVM send 12: wrong native or ERC-20 assembly, an invalid destination
+    accepted, overrides lost.
+  - EVM preflight and fees 9: a contract recipient or missing token not
+    reported, a bump below the floor, wrong insufficient-funds wording.
+  - Send verification 9: a stale or missing notice, a failure without the
+    warning flag.
+  - History decode 11, balance decoder 6: wrong amounts from wei or raw units,
+    Dogecoin amounts not netted, NEAR history misparsed.
+  - Diagnostics 18: miscounted or misclassified probe and history results,
+    registry buckets mixing chains, export shapes not round-tripping, a secret
+    not redacted.
+  - Diagnostics export 6: a field missing from or wrongly present in a chain's
+    JSON.
+  - App state 14: collections or caches not round-tripping or not cleared, token
+    and endpoint normalization errors.
+  - Event bus 2: an event kind not delivered, the pump running after unregister.
+  - HTTP 6 (against a `wiremock` server): body, headers or 4xx responses lost,
+    POST without its body or content type, a closed port not reported, a
+    JSON-RPC error body counted as reachable.
+  - Amount input 6, formatting 5, persistence and domain 6, self-tests 2:
+    invalid amounts accepted, wrong decimals, the app's field names not
+    round-tripping, a chain without self-tests.
+- Total: 56 .rs files changed (30 new, 24 moved), +9140 −83 lines; data and
+  config files: `Cargo.lock`, `core/Cargo.toml`; dependencies: removed
+  async-trait, borsh, chrono, elliptic-curve, getrandom, hmac, ripemd, secrecy,
+  uuid, and added wiremock 0.6 as a dev-dependency (`core/Cargo.toml`);
+  `#[test]` functions 60 → 220.
+
 ## Beta 38: Flatten core modules into the crate root
 
 - **`core/src/core/*` flattened into `core/src/`** (`lib.rs` declares each

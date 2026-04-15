@@ -1,5 +1,46 @@
 # Changelog
 
+## Beta 44: Add chain-native derivation schemes
+
+- **Chain-native derivation schemes** (`core/src/derivation/runtime.rs`;
+  derivation algorithms 3–7, curve `SR25519` 2, chain `MONERO` 22)
+  - NEAR direct seed: the first 32 bytes of the BIP-39 seed are the ed25519 key;
+    the path is ignored.
+  - TON mnemonic: HMAC-SHA512 entropy, then PBKDF2 with salt "TON default seed"
+    and 100,000 rounds; salt prefix and iteration count still apply.
+  - Cardano Icarus (BIP32-Ed25519) with Shelley enterprise addresses.
+  - Substrate sr25519 from the BIP-39 mini-secret through `schnorrkel`, with
+    SS58 addresses; a path with junctions is refused.
+  - Monero from the reduced BIP-39 seed, view key = Keccak of the spend key,
+    standard main address.
+  - TON v4R2 wallet address from the embedded v4R2 code cell and default wallet
+    id 698983191.
+- **Per-chain address algorithms; chain inferred from the address algorithm**
+  (`ADDRESS_*` 4–19, `chain_from_address_algorithm`): the request's chain id is
+  deprecated; when omitted the chain follows from the address algorithm, an
+  explicit chain wins, and `Auto` is refused.
+- **Derivation no longer uses the `bitcoin` crate** (new
+  `core/src/derivation/bitcoin_primitives.rs`; `chains/bitcoin_hd.rs`,
+  `derivation/addressing.rs`): hand-written BIP-32 CKDpriv/CKDpub, xpub/xprv
+  serialization with y/zpub version swapping, Hash160, Base58Check and P2PKH,
+  P2SH-P2WPKH, P2WPKH and P2TR encoders; Bitcoin signing in `chains/bitcoin.rs`
+  still uses the crate.
+- Tests: 30 new
+  - Golden vectors 2: addresses diverging from BIP-84, BIP-86 and
+    trezor-firmware fixtures (Bitcoin, Ethereum, Cardano, Solana, Stellar, Tron,
+    XRP), and EVM replica chains diverging from Ethereum.
+  - NEAR 2, TON mnemonic 3, Cardano Icarus 4, Substrate 5, Monero 5, TON v4R2 4:
+    a scheme collapsing into plain SLIP-0010 or BIP-39, a passphrase or
+    iteration count with no effect, a malformed address.
+  - Checksums 1: a wrong CRC16-XMODEM.
+  - Chain inference 4: an address algorithm with no chain, `Auto` accepted, an
+    explicit chain overridden.
+- Docs: `core/DERIVATION_WORKFLOW.md` new section "Derivation Variables —
+  Complete Inventory".
+- Total: 5 .rs files changed (1 new), +2586 −271 lines; data and config files:
+  `Cargo.lock`, `core/Cargo.toml`; dependencies: added ripemd 0.1, schnorrkel
+  0.11 (`core/Cargo.toml`); `#[test]` functions 226 → 256.
+
 ## Beta 43: Make BIP-39 constants tunable; run exports on tokio
 
 - **Every BIP-39 and master-key constant is caller-tunable**

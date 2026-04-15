@@ -1,5 +1,17 @@
 # Changelog
 
+## Beta 41: Add spectra CLI crate
+
+- **New `spectra` CLI binary** (new crate `cli/`, `spectra-cli`; workspace
+  member): `spectra addresses "<seed>" [--chains …]` prints derived addresses
+  through `derivation_derive_all_addresses_json`, using fixed paths for 13
+  chains and Bitcoin, Ethereum and Solana by default; an unknown chain filter
+  exits with code 2.
+- Total: 1 .rs file changed (1 new), +106 −0 lines; data and config files:
+  `Cargo.lock`, `Cargo.toml`, `cli/Cargo.toml`; dependencies: added clap 4,
+  serde_json 1, spectra_core (path) (`cli/Cargo.toml`); `#[test]` functions
+  unchanged at 220.
+
 ## Beta 40: Add app-state modules, event bus, HTTP exports and self-tests
 
 - **App-state logic lifted from the app's `AppState` into core** (27 new files

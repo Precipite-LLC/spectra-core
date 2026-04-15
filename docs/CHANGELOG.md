@@ -1,5 +1,11 @@
 # Changelog
 
+## Beta 42: Ignore cloud-sync placeholder files
+
+- **`.gitignore` ignores partial-download placeholder files** (`.!*!*`)
+- Total: no .rs files changed; data and config files: `.gitignore`;
+  dependencies unchanged; `#[test]` functions unchanged at 220.
+
 ## Beta 41: Add spectra CLI crate
 
 - **New `spectra` CLI binary** (new crate `cli/`, `spectra-cli`; workspace

@@ -1,5 +1,35 @@
 # Changelog
 
+## Beta 43: Make BIP-39 constants tunable; run exports on tokio
+
+- **Every BIP-39 and master-key constant is caller-tunable**
+  (`core/src/derivation/runtime.rs`; full description in
+  `core/DERIVATION_WORKFLOW.md`)
+  - Any HMAC master key for BIP-32 and SLIP-0010 (before: only "Bitcoin seed"
+    and "ed25519 seed" accepted); the master node and the SLIP-0010 walk are
+    hand-written in place of `Xpriv::new_master` and the `slip10` crate.
+  - All 10 BIP-39 wordlists (`bip39` `all-languages`; before: English only); an
+    unknown wordlist is refused.
+  - New `salt_prefix` (default "mnemonic") in the PBKDF2 salt.
+- **`SecretStore` callbacks are classed and return errors**
+  (`core/src/store/secret_store.rs`): each call carries a `SecretClass` (`Seed`,
+  `PrivateKey`, `Generic`) and returns `SecretStoreError` (`NotFound`,
+  `Unavailable`, `Backend`) (before: `Option`/`bool`); delete is idempotent.
+- **`WalletService` pass-through secret methods removed** (`load_secret`,
+  `save_secret`, `delete_secret`, `list_secret_keys`); only Rust calls the
+  registered store.
+- **Async exports run on tokio** (`#[uniffi::export(async_runtime = "tokio")]`
+  in `service.rs`, `http_ffi.rs`, `refresh_engine.rs`, `app_state/events.rs`)
+- Tests: 6 new
+  - Derivation knobs 6: a custom HMAC key, salt prefix or iteration count with
+    no effect, the default HMAC key not matching the standard seed, an unknown
+    wordlist accepted.
+- Docs: `core/DERIVATION_WORKFLOW.md` (new): entry points, caller-tunable
+  fields, stages from mnemonic to address; `core/README.md` deleted.
+- Total: 6 .rs files changed, +334 −127 lines; data and config files:
+  `Cargo.lock`, `core/Cargo.toml`; dependencies: added hmac 0.12, removed
+  slip10 (`core/Cargo.toml`); `#[test]` functions 220 → 226.
+
 ## Beta 42: Ignore cloud-sync placeholder files
 
 - **`.gitignore` ignores partial-download placeholder files** (`.!*!*`)

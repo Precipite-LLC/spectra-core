@@ -1,5 +1,26 @@
 # Changelog
 
+## Beta 45: Replace hand-rolled encoders with crates
+
+- **Hand-rolled encoders replaced by crates**
+  (`core/src/derivation/bitcoin_primitives.rs`, `runtime.rs`): Base58Check
+  through `bs58` `with_check`, CRC16-XMODEM through `crc`, RFC 4648 Base32
+  through `data-encoding`; outputs unchanged.
+- **`chains/bitcoin_hd.rs` moved to `derivation/utxo_hd.rs`**
+- **`core/Cargo.toml` regrouped by derivation stage** with a comment per
+  dependency.
+- **Deep UTXO discovery also covers Bitcoin and Dogecoin**
+  (`core_supports_deep_utxo_discovery`; before: Bitcoin Cash, Bitcoin SV,
+  Litecoin).
+- **Bitcoin SV history is no longer capped at 25 entries**
+  (`core/src/chains/bitcoin_sv.rs`)
+- **Litecoin retry profiles removed** (`core/src/fetch/http.rs`, `http_ffi.rs`):
+  Litecoin reads use `ChainRead` (before: `LitecoinRead`, 4 attempts with
+  gentler backoff).
+- Total: 11 .rs files changed, +24 −88 lines; data and config files:
+  `Cargo.lock`, `core/Cargo.toml`; dependencies: added crc 3, data-encoding 2
+  (`core/Cargo.toml`); `#[test]` functions unchanged at 256.
+
 ## Beta 44: Add chain-native derivation schemes
 
 - **Chain-native derivation schemes** (`core/src/derivation/runtime.rs`;

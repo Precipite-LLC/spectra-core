@@ -1,5 +1,15 @@
 # Changelog
 
+## Beta 46: Update chain and token visual registries
+
+- **Chain and token visual registries updated**
+  (`core/embedded/ChainVisualRegistry.json`,
+  `core/embedded/TokenVisualRegistry.json`).
+- Total: no .rs files changed; data and config files:
+  `core/embedded/ChainVisualRegistry.json`,
+  `core/embedded/TokenVisualRegistry.json`; dependencies unchanged; `#[test]`
+  functions unchanged at 256.
+
 ## Beta 45: Replace hand-rolled encoders with crates
 
 - **Hand-rolled encoders replaced by crates**

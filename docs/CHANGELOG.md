@@ -1,5 +1,17 @@
 # Changelog
 
+## Beta 47: Move embedded string tables to core/embedded/strings
+
+- **Embedded string tables move to `core/embedded/strings/`**
+  (`core/src/localization.rs`; before: `core/embedded/Localization/`, with
+  `Base` for `base`).
+- **Unused helpers removed** (`derivation/bitcoin_primitives.rs`,
+  `runtime.rs`: `double_sha256`, xprv version constants, the unused witness
+  version and version byte in parsed addresses); behaviour unchanged.
+- Total: 3 .rs files changed, +35 −57 lines; data and config files:
+  `core/embedded/` (28 renamed); dependencies unchanged; `#[test]` functions
+  unchanged at 256.
+
 ## Beta 46: Update chain and token visual registries
 
 - **Chain and token visual registries updated**

@@ -1,5 +1,80 @@
 # Changelog
 
+## Beta 48: Turn CLI into wallet shell with encrypted seeds
+
+- **The CLI becomes an interactive wallet shell with encrypted seed storage**
+  (`cli/src/main.rs`; clap and the `addresses` subcommand removed)
+  - `spectra` opens a `spectra>` prompt with `import`, `nw`/`newwallet`,
+    `si`/`simport [--chain] [--name]`, `ai`/`advimport` (network and derivation
+    path), `wi`/`wimport` (watch-only by address), `list`, `delete`, `about`,
+    `help`, `quit`.
+  - Wallets are stored in `~/.spectra/wallets.json` (`version: 1`, one chain and
+    address per wallet); each seed is written to `~/.spectra/secrets/<id>.seed`
+    as an AES-GCM envelope under a key derived from the wallet password
+    (PBKDF2-HMAC-SHA256, 210,000 rounds, `<id>.salt`), with a password verifier
+    in `<id>.password`.
+- **Seed envelope encryption and password verifiers in core** (new
+  `core/src/store/seed_envelope.rs`, `core/src/store/password_verifier.rs`)
+  - AES-256-GCM envelope `{"version":1,"ciphertext","nonce"}` in the app's
+    `SeedMaterialEnvelope` layout; a key that is not 32 bytes is refused.
+  - PBKDF2-HMAC-SHA256 verifier `{"version":1,"salt","rounds":210000,"digest"}`
+    in the app's `PasswordVerifierEnvelope` layout, compared in constant time;
+    an empty password is refused and surrounding whitespace is trimmed.
+- **Wallets hold one chain each** (`core/src/store/state.rs` `WalletSummary`,
+  `schema_version` 1 → 2): `selected_chain`, the Bitcoin and Dogecoin network
+  modes, `bitcoin_xpub` and the `derivation_paths` map become `chain_name`,
+  `network_mode`, `xpub` and `derivation_path`.
+- **Legacy wallet-store migration removed** (`core/src/store/migration.rs`
+  deleted; `core_migrate_legacy_wallet_store_json`,
+  `core_export_legacy_wallet_store_json` gone)
+- **`WalletService::execute_send` derives, builds the payload, signs and
+  broadcasts in one call** (`core/src/service.rs`,
+  `send::SendExecutionRequest`): takes either a seed phrase with chain name and
+  path or a private key, routes token sends by contract address, and returns the
+  hash and payload format from `classify_send_broadcast_result` (before: the app
+  derived the key and called back into Rust to sign).
+- **Typed UniFFI variants alongside the JSON exports** (`service.rs` `*_typed`,
+  `new_typed`, `init_wallet_state_direct`, `upsert_wallet_direct`; `app_core.rs`
+  `app_core_*` without `_json`; `derivation/runtime.rs` `derivation_derive`,
+  `derivation_build_material`, `derivation_derive_all_addresses` and the
+  private-key forms; keypool, owned-address and settings records): typed records
+  in place of JSON strings; endpoints indexed by chain id.
+- **`core_evaluate_high_risk_send_reasons` is typed** (`core/src/ffi.rs`;
+  replaces the `_json` form); the `core_reduce_state` export is removed, and so
+  are the JSON duplicates of address and identifier validation and endpoint
+  ordering and attempt recording (the typed forms remain).
+- **`core_validate_wallet_import_draft`** (`core/src/derivation/import.rs`):
+  decides whether an import form can proceed; watch-only refuses Monero and more
+  than one chain, private-key import needs exactly one supported chain, create
+  mode needs a valid seed and a completed backup check.
+- **`core_validate_send_balance`** (`core/src/send/flow_helpers.rs`): one
+  amount-plus-fee check for native and token sends, with the user-facing
+  insufficient-funds or insufficient-fee message.
+- **`balance_decoder_*` field accessors exported for the app**
+  (`core/src/fetch/balance_decoder.rs`)
+- **Per-call connections and allocations removed; behaviour unchanged**
+  - `wallet_db` keeps one SQLite connection per database path
+    (`core/src/store/wallet_db.rs`; before: one opened per call).
+  - `reduce_state` mutates in place (`store/state.rs`
+    `reduce_state_in_place`).
+  - Localization lookup, the balance cache and the token catalog avoid
+    per-call allocation (`localization.rs`, `fetch/balance_cache.rs`,
+    `tokens.rs`).
+- Tests: 11 new, 1 removed
+  - Send balance 5: a send allowed when amount or fee exceeds the balance, a
+    token send allowed without native balance for the fee.
+  - Password verifier 3: a correct password rejected, whitespace changing the
+    result, an empty password accepted.
+  - Seed envelope 3: decryption with the wrong key succeeding, a short key
+    accepted.
+  - Removed: the legacy wallet-store round trip, with the migration.
+- Total: 41 .rs files changed (2 new, 1 deleted), +3861 −1658 lines; data and
+  config files: `Cargo.lock`, `cli/Cargo.toml`, `core/Cargo.toml`;
+  dependencies: added aes-gcm 0.10, removed once_cell (`core/Cargo.toml`);
+  added bip39 2, colored 2, dialoguer 0.11, dirs 5, getrandom 0.2, pbkdf2
+  0.12, rpassword 7, rusqlite 0.31, serde 1, sha2 0.10, uuid 1, removed clap
+  (`cli/Cargo.toml`); `#[test]` functions 256 → 266.
+
 ## Beta 47: Move embedded string tables to core/embedded/strings
 
 - **Embedded string tables move to `core/embedded/strings/`**

@@ -1,5 +1,31 @@
 # Changelog
 
+## Beta 49: Fetch balances concurrently and add typed exports
+
+- **More app helpers become typed exports** (`core/src/ffi.rs`;
+  `DerivationPathSegment` in `app_core.rs` is now a UniFFI record)
+  - Derivation paths: parse, format, normalize with a fallback, read a segment
+    value, replace the last two segments.
+  - Private-key hex: normalize, and check whether a string is likely one.
+  - `core_endpoint_role_mask`: role names to the endpoint role bitmask.
+  - `core_evaluate_large_movement`: alerts when the USD change reaches both the
+    USD threshold and the percent threshold; never alerts when the previous
+    total is 0 or less.
+- **Balance fetches run concurrently** (`core/src/derivation/utxo_hd.rs`,
+  `core/src/fetch/refresh_engine.rs`)
+  - The xpub balance scan fetches up to 5 addresses at once (before: one after
+    another).
+  - A refresh cycle fetches up to 8 entries at once and reads the observer once
+    per cycle (before: one entry at a time).
+- **History cache and pagination store keyed by `(chain_id, id)` tuples**
+  (`fetch/history_cache.rs`, `fetch/history_store.rs`; before:
+  `"{chain_id}:{id}"` strings); behaviour unchanged.
+- **The `wallet_db` connection pool uses `parking_lot::Mutex`**
+  (`store/wallet_db.rs`); behaviour unchanged.
+- Total: 7 .rs files changed, +198 −69 lines; data and config files:
+  `Cargo.lock`, `core/Cargo.toml`; dependencies: added parking_lot 0.12
+  (`core/Cargo.toml`); `#[test]` functions unchanged at 266.
+
 ## Beta 48: Turn CLI into wallet shell with encrypted seeds
 
 - **The CLI becomes an interactive wallet shell with encrypted seed storage**

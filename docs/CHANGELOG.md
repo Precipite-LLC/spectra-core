@@ -1,5 +1,48 @@
 # Changelog
 
+## Beta 51: Replace chain-id ladders with a chain registry
+
+- **A chain registry replaces the numeric chain-id ladders in `WalletService`**
+  (new `core/src/chains/registry.rs`: `Chain`, `EndpointSlot`;
+  `core/src/service.rs`, `core/src/fetch/history.rs`)
+  - `Chain` carries the frozen service chain ids 0–24 (Bitcoin 0 … Hyperliquid
+    24) as discriminants; `service.rs` dispatches on it instead of `match
+    chain_id { 1 | 11 | 12 | … }` ladders, `evm_chain_id_for` /
+    `send_chain_from_chain_id` and `SUBSCAN_OFFSET + chain_id`-style arithmetic.
+  - Endpoint lists resolve through `EndpointSlot`: primary at the chain id,
+    secondary (Subscan, ICP v2, TonCenter v3) at id + 100, explorer at id + 200.
+  - An id with no handler is refused with "unsupported chain: …" (before:
+    "unknown chain_id: …"); EVM-only calls such as `fetch_token_balance_typed`
+    refuse a non-EVM id.
+  - History rows take their asset name, symbol and chain name from the registry.
+- **Store planning exports lifted from the app** (`core/src/store/mod.rs`,
+  `core_plan_*` in `core/src/ffi.rs`)
+  - Priced chain, active-wallet transaction ids, normalized history signature,
+    earliest transaction dates, has-wallet-for-chain, canonical chain component,
+    icon identifier, display mark, and derived-or-stored address resolution.
+  - `core_plan_reset_dispatch` turns reset scopes into a plan; resetting wallets
+    and secrets also resets history and cache and clears network caches.
+- **`core_encode_history_records_from_persisted`** (`core/src/ffi.rs`): converts
+  persisted transaction records, whose `created_at` is in the app's
+  reference-date seconds, into history records in Unix seconds.
+- **Send-flow helpers** (`core/src/send/flow.rs`, `flow_helpers.rs`)
+  - `active_pending_refresh_interval_for_profile`: 30 s for "conservative", 10 s
+    for "aggressive", otherwise the balanced interval.
+  - `portfolio_composition_signature`: sorted holding keys joined by `|`.
+  - `core_plan_receive_address_resolver` routes `(symbol, chain, is_evm)` to a
+    receive-address resolver kind.
+  - `core_seed_derivation_chain_raw` returns chain display names ("Bitcoin
+    Cash") (before: camel-case keys such as `bitcoinCash`).
+- **The CLI reads chain presets from core** (`cli/src/main.rs`,
+  `app_core_chain_presets`; before: its own parse of `DerivationPresets.json`)
+- **The CLI prompt and section banners are restyled** (`cli/src/main.rs`)
+- Tests: 5 new
+  - Chain registry 5: an id that does not round-trip, and EVM or Bitcoin-UTXO
+    grouping, EVM chain ids or endpoint slot offsets diverging from the tables
+    they replace.
+- Total: 10 .rs files changed (1 new), +1744 −768 lines; data and config files:
+  none; dependencies unchanged; `#[test]` functions 282 → 287.
+
 ## Beta 50: Add sync diagnostics, price merge and formatting rules
 
 - **Degraded-chain-sync message rules move to core** (new

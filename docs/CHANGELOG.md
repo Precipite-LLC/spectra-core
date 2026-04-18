@@ -1,5 +1,46 @@
 # Changelog
 
+## Beta 50: Add sync diagnostics, price merge and formatting rules
+
+- **Degraded-chain-sync message rules move to core** (new
+  `core/src/diagnostics/degraded.rs`): normalizes a degraded detail (strips the
+  "last good sync" and "no prior sync" suffixes, trims), detects live-success
+  phrases, and maps a detail to its `localizedStoreFormat` template key; the app
+  keeps the localized formatting.
+- **EVM history page projected onto wallets**
+  (`core/src/fetch/history_decode.rs`, `plan_evm_transaction_records`): one
+  record per wallet and transfer that touches the wallet's normalized address as
+  sender or receiver.
+- **Refresh targets filtered by chain and non-empty address**
+  (`core/src/fetch/mod.rs`, `core_plan_normalized_refresh_targets`)
+- **Price and fiat-rate merge policies** (`core/src/fetch/price.rs`,
+  `price_merge_live_updates`, `price_merge_fiat_rate_updates`)
+  - Fetched prices overwrite existing ones, keys absent from the fetch are kept,
+    and the result reports whether any value changed.
+  - Fiat rates prefer the fetched value, fall back to the existing one, and drop
+    zero rates.
+- **Formatting rules** (`core/src/formatting.rs`): fiat amount rules per
+  currency code (JPY differs), minimum visible amount for a decimal count,
+  USD-stablecoin detection with a fallback USD price, and the dashboard asset
+  grouping key.
+- **Dashboard token entries** (`core/src/store/mod.rs`
+  `plan_dashboard_supported_token_entries`, `store/app_state/token_helpers.rs`
+  `normalize_dashboard_contract_address`): contract addresses use the canonical
+  Sui/Aptos form, otherwise lowercased; empty input gives none.
+- Tests: 16 new
+  - Degraded messages 6: a sync suffix left on the detail, live success not
+    recognized, an unknown detail given a template.
+  - EVM record projection 2: a transfer missing from its wallet, an unrelated
+    transfer attributed to a wallet.
+  - Refresh targets 1: another chain's or an empty address kept.
+  - Price merge 4: an unchanged price reported as a change, missing keys
+    dropped, a zero fiat rate kept.
+  - Formatting 2: JPY rules applied to other currencies, a wrong minimum visible
+    amount at zero decimals.
+  - Dashboard contracts 1: Sui/Aptos contracts not canonicalized.
+- Total: 9 .rs files changed (1 new), +729 −10 lines; data and config files:
+  none; dependencies unchanged; `#[test]` functions 266 → 282.
+
 ## Beta 49: Fetch balances concurrently and add typed exports
 
 - **More app helpers become typed exports** (`core/src/ffi.rs`;

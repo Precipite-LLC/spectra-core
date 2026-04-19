@@ -1,5 +1,20 @@
 # Changelog
 
+## Beta 52: Add send-flow and settings exports
+
+- **Two exports for the send flow and settings**
+  (`core/src/send/flow_helpers.rs`)
+  - `core_simple_chain_risk_probe_config`: balance field, divisor, display name
+    and label for the destination-risk probe on Litecoin, Dogecoin, Solana, XRP,
+    Monero, Sui and Aptos.
+  - `core_fiat_currency_display_name`: display names for 12 fiat codes, the code
+    itself otherwise.
+- **`app_core_derivation_paths_for_preset` returns `CoreSeedDerivationPaths`**
+  (`core/src/app_core.rs`; the duplicate `AppCoreSeedDerivationPaths` record is
+  deleted).
+- Total: 2 .rs files changed, +62 −31 lines; data and config files: none;
+  dependencies unchanged; `#[test]` functions unchanged at 287.
+
 ## Beta 51: Replace chain-id ladders with a chain registry
 
 - **A chain registry replaces the numeric chain-id ladders in `WalletService`**

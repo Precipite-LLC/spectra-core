@@ -1,5 +1,35 @@
 # Changelog
 
+## Beta 53: Remove mirrored app state and message formatting
+
+- **Rust mirrors of the app's `AppState` deleted**
+  (`core/src/store/app_shell_state.rs`,
+  `store/app_state/{caches,events,store}.rs`): the scalar-field mirror, the
+  cache dictionaries, the wallets/transactions/address-book store and the event
+  bus that pushed changes to an app observer.
+- **User-facing message formatting removed from core**
+  (`core/src/send/flow_helpers.rs`): Ethereum and Tron send-error text,
+  address-book validation message, network and chain display titles,
+  destination-risk probe messages, fiat currency display names (added in Beta
+  52), send-balance validation, insufficient-funds messages, EVM
+  preflight reasons.
+- **Exports removed** (`core/src/ffi.rs`): `core_bootstrap_json`,
+  `core_localization_document_json`, `core_build_persisted_snapshot_json`,
+  `core_wallet_secret_index_json`, `core_encode_history_records_from_persisted`,
+  `core_plan_display_mark`.
+- **Icon and chain identifiers no longer take a localized chain id**
+  (`core/src/store/mod.rs` `plan_canonical_chain_component`,
+  `plan_icon_identifier`, `plan_normalized_icon_identifier`): core looks the
+  chain id up by name in the embedded `ChainWikiEntries.json`.
+- **Self-test results carry an outcome code** (`core/src/self_tests.rs`
+  `ChainSelfTestOutcome` and `chain_label` on `ChainSelfTestResult`; before: an
+  English `message`).
+- Tests: 0 new, 29 removed
+  - Deleted with the removed formatters 19, AppState caches 4, the AppState
+    store 4, the event bus 2.
+- Total: 10 .rs files changed (4 deleted), +178 −2044 lines; data and config
+  files: none; dependencies unchanged; `#[test]` functions 287 → 258.
+
 ## Beta 52: Add send-flow and settings exports
 
 - **Two exports for the send flow and settings**

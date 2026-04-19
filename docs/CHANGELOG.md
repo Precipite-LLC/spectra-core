@@ -1,5 +1,21 @@
 # Changelog
 
+## Beta 54: Remove endpoint reliability ordering
+
+- **Endpoint reliability ordering removed**
+  (`core/src/fetch/endpoint_reliability.rs`; exports
+  `core_order_endpoints_by_reliability`, `core_record_endpoint_attempt`)
+- **`app_core_endpoint_records_for_chain` returns typed
+  `AppCoreEndpointRecord`s** (`core/src/app_core.rs`; before:
+  `app_core_endpoint_records_for_chain_json`)
+- **New export `core_compile_script_type`** (`core/src/ffi.rs`, `app_core.rs`
+  `compile_script_type`): a preset's Bitcoin script type, from the derivation
+  path's purpose via `bitcoinPurposeScriptMap` or the preset's fixed type.
+- Tests: 0 new, 2 removed
+  - Endpoint reliability 2, deleted with the module.
+- Total: 5 .rs files changed (1 deleted), +57 −177 lines; data and config
+  files: none; dependencies unchanged; `#[test]` functions 258 → 256.
+
 ## Beta 53: Remove mirrored app state and message formatting
 
 - **Rust mirrors of the app's `AppState` deleted**

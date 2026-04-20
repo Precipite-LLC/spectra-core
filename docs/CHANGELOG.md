@@ -1,5 +1,48 @@
 # Changelog
 
+## Beta 55: Replace JSON-string exports with typed records
+
+- **Exports that passed JSON strings replaced by typed records**
+  (`core/src/app_core.rs`, `service.rs`, `derivation/runtime.rs`,
+  `self_tests.rs`, `diagnostics/aggregate.rs`, `fetch/`)
+  - The 18 `app_core_*_json` catalog exports are removed (all but
+    `app_core_endpoint_records_json` had a typed twin); preset fields become
+    enums (`AppCoreDerivationAlgorithm`, `AppCoreAddressAlgorithm`,
+    `AppCorePublicKeyFormat`, `AppCoreScriptPolicy`, `AppCoreScriptType`) and
+    chain-backend state `AppCoreChainIntegrationState` (before: strings).
+  - `derivation_derive_json`, `derivation_build_material_json`, their
+    private-key variants, `derivation_derive_all_addresses_json`,
+    `self_tests_run_chain_json`/`_run_all_json` and the JSON balance and history
+    decoder exports are removed.
+  - `WalletService` gains typed fetches: `fetch_native_balance_summary`
+    (smallest unit, display amount, UTXO count), history activity, entry count
+    and confirmed txids, typed send previews for EVM, Tron, UTXO, Dogecoin,
+    Bitcoin HD and simple chains, `fetch_evm_address_probe` (nonce and balance),
+    EVM receipt classification.
+  - Its JSON `fetch_balance`, `fetch_history`, `sign_and_send`,
+    `sign_and_send_token` and `fetch_fee_estimate` become `pub(crate)`; the JSON
+    wallet-snapshot, settings, keypool and wallet-state methods are removed.
+  - `BalanceObserver::on_balance_updated` receives the `WalletSummary` after
+    core applies the balance to its wallet state (before: raw balance JSON).
+- **Rust-side balance and history caches deleted** (`fetch/balance_cache.rs`,
+  `fetch/history_cache.rs`, `WalletService` `cached_*` methods).
+- **Helper exports added** (`ffi.rs`, `send/flow_helpers.rs`,
+  `diagnostics/export.rs`)
+  - `core_chain_id_for_name` (also accepts "Internet Computer"),
+    `core_endpoint_id` for a chain's primary, secondary or explorer slot,
+    `core_evm_seed_derivation_chain_name` (BNB Chain derives on Ethereum's
+    path).
+  - `core_transaction_explorer_url` (Aptos appends `?network=mainnet`),
+    `core_rebroadcast_prepare_payload`, `core_diagnostics_evm_json_shape_ok`;
+    `core_compile_script_type` returns `AppCoreScriptType`.
+- Tests: 6 new, 6 removed
+  - Rebroadcast payload preparation 6: Sui signed JSON not remapped, a malformed
+    Sui payload not passed through, wrap-key or extract-field payloads built
+    wrong, an unknown format not refused.
+  - Removed 6 with the JSON balance and history decoders.
+- Total: 20 .rs files changed (2 deleted), +1097 −1513 lines; data and config
+  files: none; dependencies unchanged; `#[test]` functions unchanged at 256.
+
 ## Beta 54: Remove endpoint reliability ordering
 
 - **Endpoint reliability ordering removed**

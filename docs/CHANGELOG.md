@@ -1,5 +1,23 @@
 # Changelog
 
+## Beta 56: Type the built-in token list
+
+- **`WalletService` drops its remaining JSON-string methods**
+  (`core/src/service.rs`)
+  - Removed: the JSON constructor `new(endpoints_json)` and `update_endpoints`,
+    `fetch_token_balance`, `derive_bitcoin_account_xpub`,
+    `derive_bitcoin_hd_addresses`, `fetch_bitcoin_next_unused_address`,
+    `fetch_prices`, `fetch_fiat_rates`, `resolve_ens_name`, `fetch_evm_code`,
+    `fetch_evm_tx_nonce`, `fetch_utxo_tx_status` and the JSON owned-address
+    save/load; the typed versions remain.
+  - `broadcast_raw`, `fetch_tron_send_preview` and `fetch_utxo_fee_preview`
+    become `pub(crate)`.
+- **Built-in token list is typed** (`core/src/tokens.rs` `list_tokens`; export
+  `list_builtin_tokens` returns `Vec<TokenEntry>`; before: a cached JSON string
+  from `list_builtin_tokens_json`).
+- Total: 2 .rs files changed, +23 −388 lines; data and config files: none;
+  dependencies unchanged; `#[test]` functions unchanged at 256.
+
 ## Beta 55: Replace JSON-string exports with typed records
 
 - **Exports that passed JSON strings replaced by typed records**

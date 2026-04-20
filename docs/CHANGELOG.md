@@ -1,5 +1,34 @@
 # Changelog
 
+## Beta 57: Delete SendStateMachine and add planning exports
+
+- **App-side planning logic ported to core exports** (`core/src/store/mod.rs`,
+  `core/src/ffi.rs` `core_plan_*`)
+  - Built-in token preference merge; price-alert evaluation; whether a live
+    price change needs a dashboard rebuild.
+  - Ethereum custom-fee and manual-nonce validation codes; Ethereum send-error
+    classification (`EthereumSendErrorCode`, the app supplies the text).
+  - Chain operational event log append; transaction-status polling (whether to
+    poll, success and failure backoff); stale pending failures; applying
+    resolved pending statuses.
+  - Keypool state baseline and merge; holdings merge from a balance summary; EVM
+    recipient preflight warnings.
+- **`SendStateMachine` deleted** (`core/src/send/machine.rs`): the JSON-driven
+  send-flow state object exported to the app.
+- **Bitcoin HD history is one call** (`service.rs`
+  `fetch_bitcoin_hd_history_page`): derives 20 receive and 10 change addresses
+  from the xpub, fetches their histories four at a time and returns a merged,
+  deduplicated page; `fetch_bitcoin_history_snapshots` and
+  `core_merge_bitcoin_history_snapshots` are no longer exported.
+- **`WalletService` exports only its FFI methods** (`service.rs`): internal
+  helpers (chain dispatch behind `execute_send`, balance and history helpers)
+  move out of the `#[uniffi::export]` impl block, which exported them regardless
+  of `pub(crate)`.
+- **The last JSON field decoders are deleted** (`fetch/balance_decoder.rs`:
+  `balance_decoder_i64_field`, `_f64_field`, `_first_element_string_field`)
+- Total: 11 .rs files changed (1 deleted), +3421 −2922 lines; data and config
+  files: none; dependencies unchanged; `#[test]` functions unchanged at 256.
+
 ## Beta 56: Type the built-in token list
 
 - **`WalletService` drops its remaining JSON-string methods**

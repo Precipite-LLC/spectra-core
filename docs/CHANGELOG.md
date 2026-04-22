@@ -1,5 +1,27 @@
 # Changelog
 
+## Beta 58: Read derivation defaults from derivation_presets.toml
+
+- **Per-chain derivation defaults read from `core/derivation_presets.toml`**
+  (new `core/src/derivation/presets.rs`): curve, derivation algorithm, address
+  algorithm, public-key format, script type and supported networks per chain,
+  replacing match statements in `derivation/runtime.rs`.
+- **Wallets carry optional derivation overrides, reused at signing**
+  (`core/src/store/wallet_domain.rs` `CoreWalletDerivationOverrides` on
+  `CoreImportedWallet.derivation_overrides`; `core/src/send/mod.rs`
+  `SendExecutionRequest.derivation_overrides`; `service.rs` `execute_send`)
+  - Overrides: passphrase, mnemonic word list, iteration count, salt prefix,
+    HMAC key, curve, derivation and address algorithm, public-key format, script
+    type, as strings named like the presets file; `None` keeps the preset
+    default.
+  - `execute_send` re-derives the signing key with the request's overrides
+    (`derive_key_material_for_chain_with_overrides`).
+  - Wallets stored without the field load with no overrides
+    (`#[serde(default)]`).
+- Total: 6 .rs files changed (1 new), +490 −214 lines; data and config files:
+  `core/derivation_presets.toml`; dependencies unchanged; `#[test]` functions
+  unchanged at 256.
+
 ## Beta 57: Delete SendStateMachine and add planning exports
 
 - **App-side planning logic ported to core exports** (`core/src/store/mod.rs`,

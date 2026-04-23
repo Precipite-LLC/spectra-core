@@ -1,5 +1,36 @@
 # Changelog
 
+## Beta 62: Switch to webpki-roots and Etherscan V2 history
+
+- **TLS roots come from `webpki-roots`** (`core/Cargo.toml` reqwest feature
+  `rustls-tls-webpki-roots`; before: `rustls-tls-native-roots`)
+- **EVM history uses the Etherscan V2 API with one key for every chain**
+  (`core/src/chains/evm.rs`; `core/src/service.rs` `set_etherscan_api_key`)
+  - `txlist` and `tokentx` go to `https://api.etherscan.io/v2/api?chainid=<id>`
+    for every EVM chain (before: each chain's explorer base, with `chainid` only
+    on token transfers).
+  - `WalletService::set_etherscan_api_key` sets the key once (before: a
+    per-chain key from the endpoint table).
+- **Price providers trimmed to public endpoints** (`core/src/fetch/price.rs`,
+  `service.rs` `fetch_prices_typed`)
+  - Binance and Coinbase Exchange removed; CoinGecko, CoinPaprika and CoinLore
+    remain.
+  - CoinGecko takes no API key and no longer tries the pro endpoint first;
+    `fetch_prices_typed` loses its `api_key` argument.
+  - An empty CoinGecko response returns an empty map (before: an error).
+  - Price and fiat-rate calls log provider, counts and failures to stderr.
+- **HTTP errors carry the full error chain** (`core/src/fetch/http.rs`
+  `format_reqwest_error`): source errors plus
+  timeout/connect/request/body/decode flags.
+- **NEAR history parsing moved into `core/src/chains/near.rs`**
+  (`near_parse_history_response`, `NearHistoryParsedSnapshot` and their two
+  tests, from `core/src/fetch/balance_decoder.rs`, which is deleted).
+- **Tron's TronScan transaction-list history deleted** (`chains/tron.rs`
+  `fetch_history`, `TronHistoryEntry`); the unified TRX/TRC-20 history stays.
+- Total: 9 .rs files changed (1 deleted), +320 −473 lines; data and config
+  files: `Cargo.lock`, `core/Cargo.toml`, `core/embedded/strings/` (4);
+  dependencies unchanged; `#[test]` functions unchanged at 256.
+
 ## Beta 61: Move embedded data and token visuals into core/data
 
 - **Embedded data files move to `core/data/`**: `AppEndpointDirectory.json`,

@@ -46,22 +46,22 @@ PBKDF2 hash function, PBKDF2 output length, mnemonic normalization form, master 
 
 End-to-end description of how `spectra_core` turns a BIP-39 mnemonic into a usable private key, public key, and chain-specific address. Every customization point the caller can override is called out explicitly.
 
-All implementation references point into [core/src/derivation/runtime.rs](src/derivation/runtime.rs).
+All implementation references point into core/src/derivation/runtime.rs.
 
 ---
 
 ## 0. Request entrypoint
 
-An app (or any UniFFI consumer) crosses the FFI boundary through one of four JSON functions:
+Swift (or any UniFFI consumer) crosses the FFI boundary through one of four JSON functions:
 
 | Entrypoint | Purpose | Line |
 |---|---|---|
-| `derivation_derive_json` | Derive a single address/public/private key for one chain. | [runtime.rs:278](src/derivation/runtime.rs#L278) |
-| `derivation_build_material_json` | Derive the private key bytes + address for a specific path (send pipeline, imports). | [runtime.rs:298](src/derivation/runtime.rs#L298) |
-| `derivation_derive_all_addresses_json` | Fan out across every registered chain for a given seed. | [runtime.rs:328](src/derivation/runtime.rs#L328) |
-| `derivation_derive_from_private_key_json` / `…_material_from_private_key_json` | Bypass stages 1–2; start from raw private-key hex. | [runtime.rs:287](src/derivation/runtime.rs#L287), [runtime.rs:309](src/derivation/runtime.rs#L309) |
+| `derivation_derive_json` | Derive a single address/public/private key for one chain. | runtime.rs:278 |
+| `derivation_build_material_json` | Derive the private key bytes + address for a specific path (send pipeline, imports). | runtime.rs:298 |
+| `derivation_derive_all_addresses_json` | Fan out across every registered chain for a given seed. | runtime.rs:328 |
+| `derivation_derive_from_private_key_json` / `…_material_from_private_key_json` | Bypass stages 1–2; start from raw private-key hex. | runtime.rs:287, runtime.rs:309 |
 
-Each JSON request is deserialized into `UniFFIDerivationRequest` ([runtime.rs:85](src/derivation/runtime.rs#L85)) or `UniFFIMaterialRequest` ([runtime.rs:125](src/derivation/runtime.rs#L125)), then converted into the internal `ParsedRequest` ([runtime.rs:166](src/derivation/runtime.rs#L166)). `ParsedRequest` implements `Drop` to zeroize the seed phrase, passphrase, HMAC key, wordlist, path, and salt prefix on scope exit ([runtime.rs:184](src/derivation/runtime.rs#L184)).
+Each JSON request is deserialized into `UniFFIDerivationRequest` (runtime.rs:85) or `UniFFIMaterialRequest` (runtime.rs:125), then converted into the internal `ParsedRequest` (runtime.rs:166). `ParsedRequest` implements `Drop` to zeroize the seed phrase, passphrase, HMAC key, wordlist, path, and salt prefix on scope exit (runtime.rs:184).
 
 ### Caller-tunable fields on the request
 
@@ -80,9 +80,9 @@ Each JSON request is deserialized into `UniFFIDerivationRequest` ([runtime.rs:85
 
 ## Stage 1 — Mnemonic → 64-byte seed (BIP-39)
 
-Implemented in `derive_bip39_seed` ([runtime.rs:1702](src/derivation/runtime.rs#L1702)).
+Implemented in `derive_bip39_seed` (runtime.rs:1702).
 
-1. **Resolve language.** `resolve_bip39_language` ([runtime.rs:1820](src/derivation/runtime.rs#L1820)) maps the `mnemonic_wordlist` string to a `bip39::Language`. Unknown wordlists are rejected.
+1. **Resolve language.** `resolve_bip39_language` (runtime.rs:1820) maps the `mnemonic_wordlist` string to a `bip39::Language`. Unknown wordlists are rejected.
 2. **Validate + parse mnemonic.** `Mnemonic::parse_in_normalized` enforces the checksum and the chosen wordlist.
 3. **Normalize text.** Mnemonic, passphrase, and salt prefix are each run through Unicode **NFKD** (required by BIP-39).
 4. **Build salt.** `salt = nfkd(salt_prefix) || nfkd(passphrase)`. BIP-39's spec value is `"mnemonic"`, but any string is accepted.
@@ -97,7 +97,7 @@ Implemented in `derive_bip39_seed` ([runtime.rs:1702](src/derivation/runtime.rs#
 
 Used by: Bitcoin family, EVM chains, Tron, XRP, Stellar (secp variant), Cardano (where configured).
 
-Implemented in `derive_bip32_xpriv` ([runtime.rs:1607](src/derivation/runtime.rs#L1607)) + `derive_bip32_master` ([runtime.rs:1626](src/derivation/runtime.rs#L1626)).
+Implemented in `derive_bip32_xpriv` (runtime.rs:1607) + `derive_bip32_master` (runtime.rs:1626).
 
 1. **Resolve HMAC key.** `hmac_key` from the request, or `b"Bitcoin seed"` by default.
 2. **Master node.**
@@ -116,7 +116,7 @@ Implemented in `derive_bip32_xpriv` ([runtime.rs:1607](src/derivation/runtime.rs
 
 Used by: Solana, Sui, Aptos, Stellar (ed25519), Cardano (where configured), Polkadot, NEAR, Internet Computer, TON.
 
-Implemented in `derive_solana_ed25519_key` ([runtime.rs:1752](src/derivation/runtime.rs#L1752)) + `parse_slip10_ed25519_path` ([runtime.rs:1787](src/derivation/runtime.rs#L1787)).
+Implemented in `derive_solana_ed25519_key` (runtime.rs:1752) + `parse_slip10_ed25519_path` (runtime.rs:1787).
 
 1. **Resolve HMAC key.** `hmac_key` from the request, or `b"ed25519 seed"` by default.
 2. **Master node.**
@@ -137,17 +137,17 @@ Hand-rolled specifically so the HMAC master-key constant is caller-tunable; the 
 
 ## Stage 3 — Private key → chain-specific address
 
-`derive_address_from_keys` ([runtime.rs:834](src/derivation/runtime.rs#L834)) and the per-chain helpers dispatch on `chain` + `address_algorithm`:
+`derive_address_from_keys` (runtime.rs:834) and the per-chain helpers dispatch on `chain` + `address_algorithm`:
 
 | Chain family | Algorithm | Helper |
 |---|---|---|
-| Bitcoin / BCH / BSV / LTC / DOGE | P2PKH, P2SH-P2WPKH, P2WPKH, P2TR | `derive_bitcoin_address_for_network` ([runtime.rs:1681](src/derivation/runtime.rs#L1681)) |
-| Ethereum / Arbitrum / Optimism / Avalanche / BNB / Hyperliquid / EthClassic | Keccak-256 of uncompressed pubkey | `derive_evm_address` ([runtime.rs:1863](src/derivation/runtime.rs#L1863)) |
-| Tron | EVM derivation + `0x41` prefix + Base58Check | `derive_tron` ([runtime.rs:1330](src/derivation/runtime.rs#L1330)) |
-| XRP | secp pubkey → RIPEMD160(SHA256) → XRP Base58Check | `derive_xrp` ([runtime.rs:1357](src/derivation/runtime.rs#L1357)) |
-| Solana | ed25519 pubkey → Base58 | `derive_solana` ([runtime.rs:1384](src/derivation/runtime.rs#L1384)) |
-| Stellar | ed25519 pubkey → StrKey (Base32) | `derive_stellar` ([runtime.rs:1405](src/derivation/runtime.rs#L1405)) |
-| Cardano / Sui / Aptos / TON / ICP / NEAR / Polkadot | per-chain formatting | `derive_*` at [runtime.rs:1440](src/derivation/runtime.rs#L1440)+ |
+| Bitcoin / BCH / BSV / LTC / DOGE | P2PKH, P2SH-P2WPKH, P2WPKH, P2TR | `derive_bitcoin_address_for_network` (runtime.rs:1681) |
+| Ethereum / Arbitrum / Optimism / Avalanche / BNB / Hyperliquid / EthClassic | Keccak-256 of uncompressed pubkey | `derive_evm_address` (runtime.rs:1863) |
+| Tron | EVM derivation + `0x41` prefix + Base58Check | `derive_tron` (runtime.rs:1330) |
+| XRP | secp pubkey → RIPEMD160(SHA256) → XRP Base58Check | `derive_xrp` (runtime.rs:1357) |
+| Solana | ed25519 pubkey → Base58 | `derive_solana` (runtime.rs:1384) |
+| Stellar | ed25519 pubkey → StrKey (Base32) | `derive_stellar` (runtime.rs:1405) |
+| Cardano / Sui / Aptos / TON / ICP / NEAR / Polkadot | per-chain formatting | `derive_*` at runtime.rs:1440+ |
 
 `script_type` / `public_key_format` / `network` drive the exact output for each.
 
@@ -157,13 +157,13 @@ Hand-rolled specifically so the HMAC master-key constant is caller-tunable; the 
 
 | Knob | Default | Where consumed |
 |---|---|---|
-| `iteration_count` | 2048 | [runtime.rs:1716](src/derivation/runtime.rs#L1716) |
-| `salt_prefix` | `"mnemonic"` | [runtime.rs:1721](src/derivation/runtime.rs#L1721) |
-| `mnemonic_wordlist` | English | [runtime.rs:1713](src/derivation/runtime.rs#L1713) / [runtime.rs:1820](src/derivation/runtime.rs#L1820) |
-| `passphrase` | `""` | [runtime.rs:1723](src/derivation/runtime.rs#L1723) |
-| `hmac_key` (secp) | `"Bitcoin seed"` | [runtime.rs:1616](src/derivation/runtime.rs#L1616) |
-| `hmac_key` (ed25519) | `"ed25519 seed"` | [runtime.rs:1759](src/derivation/runtime.rs#L1759) |
-| `derivation_path` | per-chain default ([runtime.rs:395](src/derivation/runtime.rs#L395)) | stages 2a/2b |
+| `iteration_count` | 2048 | runtime.rs:1716 |
+| `salt_prefix` | `"mnemonic"` | runtime.rs:1721 |
+| `mnemonic_wordlist` | English | runtime.rs:1713 / runtime.rs:1820 |
+| `passphrase` | `""` | runtime.rs:1723 |
+| `hmac_key` (secp) | `"Bitcoin seed"` | runtime.rs:1616 |
+| `hmac_key` (ed25519) | `"ed25519 seed"` | runtime.rs:1759 |
+| `derivation_path` | per-chain default (runtime.rs:395) | stages 2a/2b |
 
 Regression coverage for each knob lives in the `#[cfg(test)]` module at the bottom of `runtime.rs` — notably `custom_hmac_key_changes_secp_derivation`, `custom_hmac_key_changes_slip10_derivation`, `custom_salt_prefix_changes_seed`, `custom_iteration_count_changes_seed`, and `default_hmac_key_matches_standard_seed` (which pins the defaults to the spec constants).
 
@@ -173,10 +173,10 @@ Regression coverage for each knob lives in the `#[cfg(test)]` module at the bott
 
 Every intermediate that can contain key material is wrapped in `Zeroizing<_>`:
 
-- Normalized mnemonic / passphrase / salt prefix ([runtime.rs:1722-1724](src/derivation/runtime.rs#L1722-L1724))
-- 64-byte seed ([runtime.rs:1730](src/derivation/runtime.rs#L1730))
-- HMAC-SHA512 output ([runtime.rs:1653](src/derivation/runtime.rs#L1653))
-- SLIP-0010 chain code + private key ([runtime.rs:1766-1767](src/derivation/runtime.rs#L1766-L1767))
-- `ParsedRequest` fields, via the manual `Drop` impl ([runtime.rs:184](src/derivation/runtime.rs#L184))
+- Normalized mnemonic / passphrase / salt prefix (runtime.rs:1722-1724)
+- 64-byte seed (runtime.rs:1730)
+- HMAC-SHA512 output (runtime.rs:1653)
+- SLIP-0010 chain code + private key (runtime.rs:1766-1767)
+- `ParsedRequest` fields, via the manual `Drop` impl (runtime.rs:184)
 
 The secp `Xpriv` retains its own internal zeroization (`bitcoin` crate handles it); only the final `private_key_hex` string crossing the FFI boundary is the caller's responsibility to clear.

@@ -1,5 +1,28 @@
 # Changelog
 
+## Beta 61: Move embedded data and token visuals into core/data
+
+- **Embedded data files move to `core/data/`**: `AppEndpointDirectory.json`,
+  `DerivationPresets.json`, `DerivationRequestCompilationPresets.json` from
+  `core/embedded/`; `derivation_presets.toml`, `tokens.toml`,
+  `DERIVATION_WORKFLOW.md` from `core/`.
+- **Visual registries and the BIP-39 word list are no longer static resources**
+  (`core/src/resources.rs`)
+  - `TokenVisualRegistry.json`, `ChainVisualRegistry.json`,
+    `BuyCryptoProviders.json` and `BIP39EnglishWordList.txt` are deleted, so
+    `core_static_resource_json` and `core_static_text_resource_utf8` find
+    nothing; `bip39_english_wordlist` (from the `bip39` crate) stays.
+  - The two resource tests now check that an unknown name returns `None`.
+- **Token visuals live in `tokens.toml`** (`color_name`, `asset_name` per entry,
+  carried on `TokenEntry`)
+- **The two-letter `mark` is dropped** from `CoreCoin`, `CoreDashboardPinOption`
+  and the holdings-merge append payload (before: core derived it from the symbol
+  for new holdings).
+- Docs: `DERIVATION_WORKFLOW.md` moved to `core/data/`, content unchanged.
+- Total: 8 .rs files changed, +27 −49 lines; data and config files: `core/data/`
+  (5), `core/embedded/` (11); dependencies unchanged; `#[test]` functions
+  unchanged at 256.
+
 ## Beta 58: Read derivation defaults from derivation_presets.toml
 
 - **Per-chain derivation defaults read from `core/derivation_presets.toml`**

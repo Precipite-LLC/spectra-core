@@ -1,5 +1,37 @@
 # Changelog
 
+## Beta 64: Split per-chain code into derive, fetch and send files
+
+- **Per-chain code split by direction** (`core/src/derivation/chains/`,
+  `fetch/chains/`, `send/chains/`, one `<chain>.rs` each, replacing
+  `chains/<chain>.rs` for Aptos, Bitcoin, Bitcoin Cash, Bitcoin SV, Cardano,
+  Dogecoin, EVM, ICP, Litecoin, Monero, NEAR, Polkadot, Solana, Stellar, Sui,
+  TON, Tron and XRP; each chain's client and shared types go to its fetch
+  file); code moved and reformatted, behaviour unchanged.
+- **Shared modules moved into folders** (`core/src/`):
+  `chains/registry.rs` → `registry/mod.rs`, `tokens.rs` →
+  `registry/tokens.rs`; `catalog`, `formatting`, `localization`, `resources`,
+  `types` → `platform/`; `diagnostics_sanitizer.rs` →
+  `diagnostics/sanitizer.rs`, `self_tests.rs` → `diagnostics/self_tests.rs`.
+- **CoinMarketCap ids removed** (`market_id` in `core/data/tokens.toml` and
+  `TokenEntry`; `market_data_id` on `CoreCoin`, `AssetHolding`,
+  `CoreTokenPreferenceEntry`, the holdings-merge records and
+  `Chain::market_data_id`); CoinGecko ids remain.
+- **Balance refresh cycles no longer overlap**
+  (`core/src/fetch/refresh_engine.rs`): a cycle that starts while another runs
+  (timer tick or `trigger_immediate`) is skipped; each cycle logs start, end,
+  counts and elapsed time to stderr.
+- **`Chain::is_bitcoin_utxo` deleted** (`core/src/registry/mod.rs`)
+- **Icons for AAVE, Bitcoin and Dogecoin** (new `icons/crypto/`).
+- Tests: 2 new, 1 removed
+  - Refresh in-flight gate 2: two concurrent cycles both running; the gate not
+    released after a cycle.
+  - Removed `bitcoin_utxo_group_matches_legacy` with `is_bitcoin_utxo`.
+- Total: 110 .rs files changed (67 new, 28 deleted), +12931 −12680 lines; data
+  and config files: `core/data/tokens.toml`, `icons/crypto/aave.svg`,
+  `icons/crypto/bitcoin.svg`, `icons/crypto/dogecoin.svg`; dependencies
+  unchanged; `#[test]` functions 256 → 257.
+
 ## Beta 62: Switch to webpki-roots and Etherscan V2 history
 
 - **TLS roots come from `webpki-roots`** (`core/Cargo.toml` reqwest feature

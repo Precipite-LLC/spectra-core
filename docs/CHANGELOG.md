@@ -1,5 +1,19 @@
 # Changelog
 
+## Beta 66: Add staking scaffolding with per-chain clients
+
+- **Staking scaffolding: shared types and one client per chain, every operation
+  unimplemented** (new `core/src/staking/`)
+  - Shared UniFFI types: `StakingValidator`, `StakingPosition`,
+    `StakingActionPreview`, `StakingActionKind`, `StakingPositionStatus`,
+    `StakingError`.
+  - Clients for Aptos, Cardano, ICP, NEAR, Polkadot, Solana and Sui name each
+    chain's own operations (e.g. Solana create-and-delegate, deactivate,
+    withdraw); every method returns `StakingError::NotYetImplemented` and none
+    is exported.
+- Total: 10 .rs files changed (9 new), +680 −0 lines; data and config files:
+  none; dependencies unchanged; `#[test]` functions unchanged at 257.
+
 ## Beta 65: Add five EVM chains and split large files
 
 - **Five EVM chains: Polygon, Linea, Scroll, Blast, Mantle; Base becomes an app

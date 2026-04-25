@@ -1,5 +1,32 @@
 # Changelog
 
+## Beta 65: Add five EVM chains and split large files
+
+- **Five EVM chains: Polygon, Linea, Scroll, Blast, Mantle; Base becomes an app
+  chain** (`core/src/registry/mod.rs` ids 25–29, EVM chain ids 137, 59144,
+  534352, 81457, 5000; `core/data/AppEndpointDirectory.json`,
+  `core/data/DerivationPresets.json`, `core/src/app_core/registry_data.rs`,
+  `core/src/store/wallet_domain.rs`)
+  - Each of the six, Base included, gets three RPC endpoints and a
+    transaction-explorer entry, a derivation preset, a seed-derivation-path
+    field and a live chain backend; natives are POL on Polygon, MNT on Mantle,
+    ETH elsewhere.
+  - Built-in tokens: USDC on Base, Linea, Mantle, Polygon and Scroll; USDT and
+    DAI on Polygon; DAI on Base; USDB on Blast (`core/data/tokens.toml`).
+- **Large files split by concern** (behaviour unchanged): `app_core.rs` →
+  `app_core/{mod,derivation_paths,registry_data}.rs`; `service.rs` →
+  `service/{mod,helpers,standalone,types}.rs`; `derivation/runtime.rs` tests →
+  `runtime/tests.rs`; chain aliases and tests out of `store/mod.rs` into
+  `store/chain_aliases.rs` and `store/tests.rs`.
+- **Unused client fields removed** (`fetch/chains/*.rs`): `BitcoinClient::new`
+  drops its network mode, `IcpClient::new` its IC gateway endpoints, and
+  never-read Dogecoin Blockbook fields go; JSON-RPC bodies are shared across
+  endpoint fallbacks instead of cloned per attempt.
+- **Icons for Aptos and Linea** (`icons/crypto/`).
+- Total: 35 .rs files changed (9 new, 1 deleted), +3280 −3627 lines; data and
+  config files: `icons/crypto/` (2), `core/data/` (3), `core/embedded/strings/`
+  (2); dependencies unchanged; `#[test]` functions unchanged at 257.
+
 ## Beta 64: Split per-chain code into derive, fetch and send files
 
 - **Per-chain code split by direction** (`core/src/derivation/chains/`,

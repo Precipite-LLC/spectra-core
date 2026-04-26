@@ -1,5 +1,53 @@
 # Changelog
 
+## Beta 67: Add CLI wallet commands and typed balance refresh
+
+- **CLI shell gains wallet, balance, history, send, price and portfolio
+  commands** (`cli/src/main.rs`; a tokio runtime drives `WalletService`)
+  - `show`/`info`, `rename`/`mv` and `receive`/`recv`: wallet details, renaming,
+    the receive address.
+  - `export`: after typing `yes` and the wallet password, prints the decrypted
+    seed phrase; refused for watch-only wallets.
+  - `send`/`tx`: native-coin transfer from a seed wallet through `execute_send`,
+    after a typed `yes` and the password check; prints the transaction hash.
+  - `balance`/`bal`, `history`/`hist`, `price` and `portfolio`/`p`: live
+    balance, history, price, and balances × CoinGecko prices summed in USD.
+  - `staking`/`stake`: lists the stakeable chains (Solana, Sui, Aptos, Polkadot,
+    ICP, NEAR, Cardano) and says staking is not wired up.
+  - Output uses a per-chain truecolor palette and new banner and section
+    styling.
+- **EVM send overrides are typed** (`core/src/send/ethereum.rs`
+  `EvmSendOverridesInput`; `SendExecutionRequest.evm_overrides`,
+  `SendExecutionResult.evm`)
+  - Nonce and custom fees arrive as a record (before: a JSON fragment from the
+    exported `build_evm_overrides_json_fragment`).
+  - `execute_send` returns the decoded EVM result (nonce, raw tx hex, gas limit)
+    for EVM chains; `decode_evm_send_result` is no longer exported.
+- **History records hold a typed payload, stored as JSON text**
+  (`core/src/store/wallet_db.rs` `HistoryRecord.payload`)
+  - `CorePersistedTransactionRecord` crosses the FFI typed and core serializes
+    it for the SQLite column (before: a base64 string of the JSON); a row in the
+    old form makes `history_fetch_all` fail.
+  - SQLite runs with `synchronous = NORMAL` and `temp_store = MEMORY`.
+- **Balance refresh is typed end to end** (`core/src/fetch/refresh_engine.rs`):
+  `fetch_native_balance_summary_auto` then `apply_native_balance_summary`
+  (before: balance JSON re-parsed by `update_native_balance_typed`); cycle logs
+  print in debug builds only.
+- **JSON bridges removed** (`core/src/ffi.rs`): encode/decode of the persisted
+  price-alert and address-book stores, `HistoryRecordEncodeInput`;
+  `core_static_resource_json` returns a `String` (before: bytes).
+- **`SpectraBridgeError` gains `Network`, `Decode` and `InvalidInput`**
+  (`core/src/lib.rs`): JSON and hex decode errors map to `Decode` (before:
+  `Failure`, the only variant).
+- **`service/mod.rs` splits further** into `chain_client.rs`,
+  `derivation_methods.rs`, `pricing_methods.rs` and `state_methods.rs`; `lib.rs`
+  re-exports trimmed.
+- **Icons added for AVAX, Bitcoin Cash, Ethereum, Ethereum Classic, Litecoin,
+  Optimism and Zcash** (`icons/crypto/`).
+- Total: 48 .rs files changed (4 new), +2335 −1545 lines; data and config files:
+  `icons/crypto/` (7), `Cargo.lock`, `cli/` (1); dependencies: added tokio 1
+  (`cli/Cargo.toml`); `#[test]` functions unchanged at 257.
+
 ## Beta 66: Add staking scaffolding with per-chain clients
 
 - **Staking scaffolding: shared types and one client per chain, every operation

@@ -1,5 +1,56 @@
 # Changelog
 
+## Beta 68: Add Zcash, Kaspa, Dash and fourteen more chains
+
+- **Six non-EVM chains: Zcash, Bitcoin Gold, Decred, Kaspa, Dash, Bittensor**
+  (`core/src/registry/mod.rs` ids 30–33, 43, 45; one file each in
+  `derivation/chains/`, `fetch/chains/`, `send/chains/`)
+  - Zcash: transparent-only V5 transactions signed per ZIP-244 (personalised
+    BLAKE2b, NU5 ids), via Trezor Blockbook `zec1.trezor.io`.
+  - Bitcoin Gold: BIP143 P2PKH with SIGHASH_FORKID and fork id 79, via Blockbook
+    `btg1.trezor.io`.
+  - Decred: BLAKE-256 sighash over the split prefix/witness serialization, via
+    the dcrdata Insight API.
+  - Kaspa: Schnorr signatures over a keyed BLAKE2b sighash, transactions posted
+    as JSON to `api.kaspa.org`.
+  - Dash: legacy P2PKH, via Blockbook `dash1.trezor.io`.
+  - Bittensor: sr25519-signed `Balances.transfer_keep_alive` extrinsics over the
+    OpenTensor Finney RPC.
+  - Each has a derivation preset, address validation, watch-only import
+    addresses, a receive-address resolver kind, endpoint entries and a live
+    chain backend.
+- **Ten EVM chains: Sei, Celo, Cronos, opBNB, zkSync Era, Sonic, Berachain,
+  Unichain, Ink, X Layer** (ids 34–42 and 44; EVM chain ids 1329, 42220, 25,
+  204, 324, 146, 80094, 130, 57073, 196), each with one RPC endpoint, a
+  transaction-explorer entry, an RPC broadcast option and a live chain backend.
+- **Polkadot extrinsic call indexes come from a shared table** (new
+  `core/src/send/chains/substrate.rs` `RuntimeCallIndex`), used by Bittensor
+  too; Polkadot and Bittensor send params are typed structs
+  (`service/types.rs`).
+- **Network failures surface as `SpectraBridgeError::Network`, body-decode
+  failures as `Decode`** (`core/src/lib.rs` `From<reqwest::Error>`; before: both
+  `Failure`).
+- **Per-chain facts move onto `Chain`** (`supports_deep_utxo_discovery`,
+  `flags_evm_address_as_wrong_chain`, `as_evm` returning an `EvmChain` newtype),
+  replacing chain-name lists in `send/flow_helpers.rs` and `ffi.rs`.
+- **Built-in tokens regrouped by symbol; PEPE (Ethereum, disabled) and BONK
+  (Solana) removed** (`core/data/tokens.toml`, 93 → 91 entries).
+- **Icons for Dash and Sei** (`icons/crypto/`)
+- Tests: 15 new
+  - Address codecs for the new chains 15 (Bitcoin Gold 2, Bittensor 1, Dash 2,
+    Decred 3, Kaspa 4, Zcash 3): a Bitcoin P2PKH address accepted as BTG, Dash
+    or Zcash; garbage or a corrupted checksum accepted; a malformed P2PKH
+    script; BLAKE-256 drifting from known vectors; Kaspa bech32 or Schnorr
+    round-trips breaking.
+- Docs: `docs/FFI-BOUNDARY.md` (new): typed (`ffi.rs`) vs `chain_id`-dispatched
+  (`WalletService`) endpoints, what can and cannot cross UniFFI 0.29,
+  regenerating bindings, boundary-breaking changes, JSON conventions, Rust vs
+  app state, common errors.
+- Total: 63 .rs files changed (19 new), +5607 −143 lines; data and config files:
+  `core/data/` (3), `icons/crypto/` (2), `Cargo.lock`, `core/` (1),
+  `core/embedded/strings/base/ChainWikiEntries.json`; dependencies: added
+  blake2b_simd 1.0 (`core/Cargo.toml`); `#[test]` functions 257 → 272.
+
 ## Beta 67: Add CLI wallet commands and typed balance refresh
 
 - **CLI shell gains wallet, balance, history, send, price and portfolio

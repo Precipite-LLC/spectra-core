@@ -1,5 +1,43 @@
 # Changelog
 
+## Beta 69: Make testnets chains of their own
+
+- **Testnets become chains of their own** (`core/src/registry/mod.rs` `Chain`
+  ids 46–77, `is_testnet`, `mainnet_counterpart`, `mainnets()`, `testnets()`)
+  - 32 testnets: Bitcoin Testnet, Testnet4 and Signet; Litecoin, Bitcoin Cash,
+    Bitcoin SV, Dogecoin, Zcash, Decred, Kaspa and Dash testnets; Ethereum
+    Sepolia and Hoodi, Arbitrum, Optimism and Base Sepolia, BNB Chain Testnet,
+    Avalanche Fuji, Polygon Amoy, Hyperliquid Testnet, Ethereum Classic Mordor;
+    Tron Nile, Solana Devnet, XRP, Stellar, Sui, Aptos, TON and NEAR testnets,
+    Cardano Preprod, Polkadot Westend, Monero Stagenet.
+  - Each has its own derivation preset row (`core/data/derivation_presets.toml`,
+    `core/data/DerivationPresets.json`) and a live chain backend with its
+    mainnet's symbols (`core/src/app_core/registry_data.rs`).
+  - Derivation loses its network parameter: presets drop their `networks` list,
+    `runtime/mod.rs` its `NETWORK_*` constants, and Bitcoin-family network
+    parameters come from the chain (`bitcoin_network_params_for_chain`).
+  - `core_evm_chain_context_tag` ignores its `ethereum_network_mode` argument;
+    the chain name alone selects `ethereum_sepolia`, `polygon_amoy`, …
+    (`send/flow_helpers.rs`).
+- **Address validation has a kind per testnet**
+  (`core/src/derivation/addressing.rs`, `core/src/send/flow.rs`)
+  - Bitcoin testnets, Bitcoin Cash `bchtest:` and legacy testnet, Litecoin
+    `tltc1`/`m`/`n`/`Q`/`2`, Dogecoin `n`/`2` and Monero stagenet `5`/`7`
+    addresses validate under their own kinds; the other testnets reuse their
+    mainnet validator.
+  - `network_mode` on the request no longer selects the network for Bitcoin and
+    Dogecoin (before: `testnet`/`testnet4`/`signet` on the mainnet kind).
+  - Watch-only Bitcoin import still accepts a testnet address on the "Bitcoin"
+    row, validating it as `bitcoinTestnet` (before: testnet or signet mode).
+- **Icons added for BGB, Bitcoin Gold, Bitcoin SV, BNB, BTT, Cardano, Monero,
+  PYUSD, Solana, Stellar and XRP** (`icons/crypto/`).
+- Tests: 2 new
+  - Testnet registry 2: mainnet and testnet counts not adding up to all chains;
+    a testnet whose counterpart is not a mainnet.
+- Total: 10 .rs files changed, +1000 −241 lines; data and config files:
+  `icons/crypto/` (11), `core/data/` (2); dependencies unchanged; `#[test]`
+  functions 272 → 274.
+
 ## Beta 68: Add Zcash, Kaspa, Dash and fourteen more chains
 
 - **Six non-EVM chains: Zcash, Bitcoin Gold, Decred, Kaspa, Dash, Bittensor**

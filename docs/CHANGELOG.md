@@ -1,5 +1,29 @@
 # Changelog
 
+## Beta 70: Rebuild derivation as one file per chain
+
+- **Derivation rebuilt as one self-contained file per chain** (new
+  `core/src/derivation/engine.rs`; `derivation/chains/*.rs`;
+  `derivation/runtime/mod.rs` deleted)
+  - Each `chains/<chain>.rs` holds its own BIP-39 handling, curve walk and
+    address encoder; `engine.rs` holds the request and response types,
+    validation, the per-chain dispatch table and the UniFFI entry points
+    (`derivation_derive`, `derivation_build_material`, …).
+  - Testnets dispatch through `Chain::mainnet_counterpart()` to their mainnet's
+    file, which picks version bytes, HRP or SS58 prefix from the requested
+    chain.
+  - `bitcoin_primitives.rs` is deleted and its BIP-32, xpub and address helpers
+    live in `chains/bitcoin.rs`; `addressing.rs` → `validation.rs`, `utxo_hd.rs`
+    → `xpub_walker.rs` (old names kept as re-export aliases); `runtime/tests.rs`
+    → `derivation/tests.rs`.
+- **Icons for DAI, Ink, KCS and LINK** (`icons/crypto/`)
+- Measured: 2026-04-30, `cargo test --lib -p spectra_core` after the refactor:
+  283 passed, 0 failed.
+- Total: 32 .rs files changed (1 new, 2 deleted), +7985 −3840 lines; data and
+  config files: `icons/crypto/dai.svg`, `icons/crypto/ink.svg`,
+  `icons/crypto/kcs.svg`, `icons/crypto/link.svg`; dependencies
+  unchanged; `#[test]` functions unchanged at 274.
+
 ## Beta 69: Make testnets chains of their own
 
 - **Testnets become chains of their own** (`core/src/registry/mod.rs` `Chain`

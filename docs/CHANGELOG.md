@@ -1,5 +1,34 @@
 # Changelog
 
+## Beta 71: Consolidate module layout and drop catalog bootstrap
+
+- **Module layout consolidated; the set of exported functions is unchanged**
+  (`core/src/`)
+  - `app_core/` back to `app_core.rs`; `service/` (`mod`, `chain_client`,
+    `derivation_methods`, `helpers`, `pricing_methods`, `standalone`,
+    `state_methods`, `types`) back to `service.rs`; `registry/mod.rs` →
+    `registry.rs`.
+  - `ffi.rs` is dissolved: each `#[uniffi::export]` wrapper moves next to its
+    implementation (`fetch/history.rs`, `fetch/refresh.rs`, `send/flow.rs`,
+    `store/mod.rs`, …).
+  - `send/flow_helpers.rs` merges into `send/flow.rs`, `fetch/http_ffi.rs` into
+    `fetch/http.rs`, `fetch/balance_observer.rs` into `fetch/refresh_engine.rs`,
+    `registry/tokens.rs` and `store/app_state/token_helpers.rs` into
+    `tokens.rs`.
+  - `store/wallet_core.rs` → `send/preview_types.rs` (re-exported as
+    `wallet_core`), `store/persistence/models.rs` →
+    `store/persistence_models.rs`, `platform/formatting.rs` and
+    `platform/resources.rs` → crate root.
+- **Chain-catalog bootstrap and embedded localization deleted**
+  (`platform/catalog.rs` `core_bootstrap`, `platform/localization.rs`,
+  `platform/types.rs`): the Base/en/zh-Hans localization tables and the
+  `CoreCapabilities`/bootstrap types go with them; none was exported.
+- Tests: 0 new, 3 removed
+  - Catalog 1 and localization 2, deleted with their modules.
+- Total: 47 .rs files changed (1 new, 21 deleted), +4630 −5321 lines; data and
+  config files: `core/embedded/` (27 deleted); dependencies unchanged; `#[test]`
+  functions 274 → 271.
+
 ## Beta 70: Rebuild derivation as one file per chain
 
 - **Derivation rebuilt as one self-contained file per chain** (new

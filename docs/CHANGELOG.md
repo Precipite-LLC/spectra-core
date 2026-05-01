@@ -1,5 +1,24 @@
 # Changelog
 
+## Beta 72: Accept derivation override names as strings
+
+- **Derivation requests accept override names as strings**
+  (`core/src/derivation/engine.rs` `UniFFIDerivationRequest`): optional
+  `curve_override_name`, `derivation_algorithm_override_name`,
+  `address_algorithm_override_name`, `public_key_format_override_name` and
+  `script_type_override_name` are resolved through `presets::*_wire_value` and
+  replace the matching numeric field when set.
+- **Dogecoin-only transaction fields removed** (`core/src/fetch/transactions.rs`
+  `CoreTransactionRecord`, `core/src/store/persistence_models.rs`,
+  `core/src/send/verification.rs`)
+  - `dogecoin_confirmations`, `dogecoin_fee_priority_raw`,
+    `dogecoin_used_change_output` and `dogecoin_raw_transaction_hex` are gone
+    from the merge and persisted records.
+  - Send verification reads `confirmation_count` (before:
+    `dogecoin_confirmations`).
+- Total: 4 .rs files changed, +67 −52 lines; data and config files: none;
+  dependencies unchanged; `#[test]` functions unchanged at 271.
+
 ## Beta 71: Consolidate module layout and drop catalog bootstrap
 
 - **Module layout consolidated; the set of exported functions is unchanged**

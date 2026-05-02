@@ -1,5 +1,22 @@
 # Changelog
 
+## Beta 77: Stop writing balance refresh into wallet state
+
+- **Balance refresh no longer writes into a Rust-side wallet state**
+  (`core/src/fetch/refresh_engine.rs`, `core/src/service.rs`)
+  - Each fetched native balance becomes a one-holding `WalletSummary` built from
+    `native_coin_template` and is handed to
+    `BalanceObserver::on_balance_updated` for the app to merge (before: core
+    upserted the holding into `WalletService.wallet_state` and sent that wallet,
+    or `None` when the wallet was not loaded).
+  - `apply_native_amount_typed`, `apply_native_balance_summary` and
+    `upsert_asset_holding` are deleted.
+- **Icons for Berachain, Bittensor, Kaspa, OKB, Sonic and zkSync Era**
+  (`icons/crypto/`).
+- Total: 2 .rs files changed, +25 −65 lines; data and config files:
+  `icons/crypto/` (6); dependencies unchanged; `#[test]` functions
+  unchanged at 271.
+
 ## Beta 75: Add icons for ten chains and three tokens
 
 - **Icons added** (`icons/crypto/`): chains Base, Blast, Celo, Cronos,

@@ -1,5 +1,13 @@
 # Changelog
 
+## Beta 75: Add icons for ten chains and three tokens
+
+- **Icons added** (`icons/crypto/`): chains Base, Blast, Celo, Cronos,
+  Decred, Hyperliquid, Mantle, Polkadot, Polygon, Scroll; tokens FDUSD, PAXG,
+  Pump.fun.
+- Total: no .rs files changed; data and config files: `icons/crypto/` (13);
+  dependencies unchanged; `#[test]` functions unchanged at 271.
+
 ## Beta 74: Extend the icon set
 
 - **Icon set extended** (`icons/crypto/`)

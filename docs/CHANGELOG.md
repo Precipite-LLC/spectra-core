@@ -1,5 +1,15 @@
 # Changelog
 
+## Beta 74: Extend the icon set
+
+- **Icon set extended** (`icons/crypto/`)
+  - 24 added: chains Arbitrum, Internet
+    Computer, NEAR, Sui, TON, Tron; tokens Circle EURC and USDC, Ethena and
+    USDe, Jupiter, LEO, Paxos USDG, Ripple RLUSD, Sky and USDS, Tether USDT and
+    XAUt, TUSD, Uniswap, USDD, WLFI and USD1, Wrapped Bitcoin.
+- Total: no .rs files changed; data and config files: `icons/crypto/` (24);
+  dependencies unchanged; `#[test]` functions unchanged at 271.
+
 ## Beta 72: Accept derivation override names as strings
 
 - **Derivation requests accept override names as strings**

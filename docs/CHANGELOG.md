@@ -1,5 +1,39 @@
 # Changelog
 
+## Beta 79: Add embedded Tor client and Litecoin MWEB peg-ins
+
+- **Embedded Tor client (Arti) can route all core HTTP through a local SOCKS5
+  proxy** (new `core/src/tor.rs`; exports `tor_start`, `tor_stop`, `tor_status`,
+  `tor_activate_custom_proxy`; `core/src/fetch/http.rs` `HttpClient::set_proxy`)
+  - `tor_start(data_dir)` returns at once; a background task bootstraps Arti,
+    listens on `127.0.0.1:19050` and swaps the shared reqwest client to that
+    proxy.
+  - `tor_status` reports `Stopped`, `Bootstrapping { percent }`, `Ready` or
+    `Error { message }`; `tor_stop` tears the proxy down and goes back to direct
+    connections.
+  - `tor_activate_custom_proxy(socks5_url)` uses a user-supplied SOCKS5 proxy
+    (e.g. Orbot) without starting Arti.
+  - Each SOCKS5 connection gets its own Tor circuit (Arti's default stream
+    isolation).
+  - The shared `HttpClient` keeps its reqwest client behind a lock so it can be
+    rebuilt with or without a proxy; reqwest gains the `socks` feature.
+- **Litecoin sends to `ltcmweb1`/`tmweb1` addresses go out as MWEB peg-ins**
+  (new `core/src/send/chains/mweb.rs`; `send/chains/litecoin.rs`
+  `sign_and_broadcast_mweb_peg_in`; `derivation/chains/litecoin.rs`
+  `parse_mweb_address`, `is_mweb_address`)
+  - The Litecoin transaction carries a HogEx output (witness v8 + Pedersen
+    commitment) for the amount plus optional P2PKH change; an MWEB extension
+    block (one output, one peg-in kernel) follows the locktime.
+  - Stealth-address keys follow DKSAP with BLAKE3 domain tags from Litecoin
+    Core's libmw; commitments and Bulletproof range proofs come from
+    `grin_secp256k1zkp`.
+  - The fee is the caller's, floored at 1017 sats
+    (`MWEB_PEGIN_OVERHEAD_BYTES`, the extension block's size at 1 sat/vbyte).
+- Total: 7 .rs files changed (2 new), +803 −34 lines; data and config files:
+  `Cargo.lock`, `core/Cargo.toml`; dependencies: added arti-client 0.22,
+  blake3 1, secp256k1zkp 0.7 (package `grin_secp256k1zkp`), tokio-util 0.7,
+  tor-rtcompat 0.22 (`core/Cargo.toml`); `#[test]` functions unchanged at 271.
+
 ## Beta 78: Add alloy-rlp EVM encoding and Bitcoin coin control
 
 - **EVM transactions are RLP-encoded with `alloy-rlp` and take more send

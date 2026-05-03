@@ -1,5 +1,57 @@
 # Changelog
 
+## Beta 78: Add alloy-rlp EVM encoding and Bitcoin coin control
+
+- **EVM transactions are RLP-encoded with `alloy-rlp` and take more send
+  options** (`core/src/send/chains/evm.rs`; `core/src/send/ethereum.rs`
+  `EvmSendOverridesInput`)
+  - The hand-written RLP encoder for the EIP-1559 signing payload and signed
+    transaction is replaced by `alloy-rlp`.
+  - `gas_limit` pins the gas limit (defaults: 21 000 for plain ETH, the node
+    estimate otherwise).
+  - `calldata_hex` attaches data to a native send, or replaces the ERC-20
+    `transfer` calldata for an arbitrary contract call.
+  - `access_list_json` supplies an EIP-2930 access list (before: always empty).
+  - `sign_only` signs without broadcasting and returns the raw transaction hex
+    with an empty txid.
+  - The buffer on `eth_estimateGas` is a parameter, default 20%.
+  - `fetch_erc20_metadata` asks for decimals and symbol in one JSON-RPC batch
+    (`EvmClient::call_batch` in `core/src/fetch/chains/evm.rs`; before: two
+    requests).
+  - `encode_erc20_approve`, `encode_erc20_transfer_from`,
+    `EvmClient::fetch_erc20_allowance` and `fetch_nonce_and_fee` added, with
+    no caller.
+- **Bitcoin sends gain coin control** (`core/src/send/chains/bitcoin.rs`;
+  `CoinSelectionStrategy`, `BitcoinExtraOutput` in `core/src/staking/types.rs`)
+  - Coin selection is largest-first or smallest-first; `pinned_utxos` bypasses
+    selection.
+  - `extra_outputs` adds further recipients or an OP_RETURN payload of up to 80
+    bytes.
+  - The change dust threshold (default 546 sats) and sign-only are parameters.
+- **Hardcoded per-chain send constants become optional parameters, defaulting to
+  the old values** (`core/src/send/chains/*.rs`)
+  - Change dust threshold for Litecoin, Dogecoin, Bitcoin Cash, Bitcoin SV,
+    Bitcoin Gold, Dash (546) and Decred (6 030 atoms); Kaspa minimum fee and
+    dust threshold (1 000 sompi); Cardano TTL (7 200 slots) and minimum change
+    (1 ADA).
+  - NEAR token-transfer gas (30 TGas); Polkadot era (immortal) and tip (0);
+    Stellar network passphrase (public network); TON subwallet id (698983191),
+    message expiry (60 s) and send mode.
+  - Zcash's NU5 version-group and branch ids move into a `ZcashNetworkUpgrade`
+    value passed to the signer, with a dust-threshold parameter.
+- **Polkadot sr25519 keys can expand in schnorrkel's Uniform mode**
+  (`core/src/derivation/chains/polkadot.rs`): selected when the request's
+  `hmac_key` is `"uniform"`; the default stays Ed25519 expansion.
+- **Keccak-256 comes from `sha3`** (EVM, Tron, Sui, Aptos, Monero derivation and
+  `derivation/engine.rs`; before: `tiny-keccak`, now dropped).
+- **`service.rs` token-balance fan-out shares a `coin_token_balances!` macro**
+  and EVM chain checks go through `chain_for_evm_id`; behaviour unchanged.
+- Total: 28 .rs files changed, +1141 −638 lines; data and config files:
+  `Cargo.lock`, `core/Cargo.toml`,
+  `core/embedded/strings/base/ChainWikiEntries.json`; dependencies: added
+  alloy-rlp 0.3, removed tiny-keccak (`core/Cargo.toml`); `#[test]` functions
+  unchanged at 271.
+
 ## Beta 77: Stop writing balance refresh into wallet state
 
 - **Balance refresh no longer writes into a Rust-side wallet state**

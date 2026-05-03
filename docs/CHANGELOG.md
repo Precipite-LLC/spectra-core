@@ -1,5 +1,10 @@
 # Changelog
 
+## Beta 80: Drop unused proxy URL from Tor state
+
+- Total: 1 .rs file changed, +2 −2 lines; data and config files: none;
+  dependencies unchanged; `#[test]` functions unchanged at 271.
+
 ## Beta 79: Add embedded Tor client and Litecoin MWEB peg-ins
 
 - **Embedded Tor client (Arti) can route all core HTTP through a local SOCKS5

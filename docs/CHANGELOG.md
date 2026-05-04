@@ -1,5 +1,21 @@
 # Changelog
 
+## Beta 82: Upgrade UniFFI from 0.29 to 0.31
+
+- **UniFFI 0.29 → 0.31** (`core/Cargo.toml`, `ffi/Cargo.toml`,
+  `tools/uniffi-bindgen/Cargo.toml`)
+- **CLI chain list comes from `app_core_chain_presets`** (`cli/src/main.rs`
+  `supported_chains`): each preset's default derivation path (before:
+  `spectra_core::platform::catalog::core_bootstrap`).
+- **The `render_evm_overrides_fragment` test sets the Beta 78 fields**
+  (`core/src/send/ethereum.rs`): its `EvmSendOverridesInput` literal fills them
+  with `..Default::default()`.
+- Total: 2 .rs files changed, +10 −9 lines; data and config files:
+  `Cargo.lock`, `core/Cargo.toml`, `ffi/Cargo.toml`,
+  `tools/uniffi-bindgen/Cargo.toml`; dependencies: uniffi 0.29 → 0.31
+  (`core/Cargo.toml`, `ffi/Cargo.toml`, `tools/uniffi-bindgen/Cargo.toml`);
+  `#[test]` functions unchanged at 271.
+
 ## Beta 80: Drop unused proxy URL from Tor state
 
 - Total: 1 .rs file changed, +2 −2 lines; data and config files: none;

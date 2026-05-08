@@ -1,5 +1,16 @@
 # Changelog
 
+## Beta 90: Remove duplicate address validators
+
+- **Duplicate address validators removed from the derivation chain files**
+  (`core/src/derivation/chains/*.rs`): seventeen `validate_<chain>_address`
+  functions and the Aptos, ICP and Sui watch-only encoders
+  (`pubkey_to_aptos_address`, `pubkey_der_to_icp_address`,
+  `pubkey_to_sui_address`), copies of what `core/src/derivation/validation.rs`
+  holds.
+- Total: 17 .rs files changed, +0 −189 lines; data and config files: none;
+  dependencies unchanged; `#[test]` functions unchanged at 265.
+
 ## Beta 89: Add chain catalog and per-chain derivation exports
 
 - **Chain catalog in `core/data/chains.toml`** (new `core/src/chains.rs`,

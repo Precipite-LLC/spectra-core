@@ -1,5 +1,57 @@
 # Changelog
 
+## Beta 89: Add chain catalog and per-chain derivation exports
+
+- **Chain catalog in `core/data/chains.toml`** (new `core/src/chains.rs`,
+  `list_all_chains`, `ChainEntry`, `core_resolve_chain_id`)
+  - 78 rows: name, symbols, category, EVM flag, colour and asset name, token
+    standard, wiki text, default and alternate derivation paths, native
+    CoinGecko id and decimals.
+  - Replaces `app_chain_descriptors()` in `app_core.rs` and the
+    `ChainWikiEntries.json` alias lookup; `Chain::coin_name`, `native_decimals`
+    and `coin_gecko_id` read it.
+  - Default derivation paths come from the catalog
+    (`default_path_from_catalog`).
+- **Named per-chain derivation exports replace the request engine**
+  (`core/src/derivation/chains/*.rs`, new `derivation/types.rs`;
+  `derivation/engine.rs` and `derivation/presets.rs` deleted)
+  - `derive_bitcoin`, `derive_ethereum`, `derive_solana`, … take a seed phrase,
+    path, passphrase and `want_*` flags and return a `DerivationResult`
+    (address, public key, private key, account/branch/index);
+    `BitcoinScriptType` selects the UTXO address encoding. Each chain's file
+    holds its `derive_<chain>`, testnet and `_from_private_key` exports.
+  - Removed exports: `derivation_derive`, `derivation_derive_from_private_key`,
+    `derivation_build_material`, `derivation_build_material_from_private_key`,
+    `derivation_derive_all_addresses`, `app_core_chain_presets`,
+    `app_core_request_compilation_presets`, `core_compile_script_type`.
+  - Removed data: `DerivationPresets.json`,
+    `DerivationRequestCompilationPresets.json`, `derivation_presets.toml`.
+  - Signing in `service.rs` and the self-tests match the chain name to its
+    `derive_<chain>` function: passphrase on every chain but Monero, HMAC key on
+    Solana, Stellar and Polkadot, script type on Bitcoin and Litecoin; iteration
+    count, wordlist, salt prefix and algorithm overrides are no longer applied.
+- **`StakingService` UniFFI object** (new `core/src/staking/service.rs`): holds
+  the Solana, Cardano, Sui, Aptos, NEAR, Polkadot and ICP clients and dispatches
+  `fetch_validators`, `fetch_positions` and the per-chain transaction builders
+  to them.
+- **Setup-form validators** (new `core/src/validation.rs`):
+  `core_validate_seed_phrase_word_count` (below 12 refused, non-standard lengths
+  advised) and `core_validate_wallet_password` (empty allowed, otherwise at
+  least 4 characters and matching).
+- **`tokens.toml` regrouped by chain** (`core/data/tokens.toml`; before: by
+  symbol)
+- Tests: 0 new, 6 removed
+  - Removed: two chain-inference tests, the override-beats-inference test,
+    request parsing, NEAR ignoring the path, and the presets catalog load.
+- Docs: `docs/ARCHITECTURE.md` (new); `core/data/DERIVATION_WORKFLOW.md`
+  deleted.
+- Total: 50 .rs files changed (4 new, 2 deleted), +3300 −6566 lines; data and
+  config files: `core/data/DerivationPresets.json`,
+  `core/data/DerivationRequestCompilationPresets.json`, `core/data/chains.toml`,
+  `core/data/derivation_presets.toml`, `core/data/tokens.toml`,
+  `core/embedded/strings/base/ChainWikiEntries.json` (deleted); dependencies
+  unchanged; `#[test]` functions 271 → 265.
+
 ## Beta 82: Upgrade UniFFI from 0.29 to 0.31
 
 - **UniFFI 0.29 → 0.31** (`core/Cargo.toml`, `ffi/Cargo.toml`,

@@ -57,10 +57,6 @@ use sha2::Sha512;
 use unicode_normalization::UnicodeNormalization;
 use zeroize::Zeroizing;
 
-use crate::derivation::engine::{
-    DerivedOutput, ParsedRequest, PublicKeyFormat, OUTPUT_ADDRESS, OUTPUT_PRIVATE_KEY,
-    OUTPUT_PUBLIC_KEY,
-};
 
 type HmacSha512 = Hmac<Sha512>;
 
@@ -199,57 +195,23 @@ impl ExtendedPrivateKey {
     }
 }
 
-fn format_secp_public_key(
-    public_key: &PublicKey,
-    format: PublicKeyFormat,
-) -> Result<Vec<u8>, String> {
-    Ok(match format {
-        PublicKeyFormat::Compressed => public_key.serialize().to_vec(),
-        PublicKeyFormat::Uncompressed => public_key.serialize_uncompressed().to_vec(),
-        PublicKeyFormat::XOnly => public_key.x_only_public_key().0.serialize().to_vec(),
-        PublicKeyFormat::Raw => public_key.serialize().to_vec(),
-        PublicKeyFormat::Auto => {
-            return Err("Public key format must be explicit.".to_string());
-        }
-    })
-}
-
-fn requests_output(requested_outputs: u32, output: u32) -> bool {
-    requested_outputs & output != 0
-}
-
-/// Derive an EVM keypair + address from BIP-39 + BIP-32. Address is
-/// `0x` + EIP-55-cased last-20-bytes of `keccak256(uncompressed_pubkey[1..])`.
-/// All EVM chains (Ethereum, EthClassic, Arbitrum, Optimism, Avalanche,
-/// Hyperliquid, Sepolia, Hoodi, Mordor, Fuji, …) dispatch here — they all
-/// produce the same address from the same seed/path.
-pub(crate) fn derive(request: ParsedRequest) -> Result<DerivedOutput, String> {
+pub(crate) fn derive_from_seed_phrase(
+    seed_phrase: &str,
+    derivation_path: &str,
+    passphrase: Option<&str>,
+    want_address: bool,
+    want_public_key: bool,
+    want_private_key: bool,
+) -> Result<(Option<String>, Option<String>, Option<String>), String> {
     let secp = Secp256k1::new();
-    let derivation_path = request
-        .derivation_path
-        .clone()
-        .ok_or("Derivation path is required.")?;
-    let seed = derive_bip39_seed(
-        &request.seed_phrase,
-        &request.passphrase,
-        request.iteration_count,
-        request.mnemonic_wordlist.as_deref(),
-        request.salt_prefix.as_deref(),
-    )?;
-
-    let key_bytes = request
-        .hmac_key
-        .as_deref()
-        .filter(|v| !v.is_empty())
-        .map(|v| v.as_bytes())
-        .unwrap_or(b"Bitcoin seed");
-    let master = ExtendedPrivateKey::master_from_seed(key_bytes, seed.as_ref())?;
-    let path = parse_bip32_path(&derivation_path)?;
+    let seed = derive_bip39_seed(seed_phrase, passphrase.unwrap_or(""), 0, None, None)?;
+    let master = ExtendedPrivateKey::master_from_seed(b"Bitcoin seed", seed.as_ref())?;
+    let path = parse_bip32_path(derivation_path)?;
     let xpriv = master.derive_path(&secp, &path)?;
     let public_key = PublicKey::from_secret_key(&secp, &xpriv.private_key);
     let private_bytes = xpriv.private_key.secret_bytes();
 
-    let address = if requests_output(request.requested_outputs, OUTPUT_ADDRESS) {
+    let address = if want_address {
         let uncompressed = public_key.serialize_uncompressed();
         let hash = keccak256(&uncompressed[1..]);
         Some(eip55_checksum(&hash[12..]))
@@ -257,20 +219,346 @@ pub(crate) fn derive(request: ParsedRequest) -> Result<DerivedOutput, String> {
         None
     };
 
-    Ok(DerivedOutput {
+    Ok((
         address,
-        public_key_hex: if requests_output(request.requested_outputs, OUTPUT_PUBLIC_KEY) {
-            Some(hex::encode(format_secp_public_key(
-                &public_key,
-                request.public_key_format,
-            )?))
-        } else {
-            None
-        },
-        private_key_hex: if requests_output(request.requested_outputs, OUTPUT_PRIVATE_KEY) {
-            Some(hex::encode(private_bytes))
-        } else {
-            None
-        },
+        want_public_key.then(|| hex::encode(public_key.serialize())),
+        want_private_key.then(|| hex::encode(private_bytes)),
+    ))
+}
+
+pub(crate) fn derive_from_private_key_bytes(
+    key_bytes: &[u8; 32],
+    want_address: bool,
+    want_public_key: bool,
+) -> Result<(Option<String>, Option<String>), String> {
+    let secp = Secp256k1::new();
+    let secret_key = SecretKey::from_slice(key_bytes)
+        .map_err(|e| format!("invalid private key: {e}"))?;
+    let public_key = PublicKey::from_secret_key(&secp, &secret_key);
+
+    let address = if want_address {
+        let uncompressed = public_key.serialize_uncompressed();
+        let hash = keccak256(&uncompressed[1..]);
+        Some(eip55_checksum(&hash[12..]))
+    } else {
+        None
+    };
+
+    Ok((
+        address,
+        want_public_key.then(|| hex::encode(public_key.serialize())),
+    ))
+}
+
+// ── UniFFI exports ────────────────────────────────────────────────────────
+
+use crate::derivation::types::{DerivationResult, parse_path_metadata};
+use crate::SpectraBridgeError;
+
+fn evm_internal(
+    seed_phrase: String, derivation_path: String, passphrase: Option<String>,
+    want_address: bool, want_public_key: bool, want_private_key: bool,
+) -> Result<DerivationResult, SpectraBridgeError> {
+    let (account, branch, index) = parse_path_metadata(&derivation_path);
+    let (address, public_key_hex, private_key_hex) = derive_from_seed_phrase(
+        &seed_phrase, &derivation_path, passphrase.as_deref(),
+        want_address, want_public_key, want_private_key,
+    )?;
+    Ok(DerivationResult { address, public_key_hex, private_key_hex, account, branch, index })
+}
+
+fn decode_privkey_hex(hex_str: &str) -> Result<[u8; 32], SpectraBridgeError> {
+    let trimmed = hex_str.trim();
+    if trimmed.len() != 64 {
+        return Err(SpectraBridgeError::InvalidInput {
+            message: "Private key hex must be exactly 64 characters.".into(),
+        });
+    }
+    let bytes = hex::decode(trimmed)?;
+    let mut out = [0u8; 32];
+    out.copy_from_slice(&bytes);
+    Ok(out)
+}
+
+#[uniffi::export]
+pub fn derive_ethereum(
+    seed_phrase: String, derivation_path: String, passphrase: Option<String>,
+    want_address: bool, want_public_key: bool, want_private_key: bool,
+) -> Result<DerivationResult, SpectraBridgeError> {
+    evm_internal(seed_phrase, derivation_path, passphrase, want_address, want_public_key, want_private_key)
+}
+
+#[uniffi::export]
+pub fn derive_ethereum_classic(
+    seed_phrase: String, derivation_path: String, passphrase: Option<String>,
+    want_address: bool, want_public_key: bool, want_private_key: bool,
+) -> Result<DerivationResult, SpectraBridgeError> {
+    evm_internal(seed_phrase, derivation_path, passphrase, want_address, want_public_key, want_private_key)
+}
+
+#[uniffi::export]
+pub fn derive_arbitrum(
+    seed_phrase: String, derivation_path: String, passphrase: Option<String>,
+    want_address: bool, want_public_key: bool, want_private_key: bool,
+) -> Result<DerivationResult, SpectraBridgeError> {
+    evm_internal(seed_phrase, derivation_path, passphrase, want_address, want_public_key, want_private_key)
+}
+
+#[uniffi::export]
+pub fn derive_optimism(
+    seed_phrase: String, derivation_path: String, passphrase: Option<String>,
+    want_address: bool, want_public_key: bool, want_private_key: bool,
+) -> Result<DerivationResult, SpectraBridgeError> {
+    evm_internal(seed_phrase, derivation_path, passphrase, want_address, want_public_key, want_private_key)
+}
+
+#[uniffi::export]
+pub fn derive_avalanche(
+    seed_phrase: String, derivation_path: String, passphrase: Option<String>,
+    want_address: bool, want_public_key: bool, want_private_key: bool,
+) -> Result<DerivationResult, SpectraBridgeError> {
+    evm_internal(seed_phrase, derivation_path, passphrase, want_address, want_public_key, want_private_key)
+}
+
+#[uniffi::export]
+pub fn derive_base(
+    seed_phrase: String, derivation_path: String, passphrase: Option<String>,
+    want_address: bool, want_public_key: bool, want_private_key: bool,
+) -> Result<DerivationResult, SpectraBridgeError> {
+    evm_internal(seed_phrase, derivation_path, passphrase, want_address, want_public_key, want_private_key)
+}
+
+#[uniffi::export]
+pub fn derive_bnb(
+    seed_phrase: String, derivation_path: String, passphrase: Option<String>,
+    want_address: bool, want_public_key: bool, want_private_key: bool,
+) -> Result<DerivationResult, SpectraBridgeError> {
+    evm_internal(seed_phrase, derivation_path, passphrase, want_address, want_public_key, want_private_key)
+}
+
+#[uniffi::export]
+pub fn derive_polygon(
+    seed_phrase: String, derivation_path: String, passphrase: Option<String>,
+    want_address: bool, want_public_key: bool, want_private_key: bool,
+) -> Result<DerivationResult, SpectraBridgeError> {
+    evm_internal(seed_phrase, derivation_path, passphrase, want_address, want_public_key, want_private_key)
+}
+
+#[uniffi::export]
+pub fn derive_hyperliquid(
+    seed_phrase: String, derivation_path: String, passphrase: Option<String>,
+    want_address: bool, want_public_key: bool, want_private_key: bool,
+) -> Result<DerivationResult, SpectraBridgeError> {
+    evm_internal(seed_phrase, derivation_path, passphrase, want_address, want_public_key, want_private_key)
+}
+
+#[uniffi::export]
+pub fn derive_linea(
+    seed_phrase: String, derivation_path: String, passphrase: Option<String>,
+    want_address: bool, want_public_key: bool, want_private_key: bool,
+) -> Result<DerivationResult, SpectraBridgeError> {
+    evm_internal(seed_phrase, derivation_path, passphrase, want_address, want_public_key, want_private_key)
+}
+
+#[uniffi::export]
+pub fn derive_scroll(
+    seed_phrase: String, derivation_path: String, passphrase: Option<String>,
+    want_address: bool, want_public_key: bool, want_private_key: bool,
+) -> Result<DerivationResult, SpectraBridgeError> {
+    evm_internal(seed_phrase, derivation_path, passphrase, want_address, want_public_key, want_private_key)
+}
+
+#[uniffi::export]
+pub fn derive_blast(
+    seed_phrase: String, derivation_path: String, passphrase: Option<String>,
+    want_address: bool, want_public_key: bool, want_private_key: bool,
+) -> Result<DerivationResult, SpectraBridgeError> {
+    evm_internal(seed_phrase, derivation_path, passphrase, want_address, want_public_key, want_private_key)
+}
+
+#[uniffi::export]
+pub fn derive_mantle(
+    seed_phrase: String, derivation_path: String, passphrase: Option<String>,
+    want_address: bool, want_public_key: bool, want_private_key: bool,
+) -> Result<DerivationResult, SpectraBridgeError> {
+    evm_internal(seed_phrase, derivation_path, passphrase, want_address, want_public_key, want_private_key)
+}
+
+#[uniffi::export]
+pub fn derive_sei(
+    seed_phrase: String, derivation_path: String, passphrase: Option<String>,
+    want_address: bool, want_public_key: bool, want_private_key: bool,
+) -> Result<DerivationResult, SpectraBridgeError> {
+    evm_internal(seed_phrase, derivation_path, passphrase, want_address, want_public_key, want_private_key)
+}
+
+#[uniffi::export]
+pub fn derive_celo(
+    seed_phrase: String, derivation_path: String, passphrase: Option<String>,
+    want_address: bool, want_public_key: bool, want_private_key: bool,
+) -> Result<DerivationResult, SpectraBridgeError> {
+    evm_internal(seed_phrase, derivation_path, passphrase, want_address, want_public_key, want_private_key)
+}
+
+#[uniffi::export]
+pub fn derive_cronos(
+    seed_phrase: String, derivation_path: String, passphrase: Option<String>,
+    want_address: bool, want_public_key: bool, want_private_key: bool,
+) -> Result<DerivationResult, SpectraBridgeError> {
+    evm_internal(seed_phrase, derivation_path, passphrase, want_address, want_public_key, want_private_key)
+}
+
+#[uniffi::export]
+pub fn derive_op_bnb(
+    seed_phrase: String, derivation_path: String, passphrase: Option<String>,
+    want_address: bool, want_public_key: bool, want_private_key: bool,
+) -> Result<DerivationResult, SpectraBridgeError> {
+    evm_internal(seed_phrase, derivation_path, passphrase, want_address, want_public_key, want_private_key)
+}
+
+#[uniffi::export]
+pub fn derive_zksync_era(
+    seed_phrase: String, derivation_path: String, passphrase: Option<String>,
+    want_address: bool, want_public_key: bool, want_private_key: bool,
+) -> Result<DerivationResult, SpectraBridgeError> {
+    evm_internal(seed_phrase, derivation_path, passphrase, want_address, want_public_key, want_private_key)
+}
+
+#[uniffi::export]
+pub fn derive_sonic(
+    seed_phrase: String, derivation_path: String, passphrase: Option<String>,
+    want_address: bool, want_public_key: bool, want_private_key: bool,
+) -> Result<DerivationResult, SpectraBridgeError> {
+    evm_internal(seed_phrase, derivation_path, passphrase, want_address, want_public_key, want_private_key)
+}
+
+#[uniffi::export]
+pub fn derive_berachain(
+    seed_phrase: String, derivation_path: String, passphrase: Option<String>,
+    want_address: bool, want_public_key: bool, want_private_key: bool,
+) -> Result<DerivationResult, SpectraBridgeError> {
+    evm_internal(seed_phrase, derivation_path, passphrase, want_address, want_public_key, want_private_key)
+}
+
+#[uniffi::export]
+pub fn derive_unichain(
+    seed_phrase: String, derivation_path: String, passphrase: Option<String>,
+    want_address: bool, want_public_key: bool, want_private_key: bool,
+) -> Result<DerivationResult, SpectraBridgeError> {
+    evm_internal(seed_phrase, derivation_path, passphrase, want_address, want_public_key, want_private_key)
+}
+
+#[uniffi::export]
+pub fn derive_ink(
+    seed_phrase: String, derivation_path: String, passphrase: Option<String>,
+    want_address: bool, want_public_key: bool, want_private_key: bool,
+) -> Result<DerivationResult, SpectraBridgeError> {
+    evm_internal(seed_phrase, derivation_path, passphrase, want_address, want_public_key, want_private_key)
+}
+
+#[uniffi::export]
+pub fn derive_x_layer(
+    seed_phrase: String, derivation_path: String, passphrase: Option<String>,
+    want_address: bool, want_public_key: bool, want_private_key: bool,
+) -> Result<DerivationResult, SpectraBridgeError> {
+    evm_internal(seed_phrase, derivation_path, passphrase, want_address, want_public_key, want_private_key)
+}
+
+#[uniffi::export]
+pub fn derive_ethereum_sepolia(
+    seed_phrase: String, derivation_path: String, passphrase: Option<String>,
+    want_address: bool, want_public_key: bool, want_private_key: bool,
+) -> Result<DerivationResult, SpectraBridgeError> {
+    evm_internal(seed_phrase, derivation_path, passphrase, want_address, want_public_key, want_private_key)
+}
+
+#[uniffi::export]
+pub fn derive_ethereum_hoodi(
+    seed_phrase: String, derivation_path: String, passphrase: Option<String>,
+    want_address: bool, want_public_key: bool, want_private_key: bool,
+) -> Result<DerivationResult, SpectraBridgeError> {
+    evm_internal(seed_phrase, derivation_path, passphrase, want_address, want_public_key, want_private_key)
+}
+
+#[uniffi::export]
+pub fn derive_ethereum_classic_mordor(
+    seed_phrase: String, derivation_path: String, passphrase: Option<String>,
+    want_address: bool, want_public_key: bool, want_private_key: bool,
+) -> Result<DerivationResult, SpectraBridgeError> {
+    evm_internal(seed_phrase, derivation_path, passphrase, want_address, want_public_key, want_private_key)
+}
+
+#[uniffi::export]
+pub fn derive_arbitrum_sepolia(
+    seed_phrase: String, derivation_path: String, passphrase: Option<String>,
+    want_address: bool, want_public_key: bool, want_private_key: bool,
+) -> Result<DerivationResult, SpectraBridgeError> {
+    evm_internal(seed_phrase, derivation_path, passphrase, want_address, want_public_key, want_private_key)
+}
+
+#[uniffi::export]
+pub fn derive_optimism_sepolia(
+    seed_phrase: String, derivation_path: String, passphrase: Option<String>,
+    want_address: bool, want_public_key: bool, want_private_key: bool,
+) -> Result<DerivationResult, SpectraBridgeError> {
+    evm_internal(seed_phrase, derivation_path, passphrase, want_address, want_public_key, want_private_key)
+}
+
+#[uniffi::export]
+pub fn derive_base_sepolia(
+    seed_phrase: String, derivation_path: String, passphrase: Option<String>,
+    want_address: bool, want_public_key: bool, want_private_key: bool,
+) -> Result<DerivationResult, SpectraBridgeError> {
+    evm_internal(seed_phrase, derivation_path, passphrase, want_address, want_public_key, want_private_key)
+}
+
+#[uniffi::export]
+pub fn derive_bnb_testnet(
+    seed_phrase: String, derivation_path: String, passphrase: Option<String>,
+    want_address: bool, want_public_key: bool, want_private_key: bool,
+) -> Result<DerivationResult, SpectraBridgeError> {
+    evm_internal(seed_phrase, derivation_path, passphrase, want_address, want_public_key, want_private_key)
+}
+
+#[uniffi::export]
+pub fn derive_avalanche_fuji(
+    seed_phrase: String, derivation_path: String, passphrase: Option<String>,
+    want_address: bool, want_public_key: bool, want_private_key: bool,
+) -> Result<DerivationResult, SpectraBridgeError> {
+    evm_internal(seed_phrase, derivation_path, passphrase, want_address, want_public_key, want_private_key)
+}
+
+#[uniffi::export]
+pub fn derive_polygon_amoy(
+    seed_phrase: String, derivation_path: String, passphrase: Option<String>,
+    want_address: bool, want_public_key: bool, want_private_key: bool,
+) -> Result<DerivationResult, SpectraBridgeError> {
+    evm_internal(seed_phrase, derivation_path, passphrase, want_address, want_public_key, want_private_key)
+}
+
+#[uniffi::export]
+pub fn derive_hyperliquid_testnet(
+    seed_phrase: String, derivation_path: String, passphrase: Option<String>,
+    want_address: bool, want_public_key: bool, want_private_key: bool,
+) -> Result<DerivationResult, SpectraBridgeError> {
+    evm_internal(seed_phrase, derivation_path, passphrase, want_address, want_public_key, want_private_key)
+}
+
+#[uniffi::export]
+pub fn derive_evm_from_private_key(
+    private_key_hex: String,
+    want_address: bool,
+    want_public_key: bool,
+) -> Result<DerivationResult, SpectraBridgeError> {
+    let key_bytes = decode_privkey_hex(&private_key_hex)?;
+    let (address, public_key_hex) =
+        derive_from_private_key_bytes(&key_bytes, want_address, want_public_key)?;
+    Ok(DerivationResult {
+        address,
+        public_key_hex,
+        private_key_hex: None,
+        account: 0,
+        branch: 0,
+        index: 0,
     })
 }

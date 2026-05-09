@@ -1,5 +1,33 @@
 # Changelog
 
+## Beta 92: Fetch staking validators for seven chains
+
+- **Staking validators are fetched for all seven chains**
+  (`core/src/staking/chains/*.rs`, `core/src/staking/service.rs`)
+  - `fetch_validators` queries each chain's endpoints (Solana `getVoteAccounts`,
+    Sui `suix_getLatestSuiSystemState`, …) and returns an empty list without
+    endpoints or on failure (before: `NotYetImplemented`).
+  - Action builders return `StakingActionPreview`s with fixed fee estimates,
+    unbonding periods and notes; `fetch_positions` returns an empty list.
+  - ICP gains `icp_build_claim_maturity_tx`; the Cardano client takes the
+    configured API key; an unknown chain returns `NotYetImplemented`.
+- **The diagnostics bundle is a core record** (`DiagnosticsBundlePayload`,
+  `DiagnosticsEnvironmentMetadata`, `diagnostics_bundle_to_json`,
+  `diagnostics_bundle_from_json` in `core/src/diagnostics/`).
+- **Logging through `tracing`** (`core/src/service.rs`,
+  `core/src/fetch/refresh_engine.rs`): `WalletService` installs a
+  `tracing-subscriber` once, at `debug` in debug builds and `info` in release
+  unless `RUST_LOG` is set; `eprintln!` logs replaced.
+- **Token `category` became `tags`** (`core/data/tokens.toml`,
+  `core/src/tokens.rs`): `"stablecoin"` and `"meme"` → one-element lists,
+  `"custom"` → `[]`.
+- **The `history_store` tests use string chain ids**
+  (`core/src/fetch/history_store.rs`).
+- Total: 14 .rs files changed, +1030 −164 lines; data and config files:
+  `Cargo.lock`, `core/Cargo.toml`, `core/data/tokens.toml`; dependencies:
+  added tracing 0.1, tracing-subscriber 0.3 (`core/Cargo.toml`); `#[test]`
+  functions unchanged at 266.
+
 ## Beta 91: Identify chains by string id
 
 - **Chains are identified by a string id** (`Chain::str_id`, `from_str_id`,

@@ -1,5 +1,18 @@
 # Changelog
 
+## Beta 93: Add funds-finder address candidates
+
+- **Funds-finder candidates** (new `core/src/derivation/funds_finder.rs`,
+  `core_generate_funds_finder_candidates`): derives addresses for 14 chains over
+  standard and legacy paths and several accounts — Bitcoin's four script types ×
+  accounts 0–2, Ethereum accounts and indexes 0–2 plus three truncated legacy
+  paths, Solana standard and legacy — and returns chain id, path, label and
+  address; no network, and a failed candidate is skipped.
+- **Unused tuple-returning `derive_from_seed_phrase` helpers removed** from
+  the seven P2PKH chain files (`core/src/derivation/chains/`).
+- Total: 12 .rs files changed (1 new), +309 −181 lines; data and config files:
+  none; dependencies unchanged; `#[test]` functions unchanged at 266.
+
 ## Beta 92: Fetch staking validators for seven chains
 
 - **Staking validators are fetched for all seven chains**

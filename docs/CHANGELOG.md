@@ -1,5 +1,21 @@
 # Changelog
 
+## Beta 94: Derive Monero from 25-word Electrum seeds
+
+- **Monero derives from 25-word Electrum seeds** (`decode_monero_electrum_seed`
+  in `core/src/derivation/chains/monero.rs`): 25 words decode through the
+  1,626-word English list with the CRC-32 checksum word and no PBKDF2; other
+  lengths stay BIP-39.
+- **Monero's `private_key_hex` is spend ‖ view** (64 bytes; before: the spend
+  key only).
+- **`bip39_wordlist(language)` export** (`core/src/service.rs`): a BIP-39 word
+  list, newline-separated, English for unknown codes.
+- Tests: 3 new
+  - Monero Electrum 3: a known vector decoding wrong; a bad checksum word
+    accepted; a 12-word BIP-39 phrase parsed as Electrum.
+- Total: 3 .rs files changed, +361 −20 lines; data and config files: none;
+  dependencies unchanged; `#[test]` functions 266 → 269.
+
 ## Beta 93: Add funds-finder address candidates
 
 - **Funds-finder candidates** (new `core/src/derivation/funds_finder.rs`,

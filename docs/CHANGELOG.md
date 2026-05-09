@@ -1,5 +1,31 @@
 # Changelog
 
+## Beta 91: Identify chains by string id
+
+- **Chains are identified by a string id** (`Chain::str_id`, `from_str_id`,
+  `endpoint_str_id` in `core/src/registry.rs`; exports
+  `core_chain_str_id_for_name`, `core_endpoint_str_id`)
+  - The `Chain` enum loses its `u32` discriminants; `id()` and `from_id`
+    removed.
+  - Endpoint ids are `"<id>"`, `"<id>:secondary"` and `"<id>:explorer"` (before:
+    `id`, `id + 100`, `id + 200`).
+  - `WalletService` methods, the history pagination store and `list_tokens` take
+    string chain ids; `list_tokens("")` returns every token.
+- **`chain_id` and `short_label` removed from the catalog**
+  (`core/data/chains.toml`, `core/data/tokens.toml`, `core/src/chains.rs`)
+  - `symbol` takes the former short label (Base `BASE`, Linea `LINEA`, opBNB
+    `opBNB`, …); `gas_token_symbol` is unchanged.
+  - `chain_by_id` → `chain_by_str_id`; ids `opBNB` → `opbnb` and
+    `bitcoin-testnet4` → `bitcoin-testnet-4`.
+- **The CLI resolves every registry chain by name** (before: ids 0–29 only).
+- **Doc comments on the derivation chain files**
+  (`core/src/derivation/chains/*.rs`)
+- Tests: 1 new
+  - Registry 1: the chain count drifting from 78.
+- Total: 37 .rs files changed, +902 −658 lines; data and config files:
+  `core/data/chains.toml`, `core/data/tokens.toml`; dependencies unchanged;
+  `#[test]` functions 265 → 266.
+
 ## Beta 90: Remove duplicate address validators
 
 - **Duplicate address validators removed from the derivation chain files**

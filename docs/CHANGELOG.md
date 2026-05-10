@@ -1,5 +1,20 @@
 # Changelog
 
+## Beta 95: Read Cardano from Koios and Dogecoin from BlockCypher
+
+- **Cardano reads from Koios** (`core/src/fetch/chains/cardano.rs`): balance,
+  unspent UTXOs, history and tip through `/address_info`, `/address_utxos`,
+  `/address_txs` and `/tip`, without an API key (before: Blockfrost with a
+  `project_id` header).
+- **Dogecoin reads from BlockCypher** (`core/src/fetch/chains/dogecoin.rs`):
+  `/addrs/{address}/balance`, `/addrs/{address}?unspentOnly=true` and
+  `/txs/{txid}` (before: a Blockbook v2 API).
+- **A refresh triggered mid-cycle re-runs the cycle** (`pending_trigger` in
+  `core/src/fetch/refresh_engine.rs`; before: the trigger was dropped and
+  entries added during a cycle waited for the timer).
+- Total: 3 .rs files changed, +279 −232 lines; data and config files: none;
+  dependencies unchanged; `#[test]` functions unchanged at 269.
+
 ## Beta 94: Derive Monero from 25-word Electrum seeds
 
 - **Monero derives from 25-word Electrum seeds** (`decode_monero_electrum_seed`

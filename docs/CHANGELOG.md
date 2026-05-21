@@ -1,5 +1,27 @@
 # Changelog
 
+## Beta 96: Convert send amounts through exact decimal strings
+
+- **Send amounts reach raw units through the typed decimal string**
+  (`core/src/send/mod.rs`, `core/src/send/preview_decode.rs`,
+  `core/src/send/payload.rs`, `core/src/service.rs`)
+  - `SendSubmitPreflightPlan.amount_str` carries the trimmed input, and
+    `SendExecutionRequest.amount_str` is converted with
+    `decimal_str_to_raw_units` (string arithmetic, extra places truncated);
+    without it the f64 path remains.
+  - The NEAR, Polkadot, Bittensor and token-transfer payload builders take
+    raw-unit strings instead of f64 amounts.
+- **EVM history uses an explorer only where one is configured**
+  (`Chain::evm_explorer_api_base`): Ethereum Classic, Hyperliquid and their
+  testnets return "does not support Etherscan history" (before: every EVM chain
+  was queried at `api.etherscan.io`); `EvmChainConfig` deleted.
+- **`service.rs` fetch helpers became free functions** (the `ChainClient` enum
+  is deleted).
+- Tests: 1 new
+  - Decimal conversion 1: f64 rounding in raw-unit amounts.
+- Total: 6 .rs files changed, +367 −431 lines; data and config files: none;
+  dependencies unchanged; `#[test]` functions 269 → 270.
+
 ## Beta 95: Read Cardano from Koios and Dogecoin from BlockCypher
 
 - **Cardano reads from Koios** (`core/src/fetch/chains/cardano.rs`): balance,

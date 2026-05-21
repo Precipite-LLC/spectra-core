@@ -1,5 +1,27 @@
 # Changelog
 
+## Beta 97: Run rustfmt and share derivation primitives
+
+- **`rustfmt` over core and the CLI**: most of the 127 files change formatting
+  only (the Monero word list becomes one word per line).
+- **Shared derivation primitives and one dispatch** (new
+  `core/src/derivation/primitives.rs`, `core/src/derivation/dispatch.rs`)
+  - BIP-39 language resolution and seed, BIP-32 path parsing, substrate sr25519
+    material and SS58 encode/decode moved out of the per-chain files.
+  - `derive_for_chain_name` maps a chain name to its `derive_<chain>` function;
+    signing in `service.rs` and the CLI call it.
+- **UTXO-family address validation checks checksums**
+  (`core/src/derivation/validation.rs`)
+  - Legacy addresses must decode as base58check with an allowed version byte,
+    SegWit addresses with an allowed HRP, and Bitcoin Cash CashAddr must pass
+    its polymod (before: prefix checks).
+  - Litecoin MWEB addresses validate through `parse_mweb_address`.
+- Tests: 2 new
+  - Address validation 2: an address with a mutated checksum accepted; a UTXO
+    address judged by prefix instead of its decoded network.
+- Total: 127 .rs files changed (2 new), +10651 −5070 lines; data and config
+  files: none; dependencies unchanged; `#[test]` functions 270 → 272.
+
 ## Beta 96: Convert send amounts through exact decimal strings
 
 - **Send amounts reach raw units through the typed decimal string**

@@ -1,5 +1,25 @@
 # Changelog
 
+## Beta 98: Sign nested SegWit sends as nested SegWit
+
+- **Nested SegWit sends are signed as nested SegWit** (`sign_p2sh_p2wpkh` in
+  `core/src/send/chains/bitcoin.rs`): a P2SH `from` address is checked against
+  the key and spent with a redeem script and witness (before: signed through the
+  P2PKH path).
+- **A UTXO with a malformed txid is an error**
+  (`core/src/send/chains/bitcoin.rs`; before: replaced by an all-zero txid).
+- **Send parameter records moved to `core/src/service_send_params.rs`** (new):
+  the typed per-chain send params out of `service.rs`.
+- **EVM derivation exports come from a macro** (`evm_deriver!` in
+  `core/src/derivation/chains/evm.rs`): the same 33 `derive_<chain>` exports and
+  signatures.
+- Docs: `ARCHITECTURE.md` `service.rs` and `service_send_params.rs` entries,
+  vertical-slicing and FFI principles; `FFI-BOUNDARY.md` UniFFI 0.29 → 0.31,
+  exports live in their owning module (no `core/src/ffi.rs`), string chain ids,
+  typed send params.
+- Total: 5 .rs files changed (1 new), +1006 −1185 lines; data and config
+  files: none; dependencies unchanged; `#[test]` functions unchanged at 272.
+
 ## Beta 97: Run rustfmt and share derivation primitives
 
 - **`rustfmt` over core and the CLI**: most of the 127 files change formatting

@@ -1,5 +1,18 @@
 # Changelog
 
+## Beta 99: Reformat catalog files and add descriptions
+
+- **Catalog files reformatted, with descriptions** (`core/data/chains.toml`,
+  `core/data/tokens.toml`, `core/src/chains.rs`, `core/src/tokens.rs`)
+  - Single-space `key = value`; the header says rows follow `Chain::all()` and
+    the string `id` is the key.
+  - `color_name` renamed `color` on chains and tokens.
+  - A one-line `comment` on every chain and token.
+  - `slip44_coin_type` and `notable_details` removed from chains.
+- Total: 3 .rs files changed, +31 −32 lines; data and config files:
+  `core/data/chains.toml`, `core/data/tokens.toml`; dependencies unchanged;
+  `#[test]` functions unchanged at 272.
+
 ## Beta 98: Sign nested SegWit sends as nested SegWit
 
 - **Nested SegWit sends are signed as nested SegWit** (`sign_p2sh_p2wpkh` in

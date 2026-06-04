@@ -1,5 +1,27 @@
 # Changelog
 
+## Beta 100: List tagged derivation paths per chain
+
+- **Each chain lists its derivation paths with tags** (`core/data/chains.toml`;
+  `ChainDerivationPathEntry` in `core/src/chains.rs`)
+  - `derivation_path` is a list of `{ tag, path, is_default, note }` with
+    `{account}` templates; `alt_derivation_path` removed.
+  - Bitcoin lists native SegWit (default), legacy, nested SegWit, Taproot and
+    two Electrum paths; Litecoin, Bitcoin Cash, Solana, XRP Ledger, Tron and
+    Cardano list legacy alternatives; Monero's list is empty.
+  - Cardano's catalog default is `m/1852'/1815'/{account}'/0/0` (before:
+    `m/44'/1815'/0'/0/0`).
+- **Default paths and path flavours come from the catalog**
+  (`core/src/app_core.rs`)
+  - The per-account path set reads `default_path_from_catalog_for_account` for
+    every chain (before: a hand-written builder); Bitcoin SV follows the account
+    (before: always account 0).
+  - `resolved_flavor` returns the tag of the catalog entry the path matches
+    (before: a hand-written match).
+- Total: 4 .rs files changed, +131 −105 lines; data and config files:
+  `core/data/chains.toml`; dependencies unchanged; `#[test]` functions
+  unchanged at 272.
+
 ## Beta 99: Reformat catalog files and add descriptions
 
 - **Catalog files reformatted, with descriptions** (`core/data/chains.toml`,

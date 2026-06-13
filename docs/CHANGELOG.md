@@ -1,5 +1,14 @@
 # Changelog
 
+## Beta 101: Offer every catalog derivation path in CLI
+
+- **`make help` is the default target** (`Makefile`).
+- **The CLI offers every catalog derivation path** (`cli/src/main.rs`): each
+  tagged entry, with `{account}` set to 0, is a choice (before: default and
+  alternate).
+- Total: 1 .rs file changed, +21 −17 lines; data and config files: `Makefile`;
+  dependencies unchanged; `#[test]` functions unchanged at 272.
+
 ## Beta 100: List tagged derivation paths per chain
 
 - **Each chain lists its derivation paths with tags** (`core/data/chains.toml`;

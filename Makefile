@@ -1,13 +1,21 @@
-.PHONY: test check clean
+SHELL := /bin/bash
 
-# Run Rust unit tests (no mobile toolchain required)
-test:
-	cargo test -p spectra_core
+.DEFAULT_GOAL := help
 
-# Type-check without codegen
+.PHONY: help check test clean
+
+help:
+	@printf "Spectra build targets\n"
+	@printf "\n"
+	@printf "  make check                 Cargo check the full Rust workspace\n"
+	@printf "  make test                  Run spectra_core Rust tests\n"
+	@printf "  make clean                 Remove Rust artifacts\n"
+
 check:
 	cargo check --workspace
 
-# Remove all build artifacts
+test:
+	cargo test -p spectra_core
+
 clean:
 	cargo clean

@@ -1,5 +1,24 @@
 # Changelog
 
+## Beta 102: Move send execution out and zeroize secrets
+
+- **Send execution moved to its own module and scrubs secrets** (new
+  `core/src/service/send_execution.rs`; `core/src/send/mod.rs`,
+  `core/src/store/wallet_domain.rs`)
+  - `execute_send` moved out of `service.rs`.
+  - After `execute_send`, the request's seed phrase, private key, passphrase,
+    HMAC key and salt prefix are zeroized
+    (`SendExecutionRequest::zeroize_sensitive_fields`).
+  - `SendExecutionResult.result_json` renamed `rebroadcast_payload` and
+    documented as opaque.
+- Tests: 1 new
+  - Send request 1: a secret field left intact after scrubbing.
+- Docs: `ARCHITECTURE.md` workspace layout (core holds the UniFFI exports;
+  `ffi/` is a re-export shim); `FFI-BOUNDARY.md` "Send-result payloads" and
+  "Secret material" (new).
+- Total: 4 .rs files changed (1 new), +493 −403 lines; data and config files:
+  none; dependencies unchanged; `#[test]` functions 272 → 273.
+
 ## Beta 101: Offer every catalog derivation path in CLI
 
 - **`make help` is the default target** (`Makefile`).

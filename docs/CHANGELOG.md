@@ -1,5 +1,68 @@
 # Changelog
 
+## Beta 104: Move per-chain facts onto the registry
+
+- **Per-chain facts on `registry::Chain`** (`address_slot`,
+  `address_validation_kind`, `supports_watch_only_import`; exports
+  `core_address_slot`, `core_supports_watch_only_import`)
+  - Send-address validation reads `Chain::address_validation_kind` (before:
+    `send/flow.rs`'s `chain_kind` omitted 22 mainnets, so
+    `is_valid_send_address` rejected every address on Base, Polygon, Zcash,
+    Kaspa, Dash, Bittensor and the newer rollups).
+  - `core_evm_chain_context_tag` recognises Base and Polygon mainnets (before:
+    only their testnets).
+- **Wide per-chain records became chain-keyed maps**
+  (`core/src/derivation/import.rs`, `app_core.rs`, `diagnostics/export.rs`,
+  `store/wallet_domain.rs`, `send/flow.rs`)
+  - `WalletImportAddresses`, `WalletImportWatchOnlyEntries` and
+    `CoreImportedWallet` addresses keyed by `Chain::address_slot`.
+  - `CoreSeedDerivationPaths` (45 fields) keyed by `Chain::str_id`, testnets
+    folding onto their mainnet.
+  - `DiagnosticsBundlePayload`'s 21 per-chain JSON fields → one map.
+  - `SendPreviewsInput` (18 optional previews) → a `SendPreview` tagged enum.
+- **Native `SecretStore` backends** (new `core/src/store/secret_backends.rs`):
+  `InMemorySecretStore` for tests and `FileSecretStore` for the CLI, writing
+  owner-only files and tightening a loose root.
+- **`wallet_db` persists the app state** (`app_state_save`/`app_state_load`,
+  `wallet_upsert`/`wallet_load_all`): wallet order kept, removed wallets pruned,
+  and deleting a wallet removes its history.
+- **The CLI runs on core's store and secrets** (`cli/src/main.rs`): wallets are
+  a `CoreAppState` in `wallet_db` under `~/.spectra`, secrets in
+  `FileSecretStore` at `~/.spectra/secrets`; its own JSON wallet store and
+  SQLite code are gone.
+- **Tor fails closed and resolves DNS through the proxy**
+  (`core/src/fetch/http.rs`, `core/src/tor.rs`)
+  - A proxy that cannot be applied, or a proxied client that fails to build,
+    yields a client routed to a dead loopback port (before: a direct client).
+  - `socks5://` URLs are upgraded to `socks5h://`; the built-in Tor proxy is
+    `socks5h://127.0.0.1:19050`.
+- **History-cursor helpers moved into `core/src/service/history_cursor.rs`**
+  (from `core/src/service.rs`).
+- Tests: 36 new
+  - Derivation paths 1: a catalog chain or testnet without a resolved path.
+  - Import 7: EVM chains not sharing one address slot; Ethereum Classic's own
+    slot; the xpub on a non-Bitcoin wallet; watch-only expansion and refusals; a
+    testnet borrowing its mainnet's address.
+  - Registry 4: validation kind disagreeing with `is_evm`; a kind
+    `validate_address` does not know; slots shared outside the EVM family;
+    watch-only on Monero or testnets.
+  - Send flow 9: UTXO preview fallback and clamping; UTXO fields on account
+    previews; EVM tags and send validation for the chains the old tables
+    omitted.
+  - Secret backends 7: store conformance, keys escaping the bucket, foreign
+    files listed, loose permissions.
+  - App state storage 6: round trip, order, pruning, upsert, history removed
+    with the wallet.
+  - Tor 2: a leaky `socks5://` URL kept.
+- Docs: `ARCHITECTURE.md` module map (`app_core.rs`, `registry.rs`, derivation
+  modules, `state.rs`, `wallet_db.rs`, `secret_backends.rs`), new "Known
+  divergence: the iOS app bypasses the core state model"; `FFI-BOUNDARY.md`
+  "Secret material" (`SecretStore` backends) and file paths.
+- Total: 18 .rs files changed (2 new), +2600 −1480 lines; data and config
+  files: `Cargo.lock`, `cli/Cargo.toml`; dependencies: added base64 0.22;
+  removed rusqlite, serde, serde_json (`cli/Cargo.toml`); `#[test]` functions
+  273 → 309.
+
 ## Beta 102: Move send execution out and zeroize secrets
 
 - **Send execution moved to its own module and scrubs secrets** (new

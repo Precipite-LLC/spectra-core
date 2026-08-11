@@ -236,7 +236,13 @@ derive business state. If an app needs another value, add a typed field to
 
 The app's Keychain owns long-lived secret storage. Rust receives seed phrases,
 private keys, passphrases, and HMAC overrides only for the duration of a single
-derivation/signing call. UniFFI 0.31 records cannot implement custom `Drop`
+derivation/signing call.
+
+`SecretStore` (`core/src/store/secret_store.rs`) is the trait that keeps this
+uniform: an app backs it with Keychain, and `core/src/store/secret_backends.rs`
+provides `InMemorySecretStore` for tests and `FileSecretStore` for the CLI.
+Never add a secret path that only one platform can satisfy — if the CLI cannot
+drive it, it is a platform detail wearing a core API's clothes. UniFFI 0.31 records cannot implement custom `Drop`
 cleanly, so call paths that receive secret-bearing records must explicitly scrub
 their owned strings before returning, and execution code should avoid extra
 clones where borrowing is enough.
@@ -274,5 +280,4 @@ Rust serialized one shape; Swift expected another. Print the raw string at the b
 - domain modules such as `core/src/derivation/validation.rs`, `core/src/store/mod.rs`, and `core/src/service.rs` — the typed-path FFI surface is decentralized.
 - `core/src/service.rs` — the dispatched-path methods.
 - `core/src/service_send_params.rs` — typed parameter contracts for chain-dispatched send paths.
-- `core/src/service/types.rs` — typed parameter structs for chain dispatch arms.
-- `core/src/service/standalone.rs` — synchronous, stateless UniFFI exports (token catalog, BIP-39).
+- `core/src/service/send_execution.rs`, `core/src/service/history_cursor.rs` — helpers split out of `service.rs`.

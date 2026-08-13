@@ -251,13 +251,25 @@ clones where borrowing is enough.
 
 ## When to keep state on Rust vs the app
 
-A frequent question on new endpoints: should the endpoint be a `WalletService` method (Pattern B / Object) or a free function (Pattern A)?
+Rust keeps the domain state. The app keeps view state. That is the whole rule;
+pushing view state across the FFI is a mistake rather than extra rigour.
 
-- **Free function** if the endpoint is stateless: input → output, no observation of prior calls, no shared cache. Examples: validation, decoding, BIP-39 utilities, transaction merge.
-- **`WalletService` method** if the endpoint touches shared connection state: HTTP client, endpoint lists, secret store, the refresh engine. Examples: send, balance fetch, history fetch.
-- **Pure app code** if the endpoint is purely derived from observable state already on the app's `AppState` and doesn't need to consult Rust at all. Examples: formatting, fiat conversion display.
+For a new endpoint, the question is only which *shape* it takes:
 
-The wallet has been steadily moving logic from the app into Rust — see `ARCHITECTURE.md` for the rationale. New work should default to Rust unless the logic is genuinely UI-shaped (e.g. a view binding helper).
+- **Free function** if it is stateless: input → output, no observation of prior calls, no shared cache. Examples: validation, decoding, BIP-39 utilities, transaction merge.
+- **`WalletService` method** if it touches shared state: HTTP client, endpoint lists, secret store, the refresh engine, the app state itself. Examples: send, balance fetch, history fetch.
+- **Pure app code** only if it is genuinely UI-shaped — a view binding helper, a layout calculation, locale-driven text. Not "derived from `AppState`": `AppState` holding domain state is the thing being fixed.
+
+### Do not add a `core_plan_*`
+
+Roughly 40 exports follow a pattern where Rust computes a decision and the app
+applies it to app-owned state. That splits one state machine across the FFI,
+and every one of them was carved out of a specific app call site, so the
+signature describes a screen rather than a domain concept.
+
+If core needs to decide something, core should own the state it decides about,
+and the endpoint should be an intent that returns the new state. Existing
+planners are being removed, not extended.
 
 ---
 

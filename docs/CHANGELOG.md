@@ -1,5 +1,85 @@
 # Changelog
 
+## Beta 105: Make WalletService own resident app state
+
+- **`WalletService` owns the resident app state** (`open_state`,
+  `apply_state_command`, `StateTransition`; `core/src/service.rs`,
+  `core/src/store/state.rs`)
+  - `open_state(db)` loads `CoreAppState` from `wallet_db` and binds the path;
+    reopening the same database keeps newer in-memory writes (before: a second
+    `open_state` reverted them).
+  - `apply_state_command` persists before returning; a command that changes
+    nothing emits no events and writes nothing.
+  - `AppSettings` holds the fiat currency (its three earlier fields were unused)
+    and pinned dashboard symbols (upper-cased, de-duplicated, in pin order);
+    `CoreAppState` holds token preferences, with display decimals clamped to the
+    token's.
+  - Fields added to stored structs default when absent, so older state still
+    loads.
+- **The address book is core state** (`StateCommand` add, rename, remove;
+  `address_book` table)
+  - Trimming, address normalisation, chain validity and the duplicate check are
+    reducer rules; a refusal returns an `addressBookRejected` event with an
+    `AddressBookRejection` (`emptyName`, `invalidAddress`, `duplicateAddress`).
+  - Entries carry a core-assigned string id.
+- **Transactions are a core-owned store** (`apply_transaction_command`,
+  `transactions()` over `history_records`; `core/src/fetch/transactions.rs`)
+  - A merge reads core's own records, so only the incoming page crosses, and
+    writes only the records it changed.
+  - The wire ↔ stored conversion, including the app's reference date → Unix time
+    for `created_at`, is in core.
+- **Wallets are core state** (`import_wallets`,
+  `StateCommand::UpdateWalletIfPresent`; `CoreImportedWallet::to_summary`,
+  `WalletSummary::to_imported_wallet`)
+  - `import_wallets` plans, builds and stores the wallets and returns the
+    Keychain instructions; it replaces `core_plan_wallet_import`.
+  - A summary keeps only the derivation path and network mode its own chain
+    uses; `CoreImportedWallet` remains as a view model.
+  - Balance refresh updates only a wallet that still exists (before: a refresh
+    landing after deletion re-created it).
+  - A testnet resolves its mainnet's derivation path (before: an error, which
+    the app turned into a crash).
+- **Keypool reservation is atomic in core** (`reserve_receive_index`,
+  `reserve_change_index`, `wallet_keypool`): one write lock across
+  read-modify-write, loaded by `open_state`; deleting a wallet's or chain's
+  keypool clears the in-memory rows too.
+- **Confirmation-poll tracking moved into `WalletService`**: five planners
+  became intents over core-held trackers.
+- **Per-chain send and merge rules on the registry** (`Chain::send_rule`,
+  `Chain::transaction_merge_strategy`, `coin_symbol` for EVM native assets):
+  `TransactionCommand::Merge` no longer takes `strategy` or
+  `include_symbol_in_identity`; testnets follow their mainnet.
+- **`core_plan_*` exports 42 → 10** (`core/src/store/mod.rs`): pure calculations
+  dropped the prefix (`core_icon_identifier`, `core_ethereum_send_error_code`,
+  `core_send_submit_preflight`, …); five planners with no caller and
+  `core/src/send/utxo.rs`, an unused second UTXO selector, deleted.
+- **CLI commands `currency`, `addressbook` (`ab`) and `txs`**
+  (`cli/src/main.rs`) drive the same state through `WalletService`.
+- Measured: 2026-08-14: 42 `core_plan_*` exports; no call from the app into
+  `StateCommand`.
+- Tests: 68 new, 8 removed
+  - Resident state 5: a command not persisted; a no-op emitting events; currency
+    codes not normalised.
+  - Address book 8: empty names, invalid or duplicate addresses stored; order
+    lost on restart.
+  - Transactions 15: added/updated misreported; unchanged records rewritten;
+    `created_at` left in the app's reference time; the wire conversion losing a
+    field.
+  - Wallet model and state 14: per-wallet path and network mode not
+    round-tripping; a deleted wallet resurrected; a reopen reverting writes.
+  - Status polling 5, import 2, keypool 4, pins 3, forward compatibility 2:
+    polling schedule, imported wallets missing from state, an index handed out
+    twice, pins unnormalised, older state failing to load.
+  - Registry rules 10: merge strategy, EVM native symbols, send rules and
+    testnet derivation paths diverging from what they replaced or from the
+    mainnet.
+  - Removed: five with `send/utxo.rs`, three in `fetch/mod.rs`.
+- Docs: `README.md` "Architecture" (new); `ARCHITECTURE.md` "Known divergence:
+  the app owns the domain state"; `FFI-BOUNDARY.md` regenerating bindings, which
+  shape a new export takes, "Do not add a `core_plan_*`".
+- Total: 30 .rs files changed (1 deleted), +3743 −931 lines; data and config
+  files: none; dependencies unchanged; `#[test]` functions 309 → 369.
+
 ## Beta 104: Move per-chain facts onto the registry
 
 - **Per-chain facts on `registry::Chain`** (`address_slot`,

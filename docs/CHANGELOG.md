@@ -1,5 +1,56 @@
 # Changelog
 
+## Beta 107: Add diagnostics, refresh, staking and token CLI commands
+
+- **CLI: `diagnostics`, `refresh`, `staking` and `token`** (new
+  `cli/src/cmd/diagnostics.rs`, `refresh.rs`, `staking.rs`, `token.rs`)
+  - `diagnostics self-test|show`, `staking validators|positions`, `token
+    catalog|list|track|untrack`.
+  - `refresh` sweeps balances through `BalanceRefreshEngine` with a CLI
+    observer.
+- **One derivation export** (`core_derive_for_chain` in
+  `core/src/derivation/dispatch.rs`): replaces fifty per-chain `derive_<chain>`
+  exports, forty of which keep their bodies without the attribute.
+- **Diagnostics surface narrowed** (`core/src/diagnostics/`)
+  - `core_diagnostics_json(chain_name)` builds the document from core's own
+    registry; the shape a chain reports is `Chain::diagnostics_shape` (before:
+    five builders fed by the caller).
+  - The per-chain registries macro (120 generated get/set/remove/all/replace
+    exports) became keyed registries with two operations each, ten exports.
+  - Ten identical `<Chain>HistoryDiagnostics` records →
+    `SimpleHistoryDiagnostics`; `EndpointHealthRow` and `EvmEndpointHealthRow` →
+    one record (bundle JSON unchanged); an unknown chain reads empty.
+- **`BalanceRefreshEngine::refresh_now`** awaits one cycle (`trigger_immediate`
+  only spawns it).
+- **Core logs to stderr at `warn`** unless `RUST_LOG` says otherwise
+  (`core/src/service.rs`; before: stdout at `debug` in debug builds and `info`
+  in release, interleaved with `--json` output).
+- **Self-test fixtures are core-derived addresses**
+  (`core/src/diagnostics/self_tests.rs`): seven address-validation checks
+  (Bitcoin, Bitcoin Cash, Litecoin, Monero, Polkadot, Stellar, Internet
+  Computer) failed on hand-typed fixtures with invalid checksums.
+- **Tracked tokens persist** (`token_preferences` meta row in
+  `core/src/store/wallet_db.rs`; before: `app_state_save` never wrote them and
+  every launch loaded an empty list).
+- **Internet Computer's registry display name is "Internet Computer"**
+  (`core/src/registry.rs`; before: "ICP", disagreeing with `chains.toml`);
+  `coin_symbol` stays "ICP" and `from_display_name` loses its special case.
+- **Sixteen exports with no caller in the app**: ten deleted, six un-exported.
+- Measured: 2026-08-14: core 59,564 lines and 234 exported functions at the
+  start of Stage C; generated exports 950 → 765; source-level exports 231 → 198;
+  self-tests 59/66 → 66/66.
+- Tests: 12 new
+  - Derivation 1: a registry chain that does not derive through the one export.
+  - Diagnostics 5: a chain with no document; shapes not covering their families;
+    an unknown chain trapping; a failing self-test; a suite that checks nothing.
+  - Registry 2: display names disagreeing with the catalog; a catalog name that
+    does not resolve.
+  - Token tracking 4: a tracked token or its decimals clamp lost on reopen; a
+    tracking chain not round-tripping through the registry.
+- Total: 50 .rs files changed (4 new), +1541 −352 lines; data and config
+  files: `scripts/cli-acceptance.sh`; dependencies unchanged; `#[test]`
+  functions 406 → 418.
+
 ## Beta 106: Replace CLI REPL with clap subcommands
 
 - **`spectra` is a clap subcommand CLI instead of a REPL** (`cli/src/main.rs`;

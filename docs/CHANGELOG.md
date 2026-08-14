@@ -1,5 +1,71 @@
 # Changelog
 
+## Beta 106: Replace CLI REPL with clap subcommands
+
+- **`spectra` is a clap subcommand CLI instead of a REPL** (`cli/src/main.rs`;
+  new `cli/src/cmd/{address,chain,market,tx,wallet}.rs`, `ctx.rs`, `error.rs`,
+  `out.rs`)
+  - Commands `wallet`, `address`, `chains`, `balance`, `history`, `txs`, `send`,
+    `price`, `portfolio`, `currency`.
+  - `--json` on every command and `--data-dir` for a scratch store; exit code 3
+    when core refuses, 2 for a usage error, 1 for a failure.
+  - Delete, send and printing a seed take `--yes`; secrets come from a file, the
+    environment or a prompt, never an argument.
+  - One chain resolver accepts a display name, registry id, coin name or symbol;
+    chain colours come from `chains.toml`.
+  - Imports go through `WalletService::import_wallets` and mutations through
+    `StateCommand` (before: the CLI built `WalletSummary` values and saved state
+    itself).
+  - `scripts/cli-acceptance.sh`: 38 assertions on exit codes and JSON against a
+    scratch directory, without network.
+- **Import addresses are validated for every chain** (`validated_addresses`,
+  `validated_watch_only_entries` in `core/src/derivation/import.rs`)
+  - Every supplied address and watch-only entry is checked with the chain's
+    `address_validation_kind` and stored normalised (before: 21 chains kept the
+    typed value unvalidated, and watch-only entries were not validated at all).
+  - Refused addresses are returned in `WalletImportOutcome.rejected_addresses`;
+    valid entries survive a bad one; an import left with nothing returns
+    `InvalidInput` naming what was refused.
+  - A Bitcoin watch xpub must start `xpub`, `ypub`, `zpub` or testnet `tpub`,
+    `upub`, `vpub`.
+  - Typed watch addresses are judged on the selected network and derived
+    addresses on mainnet.
+- **`wallet_derived_state()` returns resolved coins** (`core/src/service.rs`,
+  `core/src/send/transfer.rs`): portfolio grouping, totals and send/receive
+  availability from core's own wallets, replacing the index-returning planners
+  on the app path; a testnet coin is not quoted and groups separately;
+  `can_send_coin` reads tracked tokens from `CoreAppState`.
+- **Seed sealing is core policy** (new `core/src/store/wallet_secrets.rs`): the
+  KDF, the three blobs (envelope, salt, verifier), their keys and encoding moved
+  from the CLI; a reseal replaces every blob, a corrupt blob is not reported as
+  a wrong password, an empty password is refused.
+- **Every EVM mainnet has a chain context** (`core_evm_chain_context` in
+  `core/src/send/flow.rs`), including Sei, Celo, Cronos, opBNB, zkSync Era,
+  Sonic, Berachain, Unichain, Ink and X Layer.
+- **Endpoint lookup per network and per chain** (`core/src/app_core.rs`): a
+  testnet resolves its own RPC endpoints, and a mainnet's RPC list no longer
+  includes its testnets'; the settings index keeps a chain and its testnets
+  together.
+- Measured: 2026-08-14: `core_plan_*` exports 10 → 8; CLI commands drivable
+  without a TTY 0 of 24 → all.
+- Tests: 37 new
+  - Derived state 5: portfolio sums, exclusion, testnet quoting and send gating
+    going wrong.
+  - Address resolution 1: a chain the app's switch named no longer resolving.
+  - Import validation 14: a malformed address stored; import and send
+    normalisers disagreeing; testnet watch addresses refused on testnet or
+    accepted on mainnet; one bad address discarding the rest.
+  - Endpoint index 4: a testnet without its own RPC list; testnet endpoints in a
+    mainnet list; settings groups split.
+  - EVM context 5: an EVM chain without a context; Ethereum Classic on the wrong
+    coin type.
+  - Seed sealing 8: wrong-password and corrupt-blob reports, shared salts, stale
+    blobs after reseal or delete.
+- Total: 18 .rs files changed (10 new), +3589 −2766 lines; data and config
+  files: `Cargo.lock`, `cli/Cargo.toml`, `scripts/cli-acceptance.sh`;
+  dependencies: added clap 4, serde_json 1; removed base64, bip39, dialoguer,
+  getrandom, pbkdf2, sha2 (`cli/Cargo.toml`); `#[test]` functions 369 → 406.
+
 ## Beta 105: Make WalletService own resident app state
 
 - **`WalletService` owns the resident app state** (`open_state`,

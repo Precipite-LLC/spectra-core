@@ -1,5 +1,29 @@
 # Changelog
 
+## Beta 109: Add rescan, pool and alert CLI commands
+
+- **CLI: `rescan`, `pool` and `alert`** (new `cli/src/cmd/rescan.rs`,
+  `address_pool.rs`, `alert.rs`)
+  - `rescan` derives the funds-finder candidates (55 addresses) from a seed read
+    from a file or environment variable and checks their balances; `--no-check`
+    lists them only.
+  - `pool` shows and reserves a wallet's receive and change indices through
+    core's keypool.
+  - `alert` lists, adds and removes price alerts and reports which fire against
+    live prices.
+- **Price alerts are core state** (`CoreAppState.price_alerts`,
+  `StateCommand::SetPriceAlerts` in `core/src/store/state.rs`; `wallet_db`): an
+  alert with a non-positive target or empty holding key is dropped; a change
+  emits `priceAlertsChanged`.
+- **Comment banners and module docs shortened** (core and the CLI); no
+  behaviour change.
+- Tests: 3 new
+  - Price alerts 2: an alert lost on reopen; an alert that cannot fire stored.
+  - Resident state 1: a `CoreAppState` collection not surviving save and reload.
+- Total: 64 .rs files changed (3 new), +935 −751 lines; data and config files:
+  `scripts/cli-acceptance.sh`; dependencies unchanged; `#[test]` functions 418
+  → 421.
+
 ## Beta 108: Rewrite architecture and FFI boundary docs
 
 - **`ARCHITECTURE.md` records decisions only**: "Why the workspace is small",

@@ -73,8 +73,8 @@ implementation to review rather than one per platform.
 
 The app was written before the core, so that separation is not finished:
 the app still owns state and decisions that belong in `core/`.
-[`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) describes the layout as it stands
-today.
+[`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) records the
+architectural decisions and why they were made.
 
 ## Open Source
 

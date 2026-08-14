@@ -1,5 +1,17 @@
 # Changelog
 
+## Beta 108: Rewrite architecture and FFI boundary docs
+
+- **`ARCHITECTURE.md` records decisions only**: "Why the workspace is small",
+  "Design principles", "What this is NOT"; the file-level module map, FFI
+  surface, build commands and "Known divergence" are removed.
+- **`FFI-BOUNDARY.md` rewritten** as "What crosses, and how", "Traps",
+  "Regenerating bindings" and "Common errors".
+- **`README.md` describes `ARCHITECTURE.md` as the decisions record.**
+- Docs: `docs/ARCHITECTURE.md`, `docs/FFI-BOUNDARY.md`, `README.md`
+  "Architecture".
+- Total: No code changed.
+
 ## Beta 107: Add diagnostics, refresh, staking and token CLI commands
 
 - **CLI: `diagnostics`, `refresh`, `staking` and `token`** (new

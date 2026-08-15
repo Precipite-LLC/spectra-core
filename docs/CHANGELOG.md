@@ -1,5 +1,74 @@
 # Changelog
 
+## Beta 110: Split service.rs into a service module
+
+- **`service.rs` split by owner into `core/src/service/`** (`mod.rs`,
+  `state.rs`, `network.rs`, `send.rs`, `helpers.rs`, `types.rs`,
+  `standalone.rs`, and `send_params.rs` from `service_send_params.rs`); the
+  export surface is unchanged.
+- **Module moves**: `derivation/validation.rs` → `validation/address.rs`,
+  `validation.rs` → `validation/mod.rs`, `fetch/refresh.rs` →
+  `fetch/refresh_policy.rs`; the `addressing` and `utxo_hd` aliases removed.
+- **The `Chain` enum is an index into `chains.toml`** (`Chain::entry()`):
+  `str_id`, `chain_display_name`, `coin_symbol` and `from_str_id` read the
+  catalog instead of 78-arm matches.
+- **Network selection is a chain id** (`AppSettings.network_chain_by_family`,
+  `StateCommand::SelectNetworkChain`): replaces the `NetworkModes` record and
+  three settings fields; choosing the mainnet clears the entry;
+  `wallet_derived_state` lost its network-mode argument.
+- **No testnet balance is priced** (`core_unpriced_chain_names(settings)`): the
+  rule is `!selected_network.is_testnet()` (before: only Bitcoin and Ethereum
+  testnets were excluded, in two places, so a Dogecoin testnet balance was
+  quoted at DOGE prices).
+- **Every EVM chain gates non-native sends on token support**
+  (`Chain::send_rule`; before: Ethereum, BNB Chain and Avalanche only); Ethereum
+  Classic and Hyperliquid stay native-only.
+- **The dashboard rebuild decision is removed** (its export,
+  `DashboardRebuildDecisionRequest` and planner); the dashboard rebuilds on
+  every price change.
+- **Operational log in core** (`WalletService::append_chain_operational_event`):
+  core stamps the id and time, keeps the newest 200 per chain, writes through,
+  and loads it in `open_state`.
+- **Price alerts and built-in tokens are evaluated over core state**
+  (`WalletService::evaluate_price_alerts(prices)`,
+  `built_in_token_preferences()`): only live prices cross; a built-in token's id
+  is `builtin:<chain>:<contract>`; the price-alert KV store methods and
+  `CorePersistedPriceAlertStore` removed.
+- **Owned addresses live in core and core computes the keypool baseline**
+  (`chain_keypool_baseline`, `app_core::utxo_discovery_index`)
+  - `keypool_state`, `reserve_receive_index` and `reserve_change_index` take no
+    baseline argument.
+  - `delete_wallet_relational_data` also clears the in-memory keypool rows.
+- **Planner pairs merged, dead planners deleted** (`core/src/store/mod.rs`,
+  `core/src/send/transfer.rs`)
+  - Sixteen `plan_x`/`core_x` pairs became one exported function each.
+  - `plan_store_derived_state`, `plan_transfer_availability`, `can_send_holding`
+    and their request records deleted (`send/transfer.rs` 286 → 57 lines).
+  - `CoreTokenTrackingChain::chain_name` is the one chain mapping; its copies in
+    the token merge and dashboard planners are gone.
+- **Ten dead exports** deleted or un-exported: three `WalletService` methods
+  including the address-book KV pair, `http_probe`, `http_get` and five
+  `derive_<chain>` functions; `CorePersistedAddressBookStore` removed.
+- **`wallet_db` test databases are keyed on process, thread and a counter**
+  (`core/src/store/wallet_db.rs`; before: on `subsec_nanos()`, so two parallel
+  tests could share a file).
+- Measured: 2026-08-16: `core_plan_*` exports 8 → 0; 290 exported functions
+  counted from the Rust side (552 of the earlier 765 were generated converter
+  pairs); largest core file 4,781 → 2,501 lines; 69 acceptance assertions.
+- Tests: 9 new, 5 removed
+  - Operational log 3: events lost on reopen; a log out of order or unbounded;
+    clearing one chain clearing others.
+  - Token preferences 3: duplicate built-in ids; catalog chain names that do not
+    resolve; a merge overriding the user's choice.
+  - Owned addresses 2: a recorded address not raising the baseline; owned
+    addresses lost on reopen.
+  - Network selection 1: choosing mainnet storing an entry.
+  - Removed: two index-planner tests in `send/transfer.rs`,
+    `plans_store_derived_state_with_stable_grouping`, and the two KV-store round
+    trips in `persistence_models.rs`.
+- Total: 37 .rs files changed (7 new, 1 deleted), +5797 −6086 lines; data and
+  config files: none; dependencies unchanged; `#[test]` functions 421 → 425.
+
 ## Beta 109: Add rescan, pool and alert CLI commands
 
 - **CLI: `rescan`, `pool` and `alert`** (new `cli/src/cmd/rescan.rs`,

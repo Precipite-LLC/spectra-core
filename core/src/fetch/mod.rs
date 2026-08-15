@@ -4,8 +4,8 @@ pub mod history_store;
 pub mod http;
 
 pub mod price;
-pub mod refresh;
 pub mod refresh_engine;
+pub mod refresh_policy;
 pub mod transactions;
 
 // Per-chain read-path clients: client struct + shared types + balance /

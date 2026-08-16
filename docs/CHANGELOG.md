@@ -1,5 +1,38 @@
 # Changelog
 
+## Beta 111: Replace network-mode enums with registry chain ids
+
+- **Network-mode enums removed** (`CoreBitcoinNetworkMode`,
+  `CoreDogecoinNetworkMode` in `core/src/store/wallet_domain.rs`)
+  - `AddressValidationRequest.network_mode`, which nothing read, is gone; the
+    `kind` string decides the network.
+  - A wallet's network is a registry chain id
+    (`CoreImportedWallet.network_chain_id`, `WalletSummary.network_mode`, the
+    import's `network_chain_by_family`), as is the network
+    `BitcoinSendParams`, `app_core_bitcoin_esplora_base_urls` and
+    `app_core_bitcoin_wallet_store_default_base_urls` take (before:
+    `mainnet`, `testnet`, `testnet4` or `signet`).
+- **More chain facts on the registry** (`core/src/registry.rs`)
+  - `Chain::bitcoin_network` replaces `bitcoin_network_for_mode`;
+    `Chain::pending_status_poll` (`PendingStatusPoll`) added.
+  - New exports `core_address_validation_kind`, `core_pending_status_poll`,
+    `core_chain_display_name`, `core_network_choices`; they replace
+    `ImportNetworks`' per-family matches and a 20-row chain-to-kind table in the
+    send-flow scanner.
+- **Dashboard rows are computed in core**
+  (`WalletService::dashboard_asset_groups` in `core/src/service/state.rs`)
+  - One row per (chain, asset), summed across wallets and ordered by value, with
+    pinned symbols first in pin order; a live price beats the stored one and a
+    testnet row has no value.
+  - Only live prices cross; `formatting_dashboard_asset_grouping_key` export
+    removed.
+- Measured: 2026-08-16: 292 exported functions and methods.
+- Tests: 4 new
+  - Dashboard rows 4: rows merged across chains; a stored price beating a live
+    one; a testnet row valued; pinned rows out of order.
+- Total: 24 .rs files changed, +1164 −563 lines; data and config files: none;
+  dependencies unchanged; `#[test]` functions 425 → 429.
+
 ## Beta 110: Split service.rs into a service module
 
 - **`service.rs` split by owner into `core/src/service/`** (`mod.rs`,

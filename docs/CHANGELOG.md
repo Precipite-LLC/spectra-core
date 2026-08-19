@@ -1,5 +1,31 @@
 # Changelog
 
+## Beta 112: Export registry Chain across the FFI
+
+- **`registry::Chain` crosses the FFI** (`uniffi::Enum`;
+  `core_chain_identities()` returns chain, id, name, `is_testnet` and
+  `diagnostics_shape` for every catalog row): `app_core_app_chain_descriptors`
+  and `AppCoreAppChainDescriptor` removed.
+- **One private-key derivation export**
+  (`core_derive_from_private_key(chain_name, …)` in
+  `core/src/derivation/dispatch.rs`): the EVM family plus Bitcoin, Bitcoin Cash,
+  Litecoin, Dogecoin and Decred, dispatched through `mainnet_counterpart`; the
+  six per-chain exports became internal.
+- **Send execution shape on the registry** (`Chain::send_execution_shape`,
+  `SendExecutionShape`, `SendFeeField`, `core_send_execution_shape`): for twelve
+  chains, the fee-shortfall display decimals, whether a private-key-only wallet
+  can sign, how the fee enters the request, and the default fee.
+- **Every send-preview record names its fee `estimatedNetworkFee`**
+  (`core/src/send/preview_types.rs`, `core/src/send/preview_decode.rs`; before:
+  fifteen chain-specific spellings such as `estimatedNetworkFeeEth`).
+- Tests: 3 new
+  - Private-key derivation 1: coverage drifting from the EVM family and five
+    UTXO chains.
+  - Send execution shape 2: a shape differing from the call sites it replaced; a
+    testnet differing from its mainnet.
+- Total: 13 .rs files changed, +334 −92 lines; data and config files: none;
+  dependencies unchanged; `#[test]` functions 429 → 432.
+
 ## Beta 111: Replace network-mode enums with registry chain ids
 
 - **Network-mode enums removed** (`CoreBitcoinNetworkMode`,

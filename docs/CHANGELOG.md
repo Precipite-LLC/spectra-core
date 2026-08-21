@@ -1,5 +1,43 @@
 # Changelog
 
+## Beta 114: Enable Monero seed import and registry staking gate
+
+- **Monero can be imported from a seed phrase** (`default_path_from_catalog` in
+  `core/src/app_core.rs`, `Chain::uses_derivation_path`): a registry chain with
+  an empty catalog path list answers `Ok("")` instead of an error, so `spectra
+  wallet import --chain Monero` derives an address (before: "Missing default
+  derivation path for Monero." on both front ends); an unknown chain still
+  errors.
+- **Staking support is a registry fact** (`Chain::supports_staking`,
+  `StakingService::staking_chain` in `core/src/staking/service.rs`)
+  - `fetch_validators` and `fetch_positions` route through one gate instead of
+    matching seven `CHAIN_*` string constants.
+  - Mainnets only: a testnet is refused rather than routed to a mainnet client.
+  - `spectra staking validators --chain Bitcoin` reports that Bitcoin has no
+    protocol-native staking (before: "no endpoints registered").
+- **The send-preview shape is a registry fact** (`Chain::simple_preview_chain`;
+  `core/src/service/send.rs`, `core/src/send/preview_decode.rs`):
+  `fetch_simple_chain_send_preview_typed` derives it from the chain id, and
+  `SimpleChain` no longer crosses the FFI.
+- **Watch-only and staking flags reach the front ends**
+  (`ChainIdentity.supports_watch_only_import`, `supports_staking`;
+  `cli/src/cmd/chain.rs`, `cli/src/cmd/wallet.rs`)
+  - `ChainIdentity.mainnet_counterpart` replaces `seed_derivation_path_key`, the
+    same value.
+  - `spectra chains --json` carries `watchOnlyImport` and `staking`; `spectra
+    wallet watch` refuses a chain that cannot be watched without its keys.
+- Tests: 7 new
+  - Monero derivation 1: a chain with no catalog path refused, or an unknown
+    chain accepted.
+  - Watch-only 1: a chain other than Monero excluded.
+  - Preview shapes 2: a routing kind with no preview shape; a shape no chain
+    routes to.
+  - Staking 3: the flag and the dispatch disagreeing; a testnet routed to a
+    mainnet client; a non-staking chain routed.
+- Total: 10 .rs files changed, +372 −49 lines; data and config files:
+  `scripts/cli-acceptance.sh`; dependencies unchanged; `#[test]` functions 450
+  → 457.
+
 ## Beta 113: Gate private-key import and add core settings
 
 - **Private-key import is offered exactly where a key derives an address**

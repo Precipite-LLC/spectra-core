@@ -1,5 +1,88 @@
 # Changelog
 
+## Beta 113: Gate private-key import and add core settings
+
+- **Private-key import is offered exactly where a key derives an address**
+  (`Chain::derives_from_private_key`; `core/src/derivation/import.rs`,
+  `core/src/receive.rs`)
+  - 28 mainnets; added Polygon, Base, Linea, Scroll, Blast and Mantle; removed
+    Bitcoin SV, Tron, Solana, Cardano, Stellar, XRP Ledger, Sui, Aptos,
+    TON, Internet Computer, NEAR, Polkadot, Zcash, Bitcoin Gold, Kaspa, Dash and
+    Bittensor, each of which was offered and then failed to derive.
+  - The import gate and `core_supported_private_key_chain_names` read the flag
+    in place of the deleted `PRIVATE_KEY_SUPPORTED_CHAINS`, and the picker
+    offers mainnets only; `chain_supports_private_key_import` deleted.
+- **Settings are core state** (`AppSettings`, `StateCommand::SetAppSetting {
+  update }`; new `cli/src/cmd/settings.rs`)
+  - Eighteen fields of the former `PersistedAppSettings` blob, one command
+    variant per field.
+  - The reducer trims strings and bounds numbers: Bitcoin stop gap 1–200,
+    refresh interval 5–60 minutes, and the two alert thresholds.
+  - `spectra settings list|get|set`.
+- **The CLI imports and exports private keys** (`spectra wallet import
+  --private-key-file`; `core/src/store/wallet_secrets.rs`)
+  - The key is sealed in a private-key envelope with the seed envelope's
+    AES-GCM, KDF, salt and verifier.
+  - A chain without private-key derivation is refused before anything is
+    written; `wallet export` returns a private key; deleting a wallet removes
+    it.
+- **Refresh scheduling is in core** (new `core/src/service/maintenance.rs`,
+  `core/src/fetch/refresh_policy.rs`):
+  `WalletService::maintenance_plan(DeviceConditions)` over an in-memory
+  `RefreshClock` replaces five exports; `core_chain_refresh_plans` (no caller)
+  deleted.
+- **Send preflight and routing derive from core state**
+  (`core/src/service/maintenance.rs`)
+  - `send_submit_preflight(wallet_id, holding_key, destination, amount)`
+    resolves the wallet, holding, balance, EVM membership and token support
+    itself; `holding_key` is `"<chain>|<symbol>"`.
+  - `send_asset_routing(wallet_id, holding_key)` gives the preview the same
+    route; `plan_send_preview_routing` deleted.
+  - Solana routes SOL always and a token only when its mint is tracked; NEAR
+    routes tracked tokens and not NEAR itself.
+  - `evm_recipient_preflight` makes the contract-code probes; the high-risk-send
+    reasons read the address book and history from core.
+- **Transaction derived state reads core's store** (new
+  `core/src/service/history_derived.rs`): `normalize_history`,
+  `earliest_transaction_dates` and `active_wallet_transaction_ids` are
+  `WalletService` methods; `core_normalized_history_signature` and six request
+  records removed.
+- **History store methods use the bound database**
+  (`core/src/service/history_cursor.rs`)
+  - Twelve methods read the path bound by `open_state` instead of taking
+    `db_path`; an unopened store errors.
+  - `history_cursor` returns the whole position; `reset_history(scope)` replaces
+    four resets.
+  - The status-poll config is a default and core reads the clock itself.
+- **Export surface 291 → 216**
+  - 33 `derive_<evm chain>` functions → `derive_evm`; `derive_for_chain_name`
+    matches on `Chain`; the self-tests call the dispatcher.
+  - Ten per-chain lookups (`core_address_slot`, `core_is_evm_chain`,
+    `core_send_execution_shape`, `core_pending_status_poll`,
+    `core_network_choices`, …) became columns of `core_chain_identities`.
+  - `fetch_token_balances` absorbs `fetch_evm_token_balances_batch_typed`.
+  - Endpoint catalog 20 → 10 exports: `app_core_chain_endpoints()` returns every
+    chain's endpoints, and role names replace `core_endpoint_role_mask`.
+  - Diagnostics: `diagnostics_record_*` write one row, `diagnostics_run_summary`
+    and `diagnostics_forget_wallet` added, the read-all/replace-all pairs gone.
+- Measured: 2026-08-21: exported functions and methods 216.
+- Tests: 19 new, 1 removed
+  - Private-key import 3: the flag and dispatcher disagreeing; the picker
+    offering a chain the gate refuses; testnets offered.
+  - Refresh policy 3: a stamped clock not waiting; heavy work on a flat battery;
+    history replanned within its interval.
+  - Send routing 6: a routing kind outside the known set; the Solana and NEAR
+    rules; an unknown wallet accepted; a holding resolved by the wrong key.
+  - History store 2: records landing in another database; derived views reading
+    the app's reference time.
+  - Settings 2: a field lost on round trip; an out-of-range value stored.
+  - Private-key sealing 2: the raw key unsealed or left after deletion.
+  - Diagnostics 1: the run summary miscounting.
+  - Removed: `private_key_import_support_table`.
+- Total: 34 .rs files changed (3 new), +2721 −1146 lines; data and config
+  files: `scripts/cli-acceptance.sh`; dependencies unchanged; `#[test]`
+  functions 432 → 450.
+
 ## Beta 112: Export registry Chain across the FFI
 
 - **`registry::Chain` crosses the FFI** (`uniffi::Enum`;

@@ -1,5 +1,22 @@
 # Changelog
 
+## Beta 115: Run staking exports on the Tokio runtime
+
+- **Staking works from the app** (`core/src/staking/service.rs`): the exported
+  `StakingService` block declares `async_runtime = "tokio"` (before: every
+  staking call from the app failed with "there is no reactor running"; the CLI
+  and Rust tests run their own runtime and passed).
+- **`ChainIdentity` carries `token_tracking_chain`** (`core/src/registry.rs`):
+  the `CoreTokenTrackingChain` for each of the 18 chains that host tracked
+  tokens.
+- Tests: 1 new
+  - Token tracking 1: two chains claiming one tracking chain, or the count
+    drifting from 18.
+  - `chain_id_mapping` became `every_chain_can_be_paged`, which walks all 78
+    chains instead of two.
+- Total: 3 .rs files changed, +53 −10 lines; data and config files: none;
+  dependencies unchanged; `#[test]` functions 457 → 458.
+
 ## Beta 114: Enable Monero seed import and registry staking gate
 
 - **Monero can be imported from a seed phrase** (`default_path_from_catalog` in

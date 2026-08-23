@@ -1,5 +1,116 @@
 # Changelog
 
+## Beta 116: Split send into broadcast and assemble commands
+
+- **`spectra send` split into `send broadcast` and `send assemble`**
+  (`cli/src/cmd/tx.rs`, `cli/src/main.rs`)
+  - `send broadcast` is the former `send`: it signs and broadcasts behind
+    `--yes`.
+  - `send assemble --chain --from --to --amount [--symbol --contract
+    --decimals]` prints the `value_wei`, `to` and `data` an EVM send would sign,
+    with no key, network or store; malformed addresses, a non-EVM chain and a
+    partial token description are refused with exit code 3 or 2.
+- **Every EVM mainnet can assemble a send, and ARB and OP assemble as token
+  calls** (`core/src/send/ethereum.rs`, `core/src/send/mod.rs`,
+  `prepare_evm_send_assembly`)
+  - Supported is `Chain::is_evm` (before: `is_supported_evm_chain` named seven
+    chains, so Base, Polygon, Linea and thirteen more EVM mainnets returned
+    `UnsupportedChain` and the app's send preview could not estimate a fee).
+  - An asset is native when its symbol is the chain's `gas_token_symbol`
+    (before: nine `(chain, symbol)` pairs that included `("Arbitrum", "ARB")`
+    and `("Optimism", "OP")`, so those tokens assembled as a plain ETH
+    transfer).
+  - The native amount uses `Chain::native_decimals` instead of a literal 18;
+    `native_evm_symbol_for_chain` reads the registry.
+- **Which sends take the shared submit path is a registry fact**
+  (`Chain::uses_generic_send_submit`,
+  `SendSubmitPreflightPlan.uses_generic_submit`): replaces two chain-name lists
+  on the app's submit path; NEAR qualifies for its native asset only.
+- **Fee priority is one per-chain map** (`AppSettings.fee_priority_by_chain`,
+  `AppSettingUpdate::FeePriority { chain, value }`; `cli/src/cmd/settings.rs`)
+  - Replaces the `bitcoin_fee_priority` and `dogecoin_fee_priority` fields; an
+    absent entry means `normal`.
+  - A chain the registry does not know is refused, and a value other than
+    `economy`, `normal` or `priority` is stored as `normal`.
+  - `spectra settings get|set fee-priority.<Chain>`; `settings list` prints only
+    chains that have a preference.
+- **Amount decimals come from the catalog for all 78 chains**
+  (`supported_decimal_places` in `core/src/formatting.rs`; before: a 22-row
+  `SUPPORTED_DECIMAL_CHAINS` table with a fallback of 6, so sixteen EVM
+  mainnets, Zcash, Bitcoin Gold, Decred, Kaspa, Dash, Internet Computer,
+  Bittensor and every testnet formatted at 6 places).
+- **Every EVM chain shares Ethereum's display-decimals setting**
+  (`native_asset_display_settings_key`; before: Arbitrum and Optimism only).
+- **One token-identifier normalizer**
+  (`normalize_token_identifier(contract_address, chain_name)` in
+  `core/src/tokens.rs`): replaces `normalize_dashboard_contract_address` and
+  `store::normalize_tracked_token_identifier`; a TON jetton address keeps its
+  case (before: lowercased on one of the two paths). The Aptos and Sui helpers
+  lost their export attribute.
+- **A degraded-sync detail is classified in one call**
+  (`diagnostics_classify_degraded_detail` in
+  `core/src/diagnostics/degraded.rs`): replaces three exports and matches the
+  template against the normalized detail, so a detail ending in " Last good
+  sync: …" localizes on both callers' paths.
+- **Endpoint diagnostics probe RPC endpoints from the catalog**
+  (`core/src/app_core.rs`, `Chain::rpc_health_method`)
+  - `diagnostics_checks` includes an RPC-role record on a chain with a health
+    method, without needing a `probe_url`; mainnets with no checks 12 → 1
+    (Monero).
+  - `AppCoreDiagnosticsCheck.rpc_probe_method` carries `eth_chainId` (EVM),
+    `status` (NEAR) or `chain_getHeader` (Polkadot); other endpoints are probed
+    over HTTP.
+- **Self-tests read the registry** (`core/src/diagnostics/self_tests.rs`)
+  - The XRP suite is keyed `"XRP Ledger"` (before: `"XRP"`, which no lookup
+    could reach).
+  - The `chain_label`, `address_kind`, `derivation_chain` and `derivation_path`
+    columns are gone; derivation coverage comes from the registry, so Monero
+    runs its seed-derivation check (66 → 67 checks).
+- **Status polls, diagnostics and history pages are written in one call each**
+  (`core/src/service/state.rs`, `core/src/diagnostics/registry.rs`,
+  `core/src/service/history_cursor.rs`)
+  - `record_status_poll(transaction_id, outcome)` over `StatusPollOutcome`
+    (`Confirmed`, `Pending`, `Unresolved`, `Failed`) replaces the
+    success/failure pair; `clear_status_trackers` removed.
+  - `diagnostics_record(chain_name, wallet_id, entry)` over
+    `HistoryDiagnosticsEntry` replaces five per-shape writers.
+  - `set_history_page(page, is_exhausted)` replaces two setters;
+    `clear_all_history_records` removed.
+- **One refresh-target planner for the non-EVM families**
+  (`core_refresh_targets`, `RefreshTargetsRequest`, `RefreshWalletInput`,
+  `RefreshWalletTarget` in `core/src/fetch/mod.rs`): replaces the Dogecoin and
+  normalized planners and their records; the unread `index` field is gone. EVM
+  keeps `core_evm_refresh_targets`.
+- **One endpoint validator** (`endpoint_validation_error(field, raw)` over
+  `EndpointField` in `core/src/tokens.rs`): replaces the Ethereum RPC, Monero
+  backend and Bitcoin Esplora validators.
+- **Removed: the backend table, static resources and two catalog flags**
+  - `app_core.rs`'s 78-row `chain_backends()` table (every row `live`),
+    `AppCoreChainBackend`, `AppCoreChainIntegrationState`,
+    `app_core_chain_backends` and `live_chain_names`; `wallet_derived_state`
+    treats every registry chain as sendable and receivable.
+  - `core/src/resources.rs` and `core_static_resource_json`, whose tables were
+    empty.
+  - `supports_diagnostics` and `supports_endpoint_catalog` from `chains.toml`
+    and `ChainEntry`.
+- Measured: 2026-08-24: exported functions and methods 216 → 189;
+  `cli-acceptance.sh` assertions 107 → 122; self-tests 67 checks, 0 failed.
+- Tests: 8 new, 5 removed
+  - Endpoint diagnostics 3: a JSON-RPC node probed with a GET; a mainnet with
+    endpoints left with nothing to check.
+  - Degraded detail 2: a detail with its sync suffix missing its template; a
+    partial success not reported as one.
+  - Decimals 1: display decimals disagreeing with the catalog on any chain.
+  - EVM assembly 2: an EVM mainnet refused for sending; a governance token
+    assembled as the gas asset.
+  - Removed: `all_chain_count`, the normalized refresh-target filter test, two
+    static-resource tests, `aptos_package_id_splits_first_colon`.
+- Docs: `FFI-BOUNDARY.md` "Traps" (an exported `async fn` block needs
+  `async_runtime = "tokio"`; an export's callers are in the app).
+- Total: 25 .rs files changed (1 deleted), +1084 −934 lines; data and config
+  files: `core/data/chains.toml`, `scripts/cli-acceptance.sh`; dependencies
+  unchanged; `#[test]` functions 458 → 461.
+
 ## Beta 115: Run staking exports on the Tokio runtime
 
 - **Staking works from the app** (`core/src/staking/service.rs`): the exported

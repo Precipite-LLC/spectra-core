@@ -1,5 +1,40 @@
 # Changelog
 
+## Beta 117: Add network selection and settings reset commands
+
+- **`spectra network list` and `spectra network set <chain-id>` read and select
+  which network of a family a chain is on** (new `cli/src/cmd/network.rs`):
+  `list` prints every mainnet that has a network choice, the chain it is on,
+  whether that is a testnet and its choices; `set` takes a registry id,
+  refuses one the registry does not know, and a family's own id selects its
+  mainnet (before: `network_chain_by_family` had no CLI command).
+- **`spectra settings reset --yes` puts every core setting back to its default**
+  (`StateCommand::ResetAppSettings`, `core/src/store/state.rs`;
+  `cli/src/cmd/settings.rs`)
+  - The reducer sets `settings = AppSettings::default()` and emits
+    `appSettingChanged` only when something changed.
+  - Without `--yes` the command exits 2 naming what would be discarded.
+- **Every chain can have a custom RPC endpoint, not only Ethereum**
+  (`AppSettings::rpc_endpoint_by_chain`, `AppSettingUpdate::RpcEndpoint { chain,
+  value }`)
+  - `ethereum_rpc_endpoint` and `AppSettingUpdate::EthereumRpcEndpoint` are
+    replaced by a map keyed by chain display name; an unknown chain is refused
+    and an empty value removes the override.
+  - The CLI key is `rpc-endpoint.<Chain>` (before: `ethereum-rpc-endpoint`);
+    keyed settings are one `CHAIN_KEYED` table of prefix, read, update and
+    stored-keys, which `fee-priority.` also uses now.
+  - `EndpointField::EthereumRpc` is renamed `EvmRpc`; the rule (a valid http(s)
+    URL) is unchanged.
+- **CLI acceptance: 18 new assertions** (`scripts/cli-acceptance.sh`, 122 →
+  140): network list and set, reset with and without `--yes`, two families on
+  testnets returned to mainnet by `settings reset`, and per-chain RPC endpoints.
+- Tests: 1 new
+  - Settings reset 1: a field added to `AppSettings` that the reset leaves at
+    its old value, and a second reset that still emits an event.
+- Total: 8 .rs files changed (1 new), +314 −44 lines; data and config files:
+  `scripts/cli-acceptance.sh`; dependencies unchanged; `#[test]` functions 461
+  → 462.
+
 ## Beta 116: Split send into broadcast and assemble commands
 
 - **`spectra send` split into `send broadcast` and `send assemble`**

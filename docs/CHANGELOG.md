@@ -1,5 +1,14 @@
 # Changelog
 
+## Beta 118: Remove historical and redundant comments
+
+- **Comments that recorded history, divider banners naming the item below them,
+  and doc comments restating a signature removed across `core/` and `cli/`**
+  (among them `registry.rs`, `store/`, `service/`, `derivation/chains/`,
+  `send/flow.rs`, `cli/src/out.rs`); no code changed.
+- Total: 33 .rs files changed, +3 −183 lines; data and config files: none;
+  dependencies unchanged; `#[test]` functions unchanged at 462.
+
 ## Beta 117: Add network selection and settings reset commands
 
 - **`spectra network list` and `spectra network set <chain-id>` read and select

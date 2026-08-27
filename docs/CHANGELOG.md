@@ -1,5 +1,76 @@
 # Changelog
 
+## Beta 119: Derive seed import addresses in core
+
+- **`import_wallets` derives a seed import's addresses itself, and `spectra
+  wallet import` takes `--chain` more than once**
+  (`core/src/derivation/import.rs` `derive_import_addresses`,
+  `WalletImportCommit::seed_phrase`; `core/src/service/state.rs`;
+  `cli/src/cmd/wallet.rs`)
+  - A signing import whose `resolved_addresses` is empty and that carries
+    `seed_phrase` gets its addresses from core: Ethereum is added whenever an
+    EVM chain is selected, each path is read through
+    `CoreSeedDerivationPaths::path_for`, and a chain that does not derive is
+    skipped (before: the caller derived and passed `resolved_addresses`).
+  - `wallet import --chain Bitcoin --chain Ethereum --chain Solana` seals the
+    seed once per wallet and creates one wallet per chain; `wallet new` refuses
+    more than one `--chain` with a usage error. The CLI's own `derive_address`
+    is removed.
+- **Applying resolved pending statuses is done in core, which reads, decides and
+  writes the records** (`WalletService::apply_resolved_pending_statuses`,
+  replacing `apply_resolved_pending_transaction_statuses`;
+  `ResolvedPendingStatus`, `TransactionStatusChange` in `core/src/store/mod.rs`)
+  - The caller passes a chain name and the network's resolutions; core computes
+    stale failures, runs the planner, upserts the changed records and returns
+    one `TransactionStatusChange` per record (before: the caller sent old
+    status, reason and confirmations, got decisions back and wrote the records).
+  - A transaction given up on stores the code `FAILURE_REASON_STUCK`
+    (`"stuckAfterRetries"`) instead of a localized sentence.
+  - `stale_pending_failure_ids` takes a chain name, reads core's own
+    transactions and filters by `Chain::pending_status_poll`'s
+    `require_send_kind`; it is no longer exported.
+  - `ResolvedPendingTransactionInput`, `ResolvedPendingStatusInput`,
+    `ResolvedPendingTransactionDecision`, `FailureReasonDisposition` and
+    `StalePendingFailureTransactionInput` no longer cross the FFI.
+- **Bitcoin and Internet Computer send fees use 8 decimals**
+  (`Chain::send_execution_shape`, `core/src/registry.rs`; before: both fell to
+  the default 6). ICP's shape also allows a private key and has no fee field.
+- **Multi-address history aggregation is no longer named after Dogecoin**
+  (`history_aggregate_by_transaction`, `MultiAddressAggregateInput`,
+  `AggregatedTransaction`, formerly `history_aggregate_dogecoin`,
+  `DogecoinAggregateInput`, `DogecoinAggregatedTx`;
+  `core/src/fetch/history_decode.rs`).
+- **Chains carry an address prefix hint** (`address_prefix_hint` in
+  `core/data/chains.toml`, e.g. `bc1q…`, `0x…`, `UQ… / EQ…`;
+  `core/src/chains.rs`).
+- **Three history fetches are one `fetch_history_summary`**
+  (`core/src/service/network.rs`), returning `HistorySummary { entry_count,
+  confirmed_txids }` in place of `fetch_history_has_activity`,
+  `fetch_history_entry_count` and `fetch_history_confirmed_txids`.
+- **Dead functions removed**: `core_address_validation_kind`,
+  `core_send_execution_shape`, `core_pending_status_poll`,
+  `core_chain_display_name`, `core_network_choices`,
+  `core_chain_str_id_for_name`, `core_seed_derivation_path_key`,
+  `core_address_slot`, `core_supports_deep_utxo_discovery` (unexported,
+  superseded by `core_chain_identities`), the exports
+  `fetch_erc20_balance_typed` and `core_has_wallet_for_chain`, and
+  `wallet_secret_index_from_observations`.
+- **`SWIFT_REFERENCE_EPOCH_OFFSET_SECS` is defined once**
+  (`core/src/store/persistence_models.rs`; before: privately in
+  `fetch/transactions.rs` and `store/wallet_db.rs`).
+- **CLI acceptance: 4 new assertions** (`scripts/cli-acceptance.sh`, 140 → 144):
+  a three-chain import derives each chain's address, and `wallet new` refuses
+  two chains.
+- Tests: 3 new
+  - History aggregation 1: two legs of one Litecoin transaction left as two
+    records or netted wrongly.
+  - Fee decimals 1: a UTXO or e8s chain falling back to 6 fee decimals.
+  - Pending status apply 1: a resolution decided but never written to the
+    database.
+- Total: 15 .rs files changed, +616 −239 lines; data and config files:
+  `core/data/chains.toml`, `scripts/cli-acceptance.sh`; dependencies
+  unchanged; `#[test]` functions 462 → 465.
+
 ## Beta 118: Remove historical and redundant comments
 
 - **Comments that recorded history, divider banners naming the item below them,

@@ -1,5 +1,80 @@
 # Changelog
 
+## Beta 120: Render amounts at six significant digits
+
+- **Amounts render at six significant digits chosen per amount, not a per-chain
+  decimal setting** (`asset_amount_display` and `AssetAmountDisplay` in
+  `core/src/formatting.rs`, replacing `resolve_asset_decimals`,
+  `AssetDecimalsRequest`, `AssetDecimalsResolution`, `display_decimal_places`,
+  `native_asset_display_settings_key`)
+  - Places count from the first non-zero digit, capped by the asset's decimals
+    and by 8; an amount below `10^-places` is flagged `below_threshold` so it
+    renders as `<threshold` instead of zero.
+  - The per-token `display_decimals` field is removed from
+    `CoreTokenPreferenceEntry` and from the CLI (`token track
+    --display-decimals` is gone, and the token list prints only the token's
+    decimals).
+  - New `spectra token format <amount> --chain <chain> [--symbol]` prints what
+    an amount shows, at how many places, and whether it is below the threshold.
+- **Token discovery: five chains are asked what an address holds**
+  (`WalletService::discover_token_balances` in `core/src/service/network.rs`;
+  `enumerates_holdings` in `core/data/chains.toml` and `core/src/chains.rs`;
+  `HeldToken` in `core/src/fetch/chains/mod.rs`)
+  - Solana, Tron, Sui, Aptos and TON (with their testnets) enumerate holdings
+    through new `fetch_all_spl_balances`, `fetch_all_trc20_balances`,
+    `fetch_all_coin_balances` and `fetch_all_jetton_balances`; each holding is
+    matched to the catalog by contract address and marked `is_known`, and an
+    unknown one is reported by contract address with the chain's own decimals.
+  - A chain without `enumerates_holdings` (the EVM family, NEAR and the rest) is
+    refused with "cannot enumerate holdings" rather than returning an empty
+    list.
+  - New `spectra token discover --wallet <w>` prints each holding with its
+    contract; an unrecognised token prints no name.
+  - The known-token balance path reports the decimals and symbol the chain
+    returned instead of the catalog's (Tron, Solana).
+  - `CoreTokenTrackingChain` is renamed `CoreTokenHostingChain`, and the
+    identity column `token_tracking_chain` is `token_hosting_chain`.
+- **A token send reads its decimals from the contract before signing**
+  (`token_contract_decimals` in `core/src/service/send_execution.rs`): EVM
+  tokens use `fetch_erc20_metadata` and Tron tokens `fetch_trc20_metadata`;
+  the caller's `token_decimals` is the fallback, and a token with neither is
+  refused (before: `req.token_decimals.unwrap_or(6)`).
+- **EVM addresses with mixed case must match their EIP-55 checksum**
+  (`core/src/validation/address.rs`; before: any 40 hex digits passed).
+  All-lower and all-upper addresses are still accepted.
+- **Zcash, Bitcoin Gold, Decred, Kaspa and Dash sends are routable**
+  (`route_send_asset` in `core/src/send/mod.rs`; `Chain::send_execution_shape`
+  in `core/src/registry.rs`): each routes to its existing `execute_send` arm
+  with a fee fallback (0.00001 for Zcash, Bitcoin Gold and Kaspa; 0.00002 for
+  Decred and Dash) and private-key support (before: the preflight answered
+  that transfers were not enabled). Bittensor remains the only chain without a
+  send route.
+- **Exports removed**: `core_transaction_explorer_url` (the Aptos
+  `?network=mainnet` suffix is a `txSuffix` field on the explorer record in
+  `core/data/AppEndpointDirectory.json`),
+  `core_supported_private_key_chain_names` (now the `derives_from_private_key`
+  identity column), and `core_simple_chain_risk_probe_config`.
+- **`EthereumSendPreview` is renamed `EvmSendPreview`**
+  (`core/src/send/preview_types.rs`).
+- **CLI acceptance: new assertions** (`scripts/cli-acceptance.sh`): EIP-55
+  accept and refuse, amount formatting for small, large, 18-decimal and dust
+  amounts, and discovery refused on a chain with no enumerating RPC.
+- Tests: 9 new
+  - Amount display 1: a zero, negative or non-finite amount asking for places.
+  - Send routing 1: a chain with a send implementation that the preflight cannot
+    route.
+  - Token decimals 3: a chain assumed to host one decimal count, a family
+    without a metadata client attempting a call instead of using the caller's
+    value, and the set of families asked drifting.
+  - Token discovery 2: the `enumerates_holdings` flag and the client arms
+    disagreeing, and a chain marked that has no enumerating RPC.
+  - Address validation 2: a mixed-case EVM address with a broken checksum
+    accepted, and a chain refusing an address it derived itself.
+- Total: 38 .rs files changed, +1385 −371 lines; data and config files:
+  `core/data/AppEndpointDirectory.json`, `core/data/chains.toml`,
+  `scripts/cli-acceptance.sh`; dependencies unchanged; `#[test]` functions 465
+  → 474.
+
 ## Beta 119: Derive seed import addresses in core
 
 - **`import_wallets` derives a seed import's addresses itself, and `spectra

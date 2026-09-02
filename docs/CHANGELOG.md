@@ -1,5 +1,106 @@
 # Changelog
 
+## Beta 121: Split token catalog into assets and deployments
+
+- **The token catalog is two tables: `[[assets]]` for what a token is,
+  `[[deployments]]` for where it lives** (`core/data/tokens.toml`,
+  `core/src/tokens.rs`)
+  - Name, coingecko id, colour, artwork, tags and comment are written once per
+    token; contract, decimals, standard and `enabled` once per (token, chain). A
+    deployment naming an unknown asset panics at load.
+  - DAI's two names and colours on different chains became one.
+  - `CoreTokenPreferenceEntry` holds a `TokenEntry` (`token`) instead of copying
+    its fields, with `id()` as `chain|contract`; a token added from the CLI
+    takes its category from the catalog's tags (before: always `Custom`).
+- **Prices and fiat rates are asked of every provider at once and merged**
+  (`fetch_prices`, `fetch_fiat_rates`, `merge_in_preference_order` in
+  `core/src/fetch/price.rs`)
+  - Providers run concurrently; the first answer per key in provider order wins
+    (CoinGecko, CoinPaprika, CoinLore; Open ER, ExchangeRate.host, Frankfurter,
+    Fawaz Ahmed); one failing provider no longer loses the others' answers, and
+    only all failing is an error.
+  - The `pricing_provider` and `fiat_rate_provider` settings and their CLI keys
+    are removed (before: one chosen provider, and its failure meant no prices).
+  - No price is pinned to $1.00 any more: `USD_STABLECOINS`,
+    `is_usd_stablecoin`, `stablecoin_fallback_price_usd` and its export are
+    gone, and an unquoted coin is absent from the map.
+- **Staking is one export: `build_staking_tx(StakingActionRequest)`**
+  (`core/src/staking/service.rs`, `core/src/staking/types.rs`)
+  - The request is chain id, `StakingAction` (stake, join pool, unstake,
+    withdraw, claim rewards, deregister, extend lockup), wallet address, amount
+    as a decimal string, targets and months; it replaces 23
+    `<chain>_build_<action>_tx` methods.
+  - An action a chain does not have is refused with `UnsupportedAction`, and a
+    bad field with `MalformedRequest`.
+- **Diagnostics have one history record, `HistoryDiagnostics`**
+  (`core/src/diagnostics/types.rs`, `export.rs`, `aggregate.rs`), with optional
+  scanned count, cursor and error and `per_source` for multi-backend chains;
+  `undecoded_count()` and `decoding_completeness()` are methods.
+  `Chain::diagnostics_shape` and `DiagnosticsShape` are removed.
+- **Chain self-tests are generated for every chain in the catalog**
+  (`run_for_chain` in `core/src/diagnostics/self_tests.rs`, replacing the
+  per-chain spec table and the Dogecoin and Ethereum special cases).
+- **Address validators fixed** (`core/src/validation/address.rs`,
+  `derivation/chains/{zcash,decred,dash}.rs`)
+  - Zcash, Decred and Dash validators take the network, so a derived testnet
+    address passes its own validator (before: the mainnet decoder refused it).
+  - Solana addresses are base58-decoded and must be 32 bytes (before: length and
+    alphabet only); Cardano addresses are bech32-decoded, so the checksum is
+    checked.
+  - `core_validate_string_identifier` and its records are merged into
+    `core_validate_address`; `aptosTokenType` is one more kind.
+- **Registry columns replace chain-name lists** (`core/src/registry.rs`,
+  `send/flow.rs`, `app_core.rs`, `fetch/history_decode.rs`)
+  - `Chain::address_normalization()` lowercases every EVM network's addresses
+    (before: seven of 23 EVM mainnets).
+  - The EVM destination checks run for every EVM chain, and the ENS warning for
+    every EVM chain off Ethereum (before: two name lists; Base and fifteen
+    others raised no warning for a Bitcoin address).
+  - `broadcast_provider_options` covers the EVM family with one `is_evm()` arm;
+    `history_evm_native_asset` reads `native_asset_name` and `gas_token_symbol`
+    for every EVM chain (before: nine names).
+  - `Chain::has_send_preview()` and an exported `extra_output_overhead_bytes`
+    (non-zero only for Litecoin MWEB destinations).
+  - `chain_aliases` resolves names and native symbols through the registry
+    instead of two hand-written tables.
+- **Status trackers are pruned by core** (`prune_status_trackers()`, replacing
+  `retain_status_trackers(ids)`; `core/src/service/state.rs`): core keeps only
+  pending transactions with a hash, and confirmed ones on chains whose poll
+  tracks finality.
+- **One record for a holding**: `CoreCoin` and `state::AssetHolding` are merged
+  into `wallet_domain::AssetHolding`; `holding_identity` is exported.
+- **Exports removed or narrowed**: `fetch_evm_receipt_classification`,
+  `delete_history_records`, `replace_all_history_records`,
+  `wallet_display_name`, `near_parse_history_response` (with its helpers) and
+  `keypool_state_for_display` removed; `upsert_history_records`,
+  `fetch_evm_has_contract_code` and `derive_bitcoin_hd_address_strings` are
+  `pub(crate)`. `keypool_state` no longer persists and returns no error.
+- **`scripts/count-exports.sh`** counts the FFI surface: `#[uniffi::export]`
+  free functions plus every `pub fn` in an exported `impl`.
+- Tests: 28 new, 10 removed
+  - Token catalog 3: two deployments of one token disagreeing about it, and the
+    two tables not covering each other.
+  - Price merging 4: a provider's unique answers dropped, a contested key
+    changing between refreshes, one failure losing the rest, and all-empty
+    treated as failure.
+  - Registry-driven send rules 6 and broadcast providers 2: an EVM chain not
+    lowercased or not checked, a case-significant address folded, an EVM chain
+    without a native asset name or broadcast provider, a routable chain without
+    a preview, and MWEB overhead on another chain.
+  - Staking 4: a staking chain refusing a stake, the supported matrix drifting,
+    and an unsupported action or unknown chain reported wrongly.
+  - Chain aliases 3, self-tests 2, address validation 1, tracker pruning 2,
+    token preferences 1: a chain name not resolving, a chain without a suite, a
+    chain refusing its own derived address, confirmed transactions kept on
+    chains that do not count depth, and an unreadable token-preferences row
+    losing the wallets.
+  - Removed: per-shape diagnostics round-trips and export tests, the dead NEAR
+    history parser's tests, `wallet_display_name`'s test.
+- Total: 39 .rs files changed, +2241 −2362 lines; data and config files:
+  `core/data/tokens.toml`, `scripts/cli-acceptance.sh`,
+  `scripts/count-exports.sh`; dependencies unchanged; `#[test]` functions 474
+  → 492.
+
 ## Beta 120: Render amounts at six significant digits
 
 - **Amounts render at six significant digits chosen per amount, not a per-chain

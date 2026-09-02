@@ -1,5 +1,51 @@
 # Changelog
 
+## Beta 122: Split chain catalog into chains and networks
+
+- **The chain catalog is two tables: `[[chains]]` for what a chain is,
+  `[[networks]]` for each testnet** (`core/data/chains.toml`,
+  `core/src/chains.rs`)
+  - A network inherits every column from its chain except `token_standard`,
+    `native_coingecko_id`, `address_prefix_hint` and the wiki block, and states
+    its own id, name, path and other differences (before: each of 32 testnet
+    rows restated its mainnet's columns, including a coingecko id that had to be
+    overridden).
+  - `primary_use` (identical to `comment` on all 78 rows) is removed;
+    `contract_address_prompt` is derived from `token_standard` and `is_evm` from
+    `category`, which no longer doubles as a testnet flag.
+- **A dashboard row is keyed by (network, standard, contract) and holds one
+  holding** (`CoreDashboardAssetGroup` in `core/src/store/wallet_domain.rs`,
+  `dashboard_asset_grouping_key` in `core/src/formatting.rs`)
+  - The group is `{ id, coin, value_usd, is_pinned }`;
+    `CoreDashboardAssetChainEntry`, `chain_entries`, `representative_coin`,
+    `total_amount` and `total_value_usd` are removed.
+  - Two tokens without a coingecko id on one chain are two rows (before: the key
+    fell back to the symbol and merged them).
+- **Known-token balances report the contract's own decimals**
+  (`fetch_token_balances` in `core/src/service/network.rs`): EVM via
+  `fetch_erc20_metadata`, Sui and Aptos via new `fetch_coin_decimals`, NEAR via
+  `fetch_ft_metadata`, TON via new `fetch_jetton_decimals`; the catalog's value
+  is the fallback when the read fails (before: the caller's value on every
+  family but Tron and Solana).
+- **Where a chain's supplemental explorer endpoints go is a registry column**
+  (`Chain::supplemental_endpoint_slot()`, exposed on the chain identity;
+  `core/src/app_core.rs`): Polkadot and Internet Computer use `Secondary`, every
+  other chain `Explorer`.
+- Tests: 12 new
+  - Chain catalog 6: the two tables not covering each other, a network not
+    inheriting its chain's facts, a network inheriting a price, token standard,
+    address hint or wiki block, and derived columns disagreeing with their
+    source.
+  - Supplemental endpoints 3: Hyperliquid's supplement lost, a chain other than
+    Polkadot and ICP using `Secondary`, and a supplement overwriting a chain's
+    primary endpoints.
+  - Token balance decimals 2: an unreadable contract reported as zero, and an
+    empty token list making a request.
+  - Dashboard 1: two contracts on one chain merged into one row.
+- Total: 12 .rs files changed, +701 −246 lines; data and config files:
+  `core/data/chains.toml`; dependencies unchanged; `#[test]` functions 492 →
+  504.
+
 ## Beta 121: Split token catalog into assets and deployments
 
 - **The token catalog is two tables: `[[assets]]` for what a token is,

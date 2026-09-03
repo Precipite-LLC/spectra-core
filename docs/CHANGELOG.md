@@ -1,5 +1,48 @@
 # Changelog
 
+## Beta 123: Add chain and asset wiki catalogs
+
+- **The chain wiki's editorial fields moved out of the chain catalog** (new
+  `core/data/chain-wiki.toml`; `ChainWikiEntry`, `list_chain_wiki()` in
+  `core/src/chains.rs`): `tags`, `comment`, `family`, `consensus` and
+  `state_model` are one row per chain in their own file, joined by `chain`,
+  and reachable only through `list_chain_wiki()`; `ChainEntry` drops from 23
+  fields to 17 and `list_all_chains()` no longer carries them.
+- **A wiki indexed by coin** (new `core/src/wiki.rs`, `list_asset_wiki()`,
+  `AssetWikiEntry`, `AssetWikiPlace`; new `core/data/crypto-wiki.toml`)
+  - One row per coin, 66 in all: the distinct coins the chains run on plus the
+    catalog's tokens, with CRO counted once. Each row lists `lives_on`, every
+    chain and standard it exists on with a contract or none when native; native
+    places sort first in catalog order.
+  - Each coin has a `comment` and, for native coins, a `total_circulation_model`
+    (which moved here from the chain rows); the token catalog's per-token
+    `comment` is removed.
+- **A dashboard row is an asset across chains** (`CoreDashboardAssetGroup { id,
+  holdings, is_pinned }`, `CoreDashboardAssetHolding` in
+  `core/src/store/wallet_domain.rs`; `core/src/service/state.rs`)
+  - The row key is the coingecko id (`cg:<id>`), so ETH on Ethereum, Arbitrum,
+    Optimism and Base is one row; `holdings` has one entry per (network,
+    standard, contract), largest value first (before: one row per network).
+  - A holding without a coingecko id is keyed `contract:<chain>|<contract>`, so
+    an unvouched token is always its own row.
+- **Market-data ids corrected** (`core/data/tokens.toml`,
+  `core/src/fetch/price.rs`): CRO `cronos` → `crypto-com-chain` (Cronos's native
+  coin already used it), USDS `sky-dollar` → `usds`, and USD1 and WLFI get
+  `usd1-wlfi` and `world-liberty-financial` (before: empty).
+- **`core_dashboard_supported_token_entries` export removed**
+  (`core/src/store/mod.rs`).
+- Tests: 8 new
+  - Asset wiki 6: a coin listed twice, a coin native to many chains split into
+    rows, a coin native on one chain and a contract on another, a token missing
+    a contract per chain, a wiki row for a coin the app does not have, and the
+    table drifting from the two catalogs.
+  - Catalogs 2: a symbol with two market-data ids across the chain and token
+    catalogs, and a chain wiki row not taking its name from the catalog.
+- Total: 11 .rs files changed (1 new), +664 −181 lines; data and config files:
+  `core/data/chain-wiki.toml`, `core/data/chains.toml`,
+  `core/data/crypto-wiki.toml`, `core/data/tokens.toml`; dependencies
+  unchanged; `#[test]` functions 504 → 512.
+
 ## Beta 122: Split chain catalog into chains and networks
 
 - **The chain catalog is two tables: `[[chains]]` for what a chain is,

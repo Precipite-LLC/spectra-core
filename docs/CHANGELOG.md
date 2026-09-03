@@ -1,5 +1,59 @@
 # Changelog
 
+## Beta 124: Build typed send parameters in one step
+
+- **`execute_send` builds typed send parameters in one match instead of a JSON
+  string parsed back by a second match** (`build_send_params` in
+  `core/src/service/send_execution.rs`; `sign_and_broadcast_send` in
+  `core/src/service/send.rs`; `SendParams`, `SendTokenParams` in
+  `core/src/service/send_params.rs`)
+  - `execute_send` resolves the `Chain` once and passes it to both steps; each
+    chain's amount arithmetic is unchanged, including Tron and Solana token
+    amounts staying on the f64-scaled path and EVM and NEAR on the string-exact
+    one.
+  - The 21 `build_*_send_payload` functions, `parse_params`,
+    `read_evm_overrides`, `render_evm_overrides_fragment` and both `json_escape`
+    copies are deleted (`core/src/send/payload.rs`,
+    `core/src/send/ethereum.rs`).
+  - The Stellar custom-asset signing path (`StellarTokenSendParams`,
+    `sign_and_submit_asset`) is still unreachable from `execute_send` and is
+    marked `#[allow(dead_code)]`.
+- **A history merge reads only its chain's rows** (`history_fetch_for_chain`,
+  `history_fetch_where` in `core/src/store/wallet_db.rs`;
+  `TransactionCommand::Merge`): before, every merge read the whole history
+  table. The scoped fetches share one row decoder.
+- **The simple-chain send preview reads a typed balance summary**
+  (`fetch_simple_chain_send_preview` via `fetch_native_balance_summary` and
+  `summary_display_balance` in `core/src/service/helpers.rs`):
+  `WalletService::fetch_balance`, the free 24-arm `fetch_balance`,
+  `simple_chain_balance_display` and `Chain::native_balance_field` are removed.
+- **Fee estimates are two typed functions** (`bitcoin_fee_rate() -> FeeRate`,
+  `native_fee_estimate(chain) -> NativeFeeEstimate` in
+  `core/src/service/send.rs`), replacing one JSON-returning function with an
+  unreachable EVM arm; `FeePreview`, `fee_preview` and `fee_preview_str` are
+  removed. A chain with no fee is a named error.
+- **The receive selection picks a holding, not a chain**
+  (`core_receive_selection`, `core/src/store/mod.rs`): the native holding, or
+  the first token when there is none; `receive_chains_by_wallet_id` and
+  `WalletTransferAvailability.receive_chains` are removed.
+- **Renames**: tokio's lock re-export is `AsyncRwLock` in
+  `core/src/service/mod.rs`; `XRPSendPreview`, `TONSendPreview`,
+  `ICPSendPreview` are `XrpSendPreview`, `TonSendPreview`, `IcpSendPreview`.
+- Tests: 19 new, 8 removed
+  - Send parameters 9: each chain family scaling its amount and default fee by
+    the wrong unit, EVM overrides dropped, a non-EVM testnet or a token send
+    with no decimals source not refused by name, and the two token amount paths
+    merged.
+  - Balances and fees 6: a chain dividing by another chain's decimals, NEAR's
+    yocto amount divided instead of read, an unknown chain, a static fee not
+    scaled by decimals, and a chain with no fee not named.
+  - History 2: a scoped fetch returning other wallets' or chains' rows, and a
+    bucket collision matching the wrong record.
+  - Receive selection 2: no native holding and no holdings at all.
+  - Removed: the JSON payload builders' tests.
+- Total: 25 .rs files changed, +1818 −2053 lines; data and config files: none;
+  dependencies unchanged; `#[test]` functions 512 → 522.
+
 ## Beta 123: Add chain and asset wiki catalogs
 
 - **The chain wiki's editorial fields moved out of the chain catalog** (new

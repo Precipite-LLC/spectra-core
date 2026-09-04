@@ -1,5 +1,96 @@
 # Changelog
 
+## Beta 125: Separate endpoint kind from capabilities
+
+- **Endpoint records say what an endpoint is and what it is for in separate
+  fields** (`core/data/AppEndpointDirectory.json`, `core/src/app_core.rs`)
+  - `roles` is replaced by `kind` (such as `rpc-node`, `indexer`) and
+    `capabilities` (`read`, `balance`, `history`, `fee`, `broadcast` …), plus
+    `supplementsRpcList`; an EVM node no longer claims address history, and a
+    web link has no capabilities.
+  - Ten EVM chains' JSON-RPC nodes (Sei, Celo, Cronos, opBNB, zkSync Era, Sonic,
+    Berachain, Unichain, Ink, X Layer) are probed as RPC nodes (before: they
+    lacked the `rpc` role and diagnostics reported them unreachable).
+  - Dead endpoints removed, among them `eth.llamarpc.com`, `rpc.ankr.com/eth`,
+    `polygon.llamarpc.com`, three Ethereum Classic nodes, the Blast and Aptos
+    `blastapi.io` hosts, `1rpc.io/mantle`, `rpc.ankr.com/solana`,
+    `near.lava.build`, two TronGrid hosts, two Polkadot nodes and
+    `fullnode.mainnet.sui.io`; `tron-rpc.publicnode.com`, `rpc.polkadot.io` and
+    `etc.etcdesktop.com` added.
+  - `Chain::rpc_health_method` covers Solana (`getHealth`) and Sui.
+- **New `spectra endpoints [--chain]` calls every registered endpoint and
+  reports which answer** (`cli/src/cmd/chain.rs`,
+  `WalletService::probe_chain_endpoints`); a JSON-RPC error body counts as
+  unreachable.
+- **EVM history comes from a per-chain source, and fourteen of 23 EVM chains
+  need no API key** (`Chain::evm_history_source() -> EvmHistorySource` with
+  `Open(base)`, `EtherscanV2`, `Unavailable`; `core/src/fetch/chains/evm.rs`)
+  - `Open` sources (Blockscout, Routescan) are sent the Etherscan V1 query
+    without `chainid` or key; `EtherscanV2` refuses locally without a key;
+    `Unavailable` is an error (before: every EVM chain used Etherscan V2, and a
+    missing key read as "no transactions").
+  - An explorer refusal is told apart from an empty history by the type of
+    `result`.
+  - `normalize_chain_history` has an EVM arm (before: EVM history normalized to
+    nothing).
+  - `spectra chains` prints `historySource` and `needsApiKey` for EVM chains.
+- **The UTXO address walk and receive-address reservation run in core**
+  (`known_utxo_addresses`, `discover_utxo_addresses`, `utxo_receive_address`,
+  `advance_used_utxo_reservations` in `core/src/service/state.rs`; new `spectra
+  pool discover`): activity is one question for all twelve deep-discovery
+  chains (any balance, UTXO or history), and the UTXO testnets are walked like
+  their mainnets.
+- **A wallet can be stored without a password**
+  (`core/src/store/wallet_secrets.rs`: `store_seed_phrase`, `store_private_key`,
+  `load_seed_phrase`, `load_private_key`, `has_signing_material`;
+  `WalletService::wallet_secret_state`, `store_wallet_seed_phrase`,
+  `store_wallet_private_key`, `wallet_seed_phrase`, `wallet_private_key`,
+  `delete_wallet_secrets`)
+  - Sealed and unsealed are told apart by whether a verifier exists; storing
+    unsealed deletes any salt and verifier, and adding a password seals what was
+    stored in the clear.
+  - `spectra wallet import --no-password` stores an unsealed seed; it conflicts
+    with `--password-file`.
+  - The secret store keys are core's: the descriptors'
+    `seed_phrase_store_key`, `password_store_key` and `private_key_store_key`
+    and the `create_password_verifier` and `verify_password_verifier` exports
+    are removed.
+- **Send affordability counts the fee in core** (`send_affordability`,
+  `SendAffordabilityInput`, `SendAffordability` in `core/src/send/mod.rs`; new
+  `spectra send affordability`): the verdicts are affordable, amount exceeds
+  balance, amount plus fee exceeds a native balance, or fee exceeds the gas
+  balance for a token send; the gas asset and fee decimals come from the
+  registry.
+- **The recipient check is one core call returning two booleans**
+  (`WalletService::send_destination_risk`, replacing `fetch_evm_address_probe`;
+  new `spectra send probe`); the sentence is built by the front end.
+- **New export `evm_transaction_status`** (`core/src/service/network.rs`)
+  reads a broadcast EVM transaction's receipt: `None` while pending, otherwise
+  confirmed and whether it reverted.
+- **CLI acceptance: new sections** (`scripts/cli-acceptance.sh`): endpoint
+  kinds, EVM history source, UTXO address discovery, wallets with no password,
+  send affordability and the destination probe.
+- Tests: 24 new
+  - Endpoint records 4: an EVM node claiming history, a record kind no reader
+    understands, the two vocabularies overlapping, and a web link with
+    capabilities.
+  - EVM history 7: an explorer refusal read as an empty history, a populated
+    result rejected for its message, an open source sent a key, Etherscan V2
+    asked without one, an unserved chain reported as a missing key, and the
+    family table missing a chain or testnet.
+  - Affordability 6: a governance token treated as the gas asset, a fee quoted
+    at the wrong decimals, a token send checked against the fee first, an
+    unresolvable chain waved through, and an unknown chain given a clean
+    verdict.
+  - UTXO discovery 2: a testnet missing from its mainnet's set, and a chain
+    without the walk doing work.
+  - Wallet secrets 5: a password-less wallet not reading back, adding or
+    dropping a password leaving stale material, the password asked of an
+    unsealed wallet, and a private key that cannot be stored unsealed.
+- Total: 21 .rs files changed, +2082 −206 lines; data and config files:
+  `core/data/AppEndpointDirectory.json`, `scripts/cli-acceptance.sh`;
+  dependencies unchanged; `#[test]` functions 522 → 546.
+
 ## Beta 124: Build typed send parameters in one step
 
 - **`execute_send` builds typed send parameters in one match instead of a JSON

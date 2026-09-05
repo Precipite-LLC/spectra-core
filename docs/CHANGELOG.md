@@ -1,5 +1,46 @@
 # Changelog
 
+## Beta 127: Resolve icon artwork by coin symbol
+
+- **`is_valid_send_address` validates the normalized address**
+  (`core/src/send/flow.rs`): a 64-hex Sui address typed without `0x` is
+  accepted, as `AddAddressBookEntry` already accepted it (before: the composer
+  refused it).
+- **Icon artwork is resolved by the coin's symbol** (`core_icon_asset_name`,
+  replacing `core_normalized_icon_identifier`;
+  `core/src/store/chain_aliases.rs`)
+  - A token draws its own mark on every chain it lives on, a chain ticker draws
+    the chain, and a gas token falls back to the chain that pays in it; an
+    unknown symbol resolves to nothing (before: artwork keyed on the chain, so a
+    coin held away from home drew a letter).
+  - `icons/crypto/usdb.svg` added.
+- **Monero takes the shared send submit path**
+  (`Chain::uses_generic_send_submit`, `core/src/registry.rs`).
+- **Shared BIP-32 and SLIP-10 code moved into
+  `core/src/derivation/primitives.rs`** (`ExtendedPrivateKey`, `hmac_sha512`,
+  `parse_slip10_ed25519_path`, `derive_slip10_ed25519_key`), replacing
+  byte-identical copies in the Aptos, Cardano, Decred, EVM, ICP, Kaspa, Monero,
+  Solana, Stellar, Sui, TON, Tron and XRP derivation modules; behaviour
+  unchanged.
+- **`core_evm_chain_context_tag` export removed** with its four tests
+  (`core/src/send/flow.rs`).
+- Tests: 11 new, 4 removed
+  - Send addresses 2: a Sui address without its prefix judged differently by the
+    composer and the store, and any mainnet answering differently before and
+    after normalizing.
+  - Send builder 1: a mainnet the router offers that `build_send_params` cannot
+    build, which would fail after the user authorised the send.
+  - Registry 2: a UTXO testnet not polling like its mainnet, and Monero lacking
+    the preview the shared path needs.
+  - Icon artwork 6: a token drawing the chain's mark, a chain ticker or gas
+    token without artwork, a wiki coin without artwork, a named mark with no
+    file, and an unknown symbol resolving to something.
+- Docs: `docs/FFI-BOUNDARY.md` on checking an export is unused (`with_foreign`
+  traits) and on exports with no Rust coverage.
+- Total: 28 .rs files changed, +554 −1126 lines; data and config files:
+  `core/Cargo.toml`, `icons/crypto/usdb.svg`; dependencies unchanged;
+  `#[test]` functions 549 → 556.
+
 ## Beta 126: Move endpoint directory to TOML
 
 - **The endpoint directory is `core/data/endpoints.toml`** (replacing

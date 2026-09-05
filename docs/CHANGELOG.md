@@ -1,5 +1,33 @@
 # Changelog
 
+## Beta 126: Move endpoint directory to TOML
+
+- **The endpoint directory is `core/data/endpoints.toml`** (replacing
+  `core/data/AppEndpointDirectory.json`; `TomlEndpoint` in
+  `core/src/app_core.rs`)
+  - Rows may omit empty fields, and the file carries comments: the two
+    vocabularies, why `history` needs care, and per-row notes on what was
+    verified.
+  - New export `app_core_endpoint_tag(url) -> Option<AppCoreEndpointTag>` gives
+    an endpoint's kind and capabilities for a settings caption; a trailing slash
+    is ignored, and a URL the catalog does not list has no tag.
+- **Bittensor sends are routable** (`route_send_asset` in
+  `core/src/send/mod.rs`, `Chain::uses_generic_send_submit`,
+  `SendPreview::Bittensor` in `core/src/send/flow.rs` and
+  `preview_decode.rs`): it routes to `"bittensor"` and takes the shared submit
+  path with a `SimpleChain` preview shape under its own preview tag; no chain
+  is left without a send route.
+- **`simple_chain_default_fee_raw` removed**
+  (`core/src/send/preview_decode.rs`): a second static-fee table with no caller,
+  which disagreed with `Chain::static_fee_units` on eight of its eleven rows.
+- Tests: 3 new
+  - Endpoint tags 3: a catalog endpoint reporting the wrong kind or
+    capabilities, a trailing slash treated as a different endpoint, and an
+    unlisted URL given a tag.
+- Total: 6 .rs files changed, +190 −36 lines; data and config files:
+  `core/data/AppEndpointDirectory.json`, `core/data/endpoints.toml`;
+  dependencies unchanged; `#[test]` functions 546 → 549.
+
 ## Beta 125: Separate endpoint kind from capabilities
 
 - **Endpoint records say what an endpoint is and what it is for in separate

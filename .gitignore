@@ -1,24 +1,5 @@
 # macOS
 .DS_Store
 
-# Partial-download placeholder files
-.!*!*
-
 # Rust
-**/target/
-.rust-build/
-**/*.rs.bk
-
-# Test / diagnostics
-*.log
-*.tmp
-*.swp
-*.swo
-*.orig
-
-# Local secrets / environment files
-.env
-.env.*
-*.pem
-*.key
-*.p12
+target/

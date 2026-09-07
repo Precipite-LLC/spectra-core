@@ -1,5 +1,24 @@
 # Changelog
 
+## Beta 128: Shorten README and architecture docs
+
+- **Docs rewritten shorter; no code changed.**
+  - `README.md`: a short product statement and direction, a "Development"
+    section naming the core, the CLI and the apps, links to the docs, and the
+    CLI help command (before: long ethos, "what Spectra is and is not" and
+    security-philosophy sections).
+  - `docs/ARCHITECTURE.md` reorganised into "Workspace", "Ownership", "Chain
+    rules" and "Boundary design".
+  - `docs/FFI-BOUNDARY.md` reorganised: "What crosses, and how" and "Traps"
+    become "Export shapes", "Runtime and storage traps" and "Callers and
+    coverage".
+- **`.gitignore` trimmed**: the placeholder, Rust backup, log, swap and
+  secret-file patterns removed;
+  `**/target/` becomes `target/`.
+- Docs: `README.md`, `docs/ARCHITECTURE.md`, `docs/FFI-BOUNDARY.md`, as above.
+- Total: no .rs files changed; data and config files: `.gitignore`;
+  dependencies unchanged; `#[test]` functions unchanged at 556.
+
 ## Beta 127: Resolve icon artwork by coin symbol
 
 - **`is_valid_send_address` validates the normalized address**

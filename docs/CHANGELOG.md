@@ -1,5 +1,44 @@
 # Changelog
 
+## Beta 129: Validate EVM send overrides
+
+- **EVM send overrides are validated and reach both native and token sends**
+  (new `core/src/send/evm_overrides.rs`, `EvmSendOverridesInput::resolve`;
+  `core/src/service/send_execution.rs`)
+  - The chain, numeric signs, hex bytes and access-list schema, address and
+    storage-key sizes are checked; an access list is carried into the
+    transaction (before: it was discarded), malformed calldata is refused
+    (before: it became absent), and a negative nonce or gas value is refused
+    (before: it wrapped to an unsigned integer).
+  - Explicit empty calldata stays distinct from absent calldata; custom calldata
+    or a non-empty access list requires an explicit gas limit.
+  - Unknown chains and malformed overrides fail before key derivation or network
+    reads.
+  - New `spectra send overrides [--chain] [--nonce] [--gas-limit] [--calldata]
+    …` resolves overrides offline; invalid input exits 3.
+- **Custom EVM fees are parsed in core into a configuration or a typed error**
+  (`parse_evm_custom_fees`, `EvmCustomFeeError` in `core/src/send/ethereum.rs`,
+  replacing `core_ethereum_custom_fee_validation` and
+  `EthereumCustomFeeValidationCode` in `core/src/store/mod.rs`)
+  - Both fees must be finite, at least one wei and within the u64-wei range, and
+    max must cover priority (before: infinity was accepted); preview and send
+    construction enforce the same checks.
+  - New `spectra send fees --max-fee <gwei> --priority-fee <gwei>`; `inf`,
+    sub-wei and overflow values exit 3.
+- **CLI acceptance: new assertions** (`scripts/cli-acceptance.sh`) for `send
+  fees` and `send overrides`.
+- Tests: 9 new
+  - Custom fees 3: a fee converting to the wrong wei, an infinite, sub-wei or
+    overflowing fee accepted, and a preview built from invalid fees.
+  - Overrides 3: bytes dropped on resolve, a malformed field defaulted instead
+    of refused, and empty calldata conflated with absent.
+  - Send builder 3: invalid fees reaching the builder without the UI parser,
+    overrides missing from native or token sends, and malformed overrides
+    reaching keys or the network.
+- Total: 6 .rs files changed (1 new), +492 −108 lines; data and config files:
+  `scripts/cli-acceptance.sh`; dependencies unchanged; `#[test]` functions 556
+  → 565.
+
 ## Beta 128: Shorten README and architecture docs
 
 - **Docs rewritten shorter; no code changed.**

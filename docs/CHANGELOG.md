@@ -1,5 +1,60 @@
 # Changelog
 
+## Beta 130: Route state writes through one writer
+
+- **Persistent state writes go through one service writer and publish only after
+  SQLite commits** (`core/src/service/state.rs`, `core/src/store/wallet_db.rs`)
+  - App-state and event snapshots are saved in order; keypool and address writes
+    and deletes leave memory unchanged when SQLite fails (before: memory changed
+    first).
+  - An admitted write finishes even when the caller cancels its wait.
+  - Opening a database uses the same writer and loads all tables before
+    publishing; malformed event data is refused instead of silently cleared.
+  - Deleting a wallet's combined records is one SQLite transaction.
+- **A send amount is one exact decimal string** (`SendExecutionRequest`;
+  `parse_raw_amount` in new `core/src/send/amount_input.rs`;
+  `core/src/service/send_execution.rs`)
+  - Every native and token builder converts with checked integer arithmetic and
+    refuses invalid syntax, more decimals than the asset has, and overflow
+    (before: a float plus an optional string, which chains rounded, truncated or
+    ignored). Precision is bounded to 38 digits for u128, and protocol u64 and
+    i64 limits are checked before signing.
+  - Zero stays allowed for native EVM sends; other transfers require a positive
+    amount.
+  - New `spectra send amount --chain <c> --amount <n>` prints the raw units;
+    `decimal_str_to_raw_units` and `amount_to_raw_units_string` in
+    `core/src/send/preview_decode.rs` are removed.
+- **Receive-address advancement compares and reserves atomically**
+  (`core/src/service/state.rs`): a probe result for an index that is no longer
+  current does nothing, and the successor skips addresses discovered while the
+  probe was in flight (before: a stale probe could discard a newer reservation).
+- **The manual EVM nonce is parsed in core** (`parse_evm_nonce`, `EvmNonceError`
+  in `core/src/send/ethereum.rs`, replacing
+  `core_ethereum_manual_nonce_validation` and
+  `EthereumManualNonceValidationCode`)
+  - The range is the signed i64 of the preview and FFI fields (before: Int32 in
+    the app); signed, fractional, hexadecimal and overflowing text is refused.
+  - Previews refuse a negative nonce from the caller or the RPC.
+- **CLI acceptance: new assertions** (`scripts/cli-acceptance.sh`) for exact
+  amounts and the nonce range.
+- Tests: 14 new, 2 removed
+  - State writes 5: concurrent commands and events disagreeing with the reopened
+    database, a failed commit publishing or not retrying, failed keypool or
+    address writes changing memory, a failed log commit publishing, and a
+    cancelled caller interrupting a commit.
+  - Receive advancement 2: concurrent probes advancing a reservation they did
+    not check, and a successor ignoring addresses discovered mid-probe.
+  - Send amounts 4: units lost beyond float precision, invalid precision,
+    Unicode or overflow accepted, exact amounts not reaching signing params, and
+    overflow at the builder.
+  - EVM nonce 3: a valid nonce across the FFI range refused, a negative nonce
+    reaching a preview, and malformed or overflowing input accepted.
+  - Removed: the float and exact decimal-to-raw-units tests in
+    `preview_decode.rs`, with the helpers they covered.
+- Total: 12 .rs files changed (1 new), +1118 −586 lines; data and config
+  files: `scripts/cli-acceptance.sh`; dependencies unchanged; `#[test]`
+  functions 565 → 577.
+
 ## Beta 129: Validate EVM send overrides
 
 - **EVM send overrides are validated and reach both native and token sends**

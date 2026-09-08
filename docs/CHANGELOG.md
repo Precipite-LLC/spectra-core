@@ -1,5 +1,75 @@
 # Changelog
 
+## Beta 131: Resolve send signing identity from stored wallet
+
+- **A send names a wallet, and core resolves its signing identity from storage**
+  (new `core/src/service/send_identity.rs`; `SendExecutionRequest`; new `spectra
+  send identity --from <wallet> [--chain]`)
+  - The request carries a wallet id and an optional unlock password; core
+    resolves the stored path and overrides and exactly one signing source
+    (before: the caller passed chain, sender, derivation data and two optional
+    secrets, and the seed won when both were given).
+  - A missing or watch-only wallet, an unrelated chain, ambiguous secret
+    material and an address that disagrees with the derived key are refused
+    before any provider read; a private-key wallet needs no derivation path.
+  - Monero checks wallet-rpc account 0 against the resolved sender and submits
+    through that same endpoint; a mismatch refuses, and a failed transfer is not
+    retried on another endpoint. A NEAR named account is resolved by name, while
+    an implicit account id must match the derived key.
+- **Keypool reads use an indexed projection of source and change paths**
+  (`core/src/store/wallet_db.rs`): SQLite expression indexes scoped to wallet
+  and chain, so transaction bodies are not loaded (before: every read decoded
+  the wallet's whole history). An unchanged reservation is not written again; a
+  newly discovered floor still is.
+- **TRC-20 symbol and decimals are cached for balance reads** (new
+  `core/src/fetch/chains/tron/metadata_cache.rs`): up to 256 entries for five
+  minutes, keyed by chain, endpoint list and contract; concurrent requests share
+  one result, failures are not kept, and send preparation bypasses the cache.
+- **UTXO address discovery derives the external xpub once and probes four
+  addresses at a time** (`core/src/service/state.rs`,
+  `core/src/fetch/chains/{bitcoin,bitcoin_cash,bitcoin_sv,dogecoin,litecoin}.rs`)
+  - Public children are derived from the account xpub on a blocking worker, and
+    no mnemonic is held during network probes (before: BIP-39 and the full
+    BIP-32 path per index).
+  - Activity comes from confirmed and pending counters (Esplora, Blockbook,
+    BlockCypher) or BSV's balance and history index, without transaction bodies;
+    results return in index order.
+  - A missing counter, malformed response or provider failure is an error
+    instead of "unused", and a failed probe never advances a reservation.
+  - `spectra pool discover` opens the selected database and secret store
+    (before: a service with no wallets); `spectra pool next` prints the derived
+    receive address.
+- **State commands write only what changed** (`core/src/service/state.rs`,
+  `core/src/store/wallet_db.rs`): an incremental write set in one transaction; a
+  settings change writes only its metadata, and a no-op command writes nothing
+  (before: every wallet and address-book row was replaced).
+- **Database connections are owned per database**
+  (`core/src/store/wallet_db.rs`): weak handles replace a process-global map
+  held under one mutex; each database locks independently, the service keeps its
+  connection until rebind or drop, and SQLite waits up to five seconds on file
+  locks.
+- **CLI acceptance: new assertions** (`scripts/cli-acceptance.sh`) for `send
+  identity`, `pool next` addresses and reservation stability after reopening.
+- Tests: 22 new
+  - Send identity 8: an EVM chain resolving a different identity, a mismatched,
+    missing or watch-only wallet accepted, ambiguous material resolved to a key,
+    a private-key wallet needing a path, a wrong password unlocking, a mainnet
+    not resolving from stored data, Monero submitting through an unchecked
+    endpoint, and a NEAR implicit account not matching the key.
+  - Discovery 4: public children differing from full derivation, probes not
+    bounded or out of order, pending or spent addresses missed, and malformed
+    activity advancing a reservation.
+  - TRC-20 cache 3: stale or failed metadata kept, a cancelled initializer
+    stranding readers, and sends or new sources reading cached values.
+  - Writes and connections 7: a setting update rewriting other rows, an
+    unchanged reservation written again, the keypool projection leaking across
+    wallets or missing edits, incremental writes not rolling back as one, one
+    locked database blocking another, and connections not shared or not
+    released.
+- Total: 28 .rs files changed (4 new), +1915 −432 lines; data and config
+  files: `scripts/cli-acceptance.sh`; dependencies unchanged; `#[test]`
+  functions 577 → 599.
+
 ## Beta 130: Route state writes through one writer
 
 - **Persistent state writes go through one service writer and publish only after

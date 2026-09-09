@@ -1,5 +1,146 @@
 # Changelog
 
+## Beta 132: Refuse guessed gas, fees and expiry in signing
+
+- **Signing refuses instead of guessing gas, fees and expiry**
+  (`core/src/send/chains/evm.rs`, `core/src/send/ethereum.rs`,
+  `core/src/send/chains/zcash.rs`, `core/src/service/send_execution.rs`)
+  - EVM native and ERC-20 signing estimate gas over the final calldata, value,
+    nonce, fees and access list; a failed, zero or overflowing estimate refuses
+    (before: native used 21,000 and ERC-20 fell back to 65,000). An explicit
+    positive gas limit still skips estimation, and the 20% buffer rounds up in
+    checked integers.
+  - An `eth_feeHistory` block with an empty reward list reads as a zero priority
+    fee; a missing `reward` array is still an error.
+  - DOGE fee rates, ADA fees and Sui budgets convert the shortest decimal form
+    exactly and refuse non-positive, non-finite, over-precise and out-of-range
+    values before identity reads (before: a rounding, saturating float cast).
+    New `spectra send fee-units --chain <c> --amount <n>`.
+  - Zcash expiry propagates a failed tip read and refuses when tip + 40 does not
+    fit u32 (before: a failed read became height 0).
+  - EVM and Tron token metadata failures abort the send (before: fell back to
+    the caller's decimals).
+- **UTXO builders share checked accounting, wire encoding and fallback fees**
+  (new `core/src/send/chains/accounting.rs` and `wire.rs`;
+  `core/src/send/chains/{bitcoin,bitcoin_cash,bitcoin_gold,bitcoin_sv,dash,decred,dogecoin,litecoin,zcash,cardano}.rs`)
+  - BCH, BSV, BTG, DASH, DOGE, LTC, ZEC, DCR and ADA sum inputs and fee in
+    checked arithmetic and refuse zero sends (before: insufficient funds
+    saturated into zero change).
+  - Cardano refuses change below the minimum (before: small change was dropped
+    without adjusting the explicit fee, leaving an unbalanced body).
+  - A fee the caller does not supply falls back to `Chain::static_fee_units`,
+    the value the send screen quotes (before: Litecoin signed 10,000 against a
+    1,000 quote and Bitcoin Cash 1,000 against 2,000).
+  - Bitcoin legacy coin selection sizes outputs from `SpendSizing`, so selected
+    and pinned coins pay the same fee (34 vbytes per P2PKH output, before 31).
+  - A malformed txid is an error (before: `unwrap_or_default()` built an empty
+    outpoint), and `sign_p2wpkh` parses the from-address before coin selection
+    like the other signers.
+- **Failed reads are errors, not zeros**
+  (`core/src/fetch/chains/{evm,tron,solana}.rs`, `core/src/service/network.rs`,
+  `core/src/store/wallet_db.rs`)
+  - TRC-20 integers must be one complete uint256 word with no high bits and
+    decimals within 38 (before: the low u128 bits and a u8 cast).
+  - Token balance reads propagate provider errors; within `fetch_token_balances`
+    an unreadable token is left out rather than failing the others, and
+    `send_destination_risk` refuses a token it got no row for. SPL reads sum
+    every account for a mint (before: the first).
+  - EVM previews require valid amount input and successful nonce, gas, balance
+    and fee reads.
+  - Keypool reads, reservations and advancement return a failed history query as
+    an error, and out-of-range indices refuse; the keypool export now throws.
+  - An unreadable `token_preferences`, `price_alerts` or `fiat_rates_from_usd`
+    row is logged and dropped while its bytes stay stored; unreadable settings
+    or wallet rows still fail the load.
+- **One Blockbook client for Litecoin, Bitcoin Cash, Bitcoin Gold, Zcash and
+  Dash** (new `core/src/fetch/chains/blockbook.rs`, `BlockbookClient<N>`),
+  replacing five private copies; Bitcoin Cash normalizes CashAddr for every
+  read, including `has_activity`.
+- **History normalization fixes** (`core/src/service/history_derived.rs`,
+  `core/src/fetch/history.rs`)
+  - UTXO testnets normalize through their mainnet's shape (before: empty).
+  - `amount` is always a magnitude with direction in `kind`, and a row with no
+    amount is kept at zero on every chain.
+  - EVM native history uses the requested page and size (page ≥ 1, size 1–500),
+    and either provider failing fails the read.
+- **History and balance refresh run in core over the wallets it holds** (new
+  `core/src/service/history_refresh.rs`; `fetch/refresh_engine.rs`)
+  - `refresh_chain_history` plans, fetches, builds and merges one chain's
+    history and reports wallets refreshed and failed and records added and
+    updated; record ids are dashed v4 UUIDs. New `spectra history <wallet>
+    --save`.
+  - `refresh_evm_chain_history` does the same for the EVM family with per-wallet
+    diagnostics rows; `core_evm_refresh_targets`, `history_evm_native_asset` and
+    `plan_evm_transaction_records` are no longer exported.
+  - `BalanceRefreshEngine::sync_entries` builds the refresh list from core's
+    wallets, using `WalletSummary::active_address` for the network the wallet is
+    on; the CLI no longer builds its own list.
+- **A seed import stores an address for every network of the chain's family**
+  (`core/src/derivation/import.rs`, `WalletSummary`)
+  - Each network's address is in its own slot, so switching to a testnet is a
+    lookup; the Ethereum and Ethereum Classic slots are filled from the wallet's
+    own address. `core_resolve_derived_or_stored_address` and
+    `DerivedAddressPostProcess` are removed.
+  - Wallets imported before this change hold only their mainnet slot and are
+    re-imported, not migrated.
+- **Replaceable pending sends are a core answer** (`replaceable_sends` in
+  `core/src/service/history_derived.rs`; new `spectra txs --replaceable
+  [--wallet]`): any EVM chain's pending send with a hash; Speed Up only for a
+  gas-asset send, Cancel for both.
+- **Tor settings and the kill switch are core settings**
+  (`AppSettings::tor_enabled`, `tor_use_custom_proxy`,
+  `tor_custom_proxy_address`, `tor_kill_switch`; CLI keys `tor-enabled`,
+  `tor-custom-proxy`, `tor-proxy-address`, `tor-kill-switch`; `core/src/tor.rs`,
+  `core/src/fetch/http.rs`)
+  - The proxy address must be a `socks5://` or `socks5h://` URL with host and
+    port; an empty value restores the default.
+  - While Tor is wanted, the kill switch is on and Tor is not ready,
+    `fetch::http` refuses requests (before: no code read the switch).
+  - `bootstrap_tor` applies the SOCKS proxy before publishing `Running`.
+- **The display currency is one of twelve codes** (`FIAT_CURRENCY_CODES` in
+  `core/src/store/state.rs`): `SetFiatCurrency` refuses any other with an event,
+  and the CLI exits 3.
+- **A settings update core cannot store reports the refusal**
+  (`appSettingRejected`, `core/src/store/state.rs`).
+- **Fiat cross-rates are core state** (`CoreAppState::fiat_rates_from_usd` with
+  its own row; `refresh_fiat_rates`; new `spectra currency --rates` and
+  `--refresh-rates`): a provider failure leaves stored rates alone;
+  `price_merge_fiat_rate_updates` is removed.
+- **The RPC self-test covers any EVM chain** (`self_tests_run_evm_rpc` in
+  `core/src/diagnostics/self_tests.rs`, replacing the Ethereum-only
+  `self_tests_run_ethereum_rpc`): it checks the node against
+  `Chain::evm_chain_id` and refuses a non-EVM chain.
+- **`core_diagnostics_json_shape_ok` export removed**
+  (`core/src/diagnostics/export.rs`).
+- **CLI acceptance: new sections** (`scripts/cli-acceptance.sh`): checked fee
+  units, addresses per network, replaceable sends and Tor routing.
+- Tests: 70 new
+  - Signing and fees 29: gas estimates skipped or swallowed, fee-history samples
+    missing or malformed, float fee conversion, Zcash expiry overflow or an
+    unavailable tip, unchecked UTXO totals, Cardano change, fallback fees
+    disagreeing with the quote, P2PKH sizing, Bitcoin layouts (stable
+    signatures, Taproot, dust, OP_RETURN size, insufficient funds, coin
+    selection, RBF), wire encoding and malformed txids, and failed token
+    metadata.
+  - Reads and balances 11: partial uint256 values or invalid TRC-20 decimals, an
+    unreadable token failing the others or reading as an empty wallet, malformed
+    SPL accounts, Blockbook clients without endpoints, EVM history pages and
+    provider errors, and EVM previews without every RPC read.
+  - History 12: chain shapes, testnets, signed amounts, malformed input and
+    ISO-8601 parsing; history refresh targets, network selection, record ids,
+    token descriptors, unserved chains, non-EVM refusal and the empty case.
+  - Replaceable sends 5: a non-EVM chain offered, a token send sped up, a row
+    with nothing to replace, and the store answer changing across reopen or on
+    an unopened store.
+  - Refresh entries, keypool and settings 12: entries for the wrong network,
+    xpub, missing address or EVM family; unreadable keypool history; per-network
+    import addresses; Tor settings and the kill switch; currency codes; stored
+    fiat rates; and rebuildable metadata versus settings.
+  - Diagnostics 1: a non-EVM chain probed for a JSON-RPC chain id.
+- Total: 111 .rs files changed (4 new), +6672 −4010 lines; data and config
+  files: `scripts/cli-acceptance.sh`; dependencies unchanged; `#[test]`
+  functions 599 → 669.
+
 ## Beta 131: Resolve send signing identity from stored wallet
 
 - **A send names a wallet, and core resolves its signing identity from storage**

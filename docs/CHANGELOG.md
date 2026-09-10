@@ -1,5 +1,72 @@
 # Changelog
 
+## Beta 133: Sign sends for the wallet's own network
+
+- **A send is signed for the network the wallet is on** (`execute_send` via
+  `WalletSummary::network_chain`, `core/src/service/send_execution.rs`; CLI
+  endpoints resolved the same way): before, a send with Sepolia selected signed
+  chain id 1 against mainnet endpoints. The wallet's own record wins over the
+  family selection, and another family's selection does not move it.
+- **Sign without broadcasting** (`SendExecutionRequest::sign_only`,
+  `wants_sign_only`, `SendExecutionResult::signed_payload`;
+  `Chain::supports_sign_only`)
+  - One request field honoured by the EVM and Bitcoin builders returns the
+    signed payload as a typed field (before: a flag on the EVM overrides only,
+    and hard-coded `false` for Bitcoin).
+  - A chain whose builder cannot stop before broadcasting (anything outside the
+    EVM family and Bitcoin) refuses before any key is read; a run that ends with
+    no payload is an error.
+  - `spectra send broadcast` gains `--sign-only` (no `--yes` needed),
+    `--gas-limit` and `--nonce`.
+- **Balance and history fetches follow the wallet's network and file under the
+  family** (`RefreshEntry` with both ids, `core/src/fetch/refresh_engine.rs`;
+  `core/src/service/history_refresh.rs`): before, a testnet wallet read its
+  address from the mainnet endpoints and got zero. The Bitcoin xpub arm also
+  follows the network (before: it compared against `"bitcoin"` and always read
+  Bitcoin's endpoints).
+- **Pending-status polling is one core loop** (new
+  `core/src/service/pending_status.rs`, `poll_pending_transactions`): it selects
+  the records each chain's poll shape tracks (UTXO status, history txids, EVM
+  receipt), fetches on the wallet's network, applies the results and returns
+  what changed. `transactions_due_for_status_poll`, `record_status_poll`,
+  `apply_resolved_pending_statuses`, `fetch_utxo_tx_status_typed` and
+  `evm_transaction_status` are no longer exported.
+- **Bitcoin history refresh runs in core** (`refresh_bitcoin_history`)
+  - The account xpub is derived from the stored seed with the wallet's own
+    BIP-39 passphrase (before: the empty string, so a passphrase wallet walked
+    an empty range); a sealed wallet falls back to its stored address.
+  - An entry with no timestamp keeps the merge's sentinel instead of the refresh
+    time, and a failed fetch keeps the wallet's cursor.
+  - Seed material is read through `load_signing_material`, and
+    `SensitiveOverrides` is shared with `send_identity`;
+    `fetch_bitcoin_hd_history_page` is no longer exported. The stored cursor
+    still does not page.
+- **Multi-address UTXO history refresh runs in core**
+  (`refresh_utxo_chain_history`): a wallet with any address that did not answer
+  merges nothing and counts as failed (before: it merged a partial netting).
+  `core_refresh_targets` and `history_aggregate_by_transaction` are no longer
+  exported.
+- **Bitcoin send previews and fee rates take the wallet's network**
+  (`fetch_bitcoin_hd_send_preview_typed`, `bitcoin_fee_rate(chain)` in
+  `core/src/service/network.rs` and `send.rs`); a chain outside the Bitcoin
+  family is refused.
+- **A `berausd.svg` icon added** (`icons/crypto/`).
+- **CLI acceptance: new "sign without broadcasting" section**
+  (`scripts/cli-acceptance.sh`): a chain that cannot stop is refused by name,
+  and a broadcast without `--yes` is a usage error.
+- Tests: 8 new
+  - Send network 2: a send signing for the family mainnet, and the two sign-only
+    routes disagreeing.
+  - History refresh 4: a testnet wallet fetching mainnet or filing under its
+    network, a UTXO wallet with no addresses not skipped, a partly answered
+    wallet storing a wrong netting, and a Bitcoin wallet with nothing to fetch
+    for.
+  - Pending status 2: a poll shape selecting the wrong records, and an unpolled
+    chain doing work.
+- Total: 21 .rs files changed (1 new), +2011 −413 lines; data and config files:
+  `icons/crypto/` (1), `scripts/` (1); dependencies
+  unchanged; `#[test]` functions 669 → 677.
+
 ## Beta 132: Refuse guessed gas, fees and expiry in signing
 
 - **Signing refuses instead of guessing gas, fees and expiry**

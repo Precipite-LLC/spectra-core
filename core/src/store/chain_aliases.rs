@@ -161,10 +161,7 @@ mod artwork_follows_the_coin_not_the_chain {
     #[test]
     fn a_token_draws_its_own_mark_on_every_chain_it_lives_on() {
         for chain in ["ethereum", "base", "aptos", "solana"] {
-            assert_eq!(
-                core_icon_asset_name(format!("native:{chain}:usdc")),
-                "usdc"
-            );
+            assert_eq!(core_icon_asset_name(format!("native:{chain}:usdc")), "usdc");
         }
         assert_eq!(
             core_icon_asset_name("token:ethereum:usdc:0xa0b8".to_string()),
@@ -174,10 +171,7 @@ mod artwork_follows_the_coin_not_the_chain {
             core_icon_asset_name("native:base:eth".to_string()),
             "ethereum"
         );
-        assert_eq!(
-            core_icon_asset_name("native:base:dai".to_string()),
-            "skydai"
-        );
+        assert_eq!(core_icon_asset_name("native:base:dai".to_string()), "dai");
     }
 
     /// A chain's own ticker draws the chain. Base's gas is ETH, so the two

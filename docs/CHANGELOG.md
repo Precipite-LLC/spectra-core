@@ -1,5 +1,37 @@
 # Changelog
 
+## Beta 134: Mint imported wallet ids in core
+
+- **Core mints the ids of the wallets an import creates**
+  (`core/src/derivation/import.rs`): an empty id plan is filled by core, and a
+  supplied plan must still match the planned count (before: the caller had to
+  predict the count).
+- **`spectra wallet watch` takes `--address` more than once**, creating one
+  wallet per address (`cli/src/cmd/wallet.rs`).
+- **The send preflight names the token a send moves** (`token_contract_address`,
+  `token_decimals` on the preflight; `core/src/service/maintenance.rs`,
+  `core/src/send/mod.rs`): matched by contract where the holding has one and by
+  symbol on the chain where it does not, and absent for a native asset or an
+  untracked token, so the send refuses rather than guesses (before: each
+  front-end submit branch resolved it, with Tron at six decimals for every token
+  and NEAR defaulting to six).
+- **A UTXO fee preview includes a destination's extra output bytes**
+  (`fetch_utxo_fee_preview_typed` takes the destination;
+  `core/src/send/preview_decode.rs`): Litecoin MWEB peg-in bytes are priced at
+  the previewed rate and reduce what is sendable, stopping at zero;
+  `extra_output_overhead_bytes` is no longer exported.
+- **CLI acceptance: one new assertion** (`scripts/cli-acceptance.sh`): a
+  two-address watch import creates two wallets.
+- Tests: 6 new
+  - Wallet ids 2: an empty id plan not minted, and a mismatched supplied plan
+    accepted, filing a wallet under an id nothing else knows.
+  - Extra output bytes 3: overhead not priced at the preview rate, a zero
+    overhead changing the preview, and sendable going below zero.
+  - Token identity 1: a token sent at the wrong decimals or a native asset given
+    token identity.
+- Total: 8 .rs files changed, +366 −16 lines; data and config files: `scripts/`
+  (1); dependencies unchanged; `#[test]` functions 677 → 683.
+
 ## Beta 133: Sign sends for the wallet's own network
 
 - **A send is signed for the network the wallet is on** (`execute_send` via

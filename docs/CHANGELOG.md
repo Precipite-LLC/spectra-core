@@ -1,5 +1,75 @@
 # Changelog
 
+## Beta 135: Refuse malformed signing data
+
+- **Malformed signing data is refused** (`core/src/send/chains/icp.rs`,
+  `wire.rs`, `bitcoin_cash.rs`, `bitcoin_gold.rs`, `bitcoin_sv.rs`,
+  `cardano.rs`; `core/src/fetch/chains/icp.rs`)
+  - ICP payload arrays must be non-empty, each payload valid hex with the IC
+    request domain prefix and a 32-byte request id, and the signature type
+    ECDSA; the derived public key is checked against the supplied one (before:
+    bad hex became an empty preimage and missing arrays empty signature lists).
+  - ICP submission keeps the 32-byte transaction hash in `txid`, and a missing
+    or malformed hash fails (before: parsed as a block index with a zero
+    fallback).
+  - The shared Bitcoin-family txid decoder, the BCH, BSV and BTG preimages and
+    Cardano input encoding refuse a non-32-byte or malformed hash; Cardano also
+    refuses unbalanced or dust transactions.
+- **Blockbook amounts must parse** (`core/src/fetch/chains/blockbook.rs`): a
+  malformed, negative or overflowing balance or UTXO amount fails the read
+  (before: became zero).
+- **Derived history reads return errors**
+  (`core/src/service/history_derived.rs`): normalized history, earliest dates,
+  active-wallet transaction ids and replaceable sends return `Result` across
+  UniFFI, including for an unopened store; an open empty store is still an empty
+  success. `spectra txs --replaceable` fails rather than reporting nothing.
+- **The destination probe distinguishes "no history" from "unknown"**
+  (`send_destination_risk`, `core/src/service/send.rs`): balance and activity
+  run concurrently with one balance read, a positive EVM nonce proves activity
+  without an explorer call, and a failed read is an error.
+  `fetch_evm_address_probe` and `EvmAddressProbe` are removed.
+- **One seed-phrase verdict** (`core_check_seed_phrase(SeedPhraseCheck) ->
+  SeedPhraseVerdict` in `core/src/validation/mod.rs`), replacing
+  `validate_mnemonic`, `bip39_wordlist` and
+  `core_validate_seed_phrase_word_count`
+  - In order: an unfinished entry says nothing, words off the list are named,
+    then the count, then the checksum.
+  - A mnemonic is read in its own BIP-39 language when none is named, and only
+    in the named language when one is (`parse_seed_phrase`, `bip39_language` in
+    `core/src/derivation/primitives.rs`); before, derivation assumed English, so
+    Chinese and other non-English phrases were refused. A wordlist name that is
+    not a language is an error.
+  - A seed import that derives no address refuses; the CLI checks the phrase
+    before sealing (`reject_bad_seed_phrase`).
+- **Core derives a private-key import's address**
+  (`WalletImportCommit::private_key`, `derive_private_key_import_address` in
+  `core/src/derivation/import.rs`); the CLI asks it before sealing.
+- **`tokens.toml`'s first table is `[[tokens]]`**, and a deployment names its
+  `token` (before: `[[assets]]` and `asset`; `core/src/tokens.rs`).
+- **Icons are held to one house style** (new `scripts/normalize-icons.sh` with
+  `--check`, `scripts/svgo.config.mjs`).
+- **CLI acceptance: new assertions** (`scripts/cli-acceptance.sh`; new
+  `scripts/cli-history-corruption.py` injects a corrupt history row into an
+  isolated database): corrupt history refused without deleting records,
+  seed-phrase messages, and a Chinese mnemonic import deriving a Bitcoin
+  address.
+- Tests: 19 new
+  - Seed phrases 12: a finished phrase given a message, an unfinished entry
+    judged, off-list words hidden behind the checksum, count and checksum out of
+    order, unnormalized entries, the wrong language's word list, a picker
+    warning on the field, a phrase read in the wrong language, entropy instead
+    of words seeding the wallet, and an unknown wordlist falling back to
+    English.
+  - Signing data 3: an ICP request without domain separation, malformed ICP
+    payloads reaching combine or a lost transaction hash, and unbalanced or dust
+    Cardano transactions.
+  - Failed reads 4: malformed Blockbook amounts, corrupt history altering
+    storage or reading as empty, the destination probe reading the balance twice
+    or guessing after a failure, and empty history confused with unknown.
+- Total: 24 .rs files changed, +954 −303 lines; data and config files:
+  `scripts/` (4),
+  `core/data/` (1); dependencies unchanged; `#[test]` functions 683 → 702.
+
 ## Beta 134: Mint imported wallet ids in core
 
 - **Core mints the ids of the wallets an import creates**

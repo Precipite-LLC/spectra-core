@@ -1,5 +1,122 @@
 # Changelog
 
+## Beta 136: Convert EVM assembly amounts exactly
+
+- **The EVM assembler takes the typed amount string and converts it exactly**
+  (`EvmSendAssemblyInput.amount: String`, `core/src/send/ethereum.rs`):
+  before, it took an `f64`, so `1.1` assembled 1100000000000000089 wei in the
+  preview's gas estimate, ERC-20 calldata and `spectra send assemble`. The
+  assembler now refuses what signing refuses (`1e3`, excess precision);
+  `amount_to_smallest_unit` converts through `parse_raw_amount`, and
+  `u128_str_to_hex` is removed.
+- **A Bitcoin transaction never pays out more than it spends**
+  (`build_unsigned_spend`, `core/src/send/chains/bitcoin.rs`): extra outputs are
+  part of the selection target on both the selected and pinned branches, change
+  uses `checked_sub`, UTXO sums use `checked_add`, and the builder refuses any
+  layout whose outputs exceed its inputs (before: extras were appended unfunded
+  and the shortfall became zero change; no production caller passes extras).
+- **ISO-8601 history timestamps are parsed safely** (`parse_iso8601_timestamp`
+  in `core/src/fetch/history.rs`): non-ASCII input is refused instead of
+  panicking on a char boundary, `Z`, `±HH:MM`, `±HHMM` and `±HH` offsets are
+  applied (before: dropped), field ranges are checked, and the result is
+  `Option` (the history caller still files an unreadable stamp as 0). The time
+  divisor applies only to numeric timestamps.
+- **Token send previews quote the token, read at its own decimals**
+  (`fetch_evm_send_preview`, the Tron preview; `is_erc20_transfer`)
+  - An ERC-20 preview reads the token's `balanceOf` and `decimals` for spendable
+    and max (before: the native balance, so 1 ETH showed as "1 USDC"); the case
+    is taken from the calldata selector.
+  - A TRC-20 preview reads `decimals()` (before: divided by 1e6).
+  - A failed token read fails the preview (before: 0.0).
+- **Every chain with a token standard can host tokens** (`CoreTokenHostingChain`
+  in `core/src/store/wallet_domain.rs`): Berachain, Sei, Celo, Cronos, opBNB,
+  zkSync Era, Sonic, Unichain, Ink and X Layer join the eighteen.
+- **Token catalog additions** (`core/data/tokens.toml`,
+  `core/data/crypto-wiki.toml`; icons `usat.svg`, `usdt0.svg`, `xaut0.svg`
+  added)
+  - Polygon's `0xc2132D05…` row is USDT0, priced from `usdt0`. New USDT0, XAUT0,
+    USAT and Bera USD (BUSD) deployments from the USDT0 deployments API.
+  - L2 and gas tokens: ARB, OP, LINEA, SCR, BLAST, ZK, UNI and the Ethereum
+    contracts of MNT and POL.
+  - 23 wrapped, staked and protocol tokens over 66 deployments (stETH, wstETH,
+    WETH, cbBTC, LBTC, rETH, sUSDS, sUSDe, GHO, ONDO, MORPHO, AERO, CRV, CAKE,
+    PENDLE, ETHFI, LDO, ENS, PYTH, RAY, ZRO, WLD, PEPE), each capped at four
+    chains; non-dollar additions ship disabled.
+  - Polygon's native coingecko id is `polygon-ecosystem-token` (before:
+    `matic-network`), and Scroll's symbol is `SCR` (before: `SCRL`).
+  - A coin may ship without artwork; every chain must still name a mark
+    (`every_chain_names_a_mark`).
+- **Fallback price providers are asked by catalog id, never by ticker**
+  (`coinpaprika_id`, `coinlore_nameid` columns in `tokens.toml` and
+  `chains.toml`; `core/src/fetch/price.rs`)
+  - The two hand-written id tables and the symbol fallback are removed; an asset
+    with no verified id goes unpriced at that provider (BUSD is deliberately
+    blank at CoinPaprika). `PriceRequestCoin` loses `symbol`.
+  - The ids are read through `chains::native_market_ids()` and
+    `tokens::market_ids()` and are not on the FFI records.
+- **One owner for a send's destination address**
+  (`WalletService::resolve_send_destination`, `Chain::resolves_ens_names`; new
+  `spectra send destination --chain <c> --to <input>`)
+  - ENS names resolve on Ethereum only, through a service-level cache, and every
+    result comes back normalized for the chain; anything that is neither a valid
+    address nor a name the chain resolves is `InvalidInput`.
+  - `is_ens_name_candidate` and `resolve_ens_name_typed` are no longer exported.
+- **The destination probe takes a wallet, a holding and the typed destination**
+  (`send_destination_risk(wallet_id, holding_key, destination_input)`; `spectra
+  send probe --wallet <w> [--asset] [--chain] --to <input>`, the
+  token-descriptor flags removed): core derives the token from the holding,
+  refuses an unknown holding, an unvouched token or an out-of-range precision,
+  and probes the resolved destination.
+- **Registry and catalog answers replace chain-symbol lists**
+  (`core/src/fetch/history.rs`, `core/src/receive.rs`, `core/src/registry.rs`,
+  `core/src/store/state.rs`)
+  - History rows are named from the token catalog for the chain they arrived on,
+    and chains use the catalog's coin name (before: a four-entry Tron table and
+    "Stellar Lumens" / "NEAR Protocol" overrides).
+  - The receive message reads the family from the registry, so UTXO testnets get
+    their family's message; `ReceiveAddressResolverKind` (25 variants) becomes
+    `ReceiveAddressSource` (stored Bitcoin account address, the chain's stored
+    address, or none), and `core_receive_address_source` takes the chain name
+    alone.
+  - A NEAR token send carries `Chain::token_send_gas_reserve` (0.001 NEAR) on
+    the preflight.
+  - `AppSettings::pinned_dashboard_assets` answers
+    `DEFAULT_PINNED_DASHBOARD_ASSETS` (BTC, ETH, USDT, USDC) while nothing is
+    pinned.
+- **CLI acceptance: new assertions** (`scripts/cli-acceptance.sh`): destination
+  normalization and refusals (`.eth` on Arbitrum, Base, Polygon and Bitcoin),
+  probe refusals for a missing wallet, unheld asset and unknown chain, and exact
+  `send assemble` amounts.
+- **Icon normalization fits exported artwork to the library**
+  (`scripts/svgo.config.mjs`)
+  - A square viewBox of another size is rescaled onto `0 0 64 64`.
+  - Exporter `data-*` attributes are removed.
+  - Inlined styles become presentation attributes (`convertStyleToAttrs`).
+- Tests: 33 new
+  - Send amounts and previews 9: a typed decimal not converting exactly, an
+    18-decimal smallest unit lost, the preview accepting what the send refuses,
+    a token amount at the wrong precision, an ERC-20 preview limited by ETH, a
+    native preview not netting its fee, a TRC-20 scaled by TRX, an unreadable
+    TRC-20 balance quoted as zero, and a NEAR token send without its gas floor.
+  - Bitcoin outputs 2: a batch the inputs cannot cover, and any layout paying
+    out more than it spends.
+  - Destinations 5: a valid address left unnormalized or treated as a name, an
+    empty destination, a name looked up off the chain that registers it, an
+    unknown chain, and a cache hit not reported.
+  - Timestamps 4: one instant in five spellings disagreeing, non-ASCII input
+    panicking, a non-timestamp read as 1970, and leap seconds or the epoch.
+  - Market ids 6: catalogs disagreeing about a gecko id, two assets claiming one
+    listing, malformed ids, an asset silently unlisted at CoinPaprika, and
+    paprika and CoinLore ids not coming from the catalog.
+  - Receive, pins, artwork and hosting 7: a UTXO testnet without its family's
+    message, an unknown or pathless chain, a blank stored address, a ticker
+    deciding the receive source, a chain without a mark, an unpinned dashboard
+    not reading as the default four, and the hosting list drifting from
+    `token_standard`.
+- Total: 28 .rs files changed, +2165 −628 lines; data and config files:
+  `icons/crypto/` (3), `core/data/` (3), `scripts/` (2); dependencies
+  unchanged; `#[test]` functions 702 → 735.
+
 ## Beta 135: Refuse malformed signing data
 
 - **Malformed signing data is refused** (`core/src/send/chains/icp.rs`,

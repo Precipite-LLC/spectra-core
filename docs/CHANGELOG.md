@@ -1,5 +1,146 @@
 # Changelog
 
+## Beta 137: Build Tron, Sui and Aptos transactions locally
+
+- **Aptos and Sui receive addresses are derived as their SDKs derive them**
+  (`core/src/derivation/chains/aptos.rs`, `sui.rs`): Aptos uses SHA3-256 and Sui
+  Blake2b-256(flag ‖ public key) (before: Keccak-256 for both). Wallets derived
+  before are refused by the send identity check and must be re-imported; no
+  compatibility path.
+- **Tron, Sui and Aptos transactions are built and signed locally**
+  (`core/src/send/chains/tron.rs`, `sui.rs`, `aptos.rs`, new `bcs.rs`)
+  - Tron reads only a block reference from the node and encodes the TRX or
+    TRC-20 transfer itself, checks the key's owner and signs with a one-minute
+    expiry (before: it signed the transaction and hash the node returned). The
+    trigger simulation is removed.
+  - Sui signs a local BCS programmable transfer that splits the exact MIST
+    amount from gas, with Blake2b-256 intent signatures (before: SHA-256 and the
+    node's returned bytes); coin references are paginated up to 256 gas objects,
+    and a failed execution or missing digest is not success.
+  - Aptos signs a local BCS APT transfer with sequence, gas, expiry and chain id
+    and refuses a node on another network (before:
+    `/transactions/encode_submission` supplied the signing bytes).
+  - Solana, Sui and Aptos signers take the 32-byte `Ed25519Seed` derivation
+    returns (before: they demanded a 64-byte keypair and failed); secret-bearing
+    params are redacted and zeroizing (new `core/src/send/keys.rs`).
+- **TON and NEAR wire formats corrected** (`core/src/send/chains/ton.rs`,
+  `near.rs`; new `core/src/derivation/chains/ton/cell.rs`)
+  - TON sends build real cells with representation-hash signatures, a complete
+    external message to the V4R2 wallet, StateInit at seqno zero and
+    text-comment cells up to 4,096 bytes; the same cell code computes the
+    derivation StateInit. Other modes and longer comments are refused.
+  - TON reads seqno from `runGetMethod` (zero only for an uninitialized
+    account), submits with `sendBocReturnHash` and requires a 32-byte message
+    hash; failed reads are errors.
+  - NEAR key and signature tags are one-byte Borsh discriminants (before: four
+    bytes); NEAR token amounts use the contract's `ft_metadata` decimals and
+    refuse when it cannot be read.
+- **Kaspa signing uses Kaspa's encoding** (`core/src/send/chains/kaspa.rs`):
+  u64-LE lengths, transaction-ID bytes as given and a zero payload hash (before:
+  Bitcoin CompactSize, reversed ids); the sender key must match and zero or
+  overflowing amounts refuse.
+- **Solana self-transfers merge duplicate account keys**
+  (`core/src/send/chains/solana.rs`), so a SOL or SPL transfer to oneself is no
+  longer rejected by account locking.
+- **Address validation tightened** (`core/src/validation/address.rs`,
+  `core/src/derivation/chains/bitcoin_sv.rs`)
+  - TON addresses verify checksum, flags and workchain, accept both base64
+    alphabets and refuse test-only addresses on mainnet (before: any 48
+    alphanumerics).
+  - BSV addresses belong to one network (`BsvNetwork`), and the signer refuses a
+    destination and change on different networks.
+  - Sui coin types (`suiCoinType`) are validated; the high-risk check uses
+    `is_valid_send_address`.
+- **Bitcoin history pages through a buffered pager** (new
+  `core/src/fetch/bitcoin_history.rs`, `HistoryPage<T>`; new
+  `core/src/service/history_bitcoin.rs`)
+  - Single-address continuation uses its saved cursor, HD block cohorts merge
+    across addresses before UI pagination, and a failed read or write never
+    advances the cursor; repeated cursors refuse.
+  - HD history uses the wallet's network and its path's BIP44/49/84/86 script.
+  - `spectra history --save` adds `--pages N` and `--endpoint URL`.
+- **ENS destinations are re-resolved at submit** (`verify_send_destination`):
+  the resolution cache is removed, and a destination that resolves differently
+  from the reviewed address is refused. `spectra send destination` adds
+  `--expected`.
+- **Token preferences are edited by intent** (`StateCommand::AddCustomToken`,
+  `RemoveCustomToken`, `SetCustomTokenDecimals`, `SetTokenPreferencesEnabled`,
+  `ResetTokenPreferences`, `MergeBuiltInTokens`, replacing
+  `SetTokenPreferences`; `tokenPreferenceRejected` events)
+  - The reducer upper-cases the symbol, judges the contract by
+    `CoreTokenHostingChain::contract_validation_kind`, treats the same contract
+    in any case as a duplicate and refuses more than 30 decimals (before:
+    clamped).
+  - Opening state merges the built-in catalog and persists it; tracking is
+    `is_enabled` on a row that always exists.
+  - New `spectra token add|remove|decimals|reset --yes|track|untrack`.
+- **A network switch resets the chain's derivation state in one transaction**
+  (`reset_chain_derivation_state`, replacing `delete_keypool_for_chain` and
+  `delete_owned_addresses_for_chain`); `spectra network set` performs it and
+  reports `clearedDerivationState`.
+- **Pending-status polling keeps its schedules and reports storage failures**
+  (`core/src/service/pending_status.rs`; `spectra txs --poll-chain <chain>`
+  drives a poll)
+  - Pruning keeps every poll shape's trackers and backoff (before: it erased
+    EVM and history schedules).
+  - A failed storage read fails the poll (before: a pruning error was ignored
+    and an unreadable store read as no records).
+- **Password verifier envelopes are bounded**
+  (`core/src/store/password_verifier.rs`): rounds between `MINIMUM_ROUNDS` and
+  `MAXIMUM_ROUNDS`, and salt and digest lengths checked.
+- **Send amount shortcuts come from core** (`core/src/send/amount_input.rs`, new
+  `spectra send shortcut --maximum --decimals [--percentage]`): the fee-adjusted
+  maximum floored to the asset's precision, never above the quote.
+- **`parse_amount_input` uses the bounded exact parser**
+  (`core/src/send/amount_input.rs` `parse_raw_amount`).
+- **Integer overflow panics in release** for `spectra_core`, `spectra_core_ffi`
+  and `spectra-cli` (`[profile.release.package.*] overflow-checks = true` in
+  `Cargo.toml`).
+- **Service and store modules split by domain; behaviour unchanged**:
+  `service/network.rs` into `network_balance`, `network_tokens`,
+  `network_history`, `network_hd`, `network_prices`; `service/send.rs` into
+  `send_preview`, `send_destination`, `send_signing`, `send_broadcast`;
+  `service/state.rs` into `keypool`, `address_discovery`, `transactions`,
+  `wallet_import`, `operational_events`; `store/wallet_db.rs` into
+  `store/wallet_db/`; `store/tests.rs` into `store/tests/`;
+  `send/chains/wire.rs` renamed `bitcoin_wire.rs`.
+- **Independent SDK vectors** (`core/testdata/send-audit-vectors.json` from
+  `scripts/generate-send-audit-vectors.cjs` for Aptos, Sui, Solana and Tron;
+  `core/testdata/protocol/transactions.json` from
+  `scripts/generate-protocol-vectors.cjs` for TON and NEAR).
+- **CLI acceptance: new sections** (`scripts/cli-acceptance.sh`; new
+  `scripts/cli-bitcoin-history.py` drives 61 transactions over seven UI pages
+  against a local fixture): amount shortcuts, TON address integrity, token
+  tracking and custom tokens, network-switch derivation reset, reviewed
+  destinations with Aptos and Sui SDK addresses, Bitcoin history pagination.
+- Tests: 48 new, 2 removed
+  - SDK and protocol vectors 11: Aptos, Sui, Solana and Tron derivation and
+    signed bytes against official SDKs, TON and NEAR wire vectors, the Kaspa
+    sighash vector, Solana self-transfers, failed Sui execution, unfunded local
+    builders, and stored wallets reaching submission.
+  - TON sends 2: a wrong signer, network or drain mode accepted, and failed
+    seqno reads or submissions read as success.
+  - Address validation 6: BSV version bytes, checksums, network and deriver
+    agreement, TON checksum and network, and Sui coin types.
+  - Bitcoin history 5: rows repeated or dropped at page boundaries, cohorts
+    split across pages, failures claiming exhaustion, and HD addresses or
+    testnet scripts diverging.
+  - Token preferences 7: built-in edits, contracts judged by the wrong chain,
+    case-variant duplicates, reset, symbol normalization, group tracking, and
+    clamped precision.
+  - Send composer 8: high-risk and composer checks disagreeing, a malformed
+    destination not flagged, shortcuts above the quote, gas quotes filling token
+    amounts, custom fees and clamped quotes (2), a changed ENS read reusing a
+    reviewed address, and secrets printed by `Debug`.
+  - Storage 9: password verifier bounds (4), chain derivation reset (2), and
+    pending-status backoff, storage failures and repeated EVM requests (3).
+  - Removed: the ENS cache test and the decimals-clamp round trip.
+- Docs: `docs/ARCHITECTURE.md` new "Signing and service modules" and "Core
+  module boundaries".
+- Total: 138 .rs files changed (63 new, 3 deleted), +16851 −14473 lines; data
+  and config files: `scripts/` (5), `core/testdata/` (2), `Cargo.toml`;
+  dependencies unchanged; `#[test]` functions 735 → 781.
+
 ## Beta 136: Convert EVM assembly amounts exactly
 
 - **The EVM assembler takes the typed amount string and converts it exactly**

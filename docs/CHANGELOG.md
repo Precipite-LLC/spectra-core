@@ -1,5 +1,128 @@
 # Changelog
 
+## Beta 138: Journal EVM nonces and submissions durably
+
+- **EVM nonces and submissions are journaled durably**
+  (`core/src/service/send_execution.rs`, new `core/src/service/send_records.rs`)
+  - EVM reads the `pending` nonce, submissions per database, network and sender
+    are serialized, nonces are reserved from durable pending sends across
+    restarts, and an atomic SQLite check refuses a nonce another process took
+    (before: `latest`, reusable by concurrent sends).
+  - Every protocol writes its send to the journal after signing and before
+    submission; a response lost after submission keeps the exact input,
+    identifier and nonce, and a missing receipt cannot expire a journaled send
+    into a guessed failure. Monero prepares with `do_not_relay`, journals, then
+    calls `relay_tx`.
+  - Core writes the outgoing transaction record itself, before submitting, with
+    hash, actual network, nonce and signed payload; sign-only requests write
+    none, and an ambiguous failure stays uncertain.
+  - `rebroadcast_transaction(id)` reads the stored chain and payload, refuses
+    missing or competing formats and confirmed records, and requires a node
+    transaction id. New `spectra send rebroadcast <id> --yes`.
+- **Pending polls use the transaction's recorded network**
+  (`core/src/service/pending_status.rs`), not the current selection.
+- **History merges run inside one `BEGIN IMMEDIATE` transaction**
+  (`core/src/service/transactions.rs`), so concurrent refreshes keep one
+  identity per wallet.
+- **SPL sends validate the mint** (`core/src/fetch/chains/solana.rs`): owner
+  program and precision are read from the mint, associated accounts are derived
+  for that program, and basic Token-2022 transfers work; mints with extensions
+  are refused (before: caller precision and the legacy Token Program only).
+- **Balance refresh merges and persists in core** (new
+  `core/src/service/balance_refresh.rs`): core fetches native and tracked-token
+  balances for the stored wallet and network, merges by chain-specific contract
+  identity and persists before notifying; an unreadable token keeps its old
+  balance, and a result for a deleted wallet or changed network cannot
+  overwrite. `spectra refresh --wallet <id> [--endpoint]`.
+- **Wallet deletion and network changes are transactional**
+  (`core/src/service/balance_refresh.rs`, `core/src/store/`)
+  - Deleting a wallet removes its history, addresses and keypool in the
+    wallet's transaction after deleting secrets.
+  - Network selection clears the whole family's derivation tables inside the
+    settings transaction, and re-selecting the same network is a no-op.
+- **Wallet import commits all wallets together after storing secrets**
+  (`core/src/service/wallet_import.rs`): a secret or database failure leaves no
+  committed import and cleans partial secrets.
+- **Rename and inclusion are field intents against the latest stored wallet**
+  (`RenameWallet`; new `spectra wallet inclusion`).
+- **New `spectra wallet derived`** prints core-derived portfolio and signing
+  capabilities.
+- **Funds Finder is a core scan session** (new
+  `core/src/service/funds_scan.rs`): batches of four, with funded, zero and
+  failed reads told apart by exact smallest-unit digits; `spectra rescan
+  [--dry-run]` uses it.
+- **Diagnostics are one typed core state** (new
+  `core/src/service/diagnostic_state.rs`): append, healthy, degraded, synced and
+  clear intents; the global log is capped at 800 and each chain's view at 200.
+  New `spectra diagnostics state [--command <json>]`.
+- **Prices and fiat rates are refreshed for owned holdings in core**
+  (`refresh_owned_prices`, `refresh_owned_fiat_rates` in
+  `core/src/service/network_prices.rs`): failed or invalid quotes keep the last
+  value, the cache survives restart, and scheduled refreshes obey a persisted
+  cooldown. `spectra price --stored`, `--refresh`.
+- **EVM preview for an owned wallet** (`preview_owned_evm_send`; `spectra send
+  preview`, `send review`)
+  - Core resolves the wallet's network, sender, token and exact amount.
+  - UTXO and Dogecoin quoting no longer reads the seed.
+- **Maintenance is readable without network**
+  - New `pending_maintenance_chains` (`spectra txs --maintenance`) lists the
+    chains whose stored transactions still need polling.
+  - New `spectra diagnostics maintenance` prints the refresh policy under
+    given device conditions.
+- **FFI changes**: removed `fetch_prices_typed`, `fetch_fiat_rates_typed`,
+  `refresh_fiat_rates`, `price_merge_live_updates`, `store_wallet_seed_phrase`,
+  `store_wallet_private_key`, `fetch_evm_send_preview_typed`; added the four
+  operations above.
+- **Endpoint probes corrected** (`core/src/service/network.rs`)
+  - ICP Rosetta is probed with POST and must list a network.
+  - An explicit probe equal to its endpoint is honoured (Bitcoin SV).
+  - Diagnostics report method and HTTP status.
+- **Base history is reclassified as keyless `Open`** (`core/src/registry.rs`;
+  before: `EtherscanV2`).
+- **Boundary rules fixed by the app-boundary audit** (new
+  `core/src/app_boundary_tests.rs`, `core/src/service/app_boundary_tests.rs`)
+  - Bitcoin preview and status accept Bitcoin testnets.
+  - Derivation path indices must be below 2^31.
+  - Negative or non-finite movement observations cannot alert.
+  - Portfolio signatures use unambiguous key boundaries.
+- **CLI acceptance runs new fixtures** (`scripts/cli-acceptance.sh`; new
+  `scripts/cli-owned-state.sh`, `scripts/cli-owned-operations.sh`,
+  `scripts/cli-balance-refresh.py`).
+- Measured: 2026-09-12, Ethereum Sepolia, a 0.000001 ETH self-transfer signed by
+  `spectra send broadcast --sign-only` from an isolated test wallet and
+  submitted unchanged: mined, gas 21,000.
+- Measured: 2026-09-12, live read-only endpoint checks: ICP Rosetta POST 200;
+  Bitcoin SV WhatsOnChain 200 and Blockchair 404; Zcash Trezor Blockbook 403;
+  Base Blockscout history answers Spectra's client.
+- Tests: 39 new
+  - Send journal and records 4: nonce reuse after response loss, restart or
+    concurrency, rebroadcast on the wrong network or without a node id, polling
+    the current instead of the recorded network, and concurrent history merges
+    splitting identity.
+  - SPL 1: mint program, precision or extensions not validated.
+  - Balance refresh, deletion and import 5: stale network results, settings and
+    derivation cleanup not rolling back together, deletion leaving secrets or
+    relations, and failed imports leaving wallets or partial secrets.
+  - Quotes and maintenance 5: failed quotes replacing the last one, quote state
+    lost on restart, retry policy and forced refresh, scheduler coalescing, and
+    finality scope or empty hashes.
+  - Funds scan, diagnostics, cursors and wallet edits 5: zero confused with
+    failed reads, unfinished batches, diagnostics not persisting, pagination
+    crossing wallets or chains, and field intents overwriting each other.
+  - App-boundary rules 15: dust shown as zero, hardened path round-trip,
+    diagnostics redaction, envelope tampering, portfolio signatures, reset
+    scopes, RPC error classes, testnet pricing, Bitcoin testnet preview and
+    status, Dogecoin spent outputs, HD receive gaps, movement thresholds,
+    private-key input, replacement nonces and simple-chain fee subtraction.
+  - Owned preview and endpoints 3: preview using another network or a secret,
+    HTTP denials hidden, and Rosetta probes without a network.
+  - Derivation vectors 1: Decred and Kaspa against independent reference-wallet
+    vectors.
+- Total: 78 .rs files changed (6 new), +4001 −735 lines; data and config files:
+  `scripts/cli-acceptance.sh`, `scripts/cli-balance-refresh.py`,
+  `scripts/cli-owned-operations.sh`, `scripts/cli-owned-state.sh`; dependencies
+  unchanged; `#[test]` functions 781 → 820.
+
 ## Beta 137: Build Tron, Sui and Aptos transactions locally
 
 - **Aptos and Sui receive addresses are derived as their SDKs derive them**

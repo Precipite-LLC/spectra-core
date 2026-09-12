@@ -1,5 +1,102 @@
 # Changelog
 
+## Beta 140: Separate network and token catalogs
+
+- **Networks and tokens are separate, explicit catalogs**
+  (`core/data/chains.toml`, `core/data/tokens.toml`, `core/src/chains.rs`,
+  `core/src/tokens.rs`)
+  - Every concrete network, mainnet or testnet, is its own `[[networks]]` record
+    with `family`, `environment` and a `native_deployment` reference; nothing
+    inherits (before: mainnets in `[[chains]]`, testnets inheriting and clearing
+    fields). The chain ticker is removed, and stable network ids are kept.
+  - `tokens.toml` holds token identities with their own `id`, including native
+    BTC, ETH and MNT, and deployments typed `Native` or `Protocol` with
+    per-deployment precision: 131 tokens and 268 deployments (78 native). Native
+    symbols, precision and market ids are derived from it.
+  - Loading refuses duplicate ids, invalid protocol identifiers, wrong-network
+    references and priced testnets; each testnet has its own unpriced native
+    token.
+  - The CLI no longer resolves a chain by its coin name or symbol
+    (`cli/src/cmd/mod.rs`).
+- **Holdings, sends and prices use network and deployment identity, never a
+  ticker**
+  - Wallets store a required `networkId` (before: an optional network mode that
+    followed settings); holdings are keyed by (network, protocol, identifier),
+    and core refuses a missing or invalid token identifier before storing. No
+    storage adapter for older data.
+  - A ticker equal to the gas symbol no longer means native: an ERC-20 called
+    ETH builds ERC-20 calldata, ARB pays fees from the ETH balance, a missing
+    contract is refused, and a send on a network other than the wallet's
+    selected one in that family is refused.
+  - Portfolio grouping uses token identity with per-deployment breakdowns;
+    quote-cache keys are deployment ids; dashboard pins store token ids from a
+    core-owned candidate list.
+  - Local sends record their deployment id; a provider row without enough
+    identity stays unknown rather than merged by ticker, and native speed-up
+    requires the recorded native deployment.
+  - CLI holding arguments are deployment ids (`send affordability --deployment`,
+    token tracking refuses ambiguous symbols); new `spectra portfolio --stored`,
+    `--pin-token`, `--pin-options`.
+- **History, reset, receive, quotes and transport are owned operations** (new
+  `core/src/service/history_operation.rs`, `core/src/service/reset.rs`)
+  - `refresh_history` selects stored wallets, protocols and pagination; an empty
+    explicit scope does no work, and a failed provider does not consume the
+    cooldown, which is now per (wallet, network). `spectra history --save` and
+    diagnostics use it.
+  - `reset_data` validates scopes, awaits secret and domain cleanup, clears
+    history, quotes and refresh clocks and returns the committed projection; a
+    secret-store error keeps the wallet for retry. `spectra settings reset
+    --scope <s> --yes`.
+  - Receive uses the stored network, path and passphrase and a durable reserved
+    index; opening receive is an offline reservation, and display reads register
+    nothing. New `spectra pool receive <wallet>` and `pool discover-chain
+    <chain>`.
+  - Alert evaluation and dashboard grouping read stored quotes; a concurrent
+    evaluation fires once and persists (`spectra alert check --stored`).
+  - `new_catalog` builds endpoint slots from registry facts, and requests read
+    committed RPC settings; explicit CLI or test endpoints still override.
+- **History status commits are atomic and network-isolated**
+  (`core/src/service/transactions.rs`, `core/src/store/wallet_db/`)
+  - EVM history groups include the exact network (before: equal addresses on
+    mainnet and testnet shared one response).
+  - Status polling reads, decides and writes in one immediate SQLite
+    transaction, so concurrent metadata survives, deleted rows stay deleted and
+    a late result cannot undo a confirmation; trackers publish after the commit.
+  - Every status write derives its indexed row through
+    `history_record_from_payload` (before: the app's reference-date seconds
+    copied into the Unix index); wallet deletion uses the normalized lowercase
+    id; history id lookups use the primary key.
+- **FFI surface 178 → 162 callable exports**.
+- **CLI acceptance: new fixture** (new `scripts/cli-network-token-identity.py`;
+  `scripts/cli-acceptance.sh`, `scripts/cli-owned-operations.sh`):
+  mainnet/testnet parity, native BTC and ETH, both MNT forms, ETH fees for ARB,
+  an ERC-20 called ETH, cross-network grouping, unpriced testnets, invalid
+  identifiers, reopening, reset scopes, stored alerts and dashboards, chain
+  discovery and receive.
+- Measured: 2026-09-12, final gates: Rust workspace 841 tests and CLI acceptance
+  346 checks plus fixtures, all passing; FFI 162 callable exports.
+- Tests: 18 new, 4 removed
+  - Network and token identity 6: a contract called ETH treated as native,
+    precision shared across deployments, a testnet sharing or pricing a native
+    token, invalid identifiers stored, native and protocol MNT merged, and
+    symbols or market ids identifying a holding.
+  - History and status commits 7: EVM groups crossing networks, scope and failed
+    clocks decided by the caller, one wallet's cooldown blocking another,
+    concurrent commits losing metadata or resurrecting rows, a failed commit
+    publishing trackers, index sorting and wallet-id normalization, and id
+    lookups scanning the table.
+  - Owned operations 5: reset with an invalid scope or before secret cleanup,
+    receive derivation without the passphrase, alerts firing twice or not across
+    reopen, transport ignoring saved settings or explicit overrides, and receive
+    display reads mutating state.
+  - Removed: catalog-decimal and lookup-key tests in `core/src/formatting.rs`,
+    and the one-market-id-per-symbol test.
+- Total: 74 .rs files changed (3 new), +2947 −1551 lines; data and config
+  files: `core/data/chains.toml`, `core/data/tokens.toml`,
+  `scripts/cli-acceptance.sh`, `scripts/cli-network-token-identity.py`,
+  `scripts/cli-owned-operations.sh`; dependencies unchanged; `#[test]`
+  functions 835 → 849.
+
 ## Beta 139: Add core transaction recheck operation
 
 - **Manual transaction recheck is one core operation**

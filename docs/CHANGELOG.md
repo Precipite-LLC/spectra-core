@@ -1,5 +1,79 @@
 # Changelog
 
+## Beta 139: Add core transaction recheck operation
+
+- **Manual transaction recheck is one core operation**
+  (`recheck_transaction_status`, new `core/src/service/transaction_recheck.rs`;
+  `spectra txs --recheck <id> [--endpoint]`)
+  - It takes only the stored transaction id, checks the chain's capability and a
+    32-byte hex hash, and reads that transaction on its recorded network
+    whatever its status or backoff (before: the app reset a tracker and re-ran
+    the chain's sweep, which skipped failed and some confirmed records).
+  - The write re-reads inside a SQLite transaction: a deleted row or changed
+    hash, wallet or kind refuses the result, and concurrent metadata survives.
+    Provider failures and mismatched hashes are errors that leave status and
+    trackers unchanged.
+  - An unconfirmed read clears old block, finality and fee data and resumes
+    tracking; failed-to-confirmed clears the failure reason.
+  - The exported `reset_status_tracker` is deleted.
+- **Core runs the whole pending-maintenance sweep**
+  (`WalletService::refresh_pending_transactions`,
+  `core/src/service/pending_status.rs`; `spectra txs --refresh-pending`): scope
+  comes from stored records, trackers are pruned even on an empty sweep,
+  recorded networks are polled concurrently, and per-chain failures are reported
+  beside committed changes. The scope query and tracker pruning are no longer
+  exported.
+- **Addresses compare in their chain's normal form** (`core/src/send/flow.rs`):
+  the high-risk check no longer lowercases on top of `AddressNormalization`, so
+  a case-variant lookalike of a book address on Bitcoin or Solana raises
+  `new_address`; the self-send confirmation still folds case.
+- **Keypool indices stop at the last non-hardened child**
+  (`core/src/service/keypool.rs`): reserving or advancing past `i32::MAX`
+  refuses, and narrowing clamps instead of wrapping to a negative index.
+- **An unreadable balance or fee is an error** (`summary_display_balance` in
+  `core/src/service/helpers.rs`, the simple-chain preview): before, an unknown
+  chain or unparsable amount read as 0.0.
+- **Two helpers simplified; behaviour unchanged**
+  - `make_string_result` merged into `make_result`
+    (`core/src/validation/address.rs`).
+  - `normalize_aptos_token_identifier` (`core/src/tokens.rs`) copies string
+    slices instead of casting bytes to `char`; non-ASCII input was already
+    returned untouched.
+- **Service state restructured; behaviour unchanged**
+  (`core/src/service/mod.rs`, `keypool.rs`, `state.rs`)
+  - `keypool` and `owned_addresses` are one `Keypool` under one lock with
+    `load`, `forget` and `remember_owned`; `state_db_path` and `state_database`
+    are one `StateBinding`.
+  - `derive_bitcoin_hd_address_strings` is deleted;
+    `sign_and_broadcast_shared_utxo`, `sign_and_broadcast_token`,
+    `fetch_prices_typed` and `fetch_fiat_rates_typed` are free functions;
+    `derive_bitcoin_account_xpub_typed` is a free exported function (the one FFI
+    change).
+- **The shared HTTP client keeps no idle connections under test**
+  (`pool_max_idle_per_host(0)` under `#[cfg(test)]` in
+  `core/src/fetch/http.rs`), so a test no longer reuses a connection bound to a
+  dropped runtime.
+- **CLI acceptance: new fixture** (new `scripts/cli-transaction-recheck.py`;
+  `scripts/cli-acceptance.sh`, `scripts/cli-owned-operations.sh`) for failed,
+  confirmed and pending recheck transitions and failed reads across processes.
+- Tests: 16 new, 1 removed
+  - Transaction recheck 5: failed or confirmed records skipped or read on the
+    wrong network, finality and reorg data left stale, invalid scope mutating
+    trackers, failed or mismatched reads altering state, and deleted or changed
+    rows overwritten.
+  - Pending maintenance 2: unopened or corrupt storage read as empty, and the
+    current instead of the recorded network polled.
+  - Keypool 7: the index ceiling, wrap at the end of the keypool, negative
+    narrowing, deleted wallets or reset chains left in one table, duplicate
+    remembered addresses, and an untouched chain.
+  - Address comparison 2: a case-sensitive lookalike folded into a known
+    address, and an EVM address not matching the book in any case.
+  - Removed: the tracker-reset unit test, replaced by the recheck tests.
+- Total: 25 .rs files changed (2 new), +1489 −484 lines; data and config
+  files: `scripts/cli-acceptance.sh`, `scripts/cli-owned-operations.sh`,
+  `scripts/cli-transaction-recheck.py`; dependencies unchanged; `#[test]`
+  functions 820 → 835.
+
 ## Beta 138: Journal EVM nonces and submissions durably
 
 - **EVM nonces and submissions are journaled durably**

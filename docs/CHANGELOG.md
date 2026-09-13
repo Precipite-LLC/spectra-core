@@ -1,5 +1,116 @@
 # Changelog
 
+## Beta 141: Add owned send preview, quote and execute
+
+- **Owned send operations take a wallet, a holding and user input** (new
+  `core/src/service/owned_send.rs`: `preview_owned_send`, `quote_owned_send`,
+  `execute_owned_send`)
+  - Core resolves the stored network, addresses, token metadata, balances and
+    fees and converts fees to atomic units with checks; a failed provider read
+    is an error, not a guessed fee, and a watch address previews without reading
+    a secret.
+  - New `spectra send quote`, `send owned-broadcast --yes`; `send preview`
+    covers any stored holding, not only EVM.
+  - Self-send ownership is checked against every managed wallet on the asset's
+    network, including discovered UTXO addresses, with core-owned acknowledgment
+    expiry (`spectra send self-check`).
+  - `replacement_draft` builds a speed-up or cancel from the stored pending
+    transaction with the live nonce and a required fee estimate (before: a fixed
+    4/2 gwei fallback and amounts truncated to eight decimals). `spectra send
+    replacement <id> [--cancel]`.
+- **Send results stay typed until the output boundary** (new
+  `core/src/service/send_result.rs`, `SignedSubmission`): EVM integers are
+  range-checked, an empty submission id is refused and a sign-only result must
+  carry signed bytes (before: results went through JSON and fields were scraped
+  back, with empty-string and fallback defaults).
+- **Price alerts are edited by intent** (`AddPriceAlert`, `TogglePriceAlert`,
+  `RemovePriceAlert`; new `core/src/store/price_alerts.rs`): core converts the
+  target with its stored rate, keeps sub-cent targets and refuses exact
+  duplicates, and an edit cannot overwrite another rule's trigger flag. `spectra
+  alert add --target --holding --currency`, `alert toggle <id>`, `alert remove
+  <id>`.
+- **Movement alerts are persisted in core** (new `core/src/service/movement.rs`;
+  `spectra alert movement [--active]`): core keeps the baseline across reopen,
+  reports each qualifying change once, re-baselines on composition changes,
+  missing quotes or foreground observation, and excludes testnets.
+- **Receive returns only a validated address** (`core/src/receive.rs` deleted
+  with its message and source planners): core supplies an optional reserved
+  address or an error, never a message that could become a QR payload.
+- **Unnamed imports are named `Wallet N` inside the import writer** against the
+  latest stored names (before: the caller supplied a start index and the CLI
+  chain-specific defaults).
+- **Staking is query-only** (`core/src/service/staking.rs`,
+  `core/src/staking/service.rs`): `build_staking_tx`, the per-chain action
+  builders and previews, `polkadot_fetch_nomination_pools`,
+  `cardano_is_stake_address_registered`, seven error variants and the staking
+  error export are removed; validator and position queries read the service's
+  current transport. `spectra staking endpoints --chain <c>`.
+- **Provider history carries transaction identity**
+  (`core/src/service/history_refresh.rs`, `core/src/fetch/chains/evm.rs`)
+  - EVM, UTXO, Solana and Tron history derive deployment ids from the actual
+    network and contract, so a refreshed row merges with the local send of the
+    same hash; a ticker never invents a contract.
+  - Refreshed records store their actual network (before: the mainnet family
+    name for testnets), and a merge refuses a deleted or moved wallet inside the
+    write transaction.
+  - EVM native history keeps failed execution, and missing execution evidence
+    fails the fetch (before: every transfer confirmed).
+  - Automatic polling carries the record snapshot it read; a changed record
+    rejects the response, while a current one may report a failure or reorg back
+    to pending.
+- **Opening state publishes only after seeding commits** (`open_state`,
+  `core/src/service/state.rs`): a failed first open stays unbound and a failed
+  rebind keeps the previous state.
+- **Derived wallet maps read one `CoreAppState` snapshot**
+  (`core/src/service/state.rs`).
+- **The service passes its `WalletDatabase` handle directly**
+  (`core/src/store/wallet_db/`): the weak path index and the second key/value
+  connection pool are removed.
+- **Artwork resolves by token, deployment or network id** (new
+  `core/src/store/artwork.rs`, replacing `core/src/store/chain_aliases.rs`;
+  `spectra token artwork --token-id | --network-id | --deployment-id`): an
+  unknown contract cannot borrow a symbol's mark, and the identifier-string
+  exports are removed.
+- **`normalize_token_identifier` accepts registry ids as well as display
+  names** (`core/src/tokens.rs`), so SPL, TON and TRC-20 identifiers keep
+  their case.
+- **Dead code removed**: Stellar issued-asset signing (the native XLM payment
+  remains), the Ethereum error classifier and its enum, the portfolio
+  composition signature, `Chain::as_evm`, `Chain::has_network_choice`,
+  `probe_endpoints`, `SolanaClient::account_exists`,
+  `CoreImportedWallet::total_balance` and `plan_append_chain_operational_event`.
+- **Export scripts count exported `pub(crate)` methods**
+  (`scripts/count-exports.sh`).
+- **Internal secret, history and recipient methods leave the FFI**; the
+  closure audit records 145 callable exports.
+- **CLI acceptance: new fixtures** (new `scripts/cli-owned-send.py`,
+  `scripts/cli-shell-ownership.py`; `scripts/cli-acceptance.sh`,
+  `scripts/cli-owned-operations.sh`).
+- Tests: 15 new, 36 removed
+  - Owned operations 5: a non-EVM preview needing a secret or invalid input,
+    alert intents losing another rule's trigger or the stored rate, movement
+    baselines lost on reopen or alerting twice, re-baselining missed on
+    composition or missing quotes, and staking ignoring current settings or
+    explicit overrides.
+  - History and status 4: sends and refreshes not merging on the exact network,
+    same-symbol tokens sharing an identity, EVM reverts dropped or unknown
+    status accepted, and fresh reorgs or failed receipts unable to correct
+    confirmed history.
+  - State, results and naming 4: a failed open publishing, derived maps reading
+    different snapshots, typed EVM results overflowing or losing reviewed
+    values, and default names allocated outside the writer.
+  - Artwork and Stellar 2: an unknown contract borrowing a mark, and the native
+    payment envelope's amount or signature.
+  - Removed: `receive.rs` planner tests (16), staking action tests (4),
+    artwork-by-ticker and chain-alias tests (9), send-result decoders and hash
+    classifiers (4), the receive-source test, and the portfolio-signature and
+    RPC-error-classification tests.
+- Total: 87 .rs files changed (6 new, 2 deleted), +3092 −3565 lines; data and
+  config files: `scripts/cli-acceptance.sh`, `scripts/cli-owned-send.py`,
+  `scripts/cli-shell-ownership.py`, `scripts/cli-owned-operations.sh`,
+  `scripts/count-exports.sh`; dependencies unchanged; `#[test]` functions 849
+  → 828.
+
 ## Beta 140: Separate network and token catalogs
 
 - **Networks and tokens are separate, explicit catalogs**

@@ -1,5 +1,92 @@
 # Changelog
 
+## Beta 142: Require single-use review before owned sends
+
+- **Owned sends need a core-issued, single-use review before execution** (new
+  `core/src/service/send_review.rs`: `WalletService::review_owned_send`,
+  `execute_owned_send(review_id, input, password)`; `send_execution.rs`
+  `execute_confirmed_send`)
+  - `review_owned_send` quotes the send, resolves the recipient (ENS included)
+    and returns an `OwnedSendReview` with an id, the request, the preview,
+    high-risk and recipient-preflight warnings and whether a self-send needs
+    confirming; for EVM it pins nonce, gas limit and fees into the request.
+  - A review lives 120 seconds in memory (at most 32 pending), is consumed
+    before signing, and is refused when the inputs differ from the reviewed
+    strings (sub-float amount edits included), when it is missing, reused or
+    expired, and after a restart.
+  - Execution refuses with "review again" when the sending address, holding,
+    token contract or decimals changed, or when an automatic EVM nonce no longer
+    matches the next nonce under the sender lock.
+  - A review accepts fee and nonce edits only; gas limit, calldata, access list
+    and sign-only overrides are refused.
+  - `quote_owned_send` is no longer exported, and the old `execute_owned_send`
+    (wallet, holding, amount, destination arguments) is replaced.
+  - CLI `send quote` returns the review with its warnings; `send owned-broadcast
+    --yes` reviews and executes the same inputs (`cli/src/cmd/tx.rs`).
+- **Core decides what an app refresh does** (new
+  `core/src/service/app_refresh.rs`:
+  `WalletService::refresh_app(AppRefreshIntent, DeviceConditions)` →
+  `AppRefreshResult`; CLI `diagnostics refresh --intent <json> --conditions
+  <json>`)
+  - Intents: scheduled, foreground, balances-updated, user, one chain,
+    after-send, deep rescan; core selects the work and history cooldowns and
+    returns state, pending results, failures and the poll interval, under one
+    refresh lock.
+  - Offline, no network work is done; a deep rescan offline reports a failure,
+    and a deep rescan on a chain without deep UTXO discovery is refused.
+  - A foreground refresh is skipped within 120 seconds of the last successful
+    full refresh.
+  - A deep rescan runs discovery, receive-reservation advancement, balances,
+    history and pending polling for the requested network (or its family for a
+    mainnet), and reports each failure; prices are not refreshed.
+  - `BalanceRefreshEngine::configure_for_device` restarts the balance loop from
+    core's wallet scope and refresh-frequency setting.
+- **Derivation overrides reduced to an exact passphrase and HMAC key**
+  (`store/wallet_domain.rs` `CoreWalletDerivationOverrides`; new
+  `core/src/derivation/input.rs` `core_parse_wallet_derivation_input`)
+  - `mnemonic_wordlist`, `iteration_count`, `salt_prefix`, `curve`,
+    `derivation_algorithm`, `address_algorithm`, `public_key_format` and
+    `script_type` are removed; unknown JSON fields are refused, with no
+    migration.
+  - Passphrase and HMAC text keep their whitespace; empty text means none.
+  - `validate_for_chain` refuses a passphrase or HMAC key on a chain whose
+    registry entry does not support it.
+  - CLI `wallet import --derivation-input-file <file>`; a private-key import
+    refuses it.
+- **Imports canonicalize raw secrets in core** (`service/wallet_import.rs`): the
+  mnemonic is split on any whitespace and lowercased, and private-key hex is
+  canonicalized, before both derivation and storage.
+- **Types, fields and keys renamed to the values they carry**, with no aliases
+  or migration: `WalletSummary` → `WalletState`, `CoreImportedWallet` →
+  `WalletView` (`to_wallet_state`, `to_wallet_view`); `asset_name` →
+  `artwork_name` in `core/data/chains.toml` and `tokens.toml` and
+  `asset_display_name` in persisted transaction and price-alert records;
+  `core_*_icon_asset_name` → `core_*_artwork_name`; `WalletService::new_typed` →
+  `new`; `sign_and_broadcast_send` → `execute_protocol_send`;
+  `EvmSendResultDecoded` → `EvmSendDetails`;
+  `SendExecutionResult.rebroadcast_payload` → `protocol_result_json`.
+- **CLI acceptance assertions check the exit code** (new
+  `scripts/cli-assertions.sh`, `scripts/test-cli-assertions.sh`;
+  `scripts/cli-acceptance.sh`)
+  - `contains` and `lacks` require exit zero as well as the output; refusal
+    checks state their exit code.
+  - The 27 filtered `cargo test` runs inside the acceptance scripts are removed.
+  - New `scripts/cli-shell-boundary.py` covers raw-versus-canonical imports,
+    derivation input, deep rescan and refresh refusals.
+- Tests: 7 new
+  - Send review 3: an edited (including sub-float) amount passing review, a
+    tampered, reused or post-restart review executing, a stale nonce
+    broadcasting.
+  - App refresh 2: network work done offline, invalid networks accepted,
+    deep-rescan provider failures hidden or an empty scope failing.
+  - Derivation input 1: unsupported override fields accepted, secret whitespace
+    trimmed.
+  - Import 1: a raw mnemonic stored or derived differently from its canonical
+    form.
+- Total: 100 .rs files changed (3 new), +1525 −677 lines; data and config
+  files: `scripts/` (8), `core/data/` (2); dependencies unchanged; `#[test]`
+  functions 828 → 835.
+
 ## Beta 141: Add owned send preview, quote and execute
 
 - **Owned send operations take a wallet, a holding and user input** (new

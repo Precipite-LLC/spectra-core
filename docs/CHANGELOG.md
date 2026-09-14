@@ -1,5 +1,33 @@
 # Changelog
 
+## Beta 143: Raise UniFFI to 0.31.2 and delete unused exports
+
+- **UniFFI raised to 0.31.2** (`core/Cargo.toml`,
+  `tools/uniffi-bindgen/Cargo.toml`; `docs/FFI-BOUNDARY.md` "Regenerating
+  bindings")
+  - 0.31.2 emits `nonisolated(unsafe)` on callback-interface `vtablePtr` statics
+    itself, so generated Swift needs no post-processing for Swift 6.
+  - Generated Swift lifts Rust strings with `String(decoding:as: UTF8.self)`, so
+    a string from core reaches Swift byte for byte (before: a leading U+FEFF was
+    dropped behind a force-unwrap).
+- **Unused core functions and exports deleted** (about 2,000 lines): EVM and
+  UTXO refresh-target planners (`fetch/mod.rs`), history page decoders and
+  Bitcoin snapshot merging (`history_decode.rs`, `history.rs`), `http_get` and
+  the JSON-RPC probe (`fetch/http.rs`), diagnostics history aggregates, JSON
+  object and UTXO payload builders (`send/preview_decode.rs`), the persisted app
+  snapshot and secret index (`store/mod.rs`), `fetch_next_unused_address`,
+  `fetch_bitcoin_next_unused_address_typed`, `clear_reserved_receive_index`,
+  `core_parse_dogecoin_derivation_index`, `core_endpoint_str_id`, history
+  source-tag formatting and `NearFtBalance`; `apply_resolved_pending_statuses`
+  becomes test-only.
+- Tests: 0 new, 37 removed (with the deleted code they covered).
+- Docs: `docs/FFI-BOUNDARY.md` opening line and "Regenerating bindings".
+- Total: 44 .rs files changed (1 deleted), +46 −2000 lines; data and config
+  files: `Cargo.lock`, `core/Cargo.toml`,
+  `tools/uniffi-bindgen/Cargo.toml`; dependencies: uniffi 0.31 → 0.31.2
+  (`core/Cargo.toml`, `tools/uniffi-bindgen/Cargo.toml`); `#[test]` functions
+  835 → 798.
+
 ## Beta 142: Require single-use review before owned sends
 
 - **Owned sends need a core-issued, single-use review before execution** (new

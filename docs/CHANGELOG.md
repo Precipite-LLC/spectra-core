@@ -1,5 +1,29 @@
 # Changelog
 
+## Beta 144: Add popular chain rank to the catalog
+
+- **The setup picker's popular chains are a catalog rank**
+  (`core/data/chains.toml` `popular_rank`, `ChainEntry::popular_rank`; `spectra
+  --json chains` prints `popularRank`): Bitcoin 1 through Litecoin 8, other
+  chains none (before: eight ids in the app's setup view).
+- **`app_core_resolve_derivation_path` returns the normalized path**
+  (`core/src/app_core.rs`): the four-field `AppCoreDerivationPathResolution`
+  (chain, path, account index, flavor) and its account-index and flavor helpers
+  are deleted.
+- **Unread outputs removed from the FFI** (`core/src/service/state.rs`,
+  `core/src/diagnostics/export.rs`)
+  - `WalletDerivedState` drops `signing_material_wallet_ids` and
+    `private_key_backed_wallet_ids`; core still uses signing availability to
+    decide send and receive enablement.
+  - `core_diagnostics_json` drops the two Tron last-send-error parameters, which
+    no caller ever set.
+- Tests: 1 new
+  - Catalog 1: popular ranks with gaps, duplicates or testnets.
+- Total: 10 .rs files changed, +58 −113 lines; data and config files:
+  `core/data/chains.toml`, `scripts/cli-acceptance.sh`,
+  `scripts/cli-owned-state.sh`; dependencies unchanged; `#[test]` functions 798 →
+  799.
+
 ## Beta 143: Raise UniFFI to 0.31.2 and delete unused exports
 
 - **UniFFI raised to 0.31.2** (`core/Cargo.toml`,

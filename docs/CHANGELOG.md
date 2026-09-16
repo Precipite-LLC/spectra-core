@@ -1,5 +1,31 @@
 # Changelog
 
+## Beta 146: Nest token deployments and split testnet tokens
+
+- **Token catalog reshaped** (`core/data/tokens.toml`, new
+  `core/data/testnet-tokens.toml`, `core/src/tokens.rs`); the catalog holds the
+  same 131 tokens and 268 deployment ids.
+  - Each deployment is a `[[tokens.deployments]]` under its token, without the
+    `token =` back-reference (before: two flat arrays, deployments grouped by
+    network).
+  - A deployment's `id` is no longer written in the file; core derives
+    `{network}:native` or `{network}:{standard}:{contract}`.
+  - The 32 testnet tokens and their native deployments move to
+    `testnet-tokens.toml`; the catalog build asserts each file's networks match
+    its environment.
+- **CoinLore removed as a price provider** (`core/src/fetch/price.rs`): prices
+  come from CoinGecko and CoinPaprika; the ticker fetch, decoder,
+  `coinlore_nameid_for`, `AssetMarketIds::coinlore_nameid` and the 67
+  `coinlore_nameid` lines are gone.
+- **Six tokens get marks instead of letter badges** (`icons/crypto/`): stETH,
+  wstETH, Aerodrome, Lido, LayerZero and Worldcoin name new SVGs.
+- Tests: 1 new, 1 removed
+  - Token catalog 1: a token with no deployment.
+  - The CoinLore id-default test is removed with the provider.
+- Total: 2 .rs files changed, +125 −168 lines; data and config files:
+  `icons/crypto/` (6), `core/data/` (3); dependencies unchanged; `#[test]`
+  functions unchanged at 802.
+
 ## Beta 145: Skip undecodable wallet rows on load
 
 - **A wallet row core cannot decode is skipped instead of failing the whole

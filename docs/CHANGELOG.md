@@ -1,5 +1,99 @@
 # Changelog
 
+## Beta 147: Report failed network reads as errors
+
+- **A failed network read is an error, not a zero balance or an empty history**
+  (`core/src/fetch/chains/bittensor.rs`, `polkadot.rs`, `near.rs`, `cardano.rs`,
+  `kaspa.rs`, `sui.rs`)
+  - Bittensor balance and history refuse without a Taostats API key and send no
+    request (before: `0 TAO` and no history, the default since `api_keys` starts
+    empty); a failed or unparsable balance is an error.
+  - Polkadot's balance no longer substitutes `"0"` when Subscan fails, and a
+    Subscan `200` with a non-zero `code` is reported with its `message`.
+  - History fetches for Bittensor, NEAR, Cardano, Polkadot, Kaspa and Sui return
+    the failure instead of an empty list, so the refresh is not counted as
+    successful.
+- **QR payloads are parsed and validated in core** (`send/flow.rs`
+  `scanned_send_address(chain, payload)`; CLI `send scan --chain <chain>
+  <payload>`): candidates from payment URIs (EIP-681's `@chain-id` included) are
+  validated against the chain and returned in normalized form; a payload with no
+  valid address yields nothing (CLI exit 3).
+- **Per-chain facts added to the registry** (`core/src/registry.rs`,
+  `chains.rs`)
+  - `needs_etherscan_api_key` marks the six chains whose history reads Etherscan
+    (BNB Chain, Hyperliquid, Linea, Sei, opBNB, Sonic).
+  - `SendBroadcastMode` (`SignsAndBroadcasts`, or `PreparesWithBackend` for
+    Monero and its stagenet); `spectra --json chains` reports
+    `sendBroadcastMode`.
+  - `Chain::is_extension_block_destination`, used by the Litecoin MWEB fee rule
+    and exported as `is_extension_block_send_destination`.
+  - `CatalogColor` is a `uniffi::Enum` parsed from the TOML, so an unknown
+    colour fails the catalog load (the CLI's chain colours use it).
+  - `parse_bitcoin_esplora_endpoints` is exported.
+- **Stored shapes tightened, without migration** (`store/persistence_models.rs`,
+  `store/state.rs`, `store/mod.rs`)
+  - A stored transaction's `status` is required;
+    `CoreTransactionStatus::from_raw` is the one reading of status names, and
+    only a provider's free-string status is still read by kind.
+  - The EVM receipt's gas used, effective gas price and fee (in the chain's gas
+    token, renamed `receipt_network_fee`) are written when the receipt resolves
+    (before: decoded and dropped).
+  - The fee-priority setting is a `FeePriority` enum (`economy`, `normal`,
+    `priority`); `parse_fee_priority` reads CLI and settings-file values, and an
+    unknown value is stored as the default.
+  - `WalletService::save_state` / `load_state` and the `state` table are
+    deleted.
+- **`generate_mnemonic` refuses a word count BIP-39 does not define**
+  (`core/src/validation/mod.rs`, `service/standalone.rs`; before: twelve words
+  for any unknown count): `seed_phrase_lengths()` exports the five lengths with
+  entropy derived from the word count, and CLI `wallet new --words 18` now works
+  where only 12 and 24 were accepted.
+- **Core mints the seed envelope's Keychain master key**
+  (`store/seed_envelope.rs` `new_seed_envelope_master_key`): `MASTER_KEY_LEN`
+  bytes from `OsRng`, an error when it cannot.
+- **`core_history_source` names a stored history source**
+  (`fetch/transactions.rs`): `Provider`, `ChainProviders` or `Internal`, none
+  for blank and `none`; `spectra --json txs` carries `historySource`.
+- **`core_is_private_key_hex` answers whether a key is valid hex** without
+  returning it; `core_private_key_hex` becomes internal.
+- **Fiat rates come from Open ER and Fawaz Ahmed only** (`fetch/price.rs`;
+  before: also ExchangeRate.host, which now needs a key and answered with an
+  empty map, and Frankfurter, which lacks AED).
+- **Unused code and exports deleted**: `EvmChainContext` and
+  `core_evm_chain_context`; `app_core_endpoint_records_for_chain`,
+  `core_endpoint_role_mask`, the export of `app_core_endpoints_for_ids` and
+  three unread `AppCoreChainEndpoints` columns (diagnostics checks, broadcast
+  providers, Bitcoin wallet-store URLs); `core_normalize_history`,
+  `core_active_wallet_transaction_ids`, `list_builtin_tokens`,
+  `price_merge_live_updates`, `merge_price_updates`, `store_wallet_private_key`,
+  `derive_bitcoin_account_xpub_typed`, `fetch_evm_history_diagnostics`.
+- **New gate `scripts/uncalled-core-fns.sh`**, run by CLI acceptance, fails on a
+  `pub fn` in core that nothing outside tests names; acceptance also gains
+  `scripts/cli-history-source.py` and checks for `send scan`, broadcast mode and
+  `--words 18`.
+- Tests: 21 new, 13 removed
+  - Failed reads 4: a keyless, failed or unparsable Bittensor or Polkadot
+    balance reported as zero; a Subscan refusal losing its reason.
+  - Registry 3: the Etherscan key on the wrong chains, a non-Monero chain
+    prepared by a backend, an EVM chain without its EIP-155 id.
+  - QR scan 4: a URI not reduced to its address, an address returned in a form
+    the store does not keep, a payload for another chain yielding an address,
+    candidates tried in the wrong order.
+  - Fee priority 4: an unknown stored value not opening as the default, the
+    stored spelling changing, the default still stored as a choice.
+  - Seed lengths 3: wrong entropy for a length, a non-standard length
+    substituted rather than refused.
+  - History source 1, receipt cost 1, master key 1: an emitted source with no
+    name, a receipt cost from one field or the wrong decimals, a key that does
+    not seal or repeats.
+  - Removed: five tests pinning the deleted endpoint projections, five on
+    `EvmChainContext`, three on deleted price-merge and diagnostics code.
+- Docs: `docs/FFI-BOUNDARY.md` on `uncalled-core-fns.sh`.
+- Total: 56 .rs files changed, +1304 −1174 lines; data and config files:
+  `scripts/cli-acceptance.sh`, `scripts/cli-history-source.py`,
+  `scripts/uncalled-core-fns.sh`; dependencies unchanged; `#[test]` functions
+  802 → 810.
+
 ## Beta 146: Nest token deployments and split testnet tokens
 
 - **Token catalog reshaped** (`core/data/tokens.toml`, new

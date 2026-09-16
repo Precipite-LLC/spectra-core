@@ -28,15 +28,37 @@ in their own repositories and build core from a checkout of this one:
 iOS app, and `spectra-android`, a skeleton. The iOS app predates the core; work
 is underway to finish moving domain state and decisions into Rust.
 
+- [AGENTS.md](AGENTS.md): the rules for working in this repository. Read first.
 - [Architecture](docs/ARCHITECTURE.md): design decisions and ownership boundaries.
 - [FFI boundary](docs/FFI-BOUNDARY.md): what core exports to the apps through
   UniFFI 0.31.
 
-To inspect the command-line interface:
+It builds with the current stable Rust, with rustfmt and clippy for
+`make lint`; `rustup update` keeps it current.
+
+### The CLI
+
+The CLI is the front end with no platform under it, and every domain rule has to
+be drivable from it. It needs nothing but a Rust toolchain:
 
 ```sh
 cargo run -p spectra-cli -- --help
 ```
+
+### Verification
+
+Three suites gate a change, and `make verify` runs all of them:
+
+```sh
+make verify
+```
+
+| Target | What it runs |
+|---|---|
+| `make lint` | `cargo fmt --all -- --check`, `cargo clippy --workspace --all-targets -- -D warnings` |
+| `make test` | `cargo test --workspace` |
+| `make test-cli` | `scripts/cli-acceptance.sh` — offline, throwaway data directory |
+| `make check-icons` | the icon-normalization check |
 
 ## License
 

@@ -1,5 +1,42 @@
 # Changelog
 
+## Beta 145: Skip undecodable wallet rows on load
+
+- **A wallet row core cannot decode is skipped instead of failing the whole
+  load** (`core/src/store/wallet_db/wallets.rs` `wallet_load_all`)
+  - The row is logged with its id and left on disk; the other wallets load, and
+    import and reset keep working (before: one undecodable row failed
+    `app_state_load` and `open_state`, so every call into core failed; rows
+    written before Beta 142's override change did this).
+  - Restoring a readable shape brings the wallet back;
+    `CoreWalletDerivationOverrides` keeps `deny_unknown_fields` on input.
+  - CLI acceptance rewrites one stored wallet to the pre-144 shape with
+    `sqlite3` and checks listing, importing and recovery.
+- **`ENDPOINT_ROLE_BACKEND` gets its own bit, `1 << 10`**
+  (`core/src/app_core.rs`; before: `1 << 9`, shared with
+  `ENDPOINT_ROLE_INDEXER`): non-EVM primary endpoint lists no longer include
+  indexer rows without `balance`, such as broadcast URLs and URL prefixes
+  (Bitcoin Cash 6 → 2, Bitcoin SV 7 → 2, XRP 5 → 4, NEAR 3 → 2, Bittensor 2 →
+  1).
+- **Repository gates and tooling added**
+  - `AGENTS.md`: Git, architecture, verification and icon rules.
+  - `Makefile` targets `verify`, `lint` (`cargo fmt --check`, `clippy -D
+    warnings`), `fmt`, `test` (`cargo test --workspace`), `test-cli`,
+    `check-icons`; the `help` target is removed.
+  - Stale `core/Cargo.lock` and `tools/uniffi-bindgen/Cargo.lock` removed.
+- **Workspace made rustfmt- and clippy-clean** across core and the CLI;
+  behaviour unchanged.
+- Tests: 3 new
+  - Endpoint roles 2: two role names sharing a bit; a chain's primary list
+    holding an endpoint that is neither an RPC node, a backend nor a balance
+    source.
+  - Wallet store 1: one unreadable wallet row hiding the readable ones or being
+    lost.
+- Docs: `AGENTS.md` rewritten; `README.md` the CLI and verification.
+- Total: 42 .rs files changed, +574 −290 lines; data and config files:
+  `Makefile`, `core/` (1), `scripts/` (1), `tools/uniffi-bindgen/` (1);
+  dependencies unchanged; `#[test]` functions 799 → 802.
+
 ## Beta 144: Add popular chain rank to the catalog
 
 - **The setup picker's popular chains are a catalog rank**

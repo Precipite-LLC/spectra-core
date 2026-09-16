@@ -1,21 +1,31 @@
 SHELL := /bin/bash
 
-.DEFAULT_GOAL := help
+.PHONY: verify fmt lint check check-icons test test-cli clean
 
-.PHONY: help check test clean
+# ── Verification ────────────────────────────────────────────────────
+# `verify` is the gate AGENTS.md describes: both suites must pass
+# before a change is done. The app's own
+# checks run in spectra-apple, against a checkout of this repository.
+verify: lint test test-cli
 
-help:
-	@printf "Spectra build targets\n"
-	@printf "\n"
-	@printf "  make check                 Cargo check the full Rust workspace\n"
-	@printf "  make test                  Run spectra_core Rust tests\n"
-	@printf "  make clean                 Remove Rust artifacts\n"
+lint:
+	cargo fmt --all -- --check
+	cargo clippy --workspace --all-targets -- -D warnings
+
+fmt:
+	cargo fmt --all
 
 check:
 	cargo check --workspace
 
+check-icons:
+	scripts/normalize-icons.sh --check
+
 test:
-	cargo test -p spectra_core
+	cargo test --workspace
+
+test-cli:
+	scripts/cli-acceptance.sh
 
 clean:
 	cargo clean

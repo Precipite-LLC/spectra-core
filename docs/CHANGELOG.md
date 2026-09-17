@@ -1,5 +1,106 @@
 # Changelog
 
+## Beta 148: Treat unreadable secret store as an error
+
+- **A secret store that cannot be read is an error, not an unsealed wallet**
+  (`core/src/store/wallet_secrets.rs`, `store/secret_backends.rs`,
+  `store/secret_store.rs`)
+  - `is_sealed`, `is_private_key_backed` and `has_signing_material` return
+    `Result`; only `NotFound` means no (before: any store failure answered
+    `false`, so a sealed wallet whose verifier could not be read was treated as
+    unsealed).
+  - `wallet_secret_state` fails on a store failure; `wallet_derived_state`
+    treats unreadable material as unable to sign, so no send is offered while
+    the portfolio still renders.
+  - `SecretStore::list_keys` is removed from the trait and every store; the
+    `wallet_private_key` export is deleted.
+- **Imports are planned from the form, not from caller answers**
+  (`core/src/derivation/import.rs`, `service/wallet_import.rs`)
+  - `WalletImportRequest` carries the name, chains, mode and watch-only entries;
+    core mints ids, derives addresses, reads each family's network from settings
+    and gives every imported wallet its network's native holding
+    (`Chain::native_holding_template`; before: the CLI imported wallets with no
+    holdings).
+  - `core_validate_wallet_import_draft` takes `WalletImportDraftInput` (mode,
+    chains, name, phrase words and language, key text, backup-quiz result,
+    watch-only entries) and checks the phrase checksum, key and addresses itself
+    (before: nine booleans the caller computed).
+  - `WalletView.network_chain_id` is a `String`, no longer optional.
+- **Settings updates validated and exposed as a pure rule**
+  (`core/src/store/state.rs`)
+  - The reducer refuses an `RpcEndpoint`, `MoneroBackendBaseUrl` or
+    `BitcoinEsploraEndpoints` value that is not a URL (`AppSettingRejected`); an
+    empty value still clears it. CLI `settings set rpc-endpoint.<chain>
+    <non-url>` exits 3.
+  - `app_settings_applying` exports the reducer's rule so a front end can show
+    the result (trimmed, clamped) before core answers.
+- **The dashboard's pins are answered per asset** (`store/state.rs`
+  `StateCommand::SetDashboardAssetPinned`): each `CoreDashboardPinOption`
+  carries `is_pinned`, counting the default set; pinning an asset that is not an
+  option is refused; `dashboard_default_pinned_assets` is no longer exported.
+  CLI `portfolio --unpin-token <id>`.
+- **String states become enums**, with stored records changed without migration:
+  `FiatCurrency`, `BackgroundSyncProfile`, `ResetScope`, `DiagnosticLogLevel`,
+  `PriceAlertRejection` and typed `StateEvent` variants; record fields `nonce`,
+  `confirmed_network_fee`, `estimated_fee_rate_per_kb`. CLI `settings set
+  background-sync-profile <unknown>` and `settings reset --scope <unknown>` exit
+  3.
+- **Send warnings are enums** (`send/flow.rs` `HighRiskSendWarning`,
+  `EvmRecipientPreflightWarning`): each variant carries exactly its fields; four
+  chain-specific address-format codes become one `foreign_address_format { chain
+  }`; the serialized form keeps `code`.
+- **A price-alert refusal is a reason code** (`store/price_alerts.rs`):
+  `missingCurrencyRate`, `invalidTarget`, `unknownAsset`, `duplicateAlert`,
+  `alertNotFound`, worded by the CLI and the app (before: English prose shown
+  verbatim).
+- **A history run records its own diagnostics; feed state follows commands**
+  (`service/history_operation.rs`, `store/state.rs`)
+  - The refresh records per-wallet rows and marks the chain degraded or healthy,
+    on scheduled runs too; `diagnostics_record` is internal.
+  - Removing a wallet drops its pagination and rows; a network switch or an
+    Esplora change restarts the family's feed.
+  - A degraded detail is stored as the English template.
+- **`BalanceRefreshEngine::reconcile_wallets(app_is_active)` acts only when the
+  fetch entries change** (`fetch/refresh_engine.rs`): a changed list starts the
+  engine or triggers a sweep, an empty one stops it, a rename or new balance
+  fetches nothing; `stop` is no longer exported.
+- **Keypool diagnostics report the recorded reservation** (`service/keypool.rs`
+  `keypool_diagnostics(chain_name)`): each wallet's keypool with the
+  owned-address row and path recorded when the reserved index was handed out;
+  `spectra --json pool show` includes `reservedReceiveAddress` and
+  `reservedReceivePath`.
+- **Smaller boundary changes**
+  - `known_wallet_addresses` merges a wallet's addresses with its owned rows.
+  - The post-send notice comes from the stored record (new
+    `WalletService::send_verification_notice`);
+    `verification_notice_for_status` and `verification_notice_for_last_sent`
+    are no longer exported.
+  - `owned_addresses_for_wallet` and `keypool_state` are internal.
+  - `fiat_currency_code` is removed; `append_chain_operational_event`,
+    `clear_operational_events` and `fetch_all_history_records_typed` are
+    internal.
+- Tests: 17 new, 2 removed
+  - Import form 4: a seed import with a bad checksum, a backup check required
+    outside creation, a private key on an unsupported chain or with non-hex
+    text, a watch-only import with an invalid address or a rename without a
+    name.
+  - Feed state 3: a history run not recording rows or chain health, a removed
+    wallet keeping pagination and diagnostics, a network or Esplora change not
+    restarting the feed.
+  - Settings 2: the front end's applied setting differing from the reducer's, a
+    non-URL endpoint stored.
+  - Send warnings 2: a foreign address losing its chain, a warning serialized
+    without its code.
+  - Keypool 2: the reservation shown with the wrong path, known addresses
+    missing owned rows.
+  - Secret store 1, refresh engine 1, price alerts 1, dashboard pins 1: an
+    unreadable store treated as unsealed, a rename counted as a change, a
+    refusal without a code, an unpin applied to the wrong set.
+  - Removed: `list_keys` backend test, the old currency-selection test.
+- Total: 78 .rs files changed (1 new), +2569 −1517 lines; data and config
+  files: `scripts/cli-acceptance.sh`; dependencies unchanged; `#[test]`
+  functions 810 → 825.
+
 ## Beta 147: Report failed network reads as errors
 
 - **A failed network read is an error, not a zero balance or an empty history**

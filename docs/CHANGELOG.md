@@ -1,5 +1,19 @@
 # Changelog
 
+## Beta 149: Print core-reserved address in wallet receive
+
+- **`spectra wallet receive` prints the address core reserves**
+  (`cli/src/cmd/wallet.rs`): it calls `WalletService::receive_address(reserve:
+  true)` on the wallet's resolved network and reports that network; a second
+  call returns the same address (before: the stored index-0 account address,
+  which on a UTXO chain is not the reserved one); an account chain still gets
+  its stored address.
+- **`spectra pool receive` removed** (`cli/src/cmd/address_pool.rs`): it made
+  the same call under the keypool namespace.
+- Total: 2 .rs files changed, +34 −24 lines; data and config files:
+  `scripts/cli-acceptance.sh`, `scripts/cli-shell-ownership.py`; dependencies
+  unchanged; `#[test]` functions unchanged at 825.
+
 ## Beta 148: Treat unreadable secret store as an error
 
 - **A secret store that cannot be read is an error, not an unsealed wallet**

@@ -1,5 +1,32 @@
 # Changelog
 
+## Beta 150: Give dashboard groups their own identity
+
+- **A dashboard group names itself, so a pinned asset held nowhere has no
+  holdings** (`core/src/store/wallet_domain.rs`
+  `CoreDashboardAssetGroup::identity`, `core/src/service/state.rs`): `identity`
+  is the largest holding, or the catalog entry when the asset is held nowhere,
+  and `holdings` lists only where it is held (before: name, symbol, artwork and
+  price came from `holdings.first`, and a synthesized holding stood in for an
+  unheld pin).
+- **Holding templates store the chain's display name** (`core/src/tokens.rs`
+  `TokenEntry::holding_template`; before: the catalog's str id such as
+  `bitcoin`, unlike a stored holding).
+- **Eleven tokens get marks instead of letter badges** (`core/data/tokens.toml`,
+  `icons/crypto/`): cake, cbbtc, crv, ens, ethfi, gho, morpho, ondo, pendle,
+  susde, susds.
+- **Icon normalization handles Illustrator exports**
+  (`scripts/svgo.config.mjs`): `stroke-width` is rescaled with circle geometry,
+  `<style>` blocks are always inlined, and `xml:space` is removed.
+- Tests: 3 new
+  - Dashboard groups 1: an unheld pin given a holding, or a held asset's
+    identity not being its largest holding.
+  - Holding templates 2: a catalog template that canonicalization would rewrite,
+    native and token templates naming the chain differently.
+- Total: 4 .rs files changed, +126 −26 lines; data and config files:
+  `icons/crypto/` (11), `scripts/` (2), `core/data/` (1); dependencies
+  unchanged; `#[test]` functions 825 → 828.
+
 ## Beta 149: Print core-reserved address in wallet receive
 
 - **`spectra wallet receive` prints the address core reserves**

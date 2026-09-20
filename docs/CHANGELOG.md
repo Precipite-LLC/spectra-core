@@ -1,5 +1,69 @@
 # Changelog
 
+## Beta 151: Add versioned portfolio snapshot
+
+- **Portfolio state crosses as one versioned snapshot** (new
+  `core/src/service/valuation.rs`; `service/state.rs` `portfolio_snapshot`)
+  - Wallets, capabilities, dashboard groups, pins and valuation are derived from
+    one resident state under the writer and carry an ordered session revision,
+    so a front end can reject an older result.
+  - Totals, dashboard valuation and movement alerts share one quote policy: a
+    finite positive deployment quote, no testnet valuation and no fallback to a
+    price stored on a holding; a partial total carries a missing-price count,
+    and a missing currency rate gives no fiat value (before: these rules were
+    also computed in the app).
+  - CLI `portfolio --stored` reads it.
+- **History reads are bounded SQLite queries** (new
+  `core/src/service/history_query.rs`,
+  `core/src/store/wallet_db/history_query.rs`; `fetch/history.rs`,
+  `service/history_derived.rs`)
+  - `history_page` deduplicates, filters, searches (Unicode lowercasing) and
+    orders in SQLite and decodes one page plus lookahead (before: the whole
+    table was loaded four times per refresh).
+  - Deployment identity takes part in deduplication; records without one stay
+    distinct, and case-significant hashes are kept; an unclassifiable identity
+    or status fails the read.
+  - `transaction_snapshot` reads recent and pending records, first-activity
+    dates and a count in one read transaction; a record can be read by id.
+  - The localized normalization interface and its duplicate record are deleted.
+  - CLI `txs --page [--limit --offset --filter all|send|receive|pending]`, `txs
+    --summary`, `txs --record <id>`; `rusqlite` gains the `functions` feature.
+- **Owned sends unlock password-protected wallets**
+  (`core/src/service/send_review.rs`, `cli/src/cmd/tx.rs`): the review reports
+  whether the wallet needs a password (`requires_wallet_password`), and the
+  CLI passes one to `execute_owned_send` from its file, environment or prompt
+  source (before: no password was passed); a missing or wrong password never
+  broadcasts and the review must be redone.
+- **Configured self-tests follow the selected network**
+  (`service/diagnostic_state.rs` `run_configured_self_tests`; CLI `diagnostics
+  configured --chain <chain>`): the family resolves through the stored network
+  selection (an explicit testnet stays explicit), runs that network's offline
+  tests and, on an EVM network, probes its first effective RPC, naming the
+  network and endpoint; a failure does not fall back to another endpoint.
+- **Password validation returns reasons** (`core/src/validation/mod.rs`):
+  `TooShort` or `ConfirmationMismatch` instead of English sentences, and the
+  four-character minimum counts Unicode scalars (before: UTF-8 bytes); blank is
+  still allowed. CLI `wallet check-password`.
+- **An empty pin list stays empty** (`store/state.rs`): fresh settings store the
+  default four pins, removing the last pin keeps none, and resetting the
+  dashboard-customization scope restores the defaults (before: core substituted
+  the defaults for an empty list).
+- Tests: 4 new, 2 removed
+  - Valuation 2: a missing, invalid or overflowed quote counted as zero or
+    replaced by a stored price; wallets, groups and valuation from different
+    versions.
+  - Diagnostics 1: self-tests ignoring the selected network or accepting a
+    wrong-chain response.
+  - Passwords 1: untyped rejections, multibyte characters counted as bytes.
+  - Removed: the in-memory history dedupe test and the empty-versus-never-pinned
+    test, replaced by the bounded query and the stored empty selection.
+- Docs: `docs/ARCHITECTURE.md` snapshot revisions, bounded history and committed
+  settings.
+- Total: 26 .rs files changed (3 new), +1256 −931 lines; data and config
+  files: `core/Cargo.toml`, `scripts/cli-acceptance.sh`,
+  `scripts/cli-history-corruption.py`; dependencies unchanged; `#[test]`
+  functions 828 → 830.
+
 ## Beta 150: Give dashboard groups their own identity
 
 - **A dashboard group names itself, so a pinned asset held nowhere has no

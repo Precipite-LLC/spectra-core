@@ -1,5 +1,43 @@
 # Changelog
 
+## Beta 153: Key endpoints by network id
+
+- **Endpoints belong to a concrete network id** (`core/data/endpoints.toml`,
+  `core/src/app_core.rs`)
+  - Each row names `network_id` from `chains.toml` instead of repeating
+    `chain_name` with testnet ownership in `group_title`.
+  - Unknown ids and the old fields are refused at load, without aliases.
+  - One network-id index serves lookups; a testnet request gets only that
+    testnet's endpoints.
+  - A mainnet settings group includes its family, with titles derived from the
+    registry.
+  - EVM diagnostics list the selected network's catalog endpoints.
+- **Endpoint capabilities split** (`core/data/endpoints.toml`)
+  - `history` is replaced by `native-history` and `token-history`.
+  - `token-discovery` and `token-balance` are added, each with its own mask
+    bit.
+  - `balance` means the native coin.
+  - NEAR RPC rows lose their incorrect history claim and keep token balance.
+  - An unknown capability name fails the catalog load.
+- **CLI `endpoints --catalog [--chain <network>]` lists catalog rows offline**
+  (`cli/src/cmd/chain.rs`)
+  - Rows carry `networkId`, kind and capabilities.
+  - Live probe output also reports `networkId`.
+- **Long historical doc comments trimmed** across core (`registry.rs`,
+  `store/state.rs` and others); behaviour unchanged.
+- Tests: 5 new, 2 removed
+  - Endpoints 2: invalid network ids or title-based ownership accepted; a token
+    capability served by an API that cannot answer it.
+  - Seed envelope 2: a same-length tampered envelope authenticating; a malformed
+    nonce reaching decryption.
+  - Tokens 1: display decimals not taken from the known deployment or the custom
+    precision.
+  - Removed: two app-boundary tests for amount dust and envelope tampering,
+    covered by the new ones.
+- Total: 37 .rs files changed, +382 −643 lines; data and config files:
+  `core/data/endpoints.toml`, `scripts/cli-acceptance.sh`; dependencies
+  unchanged; `#[test]` functions 831 → 834.
+
 ## Beta 152: Remove refresh-frequency setting
 
 - **The refresh-frequency setting is removed; core refreshes balances and

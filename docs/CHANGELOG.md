@@ -1,5 +1,68 @@
 # Changelog
 
+## Beta 154: Derive testnets on their own paths
+
+- **Testnets derive on their own paths, recorded per network**
+  (`core/data/chains.toml`, `core/src/chains.rs`, `service/wallet_import.rs`,
+  `service/send_identity.rs`, `store/wallet_domain.rs`)
+  - Every path-based network declares its own templates: the three Bitcoin test
+    networks and the Litecoin, Bitcoin Cash, Bitcoin SV, Dogecoin, Zcash, Decred
+    and Dash testnets use hardened coin type 1 (Bitcoin Testnet4:
+    `m/84'/1'/0'/0/0`); other testnets keep their chain's path; Monero stays
+    pathless (before: testnets had no paths and used their mainnet's).
+  - Default and custom paths are keyed by network id.
+  - Import stores the actual path beside each derived address, and signing,
+    discovery, network switching and wallet detail read that recorded path.
+  - Partial overrides are completed before derivation; existing wallet paths
+    are not rewritten.
+  - A wallet with no address on the selected testnet no longer falls back to its
+    mainnet address.
+  - The CLI wallet summary shows the active network's address.
+  - A pathless network is derived with an empty path instead of being skipped at
+    import.
+- **Chain presentation moved to new `core/data/chain-ui.toml`**
+  (`core/data/chains.toml`, `core/src/chains.rs`)
+  - Search terms, category, colour, artwork, popular rank and address examples
+    move there, joined to `chains.toml` by `network_id`; `chains.toml` keeps
+    identity, name, family, environment, token standard, holdings capability
+    and derivation paths.
+  - Missing, duplicate or unknown references and fields in the wrong file are
+    refused.
+- **EVM membership is defined in Rust** (`registry.rs` `Chain::is_evm`): the
+  `is_evm` TOML flag is removed and refused; display categories cannot change
+  it; the exported catalog still reports `isEvm`.
+- **`native_deployment` removed from `chains.toml`**: core resolves
+  `<network_id>:native` and still rejects a missing native deployment.
+- **Token files use flat, id-referenced tables** (`core/data/tokens.toml`,
+  `testnet-tokens.toml`, `core/src/tokens.rs`)
+  - Independent `[[tokens]]` and `[[deployments]]`, each deployment naming
+    `token_id` and `network_id` (before: nested `[[tokens.deployments]]` with
+    `network`).
+  - Dangling references, tokens without deployments, unknown fields and the
+    nested shape are refused.
+- **Testnet token ids and native symbols change**
+  (`core/data/testnet-tokens.toml`)
+  - Ids drop `-native` (`bitcoin-testnet-native` → `bitcoin-testnet`, all 32).
+  - Testnet native symbols carry a `t` prefix (`tBTC`, `tETH`, `tSUI`, `tAPT`,
+    …); mainnet symbols and deployment ids are unchanged.
+- Tests: 13 new
+  - Chain presentation 6: a join depending on row order, display categories
+    changing EVM membership, duplicate, missing or unknown presentation
+    references, fields in the wrong catalog.
+  - Testnet symbols 1: a testnet native symbol equal to its mainnet's.
+  - Testnet paths 3: derivation metadata naming the mainnet, a testnet path lost
+    on reopen, switch or signing, a missing testnet address falling back to
+    mainnet.
+  - Token tables 3: references depending on table order, broken references or
+    the legacy shape accepted, flat deployments skipping network and asset
+    integrity checks.
+- Docs: `docs/ARCHITECTURE.md` on presentation and EVM membership.
+- Total: 23 .rs files changed, +584 −227 lines; data and config files:
+  `core/data/chain-ui.toml`, `core/data/chains.toml`,
+  `core/data/testnet-tokens.toml`, `core/data/tokens.toml`,
+  `scripts/cli-acceptance.sh`; dependencies unchanged; `#[test]` functions 834
+  → 847.
+
 ## Beta 153: Key endpoints by network id
 
 - **Endpoints belong to a concrete network id** (`core/data/endpoints.toml`,

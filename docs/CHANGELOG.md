@@ -1,5 +1,35 @@
 # Changelog
 
+## Beta 155: Unify identity names across core and CLI
+
+- **One name per identity across core, CLI, data and stored JSON**, with stored
+  shapes changed directly and no aliases
+  - Chain references are `chain_id` / `chainId` (before: `network_id` /
+    `networkId`) in presentation, deployments, endpoints, wallet state, probes
+    and CLI output; family selection is `selected_chain_by_family`; refresh
+    entries separate `holding_chain_id` from the queried `chain_id`.
+  - `TokenEntry` → `TokenDeploymentEntry` with `deployment_id`, `token_id` and
+    `chain_id`, for built-in and custom deployments; CoinGecko keys are
+    `coingecko_id` / `coingeckoId`.
+  - `chains.toml` and `chain-ui.toml` use `[[chains]]` tables (before:
+    `[[networks]]`).
+  - Free functions drop the `core_` and `app_core_` prefixes, structured
+    functions drop `_typed`, and raw preview functions end in `_json`; artwork
+    lookup is `--chain-id` (CLI) and `chain_artwork_name` (before:
+    `--network-id` and `core_network_artwork_name`).
+  - Endpoint kind and capability constants (`ENDPOINT_KIND_*`,
+    `ENDPOINT_CAPABILITY_*`) come from core instead of the CLI.
+  - The obsolete `rpc` / `explorer` filter aliases are refused.
+- **Built-in tokens resolve for chains whose id differs from their name**
+  (`core/src/tokens.rs`): the hosting lookup resolves the id through `Chain`
+  first, so ids such as `bnb-chain` no longer omit their built-in tokens.
+- **Unused secret-store trait, validation forwarding functions and the
+  `wallet_core` module alias removed.**
+- Docs: `docs/ARCHITECTURE.md` uses the new names.
+- Total: 93 .rs files changed, +930 −1001 lines; data and config files:
+  `core/data/` (5), `scripts/` (3); dependencies unchanged; `#[test]`
+  functions unchanged at 847.
+
 ## Beta 154: Derive testnets on their own paths
 
 - **Testnets derive on their own paths, recorded per network**

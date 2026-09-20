@@ -1,5 +1,28 @@
 # Changelog
 
+## Beta 152: Remove refresh-frequency setting
+
+- **The refresh-frequency setting is removed; core refreshes balances and
+  visible prices every five minutes** (`core/src/fetch/refresh_policy.rs`
+  `AUTOMATIC_REFRESH_SECONDS`, `fetch/refresh_engine.rs`, `store/state.rs`):
+  `automatic_refresh_frequency_minutes` is gone from settings, the FFI and CLI
+  `settings` (`refresh-frequency-minutes` is now refused); pending confirmations
+  keep their own cadence.
+- **Persisted floating-point values reopen with the same bits**
+  (`core/Cargo.toml`: serde_json `float_roundtrip` feature; before: a stored
+  `f64` could change by one bit, failing the concurrent persistence test).
+- **CLI integration fixtures regrouped into five domain suites**
+  (`scripts/cli-wallets.py`, `cli-portfolio.py`, `cli-history.py`,
+  `cli-send.py`, `cli-diagnostics.py`, run by `cli-acceptance.sh`), replacing
+  thirteen per-change scripts (`cli-balance-refresh.py`,
+  `cli-bitcoin-history.py`, `cli-owned-send.py`, `cli-shell-*.py`,
+  `cli-owned-*.sh` and others); new `scripts/README.md` describes each script.
+- Tests: 1 new
+  - Persistence 1: a stored timestamp changing bits on reopen.
+- Docs: new `scripts/README.md`.
+- Total: 7 .rs files changed, +38 −59 lines; data and config files: `scripts/`
+  (17), `core/` (1); dependencies unchanged; `#[test]` functions 830 → 831.
+
 ## Beta 151: Add versioned portfolio snapshot
 
 - **Portfolio state crosses as one versioned snapshot** (new

@@ -1,5 +1,82 @@
 # Changelog
 
+## Beta 157: Select clients by declared endpoint wire API
+
+- **Endpoints declare their wire API, and clients are chosen by it**
+  (`core/data/endpoints.toml`; new `core/src/endpoint_api.rs`; `app_core.rs`)
+  - Every API row declares a validated `api` enum (for example `esplora`,
+    `evm-json-rpc`, `monero-light-wallet`); browser links omit it and declare no
+    capabilities.
+  - `explorer_label` enables a transaction link.
+  - Each service slot selects bases whose API its client speaks and which carry
+    `balance` (before: primary lists mixed incompatible APIs, and Bitcoin
+    Esplora and TON v3 were picked by row id).
+  - Litecoin and Bitcoin Cash (Blockbook) and Monero wallet-RPC have no
+    compatible catalog URLs, so those primary lists are empty instead of sending
+    incompatible requests.
+  - The endpoint `kind`, its category masks and `provider_id` are removed.
+  - `native-history` is renamed back to `history` (native coin only;
+    `token-history` stays separate).
+  - A custom URL matching a catalog row with an incompatible API or an
+    operation-only path is refused before it is stored.
+  - CLI `endpoints --catalog` prints `api` and the `configured` lists, without
+    `kind` or `providerID`.
+- **Shared clients for JSON-RPC, REST and Blockbook** (new
+  `core/src/fetch/json_rpc.rs`; `fetch/http.rs`, `fetch/chains/*`)
+  - Eight JSON-RPC clients share request, error and fallback handling, keeping
+    XRPL's envelope and Monero's and NEAR's string ids; a null `error` with a
+    result is accepted, a malformed result still fails.
+  - Nine REST readers share base-path GET and fallback.
+  - Balance, history, status and rebroadcast pick their adapter from the
+    endpoint's API.
+  - The five Blockbook marker types and files become one client carrying its
+    network.
+  - Bitcoin Gold, Dash and Zcash history is now normalized (before: fetched
+    and dropped).
+  - Native balance summaries format smallest units once with registry decimals,
+    so sub-micro amounts are no longer truncated.
+- **Core owns the Tor runtime** (`core/src/tor.rs`, new `service/transport.rs`;
+  CLI `tor [--reconnect]`)
+  - Registering the platform cache directory starts it; committed setting
+    changes and resets reconcile it, and reconnect reads stored settings.
+  - Stopped or replaced bootstraps cannot publish a late completion.
+  - The embedded listener binds a free port before reporting ready.
+  - Client selection shares the transport-switch lock with the kill-switch
+    check.
+  - CLI network commands apply stored routing and wait up to 120 s for
+    bootstrap; settings editing stays offline.
+- **Owned send previews carry identity, details and amount shortcuts**
+  (`service/owned_send.rs`, `service/types.rs`, `service/send_destination.rs`)
+  - A preview includes wallet, holding and network identity, display details and
+    core-derived 25/50/75/MAX amounts (`send preview` prints `shortcuts` and
+    `details`).
+  - A native-fee-only preview for a token no longer reports the gas balance as
+    the token's spendable or maximum.
+  - Destination activity is classified in core from raw smallest units on the
+    wallet's network (`send probe` prints `activity`), separating an unused
+    address from an emptied one.
+- **The import-draft validator is removed** (`core/src/derivation/import.rs`):
+  `WalletImportDraftInput` and `core_validate_wallet_import_draft` are deleted;
+  import and rename still validate before persisting.
+- Tests: 9 new, 7 removed
+  - Endpoint APIs 1: a known incompatible URL accepted into configuration.
+  - JSON-RPC 2: protocol errors not retried or dialects changed; malformed or
+    XRPL error responses read as success.
+  - Blockbook 1: one adapter mishandling a network or BCH address rules.
+  - Balances 1: a sub-micro native amount shown as zero.
+  - Send preview 2: a native-fee quote claiming a token balance or maximum; an
+    unused address confused with an emptied one.
+  - Transport 2: a late bootstrap completion published; committed settings or
+    reset not switching the proxy without a platform callback (new integration
+    test `core/tests/transport_runtime.rs`).
+  - Removed: two endpoint-kind tests and five import-draft tests, with the code
+    they covered.
+- Docs: `docs/ARCHITECTURE.md`.
+- Total: 61 .rs files changed (4 new, 5 deleted), +1480 −1501 lines; data and
+  config files: `core/data/endpoints.toml`, `scripts/cli-acceptance.sh`,
+  `scripts/cli-history.py`, `scripts/cli-send.py`, `scripts/cli-transport.py`;
+  dependencies unchanged; `#[test]` functions 850 → 852.
+
 ## Beta 156: Refuse non-EVM chains in evm_chain_id
 
 - **`Chain::evm_chain_id` refuses non-EVM chains** (`core/src/registry.rs`)

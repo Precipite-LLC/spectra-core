@@ -1,5 +1,14 @@
 # Changelog
 
+## Beta 160: Shorten the icon rules in AGENTS.md
+
+- **Documentation trimmed; no code changed**
+  - `AGENTS.md` "Icons" is shortened to the export rule, the house-style bullets
+    and the `appicon/` exception.
+- Docs: `AGENTS.md` ("Icons").
+- Total: no .rs files changed; data and config files: none;
+  dependencies unchanged; `#[test]` functions unchanged at 838.
+
 ## Beta 159: Share Bitcoin-family and Substrate primitives
 
 - **Bitcoin-family and Substrate chains share their primitives**

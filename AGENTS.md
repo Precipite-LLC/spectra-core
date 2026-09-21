@@ -57,39 +57,21 @@ there before deleting its app implementation. No test is expected to fail.
 
 ## Icons
 
-Edit SVGs in `icons/`. Each app exports the library into its own assets.
+Edit SVG sources in `icons/`. Each app exports the library into its own assets.
 
-### House style
-
-`icons/crypto/` is one 64×64 icon library, not a pile of exporter
-output. `scripts/normalize-icons.sh` rewrites every icon into that
-shape through `scripts/svgo.config.mjs`; `--check` fails when one has drifted.
-The pass is idempotent, so run it after adding an icon:
+After adding or editing library icons, normalize them:
 
 ```sh
 scripts/normalize-icons.sh
 ```
 
-Most of the style is svgo's own doing; the parts worth stating:
-
-- `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64">` — no `width`,
-  `height` or root `fill`, two-space indent, trailing newline.
-- A square viewBox at some other size is rescaled onto `0 0 64 64` for you. A
-  non-square one is left alone: fitting that artwork onto a disc is a design
-  decision, not a rewrite.
-- A full-bleed `<circle cx="32" cy="32" r="32" fill="…"/>` as the first drawable,
-  after `<defs>` when the icon needs a gradient. Never a path that draws that
-  circle. `usd1` is the one exception: its artwork is concentric rings that paint
-  the disc themselves.
-- Lowercase hex, `#fff` short form, no colour names, and the disc names its fill
-  even when it is black — svgo drops `fill="#000"` as a default, so a config
-  plugin puts it back.
-- Nothing that draws nothing: no `clip-rule` outside `<clipPath>`, no
-  `fill="none"` on the root, no editor metadata.
-
-Artwork lands in the 0–64 coordinate space wherever svgo can bake the transform.
-Icons whose gradients are `userSpaceOnUse` keep their `<g transform>`, which is
-why "no transforms" is not one of the rules.
+- `crypto/` is a 64×64 SVG library, and each app exports it to a matching
+  `crypto` asset group. Keep source and asset group names aligned.
+- Use a full-disc `<circle cx="32" cy="32" r="32" fill="…"/>` as the first
+  drawable (after any `<defs>`). `usd1` is the exception: its rings form the disc.
+- Formatting is owned by `scripts/svgo.config.mjs`; use
+  `scripts/normalize-icons.sh --check` to detect drift. Non-square artwork needs
+  manual layout; `userSpaceOnUse` gradients may retain transforms.
 
 ## CHANGELOG
 

@@ -1,5 +1,42 @@
 # Changelog
 
+## Beta 156: Refuse non-EVM chains in evm_chain_id
+
+- **`Chain::evm_chain_id` refuses non-EVM chains** (`core/src/registry.rs`)
+  - The error is raised before an EVM client is built (before: Ethereum's `1`
+    for every non-EVM chain); `spectra send assemble --chain Bitcoin …` exits
+    3.
+  - The unused `EvmChain` wrapper is removed.
+- **Wallet views refuse an identity that does not resolve**
+  (`core/src/store/wallet_domain.rs`)
+  - `WalletView.selectedChain` becomes `familyName`.
+  - Conversion refuses unknown networks, unknown families and family/network
+    mismatches instead of substituting the family mainnet.
+  - The primary address comes from the actual network.
+- **The endpoint `read` capability is removed** from 110 catalog rows and the
+  vocabulary (`core/data/endpoints.toml`, `core/src/app_core.rs`); nine
+  capabilities remain.
+- **Settings show core's whole endpoint directory** (`app_core.rs`;
+  `cli/src/cmd/chain.rs`)
+  - `settings_visible` and its lookup argument are removed, so explorer links
+    and auxiliary APIs are listed, deduplicated and grouped by network;
+    transport selection still uses kinds and capabilities.
+  - CLI `endpoints --catalog --chain <chain>` includes `settingsGroups`.
+- **Send checks and submission moved to their own modules**: preflight from
+  `service/maintenance.rs` to new `service/send_preflight.rs`, `send_signing.rs`
+  renamed `send_submission.rs`; helpers renamed after their operations and
+  unused network-query wrappers and the wallet eligibility record removed;
+  behaviour unchanged.
+- Tests: 3 new (six preflight tests moved with their code)
+  - Endpoints 1: explorer links shown in settings becoming backend choices.
+  - Registry 1: a non-EVM chain with an EIP-155 id.
+  - Wallet conversion 1: the primary address taken from a network other than the
+    wallet's.
+- Docs: `docs/ARCHITECTURE.md`.
+- Total: 39 .rs files changed (1 new), +902 −936 lines; data and config files:
+  `core/data/endpoints.toml`, `scripts/cli-acceptance.sh`; dependencies
+  unchanged; `#[test]` functions 847 → 850.
+
 ## Beta 155: Unify identity names across core and CLI
 
 - **One name per identity across core, CLI, data and stored JSON**, with stored

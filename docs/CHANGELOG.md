@@ -1,5 +1,22 @@
 # Changelog
 
+## Beta 159: Share Bitcoin-family and Substrate primitives
+
+- **Bitcoin-family and Substrate chains share their primitives**
+  (`core/src/derivation/bitcoin.rs`, `send/substrate.rs`; the per-chain files
+  for Bitcoin Cash, Bitcoin Gold, Bitcoin SV, Dash, Decred, Dogecoin, Kaspa,
+  Litecoin, Zcash, Polkadot and Bittensor call them)
+  - P2PKH derivation, address and script construction and BIP-32 path parsing
+    have one implementation; Polkadot and Bittensor share their wire helpers.
+  - A non-P2PKH script request on a P2PKH-only chain reports "This chain only
+    supports P2PKH addresses." on every chain (before: some helpers named the
+    chain); addresses, keys and signed bytes are unchanged.
+  - The unused `SubstrateSignError` is removed.
+- Tests: 0 new, 3 removed (per-chain P2PKH script-shape tests now covered by the
+  shared code).
+- Total: 21 .rs files changed, +151 −578 lines; data and config files: none;
+  dependencies unchanged; `#[test]` functions 841 → 838.
+
 ## Beta 158: Refuse stored state not in the current shape
 
 - **Stored state that is not the current shape is refused instead of tolerated**

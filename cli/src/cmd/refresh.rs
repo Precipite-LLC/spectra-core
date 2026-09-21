@@ -74,7 +74,6 @@ pub fn refresh(ctx: &Ctx, out: Out, args: RefreshArgs) -> CliResult<()> {
             .block_on(service.update_endpoints(vec![ChainEndpoints {
                 chain_id: chain.str_id().into(),
                 endpoints: vec![endpoint],
-                api_key: None,
             }]))
             .map_err(CliError::from)?;
     }

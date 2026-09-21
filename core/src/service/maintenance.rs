@@ -14,7 +14,7 @@ impl WalletService {
             &settings,
             &conditions,
             has_pending_work,
-            crate::store::wallet_db::now_secs() as f64,
+            crate::wallet_db::now_secs() as f64,
         )
     }
 }
@@ -24,7 +24,7 @@ impl WalletService {
     /// plan measures from when the work happened rather than when it was asked
     /// for.
     pub async fn record_refresh(&self, kind: RefreshKind) {
-        let now = crate::store::wallet_db::now_secs() as f64;
+        let now = crate::wallet_db::now_secs() as f64;
         self.refresh_clock.write().await.record(kind, now);
     }
 
@@ -51,7 +51,7 @@ impl WalletService {
             &clock,
             keys,
             interval_secs,
-            crate::store::wallet_db::now_secs() as f64,
+            crate::wallet_db::now_secs() as f64,
         )
     }
 
@@ -59,7 +59,7 @@ impl WalletService {
         &self,
         key: crate::fetch::refresh_policy::HistoryRefreshKey,
     ) {
-        let now = crate::store::wallet_db::now_secs() as f64;
+        let now = crate::wallet_db::now_secs() as f64;
         self.refresh_clock.write().await.record_history(key, now);
     }
 }

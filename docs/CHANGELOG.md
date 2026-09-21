@@ -1,5 +1,75 @@
 # Changelog
 
+## Beta 158: Refuse stored state not in the current shape
+
+- **Stored state that is not the current shape is refused instead of tolerated**
+  (`wallet_db/wallets.rs`, `wallet_db/state.rs`, `wallet_db/connection.rs`,
+  `store/state.rs`, `store/password_verifier.rs`, `store/seed_envelope.rs`)
+  - An undecodable wallet row, unreadable or unknown metadata, a missing
+    settings field, an unknown stored fee priority and an unknown state schema
+    version now fail the load, and the stored bytes are left as they were
+    (before: skipped or defaulted; the skip was added in Beta 145).
+  - A fresh database writes the complete default settings before incremental
+    updates.
+  - Seed and password-verifier envelopes refuse unknown fields; a verifier must
+    have the exact current version and work factor.
+- **API keys and authenticated providers removed** (`core/data/endpoints.toml`,
+  `fetch/`, `store/state.rs`)
+  - Endpoint records and settings have no API-key fields, so the Monero
+    backend key and the Etherscan key are gone.
+  - The Taostats, Subscan and Ethplorer adapters and catalog rows are deleted.
+  - CLI `settings set etherscan-api-key` and `monero-backend-api-key` are
+    refused.
+  - BNB Chain, Sonic, opBNB, Sei, Linea and Hyperliquid have no history source
+    (`spectra --json chains` reports `historySource: "none"`, without
+    `needsApiKey`); their history fails before any request.
+  - Polkadot (including Westend) and Bittensor have no balance or history source
+    and fail instead of showing zero; their RPC rows keep fee and broadcast.
+  - TON requests are unauthenticated.
+  - The supplemental-explorer slots are removed; pending polling uses every
+    configured slot for the network.
+- **Cardano broadcasts raw CBOR to Koios** (`send/cardano.rs`,
+  `staking/chains/cardano.rs`)
+  - `POST /submittx`, HTTP 202 and a 64-hex transaction id are required
+    (before: a Blockfrost-shaped request).
+  - The empty Cardano staking queries are removed.
+- **Balance refresh shares in-flight reads** (`service/balance_refresh.rs`,
+  `fetch/refresh_engine.rs`)
+  - Requested and automatic refreshes share reads by wallet, network and
+    address, at most eight at once (before: requested refresh ran wallets one
+    at a time).
+  - A commit rechecks the address and network under the state writer,
+    persists only that wallet and publishes after it is stored (before: every
+    commit rebuilt the refresh list and cloned state).
+- **History pages use indexes** (`wallet_db/history_query.rs`,
+  `wallet_db/connection.rs`)
+  - SQLite refuses invalid identity, kind or status on write.
+  - Generated identity and precedence columns let each row seek its winning
+    record without a temporary sort.
+  - Snapshot merging uses an id set.
+- **Module layout flattened; behaviour unchanged**: `derivation/chains/`,
+  `fetch/chains/`, `send/chains/` and `staking/chains/` files become siblings in
+  their domain (`ton/cell.rs` → `ton_cell.rs`, `tron/metadata_cache.rs` →
+  `tron_metadata_cache.rs`); `store/wallet_db/` → `core/src/wallet_db/`; service test
+  directories become `*_tests.rs` files.
+- Tests: 8 new, 19 removed
+  - Storage 3: unknown metadata or schema versions accepted, a stored setting
+    missing a field loaded with a default, an unknown verifier version accepted.
+  - Missing sources 2: Polkadot or Bittensor reads returning an empty wallet.
+  - Cardano 1: Koios sent anything but raw CBOR, credentials sent, a response
+    without a transaction id accepted.
+  - Balance refresh 1: unbounded or duplicated overlapping reads, a stale
+    network committed.
+  - History 1: a page query using a temporary sort.
+  - Removed: nine provider and supplemental-slot tests with the code they
+    covered, and ten registry, store and forward-compatibility tests judged
+    redundant or obsolete.
+- Docs: `docs/ARCHITECTURE.md` module layout.
+- Total: 196 .rs files changed (2 new, 9 deleted), +1624 −2575 lines; data
+  and config files: `core/Cargo.toml`, `core/data/endpoints.toml`,
+  `scripts/cli-acceptance.sh`, `scripts/cli-history.py`; dependencies
+  unchanged; `#[test]` functions 852 → 841.
+
 ## Beta 157: Select clients by declared endpoint wire API
 
 - **Endpoints declare their wire API, and clients are chosen by it**

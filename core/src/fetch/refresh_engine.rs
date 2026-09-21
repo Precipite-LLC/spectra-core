@@ -90,7 +90,8 @@ impl BalanceRefreshEngine {
             if self.is_running() {
                 self.trigger_immediate().await;
             } else {
-                self.start(super::policy::AUTOMATIC_REFRESH_SECONDS).await;
+                self.start(super::refresh_policy::AUTOMATIC_REFRESH_SECONDS)
+                    .await;
             }
         }
         true
@@ -103,7 +104,8 @@ impl BalanceRefreshEngine {
         if !app_is_active || count == 0 {
             return;
         }
-        self.start(super::policy::AUTOMATIC_REFRESH_SECONDS).await;
+        self.start(super::refresh_policy::AUTOMATIC_REFRESH_SECONDS)
+            .await;
     }
 
     /// Start the periodic refresh loop.
@@ -407,29 +409,24 @@ pub trait BalanceObserver: Send + Sync {
 /// watch-only import that stored nothing, or a wallet on a chain the registry
 /// does not know, and either way there is nothing to fetch.
 pub(crate) fn refresh_entries_for(state: &crate::store::state::CoreAppState) -> Vec<RefreshEntry> {
+    state.wallets.iter().filter_map(refresh_entry_for).collect()
+}
+
+pub(crate) fn refresh_entry_for(wallet: &crate::store::state::WalletState) -> Option<RefreshEntry> {
     use crate::registry::Chain;
-    state
-        .wallets
-        .iter()
-        .filter_map(|wallet| {
-            let chain = Chain::from_display_name(&wallet.chain_name)?;
-            // A Bitcoin account xpub covers every address the wallet derives,
-            // so it is the fetch key when the wallet has one. Otherwise it is
-            // the address for the network the wallet is on.
-            let address = wallet
-                .xpub
-                .as_deref()
-                .map(str::trim)
-                .filter(|xpub| chain == Chain::Bitcoin && !xpub.is_empty())
-                .or_else(|| wallet.active_address())?;
-            Some(RefreshEntry {
-                holding_chain_id: chain.str_id().to_string(),
-                chain_id: wallet.chain().unwrap_or(chain).str_id().to_string(),
-                wallet_id: wallet.id.clone(),
-                address: address.to_string(),
-            })
-        })
-        .collect()
+    let chain = Chain::from_display_name(&wallet.chain_name)?;
+    let address = wallet
+        .xpub
+        .as_deref()
+        .map(str::trim)
+        .filter(|xpub| chain == Chain::Bitcoin && !xpub.is_empty())
+        .or_else(|| wallet.active_address())?;
+    Some(RefreshEntry {
+        holding_chain_id: chain.str_id().to_string(),
+        chain_id: wallet.chain().unwrap_or(chain).str_id().to_string(),
+        wallet_id: wallet.id.clone(),
+        address: address.to_string(),
+    })
 }
 
 /// One (chain, wallet, address) triple registered for periodic refresh.
@@ -437,7 +434,7 @@ pub(crate) fn refresh_entries_for(state: &crate::store::state::CoreAppState) -> 
 /// For Bitcoin HD wallets: set `address` to the xpub/ypub/zpub.
 /// `WalletService::fetch_native_balance_summary_auto` detects extended keys
 /// automatically.
-#[derive(Debug, Clone, PartialEq, serde::Deserialize, uniffi::Record)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash, serde::Deserialize, uniffi::Record)]
 pub struct RefreshEntry {
     /// The chain the balance is *filed* under: the wallet's family, which is
     /// what its holding is named after and what pricing keys on.

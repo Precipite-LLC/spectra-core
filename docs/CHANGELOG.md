@@ -1,5 +1,41 @@
 # Changelog
 
+## Beta 164: Route requests by declared endpoint capability
+
+- **Every request is routed by declared capability**
+  (`core/src/service/endpoint_directory.rs`, `core/src/endpoint_api.rs`,
+  `service/network*.rs`, `send_preview.rs`, `send_stage_protocols.rs`,
+  `staking.rs`, `core/data/endpoints.toml`)
+  - A custom endpoint stores its own non-empty, canonical capability set (CLI
+    `endpoints --add` requires `--capabilities`).
+  - Unknown capabilities and operations the adapter does not implement are
+    refused.
+  - Custom records no longer copy a built-in provider's metadata.
+  - Balance, fees, token reads, history, UTXOs, verification and staking pick
+    only providers declaring that operation, and fallbacks keep the requirement;
+    an operation needing several capabilities requires all of them.
+  - EVM previews and builds read balance, fee, nonce and token metadata from
+    separately selected nodes.
+  - Native and token history pick their sources independently.
+  - Broadcast candidates must declare `broadcast`, checked again before
+    verification and submission; an explicit submission cannot use an undeclared
+    URL or bypass a saved endpoint's restriction.
+  - `staking` is its own capability.
+  - Built-in rows used for context verification, staking, Cardano UTXOs and
+    TON token metadata now declare those purposes.
+  - WhatsOnChain declares broadcast on its base URL and its operation-path rows
+    are removed, so `/tx/raw` is not appended twice.
+  - A failed automatic Bitcoin fee preview no longer reports a fabricated 5
+    sat/vB quote.
+- Tests: 5 new
+  - Endpoint routing 5: same-API endpoints sharing capabilities or requests,
+    custom capabilities unvalidated or non-canonical, EVM preview reads sent to
+    one node regardless of capability, fallback or submission widening
+    capabilities, WhatsOnChain broadcast using an operation path as its base.
+- Total: 45 .rs files changed, +1150 −246 lines; data and config files:
+  `scripts/` (9), `core/data/` (1); dependencies
+  unchanged; `#[test]` functions 830 → 835.
+
 ## Beta 163: Add typed custom endpoint directory
 
 - **Custom endpoints are one typed directory used by the real clients** (new

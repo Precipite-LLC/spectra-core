@@ -1,5 +1,81 @@
 # Changelog
 
+## Beta 165: Remove failed providers and probe real reads
+
+- **Failed built-in providers removed and health checks probe real reads**
+  (`core/data/endpoints.toml`; new `core/src/service/endpoint_health.rs`;
+  `fetch/evm.rs`, `service/network.rs`)
+  - Removed: Blockchair BSV (three rows), SoChain LTC, BlockCypher DOGE testnet,
+    TronGrid `.pro` and `.network`, HappyStaking Koios, Exan Monero stagenet,
+    Cloudflare Ethereum, OnFinality Hyperliquid, Trezor ZEC, BTG and DASH;
+    Zcash, Bitcoin Gold, Dash, Dogecoin testnet and Monero stagenet now have no
+    built-in API, and custom nodes can still be added.
+  - Tron PublicNode uses `/jsonrpc`.
+  - EVM history sources live in the shared directory with only implemented
+    capabilities.
+  - Routescan uses its `/etherscan` path.
+  - Testnets no longer inherit mainnet history.
+  - Berachain, Cronos and X Layer have no built-in history source.
+  - Probes run on the endpoint's own origin and check JSON or API responses, EVM
+    chain identity plus block and balance reads, history API errors and the
+    Esplora and Monero protocol paths; every built-in API has a probe, and
+    browser links are excluded.
+  - CLI `endpoints` checks every network, testnets included, and reports probe
+    errors.
+- **Stored history paging uses a cursor** (`wallet_db/history_query.rs`,
+  `service/history_query.rs`): `txs --page --cursor <nextCursor>` over indexed
+  `(created_at, id)`, bound to wallet, filter, search and direction,
+  `nextCursor: null` on the last page; the integer offset is removed.
+- **History summaries count what pages show** (`wallet_db/history.rs`,
+  `history_query.rs`): the pending snapshot, replacement list, count and
+  earliest dates use the same current-wallet and identity-winner rule as pages,
+  so a superseded pending row or an orphaned wallet's row no longer appears or
+  offers replacement.
+- **Automatic status polling covers pending transactions only**
+  (`service/pending_status.rs`, `transaction_recheck.rs`, `service/state.rs`)
+  - Dogecoin's polling of confirmed sends up to 12 confirmations, its
+    in-memory stop flag and finality event are removed; a Dogecoin send stops
+    at its first confirmation, also after restart.
+  - An explicit recheck resumes polling on a reorg.
+  - An unresolved read schedules another check.
+- **Send preparation and history writes are scoped and atomic**
+  (`wallet_db/sends.rs`, `wallet_db/history.rs`, `service/monero_wallet.rs`)
+  - EVM nonce preparation and Monero input selection read only the chain and
+    sender's pending history and signed artifacts by index; an unrelated
+    undecodable artifact no longer blocks them, while a selected invalid one
+    still refuses.
+  - History batches reuse one prepared statement inside an immediate RAII
+    transaction, so a failed insert, delete or commit rolls back.
+- **Smaller core changes** (`service/state.rs`, `formatting.rs`, `tokens.rs`,
+  `store/artwork.rs`)
+  - Pin options list pinned assets first.
+  - The portfolio snapshot carries a precision catalog per deployment.
+  - The caller-fed `token_display_decimals` is no longer exported.
+  - The whole-holding artwork export (`holding_artwork_name`) is removed in
+    favour of `token artwork --deployment-id`.
+- Measured: 2026-09-23 live endpoint audit; the 14 failing built-in provider
+  records above were removed rather than kept as fallbacks.
+- Tests: 13 new, 3 removed
+  - Endpoint health 7: a probe sent to another host or accepting HTML, EVM reads
+    not checked after chain identity or a wrong network accepted, an RPC answer
+    without a result or a large hex balance rejected, Esplora or Monero probed
+    off their protocol path, a history API error read as success, Rosetta
+    metadata not checked.
+  - EVM history 1: an explicit history path extended.
+  - Status polling 1: Dogecoin polling past its first confirmation or after
+    restart, or losing manual recheck.
+  - Storage 4: unrelated artifacts blocking a signed query, a partial history
+    batch left behind or a failed commit blocking retry, the pending-sender
+    query not using its index.
+  - Removed: three network and state tests replaced by the endpoint health tests
+    and the polling change.
+- Docs: `docs/ARCHITECTURE.md` "Native flow lifetimes and display precision".
+- Total: 30 .rs files changed (2 new), +1205 −612 lines; data and config
+  files: `core/data/endpoints.toml`, `scripts/cli-acceptance.sh`,
+  `scripts/cli-endpoints.py`, `scripts/cli-history.py`,
+  `scripts/cli-portfolio.py`; dependencies unchanged; `#[test]` functions 835
+  → 845.
+
 ## Beta 164: Route requests by declared endpoint capability
 
 - **Every request is routed by declared capability**

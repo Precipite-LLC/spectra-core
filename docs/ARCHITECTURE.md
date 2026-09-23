@@ -186,3 +186,23 @@ end's send session owns only workflow identity, in-flight state and displayed re
 Core operations already dispatched remain durable after closing.
 Amount display utilities are optional presentation policy; signing review always
 renders the exact artifact amount and exposes the prepared transaction details.
+
+### Display precision
+
+`PortfolioSnapshot.asset_precision` supplies effective precision keyed by
+concrete deployment, including disabled custom tokens needed by history views.
+The snapshot owns the unknown-history display fallback too. The apps do not
+round-trip token preference data through a precision helper. Until the first
+snapshot arrives, amounts needing that metadata show an unavailable placeholder.
+The compact six-significant-digit/eight-decimal style is an optional shared
+presentation utility, not domain validation or a requirement for detail views.
+Signing review continues to render exact artifact amounts.
+
+### Completion and presentation boundaries
+
+Recent/pending history is a summary;
+Live Activities and resumed send details query the stored ID and distinguish
+missing records from read failures.
+
+Refresh completes alert/movement evaluation before adopting the final portfolio
+and history projections once. Notification delivery does not rebuild projections.

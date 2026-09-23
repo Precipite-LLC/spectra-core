@@ -1,5 +1,117 @@
 # Changelog
 
+## Beta 161: Stage sends and sign Monero locally
+
+- **Sends are built, signed and broadcast as separate, durable stages** (new
+  `core/src/service/send_stages.rs`, `send_stage_protocols.rs`,
+  `send_stage_utxo.rs`, `core/src/send/stages.rs`,
+  `core/src/wallet_db/sends.rs`; `service/send_execution.rs`)
+  - Build persists a secret-free typed artifact; signing signs its reviewed
+    fingerprint as a separate action and stores the signed content; broadcast
+    submits the saved payload only to explicitly selected configured endpoints,
+    with no unselected fallback (before: an in-memory review expired after 120
+    seconds and the next action signed and submitted).
+  - Signing rechecks nonce or sequence, selected inputs or objects and protocol
+    expiry, and expiry is checked again before submission.
+  - SQLite compare-and-swap and input reservations stop conflicting concurrent
+    signs.
+  - Retries reuse the same signed bytes and keep a result per endpoint.
+  - A lost or malformed response stays uncertain.
+  - Node acceptance is recorded apart from on-chain status, and a confirmed
+    record cannot be reset by rebroadcasting.
+  - `build_owned_send` builds from a tracked holding and stores typed build-time
+    advisories (recipient, first-use, self-send) in the review digest; reopening
+    returns the same review.
+  - An EVM same-nonce replacement must raise both fee caps by at least 10% (and
+    one wei); core moves the nonce reservation and keeps both signed artifacts.
+  - `execute_send` composes the same stages; the old parameter, submission and
+    result dispatchers (`send_params.rs`, `send_submission.rs`,
+    `send_result.rs`, `send/payload.rs`) and combined per-chain wrappers are
+    removed.
+  - Wallet deletion removes its artifacts and reservations.
+  - Custom broadcast endpoints need a verifiable EVM or Aptos network identity;
+    other adapters need a matching catalog network, API and broadcast
+    capability.
+  - CLI `send build`, `send build-owned`, `send list`, `send inspect`, `send
+    sign --review-digest`, `send broadcast-signed --endpoint … --yes`, `send
+    configured-endpoints <chain>` (offline, in service order).
+- **Monero signs on the device** (new `core/src/send/monero_local.rs`,
+  `core/src/service/monero_wallet.rs`, `core/src/wallet_db/monero.rs`;
+  dependencies `monero-wallet`, `monero-daemon-rpc`)
+  - Scanning, decoy selection and CLSAG / Bulletproof+ signing are local;
+    daemons receive public queries and the signed bytes, never spend or view
+    keys (before: a remote wallet RPC).
+  - A network-scoped AES-GCM encrypted scan cache and frozen signing plan are
+    persisted; the view key lives in `SecretStore`.
+  - Signed artifacts reserve key images.
+  - Restart resumes scanning and a reorg restarts from the restore height.
+  - Local unlocked balance and scanned history replace wallet-RPC reads.
+  - HF16 is required and unknown hard forks refuse; pre-RingCT outputs and
+    subaddresses are not supported.
+  - The catalog's three Edge `monero-light-wallet` rows are replaced by
+    `monero-daemon-rpc` rows: Cake Wallet on mainnet, Exan on stagenet
+    (`core/data/endpoints.toml`).
+  - CLI `send sync-monero --from <wallet> [--restore-height H] [--once]` and
+    `send monero-status`.
+- **ICP derives ledger account ids and signs locally** (`derivation/icp.rs`, new
+  `send/icp_stages.rs`)
+  - Account identifiers are CRC32/SHA-224 of the DER Ed25519 principal.
+  - Protobuf ledger arguments, signed call and read-state envelopes and the
+    ledger hash are built locally; Rosetta supplies metadata and submits.
+  - ICP wallets from the old derivation must be re-imported, and their
+    addresses are refused.
+- **Zcash transparent sends use ZIP-244 signing** (`send/zcash.rs`, new
+  `send/zcash_stages.rs`, `derivation/zcash.rs`, `registry.rs`)
+  - Genesis, consensus branch (upgrades through NU6.2), unspent inputs,
+    ZIP-317 fees and expiry are checked; unknown future branches refuse;
+    shielded sends are not supported (before: a fixed NU5 branch and an
+    incorrect signature preimage).
+  - Testnet P2SH validation is corrected.
+  - The preview fee floor is 10,000 zatoshis (before: 1,000).
+  - Blockbook broadcast parses its JSON `result` txid.
+- **State responses carry a committed revision** (`service/state.rs`,
+  `CoreAppState.revision`): assigned only when committed state is published, not
+  advanced by failed or no-op commands, not persisted.
+- **Transaction actions come from core** (new
+  `service/transaction_actions.rs`)
+  - History pages, snapshots and record reads include recheck and rebroadcast
+    availability with reasons, checked again before execution.
+  - Confirmed UTXO records can be rechecked.
+  - `txs --record` and `txs --page` print `actions`.
+- **Transaction timestamps are Unix seconds everywhere**
+  (`store/persistence_models.rs` `createdAtUnix`; before: the payload used the
+  2001 epoch), with fractional seconds and no migration.
+- **Watch-only inputs are keyed by chain id** (`derivation/import.rs`
+  `WalletImportWatchOnlyEntries.byChainId`): core validates addresses and builds
+  storage slots, so EVM chains are no longer merged before core sees them.
+- **Maestro's Bitcoin Esplora and TronScan's `accountv2` endpoints removed**
+  (`core/data/endpoints.toml`).
+- Measured: 2026-09-22, Monero v0.18.5.1 `monerod` (regtest, offline) accepted
+  a transaction Spectra built and signed locally, without wallet RPC; the
+  public fixture and its notes are `core/tests/fixtures/monero-local.json` and
+  `core/tests/fixtures/monero-local.md`.
+- Tests: 10 new, 20 removed
+  - Staged sends 2: an invalid exact amount or fee reaching storage or keys; a
+    saved signature submitted after expiry.
+  - ICP 3: a wrong ledger checksum or principal domain; envelopes binding
+    anything beyond the reviewed transfer and status path; the ledger hash
+    differing from the official vector.
+  - Zcash 1: signature or txid differing from the official Python reference.
+  - Monero 2: keys leaving the device or the signed content differing from the
+    daemon-accepted fixture; a scan cache crossing networks or accepting a stale
+    writer.
+  - State 1: failed writes advancing the revision.
+  - Watch-only 1: two EVM chains merged into one storage slot.
+  - Removed: eighteen tests of the deleted send-parameter dispatcher, the Monero
+    wallet-RPC binding test and the typed EVM result test.
+- Docs: `docs/ARCHITECTURE.md`; `docs/FFI-BOUNDARY.md` timestamps and versions;
+  new `core/tests/fixtures/monero-local.md`.
+- Total: 100 .rs files changed (11 new, 3 deleted), +5255 −3729 lines; data
+  and config files: `scripts/` (7), `Cargo.lock`, `core/` (1), `core/data/`
+  (1), `core/tests/` (1); dependencies: added monero-daemon-rpc 0.2,
+  monero-wallet 0.2, serde_cbor 0.11 (`core/Cargo.toml`); `#[test]` functions
+  838 → 828.
+
 ## Beta 160: Shorten the icon rules in AGENTS.md
 
 - **Documentation trimmed; no code changed**

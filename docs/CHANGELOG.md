@@ -1,5 +1,38 @@
 # Changelog
 
+## Beta 163: Add typed custom endpoint directory
+
+- **Custom endpoints are one typed directory used by the real clients** (new
+  `core/src/service/endpoint_directory.rs`; `store/state.rs`,
+  `service/network*.rs`, `fetch/tron.rs`)
+  - A custom endpoint is a network, an `api` from `endpoints.toml` and a URL;
+    invalid, duplicate and incompatible entries leave state unchanged.
+  - Custom URLs feed the matching API clients and health probes, newest first
+    and before built-in nodes, isolated per network.
+  - Blockscout history accepts custom sources.
+  - TronGrid token discovery uses its own typed account URLs.
+  - The separate `rpc_endpoint_by_chain`, Bitcoin Esplora and Monero backend
+    settings are removed (before: the Esplora and Monero values were stored but
+    not used for node selection); CLI `settings` loses `rpc-endpoint.*`,
+    `bitcoin-esplora-endpoints` and `monero-backend-url`.
+  - New CLI `endpoints --chain <network> --api <api> --add <url>`.
+  - CLI `endpoints --catalog` takes `--source built-in|custom`.
+- **The `strict-rpc-only` setting is removed**: it was stored and exposed but
+  read by no operation; `settings get/set strict-rpc-only` is now refused.
+- **Verification guidance scales with the change** (`AGENTS.md`): small
+  localized edits need targeted checks; the full suite is for broad, domain,
+  persistence, funds, key or FFI changes; report which checks ran.
+- Tests: 3 new, 3 removed
+  - Endpoint directory 3: custom nodes not using the API adapters or lost on
+    reopen, custom indexer APIs mixed into primary RPC lists, invalid or
+    duplicate entries changing state.
+  - Removed: the per-setting endpoint URL and Esplora list parsing tests,
+    replaced by the directory.
+- Docs: `AGENTS.md` "Verification".
+- Total: 19 .rs files changed (1 new), +687 −420 lines; data and config files:
+  `scripts/` (9); dependencies unchanged; `#[test]` functions unchanged at
+  830.
+
 ## Beta 162: Make custom tokens editable with price IDs
 
 - **Token discovery is chosen per token, not per deployment**

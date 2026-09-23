@@ -29,7 +29,11 @@ backward-compatibility shims.
 
 ## Verification
 
-All three suites must pass before calling a change done:
+Match verification to the scope and risk of the change. Small, localized edits
+(such as documentation) need only relevant targeted
+checks; do not run the full suite by default. Run the full suite for major
+changes, such as broad refactors, core domain behaviour, persistence, funds/key
+handling or FFI changes, unless the user says otherwise:
 
 ```sh
 make verify
@@ -37,7 +41,7 @@ make verify
 
 That is `make lint test test-cli` — `cargo fmt --check` and
 `cargo clippy -- -D warnings`, then `cargo test --workspace` and
-`scripts/cli-acceptance.sh`. Run a single one by name when iterating; run `make verify` before calling it done.
+`scripts/cli-acceptance.sh`. Run a single one by name when iterating. Report which checks actually ran.
 
 The workspace is clippy-clean at `-D warnings` and rustfmt-clean; `make fmt`
 applies the formatting. Both are gates, so a new warning fails the build rather

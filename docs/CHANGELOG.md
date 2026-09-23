@@ -1,5 +1,46 @@
 # Changelog
 
+## Beta 162: Make custom tokens editable with price IDs
+
+- **Token discovery is chosen per token, not per deployment**
+  (`core/src/store/state.rs`, `store/mod.rs`, `core/src/tokens.rs`)
+  - Toggling any deployment applies to every known deployment with the same
+    token id, and a catalog refresh carries the choice to new networks (before:
+    per deployment, and a new deployment could reset it).
+  - A custom token keeps its own identity; a matching name, symbol or provider
+    id never links it to another token.
+- **Custom tokens are fully editable, with independent price ids**
+  (`store/state.rs`, `fetch/price.rs`, `service/network_prices.rs`; CLI `token
+  edit`, `token add --coinpaprika-id`)
+  - Name, symbol, precision and optional CoinGecko and CoinPaprika ids can be
+    added or edited; network and contract cannot; built-ins stay read-only.
+  - Provider ids are validated before storage and URLs are refused.
+  - A metadata change clears that deployment's cached price.
+  - CoinPaprika quotes come from the token's own CoinPaprika id, never inferred
+    from its CoinGecko id.
+  - The test-only provider-to-provider lookup is deleted.
+  - `spectra --json token list` shows identities, choices and both provider ids.
+- **Token history labels come from deployment identity**
+  (`core/src/fetch/history.rs`)
+  - Names and tickers resolve by network and case-sensitive mint or contract,
+    so Solana SPL history shows USDC/USDT instead of the mint address; unknown
+    contracts keep their address.
+  - Stored records are relabelled on refresh.
+- Tests: 6 new, 4 removed
+  - Token discovery 1: a new network deployment ignoring the token's saved
+    choice.
+  - Provider ids 4: one listing claimed by two catalog tokens, ids not
+    lowercased and trimmed, an unlisted token given a CoinPaprika id, a catalog
+    token without an explicit CoinPaprika listing.
+  - History labels 1: an SPL label resolved across networks or
+    case-insensitively.
+  - Removed: four price-module tests of the deleted CoinGecko-keyed lookup,
+    replaced by the catalog tests.
+- Total: 13 .rs files changed, +394 −231 lines; data and config files:
+  `scripts/cli-acceptance.sh`, `scripts/cli-history.py`,
+  `scripts/cli-token-preferences.py`; dependencies unchanged; `#[test]`
+  functions 828 → 830.
+
 ## Beta 161: Stage sends and sign Monero locally
 
 - **Sends are built, signed and broadcast as separate, durable stages** (new

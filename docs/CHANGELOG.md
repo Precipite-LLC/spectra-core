@@ -1,5 +1,99 @@
 # Changelog
 
+## Beta 166: Use exact decimal amounts and chain IDs
+
+- **Amounts are exact decimal strings** (new `core/src/decimal.rs`;
+  `formatting.rs`, `send/amount_input.rs`, `store/wallet_domain.rs`,
+  `service/valuation.rs`)
+  - Holdings, transaction amounts, receipt and confirmed fees, preview details
+    and affordability use canonical decimal strings instead of `f64`, and
+    affordability compares exactly.
+  - Core sums dashboard totals (`CoreDashboardAssetGroup.total_amount`).
+  - `format_asset_amount` truncates to the displayed places and flags
+    `below_threshold` (before: rounding to nearest, so `0.999999999` BTC read
+    `1`).
+  - `is_valid_amount_input` replaces `parse_amount_input`.
+  - `send_amount_shortcut` and CLI `send shortcut` take the exact balance;
+    fee-adjusted preview maxima stay on floats with one ULP reserved.
+  - Price-alert targets are text parsed by core.
+  - `price_usd` on holdings and `fee_priority_raw` on records are removed.
+- **Core values everything in the display currency** (`service/valuation.rs`,
+  `service/app_refresh.rs`, `service/owned_send.rs`)
+  - `PortfolioValuation` carries per-holding values, unit prices and alert
+    targets; dashboard groups carry `total_value` and `price`.
+  - `OwnedSendPreview` carries `network_fee`, `network_fee_value`,
+    `amount_value` and the quoted `amount`.
+  - Notifications carry their `currency`.
+  - `refresh_app` returns the price-alert and movement notifications it
+    evaluated.
+  - `unpriced_chain_names` is removed.
+  - A testnet holding has no value.
+- **Chains cross the boundary by id** (`store/state.rs`,
+  `store/wallet_domain.rs`, `registry.rs`, every record and command)
+  - Wallets, holdings, transactions, contacts, token commands, fee-priority
+    settings, diagnostics, wiki places, funds-finder candidates and endpoint
+    probes carry `chain_id` instead of a display name; names are derived where
+    text is drawn (`Chain::display_name_for_id`).
+  - CLI `--json` prints `chainId`.
+  - `WalletState` stores the id once; a wallet's family is
+    `WalletState::family()`.
+  - `CoreTokenHostingChain`, `evm_seed_derivation_chain` and the unused identity
+    fields `token_hosting_chain`, `send_execution_shape`, `rpc_health_method`,
+    `pending_status_poll`, `seed_derivation_chain` are removed.
+  - `Chain::hosts_tokens()` replaces the hosting list.
+- **A wallet's signing kind is stored, and phrase reveal is one typed call**
+  (`store/state.rs` `WalletSigning`, `service/wallet_import.rs`
+  `reveal_seed_phrase`)
+  - `WalletState.signing` is `watchOnly`, `seedPhrase { passwordProtected }` or
+    `privateKey { passwordProtected }`, written at import (before:
+    `is_watch_only` plus Keychain queries on each render).
+  - `reveal_seed_phrase(wallet_id, password)` answers `phrase`, `notStored`,
+    `passwordRequired`, `incorrectPassword` or `passwordNotRequired`; CLI
+    `wallet export` uses it.
+  - `wallet_secret_state`, `wallet_seed_phrase` and both secret-material
+    descriptors are removed.
+- **Failures and degradations are typed** (`store/persistence_models.rs`
+  `TransactionFailure`, `service/diagnostic_state.rs` `ChainDegradation`)
+  - `stuckAfterRetries`, `submissionOutcomeUnknown`,
+    `rebroadcastOutcomeUnknown`, `reported { message }` and
+    `historyRefreshFailed`, `historyPartiallyLoaded`, `failed { message }`
+    replace stored English sentences.
+  - `core/src/diagnostics/degraded.rs` is deleted.
+- **One self-send check** (`service/owned_send.rs`
+  `is_own_send_destination`, `send/flow.rs`; `cli/src/cmd/tx.rs`)
+  - Ownership compares in the chain's normal form (all-caps bech32
+    lowercased).
+  - `self_send_confirmation` and its records are removed.
+  - CLI `send self-check` prints `{"ownAddress": bool}`.
+- **Address-book contacts get core-minted ids, and duplicates are exact**
+  (`store/state.rs`; `cli/src/cmd/address.rs`)
+  - Core mints a contact's id, named by `AddressBookEntryAdded` (before: the
+    caller supplied it).
+  - Duplicates compare normalized addresses exactly, so base58 addresses
+    differing only in case are distinct (before: case-insensitive).
+- **`transaction_endpoints(id)` reports each side of a transfer and whether it
+  is the user's** (`service/history_query.rs`; CLI `txs --endpoints <id>`).
+- **Unread projections are removed**: `resolved_addresses_by_wallet_id`, the
+  `merge_built_in_token_preferences` export, `endpoint_tag`,
+  `WalletHoldingRef` and `GroupedPortfolioHolding`.
+- Tests: 12 new, 15 removed
+  - Decimals 5: non-unique canonical spellings, digits lost to floats, inexact
+    sums, truncation rounding up, floats not arriving in shortest form.
+  - Formatting 1: a large balance losing digits or dust shown without its
+    flag.
+  - Shortcuts 1: a shortcut computed through a float.
+  - Transaction endpoints 3: a send's direction reversed, a receive not ending
+    at the wallet regardless of case, a self-send naming its address twice.
+  - Valuation 1: a testnet holding valued.
+  - Address book 1: case-distinct base58 addresses merged.
+  - Removed: eight degraded-sentence tests with `degraded.rs`, four
+    token-hosting and descriptor tests, two endpoint-tag tests, one testnet
+    pricing boundary test.
+- Total: 131 .rs files changed (1 new, 1 deleted), +3314 −3405 lines; data and
+  config files: `scripts/cli-acceptance.sh`, `scripts/cli-diagnostics.py`,
+  `scripts/cli-history.py`, `scripts/cli-portfolio.py`, `scripts/cli-send.py`;
+  dependencies unchanged; `#[test]` functions 845 → 842.
+
 ## Beta 165: Remove failed providers and probe real reads
 
 - **Failed built-in providers removed and health checks probe real reads**

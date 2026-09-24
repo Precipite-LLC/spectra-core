@@ -1,5 +1,30 @@
 # Changelog
 
+## Beta 167: Use core valuation for CLI portfolio
+
+- **The CLI's live portfolio and spot price come from core's valuation**
+  (`cli/src/cmd/market.rs`; `core/src/service/network_prices.rs`
+  `native_spot_price`)
+  - `spectra portfolio` has core refresh each wallet's balances
+    (`refresh_wallet_balances`), then prices and fiat rates when due, and prints
+    `portfolio_snapshot().valuation`: every held asset with its stored amount
+    and value, wallet totals and the total in the display currency,
+    `unpricedCount`, wallets whose balances could not be read (`unavailable`)
+    and refresh `failures`; the refreshed balances and quotes are stored
+    (before: the CLI fetched native balances and a USD price itself, multiplied
+    floats, skipped tokens, stored nothing, and fell back to USD when the rate
+    failed).
+  - `spectra price <chain>` prints core's `native_spot_price` converted with the
+    stored rate.
+  - A missing rate or a testnet coin gives `null` (shown as `—`) instead of
+    another currency's figure or zero.
+  - The fixed "via CoinGecko" line is removed.
+  - The CLI-only `service::fetch_prices` and `service::fetch_fiat_rates` are
+    removed.
+- Total: 4 .rs files changed, +167 −193 lines; data and config files:
+  `scripts/cli-portfolio.py`; dependencies unchanged; `#[test]` functions
+  unchanged at 842.
+
 ## Beta 166: Use exact decimal amounts and chain IDs
 
 - **Amounts are exact decimal strings** (new `core/src/decimal.rs`;

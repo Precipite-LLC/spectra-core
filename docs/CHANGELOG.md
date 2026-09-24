@@ -1,5 +1,74 @@
 # Changelog
 
+## Beta 168: Identify assets by deployment, not ticker
+
+- **Assets are identified by deployment, never by ticker** (`fetch/history.rs`,
+  `fetch/transactions.rs`, `fetch/solana.rs`, `send/ethereum.rs`, `tokens.rs`,
+  `registry.rs`)
+  - A history row's contract or mint gives its deployment; a row without one is
+    the network's own coin (Tron token rows need a contract, Solana SPL rows
+    without a mint are skipped) (before: native-ness was decided by ticker).
+  - A contract that does not normalize refuses the row.
+  - A token row is named from the catalog entry for its deployment, or shown
+    as its contract (before: by ticker, `token_name_on_chain`).
+  - Transaction merges compare deployment ids only; the
+    `merge_identity_includes_symbol` registry flag is removed.
+  - `EvmSendAssemblyInput` carries `deployment_id` instead of `symbol`: the
+    native deployment is a value transfer with no contract, and any other must
+    carry the contract that derives exactly that deployment.
+- **The wiki looks up coins by token id** (`core/data/crypto-wiki.toml`,
+  `core/src/wiki.rs`)
+  - Rows use `token_id` instead of `asset = "<ticker>"`; the text shown is
+    unchanged.
+  - Unknown keys are refused.
+- **Core runs the maintenance loop and logs its own events**
+  (`fetch/refresh_engine.rs`, `service/app_refresh.rs`,
+  `service/operational_events.rs`, `service/transaction_recheck.rs`,
+  `service/send_stages.rs`, `service/diagnostic_state.rs`)
+  - Given `DeviceConditions`, core runs the balance sweep and the maintenance
+    tick while the app is active and a wallet has something to fetch, and
+    hands each `AppRefreshResult` to `on_refresh_complete`
+    (`BalanceRefreshEngine` / `BalanceObserver` become `RefreshEngine` /
+    `RefreshObserver`).
+  - `AppRefreshResult` reports `transactions_changed` and `diagnostics_changed`.
+  - Core writes English operational-log lines with `source: core` for status
+    changes, broadcast outcomes, rescans, self-tests, refresh and pending
+    failures and failed rechecks.
+- **Core pushes Tor status and history paging state** (`core/src/tor.rs`,
+  `service/history_cursor.rs`, `service/history_query.rs`)
+  - Every Tor state change and bootstrap step is forwarded through
+    `on_tor_status_changed`.
+  - `TransactionSnapshot.wallets_with_more_history` replaces the exported
+    `history_cursor`.
+- **`preview_owned_send` checks the recipient beside the quote**
+  (`service/owned_send.rs`, `send_preview.rs`; `cli/src/cmd/tx.rs`)
+  - It returns `recipient` (`checked` with activity, or `unavailable`), and a
+    failed recipient read leaves the quote standing.
+  - CLI `send preview` prints it.
+- **`Chain::accepts_account_xpub`** (Bitcoin only) replaces a chain comparison
+  in the import planner.
+- **Smaller removals** (`core/src/store/state.rs`, `store/wallet_domain.rs`,
+  `send/flow.rs`)
+  - The `providerState` reset scope (`settings reset --scope providerState` is
+    refused).
+  - `CoreSeedDerivationPaths.is_custom_enabled` (never read).
+  - The `normalized_send_address` export.
+- **The chain catalog's `category` is a typed `ChainCategory`**
+  (`core/src/chains.rs`), so a misspelt category fails at load.
+- Tests: 6 new, 1 removed
+  - Deployment identity 3: a history row borrowing another asset's identity
+    through its ticker, two tokens sharing a ticker merged, an EVM assembly with
+    a mismatched deployment and contract accepted.
+  - Refresh engine 1: device conditions not starting or stopping the maintenance
+    loop.
+  - Operational events 2: refresh and recheck outcomes not logged by core,
+    appended lines not trimmed or capped at 800.
+  - Removed: the Tron symbol merge-identity test.
+- Total: 39 .rs files changed, +1033 −275 lines; data and config files:
+  `core/data/crypto-wiki.toml`, `scripts/cli-acceptance.sh`,
+  `scripts/cli-diagnostics.py`; dependencies unchanged; `#[test]` functions
+  842 → 847.
+
 ## Beta 167: Use core valuation for CLI portfolio
 
 - **The CLI's live portfolio and spot price come from core's valuation**

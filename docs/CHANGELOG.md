@@ -1,5 +1,16 @@
 # Changelog
 
+## Beta 170: Move workspace to Rust 2024 edition
+
+- **The workspace moves to Rust 2024** (`Cargo.toml` resolver 2 → 3; `edition =
+  "2024"` in `core`, `cli`, `ffi`, `tools/uniffi-bindgen`): rustfmt's 2024
+  import order and `assert!` layout across 165 files, and twelve nested `if
+  let`s collapsed into let chains; behaviour unchanged.
+- Total: 165 .rs files changed, +1601 −1282 lines; data and config files:
+  `Cargo.toml`, `cli/Cargo.toml`, `core/Cargo.toml`, `ffi/Cargo.toml`,
+  `tools/uniffi-bindgen/Cargo.toml`; dependencies unchanged; `#[test]`
+  functions unchanged at 847.
+
 ## Beta 169: Remove unused holding-merge records and dependencies
 
 - **Four holding-merge records are removed** (`core/src/store/mod.rs`):

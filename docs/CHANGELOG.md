@@ -1,5 +1,20 @@
 # Changelog
 
+## Beta 169: Remove unused holding-merge records and dependencies
+
+- **Four holding-merge records are removed** (`core/src/store/mod.rs`):
+  `HoldingMergeExistingInput`, `HoldingMergeIncomingInput`,
+  `HoldingMergeAppendPayload` and `HoldingMergeAction`, which no function took
+  or returned.
+- **Unused dependencies removed**: `uuid` from the CLI and `uniffi` from the FFI
+  crate.
+- Docs: `scripts/README.md` lists the seven newer CLI suites and the file count
+  (24 → 31).
+- Total: 1 .rs file changed, +0 −46 lines; data and config files: `Cargo.lock`,
+  `cli/Cargo.toml`, `ffi/Cargo.toml`; dependencies: removed uuid
+  (`cli/Cargo.toml`), uniffi (`ffi/Cargo.toml`); `#[test]` functions unchanged
+  at 847.
+
 ## Beta 168: Identify assets by deployment, not ticker
 
 - **Assets are identified by deployment, never by ticker** (`fetch/history.rs`,

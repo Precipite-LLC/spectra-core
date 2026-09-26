@@ -42,7 +42,7 @@ The CLI is the front end with no platform under it, and every domain rule has to
 be drivable from it. It needs nothing but a Rust toolchain:
 
 ```sh
-cargo run -p spectra-cli -- --help
+cargo run -p spectra_cli -- --help
 ```
 
 ### Verification

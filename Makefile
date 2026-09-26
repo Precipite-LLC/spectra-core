@@ -1,6 +1,6 @@
 SHELL := /bin/bash
 
-.PHONY: verify fmt lint check check-icons test test-cli clean
+.PHONY: verify fmt lint check-icons test test-cli clean
 
 # ── Verification ────────────────────────────────────────────────────
 # `verify` is the gate AGENTS.md describes: both suites must pass
@@ -14,9 +14,6 @@ lint:
 
 fmt:
 	cargo fmt --all
-
-check:
-	cargo check --workspace
 
 check-icons:
 	scripts/normalize-icons.sh --check

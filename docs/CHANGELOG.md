@@ -1,5 +1,19 @@
 # Changelog
 
+## Beta 171: Apply Rust 1.98.1 lint edits and rename crates
+
+- **Edits that Rust 1.98.1's lints ask for**: `sort_by_key` with `Reverse`,
+  `as_chunks`, a tuple `let` in Decred's BLAKE-256.
+- **Crates renamed `spectra_cli` and `spectra_uniffi_bindgen`**
+  (`cli/Cargo.toml`, `tools/uniffi-bindgen/Cargo.toml`), with the release
+  overflow-check profile, `scripts/cli-acceptance.sh` and `README.md`
+  following; the profile's comment is shortened.
+- **The Makefile drops `check`** (`Makefile`).
+- Total: 9 .rs files changed, +17 −23 lines; data and config files:
+  `Cargo.lock`, `Cargo.toml`, `Makefile`, `cli/`
+  (1), `scripts/` (1), `tools/uniffi-bindgen/` (1);
+  dependencies unchanged; `#[test]` functions unchanged at 847.
+
 ## Beta 170: Move workspace to Rust 2024 edition
 
 - **The workspace moves to Rust 2024** (`Cargo.toml` resolver 2 → 3; `edition =

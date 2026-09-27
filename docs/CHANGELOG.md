@@ -1,5 +1,25 @@
 # Changelog
 
+## Beta 175: Name holders of transfer endpoints
+
+- **Transfer ends name who holds them** (`core/src/service/history_query.rs`,
+  `service/mod.rs`; `cli/src/cmd/address.rs`, `cmd/tx.rs`)
+  - `TransactionEndpoint.holder` is an `EndpointHolder` (`wallet { name }` or
+    `contact { name }`), looked up in the transacting wallet, then the user's
+    other wallets on the record's network (addresses and keypool rows), then
+    that network's address-book entries, in the chain's normal form; `isMine` is
+    unchanged.
+  - New export `address_holder(wallet_id, chain_id, address)` and `spectra
+    address holder --wallet <w> <address>`.
+  - `spectra txs --endpoints` prints the holder.
+- Tests: 4 new — endpoint holders 4: wrong precedence between wallet and
+  contact, case-sensitive matching, a holder for an unknown address, the JSON
+  shape.
+- Docs: `scripts/README.md` `cli-send.py` row.
+- Total: 4 .rs files changed, +275 −9 lines; data and config files:
+  `scripts/cli-send.py`; dependencies unchanged; `#[test]` functions 853 →
+  857.
+
 ## Beta 173: Run exported async methods on core runtime
 
 - **Exported async methods run on core's own runtime** (new

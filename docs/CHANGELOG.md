@@ -1,5 +1,33 @@
 # Changelog
 
+## Beta 173: Run exported async methods on core runtime
+
+- **Exported async methods run on core's own runtime** (new
+  `core/src/worker.rs`; all 73 exported async methods in `core/src/service/`,
+  `fetch/refresh_engine.rs`)
+  - Each body is spawned by `worker::run` on a core tokio runtime with 8 MiB
+    worker stacks; the caller awaits the join, dropping it aborts the body, and
+    a panic resumes in the caller (before: UniFFI polled the body on the calling
+    thread, a 512 KiB stack on iOS).
+  - `WalletService`, `RefreshEngine` and `FundsScan` are cheap `Clone`s for
+    this.
+- **Send amount shortcuts are core's list** (`core/src/service/owned_send.rs`)
+  - New export `send_amount_shortcut_percentages()` (25, 50, 75, 100).
+  - A share is cut to the asset's display precision; the maximum stays exact.
+- **The recipient check knows funded and own addresses**
+  (`core/src/service/owned_send.rs`, `send_destination.rs`, `send_preflight.rs`)
+  - `RecipientCheck` is a record with optional `activity` and `is_own_address`
+    (before: an enum, `Unavailable` whenever the history read failed).
+  - A funded destination is known used without a history read.
+  - A self-send's review drops the `NewAddress` warning.
+- Tests: 6 new
+  - Worker 3: a body running off the core runtime, a dropped caller leaving the
+    body running, a lost panic.
+  - Send preview 3: an 18-digit share amount, a funded address reported unused
+    when history fails, a self-send warned as a new destination.
+- Total: 37 .rs files changed (1 new), +2993 −2353 lines; data and config
+  files: none; dependencies unchanged; `#[test]` functions 847 → 853.
+
 ## Beta 172: Trim crate manifests
 
 - **Manifests trimmed** (`cli/Cargo.toml`, `core/Cargo.toml`, `ffi/Cargo.toml`):

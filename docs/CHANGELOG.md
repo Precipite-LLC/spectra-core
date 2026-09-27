@@ -1,5 +1,16 @@
 # Changelog
 
+## Beta 172: Trim crate manifests
+
+- **Manifests trimmed** (`cli/Cargo.toml`, `core/Cargo.toml`, `ffi/Cargo.toml`):
+  explanatory comments, `autobins = false` and `core`'s redundant `[lib] name`
+  are removed; behaviour unchanged.
+- Docs: `ARCHITECTURE.md` — spectra-apple builds the Rust core into its own
+  DerivedData (`spectra-rust/cargo-target`), not the workspace `target/`.
+- Total: no .rs files changed; data and config files: `cli/Cargo.toml`,
+  `core/Cargo.toml`, `ffi/Cargo.toml`; dependencies unchanged; `#[test]`
+  functions unchanged at 847.
+
 ## Beta 171: Apply Rust 1.98.1 lint edits and rename crates
 
 - **Edits that Rust 1.98.1's lints ask for**: `sort_by_key` with `Reverse`,

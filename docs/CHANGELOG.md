@@ -1,5 +1,22 @@
 # Changelog
 
+## Beta 182: Remove Monero wallet-RPC remnants
+
+- **Monero wallet-RPC remnants and `SendBroadcastMode` are removed**
+  (`core/src/fetch/monero.rs`, `send/monero.rs`, `endpoint_api.rs`,
+  `registry.rs`, `service/network_balance.rs`, `service/network_history.rs`,
+  `service/send_broadcast.rs`; `cli/src/cmd/chain.rs`)
+  - `SendBroadcastMode`, `ChainIdentity.send_broadcast_mode` and the CLI's
+    `sendBroadcastMode` key are gone (every chain answered
+    `SignsAndBroadcasts`).
+  - `EndpointApi` loses `monero-wallet-rpc` and `monero-light-wallet` with their
+    balance, history and broadcast branches and the wallet-RPC client; a custom
+    endpoint declaring either is refused.
+- Tests: 0 new, 1 removed — `sends_are_signed_on_device`.
+- Total: 13 .rs files changed (2 deleted), +5 −276 lines; data and config
+  files: `scripts/cli-acceptance.sh`; dependencies unchanged; `#[test]`
+  functions 864 → 863.
+
 ## Beta 181: Remove fee priority and record chain diagnostics
 
 - **Fee priority is removed** (`core/src/store/state.rs`, `app_core.rs`,

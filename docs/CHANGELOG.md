@@ -1,5 +1,48 @@
 # Changelog
 
+## Beta 176: Fix history amounts and hide small transfers
+
+- **History can hide small amounts** (`core/src/service/history_query.rs`,
+  `wallet_db/history_query.rs`; `cli/src/cmd/tx.rs`)
+  - `HistoryQuery.hide_small_amounts` leaves out transfers below
+    `HISTORY_SMALL_AMOUNT_THRESHOLD` (0.00001 of the row's asset), exported as
+    `history_small_amount_threshold()`.
+  - A cursor carries the setting and is refused by a query with the other.
+  - New `spectra txs --page --hide-small-amounts`.
+- **History clients report what each transaction moved for the address, fee
+  excluded on account chains, and drop transactions that moved nothing**
+  (`core/src/fetch/*.rs`)
+  - Sui reads the address's SUI balance change as sender and recipient (before:
+    every row a 0 SUI receipt).
+  - TON drops external messages (before: a 0 TON receipt beside every send).
+  - XRP reads the account's `AccountRoot` change and only successful payments
+    (before: issued currencies as 0 XRP, partial payments at their ceiling,
+    failures as transfers).
+  - Stellar reads `create_account` and issued-asset payments by their own
+    fields.
+  - NEAR reads Nearblocks' `/account/{id}/txns` (before: a 404 path, so no NEAR
+    history).
+  - Solana reads lookup-table addresses, fee-only transactions and closed
+    token accounts correctly; the dead `fetch_history` is removed.
+  - Aptos counts only the framework's successful APT transfers.
+  - ICP nets transfers, mints and burns.
+  - Cardano and Blockbook take the address's net (before: the total output).
+  - Kaspa reads the API's snake_case fields and input addresses.
+  - Kaspa and Decred gain a normalization shape.
+  - Bitcoin SV matches inputs against the address's own outputs, and an
+    unreadable transaction fails the refresh.
+  - Across normalized chains an unreadable amount refuses the row (before: 0).
+  - Whole base units convert exactly.
+  - EVM native ends compare lowercased.
+- Tests: 15 new
+  - History clients 14: zero or wrong amounts from each provider's shapes
+    (Sui, TON, XRP, Stellar, NEAR, Solana, Aptos, ICP, Cardano, Kaspa, BSV,
+    Blockbook, exact unit conversion).
+  - Small amounts 1: the filter keeping dust or dropping the threshold.
+- Total: 20 .rs files changed, +1639 −811 lines; data and config files:
+  `scripts/cli-history.py`; dependencies unchanged; `#[test]` functions 857 →
+  872.
+
 ## Beta 175: Name holders of transfer endpoints
 
 - **Transfer ends name who holds them** (`core/src/service/history_query.rs`,

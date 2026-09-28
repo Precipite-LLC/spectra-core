@@ -1,5 +1,40 @@
 # Changelog
 
+## Beta 180: Remove unwired send options and dead code
+
+- **Unwired send options are removed** (`core/src/send/bitcoin.rs`,
+  `send/mod.rs`, `send/flow.rs`, `send/evm_overrides.rs`; `cli/src/cmd/tx.rs`)
+  - Bitcoin extra outputs (`BitcoinExtraOutput`, the
+    `extra_output_overhead_bytes` export).
+  - The coin-selection strategy (`CoinSelectionStrategy`).
+  - Both `sign_only` fields; `spectra send overrides` loses `--sign-only` and
+    `signOnly` (`send broadcast --sign-only` is unchanged).
+- **Dead core code is removed**: the `SignedSubmission` trait
+  (`submission_id`, `signed_payload`, `signed_payload_format`) and
+  `SignedPayloadFormat`; `wallet_db` load and delete helpers for wallets,
+  addresses and the keypool, `delete_wallet_data` and `history_replace_all`;
+  `Chain::rpc_health_method` and `Chain::testnets`;
+  `SendExecutionShape.fee_decimals` and `supports_private_key`;
+  `CoreSendVerificationStatus::Verified`, `register_owned_address`, the
+  `fetch_fee_rate` stubs and Monero `create_account`. `is_private_key_backed`
+  and `has_signing_material` become test helpers.
+- **Comments lose their migration history** (core, the CLI,
+  `scripts/cli-acceptance.sh`).
+- **`service/state_performance_tests.rs` is renamed
+  `address_discovery_tests.rs`.**
+- Tests: 3 new, 11 removed
+  - Send review 1: a changed destination signing under an old review.
+  - Built-in tokens 1: a built-in removed, or toggled on one network only.
+  - Keypool 1: an out-of-range baseline reserving addresses.
+  - Removed with the deleted code: extra-output and coin-selection tests,
+    fee-decimals and testnet send-shape tests, the verification-notice test and
+    four `wallet_db` delete-helper tests.
+- Docs: `scripts/README.md` test organisation ("Former test files" table
+  removed).
+- Total: 118 .rs files changed (1 deleted), +736 −2487 lines; data and config
+  files: `scripts/cli-acceptance.sh`, `scripts/uncalled-core-fns.sh`;
+  dependencies unchanged; `#[test]` functions 876 → 868.
+
 ## Beta 179: Add Bitcoin testnet and Signet icons
 
 - **Bitcoin testnets and Signet get their own marks** (new

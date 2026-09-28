@@ -1,5 +1,44 @@
 # Changelog
 
+## Beta 181: Remove fee priority and record chain diagnostics
+
+- **Fee priority is removed** (`core/src/store/state.rs`, `app_core.rs`,
+  `send/preview_decode.rs`, `send/preview_types.rs`, `service/owned_send.rs`,
+  `service/send_preview.rs`; `cli/src/cmd/settings.rs`)
+  - `AppSettings.fee_priority_by_chain`, its reducer case, `FeePriority`, the
+    CLI `fee-priority.*` keys and Dogecoin's `feePriority` preview field are
+    removed (no build, sign or estimate read them).
+  - A stored `feePriorityByChain` is refused as an unknown setting.
+  - `AppCoreChainEndpoints.bitcoin_esplora` is removed.
+- **Core records chain diagnostics and builds the bundle**
+  (`core/src/diagnostics/registry.rs`, `diagnostics/export.rs`,
+  `service/diagnostic_state.rs`; `cli/src/cmd/diagnostics.rs`)
+  - Core records history rows, the history-run time, endpoint probes and the
+    check time.
+  - `WalletService.chain_diagnostics` answers for a family on its selected
+    network.
+  - `diagnostics_bundle` (schema 2) builds the bundle from core state plus the
+    platform's version, OS, locale and time zone.
+  - The document names `chainId` and `network`, gives `null` times before a
+    run and marks unprobeable endpoints `checked: false`.
+  - `lastRunAt` for self-tests and rescans is removed.
+  - `spectra diagnostics show` reads `chain_diagnostics` (before: empty
+    endpoints and no times).
+  - New `spectra diagnostics bundle`.
+- **"Last checked" is core's clock; balances land per wallet**
+  (`core/src/service/app_refresh.rs`, `fetch/refresh_engine.rs`)
+  - `AppRefreshResult.pending_checked_at_unix` carries
+    `refresh_clock.pending_transactions_at`, stamped only by a failure-free
+    check.
+  - The engine reports each wallet as its balances commit (before: after every
+    wallet).
+- Tests: 1 new, 5 removed — chain diagnostics 1: a bundle reading the wrong
+  network; removed: four fee-priority tests and the per-chain document test.
+- Docs: `ARCHITECTURE.md` per-wallet balance reports and diagnostics ownership.
+- Total: 19 .rs files changed, +488 −516 lines; data and config files:
+  `scripts/cli-acceptance.sh`; dependencies unchanged; `#[test]` functions 868
+  → 864.
+
 ## Beta 180: Remove unwired send options and dead code
 
 - **Unwired send options are removed** (`core/src/send/bitcoin.rs`,

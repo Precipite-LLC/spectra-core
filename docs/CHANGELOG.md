@@ -1,5 +1,37 @@
 # Changelog
 
+## Beta 177: Sort undated unconfirmed transactions first
+
+- **Undated unconfirmed transactions sort first**
+  (`core/src/wallet_db/history.rs`, `wallet_db/history_query.rs`)
+  - The history index sorts an undated pending record as 9999-12-31, first
+    newest-first and last oldest-first, while its stored time stays unknown
+    (before: sorted as the oldest).
+  - A wallet's earliest transaction ignores undated rows.
+- **A missing time is unknown for an unconfirmed transaction and an error for a
+  confirmed one** (`core/src/fetch/*.rs`, `fetch/history.rs`, `fetch/mod.rs`,
+  `service/history_refresh.rs`)
+  - Blockbook, BSV, Decred and Dogecoin report an unconfirmed transaction's time
+    as absent by block height, Sui by checkpoint, Solana when the node lacks
+    `blockTime` (before: 0, shown as 1969/1970).
+  - A confirmed transaction without a readable time fails the fetch, naming it;
+    sources that list only confirmed transactions require one.
+  - Normalization reads `null` as undated and refuses anything else that is not
+    a positive number.
+  - Stellar and Dogecoin parse RFC 3339 with the shared strict parser.
+  - An undated record is stored with the unknown sentinel.
+- **Dogecoin history nets each transaction and includes unconfirmed ones**
+  (`core/src/fetch/dogecoin.rs`)
+  - Each transaction's refs net into one entry (before: the first ref of each
+    transaction only).
+  - `unconfirmed_txrefs` are included as undated pending entries.
+- Tests: 4 new — history times 4: Dogecoin legs not netted, an uncheckpointed
+  Sui block dated, an undated entry stored as 1970, undated pending rows sorting
+  last.
+- Total: 22 .rs files changed, +578 −237 lines; data and config files:
+  `scripts/cli-history.py`; dependencies unchanged; `#[test]` functions 872 →
+  876.
+
 ## Beta 176: Fix history amounts and hide small transfers
 
 - **History can hide small amounts** (`core/src/service/history_query.rs`,

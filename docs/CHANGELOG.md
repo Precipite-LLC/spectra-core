@@ -1,5 +1,29 @@
 # Changelog
 
+## Beta 183: Move transaction explorers into their own catalog
+
+- **Transaction explorers move out of the endpoint catalog** (new
+  `core/data/explorers.toml`, `core/src/explorers.rs`;
+  `core/data/endpoints.toml`, `app_core.rs`, `registry.rs`)
+  - One row per network: `chain_id`, the explorer's `name` and a `tx_url`
+    template with `{hash}`; loading checks a known network, one row each, HTTPS
+    and exactly one `{hash}`.
+  - `Chain::transaction_explorer`, `transaction_explorers()` and
+    `transaction_explorer_link()` replace
+    `AppCoreChainEndpoints.transaction_explorer`, `AppCoreExplorerEntry`,
+    `explorer_label` and `tx_suffix`.
+  - Every endpoint row must declare an `api` and a capability, so
+    `AppCoreEndpointRecord.api` and `EndpointProbe.api` are no longer optional;
+    the 44 explorer rows and the Hyperliquid web link leave `endpoints.toml`.
+  - New `spectra explorers --chain … --tx …`.
+- Tests: 3 new, 2 removed — explorers 3: the shipped file not loading one row
+  per network, the hash misplaced, malformed files accepted; the two
+  explorer-link tests of the old catalog are removed.
+- Total: 16 .rs files changed (1 new), +263 −170 lines; data and config files:
+  `core/data/endpoints.toml`, `core/data/explorers.toml`,
+  `scripts/cli-acceptance.sh`; dependencies unchanged; `#[test]` functions 863
+  → 864.
+
 ## Beta 182: Remove Monero wallet-RPC remnants
 
 - **Monero wallet-RPC remnants and `SendBroadcastMode` are removed**

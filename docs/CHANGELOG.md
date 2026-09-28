@@ -1,5 +1,17 @@
 # Changelog
 
+## Beta 179: Add Bitcoin testnet and Signet icons
+
+- **Bitcoin testnets and Signet get their own marks** (new
+  `icons/crypto/bitcointestnet.svg`, `bitcoinsignet.svg`;
+  `core/data/chain-ui.toml`, `testnet-tokens.toml`): Testnet and Testnet4 chains
+  and coins name `bitcointestnet` (green disc), Signet `bitcoinsignet` (purple
+  disc), instead of the mainnet `bitcoin` mark.
+- Total: no .rs files changed; data and config files:
+  `core/data/chain-ui.toml`, `core/data/testnet-tokens.toml`,
+  `icons/crypto/bitcoinsignet.svg`, `icons/crypto/bitcointestnet.svg`;
+  dependencies unchanged; `#[test]` functions unchanged at 876.
+
 ## Beta 177: Sort undated unconfirmed transactions first
 
 - **Undated unconfirmed transactions sort first**

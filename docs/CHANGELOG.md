@@ -1,5 +1,57 @@
 # Changelog
 
+## Beta 184: Type endpoint capabilities and add donation catalog
+
+- **Donation addresses are a core catalog** (new `core/data/donations.toml`,
+  `core/src/donations.rs`; `cli/src/cmd/chain.rs`)
+  - `donation_destinations()` and new `spectra donations` give one address
+    per network.
+  - Loading refuses an unknown or test network, a second address for a
+    network, and any address not already valid and normalized.
+- **The endpoint catalog claims only what an adapter implements**
+  (`core/src/endpoint_api.rs`, `core/data/endpoints.toml`)
+  - A row claiming a capability outside `endpoint_capability_options` for its
+    API is refused at load.
+  - Eight adapter-less APIs (Blockchair, blockchain.info, BCH REST v2, SoChain
+    v2, XRPScan, Substrate Sidecar, Tron JSON-RPC, Tronscan), their 12 rows,
+    health checks and `probe_url` are removed; Bitcoin Cash is left with no
+    endpoint.
+  - TON v3 declares only token balance and discovery, TronGrid v1 only
+    history, token history and token discovery.
+- **Endpoint slots and capability strings become types**
+  (`core/src/registry.rs`, `endpoint_api.rs`, `app_core.rs`,
+  `service/endpoint_directory.rs`, `service/mod.rs`; `cli/src/cmd/chain.rs`)
+  - `EndpointSlot` and `"chain:slot"` keys are removed; `Chain::primary_api()`
+    names a chain's API, and other services come from `api_endpoints(chain, api,
+    capabilities)`, custom endpoints first.
+  - `EndpointCapability` is an enum with the same kebab-case names, used by
+    catalog, records, custom endpoints, probes, overrides and `spectra endpoints
+    --capabilities`; the `ENDPOINT_CAPABILITY_*` bitmasks are removed.
+  - Custom endpoints store capabilities in declaration order (before: sorted
+    alphabetically).
+  - `endpoint_capability_id` is exported for localization.
+  - `ChainEndpoints` refuses an unknown network.
+  - `spectra endpoints --catalog` reports one `configured` row per chain.
+- **Tron history reads TronGrid** (`core/src/fetch/tron.rs`)
+  - `/transactions` and `/transactions/trc20` (confirmed only) give successful
+    TRX transfers and TRC-20 `Transfer` events with base58check addresses and
+    exact token amounts (before: history needed a Tronscan endpoint the
+    catalog no longer had).
+  - A failed read is an error (before: Tronscan's client returned an empty
+    history on failure).
+  - The Tronscan client is removed.
+- Tests: 6 new, 2 removed
+  - TronGrid history 3: TRX and TRC-20 transfers unmerged or unordered, a failed
+    read returned as empty, inexact token amounts.
+  - Donations 2: the shipped addresses failing to load, unsafe destinations
+    accepted.
+  - Capabilities 1: a capability name that does not round-trip.
+  - Removed: the bitmask and slot-suffix tests.
+- Total: 50 .rs files changed (1 new), +1152 −1105 lines; data and config
+  files: `core/data/donations.toml`, `core/data/endpoints.toml`,
+  `scripts/cli-acceptance.sh`, `scripts/cli-history.py`; dependencies
+  unchanged; `#[test]` functions 864 → 868.
+
 ## Beta 183: Move transaction explorers into their own catalog
 
 - **Transaction explorers move out of the endpoint catalog** (new

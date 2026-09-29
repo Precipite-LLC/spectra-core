@@ -1,5 +1,77 @@
 # Changelog
 
+## Beta 185: Move chain-service requests into api modules
+
+- **Every chain-service request moves into `core/src/api/`, one module per
+  `EndpointApi`** (from `core/src/fetch/` and `core/src/send/`)
+  - Each module is named after its API's `as_str()` (`esplora`, `whatsonchain`,
+    `insight`, `koios`, `horizon`, `blockscout`, `blockcypher`, `toncenter_v2`,
+    `toncenter_v3`, `tron_http`, `trongrid_v1`, `near_json_rpc`, `nearblocks`,
+    `substrate_json_rpc`, `monero_daemon_rpc`, …) and holds that API's requests,
+    parsing and submission; `api` depends only on its transport (`http`,
+    `json_rpc`), shared answer types and `time`.
+  - `send/` builds and signs, its fetch-then-build flows taking a client
+    (before: eighteen `send/` files added methods to fetch clients).
+  - `fetch/polkadot.rs` and `fetch/bittensor.rs` become one `SubstrateClient`.
+  - NEAR history races every Nearblocks endpoint (before: only the first was
+    asked).
+- **Every endpoint is asked at once, in every API a chain speaks**
+  (`core/src/api/http.rs`, new `api/utxo.rs`, `registry.rs`
+  `Chain::endpoint_apis()`)
+  - `race` answers with the first success and fails only when all fail (before:
+    `with_fallback` tried endpoints in order, 180 ms apart).
+  - Bitcoin uses Esplora and BlockCypher; Litecoin Blockbook, Esplora and
+    BlockCypher; Dogecoin BlockCypher and Blockbook; Dash Blockbook and
+    BlockCypher (before: one `primary_api()`, which left Litecoin without a
+    working endpoint).
+  - `UtxoClient` answers in one set of types: confirmed balance plus mempool
+    delta, UTXOs including the mempool's, one newest-first history shape; only
+    Esplora continues history past the first page.
+  - BlockCypher broadcasts to `/txs/push` and quotes fees.
+  - Broadcasts, the user's selected ones included, go to every endpoint
+    together.
+  - `NativeBalanceSummary.utxo_count` and `utxoCount` in `spectra balance` are
+    removed.
+- **Polkadot and Bittensor read balances from `System.Account` storage**
+  (`core/src/api/substrate_json_rpc.rs`, `registry.rs`
+  `substrate_balance_bytes`, `core/data/endpoints.toml`)
+  - The record is decoded at u128 for Polkadot and u64 for subtensor; any
+    other length is refused.
+  - The balance is `free` less what `frozen` holds beyond `reserved`.
+  - Their catalog rows declare `balance`; history stays unavailable.
+- **Bitcoin Cash has an indexer** (new `core/src/api/bch_rest_v2.rs`;
+  `core/data/endpoints.toml`, `service/send_preview.rs`)
+  - `https://rest.bch.actorforth.org/v2` serves balance, history, UTXOs,
+    status and broadcast through `UtxoClient`, without a fee quote.
+  - The Litecoin/BCH preview uses 1 sat/B when no endpoint quotes one (before:
+    it refused with "No fee endpoint configured").
+- **Tron gains `https://tron-rpc.publicnode.com`** as a second node HTTP
+  endpoint (`core/data/endpoints.toml`).
+- Measured: 2026-09-29: OnFinality's public Hyperliquid RPC answered "Too Many
+  Requests" after two calls and was left out; the Polkadot balance and Bitcoin
+  Cash history CLI checks ran against the live networks.
+- Tests: 14 new, 3 removed (22 more moved with their adapters)
+  - UTXO client 4: APIs answering in different terms, a non-Esplora source
+    continuing history, a broadcast sent to one endpoint only, another client
+    speaking several APIs.
+  - Substrate 4: wrong balance widths, frozen funds offered to a send, history
+    returned as an empty list.
+  - Bitcoin Cash adapter 3: BCH read as satoshis wrongly, history not netted, a
+    node refusal read as a txid.
+  - Race 1: a slow or dead endpoint holding up one that answers.
+  - Endpoint APIs per chain 1: a chain speaking several APIs without a client
+    that answers in all of them.
+  - Solana associated token accounts 1: addresses differing from the SPL
+    vectors.
+  - Removed: `balances_render_with_trailing_zeros_trimmed` and the two stub
+    clients' `missing_sources_are_errors_not_empty_wallets`.
+- Docs: `AGENTS.md` one `api/<api>.rs` per `EndpointApi`; `ARCHITECTURE.md`
+  module layout (`api/`).
+- Total: 98 .rs files changed (11 new, 3 deleted), +5269 −4558 lines; data and
+  config files: `core/data/endpoints.toml`,
+  `scripts/cli-acceptance.sh`, `scripts/cli-transport.py`; dependencies
+  unchanged; `#[test]` functions 868 → 879.
+
 ## Beta 184: Type endpoint capabilities and add donation catalog
 
 - **Donation addresses are a core catalog** (new `core/data/donations.toml`,

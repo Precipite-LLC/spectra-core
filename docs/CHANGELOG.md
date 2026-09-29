@@ -1,5 +1,23 @@
 # Changelog
 
+## Beta 186: Confine CLI acceptance to loopback
+
+- **CLI acceptance is confined to loopback** (`core/src/api/http.rs`,
+  `core/src/tor.rs`, `service/endpoint_directory.rs`;
+  `scripts/cli-acceptance.sh`, `cli-endpoints.py`)
+  - When `SPECTRA_LOOPBACK_ONLY` names a journal file, endpoint selection leaves
+    out remote endpoints, every other remote request goes to a dead proxy, an
+    embedded Tor bootstrap is refused, and each is journaled with its target
+    and command line; unset, nothing changes.
+  - The acceptance script sets it for the whole run except `cli-transport.py`,
+    fails on a non-empty journal, and first proves with a canary that a health
+    probe of the built-in Bitcoin providers is caught (before: `cli-send.py`
+    read Ethereum mainnet and sent its signed transaction to public nodes).
+- Tests: 1 new — loopback 1: a non-local host treated as loopback.
+- Total: 3 .rs files changed, +105 −2 lines; data and config files:
+  `scripts/cli-acceptance.sh`, `scripts/cli-endpoints.py`; dependencies
+  unchanged; `#[test]` functions 879 → 880.
+
 ## Beta 185: Move chain-service requests into api modules
 
 - **Every chain-service request moves into `core/src/api/`, one module per

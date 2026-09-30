@@ -1,5 +1,41 @@
 # Changelog
 
+## Beta 188: Add seven EVM testnets and testnet tokens
+
+- **Token-2022 mints send when their extensions leave the transfer intact**
+  (`core/src/api/solana_json_rpc.rs`, `send/solana.rs`)
+  - Admitted by name: metadata, group and member records, mint close authority,
+    permanent delegate, confidential-transfer configs, a transfer hook with no
+    program, and a transfer fee that charges nothing now and as scheduled;
+    everything else is refused, naming the extension (before: any extension was
+    refused, so PYUSD could not be sent).
+  - A mint with the fee extension is sent with `TransferCheckedWithFee` stating
+    a zero fee.
+- **Testnets host tokens; testnet USDC and PYUSD ship in the catalog**
+  (`core/data/chains.toml`, `testnet-tokens.toml`; `core/src/registry.rs`,
+  `chains.rs`, `wiki.rs`)
+  - Each testnet carries its mainnet's `token_standard`, and
+    `Chain::hosts_tokens` follows the standard alone (before: testnets refused
+    every token).
+  - `usd-coin-testnet` on the EVM, Solana, Sui, Aptos and NEAR testnets;
+    `paypal-usd-testnet` on Ethereum and Arbitrum Sepolia, Polygon Amoy, X Layer
+    Testnet and Solana Devnet; the asset wiki skips testnet deployments.
+- **Seven EVM testnets join the registry** (`core/data/chains.toml`,
+  `chain-ui.toml`, `endpoints.toml`): Linea Sepolia (59141), Celo Sepolia
+  (11142220), Cronos Testnet (338), zkSync Era Sepolia (300), Sonic Testnet
+  (14601), Ink Sepolia (763373) and X Layer Testnet (1952), each with its faucet
+  coin, USDC and RPC rows; Blockscout history for Celo, zkSync and Ink Sepolia.
+- Measured: 2026-09-30: each new chain id read back with `eth_chainId` and each
+  USDC contract answered `USDC`/6; on Solana Devnet, a 1 PYUSD transfer
+  simulated as `CreateIdempotent` then `TransferCheckedWithFee`, and stating a
+  fee of 1 failed with "Calculated fee does not match expected fee".
+- Tests: 5 new — Token-2022 5: PYUSD not sendable, a withholding fee or hook
+  program admitted, unlisted extensions admitted, wrong instruction layouts.
+- Total: 7 .rs files changed, +333 −41 lines; data and config files:
+  `core/data/chain-ui.toml`, `core/data/chains.toml`,
+  `core/data/endpoints.toml`, `core/data/testnet-tokens.toml`; dependencies
+  unchanged; `#[test]` functions 865 → 870.
+
 ## Beta 187: Remove floats from the send path
 
 - **No float on the send path** (`core/src/decimal.rs`, `send/flow.rs`,

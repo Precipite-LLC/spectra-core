@@ -1,5 +1,23 @@
 # Changelog
 
+## Beta 189: Add testnet explorer links and sBTC symbol
+
+- **Bitcoin Signet's coin displays `sBTC`** (`core/data/chain-ui.toml`,
+  `testnet-tokens.toml`) and chain search matches it on `sBTC`; Testnet and
+  Testnet4 keep `tBTC`.
+- **Testnet stablecoins display `tUSDC` and `tPYUSD`**
+  (`core/data/testnet-tokens.toml`).
+- **38 testnets, Solana and Sui link transactions to an explorer**
+  (`core/data/explorers.toml`, `core/src/explorers.rs`): each testnet points at
+  its own network's explorer, Solana at Solscan and Sui at Suiscan; Kaspa
+  Testnet has none.
+- Tests: 0 new, 1 removed —
+  `testnet_native_symbols_are_visibly_distinct_from_mainnet`.
+- Total: 2 .rs files changed, +7 −16 lines; data and config files:
+  `core/data/chain-ui.toml`, `core/data/explorers.toml`,
+  `core/data/testnet-tokens.toml`, `scripts/cli-acceptance.sh`; dependencies
+  unchanged; `#[test]` functions 870 → 869.
+
 ## Beta 188: Add seven EVM testnets and testnet tokens
 
 - **Token-2022 mints send when their extensions leave the transfer intact**

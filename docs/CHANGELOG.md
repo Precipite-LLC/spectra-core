@@ -1,5 +1,74 @@
 # Changelog
 
+## Beta 187: Remove floats from the send path
+
+- **No float on the send path** (`core/src/decimal.rs`, `send/flow.rs`,
+  `send/mod.rs`, `send/preview_decode.rs`, `send/preview_types.rs`,
+  `send/ethereum.rs`, `service/send_preflight.rs`, `fetch/history*.rs`)
+  - Fees, spendable balances, maxima, fallback fees, NEAR's token gas reserve,
+    the Sui gas budget, Cardano fee and rate, EVM custom fees, receipt costs and
+    history amounts are exact decimal strings computed in smallest units and
+    converted once with `decimal::from_units` (before: `f64`).
+  - A maximum subtracts the fee exactly (`decimal::sub_or_zero`) and a shortcut
+    is a share of the units (before: a ULP was subtracted, so a maximum of 4.2
+    offered 4.199999).
+  - EVM fees are whole wei: a custom fee finer than a wei, zero or past u64 is
+    refused; the replacement bump is `ceil(wei × 1.2)`, at least 0.1 gwei.
+  - Core's preview JSON carries decimal strings and wei integers and refuses a
+    float; five unread preview records, three Dogecoin duplicate fields,
+    `estimated_fee_rate_per_kb` and
+    `ResolvedPendingStatus.confirmed_network_fee` are deleted.
+- **Token balances are stored with every digit; one decimal formatter**
+  (`core/src/decimal.rs`, `api/*.rs`): `decimal::from_units` and
+  `from_unit_digits` replace sixteen per-chain formatters, several capped at six
+  places; a malformed indexer amount is an error, not 0; unread `*_display`
+  fields are deleted.
+- **A chain crosses every boundary as `registry::Chain`** (about 160 record
+  fields, service parameters, map keys and warning payloads)
+  - `Chain` serializes, stores and prints as its catalog id, so stored JSON,
+    columns and CLI output keep their spelling; an unknown id fails where it is
+    read; string parsing remains only in CLI arguments, catalog TOML and
+    database columns.
+  - The family selection is `Chain → Chain`; the foreign-address send warning
+    now covers the Tron, Solana, XRP and Monero testnets.
+- **One rule decides whether a holding can be sent** (`send::SendAsset`,
+  `Chain::sends_tokens()`; `service/send_preflight.rs`, `cli/src/cmd/tx.rs`)
+  - Every chain sends its native asset; a token only when tracked and on EVM
+    (except ETC and Hyperliquid), Solana, Tron or NEAR (before: two rules that
+    disagreed, letting untracked EVM and Tron tokens through the preflight).
+  - `SendRule`, `route_send_asset`, the `send_asset_routing` export and unread
+    `SendPreflight` fields are removed; the preflight carries `chain` and the
+    exact `amount`; `spectra send review` prints only `{"preflight": …}`.
+- **73 endpoint rows added** (`core/data/endpoints.toml`)
+  - Zelcore's Blockbook serves Zcash, Bitcoin Gold, Dash, Dogecoin, Litecoin and
+    Bitcoin Cash, Atomic Wallet's Dash; the Zcash row claims no `fee`.
+  - Fifteen testnets get providers on their mainnets' APIs (Litecoin, BSV, Kaspa
+    TN10, Hyperliquid, Tron Nile, Solana Devnet, XRP, Stellar, Aptos, TON, NEAR,
+    Westend, Monero stagenet, ETC Mordor, Avalanche Fuji history); no testnet
+    row claims `staking`.
+  - PublicNode, 1RPC, Blockscout, BlockCypher, mempool.emzy.de and Xray's Koios
+    are listed on more of the chains they serve, giving Dash, Cardano Preprod,
+    Sui Testnet and six EVM testnets their first endpoint; a testnet may name
+    its own explorer.
+- Measured: 2026-09-30, every added row probed live; left out: 1RPC Mantle and
+  Aptos, BlockCypher `btc/test3` (about 150,000 blocks behind), BlockPI except
+  Sui, and `testnet.dcrdata.org` (503); no provider found for the Bitcoin Cash,
+  Dogecoin, Zcash and Dash testnets.
+- Tests: 8 new, 23 removed
+  - Send rule 5: untracked tokens or watch-only wallets sending, a chain without
+    a token builder offering tokens, zero amounts outside native EVM sends.
+  - Decimal 3: digits lost at any size, subtraction below zero, extra places
+    accepted, a token's own decimals ignored.
+  - Removed: the routing-table and preview-shape tests that went with
+    `route_send_asset` and `SendRule`, tests feeding unknown chain ids to
+    removed branches, and float-conversion tests.
+- Docs: `ARCHITECTURE.md` chains as `Chain`; `FFI-BOUNDARY.md` common-errors row
+  `Unknown network: …`.
+- Total: 164 .rs files changed (1 deleted), +4396 −5306 lines; data and config
+  files: `core/data/endpoints.toml`, `scripts/cli-acceptance.sh`,
+  `scripts/cli-endpoints.py`, `scripts/cli-history.py`; dependencies
+  unchanged; `#[test]` functions 880 → 865.
+
 ## Beta 186: Confine CLI acceptance to loopback
 
 - **CLI acceptance is confined to loopback** (`core/src/api/http.rs`,

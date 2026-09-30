@@ -74,4 +74,4 @@ or network. Offline assembly does not prove broadcasting works.
 
 | Symptom | Check |
 |---|---|
-| `unknown chain_id` | Resolve through the registry and check the supplied id |
+| `Unknown network: …` | A stored row or TOML entry names an id the catalog does not have; chains cross the FFI as `Chain`, so the text came from storage or a file |

@@ -1,5 +1,15 @@
 # Changelog
 
+## Beta 195: Name testnet tokens as test coins
+
+- **Testnet tokens are named as test coins** (`core/data/testnet-tokens.toml`,
+  `core/src/tokens.rs`): every entry reads "Test …" ("Test Bitcoin", "Test USD
+  Coin"), and loading refuses a testnet token whose name does not start with
+  "Test " (before: the mainnet token's name).
+- Total: 3 .rs files changed, +13 −12 lines; data and config files:
+  `core/data/testnet-tokens.toml`, `scripts/cli-acceptance.sh`; dependencies
+  unchanged; `#[test]` functions unchanged at 891.
+
 ## Beta 193: Read token balances from holdings listings
 
 - **Token balances come from one holdings listing where a service offers it**

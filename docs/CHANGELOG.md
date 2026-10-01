@@ -1,5 +1,59 @@
 # Changelog
 
+## Beta 190: Type core errors per layer
+
+- **Core errors are typed per layer** (new `core/src/api/error.rs`,
+  `derivation/error.rs`, `send/error.rs`, `wallet_db/error.rs`; `registry.rs`,
+  `store/seed_envelope.rs`, `store/wallet_secrets.rs`; `cli/src/error.rs`)
+  - `ApiError`, `DerivationError`, `SendError` (adding `InsufficientFunds`),
+    `DbError`, `RegistryError`, `EnvelopeError` and `WalletSecretError` each
+    convert to the fitting `SpectraBridgeError` variant (`Network`, `Decode`,
+    `InvalidInput`, `Failure`); `From<String>` and `From<&str>` are removed
+    (before: about 500 functions returned `Result<_, String>`, all reaching the
+    FFI as `Failure`).
+  - A UTXO shortfall reads "Insufficient funds for the amount plus the network
+    fee." (before: the untranslated key `utxo.insufficientFunds`); registry
+    lookups name the chain.
+  - CLI exit codes follow the classification: `InvalidInput` exits 3, the rest
+    1.
+- **HTTP has one client and one retry loop** (`core/src/api/http.rs`):
+  `http_request`, `http_post_json`, `HttpError`, `HttpHeader`, `HttpResponse`,
+  `HttpTextResponse` and `HttpRetryProfile` are removed; a non-2xx answer other
+  than 429/5xx is `ApiError::Status` and not retried; the Koios submit uses
+  `HttpClient` and the diagnostics EVM probe `EvmClient`.
+- **`core/src/app_core.rs` is split into `endpoints.rs` and
+  `derivation/path.rs`, with FFI renames**: `chain_endpoints` →
+  `endpoint_settings` (no longer throws), `AppCoreChainEndpoints` →
+  `ChainEndpointSettings` (`grouped_settings` → `groups`),
+  `AppCoreGroupedSettingsEntry` → `EndpointSettingsGroup`,
+  `AppCoreEndpointRecord` → `EndpointRecord`; embedded catalogs panic on first
+  use when broken (before: the endpoint catalog's load error was cached and
+  returned to every caller).
+- **A blank wallet password is refused, not read as no password**
+  (`core/src/store/wallet_secrets.rs`, import path, `validation/`)
+  - Only `None` stores material unsealed; a `Some` password blank after trimming
+    fails with `WalletSecretError::EmptyPassword` when storing and reading, and
+    `import_wallets` refuses it as `InvalidInput` before planning (the CLI exits
+    3 and stores nothing).
+  - `signing()` reports protection as `password.is_some()`;
+    `validate_wallet_password` treats a whitespace-only password as `TooShort`;
+    `--no-password` is the CLI's only way to an unsealed wallet.
+- **CBOR goes through `ciborium`** (`core/Cargo.toml`), replacing `serde_cbor`
+  (RUSTSEC-2021-0127) with canonical key order and byte-identical ICP envelopes.
+- **Out-of-line tests move into each domain's `tests/` directory**
+  (`service/tests/`, `send/tests/audit.rs`, `wallet_db/tests/`, `src/tests/`),
+  and fixtures from `core/testdata/` to `core/tests/fixtures/`.
+- Tests: 5 new (14 more moved out of `app_core.rs` with their code)
+  - Blank password 3: a whitespace password stored unsealed, read, or accepted
+    at import.
+  - HTTP 1: a client-error status retried or swallowed.
+  - ICP envelope 1: the CBOR library change altering signed bytes.
+- Docs: `ARCHITECTURE.md` test layout and per-layer error types.
+- Total: 188 .rs files changed (6 new, 1 deleted), +4534 −3326 lines; data and
+  config files: `scripts/` (4), `core/tests/` (2), `Cargo.lock`, `core/` (1);
+  dependencies: added ciborium 0.2, removed serde_cbor (`core/Cargo.toml`);
+  `#[test]` functions 869 → 874.
+
 ## Beta 189: Add testnet explorer links and sBTC symbol
 
 - **Bitcoin Signet's coin displays `sBTC`** (`core/data/chain-ui.toml`,

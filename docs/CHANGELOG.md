@@ -1,5 +1,52 @@
 # Changelog
 
+## Beta 193: Read token balances from holdings listings
+
+- **Token balances come from one holdings listing where a service offers it**
+  (`core/src/service/network_tokens.rs`, `service/balance_refresh.rs`,
+  `api/blockscout.rs`, `api/toncenter_v3.rs`, `api/evm_json_rpc.rs`;
+  `core/data/endpoints.toml`, `chains.toml`)
+  - A refresh first lists what the address holds (Solana and Sui nodes,
+    TronGrid, TON Center v3, and Blockscout/Routescan, whose rows now declare
+    `token-discovery`); a known token takes the listed balance, an unlisted one
+    is zero, an unknown listed token is ignored.
+  - With no listing service or a failed listing, per-token reads are used, EVM
+    ones in concurrent JSON-RPC batches of 20 (before: every token read
+    separately, one after another).
+  - TON reads `jetton` as an address string and matches masters by raw address
+    (before: every jetton read failed); Aptos no longer claims
+    `token-discovery`.
+  - `enumerates_holdings` is removed from `chains.toml`; under `spectra refresh
+    --endpoint` catalog indexers are not consulted; `spectra token discover`
+    reports only catalog symbols.
+- **Aptos balances are read through view functions**
+  (`core/src/api/aptos_rest.rs`): `POST /view` with
+  `primary_fungible_store::balance` and `fungible_asset::decimals` for a
+  metadata address, `coin::balance<T>` and `coin::decimals<T>` for a coin type;
+  APT is read as the `AptosCoin` coin and an owner with neither store reads
+  zero; `aptos-testnet` tokens are read too (before: `CoinStore` resources,
+  which failed for every catalog token and for migrated APT).
+- **Every known token is read; the enabled flag is removed**
+  (`core/data/tokens.toml`, `testnet-tokens.toml`, `core/src/store/state.rs`,
+  `store/mod.rs`, `send/transfer.rs`, `service/send_preflight.rs`;
+  `cli/src/cmd/token.rs`)
+  - `enabled`, `StateCommand::SetTokenPreferencesEnabled`,
+    `CoreTokenPreferenceKey` and `spectra token track`/`untrack` are removed;
+    balance refresh, history decoding, send preflight and the transfer builder
+    no longer skip a token.
+  - A catalog merge replaces the stored built-ins and keeps custom rows.
+- Tests: 5 new, 2 removed
+  - Holdings listing 4: non-fungible Blockscout rows kept, TON masters or
+    decimals misread, a refusal read as an empty list, a known token missing
+    from the list keeping a stale balance.
+  - Aptos 1: fungible assets or coins read through resources that do not exist.
+  - Removed with the enabled flag:
+    `tracking_is_a_flag_and_a_group_moves_together`,
+    `new_network_deployments_inherit_the_tokens_saved_choice`.
+- Total: 24 .rs files changed, +1018 −872 lines; data and config files:
+  `core/data/` (4), `scripts/` (3); dependencies unchanged; `#[test]`
+  functions 888 → 891.
+
 ## Beta 192: Rank chain picker and infer phrase wordlist
 
 - **The chain picker ranks every mainnet and filters by tags**

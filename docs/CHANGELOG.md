@@ -1,5 +1,44 @@
 # Changelog
 
+## Beta 192: Rank chain picker and infer phrase wordlist
+
+- **The chain picker ranks every mainnet and filters by tags**
+  (`core/data/chain-ui.toml`, `core/src/chains.rs`, `cli/src/cmd/chain.rs`)
+  - `ChainCategory` is removed; every mainnet has a `popular_rank` 1..=46
+    without gaps and `tags` from the closed `ChainTag` set; `layer-1`, `evm` and
+    `testnet` are derived and refused if written; a testnet takes its mainnet's
+    rank and tags plus `testnet` (before: four categories and eight ranked
+    chains).
+  - `spectra chains` lists in popular order, prints `tags` and takes `--tag`.
+- **A seed phrase's length and wordlist are inferred from its words**
+  (`core/src/validation/mod.rs`; `cli/src/cmd/wallet.rs`, `cmd/mod.rs`)
+  - `SeedPhraseCheck.word_count` and `language` are optional; core takes the
+    shortest BIP-39 length holding every filled slot (at least 12) and the
+    wordlist holding the most words (ties to the checksum, then English); typos
+    are named against that list; more than 24 words is named, not cut (before:
+    any wordlist's word counted as valid).
+  - The verdict reports `word_count` and `language` and whether each was
+    inferred; new export `seed_phrase_languages()`.
+  - New `spectra wallet check-seed`; `wallet import` names an unfinished length
+    and the detected list in its refusal.
+- **Cardano and Substrate take entropy from the phrase's own wordlist**
+  (`core/src/derivation/primitives.rs`, `derivation/cardano.rs`): both use
+  `parse_mnemonic` and `mnemonic_entropy` from the parsed word indices, and
+  `resolve_bip39_language` loses its default to English (before: a non-English
+  phrase was refused for Cardano, and a phrase valid in both Chinese lists
+  panicked a Polkadot import with exit 101).
+- Tests: 14 new
+  - Seed inference 7: phrases cut short or mis-sized, a fixed length silently
+    truncating, the wrong wordlist detected, mixed wordlists passing.
+  - Chain ranks and tags 4: unranked mainnets, testnets restating placement,
+    tags disagreeing with the registry.
+  - Wordlists and entropy 3: Cardano reading a non-English phrase as English,
+    the two Chinese lists disagreeing, entropy re-detection on ambiguous
+    phrases.
+- Total: 8 .rs files changed, +659 −124 lines; data and config files:
+  `core/data/chain-ui.toml`, `scripts/cli-acceptance.sh`; dependencies
+  unchanged; `#[test]` functions 874 → 888.
+
 ## Beta 190: Type core errors per layer
 
 - **Core errors are typed per layer** (new `core/src/api/error.rs`,

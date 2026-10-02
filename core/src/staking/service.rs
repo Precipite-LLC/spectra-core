@@ -146,8 +146,8 @@ mod tests {
         ] {
             assert!(
                 !chain.supports_staking(),
-                "{} now stakes — that is a new client, so say so and \
-                 take it off this list",
+                "{} now stakes — that is a new client, so record it \
+                 and take it off this list",
                 chain.str_id()
             );
         }

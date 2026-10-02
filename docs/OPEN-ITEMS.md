@@ -1,6 +1,6 @@
 # Open items
 
-Work that remains.
+Engineering work that remains. Rule 0 in [AGENTS.md](../AGENTS.md) applies.
 Delete an item once it is done.
 
 ## Tasks

@@ -1,5 +1,23 @@
 # Changelog
 
+## Beta 199: Report minimum length for short passwords
+
+- **Rule 0 heads `AGENTS.md`**: the rule, what it does not license, and the
+  prelaunch no-migration rule; `README.md` and `FFI-BOUNDARY.md` point to
+  `AGENTS.md` and `OPEN-ITEMS.md`.
+- **A short wallet password carries core's minimum**
+  (`core/src/validation/mod.rs`): `TooShort { min_chars }`; `spectra wallet
+  check-password` prints `{"tooShort":{"minChars":4}}` (before: a bare
+  `tooShort`).
+- **Registry guard test messages say to record a widening**
+  (`core/src/derivation/dispatch.rs`, `staking/service.rs`; before: to say so).
+- Docs: `AGENTS.md` "Rule 0" and "Architecture"; `ARCHITECTURE.md` introduction
+  and "Boundary design"; `OPEN-ITEMS.md` introduction; `README.md`,
+  `FFI-BOUNDARY.md` links.
+- Total: 4 .rs files changed, +24 −15 lines; data and config files:
+  `scripts/cli-acceptance.sh`, `scripts/cli-wallets.py`; dependencies
+  unchanged; `#[test]` functions unchanged at 905.
+
 ## Beta 198: Add translatable templates to core refusals
 
 - **Core's refusals carry a translatable template** (`core/src/lib.rs`

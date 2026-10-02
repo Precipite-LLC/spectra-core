@@ -1,8 +1,8 @@
 # FFI boundary
 
 What core exports to the apps through **UniFFI 0.31.2**, and the rules an
-export follows. See [architecture](ARCHITECTURE.md) for ownership. How an app builds
-core and generates its bindings is that app's to describe: see
+export follows. See [architecture](ARCHITECTURE.md) for ownership. How an app
+builds core and generates its bindings is that app's to describe: see
 spectra-apple.
 
 ## Export shapes

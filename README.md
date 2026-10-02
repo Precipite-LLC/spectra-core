@@ -25,10 +25,11 @@ upsells.
 This repository is the Rust wallet core and the `spectra` CLI. The apps live
 in their own repositories and build core from a checkout of this one:
 [spectra-apple](https://github.com/Precipite-LLC/spectra-apple), the SwiftUI
-iOS app, and `spectra-android`, a skeleton. The iOS app predates the core; work
-is underway to finish moving domain state and decisions into Rust.
+iOS app, and `spectra-android`, a skeleton. Core owns domain state and
+decisions; the front ends render its results and forward user intent.
 
-- [AGENTS.md](AGENTS.md): the rules for working in this repository. Read first.
+- [AGENTS.md](AGENTS.md): the rules for working in this repository, Rule 0
+  first. Read first.
 - [Open items](docs/OPEN-ITEMS.md): remaining work and known limitations.
 - [Architecture](docs/ARCHITECTURE.md): design decisions and ownership boundaries.
 - [FFI boundary](docs/FFI-BOUNDARY.md): what core exports to the apps through

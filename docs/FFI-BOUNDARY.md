@@ -53,18 +53,15 @@ the export behind it is unused.
 
 An export's callers are in the front ends, so the scan for unreachable exports
 is spectra-apple's `scripts/unreachable-exports.sh`, which reads the app's Swift
-and this repository's CLI. Use
-`scripts/count-exports.sh` to measure the callable surface. Cross-check generated
-bindings when macros are involved; exclude `FfiConverter*` helpers from API
-counts. Counting attribute occurrences or all generated `public func` lines
-measures neither the same set nor the same thing.
+and this repository's CLI. Cross-check generated bindings when macros are
+involved.
 
 `scripts/uncalled-core-fns.sh` checks the layer below. A `pub fn` that no
 longer carries `#[uniffi::export]` is invisible to both gates rustc offers —
 `dead_code` treats it as API because the crate is a library, and the bindings
 never mentioned it — so it can lose its last caller and keep compiling.
 `derive_bitcoin_account_xpub_typed` did, for long enough that its doc comment
-still said it was exported. Both scripts here run in `scripts/cli-acceptance.sh`.
+still said it was exported. It runs in `scripts/cli-acceptance.sh`.
 
 An export used only by the app may have no Rust coverage. Add a CLI entry point
 for domain rules: `spectra send assemble` exercises EVM assembly without keys

@@ -1,6 +1,6 @@
 # Scripts
 
-This directory contains 21 scripts and tool configuration files. Use the Makefile
+This directory contains 20 scripts and tool configuration files. Use the Makefile
 for routine work:
 
 ```sh
@@ -57,7 +57,6 @@ other cases a scan cannot resolve. Not all of these checks are part of
 
 | File | Purpose |
 |---|---|
-| `count-exports.sh` | Counts Rust functions and methods exposed to the apps. |
 | `uncalled-core-fns.sh` | Finds public Rust core functions with no detected callers. |
 
 ## Icons

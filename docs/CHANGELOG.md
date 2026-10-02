@@ -1,5 +1,85 @@
 # Changelog
 
+## Beta 197: Pin wallet network at import; add device key
+
+- **The refresh engine follows committed wallet state**
+  (`core/src/fetch/refresh_engine.rs`, `service/app_refresh.rs`,
+  `service/state.rs`)
+  - Core publishes a revision for every committed state; once device conditions
+    are reported, a wallet whose fetch inputs are new or changed is refreshed at
+    once with the new `Wallets` intent (balances and history, then prices), and
+    an idle sweep timer starts one interval later. A removal or balance-only
+    change refreshes nothing.
+  - `reconcile_wallets` and `start` are no longer exported (before: the app
+    called `reconcileWallets()` on every projection write and also ran a full
+    refresh after import).
+  - The portfolio snapshot carries `wallet_identity_revision`, bumped when a
+    wallet is added, removed or changed apart from its balances.
+  - `TransactionStatusChange.notify` says whether a change warrants a
+    notification: confirmed or failed while status notifications are on.
+- **A wallet's network is fixed at import; per-family network selection is
+  removed** (`core/src/store/state.rs`, `derivation/import.rs`,
+  `service/keypool.rs`, `service/diagnostic_state.rs`, `wallet_db/state.rs`,
+  `registry.rs`; `cli/src/cmd/network.rs`)
+  - `AppSettings.selected_chain_by_family`,
+    `StateCommand::SelectChainForFamily`, `SelectedChainChanged`, the switch's
+    keypool and history reset, `ImportNetworks`, `NetworkChoice` and `spectra
+    network` are removed.
+  - Import stores only the named network's address, plus the shared EVM/ETC slot
+    (before: an address for every network of each family).
+  - Watch-only addresses and account xpubs are judged on the chain picked, so a
+    testnet address or `tpub` for a mainnet watch import is refused; new export
+    `is_valid_watch_only_address`, and `validate_address` is no longer exported.
+  - Diagnostics, endpoint probes and self-tests run on the network named; the
+    diagnostics bundle carries every network's document, testnets included.
+- **Core seals seeds and private keys under its own device key** (new
+  `core/src/store/device_key.rs`; `store/secret_store.rs`, `secret_backends.rs`,
+  `seed_envelope.rs`, `wallet_secrets.rs`)
+  - Material is sealed with or without a wallet password, and core owns the
+    key's rules: mint only when absent, never replace an unreadable key, at most
+    one mint per process.
+  - `SecretStore` gains `wrap_device_key`/`unwrap_device_key` and a `DeviceKey`
+    class; the CLI's file store keeps the key unwrapped beside what it seals
+    (before: an unpassworded CLI wallet stored base64 of the phrase).
+  - The key lives at `device_key/signing-material`; the three envelope FFI
+    exports are removed; seeds stored by earlier builds cannot be opened.
+- **Operational log lines are redacted when stored**
+  (`core/src/service/diagnostic_state.rs`): `DiagnosticState::append` redacts
+  64-digit hex keys, extended private keys and runs of 12+ BIP-39 words in
+  category, message, source and metadata; `wallet_id` and `transaction_hash` are
+  kept (before: only the diagnostics bundle was sanitized).
+- **A history page above the cap is cut to it**
+  (`core/src/service/history_query.rs`, `history_cursor.rs`): at most
+  `HISTORY_PAGE_MAX` (200) rows with `hasMore` and a cursor; only a zero limit
+  is refused (before: any limit above 200 was refused).
+- **Send artifacts carry the asset's symbol** (`core/src/send/stages.rs`,
+  `service/send_records.rs`, `service/send_stages.rs`): `SendArtifact.symbol` is
+  set at build from the history record's token lookup and bound into the review
+  digest; `spectra send list` shows it.
+- **Display order is decided once, in core**: known tokens sort in
+  `store::sort_token_preferences` (built-ins first, then symbol, token id,
+  chain), and each wallet's holdings come most valuable first, unpriced after,
+  ties by symbol (`service/valuation.rs` `order_holdings_by_value`), as `spectra
+  token list` and `spectra portfolio` show.
+- **`verify_send_destination` is no longer an FFI export**
+  (`core/src/service/send_destination.rs`); the CLI and the review call it in
+  Rust.
+- **The FFI export counter is deleted** (`scripts/count-exports.sh`).
+- Tests: 11 new, 7 removed
+  - Device key 4: a second mint, an unreadable key replaced, opening that mints,
+    unpassworded material stored unsealed.
+  - Refresh and notifications 2: balance changes bumping the identity revision,
+    status notifications while the setting is off.
+  - Log redaction 1, history page cap 1, artifact symbol 1, holdings order 1,
+    token list order 1.
+  - Removed with per-family selection, the old master-key envelope and the
+    EIP-155 id table.
+- Docs: `FFI-BOUNDARY.md` drops `count-exports.sh`; `scripts/README.md` file
+  count 31 → 30.
+- Total: 53 .rs files changed (1 new, 1 deleted), +1119 −1123 lines; data and
+  config files: `scripts/` (7); dependencies unchanged; `#[test]` functions
+  893 → 897.
+
 ## Beta 196: Type seed-phrase problems and add staking table
 
 - **Seed-phrase verdicts name a typed problem** (`core/src/validation/mod.rs`;

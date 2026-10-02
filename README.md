@@ -29,6 +29,7 @@ iOS app, and `spectra-android`, a skeleton. The iOS app predates the core; work
 is underway to finish moving domain state and decisions into Rust.
 
 - [AGENTS.md](AGENTS.md): the rules for working in this repository. Read first.
+- [Open items](docs/OPEN-ITEMS.md): remaining work and known limitations.
 - [Architecture](docs/ARCHITECTURE.md): design decisions and ownership boundaries.
 - [FFI boundary](docs/FFI-BOUNDARY.md): what core exports to the apps through
   UniFFI 0.31.

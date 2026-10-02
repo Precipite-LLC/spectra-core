@@ -1,5 +1,66 @@
 # Changelog
 
+## Beta 198: Add translatable templates to core refusals
+
+- **Core's refusals carry a translatable template** (`core/src/lib.rs`
+  `CoreMessage`; `derivation/error.rs`, `send/error.rs`, `api/error.rs`,
+  `wallet_db/error.rs`, most `derivation/` and `send/` files)
+  - `SpectraBridgeError::InvalidInput` and `Failure` carry a `CoreMessage`: an
+    English `template` with a `%@` per `args`, built by
+    `SpectraBridgeError::refused`/`failed` and `DerivationError::refused`
+    (before: English strings).
+  - Sentences that gained values are reworded (insufficient funds, Monero seed
+    length and word, derivation path segments, watch-only chains); transport,
+    parser and library text carries no args.
+- **Imports are refused when they would be narrowed**
+  (`core/src/derivation/import.rs`, `service/wallet_import.rs`,
+  `cli/src/cmd/wallet.rs`)
+  - `WalletImportRequest::check_shape` runs before deriving or sealing: a
+    private-key or watch-only import takes exactly one chain, watched addresses
+    and an account xpub are refused outside a watch-only import or on a chain
+    that does not take them, and an import cannot be both.
+  - The planner refuses a signing wallet without an address on its own chain;
+    `derive_private_key_import_address` takes one chain.
+  - The CLI passes every `--chain` to core and no longer derives the address
+    itself (before: several `--chain` with a private key imported the first and
+    dropped the rest).
+- **The refresh engine revalues a new display currency**
+  (`core/src/fetch/refresh_engine.rs`, `service/app_refresh.rs`,
+  `service/network_prices.rs`): on a currency change while the app is active it
+  runs a `Revalue` refresh (prices and rates when due, then alerts and
+  movement); `AppRefreshIntent::BalancesUpdated` is renamed `Revalue`; rates are
+  fetched for every currency at once.
+- **The display currency is an ordinary setting** (`core/src/store/state.rs`):
+  `AppSettingUpdate::FiatCurrency` through `SetAppSetting`;
+  `StateCommand::SetFiatCurrency` and `FiatCurrencyChanged` are removed.
+- **Quote and rate failures are typed** (`core/src/store/state.rs`,
+  `service/network_prices.rs`, `cli/src/cmd/market.rs`): `quotes.pricesError`
+  and `fiatError` are `QuoteRefreshFailure` (`noUsableQuote` or `unreachable {
+  detail }`), stored as `{"kind":…}` (before: English sentences or raw transport
+  text); the CLI prints them prefixed `prices:` or `fiat rates:`.
+- **`FundsScanRead.error` is a `SpectraBridgeError`**
+  (`core/src/service/funds_scan.rs`; before: the error flattened to a string).
+- **The chain wiki is sorted by name and drops derivation paths**
+  (`core/src/chains.rs`): `ChainWikiEntry.derivation_path` is removed; paths
+  stay on `ChainEntry`.
+- **New export `input_bounds()`** (`core/src/store/state.rs`): the reducer's
+  token-decimals maximum (30) and large-movement alert percent range, for the
+  controls that set them.
+- Tests: 8 new
+  - Import shape 4: a private key or watch-only import on several chains,
+    watched addresses or an xpub on the wrong import or chain, a signing wallet
+    stored without its address.
+  - Messages 1: values not rendered into a template.
+  - Revalue 1: a new display currency not revalued by core.
+  - Chain wiki 1: chains out of name order.
+  - Input bounds 1: a control offering a bound the reducer refuses.
+- Docs: `OPEN-ITEMS.md` new (FFI record fields with no writer, staking
+  execution, staking reads through adapters, FFI type names); `FFI-BOUNDARY.md`
+  describes `CoreMessage`; `README.md` links `OPEN-ITEMS.md`.
+- Total: 75 .rs files changed, +949 −404 lines; data and config files:
+  `scripts/cli-acceptance.sh`, `scripts/cli-diagnostics.py`; dependencies
+  unchanged; `#[test]` functions 897 → 905.
+
 ## Beta 197: Pin wallet network at import; add device key
 
 - **The refresh engine follows committed wallet state**

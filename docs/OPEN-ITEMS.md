@@ -20,9 +20,8 @@ Delete an item once it is done.
   (`solana_json_rpc`, `sui_json_rpc`, `near_json_rpc`, `aptos_rest`) as a client
   method, and have `staking/` take that client and keep only the staking
   decisions: ranking, commission and APY projection, position shaping.
-  `IcpStakingClient` and `PolkadotStakingClient` hold endpoint lists they never
-  read (a static NNS neuron directory; no keyless Sidecar), so drop those fields
-  rather than route them. Pass `make verify`.
+  ICP's static NNS neuron directory and Polkadot's unwired Sidecar queries
+  make no network requests. Pass `make verify`.
 - [ ] **Name FFI types once, in Rust, so the app needs no typealiases.** The app
   renames nine UniFFI types with `typealias`, so each has two names and both
   appear in code: `Coin = AssetHolding`, `TransactionRecord =

@@ -3,9 +3,9 @@ SHELL := /bin/bash
 .PHONY: verify fmt lint check-icons test test-cli clean
 
 # ── Verification ────────────────────────────────────────────────────
-# `verify` is the gate AGENTS.md describes: both suites must pass
-# before a change is done. The app's own
-# checks run in spectra-apple, against a checkout of this repository.
+# `verify` runs the full gate for major changes described in AGENTS.md.
+# The app's own checks run in spectra-apple,
+# against a checkout of this repository.
 verify: lint test test-cli
 
 lint:

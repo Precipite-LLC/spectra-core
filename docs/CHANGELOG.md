@@ -1,5 +1,62 @@
 # Changelog
 
+## Beta 201: Build UTXO outputs from recipient address type
+
+- **UTXO sends pay the script the recipient address names** (new
+  `core/src/derivation/utxo_address.rs`; `registry.rs`, `validation/address.rs`,
+  `send/bitcoin_cash.rs`, `bitcoin_gold.rs`, `bitcoin_sv.rs`, `dash.rs`,
+  `dogecoin.rs`, `litecoin.rs`)
+  - One typed parser validates network and checksum and yields a P2PKH, P2SH or
+    supported witness script (before: Bitcoin Cash, BSV, Dogecoin, Litecoin,
+    Dash and Bitcoin Gold paid P2PKH to a P2SH recipient).
+  - Bitcoin Cash CashAddr decodes its version byte and payload, and equal legacy
+    and CashAddr destinations produce the same output; Litecoin pays witness v0
+    and v1 (32-byte program), Bitcoin Gold witness v0 only; other versions and
+    malformed CashAddr are refused before inputs are fetched.
+  - Sender and change addresses must be P2PKH; Dash Testnet's sender no longer
+    goes through a mainnet decoder; CashAddr, witness and MWEB spellings
+    canonicalize to lowercase.
+  - Address facts are on `Chain` (`fixed_utxo_address_versions`,
+    `fixed_utxo_segwit_hrp`, `cashaddr_prefix`, `fixed_utxo_supports_witness`);
+    the per-chain derivation files lose their own encoders.
+- **Removing a wallet commits before any secret is deleted**
+  (`core/src/service/state.rs`, `wallet_db/state.rs`, `wallet_db/connection.rs`)
+  - Removal and a secret-cleanup queue commit together in SQLite, and a database
+    failure keeps the wallet and its secrets (before: secrets were deleted
+    first).
+  - A committed removal returns even when cleanup fails, records a warning and
+    retries the queue on reopen and later writes; an uncleared wallet id cannot
+    be reused; a service with a secret backend must open its database before
+    deleting wallets.
+- **Token balances read on the wallet's concrete network**
+  (`core/src/service/network_tokens.rs`, `cli/src/cmd/token.rs`): the protocol
+  is chosen by family, so Tron, Solana, NEAR, Sui and TON testnets read their
+  tokens (before: mainnets only), and `spectra token discover` queries the
+  wallet's own network instead of its mainnet.
+- **ICP and Zcash one-shot send paths removed** (`core/src/send/icp.rs`,
+  `send/zcash.rs`, `api/blockbook.rs`): Rosetta `sign_and_submit` and
+  `sign_zcash_and_broadcast` with their test-only helpers.
+- **`IcpStakingClient` and `PolkadotStakingClient` drop endpoint lists they
+  never read** (`core/src/staking/icp.rs`, `staking/polkadot.rs`).
+- **Monad and Plasma get icons** (`icons/crypto/monad.svg`, `plasma.svg`).
+- **UTXO sends and wallet deletion get CLI suites**
+  (`scripts/cli-send-utxo.py`, `scripts/cli-wallet-deletion.py`).
+- Tests: 10 new, 10 removed
+  - UTXO outputs 5: a signer paying a different script type than the address
+    names, CashAddr and legacy diverging, unsupported witness versions or
+    wrong-network addresses accepted.
+  - Wallet deletion 4: secrets deleted before the database commits, partial
+    cleanup not retried, a failed acknowledgment unsafe to retry.
+  - Zcash 1: preparation reading inputs or broadcasting without a chain tip.
+  - Removed: the ICP one-shot signing tests, three self-test suite tests merged
+    into one, the address deriver/decoder tests replaced by the parser tests,
+    and two network-family token tests.
+- Docs: `OPEN-ITEMS.md` staking item no longer asks to drop ICP and Polkadot
+  endpoint fields.
+- Total: 60 .rs files changed (4 new, 1 deleted), +1227 −1320 lines; data and
+  config files: `icons/crypto/` (2), `scripts/` (4), `Makefile`; dependencies
+  unchanged; `#[test]` functions unchanged at 905.
+
 ## Beta 200: Add token icons and fix icon rescaling
 
 - **Four catalog tokens get their own icons**

@@ -1,5 +1,24 @@
 # Changelog
 
+## Beta 196: Type seed-phrase problems and add staking table
+
+- **Seed-phrase verdicts name a typed problem** (`core/src/validation/mod.rs`;
+  `cli/src/cmd/mod.rs`, `cmd/wallet.rs`): `SeedPhraseVerdict.problem:
+  SeedPhraseProblem` (`NonStandardLength`, `WrongWordCount`, `InvalidChecksum`)
+  replaces the English `error` and `length_warning`; a fixed non-standard length
+  is named at once; the CLI words the problem itself.
+- **Staking facts are a core table** (new `core/data/staking.toml`;
+  `core/src/chains.rs` `list_staking_chains()`; `spectra staking chains`): APY
+  estimate, minimum stake, unbonding period and explanation for the six staking
+  chains; loading refuses a table that misses a staking chain or names another;
+  the Solana and NEAR explanations describe the protocol instead of saying
+  Spectra acts.
+- Tests: 2 new — staking table 2: a table missing or adding a chain, copy
+  claiming Spectra signs.
+- Total: 6 .rs files changed, +229 −70 lines; data and config files:
+  `core/data/staking.toml`, `scripts/cli-acceptance.sh`; dependencies
+  unchanged; `#[test]` functions 891 → 893.
+
 ## Beta 195: Name testnet tokens as test coins
 
 - **Testnet tokens are named as test coins** (`core/data/testnet-tokens.toml`,

@@ -1,5 +1,22 @@
 # Changelog
 
+## Beta 200: Add token icons and fix icon rescaling
+
+- **Four catalog tokens get their own icons**
+  (`icons/crypto/lombardbitcoin.svg`, `pythnetwork.svg`, `raydium.svg`,
+  `rocketpooleth.svg`; `core/data/tokens.toml`): Lombard Staked Bitcoin, Pyth
+  Network, Raydium and Rocket Pool ETH name new artwork (before: an empty
+  `artwork_name`); Lombard's colour orange → green.
+- **Peercoin gets an icon** (`icons/crypto/`): `peercoin.svg` is added; no
+  catalog entry names it.
+- **Icon normalization rescales correctly around paint servers**
+  (`scripts/svgo.config.mjs`): `<defs>`, `<clipPath>`, `<mask>` and paint
+  servers are skipped, and a shape filled or stroked with `url(…)` is not
+  rescaled by its attributes.
+- Total: no .rs files changed; data and config files: `icons/crypto/` (5),
+  `core/data/` (1), `scripts/` (1); dependencies unchanged; `#[test]`
+  functions unchanged at 905.
+
 ## Beta 199: Report minimum length for short passwords
 
 - **Rule 0 heads `AGENTS.md`**: the rule, what it does not license, and the

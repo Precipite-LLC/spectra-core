@@ -1,5 +1,40 @@
 # Changelog
 
+## Beta 202: Add token deployments and concrete network names
+
+- **Twelve tokens gain deployments on more chains** (`core/data/tokens.toml`);
+  each shares its token's identity, artwork and price-provider ids
+  - AAVE on Base, Optimism and Polygon; CRV on Avalanche C, BNB, Celo, Ink,
+    Mantle, Polygon, Sonic and X Layer; CAKE on Arbitrum, Linea, opBNB, ZKsync
+    Era and Aptos (`oft::CakeOFT`, 8 decimals).
+  - DAI on Arbitrum, Optimism, Avalanche C (DAI.e), Linea, Scroll, ZKsync Era,
+    Unichain and Celo; USDS on Avalanche C, Base and Unichain; sUSDS on
+    Avalanche C and Unichain (Sky's token contract, not the supplied deployment
+    account).
+  - ENA and USDe on ZKsync Era, Optimism, Base, Mantle, Blast, Berachain, Linea,
+    Scroll and X Layer; sUSDe on the same chains except Base (already listed),
+    and on Aptos (fungible asset, 6 decimals).
+  - ETHFI on Optimism; EURC on Base and Cronos; USDC on Celo, Cronos, Ink,
+    Optimism, Sonic, Unichain, X Layer and ZKsync Era.
+- **Chains carry concrete network names** (`core/data/chains.toml`): Arbitrum
+  One, Polygon PoS, Avalanche C, BNB Smart Chain, Cronos EVM, HyperEVM, ZKsync
+  Era; testnets Bitcoin Testnet 3 and 4, Decred Testnet 3, Kaspa Testnet 10,
+  Avalanche Fuji C, BNB Smart Chain Testnet, Cronos EVM Testnet, HyperEVM
+  Testnet, ZKsync Era Sepolia.
+- **Provider-id tests no longer keep per-token lists** (`core/src/tokens.rs`):
+  which tokens may lack a CoinPaprika id is decided by the catalog alone.
+- Measured: 2026-10-03, read-only RPC reads of the added contracts: chain ids,
+  symbols and decimals matched the catalog; the supplied Avalanche sUSDS address
+  had no bytecode.
+- Tests: 0 new, 2 removed — `deliberately_unlisted_tokens_have_no_paprika_id`,
+  `catalog_tokens_carry_explicit_paprika_listings`.
+- Docs: `OPEN-ITEMS.md` adds Plasma (EURC, USDC) and Monad (CAKE) support with
+  their contracts.
+- Total: 2 .rs files changed, +2 −35 lines; data and config files:
+  `core/data/chains.toml`, `core/data/tokens.toml`,
+  `scripts/cli-acceptance.sh`; dependencies unchanged; `#[test]` functions 905
+  → 903.
+
 ## Beta 201: Build UTXO outputs from recipient address type
 
 - **UTXO sends pay the script the recipient address names** (new

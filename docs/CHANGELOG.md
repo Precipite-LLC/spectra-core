@@ -1,5 +1,158 @@
 # Changelog
 
+## Beta 204: Add three EVM mainnets and Asset Hub support
+
+- **Plasma, Monad and World Chain join the registry as EVM mainnets**
+  (`core/data/chains.toml`, `chain-ui.toml`, `endpoints.toml`, `explorers.toml`,
+  `tokens.toml`, `chain-wiki.toml`, `crypto-wiki.toml`; `core/src/registry.rs`)
+  - Plasma (chain id 9745, XPL), Monad (143, MON) and World Chain (480, ETH)
+    derive and sign on the shared EVM paths with their own endpoints,
+    deployments, history sources and artwork; World Chain uses the `worldcoin`
+    artwork, its native ETH the Ethereum mark.
+  - Catalog deployments: Plasma EURC and USDC, Monad CAKE and USDC, World Chain
+    USDC and WLD.
+  - Plasma and World Chain have keyless history and discovery; Monad has neither
+    (a new open item).
+- **EVM previews, construction and signing reserve one complete fee budget**
+  (`core/src/send/ethereum.rs`, `send/evm.rs`, `api/evm_json_rpc.rs`,
+  `service/send_preview.rs`, `service/send_stage_protocols.rs`,
+  `service/send_stages.rs`)
+  - Preview and construction share gas estimation and registry-owned margins:
+    Monad 7.5%, an exact 21,000-gas plain transfer unpadded (before: previews
+    used unbuffered estimates and construction added 20%).
+  - OP Stack networks add the L1 data fee and, where deployed, the operator fee
+    read from the GasPriceOracle contract.
+  - The budget is stored with the reviewed transaction, and fee growth at
+    construction, signing or broadcast requires another review.
+  - Construction and signing check the live native balance against value plus
+    the full fee, and a standard ERC-20 transfer against the calldata amount and
+    the contract's live balance.
+  - Missing, malformed or out-of-range RPC nonces and gas limits refuse the
+    preview instead of defaulting to zero or 21,000; the local nonce is reserved
+    before the payload is priced.
+  - A rollup history record without its prepared fee budget cannot be
+    rebroadcast.
+- **OP Stack confirmed receipts omit cost details**
+  (`core/src/service/network.rs`, `service/pending_status.rs`): status,
+  execution failure and block remain, a finalized receipt clears earlier partial
+  costs, and Ethereum keeps its execution receipt cost (before: the execution
+  gas cost was shown as the whole network fee).
+- **A resolved on-chain failure is stored as `ExecutionFailed`**
+  (`core/src/service/transactions.rs`, `service/pending_status.rs`), replacing
+  an earlier "submission outcome unknown" or retries-exhausted reason; an
+  unresolved timeout keeps its uncertainty reason.
+- **Polkadot and Westend move to Asset Hub and are read through runtime
+  metadata** (new `core/src/api/substrate_json_rpc/metadata.rs`;
+  `api/substrate_json_rpc.rs`, `send/polkadot.rs`, `send/substrate.rs`,
+  `service/endpoint_health.rs`; `core/data/endpoints.toml`)
+  - Asset Hub endpoints with verified genesis hashes; a Relay Chain node is
+    refused before balance or nonce reads.
+  - Call indexes, signed-extension order, account layout and existential deposit
+    come from the node's decoded metadata, and an unsupported layout fails
+    before persistence or signing; transfers use `Balances.transfer_keep_alive`
+    (before: a fixed call and legacy extensions).
+  - The fee comes from `payment_queryInfo` on the exact signed envelope (before:
+    a fixed DOT fee); funds checks keep the existential deposit and account for
+    freezes and reserves.
+  - Runtime, nonce, funds and fee are rechecked before signing and on every
+    selected broadcast node; Substrate broadcasts, Bittensor included, require
+    the returned hash to equal the submitted extrinsic's.
+  - Pending sends scan finalized blocks for the extrinsic's `System` dispatch
+    event under a persisted scan cursor; saved artifacts of the older shape must
+    be rebuilt.
+  - `spectra txs --poll-chain` keeps the full catalog transport, so persisted
+    custom nodes are used.
+- **Litecoin transparent sends spend the wallet's whole recovered account** (new
+  `core/src/send/litecoin_quote.rs`, `service/send_stage_litecoin.rs`;
+  `derivation/litecoin.rs`, `send/litecoin.rs`, `service/send_stage_utxo.rs`)
+  - BIP44 P2PKH, BIP49 P2SH-P2WPKH and BIP84 P2WPKH derive on mainnet and
+    testnet with their own address versions (before: BIP49 and BIP84 were
+    refused).
+  - Balances include every known address; fee previews and builds share
+    confirmed inputs and script-aware virtual sizes; each input keeps its
+    account path, and signing derives and verifies every source key and rechecks
+    outpoints and amounts.
+  - A mnemonic import stores a validated account public key, so receiving and
+    recovery work on a password-protected wallet after a restart; the projection
+    field `bitcoin_xpub` is renamed `account_xpub`, and a Litecoin mnemonic
+    record without the key must be reimported.
+  - Null or duplicate outpoints, zero values, unsupported scripts, conflicting
+    accounts and amounts above MAX_MONEY fail before signing; the mainnet-only
+    private-key wrapper is removed.
+  - Litecoin Core's dust policy (30,000 litoshi/kvB; 5,460, 5,400 and 2,940
+    litoshis for P2PKH, P2SH and P2WPKH): a below-dust recipient is refused
+    before provider reads, below-dust change goes to the fee, and the default
+    fee grows with virtual size to at least 1 litoshi/vB (before: Bitcoin's 546
+    and a fixed 1,000).
+- **Litecoin MWEB sends are removed** (`core/src/send/mweb.rs` deleted;
+  `validation/address.rs`, `send/preview_decode.rs`, `send/flow.rs`): MWEB
+  destinations are refused, and the extension builder and its `secp256k1zkp` and
+  `blake3` dependencies are gone.
+- **UTXO recovery scans receive and change to a real unused gap**
+  (`core/src/service/address_discovery.rs`, `service/keypool.rs`,
+  `derivation/path.rs`)
+  - Each branch scans to 20 consecutive unused addresses beyond its known or
+    reserved floor and fails explicitly at index 999 (before: receive only, to a
+    fixed window).
+  - Catalog purpose and coin plus a public branch and index are required and any
+    account index is accepted; an imported address raises its branch's floor;
+    Base58 keeps its case; derivation and provider errors are surfaced; CLI
+    discovery uses the wallet's own network.
+- **EVM imports keep each network's address and derivation path**
+  (`core/src/derivation/import.rs`, `service/wallet_import.rs`,
+  `store/wallet_domain.rs`): import derives only the selected networks and
+  persists each with its own path; copied Ethereum/ETC sibling records are
+  removed; every EVM network, Ethereum Classic and testnets included, uses the
+  `ethereum` address-map slot.
+- **Bitcoin watch imports validate the account public key** (`core/src/store/`,
+  `cli/src/cmd/wallet.rs`): Base58Check, payload length, mainnet version and the
+  encoded key are checked before persistence, and an xpub given with addresses
+  is refused; `spectra wallet watch --xpub` is new, exclusive with `--address`.
+- **XRP payments encode canonically and require acceptance**
+  (`core/src/send/xrp.rs`, `api/xrpl_json_rpc.rs`)
+  - `TxnSignature` sits before the AccountID fields, matching an official SDK
+    vector (`core/tests/fixtures/xrp-payment.json`, `xrp-mnemonic-payment.json`,
+    from `scripts/generate-xrp-payment-vector.cjs`).
+  - Amount and fee must be positive and at most 10^17 drops; a sequence above
+    `u32::MAX` is a decode error (before: it wrapped).
+  - Submission needs `accepted: true`, `tesSUCCESS` or `terQUEUED` and a hash; a
+    refusal is an error that keeps the signed payload for a retry.
+- **EVM history decodes with each network's own tokens and pages to the end**
+  (`core/src/service/history_refresh.rs`, `service/network_history.rs`): a
+  testnet uses its own token descriptors, and a page ends only when both raw
+  provider lists are short, so filtering unknown contracts no longer stops
+  pagination.
+- **Litecoin, Polkadot and XRP sends get CLI suites**
+  (`scripts/cli-litecoin.py`, `cli-send-polkadot.py`, `cli-send-xrp.py`), with
+  Asset Hub metadata fixtures in `core/tests/fixtures/`.
+- Tests: 68 new, 4 removed
+  - Litecoin 30: derivation, signing and quoting disagreeing on inputs, scripts,
+    dust or fees; unowned, stale, duplicate or out-of-range inputs reaching
+    signing; protected wallets failing to receive or sign after restart; MWEB
+    destinations accepted.
+  - UTXO recovery 7: scans stopping before the gap or at the ceiling silently,
+    wrong branch floors, case-mangled witness addresses, unusable paths
+    accepted.
+  - Polkadot Asset Hub 7: wrong calls or extensions from metadata, a Relay Chain
+    node accepted, keep-alive funds miscounted, finalized events misread.
+  - EVM fees and new networks 13: unpadded or incomplete budgets, oracle
+    failures passing, invalid nonces or gas defaulted, a grown fee broadcast
+    without review, new chains missing assets, deployments or indexer methods.
+  - XRP 5: a signature that differs from the SDK codec, amounts corrupting
+    flags, sequence wrap, a refusal read as acceptance.
+  - Transaction status 2: an on-chain failure left as uncertain, a timeout
+    claimed as an execution failure.
+  - EVM import paths 2, Bitcoin xpub validation 1, EVM history descriptors 1.
+  - Removed: the three MWEB extra-output fee tests and
+    `max_sendable_stops_at_zero`.
+- Docs: `OPEN-ITEMS.md` adds OP Stack receipt fee decoding and Monad history and
+  discovery, and drops the Plasma and Monad support items.
+- Total: 75 .rs files changed (9 new, 1 deleted), +7236 −1327 lines; data and
+  config files: `scripts/` (9), `core/data/` (7), `core/tests/` (4),
+  `Cargo.lock`, `core/` (1); dependencies: added frame-metadata 23,
+  parity-scale-codec 3, scale-info 2, removed blake3, secp256k1zkp
+  (`core/Cargo.toml`); `#[test]` functions 920 → 984.
+
 ## Beta 203: Attach token standards to deployments
 
 - **A token's standard belongs to its deployment, not its chain**

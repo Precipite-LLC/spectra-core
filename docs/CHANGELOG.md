@@ -1,5 +1,156 @@
 # Changelog
 
+## Beta 205: Add multi-chain staking and more token transfers
+
+- **Staking positions and transactions on Solana, Sui, Aptos, NEAR, Polkadot and
+  ICP** (new `service/staking_protocols.rs`, `staking_substrate.rs`,
+  `staking_icp.rs`, `send/icp_staking.rs`, `send/polkadot_pools.rs`,
+  `api/icp_replica.rs`, `api/fastnear.rs`, `api/substrate_json_rpc/pools.rs`;
+  `spectra staking positions|build|recheck|repair|broadcast-endpoints`)
+  - `staking positions` reads owned positions with unlocking and withdrawable
+    amounts (before: six clients returned an empty list without querying).
+  - `staking build` prepares stake, unstake, withdraw and claim-rewards as
+    durable artifacts for `send sign` and `send broadcast-signed`: Solana stake
+    accounts, Sui `StakedSui`, Aptos and NEAR delegation pools, Polkadot Asset
+    Hub nomination pools, ICP NNS neurons.
+  - Core checks authority, amounts, unlock state, fees and prerequisites before
+    signing; watch-only wallets cannot sign.
+  - ICP: explicit `--lockup-seconds` dissolve delay counted from configuration
+    execution (up to two years), following topics 0/4/14, a certificate verified
+    against the pinned IC root key for each step, `staking repair` for
+    governance-only recovery after the original funding is proved, maturity
+    claims needing at least 1 ICP and fewer than ten pending payouts.
+  - Validator reads move into the API adapters (`solana_json_rpc`,
+    `sui_json_rpc`, `near_json_rpc`, `aptos_rest`); computed and catalog APY
+    figures are removed (`core/data/staking.toml`), and the minimum delegation
+    is read from the chain.
+  - History distinguishes stake, unstake, withdraw and claim; staking
+    submissions get pending verification.
+- **Each network lists its token standards; TRC-10 is supported on Tron**
+  (`Chain::token_standards`, `api/tron_http.rs`, `api/trongrid_v1.rs`,
+  `send/tron.rs`; `spectra chains` `tokenStandards`)
+  - Every deployment stores its actual standard; Tron accepts TRC-10 and TRC-20,
+    Aptos legacy coins and AIP-21 assets (before: one default standard per
+    chain, TRC-10 refused before any request).
+  - TRC-10 metadata, balances, discovery, history, `TransferAssetContract`
+    signing, fees and outcomes on mainnet and Nile.
+  - Legacy BTTOLD (TRC-10 `1002000`) is a separate identity from redenominated
+    BTT.
+  - TON jetton masters are one raw account identity, so friendly aliases cannot
+    duplicate a holding.
+- **59 token deployments without recorded issuer or bridge evidence are
+  commented out as TODO records** (`core/data/tokens.toml`, `crypto-wiki.toml`):
+  fields kept in place with the 21 identities and wiki records only they used.
+- **Token transfers on Sui, Aptos and TON; ERC-20 on Ethereum Classic and
+  HyperEVM** (`send/sui.rs`, `send/aptos.rs`, `send/ton.rs`,
+  `service/send_stage_protocols.rs`)
+  - Sui separates token inputs from SUI gas; TON validates the owner's jetton
+    wallet, budgets attached TON and signs TEP-74's 120-bit amounts.
+  - Sui, Aptos and TON hashes are derived locally and checked against submission
+    replies; a retry of an expired Aptos or TON signature first resolves any
+    existing outcome; TON's prepared expiry matches the signed message.
+- **Every native send family has a confirmation path, and age no longer fails a
+  pending send** (`service/pending_status.rs`, `api/transaction_status.rs`,
+  `api/toncenter_v3.rs`)
+  - Account chains read the exact transaction's result, failures included; TON
+    follows the external message and jetton delivery; UTXO families read status;
+    Substrate resolves finalized events.
+  - A pending record keeps its state until an execution result proves the
+    outcome (before: age plus repeated provider failures marked it failed).
+  - Custom nodes prove network identity (Horizon passphrase, XRPL network id,
+    Sui genesis checkpoint, TON zero-state hashes, Tron genesis, Aptos chain
+    id).
+- **Cardano signs with its full extended key and spends only pure-ADA inputs**
+  (`send/cardano.rs`, `api/koios.rs`): before, it signed an expanded scalar as
+  an Ed25519 seed and dropped native-asset facts on inputs.
+- **Bittensor shares Polkadot's metadata-driven transaction model**
+  (`send/bittensor.rs` deleted; `send/substrate.rs`,
+  `api/substrate_json_rpc/metadata.rs`): pallet indices and signed extensions
+  come from live metadata, with genesis, runtime and fees validated at every
+  stage.
+- **NEAR fees, validity and hashes follow the protocol**
+  (`api/near_json_rpc.rs`, `send/near.rs`, new `service/send_near.rs`)
+  - Native, NEP-141 and staking budgets use live protocol fees, implicit-account
+    creation and the minimum prepaid-gas price; the static token reserve is
+    removed.
+  - Validity follows the canonical reference block and live validity period
+    (before: a fixed 120-second timeout).
+  - Storage reserve, funds and budget are rechecked before submission and
+    pending retries; the local hash is kept and a foreign submission identity
+    rejected.
+- **Raw private-key import on 48 mainnets and their test networks** (new
+  `derivation/private_key.rs`; `derivation/dispatch.rs`)
+  - A test network derives its own address (before: six UTXO testnets derived
+    mainnet).
+  - Bitcoin account xpubs keep their concrete network.
+  - Stellar receive addresses are canonical uppercase.
+- **History pagination persisted, with Sui, Aptos, TON and NEAR token activity**
+  (new `wallet_db/history_pagination.rs`, `api/history_page.rs`,
+  `api/aptos_indexer.rs`; `spectra history --save --load-more`)
+  - Continuations come from raw provider rows, advance only after the merge and
+    survive restart; a failed refresh keeps the old cursor (before: one page,
+    marked exhausted).
+  - Aptos history comes from the public Indexer, received and orderless
+    transactions included; Aptos and NEAR token discovery enumerates holdings.
+  - A Blockscout-compatible custom indexer can be configured on any EVM network.
+- **OP Stack receipts publish the complete actual fee** (`api/evm_json_rpc.rs`):
+  execution, L1 data and operator charge from the oracle at the mined block; a
+  missing component leaves the total unknown.
+- **Monero defaults are eligible for local scanning and Avalanche defaults read
+  ERC-20** (`core/data/endpoints.toml`).
+- **ICP replica health reads and validates the CBOR status**
+  (`api/icp_replica.rs`, `service/endpoint_health.rs`).
+- **CLI help and results describe current behaviour**
+  (`cli/src/cmd/settings.rs`, `wallet.rs`, `ctx.rs`, `main.rs`)
+  - `settings reset --scope` accepts only core's scopes (exit 2 otherwise);
+    warning and result name the effective plan, and JSON returns `plan` instead
+    of a `settings` count.
+  - Raw-key import honours `--no-password`.
+  - Missing-secret errors name the actual flag (`--seed-file`,
+    `--private-key-file`, `--password-file`); chain selectors take names and
+    registry ids only.
+- **`Chain::is_testnet` reads the network declaration**
+  (`core/src/registry.rs`): loading the token catalog no longer deadlocks on the
+  joined chain catalog.
+- **Unused exports removed** (new `scripts/source_scan.py`)
+  - Nine internal types stop being UniFFI exports.
+  - Source scans count production code only.
+- Measured: 2026-10-04, read-only evidence (endpoint probes, network
+  identities, OP Stack fork configurations, TON Center, NEAR receipts, TRC-10
+  metadata and fees, staking): five Monero daemons passed
+  network, sync, fork and scan reads; three Avalanche defaults passed chain-ID
+  and ERC-20 reads; Solana staking instructions simulated on mainnet with zero
+  signatures; nothing broadcast.
+- Tests: 91 new, 12 removed
+  - Execution status 17: success or failure guessed without the exact
+    transaction, TON deliveries assumed, provider failures failing a send,
+    expired retries rebroadcast blindly.
+  - ICP staking 16: request ids and signatures against the DFINITY SDK, forged
+    or absent certificates, double-counted neuron fees, renewed pending ingress.
+  - Token protocols 15: TRC-10 identity, precision and wrong network; Sui, Aptos
+    and TON signing vectors; alias and BTTOLD identities.
+  - Account-chain and pool staking 13: signing against official SDKs, slashed
+    pool ratios, staking history.
+  - Network identity 11: a custom node on another network.
+  - OP Stack fees 6, NEAR fees and validity 5, other 8 (history continuation,
+    Cardano inputs, Bittensor runtime, raw keys, Stellar case, endpoint
+    defaults).
+  - Removed: tests pinning replaced behaviour (TRC-10 refusal, stale pending
+    failing by age, the NEAR token gas floor, single-page history, static
+    staking copy).
+- Docs: `CHAIN-SUPPORT.md` (new: wallets and transfers, fungible assets, history
+  and confirmation, staking positions and execution); `OPEN-ITEMS.md` OP Stack
+  fees, token provenance list, Monad history, TON aliases, staking execution and
+  staking-adapter items removed, "Known limitations" replaced by "Supported
+  chain scope"; `scripts/README.md` new CLI suites, vector generators and
+  source-scan files.
+- Total: 175 .rs files changed (18 new, 1 deleted), +19092 −3657 lines; data and
+  config files: `scripts/` (26), `core/tests/` (12), `core/data/` (5),
+  `Cargo.lock`, `core/` (1);
+  dependencies: added candid 0.10, ic-cbor 3.2.0, ic-certificate-verification
+  3.2.0, ic-certification 3.2.0, num-bigint 0.4, xxhash-rust 0.8
+  (`core/Cargo.toml`); `#[test]` functions 984 → 1063.
+
 ## Beta 204: Add three EVM mainnets and Asset Hub support
 
 - **Plasma, Monad and World Chain join the registry as EVM mainnets**

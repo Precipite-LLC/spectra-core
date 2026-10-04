@@ -1,5 +1,82 @@
 # Changelog
 
+## Beta 203: Attach token standards to deployments
+
+- **A token's standard belongs to its deployment, not its chain**
+  (`core/src/registry.rs`, `tokens.rs`, `store/state.rs`, `store/mod.rs`,
+  `store/wallet_domain.rs`, `service/network_tokens.rs`,
+  `service/balance_refresh.rs`; `cli/src/cmd/token.rs`)
+  - A chain's standard is a default; each deployment carries its own, and core
+    validates chain, standard and identifier together (before: catalog and
+    holdings required the chain's single standard).
+  - Preference identity is the deployment id `chain:standard:identifier`
+    (before: `chain|identifier`); duplicate normalized chain/identifier pairs
+    are still refused, and reopening prefers the catalog over a custom protocol
+    alias.
+  - A successful balance refresh replaces the identifier's previous holding and
+    removes protocol aliases; unread or unsupported tokens keep their last
+    balance.
+  - Tron TRC-10 ids can be stored beside TRC-20 addresses; TRC-10 metadata,
+    balance, preview, build and send are refused before any request.
+  - `spectra token add` takes `--standard`, and `token edit` refuses to change
+    it; the chain-default contract validator and its error string are deleted.
+- **Aptos reserves and signs the full gas budget** (`core/src/registry.rs`,
+  `service/send_preview.rs`, `service/send_stage_protocols.rs`,
+  `service/send_stages.rs`, `service/send_execution.rs`)
+  - The registry owns a 10,000-unit gas limit, and previews reserve `gas unit
+    price × limit` (before: the unit price alone was the fee, overstating the
+    sendable maximum).
+  - Owned sends carry the reviewed budget into the transaction; direct CLI
+    builds price and persist one; signing checks the prepared gas against it;
+    zero or out-of-u64 budgets and an insufficient live balance are refused
+    before an artifact exists.
+- **Native history labels come from the concrete network**
+  (`core/src/fetch/history.rs`, `fetch/history_decode.rs`,
+  `api/solana_json_rpc.rs`, `api/trongrid_v1.rs`, `send/icp_stages.rs`)
+  - EVM records derive the native name and ticker from their network (before:
+    caller-supplied, with mainnet labels on Sepolia and Fuji); the input fields,
+    the EVM asset helper and four unused FFI records are deleted.
+  - Solana and Tron transfer JSON no longer carries a ticker; ICP construction
+    and fee validation share one registry currency value.
+- **Fee estimates use registry units per family** (`core/src/registry.rs`,
+  `service/send_preview.rs`): NEAR's 0.001 estimate is 10^21 units on both
+  networks, giving its testnet an estimate and token gas floor; XRP, Stellar and
+  Aptos live fees dispatch by family, so their testnets get them; TRX's native
+  preview reads the registry estimate.
+- **TON's native asset is Gram (GRAM), its test coin Test Gram (tGRAM), with a
+  `gram` icon; WETH gets its own `weth` icon** (`core/data/tokens.toml`,
+  `testnet-tokens.toml`, `chain-ui.toml`, `chain-wiki.toml`, `crypto-wiki.toml`;
+  `icons/crypto/gram.svg`, `weth.svg`); TON's network names and artwork are
+  unchanged.
+- **Catalog corrections** (`core/data/tokens.toml`, `testnet-tokens.toml`):
+  Ethereum RLUSD moves to Ripple's proxy
+  `0x8292bb45bf1ee4d140127049757c2e0ff06317ed` (18 decimals); the undeployed
+  Berachain ENA and Aptos CAKE are removed; Solana LINK 8 → 9 decimals, Sui
+  FDUSD 9 → 6, Westend 10 → 12; Bera USD gets CoinPaprika `honey-honey1`.
+- Measured: 2026-10-03 token audit (`docs/OPEN-ITEMS.md` "Token contract
+  provenance"): 59 EVM deployments had code and matching decimals by RPC read,
+  58 with matching metadata and Avalanche DAI reading `DAI.e`; issuer identity
+  is unproven for all 59.
+- Tests: 19 new, 2 removed
+  - Token protocol identity 6: unknown standards, wrong networks or identifier
+    shapes accepted; a standard alias duplicating a catalog asset; reopening
+    keeping duplicate aliases.
+  - TRC-10 5: a TRC-10 asset routed through the TRC-20 adapter or reaching RPC,
+    storage or keys.
+  - Aptos gas 4: a preview reserving less than the signed budget, a re-quoted
+    budget at signing, zero or unrepresentable budgets.
+  - Balance refresh 3: protocol aliases double-counting funds, unsupported
+    protocols becoming a zero balance or losing their last one.
+  - Fee estimates 1: testnets using mainnet endpoints for live fees.
+  - Removed with the EVM native asset helper: `evm_native_asset_lookup`,
+    `every_evm_chain_names_its_native_asset`.
+- Docs: `ARCHITECTURE.md` token standards per deployment; `OPEN-ITEMS.md` adds
+  certifying the 59 token contract identities (with the provenance table),
+  canonical TON jetton master identity, and the TRC-10 execution limitation.
+- Total: 41 .rs files changed (1 new), +1656 −423 lines; data and config
+  files: `core/data/` (5), `icons/crypto/` (2), `scripts/` (2); dependencies
+  unchanged; `#[test]` functions 903 → 920.
+
 ## Beta 202: Add token deployments and concrete network names
 
 - **Twelve tokens gain deployments on more chains** (`core/data/tokens.toml`);

@@ -1,5 +1,27 @@
 # Changelog
 
+## Beta 207: Merge chain presentation into chains.toml
+
+- **Network rules and presentation share one `chains.toml` row**
+  (`core/data/chains.toml`, `core/data/chain-ui.toml` deleted,
+  `core/src/chains.rs`): search keywords, rank, tags, color, artwork and address
+  hints move onto the network row; testnets inherit rank and tags.
+- **The chain wiki and picker share one tag classification**
+  (`ChainWikiEntry.tags` as `ChainTag`; `core/data/chain-wiki.toml`; `spectra
+  chains --wiki`)
+  - Wiki rows carry the picker's resolved tags; `chain-wiki.toml` refuses tag
+    fields and its free-text tags are removed.
+  - `spectra chains --wiki` prints mainnet wiki rows with the catalog's filters
+    and refuses `--testnets`.
+- Tests: 1 new, 1 removed
+  - Tag classification 1: the wiki and picker classifying a chain differently
+    (replaces the presentation-join row-order test).
+- Docs: `ARCHITECTURE.md` "Chain rules".
+- Total: 3 .rs files changed, +103 −123 lines; data and config files:
+  `core/data/chain-ui.toml`, `core/data/chain-wiki.toml`,
+  `core/data/chains.toml`, `scripts/cli-acceptance.sh`; dependencies
+  unchanged; `#[test]` functions unchanged at 1096.
+
 ## Beta 206: Add Peercoin mainnet and testnet
 
 - **Peercoin mainnet and testnet** (new `derivation/peercoin.rs`,

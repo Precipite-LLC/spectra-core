@@ -1,5 +1,74 @@
 # Changelog
 
+## Beta 206: Add Peercoin mainnet and testnet
+
+- **Peercoin mainnet and testnet** (new `derivation/peercoin.rs`,
+  `send/peercoin.rs`, `service/send_stage_peercoin.rs`; `api/blockbook.rs`;
+  `core/data/chains.toml`, `tokens.toml`, `testnet-tokens.toml`,
+  `endpoints.toml`, `explorers.toml`, `chain-ui.toml`, `chain-wiki.toml`)
+  - Catalogued with native PPC at six decimals, keyless Blockbook endpoints,
+    explorers, wiki and Funds Finder; the existing icon is reused.
+  - Seed accounts on BIP-44, BIP-49, BIP-84 and BIP-86 with discovery and
+    receive rotation; raw-key and watch-only imports validate the network.
+  - Balance, history, preview, build, sign, broadcast and pending status;
+    version-3 transactions sign the actual prevout script, P2PK minting rewards
+    included.
+  - Rewards spendable after 500 mainnet or 60 testnet confirmations; recipient
+    and change follow the 0.01 PPC minimum, smaller change joining the fee; fee
+    0.01 PPC/kB over the full size with a 0.001 PPC floor; largest-first
+    selection, MAX within the money bound and 100 kB.
+  - Parent transactions are hash-verified; mismatched hash, value or script,
+    duplicate inputs, future-dated legacy parents and wrong-network providers
+    are refused.
+  - Minting is not offered.
+- **Litecoin and Peercoin share one owned-account source model** (new
+  `service/send_utxo_sources.rs`, from `send_stage_litecoin.rs`): stored receive
+  and change addresses are spendable after restart, protected wallets included.
+- **UTXO reads use each chain's precision and network** (`api/blockbook.rs`,
+  `fetch/bitcoin_history.rs`, `service/network_balance.rs`)
+  - Blockbook fee conversion uses the chain's decimals (before: eight for every
+    coin); status keeps confirmation counts and refuses a response for another
+    transaction.
+  - Account history resolves addresses on the wallet's concrete mainnet or
+    testnet.
+  - Wallet balances are checked integer sums without the per-transaction money
+    cap.
+- **58 of the 59 commented token deployments are active again; Avalanche PEPE is
+  deleted** (`core/data/tokens.toml`, `crypto-wiki.toml`): the 58 keep their
+  original fields, with all 21 identities and wiki descriptions; Avalanche PEPE
+  `0xa659…be6d` is removed.
+- **Signing and state saves open SQLite write transactions immediately**
+  (`wallet_db/sends.rs`, `wallet_db/state.rs`;
+  `TransactionBehavior::Immediate`): a second signer waits for the writer
+  instead of failing with `database is locked`, then is refused by the
+  reservation check.
+- Measured: 2026-10-04, Peercoin: both
+  public Blockbooks answered without a key with six decimals, in sync, backend
+  Peercoin 15.0.0; address, UTXO and fee-estimate reads succeeded; a malformed
+  `sendtx` reached the backend parser; no funded transaction broadcast. Token
+  reverification: all 59
+  originals pass fixed-block chain-ID, bytecode and decimals reads; 58 are tied
+  to issuer or official bridge sources; Avalanche PEPE's bridge operator is
+  unresolved.
+- Tests: 34 new, 1 removed
+  - Peercoin provider reads 11: unverified parents, maturity boundaries, wrong
+    network or precision, a status for another transaction.
+  - Peercoin signing and selection 9: preimages on both networks, minimum
+    change, witness fee bytes, refusals before network or storage.
+  - Peercoin derivation and import 8: official Cointoolkit keys, every script
+    type on its network, payment URIs on the wrong network.
+  - Account UTXO balances and sources 5: rotated addresses left out, overflow,
+    wrong-network paths (one moved from the Litecoin suite).
+  - Registry 1.
+- Docs: `CHAIN-SUPPORT.md` counts (50 mainnets, 40 test networks), "Wallets and
+  transfers" (Peercoin), "Fungible assets" (reactivation); `OPEN-ITEMS.md`
+  endpoint audit task and the 2026-10-04 code review gaps (transfer correctness,
+  asset and privacy protocols, wallet import, history and providers, staking),
+  replacing the three scope items.
+- Total: 45 .rs files changed (10 new), +3571 −355 lines; data and config files:
+  `core/data/` (8), `scripts/` (2); dependencies unchanged; `#[test]` functions
+  1063 → 1096.
+
 ## Beta 205: Add multi-chain staking and more token transfers
 
 - **Staking positions and transactions on Solana, Sui, Aptos, NEAR, Polkadot and

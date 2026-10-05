@@ -1,5 +1,18 @@
 # Changelog
 
+## Beta 208: Make token tags a closed list
+
+- **Token tags are a closed list, and the stored category is gone**
+  (`core/src/tokens.rs` `TokenTag`, `list_token_tags`; `store/wallet_domain.rs`)
+  - `TokenTag` (`stablecoin`, `meme`) replaces free strings; `tokens.toml` with
+    an unknown or repeated tag is refused at load.
+  - `CoreTokenPreferenceCategory` and the stored `category` field are deleted
+    (it had no reader).
+  - `spectra token catalog --json` lists each deployment's `tags`.
+- Total: 10 .rs files changed, +54 −45 lines; data and config files:
+  `scripts/cli-acceptance.sh`; dependencies unchanged; `#[test]` functions
+  unchanged at 1096.
+
 ## Beta 207: Merge chain presentation into chains.toml
 
 - **Network rules and presentation share one `chains.toml` row**

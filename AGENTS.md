@@ -40,9 +40,9 @@ today's oddity, stop and fix the oddity instead.
 [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) explains ownership and the
 boundary rules; [docs/OPEN-ITEMS.md](docs/OPEN-ITEMS.md) holds remaining work.
 
-- Core owns domain state and decisions; the CLI proves they need no platform;
-  the apps render and forward. New domain logic belongs in `core/` and must be
-  drivable from `spectra`.
+- Core owns domain state and decisions; the front ends — the CLI here and the
+  apps — render and forward. New domain logic belongs in `core/`, and its
+  rules are tested there with `cargo test`, without a platform.
 - Per-chain facts belong on `registry::Chain`, not in caller-owned lists.
 - Every request to a chain service, broadcasts included, lives in
   `core/src/api/<api>.rs`, one file per `EndpointApi` named after its
@@ -66,16 +66,19 @@ handling or FFI changes, unless the user says otherwise:
 make verify
 ```
 
-That is `make lint test test-cli` — `cargo fmt --check` and
-`cargo clippy -- -D warnings`, then `cargo test --workspace` and
+That is `make lint test test-cli` — `cargo fmt --check`,
+`cargo clippy -- -D warnings` and the unused-code source scans, then `cargo test --workspace` and
 `scripts/cli-acceptance.sh`. Run a single one by name when iterating. Report which checks actually ran.
 
 The workspace is clippy-clean at `-D warnings` and rustfmt-clean; `make fmt`
 applies the formatting. Both are gates, so a new warning fails the build rather
 than accumulating.
 
-CLI acceptance uses a throwaway directory without network. Prove a moved rule
-there before deleting its app implementation. No test is expected to fail.
+CLI acceptance drives the real binary in a throwaway directory without
+network. A rule is tested in core; add an acceptance check only for what the
+binary alone shows: state across processes, files on disk, exit codes,
+confirmation gates, and send or staking flows against loopback nodes. No
+test is expected to fail.
 
 ## Platform constraints
 

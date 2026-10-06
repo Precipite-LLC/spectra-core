@@ -1,5 +1,31 @@
 # Changelog
 
+## Beta 209: Trim CLI acceptance and add source scans
+
+- **CLI acceptance tests the binary; rules are tested in core**
+  (`scripts/cli-acceptance.sh`, `AGENTS.md`, `README.md`, `FFI-BOUNDARY.md`)
+  - The inline suite keeps only what the binary shows: exit codes, state across
+    processes, sealed secrets on disk, `--yes` gates and the loopback guard.
+  - `cli-wallet-deletion.py` and `cli-diagnostics.py` are deleted; nine Python
+    tests duplicating core tests and the endpoint suite's catalog pins are
+    removed.
+  - Solana validators with the node's minimum delegation becomes a core wiremock
+    test; BIP-84's second receive address becomes a core vector.
+- **Source scans run in `make lint`** (`Makefile` `SOURCE_SCANS`).
+- **Core tests that tested nothing of the project's are deleted**: diagnostics
+  serde round trips, an app-key JSON pin, front-end string checks, hand lists
+  restating registry flags and chain-count pins in UTXO polling and discovery
+  (now stated per chain).
+- Tests: 1 new, 6 removed
+  - Staking validators 1: validators and minimum delegation not read from the
+    configured node.
+- Docs: `AGENTS.md` "Architecture", "Verification"; `README.md` "The CLI",
+  "Verification"; `FFI-BOUNDARY.md` "Callers and coverage"; `scripts/README.md`
+  "CLI tests", "Code and resource checks".
+- Total: 14 .rs files changed, +98 −165 lines; data and config files:
+  `scripts/` (7), `Makefile`; dependencies
+  unchanged; `#[test]` functions 1096 → 1091.
+
 ## Beta 208: Make token tags a closed list
 
 - **Token tags are a closed list, and the stored category is gone**

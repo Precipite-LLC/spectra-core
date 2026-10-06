@@ -1,5 +1,40 @@
 # Changelog
 
+## Beta 210: Delete unwritten record fields and drop Core prefix
+
+- **48 FFI record fields that nothing wrote are deleted** (`send/`,
+  `staking/types.rs`, `service/`)
+  - Account-model previews lose `estimatedTransactionBytes`,
+    `selectedInputCount` and `usesChangeOutput`; XRP
+    `sequence`/`lastLedgerSequence`, Stellar `sequence`, Cardano `ttlSlot`, TON
+    `sequenceNumber` and Tron `simulationUsed` go.
+  - `StakingValidator.apy` and `next_epoch_active` go; `spectra staking
+    validators` drops the APY column and `apy` key.
+  - `SendExecutionRequest.monero_priority` goes; Monero sends use normal
+    priority.
+  - `BitcoinHistorySnapshot` is internal; its counterparty is an explicit empty
+    string.
+- **A MIR scan rejects record fields production code never writes** (new
+  `scripts/unwritten-record-fields.sh`, `scripts/record_writers.py`,
+  `scripts/test-record-writers.py`): run in `make lint`.
+- **Exported types named once, without the `Core` prefix** (19 types):
+  `CoreAppState` → `ResidentState`, `CoreMessage` → `LocalizableMessage`,
+  `CorePersistedTransactionRecord` → `TransactionRecord`,
+  `CoreTransactionRecord` → `FetchedTransactionRecord`,
+  `PriceAlertEvaluationAlert` → `PriceAlertRule`, `CoreResetPlan` → `ResetPlan`,
+  and `Core*` dropped from the rest. No behaviour change.
+- Tests: 0 new, 1 removed (it pinned account-model previews dropping UTXO-only
+  fields).
+- Docs: `FFI-BOUNDARY.md` "Export shapes" (name a type once), "Callers and
+  coverage" (the new scan), "Runtime and storage traps", "Common errors";
+  `ARCHITECTURE.md` "Ownership" (`ResidentState`); `OPEN-ITEMS.md` both items
+  removed; `scripts/README.md` "Code and resource checks".
+- Total: 99 .rs files changed, +618 −824 lines; data and config files:
+  `Makefile`, `scripts/cli-icp-staking.py`,
+  `scripts/record_writers.py`, `scripts/test-record-writers.py`,
+  `scripts/unwritten-record-fields.sh`; dependencies unchanged; `#[test]`
+  functions 1091 → 1090.
+
 ## Beta 209: Trim CLI acceptance and add source scans
 
 - **CLI acceptance tests the binary; rules are tested in core**

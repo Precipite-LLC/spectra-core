@@ -17,28 +17,6 @@ Delete an item once it is done.
   offline CLI fixtures. Keep live probes read-only; any resulting behaviour
   changes need `make verify`.
 
-- [ ] **Detect FFI record fields with no production writer.** A syntactic scan
-  cannot reliably distinguish unwritten fields from serde or multi-line writes.
-  A useful gate needs type-aware analysis before it can reject unused fields.
-
-- [ ] **Name FFI types once, in Rust, so the app needs no typealiases.** The app
-  renames nine UniFFI types with `typealias`, so each has two names and both
-  appear in code: `Coin = AssetHolding`, `TransactionRecord =
-  CorePersistedTransactionRecord`, `TransactionStatus = CoreTransactionStatus`,
-  `PriceAlertRule = PriceAlertEvaluationAlert`, `PriceAlertCondition =
-  CorePriceAlertCondition`, `TokenPreferenceEntry = CoreTokenPreferenceEntry`,
-  `SeedDerivationPaths = CoreSeedDerivationPaths`, `DashboardAssetGroup =
-  CoreDashboardAssetGroup` and `DashboardPinOption = CoreDashboardPinOption`.
-  Pick the one name each type should have — drop the `Core` prefix, which says
-  where a type lives rather than what it is, and settle `Coin` versus
-  `AssetHolding` — and rename the Rust type (or set its UniFFI name) so the
-  binding carries it.
-  Apply the same rule to the remaining `Core*` exports the app uses unaliased
-  (`CoreSeedDerivationPreset`, `CoreWalletDerivationOverrides`,
-  `CoreTokenPreferenceKey`, `CoreAppState`). Rename in CLI call sites in the
-  same change and pass `make verify`. No behaviour changes; nothing to record
-  beyond the commit.
-
 ## Supported chain scope
 
 [CHAIN-SUPPORT.md](CHAIN-SUPPORT.md) defines supported protocols, import formats,

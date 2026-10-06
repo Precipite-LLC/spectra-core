@@ -8,13 +8,15 @@ SHELL := /bin/bash
 # against a checkout of this repository.
 verify: lint test test-cli
 
-# Source scans: nothing public may go unused.
-SOURCE_SCANS := scripts/uncalled-core-fns.sh
+# Source scans: nothing public may go unused, and no FFI record field may go
+# unwritten.
+SOURCE_SCANS := scripts/uncalled-core-fns.sh scripts/unwritten-record-fields.sh
 
 lint:
 	cargo fmt --all -- --check
 	cargo clippy --workspace --all-targets -- -D warnings
 	python3 -B scripts/test-source-scan.py
+	python3 -B scripts/test-record-writers.py
 	@set -e; for scan in $(SOURCE_SCANS); do echo "$$scan"; $$scan; done
 
 fmt:

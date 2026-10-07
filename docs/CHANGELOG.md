@@ -1,5 +1,85 @@
 # Changelog
 
+## Beta 214: Add wallet actions, message signing and key export
+
+- **A wallet's actions come from core** (new `service/wallet_actions.rs`;
+  `spectra wallet actions`): `wallet_actions` lists each `WalletAction` with its
+  section and note plus the network's setup summary; a watched wallet lists only
+  what needs no key; staking and the Monero scan are wallet actions.
+- **Wallets sign and verify messages in their network's scheme** (new
+  `send/message.rs`, `send/message_schemes.rs`, `service/wallet_messages.rs`;
+  `spectra wallet sign-message`, `address verify-message`)
+  - Bitcoin-family `signmessage` for P2PKH with each network's magic, BIP-322
+    simple for SegWit and Taproot, EIP-191, TIP-191, Solana, Sui personal
+    message, Substrate `<Bytes>`, Stellar SEP-53, Cardano CIP-8, Kaspa personal
+    message and Monero `SigV2`.
+  - Solana refuses a message that reads as a transaction; EVM refuses EIP-712
+    typed data; a key that is not the address's is refused.
+- **Keys export in their network's own encoding**
+  (`key_formats::encode_private_key`, `service/wallet_keys.rs`; `spectra wallet
+  export`): WIF, Solana base58 keypair, Stellar `S…`, `suiprivkey1…`, AIP-80,
+  NEAR `ed25519:…`, Monero spend and view keys, and Bitcoin account
+  xpub/ypub/zpub; a phrase spread over many addresses exports no single key.
+- **A wallet's key can be added to another network** (new
+  `service/wallet_copy.rs`): targets restore the same phrase format or share the
+  key's signature scheme (`Chain::key_scheme`); core reads the secret and runs
+  the target's import, sealing a standalone copy under the same password.
+- **A watched wallet takes its keys from its page**
+  (`WalletImportCommit::upgrade_wallet_id`, `wallet_upgrade_methods`): the
+  import upgrades that wallet or stores nothing.
+- **Network-specific wallet operations** (new `service/wallet_*.rs`; `spectra
+  wallet …`)
+  - EVM: live ERC-20 allowances from approval logs and `approve(spender, 0)`
+    revocation as `WalletOperation::RevokeApproval`; Ethereum ENS primary name
+    when it resolves back (`approvals`, `revoke`, `ens`).
+  - Solana: close empty token accounts for their rent, at most 20 per
+    transaction (`token-accounts`, `close-token-accounts`).
+  - Sui: list coin objects and merge a type's objects (`objects`, `merge`).
+  - NEAR: list access keys and delete function-call keys; a named import signs
+    with the key its secret derives (`keys`, `delete-key`).
+  - XRP and Stellar: close an account into an existing one with `AccountDelete`
+    or `AccountMerge` after checking every network prerequisite (`close`).
+  - Network account facts for Tron, XRP, Stellar, TON, Substrate and NEAR
+    (`account`); the TRC-20 preview reports the signed fee limit.
+  - UTXO addresses and coins with confirmations from the indexer tip (`coins`);
+    Peercoin outputs say whether they can be spent.
+  - Monero payment proof: tx key derived from the stored send plan and checked
+    with `check_tx_key` before it is shown (`prove-payment`).
+- **A wallet can hide a holding from its totals**
+  (`WalletState::hidden_holdings`, `StateCommand::SetHoldingHidden`; `wallet
+  hide`, `unhide`): it stays sendable; databases from before the change do not
+  load.
+- **ICP wallets record their principal** (`WalletState::icp_principal`) beside
+  the account ID.
+- **Test networks link their faucet** (`chains.toml` `faucet` on 37 of 40 test
+  networks, `chain_faucet_url`); a mainnet or non-https faucet is refused.
+- **Every explorer but Monero's has an address page** (`Explorer::address_url`,
+  `address_explorer_link`; `core/data/explorers.toml`): Zcash moves to
+  mainnet.zcashexplorer.app and Bitcoin Gold to btgexplorer.com.
+- **One operation field for wallet-page transactions**
+  (`SendArtifact::operation`, `WalletOperation`): bound into the review digest
+  and checked by `StoredSend::validate`; new history kinds `CloseTokenAccounts`,
+  `MergeCoins`, `DeleteAccessKey`, `RevokeApproval`.
+- Measured: 2026-10-07, explorer address pages probed for an address on each
+  network (some refused by bot protection are marked not confirmed live) and
+  each test-network faucet checked to name its exact network (Dogecoin
+  testnet, Decred testnet and Kaspa TN10 have none).
+- Tests: 50 new
+  - Message signing 9: signatures against each network's SDK, a signature
+    covering something else, a non-message accepted.
+  - Key export 7: an export not reading back as the same wallet, Monero keys,
+    BIP-84 zpub, exports needing no password.
+  - Account closing 6, network account 5, wallet actions 5, wallet copy 4,
+    approvals 3, hidden holdings 3.
+  - Faucets 1, explorers 2, Solana token accounts 2, Sui merge 1, Monero payment
+    proof 1, ICP principal 1.
+- Docs: `OPEN-ITEMS.md` "Wallet details" (new, items ticked as done; Cardano
+  base addresses and XRP/Stellar tags added); `scripts/README.md`
+  `cli-wallet-operations.py` and generators.
+- Total: 91 .rs files changed (22 new), +9871 −240 lines; data and config files:
+  `scripts/` (13), `core/tests/` (7), `core/data/` (2); dependencies unchanged;
+  `#[test]` functions 1118 → 1168.
+
 ## Beta 213: Default TON wallets to W5; use ring PBKDF2
 
 - **TON wallets are W5 by default, v4R2 on request** (`TonWalletVersion`,

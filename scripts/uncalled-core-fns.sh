@@ -68,14 +68,18 @@ for path in sources:
         m = DEFINITION.match(line)
         if m and m.group(1) not in exports:
             definitions.append((m.group(1), f"{path.relative_to('core/src')}:{lineno}"))
-rust_calls = '\n'.join(production)
+# Every word in production Rust: a name is reached when it is one of them.
+# Collected once, so the check is a lookup per definition rather than a
+# scan of the sources each.
+rust_words = set(re.findall(r'\w+', '\n'.join(production)))
+
 
 # UniFFI calls these itself; no Rust source names them.
 ALLOWED = {'new', 'uniffi_reexport_hack'}
 
 dead = [(name, where) for name, where in definitions
         if name not in ALLOWED
-        and not re.search(rf'\b{re.escape(name)}\b', rust_calls)]
+        and name not in rust_words]
 
 for name, where in sorted(dead):
     print(f"  {name:<46} {where}")

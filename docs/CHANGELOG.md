@@ -1,5 +1,41 @@
 # Changelog
 
+## Beta 213: Default TON wallets to W5; use ring PBKDF2
+
+- **TON wallets are W5 by default, v4R2 on request** (`TonWalletVersion`,
+  `derivation/ton.rs`, `derivation/ton_cell.rs`, `send/ton.rs`; `spectra wallet
+  import --ton-wallet w5|v4R2`)
+  - Created wallets and imports hold the W5 (wallet v5r1) account unless v4R2 is
+    named (before: v4R2 only, so Tonkeeper and MyTonWallet wallets restored
+    empty).
+  - Nothing stores the version: signing takes the version whose account the
+    stored address is (`TonWalletVersion::of_address`) and refuses an address no
+    version gives the key.
+  - The used-account search reads both versions; `spectra rescan --chain ton`
+    lists both.
+- **A 429 waits out the rate window** (`api/http.rs`
+  `RetryProfile::delay_for_attempt`): at least one second, then two, after a
+  429; every retry delay carries up to 20% jitter (before: 350 ms then 700 ms,
+  no jitter).
+- **PBKDF2 runs through ring** (new `core/src/kdf.rs`): BIP-39, Cardano, TON,
+  Polyseed, the app password and wallet sealing use `ring::pbkdf2`; the `pbkdf2`
+  crate is removed. Output unchanged.
+- **Dependencies are optimized in dev and test builds** (`Cargo.toml`
+  `[profile.dev.package."*"] opt-level = 3`).
+- Tests: 4 new, 4 removed
+  - TON W5 2: jetton transfers against @ton/ton for both versions (replacing the
+    v4R2-only test), the used-account scan reading each version.
+  - Retry delays 1: a 429 retried inside its window.
+  - PBKDF2 1: published SHA-256 and SHA-512 vectors.
+  - Removed: three v4R2 address tests superseded by the fixture vectors.
+- Docs: `CHAIN-SUPPORT.md` "Wallets and transfers" (TON versions);
+  `OPEN-ITEMS.md` TON version item ticked; `scripts/README.md`
+  `generate-ton-w5-vectors.cjs`.
+- Total: 26 .rs files changed (1 new), +854 −355 lines; data and config files:
+  `scripts/` (4), `Cargo.lock`, `Cargo.toml`, `core/` (1), `core/tests/` (1);
+  dependencies: removed pbkdf2, added ring 0.17 (`core/Cargo.toml`); `#[test]`
+  functions unchanged at 1118.
+
 ## Beta 212: Rework wallet import around single networks
 
 - **An import is on one network** (`WalletImportRequest`, `WalletImportKind`;

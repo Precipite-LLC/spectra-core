@@ -1,5 +1,99 @@
 # Changelog
 
+## Beta 212: Rework wallet import around single networks
+
+- **An import is on one network** (`WalletImportRequest`, `WalletImportKind`;
+  `derivation/import.rs`, `service/wallet_import.rs`)
+  - `WalletImportRequest` names one `chain` and a kind: `Phrase`, `PrivateKey`,
+    `WatchAddresses` or `WatchAccountXpub` (before: `selected_chain_ids` with
+    one wallet per chain, plus `is_watch_only_import`/`is_private_key_import`
+    flags).
+  - `wallet new`, `import` and `watch` take one `--chain` (a second is exit 2).
+- **Each network describes how a wallet is added** (new `derivation/setup.rs`;
+  `wallet_setup_descriptor`; `spectra wallet methods`, `chains` `setupMethods`)
+  - The descriptor lists the methods, formats, profiles and fields a network
+    offers; `import_wallets` refuses anything else.
+  - `ChainIdentity` loses `derives_from_private_key`,
+    `supports_watch_only_import` and `accepts_account_xpub`; `spectra chains`
+    drops the two import columns.
+- **Derivation profiles replace path presets** (`chains.toml`,
+  `derivation/path.rs`; `Chain::derivation_profiles`, `derivation_profile_path`;
+  `wallet import --profile --account`)
+  - Each chain lists profiles with one account segment: Bitcoin family `legacy`,
+    `nestedSegWit`, `nativeSegWit`, `taproot` where its signer spends them,
+    Solana and Bitcoin Cash `legacy`, `standard` elsewhere.
+  - `SeedDerivationPreset` and `SeedDerivationPaths` are deleted; wallets carry
+    one `derivation_path`.
+  - An unparsable path and a path on Monero, TON, Polkadot or Bittensor are
+    refused (before: replaced by the default or ignored); Funds Finder scans
+    every profile at accounts 0–2.
+  - Bitcoin's Electrum-style paths, Bitcoin Cash `m/0`, Cardano `m/44'/1815'`,
+    and the unnamed XRP and Tron legacy paths are dropped from the catalog.
+- **NEAR derives along its SLIP-10 path** (`derivation/near.rs`):
+  `m/44'/397'/{account}'` as near-seed-phrase does (before: the BIP-39 seed's
+  first 32 bytes, a different account from MyNearWallet and Meteor).
+- **Monero and TON read and create their own phrases** (new
+  `derivation/phrase.rs`, `monero_words.rs`, `polyseed.rs`;
+  `core/data/wordlists/`)
+  - Monero reads 25-word seeds in all thirteen wordlists and 16-word Polyseed in
+    ten, and creates 25-word seeds; TON reads and creates ton-crypto 24-word
+    mnemonics, including password-protected ones; both refuse BIP-39 (before:
+    BIP-39 readings no Monero or TON wallet restores).
+  - `check_seed_phrase` takes the chain and reports the format;
+    `generate_seed_phrase(chain, word_count)` replaces `generate_mnemonic`;
+    `wallet check-seed --chain`.
+- **Private keys import in their chain's own encoding** (new
+  `derivation/key_formats.rs`; `Chain::private_key_formats`,
+  `is_valid_private_key`): compressed WIF with the network's version byte,
+  Solana base58/JSON keypair, Stellar `S…`, `suiprivkey1…`, AIP-80, NEAR
+  `ed25519:…`; uncompressed WIF, another network's WIF and mismatched keypairs
+  refused; `is_private_key_hex` deleted.
+- **A Monero wallet's restore height is fixed at import** (new
+  `core/src/monero_heights.rs`, `core/data/monero-checkpoints.json`; `wallet
+  import --restore-height`): typed, from a Polyseed birthday, or a monthly
+  checkpoint near now for a created wallet; `send sync-monero --restore-height`
+  removed.
+- **The address an import will store is previewed** (`preview_wallet_import`;
+  `wallet import --preview`, `wallet watch --preview`): the same planning as the
+  import, nothing sealed or read from the network.
+- **A signing import upgrades its watched wallet; other duplicates are refused**
+  (`place_import`): the watch keeps its id, history, name and settings; an
+  address held with keys or watched twice is refused naming the holder.
+- **Used accounts found per network, and the setup summary**
+  (`service/funds_scan.rs`, new `service/setup_summary.rs`; `spectra rescan`,
+  `wallet capabilities`, `wallet reserve`, `endpoints --custom-only`)
+  - `begin_funds_scan` with a chain scans that network's profiles at accounts
+    0–2, names its endpoints first and reports `used` (funded or with history)
+    or unread.
+  - `wallet_setup_summary` reports balance, history and token-discovery
+    coverage, staking, limits and the endpoints the first refresh reads.
+  - `AppSettings.custom_endpoints_only` keeps catalog URLs out of transport and
+    indexers; `endpoint_api_options(chain)` lists every network and API for
+    custom endpoints.
+  - `account_reserve` reads XRP's base reserve or twice Stellar's.
+- **NEAR imports hold named accounts** (`WalletImportCommit.named_account`;
+  `wallet import --named-account`): stored once a verified node lists the key as
+  full-access.
+- Tests: 48 new, 20 removed
+  - Phrase formats 20: Monero seeds in every wordlist against monero-python,
+    Polyseed against the reference, TON mnemonics against ton-crypto, BIP-39
+    refused on both.
+  - Setup descriptor and profiles 8: an offered method failing to import, a
+    profile not importing at its path, a preview differing from the stored
+    address.
+  - Private-key encodings 8: wrong-network WIF, uncompressed WIF, mismatched
+    keypairs.
+  - Watched-wallet upgrade and duplicates 5, setup summary 3, Monero restore
+    heights 3, used-account search 1.
+  - Removed: multi-chain import plans, BIP-39 Monero and TON readings, path
+    presets and hex-only key editing.
+- Docs: `CHAIN-SUPPORT.md` "Wallets and transfers" (phrase formats, profiles,
+  key encodings, NEAR, reserves); `OPEN-ITEMS.md` "Single-wallet setup" (new,
+  items ticked; TON version open).
+- Total: 59 .rs files changed (9 new), +5874 −4375 lines; data and config
+  files: `core/data/` (25), `scripts/` (16), `core/tests/` (4); dependencies
+  unchanged; `#[test]` functions 1090 → 1118.
+
 ## Beta 210: Delete unwritten record fields and drop Core prefix
 
 - **48 FFI record fields that nothing wrote are deleted** (`send/`,

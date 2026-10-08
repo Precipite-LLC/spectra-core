@@ -1,5 +1,41 @@
 # Changelog
 
+## Beta 217: Add NEAR storage refunds and Cardano stake info
+
+- **A NEAR wallet gets its token storage deposits back** (new
+  `service/wallet_near_storage.rs`; `send/near.rs`; `spectra wallet
+  token-storage`, `wallet refund-storage --contract`)
+  - `wallet_token_storage` collects contracts from holdings, stored history and
+    the NearBlocks inventory (now keeping emptied tokens), and lists those
+    holding a deposit while the account holds none of the token.
+  - `build_token_storage_refund` builds `storage_unregister` with `{}` arguments
+    (never `force`), one yoctoNEAR and 30 Tgas under
+    `WalletOperation::RefundTokenStorage`; deposit, empty balance, nonce, fee
+    and funds re-read before signing and broadcast.
+  - History records `refundTokenStorage`; a non-staking NEAR call with no
+    operation is refused by the stage binding.
+- **A Cardano account shows its stake address, rewards and delegation**
+  (`NetworkAccount::Cardano`, `derivation::cardano::cardano_stake_address`,
+  `api/koios.rs` `account_info`): reward address type 14 or 15, registration,
+  rewards and pool/DRep delegation from a genesis-verified node; enterprise,
+  pointer and Byron addresses have no network account (`has_network_account` now
+  asks the wallet).
+- Tests: 5 new
+  - NEAR storage refund 3: refunding while tokens are held, a missing deposit,
+    signing anything but the reviewed unregistration.
+  - Cardano stake 2: stake addresses against serialization-lib, `account_info`
+    parsing.
+- Docs: `CHAIN-SUPPORT.md` "Wallets and transfers", "Staking positions and
+  execution"; `OPEN-ITEMS.md` two wallet-details items ticked;
+  `scripts/README.md`.
+- Total: 26 .rs files changed (3 new), +1354 −81 lines; data and config files:
+  `core/tests/fixtures/cardano-stake-addresses.json`,
+  `core/tests/fixtures/near-storage-unregister.json`,
+  `scripts/cli-wallet-operations.py`,
+  `scripts/generate-cardano-stake-address-vectors.cjs`,
+  `scripts/generate-near-storage-unregister-vector.cjs`; dependencies
+  unchanged; `#[test]` functions 1258 → 1263.
+
 ## Beta 216: Add payment memos and Cardano base addresses
 
 - **XRP payments carry destination tags and Stellar payments memos** (new

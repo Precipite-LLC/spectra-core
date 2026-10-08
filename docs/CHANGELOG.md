@@ -1,5 +1,129 @@
 # Changelog
 
+## Beta 215: Add MWEB, shielded Zcash, NFTs and issued assets
+
+- **Litecoin MWEB: phrase wallets hold, scan and send MWEB funds** (new
+  `send/litecoin_mweb/`, `service/litecoin_mweb.rs`, `api/litecoin_p2p.rs`,
+  `api/litecoin_p2p/wire.rs`, `api/tcp.rs`; `spectra wallet mweb-sync`,
+  `mweb-status`, `mweb-pegin`, `send-mweb`)
+  - Scan key `m/1000'/0'` and spend key `m/1000'/1'` of the BIP-39 seed; core's
+    own MWEB primitives (tagged BLAKE3, Pedersen and switch commitments,
+    Schnorr, stealth addresses, kernels) with bulletproofs through
+    `grin_secp256k1zkp`.
+  - `sync_litecoin_mweb` scans bounded batches over Litecoin's peer-to-peer
+    protocol, checking scrypt proof of work and retargets, the MWEB header
+    through its HogEx and output pages into the output root; three mainnet DNS
+    seeds and one testnet seed built in.
+  - `build_litecoin_mweb_send` pays inside MWEB or by peg-out;
+    `build_litecoin_mweb_pegin` moves transparent LTC in; fees as Litecoin
+    Core's; transactions verified as a node does before storing.
+  - An MWEB address is valid to pay but refused as a watch or wallet address; a
+    custom Litecoin indexer must name Litecoin's genesis before broadcasting.
+- **Zcash: phrase wallets hold, scan and send shielded funds** (new
+  `service/zcash_shielded.rs`, `send/zcash_shielded.rs`, `api/lightwalletd.rs`,
+  `api/grpc.rs`, `wallet_db/zcash.rs`; `spectra wallet zcash-sync`,
+  `zcash-status`, `shield`, `send-shielded`)
+  - The ZIP-32 account the standard path names, kept in librustzcash's own
+    database beside Spectra's (viewing keys only, deleted with the wallet).
+  - `ShieldTransparent` and `ShieldedPayment` operations through the send
+    stages; Sapling parameters downloaded once from `download.z.cash` and used
+    only when length and BLAKE2b-512 match; signing refuses a branch other than
+    librustzcash's for the next block.
+  - Built-in lightwalletd endpoints at zec.rocks; gRPC and TCP obey the Tor kill
+    switch, SOCKS5 proxy and loopback guard.
+  - Every Zcash address form validates through librustzcash; transparent sends
+    pay TEX addresses and refuse shielded ones; consensus branches come from
+    `BranchId::for_height`, so transparent sends work under NU6.3.
+  - `monero_heights.rs` becomes `restore_heights.rs`, giving Zcash phrase
+    wallets a restore height.
+- **EVM ERC-721 and ERC-1155 tokens** (new `api/evm_nft.rs`,
+  `service/wallet_nfts.rs`; `api/blockscout.rs`; `spectra wallet nfts`,
+  `send-nft`)
+  - Inventory from Blockscout; `build_nft_transfer` reads the standard by
+    ERC-165 and ownership live, builds `safeTransferFrom` under
+    `WalletOperation::TransferNft`, and re-reads ownership before signing.
+  - History reads `tokennfttx` and `token1155tx`; ERC-20 reads refuse NFT
+    contracts and `tokentx` rows with a `tokenID` are dropped.
+- **XRP Ledger and Stellar issued assets as tokens** (new `api/xrpl_amount.rs`,
+  `api/stellar_asset.rs`, `send/xrp_issued.rs`, `send/stellar_issued.rs`,
+  `service/wallet_trust_lines.rs`; `spectra wallet trust-lines`, `trust`,
+  `untrust`)
+  - "Trust Line Token" (`CODE.rIssuer`, 15 places) and "Stellar Asset"
+    (`CODE:ISSUER`, 7 places) with balances, discovery and history;
+    `fixed_token_decimals` replaces the decimals prompt.
+  - Sends refuse missing, unauthorized, frozen or full lines, non-rippling
+    issuers and inexact amounts; XRPL transfer rates paid with `SendMax`.
+  - Trust lines opened and removed as `WalletOperation::TrustAsset` and
+    `RemoveTrustLine`; Horizon amounts read exactly (over seven places or `i64`
+    refused).
+- **Cardano spends token-bearing outputs and sends native assets**
+  (`send/cardano.rs` `PreparedCardanoTransaction`, new `api/cardano_asset.rs`)
+  - Selection takes outputs with the sent asset, then pure ADA, then other
+    token-bearing outputs; change returns every asset; every output holds the
+    protocol minimum ADA; fee from Koios's epoch parameters.
+  - "Cardano Native Token" (`POLICY.NAME`) with decimals from CIP-68 then the
+    registry; a Koios endpoint's genesis magic checked before broadcasting.
+- **Solana Token-2022 transfer fees and transfer hooks** (new
+  `send/solana_token.rs`): `TransferCheckedWithFee` with the current epoch's
+  fee, refused within 300 slots of a fee change; hook accounts resolved and
+  simulated; paused, non-transferable, frozen, memo-required, confidential-only,
+  interest-bearing and unlisted extensions refused by name; terms bound into the
+  review digest.
+- **History rows of a listed token carry the list's name and symbol**
+  (`service/history_refresh.rs`); a provider row confirms a recorded operation
+  and keeps its kind, amount and counterparty.
+- **One encrypted scan cache for Monero and Litecoin MWEB**
+  (`wallet_db/scan_cache.rs` replaces `wallet_db/monero.rs`), keyed from the
+  wallet's scan key.
+- **Loopback Zcash and MWEB fixtures** (new workspace members
+  `tools/zcash-fixture/`, `tools/litecoin-mweb-fixture/`).
+- Measured: 2026-10-07 and 2026-10-08, read-only checks of the new built-in
+  endpoints: Koios native-asset reads, XRPL and Horizon trust-line reads,
+  Blockscout NFT lists and ERC-165 calls, lightwalletd gRPC calls and Litecoin
+  peer handshakes plus a full `wallet mweb-sync` walk; nothing submitted.
+- Tests: 87 new, 8 removed
+  - Issued assets 19: XRPL amount encoding and rounding against
+    ripple-binary-codec, trust-line refusals, Stellar credit payments.
+  - Zcash shielded 18: receivers against reference vectors, TEX addresses,
+    Sapling parameter pinning, undecodable proposals, branch schedule, restore
+    heights.
+  - Litecoin MWEB 16: mainnet blocks verifying, changed parts failing, fees as
+    mainnet kernels paid, peg-in and peg-out balance, header chain and
+    retargets.
+  - NFTs 15: ids as whole numbers, a collection read as a fungible token,
+    transfers against ethers.
+  - Cardano assets 9, Solana Token-2022 8, other 2.
+  - Removed: four moved (three `monero_heights` tests to `restore_heights`, the
+    Cardano Emurgo witness test to `send/tests/cardano.rs`); two Cardano refusal
+    tests and two Zcash transparent-decoder tests replaced by the new suites.
+- Docs: `CHAIN-SUPPORT.md` "Wallets and transfers", "Fungible assets",
+  "Non-fungible tokens" (new), "History and confirmation"; `ARCHITECTURE.md`
+  "Workspace" (fixtures), "Core module boundaries" (`tcp`, `grpc`,
+  `litecoin_p2p`, `wallet_db::zcash`, `scan_cache`); `OPEN-ITEMS.md` six asset
+  and privacy items ticked, NEAR storage and CIP-113 added; `scripts/README.md`
+  new suites and generators.
+- Total: 127 .rs files changed (47 new, 2 deleted), +21681 −1189 lines; data
+  and config files: `scripts/` (18), `core/tests/` (7),
+  `core/data/` (2), `Cargo.lock`, `Cargo.toml`,
+  `core/` (1), `tools/litecoin-mweb-fixture/` (1), `tools/zcash-fixture/` (1);
+  dependencies: arti-client 0.22 → 0.41, tor-rtcompat 0.22 → 0.41, rusqlite
+  0.31 → 0.37; added blake3 1, bls12_381 0.8, grin_secp256k1zkp 0.8, http 1,
+  hyper-util 0.1, jubjub 0.10, orchard 0.15, prost 0.14, rustls 0.23,
+  sapling-crypto 0.7, scrypt 0.11, secrecy 0.8, tokio-rustls 0.26, tonic 0.14,
+  tower 0.5, webpki-roots 1, zcash_client_backend 0.24, zcash_client_sqlite
+  0.22, zcash_keys 0.16, zcash_primitives 0.30, zcash_proofs 0.30,
+  zcash_protocol 0.10, zcash_script 0.4, zcash_transparent 0.10, zip32 0.2
+  (`core/Cargo.toml`); new manifests `tools/litecoin-mweb-fixture/Cargo.toml`
+  (bip39 2, blake3 1, grin_secp256k1zkp 0.8, hex 0.4, litecoin =0.32.8-rc.1,
+  num-bigint 0.4, rand 0.8, secp256k1 0.29, serde_json 1, sha2 0.10, tokio 1)
+  and `tools/zcash-fixture/Cargo.toml` (bip39 2, blake2b_simd 1.0, bls12_381
+  0.8, futures 0.3, hex 0.4, http 1, incrementalmerkletree 0.8, jubjub 0.10,
+  orchard 0.15, prost 0.14, rand 0.8, sapling-crypto 0.7, secp256k1 0.29,
+  serde_json 1, tokio 1, tokio-stream 0.1, tonic 0.14, tonic-prost 0.14, tower
+  0.5, zcash_client_backend 0.24, zcash_keys 0.16, zcash_primitives 0.30,
+  zcash_protocol 0.10, zcash_script 0.4, zcash_transparent 0.10, zip32 0.2);
+  `#[test]` functions 1168 → 1247.
+
 ## Beta 214: Add wallet actions, message signing and key export
 
 - **A wallet's actions come from core** (new `service/wallet_actions.rs`;

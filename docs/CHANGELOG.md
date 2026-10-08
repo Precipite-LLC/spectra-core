@@ -1,5 +1,49 @@
 # Changelog
 
+## Beta 216: Add payment memos and Cardano base addresses
+
+- **XRP payments carry destination tags and Stellar payments memos** (new
+  `send/payment_memo.rs`; `send/xrp.rs`, `send/stellar.rs`; `--destination-tag`,
+  `--memo-text`, `--memo-id`)
+  - `PaymentMemo` on `SendExecutionRequest` and `SendReviewInput`, kinds per
+    `Chain::payment_memo_kinds`, bound into the review digest and shown on
+    `SendArtifact.memo`; refused on other networks.
+  - A destination requiring a tag (`lsfRequireDestTag`) or memo (SEP-29) is
+    refused without one, read before building and again before signing.
+  - Account closing takes the memo and can close into such destinations (before:
+    refused outright).
+- **A NEAR token send registers its recipient first**
+  (`send::near::nep141_transfer_calls`, `service/send_near.rs`): an unregistered
+  recipient gets `storage_deposit` with the bounds' minimum before `ft_transfer`
+  in one transaction, priced in the fee budget and shown as
+  `AssetTransferTerms.recipient_registration`; a contract answering neither
+  NEP-145 query is refused (before: the transfer failed on chain after its gas).
+- **A Cardano phrase derives its base address** (`derivation/cardano.rs`):
+  payment key plus the account's stake key at `…/2/0` (before: enterprise
+  address, unlike Yoroi, Eternl, Lace, Daedalus and Trezor); paths must be
+  CIP-1852 role 0 or 1; raw keys keep the enterprise address; a phrase wallet no
+  longer exports its payment key.
+- **A Decred send pays the script its recipient names**
+  (`derivation::decred::parse_decred_address`, `send/decred.rs`): P2SH
+  recipients get `OP_HASH160 … OP_EQUAL` (before: every recipient got P2PKH, so
+  script-hash payments went to an unspendable key hash); testnet versions from
+  `Chain::decred_address_versions` (before: testnet sends refused their own
+  sender); both addresses decoded before any provider read; `Dk…`, `De…`, `DS…`
+  refused.
+- Tests: 11 new
+  - Decred 4: the wrong output script for P2SH, sighash against dcrd, a
+    recipient read after inputs.
+  - Payment memos 4: a memo on the wrong network or out of range, encodings
+    against the XRPL codec and Stellar SDK.
+  - Cardano base addresses 3: addresses against CIP-19, a path with no stake
+    key.
+- Docs: `CHAIN-SUPPORT.md` "Wallets and transfers", "Staking positions and
+  execution"; `OPEN-ITEMS.md` four items ticked, Cardano stake address added;
+  `scripts/README.md` `cli-payment-memos.py`.
+- Total: 52 .rs files changed (2 new), +1706 −362 lines; data and config
+  files: `scripts/` (11), `core/tests/` (3); dependencies unchanged; `#[test]`
+  functions 1247 → 1258.
+
 ## Beta 215: Add MWEB, shielded Zcash, NFTs and issued assets
 
 - **Litecoin MWEB: phrase wallets hold, scan and send MWEB funds** (new

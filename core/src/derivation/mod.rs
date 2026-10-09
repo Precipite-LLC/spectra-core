@@ -3,13 +3,16 @@
 //! Chain modules implement key and address derivation; typed dispatch
 //! selects the implementation for each network.
 
+pub(crate) mod account_key;
 pub mod aptos;
+pub(crate) mod aptos_multikey;
 pub mod bitcoin;
 pub mod bitcoin_cash;
 pub mod bitcoin_gold;
 pub mod bitcoin_sv;
 pub mod bittensor;
 pub mod cardano;
+pub(crate) mod cardano_script;
 pub mod dash;
 pub mod decred;
 pub mod dispatch;
@@ -25,6 +28,8 @@ pub(crate) mod key_formats;
 pub mod litecoin;
 pub mod monero;
 pub(crate) mod monero_words;
+pub(crate) mod multisig;
+pub(crate) mod multisig_policy;
 pub mod near;
 pub mod path;
 pub mod peercoin;
@@ -36,13 +41,15 @@ mod private_key;
 pub mod setup;
 pub mod solana;
 pub mod stellar;
+pub(crate) mod substrate_multisig;
+pub(crate) mod substrate_path;
 pub mod sui;
+pub(crate) mod sui_multisig;
 pub mod ton;
 pub(crate) mod ton_cell;
 pub mod tron;
 pub mod types;
 pub(crate) mod utxo_address;
-pub mod xpub_walker;
 pub mod xrp;
 pub mod zcash;
 

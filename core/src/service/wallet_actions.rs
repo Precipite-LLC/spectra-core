@@ -17,6 +17,9 @@ use crate::store::state::{WalletSigning, WalletState};
 pub enum WalletAction {
     /// Send from this wallet.
     Send,
+    /// A multisig account's signers and its spends: transactions to build,
+    /// read, sign and submit with its other signers.
+    Multisig,
     /// Show the address this wallet receives at.
     Receive,
     /// This wallet's transactions.
@@ -94,9 +97,12 @@ pub enum WalletActionSection {
 impl WalletAction {
     pub fn section(self) -> WalletActionSection {
         match self {
-            Self::Send | Self::Receive | Self::History | Self::OpenInExplorer | Self::AddKeys => {
-                WalletActionSection::Everyday
-            }
+            Self::Send
+            | Self::Multisig
+            | Self::Receive
+            | Self::History
+            | Self::OpenInExplorer
+            | Self::AddKeys => WalletActionSection::Everyday,
             Self::Stake
             | Self::ScanBlocks
             | Self::Coins
@@ -126,6 +132,9 @@ impl WalletAction {
     pub fn note(self) -> &'static str {
         match self {
             Self::Send => "Send from this wallet.",
+            Self::Multisig => {
+                "This account's signers and threshold, and spending from it with their signatures: build a transaction or read one a signer sent, sign it, and submit it once enough have signed."
+            }
             Self::Receive => "Show the address this wallet receives at.",
             Self::History => "This wallet's transactions.",
             Self::OpenInExplorer => "Open this wallet's address on the network's explorer.",
@@ -214,7 +223,14 @@ pub(crate) fn offered_actions(wallet: &WalletState) -> Vec<WalletAction> {
         .address_on(chain)
         .and_then(|address| crate::send::message::scheme_for(chain, address));
     [
-        (signs, WalletAction::Send),
+        (
+            signs && wallet.multisig_policy.is_none(),
+            WalletAction::Send,
+        ),
+        (
+            super::multisig::MultisigScheme::of(wallet).is_some(),
+            WalletAction::Multisig,
+        ),
         (true, WalletAction::Receive),
         (true, WalletAction::History),
         (
@@ -231,9 +247,10 @@ pub(crate) fn offered_actions(wallet: &WalletState) -> Vec<WalletAction> {
             !chain.is_testnet() && chain.supports_staking(),
             WalletAction::Stake,
         ),
-        // The scan reads with the wallet's own keys.
-        (signs && chain.scans_for_balance(), WalletAction::ScanBlocks),
-        (chain.supports_deep_utxo_discovery(), WalletAction::Coins),
+        // The scan reads with the wallet's own keys, or a view-only
+        // wallet's view key.
+        (chain.scans_for_balance(), WalletAction::ScanBlocks),
+        (chain.lists_account_coins(), WalletAction::Coins),
         (chain.is_evm(), WalletAction::TokenApprovals),
         (chain.is_evm(), WalletAction::Nfts),
         (
@@ -298,7 +315,11 @@ pub(crate) fn offered_actions(wallet: &WalletState) -> Vec<WalletAction> {
 /// and a key where the wallet watches one address rather than an account,
 /// each as the network offers it. Empty for a wallet that has its keys.
 pub(crate) fn upgrade_methods(wallet: &WalletState) -> Vec<WalletSetupMethod> {
-    if !wallet.signing.is_watch_only() {
+    // Only a UTXO multisig account holds a cosigner's phrase itself; the
+    // others' members sign from wallets of their own.
+    if !wallet.signing.is_watch_only()
+        || (wallet.multisig_policy.is_some() && wallet.chain_id.utxo_multisig_script().is_none())
+    {
         return Vec::new();
     }
     let descriptor = wallet_setup_descriptor(wallet.chain_id);
@@ -308,7 +329,12 @@ pub(crate) fn upgrade_methods(wallet: &WalletState) -> Vec<WalletSetupMethod> {
     ]
     .into_iter()
     .filter(|method| descriptor.option(*method).is_some())
-    .filter(|method| *method == WalletSetupMethod::ImportPhrase || wallet.xpub.is_none())
+    // A key holds one address; a watched account, single-key or multisig,
+    // takes a phrase.
+    .filter(|method| {
+        *method == WalletSetupMethod::ImportPhrase
+            || (wallet.xpub.is_none() && wallet.multisig_policy.is_none())
+    })
     .collect()
 }
 

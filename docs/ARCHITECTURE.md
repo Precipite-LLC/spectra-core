@@ -219,11 +219,27 @@ panic when broken, since a broken embedded file is a build defect.
   format, which `send::litecoin_mweb` builds with. It depends on nothing
   above it; `fetch`, `send`, `staking` and `service` call it.
 - `service/network.rs` owns endpoint health and status probes. Its siblings
-  `network_balance`, `network_tokens`, `network_history`, `network_hd` and
+  `network_balance`, `network_tokens`, `network_history` and
   `network_prices` own the corresponding reads and dispatch.
-- `service/history_bitcoin.rs` selects wallet/network/HD scope and persists
-  results. `fetch/bitcoin_history.rs` owns provider pagination and buffered
-  block-cohort aggregation; a display limit never means provider exhaustion.
+- `service/history_refresh.rs` reads an account UTXO wallet's history over
+  every address its account is known to hold. `fetch/bitcoin_history.rs`
+  owns provider pagination and buffered block-cohort aggregation; a display
+  limit never means provider exhaustion.
+- Multisig accounts: `derivation/multisig_policy.rs` reads a policy the
+  address derives from, each network's form in its own module
+  (`multisig.rs` for UTXO descriptors, `sui_multisig.rs`,
+  `aptos_multikey.rs`, `cardano_script.rs`, `substrate_multisig.rs`).
+  `send/<scheme>.rs` builds, decodes, signs and verifies each scheme's
+  transactions without I/O (`psbt.rs`, `p2sh_multisig.rs`, `safe.rs`,
+  `tron_multisig.rs`, `xrp_multisig.rs`, `stellar_multisig.rs`,
+  `sui_multisig.rs`, `aptos_multikey.rs`, `cardano_multisig.rs`,
+  `substrate_multisig.rs`, `ton_multisig.rs`); a policy the network keeps is
+  read in `api/` (`evm_safe.rs`, `tron_http.rs`, `xrpl_json_rpc.rs`,
+  `horizon.rs`, `substrate_json_rpc/multisig.rs`, `toncenter_v2.rs`).
+  `service/multisig.rs` owns the records, the `multisig_sessions` table and
+  the dispatch; each scheme's rules are in its `service/multisig_<scheme>.rs`
+  sibling, which reads the network again before a signature or a
+  submission.
 - `send/bitcoin_wire.rs` contains only Bitcoin-format serialization.
   Other UTXO protocols must establish byte compatibility before reusing it.
   Kaspa owns its own hash preimage encoding. Solana compiles a unique account

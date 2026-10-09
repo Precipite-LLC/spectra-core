@@ -1,0 +1,268 @@
+{
+  "provenance": "bitcoinjs-lib 7.0.2, bip32 5.0.1, bip39 3.1.0, tiny-secp256k1 2.2.4 (scripts/generate-multisig-psbt-vectors.cjs)",
+  "phrases": [
+    "abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon about",
+    "legal winner thank year wave sausage worth useful legal winner thank yellow",
+    "letter advice cage absurd amount doctor acoustic avoid letter advice cage above"
+  ],
+  "networks": [
+    {
+      "chain": "bitcoin",
+      "threshold": 2,
+      "cosigners": [
+        {
+          "fingerprint": "73c5da0a",
+          "origin": "48h/0h/0h/2h",
+          "xpub": "xpub6DkFAXWQ2dHxq2vatrt9qyA3bXYU4ToWQwCHbf5XB2mSTexcHZCeKS1VZYcPoBd5X8yVcbXFHJR9R8UCVpt82VX1VhR28mCyxUFL4r6KFrf"
+        },
+        {
+          "fingerprint": "b8688df1",
+          "origin": "48h/0h/0h/2h",
+          "xpub": "xpub6FQya7zGhR92kacYsNnjreouvnHJMpXYsUXnW6NJJAJRCKsa26TzDy4LdnGhEurr3d6y1J8PJ7EEMKQp74XTqYvmGJNogYXSKDszYHtF8mX"
+        },
+        {
+          "fingerprint": "28645006",
+          "origin": "48h/0h/0h/2h",
+          "xpub": "xpub6DnEBNkSJKBYQmsbhS1sP9cNdtU5c9PLFGCjTJmxicxc13WB8zNNGQazabQpyFAGW5bV9tMko4uBxDxjUKL6dSAcx1tEbgEHtgSqyRsekh6"
+        }
+      ],
+      "addresses": [
+        {
+          "branch": 0,
+          "index": 0,
+          "address": "bc1qm43n7nnev58aj3nrznz2xscgv98t7gxycq5pmp20a5vzfp5t0q2s7r6twa"
+        },
+        {
+          "branch": 0,
+          "index": 1,
+          "address": "bc1qh0jxweder0zfwz363juas8vhav6p4d4hmk6yx7kphd3gvf769fzq2dp3an"
+        },
+        {
+          "branch": 0,
+          "index": 2,
+          "address": "bc1qklz3sd5m7zmv4kkkxh2g24gdj24x0d3ghhmtl2wju3ghhgduzjfqcseehe"
+        },
+        {
+          "branch": 1,
+          "index": 0,
+          "address": "bc1qy0qa9lx04k0lk9lrv4542ndehul9spkcafdtcpdv38qx6ft5km2ssnce5d"
+        },
+        {
+          "branch": 1,
+          "index": 1,
+          "address": "bc1q5gy9eqgu0ssvpuxx4fzw4v6xpwlxe67rpc9kgaw27fhj2v0ff2eq2vca9v"
+        }
+      ],
+      "psbt": {
+        "inputs": [
+          {
+            "txid": "1111111111111111111111111111111111111111111111111111111111111111",
+            "vout": 0,
+            "value": 100000,
+            "branch": 0,
+            "index": 0
+          },
+          {
+            "txid": "2222222222222222222222222222222222222222222222222222222222222222",
+            "vout": 3,
+            "value": 50000,
+            "branch": 1,
+            "index": 0
+          }
+        ],
+        "recipient": {
+          "address": "bc1qw508d6qejxtdg4y5r3zarvary0c5xw7kv8f3t4",
+          "value": 120000
+        },
+        "change": {
+          "branch": 1,
+          "index": 1,
+          "value": 29000
+        },
+        "fee": 1000,
+        "unsigned": "cHNidP8BAKYCAAAAAhERERERERERERERERERERERERERERERERERERERERERAAAAAAD9////IiIiIiIiIiIiIiIiIiIiIiIiIiIiIiIiIiIiIiIiIiIDAAAAAP3///8CwNQBAAAAAAAWABR1HnboGZGW1FSUHEXRs6Mj8UM71khxAAAAAAAAIgAgoghcgRx8IMDwxqpE6rNGC75s68MOC2R1yvJvJTHpSrIAAAAAAAEBK6CGAQAAAAAAIgAg3WM/TnllD9lGYxTEo0MIYU6/IMTAKB2FT+0YJIaLeBUBBWlSIQKOgY32PW8tzpMI10Vf1MhcuznXA2CLj77WR9deJiMi2CEDIpyzT+PrGvQ7bdKi4bMWgQObcdkwPe02sxKO81njeb0hA9wZU8J1bHxY1PSMobu6dn9BT9I2v01mK2dyGsYmxRTgU64iBgKOgY32PW8tzpMI10Vf1MhcuznXA2CLj77WR9deJiMi2By4aI3xMAAAgAAAAIAAAACAAgAAgAAAAAAAAAAAIgYDIpyzT+PrGvQ7bdKi4bMWgQObcdkwPe02sxKO81njeb0cKGRQBjAAAIAAAACAAAAAgAIAAIAAAAAAAAAAACIGA9wZU8J1bHxY1PSMobu6dn9BT9I2v01mK2dyGsYmxRTgHHPF2gowAACAAAAAgAAAAIACAACAAAAAAAAAAAAAAQErUMMAAAAAAAAiACAjwdL8z62f+xfjZWlVTbm/PlgG2OpavAWsicBtJXS21QEFaVIhApwQm4govaa3JpuVS8t71pSXlJP8TxhXsx4YocposC+GIQNIHDaFi1VfTSMkwFUb4umTjYKKPFAAFVSamFu9jW+v/iEDquJv+sHn8HMuAoR/BC71sjUsLeF9R9NWTG5JijTN+d1TriIGApwQm4govaa3JpuVS8t71pSXlJP8TxhXsx4YocposC+GHLhojfEwAACAAAAAgAAAAIACAACAAQAAAAAAAAAiBgNIHDaFi1VfTSMkwFUb4umTjYKKPFAAFVSamFu9jW+v/hxzxdoKMAAAgAAAAIAAAACAAgAAgAEAAAAAAAAAIgYDquJv+sHn8HMuAoR/BC71sjUsLeF9R9NWTG5JijTN+d0cKGRQBjAAAIAAAACAAAAAgAIAAIABAAAAAAAAAAAAAQFpUiEDJCisqq8ua/bG5zCf3IQmFqsyUBtW6eJlQErwTDS7428hA234oxNhv3WtvvMVI4g3sIpsIYo01wLmcc0uORvEHN+MIQPAKbgRmqOHEHT0GQXfaRHWxZTmzGQ5mdt/FPxayXVpIlOuIgIDJCisqq8ua/bG5zCf3IQmFqsyUBtW6eJlQErwTDS7428cuGiN8TAAAIAAAACAAAAAgAIAAIABAAAAAQAAACICA234oxNhv3WtvvMVI4g3sIpsIYo01wLmcc0uORvEHN+MHChkUAYwAACAAAAAgAAAAIACAACAAQAAAAEAAAAiAgPAKbgRmqOHEHT0GQXfaRHWxZTmzGQ5mdt/FPxayXVpIhxzxdoKMAAAgAAAAIAAAACAAgAAgAEAAAABAAAAAA==",
+        "unsigned_tx": "020000000211111111111111111111111111111111111111111111111111111111111111110000000000fdffffff22222222222222222222222222222222222222222222222222222222222222220300000000fdffffff02c0d4010000000000160014751e76e8199196d454941c45d1b3a323f1433bd64871000000000000220020a2085c811c7c20c0f0c6aa44eab3460bbe6cebc30e0b6475caf26f2531e94ab200000000",
+        "signed_by_b": "cHNidP8BAKYCAAAAAhERERERERERERERERERERERERERERERERERERERERERAAAAAAD9////IiIiIiIiIiIiIiIiIiIiIiIiIiIiIiIiIiIiIiIiIiIDAAAAAP3///8CwNQBAAAAAAAWABR1HnboGZGW1FSUHEXRs6Mj8UM71khxAAAAAAAAIgAgoghcgRx8IMDwxqpE6rNGC75s68MOC2R1yvJvJTHpSrIAAAAAAAEBK6CGAQAAAAAAIgAg3WM/TnllD9lGYxTEo0MIYU6/IMTAKB2FT+0YJIaLeBUiAgKOgY32PW8tzpMI10Vf1MhcuznXA2CLj77WR9deJiMi2EcwRAIgcZTDqh1tWNSyld57D+2QabNnUlTkpD7Gsr/VY2YCT34CIDl5Zmm1COC9bxkuxOMlGaU1KqtBdtjttbp7pwD4wb7RAQEFaVIhAo6BjfY9by3OkwjXRV/UyFy7OdcDYIuPvtZH114mIyLYIQMinLNP4+sa9Dtt0qLhsxaBA5tx2TA97TazEo7zWeN5vSED3BlTwnVsfFjU9Iyhu7p2f0FP0ja/TWYrZ3IaxibFFOBTriIGAo6BjfY9by3OkwjXRV/UyFy7OdcDYIuPvtZH114mIyLYHLhojfEwAACAAAAAgAAAAIACAACAAAAAAAAAAAAiBgMinLNP4+sa9Dtt0qLhsxaBA5tx2TA97TazEo7zWeN5vRwoZFAGMAAAgAAAAIAAAACAAgAAgAAAAAAAAAAAIgYD3BlTwnVsfFjU9Iyhu7p2f0FP0ja/TWYrZ3IaxibFFOAcc8XaCjAAAIAAAACAAAAAgAIAAIAAAAAAAAAAAAABAStQwwAAAAAAACIAICPB0vzPrZ/7F+NlaVVNub8+WAbY6lq8BayJwG0ldLbVIgICnBCbiCi9prcmm5VLy3vWlJeUk/xPGFezHhihymiwL4ZHMEQCIA8G8bzhkvY5m0HX0F2cB0u/2RgdY+tVzPPz9Hcba3eyAiA7SWrC3FGZknyvok6ajLy+0d7S1s/cmxSPw/uQDF+7twEBBWlSIQKcEJuIKL2mtyablUvLe9aUl5ST/E8YV7MeGKHKaLAvhiEDSBw2hYtVX00jJMBVG+Lpk42CijxQABVUmphbvY1vr/4hA6rib/rB5/BzLgKEfwQu9bI1LC3hfUfTVkxuSYo0zfndU64iBgKcEJuIKL2mtyablUvLe9aUl5ST/E8YV7MeGKHKaLAvhhy4aI3xMAAAgAAAAIAAAACAAgAAgAEAAAAAAAAAIgYDSBw2hYtVX00jJMBVG+Lpk42CijxQABVUmphbvY1vr/4cc8XaCjAAAIAAAACAAAAAgAIAAIABAAAAAAAAACIGA6rib/rB5/BzLgKEfwQu9bI1LC3hfUfTVkxuSYo0zfndHChkUAYwAACAAAAAgAAAAIACAACAAQAAAAAAAAAAAAEBaVIhAyQorKqvLmv2xucwn9yEJharMlAbVuniZUBK8Ew0u+NvIQNt+KMTYb91rb7zFSOIN7CKbCGKNNcC5nHNLjkbxBzfjCEDwCm4EZqjhxB09BkF32kR1sWU5sxkOZnbfxT8Wsl1aSJTriICAyQorKqvLmv2xucwn9yEJharMlAbVuniZUBK8Ew0u+NvHLhojfEwAACAAAAAgAAAAIACAACAAQAAAAEAAAAiAgNt+KMTYb91rb7zFSOIN7CKbCGKNNcC5nHNLjkbxBzfjBwoZFAGMAAAgAAAAIAAAACAAgAAgAEAAAABAAAAIgIDwCm4EZqjhxB09BkF32kR1sWU5sxkOZnbfxT8Wsl1aSIcc8XaCjAAAIAAAACAAAAAgAIAAIABAAAAAQAAAAA=",
+        "final_a_b": "0200000000010211111111111111111111111111111111111111111111111111111111111111110000000000fdffffff22222222222222222222222222222222222222222222222222222222222222220300000000fdffffff02c0d4010000000000160014751e76e8199196d454941c45d1b3a323f1433bd64871000000000000220020a2085c811c7c20c0f0c6aa44eab3460bbe6cebc30e0b6475caf26f2531e94ab2040047304402207194c3aa1d6d58d4b295de7b0fed9069b3675254e4a43ec6b2bfd56366024f7e022039796669b508e0bd6f192ec4e32519a5352aab4176d8edb5ba7ba700f8c1bed101483045022100a87b7741986c75b39d9b93fa8e5a7e2178434d7058c203a416ea193d50990aae02203979534addf60709e48d0f9206b648c2bec1a60e92bee03483a6bbbcefd4e26301695221028e818df63d6f2dce9308d7455fd4c85cbb39d703608b8fbed647d75e262322d82103229cb34fe3eb1af43b6dd2a2e1b31681039b71d9303ded36b3128ef359e379bd2103dc1953c2756c7c58d4f48ca1bbba767f414fd236bf4d662b67721ac626c514e053ae040047304402200f06f1bce192f6399b41d7d05d9c074bbfd9181d63eb55ccf3f3f4771b6b77b202203b496ac2dc5199927cafa24e9a8cbcbed1ded2d6cfdc9b148fc3fb900c5fbbb701483045022100be3a836ff541ae3e82aa99b3def496cd97b8365500688c7efe70bb780526e83102206ac473c5a73d53895b6492cfabe30130192f55ece88ac885e6d8544702993a9c01695221029c109b8828bda6b7269b954bcb7bd694979493fc4f1857b31e18a1ca68b02f862103481c36858b555f4d2324c0551be2e9938d828a3c500015549a985bbd8d6faffe2103aae26ffac1e7f0732e02847f042ef5b2352c2de17d47d3564c6e498a34cdf9dd53ae00000000",
+        "txid": "ed8fff5e94c9fb6da14462a69443cb2f67138c3ff3dc888c68fa23bde7ee6cb2"
+      }
+    },
+    {
+      "chain": "bitcoin-testnet",
+      "threshold": 2,
+      "cosigners": [
+        {
+          "fingerprint": "73c5da0a",
+          "origin": "48h/1h/0h/2h",
+          "xpub": "tpubDFH9dgzveyD8zTbPUFuLrGmCydNvxehyNdUXKJAQN8x4aZ4j6UZqGfnqFrD4NqyaTVGKbvEW54tsvPTK2UoSbCC1PJY8iCNiwTL3RWZEheQ"
+        },
+        {
+          "fingerprint": "b8688df1",
+          "origin": "48h/1h/0h/2h",
+          "xpub": "tpubDEfobrrtptRTbKf4gysDhoabneABDTAcdj3Vbn4XwPsLE2pmqpizSPRG6zHsbAMuiSgWmWPsYCLHTKTPpyrGJ5rAoTpKoQNZcxodiPf2tSJ"
+        },
+        {
+          "fingerprint": "28645006",
+          "origin": "48h/1h/0h/2h",
+          "xpub": "tpubDEwqCvJxKwKWX9xvRe48uofWJn1Y89Jn8UeH1Efrjb1UEVjUDy3URYTiqWaVCW7WdvHrL8XrSihHEhTwv5H3VDJoakjuCHiAnr6xcF2Xm4s"
+        }
+      ],
+      "addresses": [
+        {
+          "branch": 0,
+          "index": 0,
+          "address": "tb1qr3az57pxl8z7q6d9q7v0fmeaphuwe3z0ghvkjr457ch4vqwmtkasmn0gme"
+        },
+        {
+          "branch": 0,
+          "index": 1,
+          "address": "tb1qfd7fatk9l5q75yqft27jsn4uehtkl4eyhalgusnccwtcha362ywskv2che"
+        },
+        {
+          "branch": 0,
+          "index": 2,
+          "address": "tb1qujnan48z7a83cmnjzhqlw9f0rkn4l5q5x3nyh3epl7dycfq0kffscxx339"
+        },
+        {
+          "branch": 1,
+          "index": 0,
+          "address": "tb1qklaygzf7d5waqjvl2lul2aafh429l2xkqkrszfj537ejzmhu8axsgpufdm"
+        },
+        {
+          "branch": 1,
+          "index": 1,
+          "address": "tb1qq4jhdvpml7jy06mj3jct2ytzxku4gpkx94sq53e6n3ntvqw5lc2s3jemkz"
+        }
+      ]
+    },
+    {
+      "chain": "litecoin",
+      "threshold": 2,
+      "cosigners": [
+        {
+          "fingerprint": "73c5da0a",
+          "origin": "48h/2h/0h/2h",
+          "xpub": "xpub6DnXJNhk96Ra7fDNT5iFxD4o5U8dNez6JaAyDmMVr1Lk2VYaNiAoCXCCSY4GxjdXU6MpzsrH1r4CWMpzTLZCnAfHcyKqxaTgvJ2XHLLcE8K"
+        },
+        {
+          "fingerprint": "b8688df1",
+          "origin": "48h/2h/0h/2h",
+          "xpub": "xpub6Ei3y3JcBDWDimBts4D8adhDX851nZFZixzL51JyA6UQaHUrv3Hsf5UQ8vjwTWpv1s9RfiYdBuEXhQZeke6oaYKUr2VdcmJZBHYCpmGMxbg"
+        },
+        {
+          "fingerprint": "28645006",
+          "origin": "48h/2h/0h/2h",
+          "xpub": "xpub6EjeFC81NeqtmmZX5gZQK5fZbvWt3zDAfB9JCfDu8FKWjmyywnQhcgSd1aZVHcG2xjRW7g2bCgTvKExEpXo1RYTL92fi9vJSnc2jS1fNcG9"
+        }
+      ],
+      "addresses": [
+        {
+          "branch": 0,
+          "index": 0,
+          "address": "ltc1qcwc049jwjpk245zck8t8d0a56ua68x5g6z0juez6qg9pthppz3sskzudq7"
+        },
+        {
+          "branch": 0,
+          "index": 1,
+          "address": "ltc1qctet49f5urmz43uqrnzarhzgnagzgvcqm86mest2e2jz5y8ytvpsmfz59x"
+        },
+        {
+          "branch": 0,
+          "index": 2,
+          "address": "ltc1qhyn6jh6ts74djef9a58qwcsn9pa8tsnpfhy0vmmj38prjak7a4aqs4wtax"
+        },
+        {
+          "branch": 1,
+          "index": 0,
+          "address": "ltc1q7aaa7q4e4dxj0e5r9y8pv8f3gjlg5y9z5y40fxa0g59jn8uqvets2pwm8e"
+        },
+        {
+          "branch": 1,
+          "index": 1,
+          "address": "ltc1q78m4punxrsyx8926c3wajjfcw7lxtvsvrwzcdesqs600n073s2xq64emp2"
+        }
+      ],
+      "psbt": {
+        "inputs": [
+          {
+            "txid": "1111111111111111111111111111111111111111111111111111111111111111",
+            "vout": 0,
+            "value": 100000,
+            "branch": 0,
+            "index": 0
+          },
+          {
+            "txid": "2222222222222222222222222222222222222222222222222222222222222222",
+            "vout": 3,
+            "value": 50000,
+            "branch": 1,
+            "index": 0
+          }
+        ],
+        "recipient": {
+          "address": "ltc1qw508d6qejxtdg4y5r3zarvary0c5xw7kgmn4n9",
+          "value": 120000
+        },
+        "change": {
+          "branch": 1,
+          "index": 1,
+          "value": 29000
+        },
+        "fee": 1000,
+        "unsigned": "cHNidP8BAKYCAAAAAhERERERERERERERERERERERERERERERERERERERERERAAAAAAD9////IiIiIiIiIiIiIiIiIiIiIiIiIiIiIiIiIiIiIiIiIiIDAAAAAP3///8CwNQBAAAAAAAWABR1HnboGZGW1FSUHEXRs6Mj8UM71khxAAAAAAAAIgAg8fdQ8mYcCGOVWsRd2Uk4d75lsgwbhYbmAIae+b/RgowAAAAAAAEBK6CGAQAAAAAAIgAgw7D6lk6QbKrQWLHWdr+01zujmojQny5kWgIKFdwhFGEBBWlSIQKemncRZju0uEgqxh+t5C8BBcrQRG3Jv5M70N2zZU7fvSEDI2Ht7PhELwLLYHhE7IxCzEEecA9rWbUFilAPAvog1qAhA3O5WA5QF/4+KcEEVxJnuRjmJ9Au68sdzDJPxd698ApfU64iBgKemncRZju0uEgqxh+t5C8BBcrQRG3Jv5M70N2zZU7fvRwoZFAGMAAAgAIAAIAAAACAAgAAgAAAAAAAAAAAIgYDI2Ht7PhELwLLYHhE7IxCzEEecA9rWbUFilAPAvog1qAcc8XaCjAAAIACAACAAAAAgAIAAIAAAAAAAAAAACIGA3O5WA5QF/4+KcEEVxJnuRjmJ9Au68sdzDJPxd698ApfHLhojfEwAACAAgAAgAAAAIACAACAAAAAAAAAAAAAAQErUMMAAAAAAAAiACD3e98CuatNJ+aDKQ4WHTFEvooQoqEq9JuvRQspn4BmVwEFaVIhAvWsBvUeAY1HqdOo7lrLbHJPANzyZ82+Ga00DrqsYbyzIQNtUCYc9hmey6lA/b8yXX01mHWf9LfLL7V+d/oGDjwkKiEDlzp/TCIyKWpk14J+DS34cToibB7s86+GrjA8yvWVmAVTriIGAvWsBvUeAY1HqdOo7lrLbHJPANzyZ82+Ga00DrqsYbyzHLhojfEwAACAAgAAgAAAAIACAACAAQAAAAAAAAAiBgNtUCYc9hmey6lA/b8yXX01mHWf9LfLL7V+d/oGDjwkKhwoZFAGMAAAgAIAAIAAAACAAgAAgAEAAAAAAAAAIgYDlzp/TCIyKWpk14J+DS34cToibB7s86+GrjA8yvWVmAUcc8XaCjAAAIACAACAAAAAgAIAAIABAAAAAAAAAAAAAQFpUiECRJgyTLfpzaI+GArgFxGkQ12kMBpN7eTaOSryyLmqQEAhAlRSyZIZk1DEIvJ5b92gp4i9cHA98atlv+erHs4nA9EpIQOz3Iv2ehLPyEECUNnaGnBw6ywfyKn272rbgDhpMTyG9VOuIgICRJgyTLfpzaI+GArgFxGkQ12kMBpN7eTaOSryyLmqQEAcKGRQBjAAAIACAACAAAAAgAIAAIABAAAAAQAAACICAlRSyZIZk1DEIvJ5b92gp4i9cHA98atlv+erHs4nA9EpHHPF2gowAACAAgAAgAAAAIACAACAAQAAAAEAAAAiAgOz3Iv2ehLPyEECUNnaGnBw6ywfyKn272rbgDhpMTyG9Ry4aI3xMAAAgAIAAIAAAACAAgAAgAEAAAABAAAAAA==",
+        "unsigned_tx": "020000000211111111111111111111111111111111111111111111111111111111111111110000000000fdffffff22222222222222222222222222222222222222222222222222222222222222220300000000fdffffff02c0d4010000000000160014751e76e8199196d454941c45d1b3a323f1433bd64871000000000000220020f1f750f2661c0863955ac45dd9493877be65b20c1b8586e600869ef9bfd1828c00000000",
+        "signed_by_b": "cHNidP8BAKYCAAAAAhERERERERERERERERERERERERERERERERERERERERERAAAAAAD9////IiIiIiIiIiIiIiIiIiIiIiIiIiIiIiIiIiIiIiIiIiIDAAAAAP3///8CwNQBAAAAAAAWABR1HnboGZGW1FSUHEXRs6Mj8UM71khxAAAAAAAAIgAg8fdQ8mYcCGOVWsRd2Uk4d75lsgwbhYbmAIae+b/RgowAAAAAAAEBK6CGAQAAAAAAIgAgw7D6lk6QbKrQWLHWdr+01zujmojQny5kWgIKFdwhFGEiAgNzuVgOUBf+PinBBFcSZ7kY5ifQLuvLHcwyT8XevfAKX0gwRQIhANALB237IxiRx/TrZPaJbGpGysKsp5p/98IggPw5l1oNAiAEVjPCetWVp2bcSCC3Cgo1+7UpmdggN/6/F5oJkxp8LgEBBWlSIQKemncRZju0uEgqxh+t5C8BBcrQRG3Jv5M70N2zZU7fvSEDI2Ht7PhELwLLYHhE7IxCzEEecA9rWbUFilAPAvog1qAhA3O5WA5QF/4+KcEEVxJnuRjmJ9Au68sdzDJPxd698ApfU64iBgKemncRZju0uEgqxh+t5C8BBcrQRG3Jv5M70N2zZU7fvRwoZFAGMAAAgAIAAIAAAACAAgAAgAAAAAAAAAAAIgYDI2Ht7PhELwLLYHhE7IxCzEEecA9rWbUFilAPAvog1qAcc8XaCjAAAIACAACAAAAAgAIAAIAAAAAAAAAAACIGA3O5WA5QF/4+KcEEVxJnuRjmJ9Au68sdzDJPxd698ApfHLhojfEwAACAAgAAgAAAAIACAACAAAAAAAAAAAAAAQErUMMAAAAAAAAiACD3e98CuatNJ+aDKQ4WHTFEvooQoqEq9JuvRQspn4BmVyICAvWsBvUeAY1HqdOo7lrLbHJPANzyZ82+Ga00DrqsYbyzRzBEAiAG15vL/f0EXV/VpxyVMYLH2rDAoA1jPFyF9fypArCAUQIgLo/1rCJBSDDYgLdC7LNN0MeAMjUDlUU3mtSIGqE9xI4BAQVpUiEC9awG9R4BjUep06juWstsck8A3PJnzb4ZrTQOuqxhvLMhA21QJhz2GZ7LqUD9vzJdfTWYdZ/0t8svtX53+gYOPCQqIQOXOn9MIjIpamTXgn4NLfhxOiJsHuzzr4auMDzK9ZWYBVOuIgYC9awG9R4BjUep06juWstsck8A3PJnzb4ZrTQOuqxhvLMcuGiN8TAAAIACAACAAAAAgAIAAIABAAAAAAAAACIGA21QJhz2GZ7LqUD9vzJdfTWYdZ/0t8svtX53+gYOPCQqHChkUAYwAACAAgAAgAAAAIACAACAAQAAAAAAAAAiBgOXOn9MIjIpamTXgn4NLfhxOiJsHuzzr4auMDzK9ZWYBRxzxdoKMAAAgAIAAIAAAACAAgAAgAEAAAAAAAAAAAABAWlSIQJEmDJMt+nNoj4YCuAXEaRDXaQwGk3t5No5KvLIuapAQCECVFLJkhmTUMQi8nlv3aCniL1wcD3xq2W/56sezicD0SkhA7Pci/Z6Es/IQQJQ2doacHDrLB/IqfbvatuAOGkxPIb1U64iAgJEmDJMt+nNoj4YCuAXEaRDXaQwGk3t5No5KvLIuapAQBwoZFAGMAAAgAIAAIAAAACAAgAAgAEAAAABAAAAIgICVFLJkhmTUMQi8nlv3aCniL1wcD3xq2W/56sezicD0Skcc8XaCjAAAIACAACAAAAAgAIAAIABAAAAAQAAACICA7Pci/Z6Es/IQQJQ2doacHDrLB/IqfbvatuAOGkxPIb1HLhojfEwAACAAgAAgAAAAIACAACAAQAAAAEAAAAA",
+        "final_a_b": "0200000000010211111111111111111111111111111111111111111111111111111111111111110000000000fdffffff22222222222222222222222222222222222222222222222222222222222222220300000000fdffffff02c0d4010000000000160014751e76e8199196d454941c45d1b3a323f1433bd64871000000000000220020f1f750f2661c0863955ac45dd9493877be65b20c1b8586e600869ef9bfd1828c0400483045022100847fa1ef0cfd8a93aa69d729379e508dd82fb36c98c4ab04a57630d41f392078022061dbb2409abc000e9181cd0e6379ca1da95b4f0ae6c896024ab96e643a6544ed01483045022100d00b076dfb231891c7f4eb64f6896c6a46cac2aca79a7ff7c22080fc39975a0d0220045633c27ad595a766dc4820b70a0a35fbb52999d82037febf179a09931a7c2e01695221029e9a7711663bb4b8482ac61fade42f0105cad0446dc9bf933bd0ddb3654edfbd21032361edecf8442f02cb607844ec8c42cc411e700f6b59b5058a500f02fa20d6a0210373b9580e5017fe3e29c104571267b918e627d02eebcb1dcc324fc5debdf00a5f53ae0400473044022006d79bcbfdfd045d5fd5a71c953182c7dab0c0a00d633c5c85f5fca902b0805102202e8ff5ac22414830d880b742ecb34dd0c7803235039545379ad4881aa13dc48e0147304402201d7817d68054b61c9cb60a6ba20a853771f4206eef727a951dbaffb0007a95340220717123e26fb479ac169bc8c4015567961b0467c4089a3d5313047ed851aceffe0169522102f5ac06f51e018d47a9d3a8ee5acb6c724f00dcf267cdbe19ad340ebaac61bcb321036d50261cf6199ecba940fdbf325d7d3598759ff4b7cb2fb57e77fa060e3c242a2103973a7f4c2232296a64d7827e0d2df8713a226c1eecf3af86ae303ccaf595980553ae00000000",
+        "txid": "a12028df1cb4ea10b8c665ed5ae179a5dbcbf42149fd4d5b6dd30036b46e8a6f"
+      }
+    },
+    {
+      "chain": "litecoin-testnet",
+      "threshold": 2,
+      "cosigners": [
+        {
+          "fingerprint": "73c5da0a",
+          "origin": "48h/1h/0h/2h",
+          "xpub": "tpubDFH9dgzveyD8zTbPUFuLrGmCydNvxehyNdUXKJAQN8x4aZ4j6UZqGfnqFrD4NqyaTVGKbvEW54tsvPTK2UoSbCC1PJY8iCNiwTL3RWZEheQ"
+        },
+        {
+          "fingerprint": "b8688df1",
+          "origin": "48h/1h/0h/2h",
+          "xpub": "tpubDEfobrrtptRTbKf4gysDhoabneABDTAcdj3Vbn4XwPsLE2pmqpizSPRG6zHsbAMuiSgWmWPsYCLHTKTPpyrGJ5rAoTpKoQNZcxodiPf2tSJ"
+        },
+        {
+          "fingerprint": "28645006",
+          "origin": "48h/1h/0h/2h",
+          "xpub": "tpubDEwqCvJxKwKWX9xvRe48uofWJn1Y89Jn8UeH1Efrjb1UEVjUDy3URYTiqWaVCW7WdvHrL8XrSihHEhTwv5H3VDJoakjuCHiAnr6xcF2Xm4s"
+        }
+      ],
+      "addresses": [
+        {
+          "branch": 0,
+          "index": 0,
+          "address": "tltc1qr3az57pxl8z7q6d9q7v0fmeaphuwe3z0ghvkjr457ch4vqwmtkasysnfyx"
+        },
+        {
+          "branch": 0,
+          "index": 1,
+          "address": "tltc1qfd7fatk9l5q75yqft27jsn4uehtkl4eyhalgusnccwtcha362ywsf0kegx"
+        },
+        {
+          "branch": 0,
+          "index": 2,
+          "address": "tltc1qujnan48z7a83cmnjzhqlw9f0rkn4l5q5x3nyh3epl7dycfq0kffs896sw6"
+        },
+        {
+          "branch": 1,
+          "index": 0,
+          "address": "tltc1qklaygzf7d5waqjvl2lul2aafh429l2xkqkrszfj537ejzmhu8axshzqgjy"
+        },
+        {
+          "branch": 1,
+          "index": 1,
+          "address": "tltc1qq4jhdvpml7jy06mj3jct2ytzxku4gpkx94sq53e6n3ntvqw5lc2sw396fa"
+        }
+      ]
+    }
+  ]
+}

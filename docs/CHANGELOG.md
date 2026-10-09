@@ -1,5 +1,129 @@
 # Changelog
 
+## Beta 218: Unify UTXO accounts; add multisig accounts across networks
+
+- **Every UTXO network but Cardano and Monero uses one account model**
+  (`Chain::uses_account_utxo`; new `send/account_utxo.rs`,
+  `send/legacy_p2pkh.rs`; `service/send_stage_utxo.rs`,
+  `service/address_discovery.rs`)
+  - Bitcoin, BCH, BSV, Dogecoin, Zcash, Bitcoin Gold, Decred, Kaspa and Dash
+    phrase wallets store their account key, scan once before first read
+    (`utxo_discoveries`), rotate receive addresses, sum every owned address and
+    spend from all of them with per-input keys (before: Bitcoin-family balances
+    read one address and sends spent from it; ZEC, BTG, DCR, KAS and DASH held
+    one address).
+  - `send/bitcoin_cash.rs`, `bitcoin_gold.rs`, `bitcoin_sv.rs`, `dash.rs`,
+    `dogecoin.rs`, `service/history_bitcoin.rs`, `service/network_hd.rs` and
+    `derivation/xpub_walker.rs` are deleted; `has_single_owned_address`,
+    `supports_deep_utxo_discovery` and `WalletSetupLimit::SingleAddress` are
+    gone.
+  - Fees follow size: Bitcoin's rate over vsize, static fee per started kB on
+    legacy-format networks, ZIP-317 on Zcash, at least ten atoms a byte on
+    Decred, mass on Kaspa (before: most paid one fixed fee).
+  - Refused now: a phrase path no account profile holds (on Bitcoin too), and
+    Kaspa coinbase outputs.
+  - These phrase wallets export their phrase (and on Bitcoin the account key),
+    not one address's key.
+- **Every account UTXO network watches an account public key** (new
+  `derivation/account_key.rs`; `Chain::account_key_versions`)
+  - Each network reads its own encodings (SLIP-132 for BTC and LTC, `dgub`,
+    `drkp`, `dpub`, `kpub`/`ktub`, `xpub`/`tpub` elsewhere) at account depth
+    with a valid checksum; a sibling network's key is refused (before: Bitcoin
+    only, any depth, prefix normalised to `xpub`).
+  - Two encodings of one account are one account, so a phrase upgrades the
+    watched wallet.
+- **Multisig accounts on every network that has one, behind one session model**
+  (new `service/multisig.rs` and `service/multisig_<scheme>.rs`,
+  `wallet_db/multisig.rs`, `cli/src/cmd/multisig.rs`)
+  - Sessions of any scheme live in `multisig_sessions`; exports
+    `multisig_account`, `create_multisig`, `import_multisig`, `sign_multisig`,
+    `multisig_session(s)`, `finalize_multisig`, `submit_multisig`,
+    `discard_multisig`, and `spectra multisig
+    account|create|import|sign|show|list|finalize|submit|discard`.
+  - `WalletState::multisig_policy` holds the account's policy; `wallet watch
+    --multisig` takes it in the network's own form
+    (`Chain::multisig_policy_format`).
+  - Every scheme verifies signatures before counting them, binds each session to
+    a review digest, re-reads the network before a signature or submission, and
+    decodes outside data only when it re-encodes byte for byte.
+  - `MultisigAccount` says how sessions reach the network (`AsIs`, `ByExecutor`,
+    `ByApproval`) and which local wallets may sign.
+- **Multisig schemes** (`derivation/multisig.rs`, `send/psbt.rs`,
+  `send/p2sh_multisig.rs`, `safe.rs`, `tron_multisig.rs`, `xrp_multisig.rs`,
+  `stellar_multisig.rs`, `sui_multisig.rs`, `aptos_multikey.rs`,
+  `cardano_multisig.rs`, `substrate_multisig.rs`, `ton_multisig.rs`; policy
+  readers in `api/evm_safe.rs`, `tron_http.rs`, `xrpl_json_rpc.rs`,
+  `horizon.rs`, `substrate_json_rpc/multisig.rs`, `toncenter_v2.rs`)
+  - Bitcoin `wsh(sortedmulti)` through PSBTs: the descriptor is stored
+    canonically with its BIP-380 checksum; other scripts, wrong network, bad
+    origins, more than 20 keys and repeated keys refused. PSBTs are reviewed
+    before signing or storing (inputs and change the wallet's script, valid
+    signatures, `SIGHASH_ALL` only); a cosigner's phrase imported with
+    `--upgrade` signs.
+  - Bitcoin Cash and Dogecoin P2SH `sortedmulti` (up to 15 keys) through BCHN
+    PSBTs and Dogecoin Core partially signed transactions; Bitcoin Cash Schnorr
+    multisig signatures and Litecoin MWEB fields are refused.
+  - Safe 1.3.0 and 1.4.1 proxies on EVM networks: owners, threshold, nonce,
+    modules and guard read from the node; executed by one owner wallet
+    (`--executor`); delegate calls and used nonces refused.
+  - Tron account permissions (`Permission_id`), XRP Ledger signer lists (fee N+1
+    base fees), Stellar signers against the medium threshold.
+  - Sui multisig and Aptos MultiKey offline signatures combined into one
+    authenticator; Aptos `0x1::multisig_account` not supported.
+  - Cardano native scripts (cardano-cli JSON) with CIP-1854 vkey witnesses from
+    signer phrase wallets.
+  - `pallet-multisig` on Polkadot Asset Hub and Bittensor
+    (`Chain::ss58_prefix`); a threshold of one refused.
+  - TON multisig v2 (code hash checked): propose, approve, execute at threshold.
+- **A custom Bitcoin indexer is checked by genesis hash before broadcasting**
+  (`Chain::genesis_block_hash` replaces `litecoin_genesis`).
+- **Ordinary sends refused before signing when the wallet's key alone cannot
+  authorize them** (`send/tron.rs`, `send/xrp.rs`, Stellar): Tron when no
+  permission it meets alone covers the contract, XRP when the master key is
+  disabled, Stellar when the master key's weight is below the threshold.
+- **Monero view-only wallets and subaddresses** (`derivation/monero.rs`,
+  `send/monero_local.rs`, `service/monero_wallet.rs`; `wallet watch --address A
+  --view-key K`)
+  - `WalletImportKind::WatchViewKey` stores the view key as `{id}.scan-key`
+    outside the password; a view-only scan needs no password, reports
+    `spends_known: false` and cannot send; importing the phrase upgrades it.
+  - Scans watch wallet2's lookahead (50 accounts, 200 addresses) past the
+    highest used; receive address rotates to the next subaddress once the shown
+    one is used (before: only the primary address was scanned and shown).
+- **Polkadot and Bittensor phrases derive along Substrate junction paths** (new
+  `derivation/substrate_path.rs`; `--path //hard/soft`)
+  - Hard and soft junctions as subkey and polkadot.js read them; `///password`,
+    `0x` junctions and numbers past 64 bits refused.
+  - Import, preview, signing, message signing, staking and export use the stored
+    path (before: a path was dropped and the root key used);
+    `resolve_derivation_path` refuses an unparsable path instead of substituting
+    the default; non-`uniform` HMAC overrides refused.
+- **Litecoin's signer is `send/bitcoin.rs`, including Taproot key-path**
+  (`send/litecoin.rs`).
+- **`format_staking_amount` renamed `decimal::format_native_amount`.**
+- Tests: 60 new, 20 removed
+  - Multisig scheme vectors and refusals 37: Bitcoin descriptors and PSBTs 6
+    (descriptor checksum and refusals, PSBT review and signing against
+    bitcoinjs-lib), Safe 5, Tron 4, TON 4, Sui 3, Aptos 3, Cardano 3, Substrate
+    3, P2SH 2, XRP 2, Stellar 2. They guard addresses, digests, signatures and
+    finished transactions against each network's reference SDK, and refuse
+    forged or changed sessions.
+  - Account UTXO sends 12: inputs from every source, per-network sighash and fee
+    rules, a key not owning its input.
+  - Monero subaddresses and view keys 3, Substrate junctions 3, account keys 2,
+    key export 2, registry 1.
+  - Removed: the old fixed-fee Bitcoin and preview-decode tests, the Bitcoin HD
+    history walk and address-validation tests their code took with it.
+- Docs: `CHAIN-SUPPORT.md` "Multisig accounts" (new), "Wallets and transfers";
+  `ARCHITECTURE.md` "Core module boundaries" (multisig modules); `OPEN-ITEMS.md`
+  six wallet-import items ticked, "Multisig accounts" (three done, three open:
+  signer sets, tokens, Substrate cancel); `scripts/README.md` ten multisig CLI
+  suites and vector generators.
+- Total: 178 .rs files changed (56 new, 9 deleted), +21421 −4577 lines; data
+  and config files: `scripts/` (34), `core/tests/` (16), `Cargo.lock`, `core/`
+  (1); dependencies: added p256 0.13 (`core/Cargo.toml`); `#[test]` functions
+  1263 → 1303.
+
 ## Beta 217: Add NEAR storage refunds and Cardano stake info
 
 - **A NEAR wallet gets its token storage deposits back** (new

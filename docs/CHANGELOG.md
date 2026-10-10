@@ -1,5 +1,61 @@
 # Changelog
 
+## Beta 224: Move CLI acceptance rule checks into core tests
+
+- **CLI acceptance keeps only what the binary shows; the rules it checked are
+  cargo tests in core** (`scripts/`; `core/src/service/tests/`, `store/tests/`,
+  `wallet_db/tests/`, `api/`)
+  - 17 suites deleted: `cli-wallets`, `cli-portfolio`, `cli-history`,
+    `cli-transport`, `cli-token-preferences`, `cli-chain-coverage`,
+    `cli-receipt-fees`, `cli-finality-account-chains`, `cli-send-local-digests`,
+    `cli-send-utxo`, `cli-litecoin`, `cli-peercoin`, `cli-account-utxo`,
+    `cli-send-monero`, `cli-send-xrp`, `cli-payment-memos`, `cli-multisig-p2sh`;
+    `cli-multisig-sui-aptos` is `cli-multisig-aptos`, and the Bittensor and Nile
+    reruns are gone. 26 suites remain.
+  - The remaining suites and `cli-acceptance.sh` keep state across processes and
+    data directories, files on disk, exit codes and `--yes` gates, and one
+    staged build, sign and broadcast-once flow per path; each suite's scope is
+    in `scripts/README.md`.
+  - Every suite runs under the harness's one network journal (before: eight
+    pointed `SPECTRA_LOOPBACK_ONLY` at a journal nothing read); `multisig
+    submit` and `discard` are checked to ask for `--yes`.
+  - `spectra-zcash-fixture` always funds mainnet with fixed amounts, and the
+    MWEB fixture drops its other-network and SegWit fields, with the checks that
+    used them.
+- **`spectra staking build --action` is a clap `ValueEnum`**
+  (`cli/src/cmd/staking.rs`; before: a string list matched by hand).
+- **Two refusals moved into functions the tests call** (`api/lightwalletd.rs`
+  `serves_network`, `send/zcash_shielded.rs` `shielding_error`); behaviour
+  unchanged.
+- Measured: 2026-10-10, `make test-cli` against a prebuilt binary: 61 checks in
+  83 seconds, where the deleted suites alone took about 200.
+- Tests: 169 new
+  - Multisig sessions 41 (PSBT, P2SH, Safe, Tron, XRP, Stellar, Sui, Aptos,
+    Cardano, Substrate, TON): signing short of a threshold, by a non-member or
+    on a changed policy, sequence or deadline; used nonces; spent inputs; MWEB
+    recipients.
+  - Sends 52: a reviewed send signed after its inputs, nonce, fee, runtime,
+    funds or destination's memo rules changed; memos and tags required or
+    altered; NEAR prepayments and registration; token, NFT and TRC-10 builds the
+    network would refuse; broadcasts to an unproven or other-network endpoint;
+    replacements and cancellations; durable records.
+  - Staking 14: stakes below the minimum or the balance, positions under another
+    authority, locked withdrawals, ICP neuron setup and control, and fees raised
+    before signing.
+  - Wallet operations 22: trust lines, approvals, account closing, coins, NEAR
+    keys and storage, NFTs, Sui coins and Solana token accounts refused where
+    their prerequisites fail.
+  - History and settlement 19: pages past every full page and cursor, a
+    transaction settled only for its own hash and at finality, rows netted per
+    address, stored history paging and identities.
+  - Import, store and endpoints 21: imports per network, refused imports sealing
+    nothing, custom tokens, pins, every catalog network taking a custom
+    endpoint, proxy routing after reopening, a lightwalletd on another network.
+- Docs: `scripts/README.md` suite table and runner note.
+- Total: 100 .rs files changed (33 new), +14066 −115 lines; data and config
+  files: `scripts/` (44); dependencies unchanged; `#[test]` functions 1326 →
+  1495.
+
 ## Beta 223: Delete unused core code
 
 - **Unused code deleted from core** (`core/src/api/`, `core/src/service/`,

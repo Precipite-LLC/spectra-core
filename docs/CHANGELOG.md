@@ -1,5 +1,24 @@
 # Changelog
 
+## Beta 222: Add custom tokens under a named standard
+
+- **A custom token is added under a named standard** (`core/src/store/state.rs`
+  `AddCustomToken`, `core/src/chains.rs` `ChainEntry.token_standards`,
+  `cli/src/cmd/token.rs`)
+  - `ChainEntry.token_standards` lists each protocol with its own
+    `identifier_prompt` and `fixed_decimals`, replacing the network-wide
+    `contract_address_prompt` and `fixed_token_decimals`.
+  - With no standard named, the network's only standard is used; a network with
+    several refuses with `StandardRequired`, and a standard the network lacks is
+    `UnsupportedStandard` (before: the standard was guessed from the
+    identifier's shape, digits on Tron being TRC-10 and every BNB contract
+    ERC-20).
+  - `spectra token add` on a network with several standards needs `--standard`
+    (exit 3 without it).
+- Total: 4 .rs files changed, +271 −120 lines; data and config files:
+  `scripts/cli-token-preferences.py`; dependencies unchanged; `#[test]`
+  functions unchanged at 1328.
+
 ## Beta 220: Enrich send reviews and add payment requests
 
 - **Send reviews carry the total, the fee and a new-destination warning**

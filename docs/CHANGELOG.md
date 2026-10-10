@@ -1,5 +1,89 @@
 # Changelog
 
+## Beta 220: Enrich send reviews and add payment requests
+
+- **Send reviews carry the total, the fee and a new-destination warning**
+  (`service/owned_send.rs`, `service/send_stages.rs`)
+  - `OwnedSendPreview.total` and `SendArtifactReview.total` are amount plus fee
+    when the coin pays its own fee (`None` for a token).
+  - `RecipientCheck.is_new_to_wallet` carries the new-address warning with the
+    quote (before: only after Build).
+  - `SendArtifactReview.network_fee` and `network_fee_value` carry the quoted
+    fee into the built artifact; `build_staking` fills them too.
+  - `OwnedSendPreview.amount_refusal` refuses an amount over the balance at
+    quote time (before: at Build).
+- **A scanned payment code keeps its amount and memo** (new
+  `send/scanned_payment.rs`, replacing `send::flow::scanned_send_address`)
+  - `read_scanned_payment(chain, token_contract, payload)` returns address,
+    amount and memo from BIP-21, EIP-681, Solana Pay, `ripple:`, SEP-7,
+    `monero:` and `ton://transfer`, converting wei and nanotons by native
+    decimals.
+  - An EIP-681 token transfer pays its `address` parameter (before: the token
+    contract was read as the recipient); a code pinned to another EVM chain,
+    another asset, or a memo kind Spectra cannot send is refused.
+  - `read_scanned_address` reads a recipient alone for address fields.
+- **Receive can ask for an amount** (`Chain::payment_uri_format`,
+  `payment_request_uri`; `spectra send request`): writes a payment request in
+  the network's format, refusing a network with none, another network's address,
+  a non-positive or over-precise amount and an unsupported memo.
+- **An unreadable store can be discarded** (`service/state.rs`,
+  `wallet_db/connection.rs`; `spectra settings discard --yes`)
+  - `open_state` reports `SpectraBridgeError::StoreUnreadable` for a database
+    this build cannot decode (before: each call failed on its own).
+  - `discard_state(path)` deletes the database, the sealed secrets and Zcash
+    databases of the wallets it names (ids read raw from rows), and opens a
+    fresh store; it refuses a store that is open.
+  - `history_clear` deletes records by id without decoding them, so a reset
+    clears records this build cannot read.
+  - `send_list` leaves out a stored send it cannot decode or verify instead of
+    failing the list; nonce and reservation queries still refuse it.
+- **Tor on holds every request until Tor is ready; the kill-switch setting is
+  deleted** (`core/src/tor.rs`; `settings set tor-kill-switch` removed): HTTP,
+  gRPC and TCP requests wait while Tor connects or is down (before: with the
+  default switch off they went out directly), and the policy is published after
+  the transport switches.
+- **Custom endpoints can be replaced and removed**
+  (`AppSettingUpdate::ReplaceCustomEndpoint`, `RemoveCustomEndpoint`; `spectra
+  endpoints --replace OLD --add NEW`, `--remove URL`): removing a network's last
+  custom endpoint turns off "use only my endpoints".
+- **Portfolio and dashboard facts for the app** (`service/valuation.rs`,
+  `store/state.rs`, `store/wallet_domain.rs`)
+  - `QuotedTotal.test_network_count` counts test-network holdings the total
+    leaves out.
+  - `WalletState.balances_read_at` is set at the first committed balance read,
+    even of unchanged zeros; a pinned asset held nowhere waits for a read on a
+    network it lives on.
+  - `DashboardAssetGroup.is_small` marks unpinned rows under $1.
+  - `TransactionSnapshot.pending_count` counts pending records across wallets.
+  - `transaction_amount_direction` makes a zero-amount transfer neutral;
+    `spectra txs` uses it.
+- **New exports for display and seed entry** (`formatting.rs`,
+  `send/prepared_fields.rs`, `validation/mod.rs`, `service/wallet_import.rs`)
+  - `display_address` writes EVM addresses in EIP-55.
+  - `prepared_fields` flattens prepared transaction details into named rows
+    with byte strings as `0x` hex.
+  - `seed_word_suggestions`, `seed_phrase_words_from_text` and
+    `default_wallet_name`.
+- Tests: 30 new, 5 removed
+  - Scanned payments and requests 13 (four moved from `send/flow.rs`): a token
+    transfer paying its contract, another chain's code accepted, a dropped
+    amount or memo, a request the network cannot express.
+  - Unreadable store 3: an undecodable store opening normally, a discard leaving
+    secrets behind, clearing history failing on unreadable rows.
+  - Prepared fields 3: raw JSON tags, byte lists, non-JSON details lost.
+  - Dashboard and balances 4: dust shown as a row, a pinned asset shown before
+    any read, zeros never marked read, test-network holdings silently omitted.
+  - Custom endpoints 2: an edit losing "only mine", removal leaving a network
+    with nothing to ask.
+  - Seed entry 2: prefix suggestions, numbered or comma-separated pastes.
+  - Send total, EIP-55 display and zero-amount direction 3: the fee added to
+    a token send's total, an EVM address shown unchecksummed, a zero transfer
+    shown as moving.
+- Total: 56 .rs files changed (2 new), +2486 −401 lines; data and config
+  files: `scripts/cli-acceptance.sh`, `scripts/cli-portfolio.py`,
+  `scripts/cli-send.py`, `scripts/cli-transport.py`, `scripts/cli-wallets.py`;
+  dependencies unchanged; `#[test]` functions 1303 → 1328.
+
 ## Beta 218: Unify UTXO accounts; add multisig accounts across networks
 
 - **Every UTXO network but Cardano and Monero uses one account model**

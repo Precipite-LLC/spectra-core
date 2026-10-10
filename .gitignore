@@ -3,3 +3,6 @@
 
 # Rust
 target/
+
+# Python bytecode
+__pycache__/

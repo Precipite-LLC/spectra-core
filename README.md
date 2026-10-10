@@ -49,7 +49,8 @@ cargo run -p spectra_cli -- --help
 
 ### Verification
 
-Three suites gate a change, and `make verify` runs all of them:
+Three targets gate a change, and `make verify` runs all of them;
+`make check-icons` is a separate check run by hand:
 
 ```sh
 make verify

@@ -84,8 +84,8 @@ test is expected to fail.
 
 - Check APIs, syntax and generated bindings against **UniFFI 0.31** before
   changing an export. See [FFI-BOUNDARY.md](docs/FFI-BOUNDARY.md).
-- An app never hand-edits its generated bindings. Change the Rust API or
-  generator patch here and regenerate the bindings.
+- An app never hand-edits its generated bindings. Change the Rust API here and
+  regenerate the bindings.
 - iOS `reqwest` must use `rustls-tls-webpki-roots`. Native roots are empty on
   iOS and cause HTTPS `UnknownIssuer` failures.
 

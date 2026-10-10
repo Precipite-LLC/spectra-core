@@ -1,5 +1,39 @@
 # Changelog
 
+## Beta 223: Delete unused core code
+
+- **Unused code deleted from core** (`core/src/api/`, `core/src/service/`,
+  `core/src/lib.rs`)
+  - The single-page `fetch_history(address)` readers of 14 provider clients (BCH
+    REST, Blockbook, BlockCypher, Horizon, ICP Rosetta, Insight, Kaspa, Koios,
+    NearBlocks, Sui, TON Center v2, TronGrid, WhatsOnChain, XRPL) are deleted;
+    history reads go through the paged readers.
+  - Also deleted: `SecretHex` (`send/keys.rs`), `HistoryScope` and
+    `reset_history` (`service/history_cursor.rs`; a history reset calls
+    `history_pagination.reset_all()`), the history store's `reset`, the
+    `decimals` and `log_index` fields of `EvmTokenTransferItem`, and the
+    file-backed secret store's `root`.
+  - Operational log entries lose their `wallet_id` and `metadata` fields, and
+    `DiagnosticCommand::Reset` and the per-wallet log pruning that read them are
+    deleted (`service/diagnostic_state.rs`).
+  - Crate-root, `send`, `staking` and `service` re-exports nothing used are
+    removed (`DonationDestination`, `SendTokenIdentity`, `FundsScan`,
+    `PortfolioSnapshot`, `WalletActions`, `MoneroSyncStatus` and others).
+- **Python bytecode is ignored** (`.gitignore`).
+- **The Zcash fixture drops its unused `blake2b_simd` and `prost`
+  dependencies** (`tools/zcash-fixture/Cargo.toml`).
+- Tests: 0 new, 2 removed (a history-store reset of one entry and a
+  token-preference identity check, with the code they covered).
+- Docs: `OPEN-ITEMS.md` keeps only open items (the ticked single-wallet setup,
+  wallet details, transfer correctness, asset protocol, wallet import and
+  multisig items removed); `README.md` "Verification"
+  (`make check-icons` by hand); `ARCHITECTURE.md` "Chain rules" file name;
+  `FFI-BOUNDARY.md` "Callers and coverage" (`RefreshObserver`).
+- Total: 35 .rs files changed, +57 −305 lines; data and config files:
+  `.gitignore`, `Cargo.lock`, `tools/zcash-fixture/` (1); dependencies:
+  removed blake2b_simd, prost (`tools/zcash-fixture/Cargo.toml`); `#[test]`
+  functions 1328 → 1326.
+
 ## Beta 222: Add custom tokens under a named standard
 
 - **A custom token is added under a named standard** (`core/src/store/state.rs`

@@ -29,7 +29,7 @@ test:
 	cargo test --workspace
 
 test-cli:
-	scripts/cli-acceptance.sh
+	tests/cli-acceptance.sh
 
 clean:
 	cargo clean

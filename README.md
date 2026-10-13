@@ -60,8 +60,12 @@ make verify
 |---|---|
 | `make lint` | `cargo fmt --all -- --check`, `cargo clippy --workspace --all-targets -- -D warnings`, unused-code source scans |
 | `make test` | `cargo test --workspace` |
-| `make test-cli` | `scripts/cli-acceptance.sh` — the real binary end to end, offline, throwaway data directory |
+| `make test-cli` | `tests/cli-acceptance.sh` — the real binary end to end, offline, throwaway data directory |
 | `make check-icons` | the icon-normalization check |
+
+CLI acceptance suites and independent SDK generators live in
+[`tests/`](tests/README.md). Their checked-in reference data stays in
+`core/tests/fixtures/`; normal tests do not regenerate it.
 
 ## License
 

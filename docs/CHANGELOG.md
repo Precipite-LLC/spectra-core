@@ -1,5 +1,25 @@
 # Changelog
 
+## Beta 226: Move CLI acceptance suites into tests directory
+
+- **CLI acceptance suites and SDK generators move from `scripts/` to `tests/`**
+  (`tests/cli-acceptance.sh`, `tests/cli-*.py`, `tests/generate-*`; `Makefile`; new `tests/README.md`): `scripts/` keeps build,
+  source-check and runtime-data tools; reference data stays in
+  `core/tests/fixtures/`, whose provenance names the new paths.
+- **Fields nothing read are removed from API records** (`api/evm_json_rpc.rs`,
+  `horizon.rs`, `kaspa_rest.rs`, `solana_json_rpc.rs`, `tron_http.rs`): EVM
+  `base_fee_wei`, `Erc20Balance` (an ERC-20 read answers raw units and
+  decimals), the receipt's hash and status strings, Stellar `xlm_display`, Kaspa
+  `block_daa_score`, Solana token `owner` and `symbol`, TRC-20 `contract` and
+  `holder`; also Decred's unused `VERSION_ONLY_WITNESS` and Zcash `review`'s
+  unused network argument.
+- Docs: `AGENTS.md` (Rule 0 "Silence" removed, `tests/cli-acceptance.sh`);
+  `README.md` (docs list, tests); `ARCHITECTURE.md` module table and tests
+  paragraph; `OPEN-ITEMS.md`; `scripts/README.md`; `tests/README.md` (new).
+- Total: 28 .rs files changed, +38 −114 lines; data and config files: `tests/`
+  (73), `core/tests/` (11), `Makefile`, `tools/litecoin-mweb-fixture/` (1), `tools/zcash-fixture/` (1);
+  dependencies unchanged; `#[test]` functions unchanged at 1494.
+
 ## Beta 225: Break dashboard rows down by wallet
 
 - **A dashboard row breaks its asset down by wallet**

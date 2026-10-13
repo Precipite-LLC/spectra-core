@@ -28,7 +28,7 @@ The following gaps were identified in the 2026-10-04 code review. An absent
 feature is not a supported capability; add its registry capability only when
 core owns the complete operation and the CLI can prove it. Protocol and
 funds/key changes require independent vectors, CLI acceptance, the relevant
-refusal paths and `make verify`, with behaviour changes recorded separately.
+refusal paths and `make verify`.
 
 ### Asset and privacy protocols
 

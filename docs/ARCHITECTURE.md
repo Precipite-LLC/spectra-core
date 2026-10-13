@@ -15,9 +15,11 @@ authoritative copy, and the CLI can drive every domain operation.
 | `core/` | Domain logic, persistence, network, crypto and UniFFI exports |
 | `ffi/` | Binding crate; re-exports core |
 | `cli/` | Argument parsing, terminal output and password prompting |
+| `scripts/` | Source-check and runtime-data tools |
+| `tests/` | CLI acceptance suites, helpers and independent SDK test-data generators |
 | `tools/uniffi-bindgen/` | Binding generation binary |
-| `tools/zcash-fixture/` | Loopback lightwalletd over a synthetic Zcash chain, for `scripts/cli-zcash-shielded.py` |
-| `tools/litecoin-mweb-fixture/` | Loopback Litecoin node and Esplora indexer over a synthetic MWEB chain, for `scripts/cli-litecoin-mweb.py`; shares no code with core |
+| `tools/zcash-fixture/` | Loopback lightwalletd over a synthetic Zcash chain, for `tests/cli-zcash-shielded.py` |
+| `tools/litecoin-mweb-fixture/` | Loopback Litecoin node and Esplora indexer over a synthetic MWEB chain, for `tests/cli-litecoin-mweb.py`; shares no code with core |
 
 Core stays one crate. A crate per domain would add Cargo overhead without an
 external consumer that needs the isolation. There are no published library APIs
@@ -193,7 +195,10 @@ access without widening production visibility. Where a domain's tests need only
 crate-visible items, `tests/mod.rs` owns them as one module instead, as in
 `store/tests/` and `wallet_db/tests/`. Crate-root tests use `src/tests/`.
 Integration tests that need their own process sit in `core/tests/`, with shared
-test data in `core/tests/fixtures/`.
+test data in `core/tests/fixtures/`. CLI acceptance suites, their shared helpers
+and independent SDK generators for that data live in the repository's top-level
+`tests/`; their instructions are in
+[`tests/README.md`](../tests/README.md).
 
 Each layer reports failures in its own `thiserror` enum, named in its
 `error.rs`: `api::error::ApiError` (transport, status, decode, rejected, no

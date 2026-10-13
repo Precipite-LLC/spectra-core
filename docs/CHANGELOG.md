@@ -1,5 +1,35 @@
 # Changelog
 
+## Beta 225: Break dashboard rows down by wallet
+
+- **A dashboard row breaks its asset down by wallet**
+  (`store::wallet_domain::DashboardAssetWallet`, `DashboardAssetGroup.wallets`;
+  `service/state.rs`)
+  - One entry per wallet holding the asset: its amount summed across networks
+    and its value (`None` when any of it is unpriced), largest value first, ties
+    in wallet-list order; a wallet excluded from the portfolio or a hidden
+    holding is left out.
+  - `WalletDerivedState.included_portfolio_holdings` is `Vec<PortfolioHolding>`,
+    each with its `wallet_id`.
+- **A pinned asset held nowhere has no dashboard row** (`service/state.rs`;
+  `pinned_prototype` removed): pinning orders held rows (before: a zero row
+  named from the catalog whenever an included wallet on one of its networks had
+  read balances).
+- **Price refresh asks for held assets and price alerts only**
+  (`service/network_prices.rs`; `spectra price --refresh` help): a pin held
+  nowhere is not quoted.
+- **The asset wiki no longer lists where a coin lives** (`core/src/wiki.rs`;
+  `AssetWikiEntry.lives_on` and `AssetWikiPlace` removed): Known Tokens shows a
+  token's deployments.
+- Tests: 1 new, 2 removed
+  - Wallet breakdown 1: wrong sums or order, or an excluded wallet listed.
+  - Removed: the zero pinned row's and `lives_on`'s tests, with what they
+    tested.
+- Docs: `AGENTS.md` Git rule shortened to "Do not git commit or push unless I
+  said so."
+- Total: 7 .rs files changed, +181 −298 lines; data and config files: none;
+  dependencies unchanged; `#[test]` functions 1495 → 1494.
+
 ## Beta 224: Move CLI acceptance rule checks into core tests
 
 - **CLI acceptance keeps only what the binary shows; the rules it checked are

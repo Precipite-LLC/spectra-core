@@ -1,5 +1,60 @@
 # Changelog
 
+## Beta 228: Unify send previews across chains
+
+- **One `SendPreview` record for every chain** (`send/preview_types.rs`
+  `SendPreview`, `SendFeeTerms`, `EvmFeeTerms`; `send/preview_decode.rs`
+  deleted)
+  - The fourteen per-chain preview records and the `send::flow::SendPreview`
+    enum become one record: fee, spendable balance, maximum, fee-rate
+    description, transaction bytes and `terms` (`Flat`, `Evm`, `Utxo`); balance
+    and maximum are always given.
+  - Each chain's preview is built as that record (before: as JSON decoded by
+    `preview_decode`); the EVM quote comes from the prepared transaction
+    (`evm_send_preview`), and `Chain::simple_preview_chain` is
+    `has_shared_send_preview`.
+  - `OwnedSendPreview` carries the `preview`, its fee cut to the gas asset's
+    precision and its balance and maximum to the sent asset's; a quote that is
+    not an exact amount is refused (before: `network_fee` and
+    `SendPreviewDetails`).
+  - Amount shortcuts come from the quote's maximum with no fallback to the
+    portfolio balance (`amount_input::send_amount_shortcut`; before:
+    `flow::quoted_send_amount`, and a preview without a maximum fell back to
+    `amount - fee`).
+- **A rebroadcast reads only the submission core saved**
+  (`service/send_records.rs`; `send/payload.rs` `SUBMISSION_FORMAT`): a record
+  whose payload format is not `core.submission_json` is refused with
+  "Rebroadcast is not supported for this transaction format" (before:
+  `evm.raw_hex`, `evm.rust_json` and per-chain formats were decoded);
+  `RebroadcastDispatch`, `PreparedBroadcastPayload`,
+  `rebroadcast_prepare_payload` and the send result's `protocol_result_json` and
+  `payload_format` are removed.
+- **History entries have one type** (`fetch/history.rs` `NormalizedHistoryItem`
+  replaces `ChainHistoryEntry` and the duplicate in `history_decode.rs`).
+- **One `PasswordArgs` for every CLI command that opens a sealed wallet**
+  (`cli/src/ctx.rs`; `cmd/multisig.rs`, `staking.rs`, `tx.rs`, `wallet.rs`)
+  - The file, else `--password-env` (default `SPECTRA_PASSWORD`) when set, else
+    the prompt; a wallet with no password is never asked for one. Staking now
+    reads `SPECTRA_PASSWORD` by default (before: no default).
+  - A variable that is not UTF-8 is a usage error, and the prompt's message
+    names the variable.
+- **`--json` prints its error object only when the command printed nothing**
+  (`cli/src/out.rs` `emitted`; `CliError::reported` and `already_emitted`
+  removed).
+- **Two per-request loopback checks are removed** (`api/http.rs`,
+  `icp_replica.rs`): the client's proxy refuses a non-loopback target under
+  the guard.
+- Tests: 2 new, 24 removed
+  - CLI definitions 1: a subcommand's arguments inconsistent while it is never
+    parsed (clap's `debug_assert`).
+  - EVM quote 1: a zero gas limit or an unrepresentable nonce quoted.
+  - Removed: the per-chain preview decoders and their fallbacks, the rebroadcast
+    dispatch and payload preparation, `quoted_send_amount` and the EVM JSON
+    preview's tests, with the code.
+- Total: 61 .rs files changed (1 deleted), +982 −2651 lines; data and config
+  files: `tests/cli-icp-staking.py`; dependencies unchanged; `#[test]`
+  functions 1494 → 1472.
+
 ## Beta 226: Move CLI acceptance suites into tests directory
 
 - **CLI acceptance suites and SDK generators move from `scripts/` to `tests/`**

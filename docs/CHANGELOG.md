@@ -1,5 +1,48 @@
 # Changelog
 
+## Beta 229: Derive send reservations from the signed transaction
+
+- **A signed transaction's reservations are derived from its own content, one
+  spelling per resource** (new `send/reservation.rs` `Reservation`;
+  `StoredSend::reservations`; `wallet_db/sends.rs`)
+  - Outpoints, account sequences, NEAR access-key nonces, Monero key images, ICP
+    transfers and neurons, Solana accounts, Sui object versions and MWEB
+    outputs; a txid is lowercase and a sender normalized, so one outpoint
+    written in either case is reserved once and a second artifact consuming it
+    is refused when stored.
+  - `api::utxo::Txid` (32 bytes, parsed in either case, written lowercase) and
+    `UtxoInput` replace the `(String, u32, u64, Vec<u8>)` tuple.
+- **A broadcast needs the node to name the transaction it accepted**
+  (`service/send_broadcast.rs`; `send/payload.rs` `SignedPayload`)
+  - An answer naming no transaction is refused (before: the id was checked only
+    when given); the PSBT and Safe suites' loopback nodes now answer the real
+    txid and hash.
+  - A signed payload is typed by form (hex, base64, document, Sui bytes and
+    signature, ICP ingress calls), and one in a form the endpoint's API does not
+    take is refused before it is sent.
+- **Fetched history is typed** (`fetch/history.rs`, `history_decode.rs`,
+  `transactions.rs`; `FetchedTransactionRecord` removed)
+  - Kind and status are `TransactionKind` and `TransactionStatus`; an EVM row
+    with no known status is refused (before: an unknown status was read by kind,
+    a receive as pending and a send as confirmed).
+  - A transfer whose amount cannot be read is no row (before: a row of 0);
+    merging works on `TransactionRecord`, and status trackers carry typed
+    statuses (`store/mod.rs`).
+- Tests: 7 new, 6 removed
+  - Reservations 2: one outpoint in two cases reserved twice, an account
+    sequence keyed on an unnormalized sender.
+  - Broadcast 2: a node answer naming no transaction taken as accepted, a
+    payload in the wrong form sent.
+  - Txid 1: a malformed txid read as some other outpoint.
+  - History 2: an EVM row without a known status read as pending, an unreadable
+    amount stored as 0.
+  - Removed: the wire record's round-trip and status tests with the record,
+    `a_bad_txid_is_refused` and the JSON field extractor's test.
+- Docs: `ARCHITECTURE.md` persistent send stages (reservations).
+- Total: 101 .rs files changed (2 new), +2012 −2143 lines; data and config
+  files: `tests/` (8); dependencies unchanged; `#[test]` functions 1472 →
+  1473.
+
 ## Beta 228: Unify send previews across chains
 
 - **One `SendPreview` record for every chain** (`send/preview_types.rs`

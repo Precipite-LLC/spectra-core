@@ -1,5 +1,22 @@
 # Changelog
 
+## Beta 233: Move network identity checks into api
+
+- **Network identity checks live in `api/`** (new `api/network.rs`
+  `verify_network`; `service/endpoint_health.rs` moved to `api/health.rs`;
+  `send_stage_protocols.rs`, `pending_status.rs`, `multisig_aptos.rs`,
+  `diagnostics/self_tests.rs`)
+  - Each client's own `verify_network` proves an endpoint is its network before
+    core signs or submits through it; `verify_network` answers `false` where
+    core cannot ask, and the send stages accept such an endpoint only from the
+    catalog.
+  - The raw RPC calls in `service/` (`isBlockhashValid`,
+    `eth_getTransactionCount`, `eth_chainId`) are client methods.
+- Docs: `ARCHITECTURE.md` (`api/network.rs`, `api/health.rs`); `OPEN-ITEMS.md`
+  ("Network identity checks are rewritten per call site" removed).
+- Total: 13 .rs files changed (1 new), +307 −205 lines; data and config files:
+  none; dependencies unchanged; `#[test]` functions unchanged at 1473.
+
 ## Beta 232: Return one typed entry from history adapters
 
 - **Every history adapter returns one `api::history_page::HistoryEntry`; nothing

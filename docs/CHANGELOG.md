@@ -1,5 +1,30 @@
 # Changelog
 
+## Beta 232: Return one typed entry from history adapters
+
+- **Every history adapter returns one `api::history_page::HistoryEntry`; nothing
+  is serialized to be read back by field name** (new `api/history_page.rs`;
+  `service/network_history.rs`; `fetch/history.rs` with `HistoryShape` and
+  `RawHistoryPage` deleted)
+  - Each adapter keeps its own units, timestamp scale and transfer direction;
+    `network_history` gives each entry its asset identity as a
+    `NormalizedHistoryItem`.
+  - `fetch/` is gone as a layer: `refresh_engine`, `refresh_policy`,
+    `history_store`, `history_decode` and `bitcoin_history` are in `service/`,
+    the merge rules are `store/transaction_merge.rs`, and `price.rs` is in
+    `api/`.
+  - `diagnostics::aggregate` (`diagnostics_history_summary`) and
+    `service::helpers::json_response` are removed.
+- Tests: 2 new, 3 removed
+  - History items 2: a local Monero transfer normalized differently from an
+    adapter's row, an undated transaction given a time.
+  - Removed: the JSON re-parse's and the history summary's tests, with the code.
+- Docs: `AGENTS.md` (`api`'s callers); `ARCHITECTURE.md` (module paths, history
+  adapters, `price`); `OPEN-ITEMS.md` ("History round-trips through a JSON
+  string" removed).
+- Total: 56 .rs files changed (1 new, 3 deleted), +1068 −1091 lines; data and
+  config files: none; dependencies unchanged; `#[test]` functions 1474 → 1473.
+
 ## Beta 231: Regroup core modules by domain; remove ffi crate
 
 - **Core's modules regrouped by domain** (moves only; see `ARCHITECTURE.md`

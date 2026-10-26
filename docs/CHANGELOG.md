@@ -1,5 +1,26 @@
 # Changelog
 
+## Beta 235: Type token standards in the registry
+
+- **A token standard is `registry::TokenStandard`, and a network's own coin has
+  none** (`registry/tokens.rs`; `catalog/tokens.rs`; `store/wallet_domain.rs`;
+  see `ARCHITECTURE.md`)
+  - Fourteen standards, spelled by name (`"ERC-20"`) in the catalogs and the
+    store; a holding's `token_standard` is `None` for the coin (before: the
+    string `"Native"`).
+  - `tokens.toml` and `testnet-tokens.toml` drop every `kind` line
+    (`"native"`, `"token"`): a deployment with a `standard` and `contract` is
+    a token; `catalog::tokens::TokenKind` is removed.
+  - `catalog::tokens::deployment_id` is the one place a deployment id is spelled
+    (`ethereum:native`, `ethereum:erc-20:0x…`).
+  - `TokenStandard::fixed_decimals` replaces `fixed_token_decimals`;
+    `token_standard_name` names a standard for a front end.
+- Docs: `ARCHITECTURE.md` token standards; `OPEN-ITEMS.md` ("Token standards are
+  strings" removed).
+- Total: 44 .rs files changed, +687 −526 lines; data and config files:
+  `core/data/testnet-tokens.toml`, `core/data/tokens.toml`, `tests/cli-send.py`;
+  dependencies unchanged; `#[test]` functions unchanged at 1473.
+
 ## Beta 234: Split send staging into per-protocol modules
 
 - **`send_stage_protocols.rs` dispatches each account protocol to its own

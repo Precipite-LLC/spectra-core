@@ -1,5 +1,17 @@
 # Changelog
 
+## Beta 234: Split send staging into per-protocol modules
+
+- **`send_stage_protocols.rs` dispatches each account protocol to its own
+  module** (new `service/send_stage_aptos.rs`, `cardano`, `evm`, `icp`,
+  `solana`, `stellar`, `substrate`, `sui`, `ton`, `tron`, `xrp`; NEAR's in
+  `send_near.rs`): preparation, revalidation, signing and expiry per protocol;
+  behaviour unchanged.
+- Docs: `ARCHITECTURE.md` persistent send stages; `OPEN-ITEMS.md` ("four chain
+  ladders" removed).
+- Total: 14 .rs files changed (11 new), +2323 −1636 lines; data and config
+  files: none; dependencies unchanged; `#[test]` functions unchanged at 1473.
+
 ## Beta 233: Move network identity checks into api
 
 - **Network identity checks live in `api/`** (new `api/network.rs`

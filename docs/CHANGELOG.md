@@ -1,5 +1,49 @@
 # Changelog
 
+## Beta 231: Regroup core modules by domain; remove ffi crate
+
+- **Core's modules regrouped by domain** (moves only; see `ARCHITECTURE.md`
+  "Core module boundaries")
+  - `registry.rs` is `registry/` (`mod`, `keys`, `address`, `endpoints`,
+    `tokens`, `send`, `staking`, `utxo`, `networks`, `evm`, tests in
+    `registry/tests/`); the catalogs are `catalog/` (`chains`, `tokens`,
+    `endpoints`, `explorers`, `donations`, `wiki`, `restore_heights`).
+  - `amount/` holds `decimal`, `input` (from `send/amount_input.rs`) and
+    `presentation` (from `formatting.rs`); `secrets/` holds `store`, `backends`,
+    `device_key`, `kdf`, `password_verifier`, `seed_envelope` and `wallet` (from
+    `store/wallet_secrets.rs`); `endpoint_api.rs` is `api/endpoint.rs`, `tor.rs`
+    is `api/tor.rs`, `worker.rs` is `service/worker.rs`; `error.rs` holds
+    `SpectraBridgeError` and `LocalizableMessage` (from `lib.rs`).
+- **The `ffi` crate is removed; core itself is the app's static library**
+  (`ffi/` deleted; workspace `Cargo.toml`).
+- **A test network names its mainnet in `chains.toml`** (`mainnet = "bitcoin"`;
+  every `family` and `environment` line removed; `catalog/chains.rs`): a mainnet
+  writes nothing, and `list_all_chains` gives one `ChainEntry` per network
+  carrying the `Chain` itself.
+- **EVM membership is having an EIP-155 id** (`Chain::evm_chain_id`;
+  `registry/evm.rs`).
+- **Address validation takes the `Chain`**
+  (`validation::address::validate_address(chain, value)`;
+  `AddressValidationRequest` and its kind strings removed).
+- **`execute_send` is no longer exported, and `spectra send broadcast` is
+  removed** (`service/send_execution.rs`; `cli/src/cmd/tx.rs`): front ends send
+  through the owned flow (`send owned-broadcast`) or the separate stages; `send
+  owned-broadcast` without `--yes` exits 2, a usage error (before: 3, rejected).
+- **A technical-debt list from the 2026-10-26 code audit** (`docs/OPEN-ITEMS.md`
+  "Technical debt": core, CLI and tests).
+- Tests: 1 new, 4 removed
+  - Chain catalog 1: a test network naming another test network as its mainnet.
+  - Removed: the address-validation-kind and hand-kept EVM list checks, and
+    `either_route_asks_the_same_thing` (`execute_send`'s sign-only route); the
+    registry's other tests moved to `registry/tests/mod.rs`.
+- Docs: `README.md` (two front ends); `ARCHITECTURE.md` module table, chain
+  rules, module boundaries, `api`, send stages; `FFI-BOUNDARY.md`;
+  `OPEN-ITEMS.md` "Technical debt" (new).
+- Total: 284 .rs files changed (15 new, 2 deleted), +4775 −5560 lines; data and
+  config files: `scripts/` (1), `tests/` (2), `Cargo.lock`, `Cargo.toml`,
+  `core/data/` (1), `ffi/` (1); dependencies: removed spectra_core
+  (`ffi/Cargo.toml`, with the crate); `#[test]` functions 1477 → 1474.
+
 ## Beta 230: Derive ICP keys by BIP-32; refuse dust outputs
 
 - **Internet Computer keys are the BIP-32 secp256k1 key at

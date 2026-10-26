@@ -50,7 +50,7 @@ def strip_noise(text, keyword):
     text = re.sub(r'(?m)^\s*(?:pub )?use .*$', '', text)
     return re.sub(r'\b' + keyword + r'\s+\w+', keyword + ' __declaration__', text)
 
-sources = sorted(p for d in ('core/src', 'ffi/src', 'cli/src')
+sources = sorted(p for d in ('core/src', 'cli/src')
                  for p in pathlib.Path(d).rglob('*.rs'))
 declared_tests = test_modules(sources)
 
@@ -75,7 +75,7 @@ rust_words = set(re.findall(r'\w+', '\n'.join(production)))
 
 
 # UniFFI calls these itself; no Rust source names them.
-ALLOWED = {'new', 'uniffi_reexport_hack'}
+ALLOWED = {'new'}
 
 dead = [(name, where) for name, where in definitions
         if name not in ALLOWED

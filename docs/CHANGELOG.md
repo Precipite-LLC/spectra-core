@@ -1,5 +1,31 @@
 # Changelog
 
+## Beta 237: Move multisig read models into api
+
+- **The multisig read models live in `api/`** (`api/evm_safe.rs` `SafeState`,
+  `api/tron_http.rs` `TronPermissions`, `api/xrpl_json_rpc.rs` `XrpSignerList`,
+  `api/horizon.rs` `StellarSigners`; Solana's `TOKEN_PROGRAMS` in
+  `api/solana_json_rpc.rs`): `send` builds against them and `api` no longer
+  depends on `send`; behaviour unchanged.
+- **CLI acceptance starts every loopback suite at once**
+  (`tests/cli-acceptance.sh`): each owns its data directory and nodes, and its
+  output and exit status are reported in order after the binary checks (before:
+  one after another).
+- **Debug builds keep line tables only** (`Cargo.toml` `[profile.dev] debug =
+  "line-tables-only"`; before: full debug info, which its comment says doubled
+  core's compile time and grew the iOS static library to 1.8 GB).
+- **The record-field scan emits MIR through a workspace wrapper in a profile of
+  its own** (new `scripts/emit-mir.sh`; `scripts/unwritten-record-fields.sh`;
+  `Cargo.toml` `[profile.mir-scan]`): emitting MIR no longer invalidates the dev
+  build.
+- Docs: `ARCHITECTURE.md` (`api` defines the read models it returns);
+  `scripts/README.md` `emit-mir.sh`; `OPEN-ITEMS.md` ("`api` depends on `send`"
+  removed); `tests/README.md` `cli-acceptance.sh` row.
+- Total: 16 .rs files changed, +346 −345 lines; data and config files:
+  `Cargo.toml`, `scripts/emit-mir.sh`, `scripts/unwritten-record-fields.sh`,
+  `tests/cli-acceptance.sh`; dependencies unchanged; `#[test]` functions
+  unchanged at 1473.
+
 ## Beta 236: Consolidate decimals, staking and wallet-action dispatch
 
 - **One reader of a token's decimals** (`service/network_tokens.rs`

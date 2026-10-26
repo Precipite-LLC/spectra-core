@@ -1,5 +1,46 @@
 # Changelog
 
+## Beta 230: Derive ICP keys by BIP-32; refuse dust outputs
+
+- **Internet Computer keys are the BIP-32 secp256k1 key at
+  `m/44'/223'/{account}'/0/0`, as quill, dfx and DFINITY's agent libraries
+  derive them** (`derivation/icp.rs`, `private_key.rs`, `import.rs`;
+  `registry.rs` key scheme; `send/keys.rs` new `Secp256k1Key`;
+  `send/icp_stages.rs`, `icp_staking.rs`)
+  - The principal is the self-authenticating one of the key's DER encoding with
+    the uncompressed point, and every ingress is signed with ECDSA over SHA-256
+    with a low S (before: an Ed25519 SLIP-10 key at
+    `m/44'/223'/{account}'/0'/0'`). Every phrase's ICP address changes.
+  - An imported ICP private key or public key is read as secp256k1; the
+    reference data is regenerated with `@dfinity/identity-secp256k1` 3.4.3
+    (`derivation-profiles.json`, `icp-staking-vectors.json`).
+- **A UTXO recipient amount below the network's dust threshold is refused, and
+  Dogecoin's threshold is 0.01 DOGE** (`service/send_stage_utxo.rs`;
+  `registry.rs`): change below it joins the fee; Dogecoin's rises from 546 to
+  1,000,000 units, Dogecoin Core's `DEFAULT_DUST_LIMIT`.
+- **A Kaspa spend keeps within KIP-9's storage mass limit of 100,000**
+  (`send/kaspa.rs` `storage_mass`, `MAXIMUM_STANDARD_MASS`): selection takes
+  more coins while its change is too small to stand, and a send no selection
+  fits is refused.
+- **Wiki and staking copy corrected** (`core/data/chain-wiki.toml`,
+  `crypto-wiki.toml`, `staking.toml`): Polkadot's derivation, Zcash's shielded
+  support, Sei as EVM-only after SIP-3, OKX's L2 as an OP Stack rollup,
+  Bittensor's consensus; DOT capped at 2.1 billion, ETC near 210.7 million, CRO
+  at 100 billion; Aptos unbonding about 14 days (before: 30), NEAR about 1–1.5
+  days (before: 52 hours).
+- Tests: 4 new
+  - UTXO dust 2: an amount the network would not relay built, on account
+    networks and multisig accounts; Dogecoin change under 0.01 DOGE kept as an
+    output.
+  - Kaspa storage mass 2: a mass that disagrees with rusty-kaspa's values, a
+    selection past the standard limit signed.
+- Docs: `CHAIN-SUPPORT.md` derivation paths (the Internet Computer) and fees
+  (dust thresholds, Kaspa storage mass); `tests/README.md` ICP staking generator
+  row.
+- Total: 17 .rs files changed, +372 −110 lines; data and config files:
+  `core/data/` (3), `core/tests/` (2), `tests/` (2); dependencies unchanged;
+  `#[test]` functions 1473 → 1477.
+
 ## Beta 229: Derive send reservations from the signed transaction
 
 - **A signed transaction's reservations are derived from its own content, one

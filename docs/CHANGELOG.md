@@ -1,5 +1,32 @@
 # Changelog
 
+## Beta 236: Consolidate decimals, staking and wallet-action dispatch
+
+- **One reader of a token's decimals** (`service/network_tokens.rs`
+  `token_decimals`; `send_execution::token_contract_decimals` removed): a send
+  asks it `MetadataRead::Fresh`, while a balance read may reuse TRC-20 metadata
+  other balance reads cached.
+- **A UTXO status recheck reads and writes through the pending-status poll**
+  (`service/transaction_recheck.rs`, `pending_status.rs`): a pending answer
+  resumes polling (before: its own copy of the read and write, with its own
+  confirmation handling).
+- **`wallet_actions::offers` is the one gate for what a wallet does**
+  (`service/wallet_actions.rs` `WalletAction::ALL`, `action_wallet`): each
+  account operation behind the page fetches its wallet through `action_wallet`,
+  which asks again (before: four `*_owner` helpers and `near_account`, each
+  checking the network itself).
+- **Staking dispatches once on `registry::StakingModel`**
+  (`registry/staking.rs`; `service/staking.rs`; `staking/service.rs` and its
+  `StakingService` deleted): delegation (Solana, Sui, Aptos, NEAR), nomination
+  pools (Polkadot) or neurons (ICP); `staking::fetch_validators` reads each
+  network's validator directory.
+- **`MultisigScheme::of` reads the registry's `multisig_policy_format`**
+  (`service/multisig.rs`; before: a chain list of its own).
+- Docs: `ARCHITECTURE.md` (token decimals, `offers`, staking); `OPEN-ITEMS.md`
+  ("One fact, two readers" removed).
+- Total: 31 .rs files changed (1 deleted), +686 −948 lines; data and config
+  files: none; dependencies unchanged; `#[test]` functions unchanged at 1473.
+
 ## Beta 235: Type token standards in the registry
 
 - **A token standard is `registry::TokenStandard`, and a network's own coin has

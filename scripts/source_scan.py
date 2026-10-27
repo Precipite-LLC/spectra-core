@@ -1,8 +1,32 @@
-"""Shared source selection for the dead-code scans."""
+"""What the source scans share: which files they read, what in a file is a
+call, and how a scan reports.
 
+Each scan is a script beside this one, run from any directory by
+`python3 -B scripts/<scan>.py`. It prints its findings and a count, and exits
+non-zero when it found anything, so it can gate.
+"""
+
+import os
 import pathlib
 import re
 import subprocess
+import sys
+
+ROOT = pathlib.Path(__file__).resolve().parent.parent
+
+
+def run(scan):
+    """Run `scan` from the repository root and exit with its status."""
+    os.chdir(ROOT)
+    sys.exit(scan())
+
+
+def report(findings, summary):
+    """Print each finding, then the summary; the scan's exit status."""
+    for line in findings:
+        print(line)
+    print(f'\n  {summary}')
+    return 1 if findings else 0
 
 
 def hand_written(root, suffix):
@@ -12,6 +36,51 @@ def hand_written(root, suffix):
         check=True, capture_output=True, text=True).stdout.split('\0')
     return [pathlib.Path(p) for p in sorted(listed)
             if p.endswith(suffix) and pathlib.Path(p).exists()]
+
+
+EXPORTED_FN = re.compile(r'#\[uniffi::export[^\]]*\]\s*\npub(?:\([^)]*\))? (?:async )?fn (\w+)')
+EXPORTED_IMPL = re.compile(r'#\[uniffi::export[^\]]*\]\s*\nimpl ([^\{]*)\{')
+METHOD = re.compile(r'\n    pub(?:\([^)]*\))? (?:async )?fn (\w+)')
+
+
+def block_end(text, i):
+    """Index just past the `}` closing the block whose `{` is just before `i`."""
+    depth = 1
+    while depth and i < len(text):
+        depth += (text[i] == '{') - (text[i] == '}')
+        i += 1
+    return i
+
+
+def exports(root='core/src'):
+    """(name, file under `root`, is a method) for every UniFFI export.
+
+    Exporting an `impl` block exports every method in it.
+    """
+    found = []
+    for path in hand_written(root, '.rs'):
+        text, where = path.read_text(), str(path.relative_to(root))
+        found.extend((name, where, False) for name in EXPORTED_FN.findall(text))
+        for impl in EXPORTED_IMPL.finditer(text):
+            body = text[impl.end():block_end(text, impl.end())]
+            found.extend((name, where, True) for name in METHOD.findall(body))
+    return found
+
+
+def strip_comments(text):
+    """Block comments and whole-line `//` comments."""
+    text = re.sub(r'/\*.*?\*/', '', text, flags=re.S)
+    return re.sub(r'(?m)^\s*//.*$', '', text)
+
+
+def calls_only(text, keyword):
+    """`text` with what only looks like a call removed.
+
+    Comments, `use` lines and the name a declaration introduces (after
+    `keyword`) are not evidence of a call.
+    """
+    text = re.sub(r'(?m)^\s*(?:pub )?use .*$', '', strip_comments(text))
+    return re.sub(r'\b' + keyword + r'\s+\w+', keyword + ' __declaration__', text)
 
 
 ATTRIBUTE = re.compile(r'\s*#\[(cfg\(test\)|test|tokio::test)')

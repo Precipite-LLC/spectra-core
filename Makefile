@@ -10,14 +10,14 @@ verify: lint test test-cli
 
 # Source scans: nothing public may go unused, and no FFI record field may go
 # unwritten.
-SOURCE_SCANS := scripts/uncalled-core-fns.sh scripts/unwritten-record-fields.sh
+SOURCE_SCANS := scripts/uncalled-core-fns.py scripts/unwritten-record-fields.py
 
 lint:
 	cargo fmt --all -- --check
 	cargo clippy --workspace --all-targets -- -D warnings
 	python3 -B scripts/test-source-scan.py
 	python3 -B scripts/test-record-writers.py
-	@set -e; for scan in $(SOURCE_SCANS); do echo "$$scan"; $$scan; done
+	@set -e; for scan in $(SOURCE_SCANS); do echo "$$scan"; python3 -B $$scan; done
 
 fmt:
 	cargo fmt --all
@@ -29,7 +29,7 @@ test:
 	cargo test --workspace
 
 test-cli:
-	tests/cli-acceptance.sh
+	python3 -B tests/acceptance
 
 clean:
 	cargo clean

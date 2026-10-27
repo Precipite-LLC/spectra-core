@@ -27,7 +27,7 @@ English `template` with a `%@` for each of its `args`. The template is the key a
 front end looks up in its string tables, so a sentence a person reads names its
 values as `args` (`SpectraBridgeError::refused`, `failed`,
 `DerivationError::refused`) rather than interpolating them with `format!`.
-The string tables are the app's: spectra-apple's `scripts/unused-strings.sh`
+The string tables are the app's: spectra-apple's `scripts/unused-strings.py`
 fails on a templated sentence its tables do not translate. Transport, parser and library text arrives with no args and reads
 as sent.
 
@@ -66,23 +66,23 @@ implementations need no Swift caller. A dead Swift wrapper does not prove that
 the export behind it is unused.
 
 An export's callers are in the front ends, so the scan for unreachable exports
-is spectra-apple's `scripts/unreachable-exports.sh`, which reads the app's Swift
+is spectra-apple's `scripts/unreachable-exports.py`, which reads the app's Swift
 and this repository's CLI. Cross-check generated bindings when macros are
 involved.
 
-`scripts/uncalled-core-fns.sh` checks the layer below. A `pub fn` that no
+`scripts/uncalled-core-fns.py` checks the layer below. A `pub fn` that no
 longer carries `#[uniffi::export]` is invisible to both gates rustc offers —
 `dead_code` treats it as API because the crate is a library, and the bindings
 never mentioned it — so it can lose its last caller and keep compiling.
 `derive_bitcoin_account_xpub_typed` did, for long enough that its doc comment
 still said it was exported.
 
-`scripts/unwritten-record-fields.sh` checks the fields of every
+`scripts/unwritten-record-fields.py` checks the fields of every
 `uniffi::Record`: one that production code never sets to anything but `None`,
 `0` or empty still crosses, renders and reads as data. rustc cannot see it on
 a `pub` struct and a name match cannot tell which struct `x.field` writes, so
 the scan reads the MIR rustc emits, where every place carries its type.
-`scripts/record_writers.py` says what counts as a write. Both scripts here run
+`scripts/record_writers.py` says what counts as a write. Both scans here run
 in `make lint`.
 
 An export used only by the app still needs its rule covered: test that rule in

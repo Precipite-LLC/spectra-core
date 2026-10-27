@@ -1,11 +1,16 @@
 #!/usr/bin/env python3
-"""Regression checks for production/test source selection used by the scans."""
+"""Regression checks for what the source scans share."""
 
+import contextlib
+import io
 from pathlib import Path
+import subprocess
 import tempfile
 import unittest
 
-from source_scan import production_text, test_modules
+from source_scan import calls_only, exports, production_text, report, strip_comments, test_modules
+
+REPOSITORY = Path(__file__).resolve().parent.parent
 
 
 class SourceSelectionTests(unittest.TestCase):
@@ -48,9 +53,8 @@ class SourceSelectionTests(unittest.TestCase):
                     self.assertEqual(declared, {parent.parent / 'fixture_file.rs'})
 
     def test_actual_substrate_tests_are_declared(self):
-        repository = Path(__file__).resolve().parent.parent
-        parent = repository / 'core/src/api/substrate_json_rpc.rs'
-        child = repository / 'core/src/api/substrate_json_rpc/tests.rs'
+        parent = REPOSITORY / 'core/src/api/substrate_json_rpc.rs'
+        child = REPOSITORY / 'core/src/api/substrate_json_rpc/tests.rs'
         declared = test_modules([parent])
         self.assertIn(child, declared)
         self.assertEqual(production_text(child, declared), '')
@@ -73,6 +77,67 @@ class SourceSelectionTests(unittest.TestCase):
     def test_runtime_diagnostic_self_tests_remain_production(self):
         path = self.write('diagnostics/self_tests.rs', 'pub fn run() { let copy = "runtime"; }\n')
         self.assertIn('runtime', production_text(path, set()))
+
+
+
+class ExportTests(unittest.TestCase):
+    def setUp(self):
+        self.temporary = tempfile.TemporaryDirectory(prefix='spectra-source-scan-')
+        self.addCleanup(self.temporary.cleanup)
+        self.root = Path(self.temporary.name)
+
+    def test_functions_and_every_method_of_an_exported_impl(self):
+        (self.root / 'lib.rs').write_text(
+            '#[uniffi::export]\npub fn free() {}\n'
+            '#[uniffi::export(async_runtime = "tokio")]\npub async fn later() {}\n'
+            'pub fn internal() {}\n'
+            '#[uniffi::export]\nimpl Service {\n    pub fn method(&self) {}\n'
+            '    pub async fn other(&self) {}\n}\n'
+            'impl Service {\n    pub fn helper(&self) {}\n}\n')
+        with contextlib.chdir(self.root):
+            subprocess.run(['git', 'init', '-q'], check=True)
+            found = exports('.')
+        self.assertEqual(sorted(found), [('free', 'lib.rs', False), ('later', 'lib.rs', False),
+                                         ('method', 'lib.rs', True), ('other', 'lib.rs', True)])
+
+    def test_core_exports_are_found(self):
+        with contextlib.chdir(REPOSITORY):
+            names = {name for name, _, _ in exports()}
+        self.assertIn('token_artwork_name', names)
+
+
+class CallTextTests(unittest.TestCase):
+    def test_comments_are_not_code(self):
+        text = 'a()\n  // b()\n/// c()\n/* d()\n e() */ f()\nlet x = 1 // g()\n'
+        stripped = strip_comments(text)
+        for gone in ('b()', 'c()', 'd()', 'e()'):
+            self.assertNotIn(gone, stripped)
+        # Only whole-line comments go: a trailing one stays.
+        for kept in ('a()', 'f()', 'g()'):
+            self.assertIn(kept, stripped)
+
+    def test_declarations_and_imports_are_not_calls(self):
+        rust = calls_only('use crate::wallet::load;\npub use x::y;\npub fn load() {}\n'
+                          'fn main() { load(); }\n', 'fn')
+        self.assertNotIn('wallet', rust)
+        self.assertNotIn('x::y', rust)
+        self.assertNotIn('fn load', rust)
+        self.assertNotIn('fn main', rust)
+        self.assertIn('load();', rust)
+
+
+class ReportTests(unittest.TestCase):
+    def report(self, findings):
+        output = io.StringIO()
+        with contextlib.redirect_stdout(output):
+            status = report(findings, f'{len(findings)} finding(s)')
+        return status, output.getvalue()
+
+    def test_findings_fail_the_scan(self):
+        self.assertEqual(self.report(['  a', '  b']), (1, '  a\n  b\n\n  2 finding(s)\n'))
+
+    def test_nothing_found_passes(self):
+        self.assertEqual(self.report([]), (0, '\n  0 finding(s)\n'))
 
 
 if __name__ == '__main__':

@@ -1,5 +1,46 @@
 # Changelog
 
+## Beta 239: End every CLI command in one report
+
+- **Every CLI command ends in one report, printed as text or as one `--json`
+  document** (`cli/src/out.rs` `Report`, `Done`, `fail`, `progress`; every
+  `cli/src/cmd/` module)
+  - A command's text and its JSON come from one `Serialize` value, and progress
+    goes to stderr (before: about fifteen commands printed nothing in text mode
+    and seven printed Rust `{:?}`).
+  - A command about one wallet takes it as its first argument, and `--wallet`
+    only narrows a command over many (before: positional, `--wallet` or `--from`
+    by command); `spectra balance <wallet>` is one.
+  - `cmd/wallet.rs` is split into `cmd/wallet/` (`account`, `change`, `create`,
+    `private`, `secrets`, `setup`, `show`) and `cmd/tx.rs` into `cmd/send/`
+    (`offline`, `owned`, `recipient`, `stages`) and `cmd/txs.rs`.
+- **CLI acceptance runs on one Python harness** (`tests/acceptance/`:
+  `__main__.py`, `harness.py` and one module per suite;
+  `tests/cli-acceptance.sh`, `cli-assertions.sh` and `test-cli-assertions.sh`
+  deleted)
+  - `make test-cli` is `python3 -B tests/acceptance`; the shell harness's binary
+    checks run in `__main__.py`, and the suites share one CLI runner, loopback
+    server and fixture loading.
+  - `cli-monero-regtest.py` is `tests/acceptance/monero_regtest.py`.
+- **The SDK vector generators live in `tests/vectors/` with one `package.json`**
+  (`tests/vectors/package.json`, `package-lock.json`; `.gitignore`
+  `tests/vectors/node_modules/`): fixture provenance and core test comments name
+  the new paths.
+- **The source scans are Python scripts on `scripts/source_scan.py`**
+  (`scripts/uncalled-core-fns.py`, `unwritten-record-fields.py` replace their
+  `.sh` heredocs): the `Makefile` runs each as `python3 -B scripts/<scan>.py`.
+- Docs: `AGENTS.md` and `README.md` `test-cli`; `ARCHITECTURE.md` module table,
+  the CLI report paragraph and test locations; `FFI-BOUNDARY.md` scan names;
+  `OPEN-ITEMS.md` ("CLI and tests" items removed); `scripts/README.md`;
+  `tests/README.md`.
+- Total: 51 .rs files changed (14 new, 2 deleted), +8047 −5629 lines; data and
+  config files: `tests/vectors/` (46), `tests/acceptance/` (28), `core/tests/`
+  (23), `tests/` (22), `scripts/` (8), `.gitignore`,
+  `Cargo.lock`, `Cargo.toml`, `Makefile`, `cli/` (1),
+  `tools/litecoin-mweb-fixture/` (1), `tools/zcash-fixture/` (1);
+  dependencies: added serde 1 (`cli/Cargo.toml`); `#[test]` functions
+  unchanged at 1471.
+
 ## Beta 238: Keep one implementation per primitive
 
 - **One implementation per primitive** (new `derivation/bip32.rs` and

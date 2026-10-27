@@ -62,7 +62,7 @@ make verify
 
 That is `make lint test test-cli` — `cargo fmt --check`,
 `cargo clippy -- -D warnings` and the unused-code source scans, then `cargo test --workspace` and
-`tests/cli-acceptance.sh`. Run a single one by name when iterating. Report which checks actually ran.
+`python3 -B tests/acceptance`. Run a single one by name when iterating. Report which checks actually ran.
 
 The workspace is clippy-clean at `-D warnings` and rustfmt-clean; `make fmt`
 applies the formatting. Both are gates, so a new warning fails the build rather

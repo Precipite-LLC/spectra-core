@@ -17,18 +17,6 @@ Delete an item once it is done.
   offline CLI fixtures. Keep live probes read-only; any resulting behaviour
   changes need `make verify`.
 
-## Technical debt
-
-Found by the 2026-10-26 code audit and not yet paid down. Each item names
-where the duplication or misplaced rule lives; fix the cause, not the
-symptom, and delete the item with the change.
-
-### Apps
-
-- [ ] **Decisions made in the app.** The next send stage, staking
-  repair/broadcast availability, the 10% provisional-quote amount, whether a
-  fee is an upper bound, and review warnings are core's to answer.
-
 ## Supported chain scope
 
 [CHAIN-SUPPORT.md](CHAIN-SUPPORT.md) defines supported protocols, import formats,

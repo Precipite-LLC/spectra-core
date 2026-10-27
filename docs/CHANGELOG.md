@@ -1,5 +1,47 @@
 # Changelog
 
+## Beta 240: Unify staged-transaction review warnings and fee
+
+- **A staged transaction's review is one ordered list of `ReviewWarning`s and
+  one `NetworkFee`** (`send/stages.rs`; `service/send_stages.rs`; see
+  `ARCHITECTURE.md`)
+  - `ReviewWarning` is a risky-send reason, an EVM recipient or contract
+    finding, a self-send, an asset's transfer fee, the coin a token send
+    carries, a recipient registration deposit or a transfer hook (before:
+    `warnings`, `recipient_warnings` and `requires_self_send_confirmation`).
+  - `NetworkFee` is an exact amount, its display value and a `FeeBound`: the
+    quote's estimate, exactly what is paid, or the most it can cost (before:
+    `network_fee` and `network_fee_value`; staking's `fee_is_upper_bound`).
+  - A wallet operation's fee is read from and validated against its prepared
+    payload; the operations' own fee fields are removed (`service/wallet_*.rs`).
+- **`send_progress` says what may be done next with a staged transaction**
+  (`SendProgress`, `SendNextStep`): sign, broadcast, rebroadcast or done, and
+  whether a rebroadcast, a staking repair or a status recheck applies, from the
+  artifact and its history record read together (before: the app derived the
+  step; staking's `repair_allowed` is removed).
+- **An empty amount is quoted for a tenth of the holding**
+  (`service/owned_send.rs`): the quote's `amount` says what it priced (before:
+  the app picked the 10%).
+- **Solana, Sui and Aptos share one `short_id` for an unnamed validator or
+  pool** (`staking/mod.rs`): eight characters of the id after any `0x` (before:
+  a copy per network, Sui's and Aptos's cutting at ten characters whatever the
+  id began with).
+- Tests: 9 new
+  - Send progress 6: a stage with more than one next step, a history record
+    speaking for an unsubmitted rebuild or another artifact, a rebroadcast
+    without a submission or its record's consent, a repair offered for anything
+    but an interrupted ICP stake, a recheck offered for a settled staking
+    submission.
+  - Review 1: an asset's transfer terms missing from the warnings.
+  - Provisional quote 1: an empty amount quoted for anything but a tenth.
+  - Validator names 1: an id cut at the wrong length.
+- Docs: `ARCHITECTURE.md` (provisional quote, review list and fee,
+  `send_progress`); `OPEN-ITEMS.md` ("Technical debt" removed).
+- Total: 37 .rs files changed (1 new), +1008 −455 lines; data and config
+  files: `tests/acceptance/litecoin_mweb.py`, `tests/acceptance/staking.py`,
+  `tests/acceptance/zcash_shielded.py`; dependencies unchanged; `#[test]`
+  functions 1471 → 1480.
+
 ## Beta 239: End every CLI command in one report
 
 - **Every CLI command ends in one report, printed as text or as one `--json`

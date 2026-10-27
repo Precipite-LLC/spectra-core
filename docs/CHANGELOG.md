@@ -1,5 +1,56 @@
 # Changelog
 
+## Beta 238: Keep one implementation per primitive
+
+- **One implementation per primitive** (new `derivation/bip32.rs` and
+  `send/leb128.rs`; `derivation::primitives::blake2b`; rust-bitcoin's `VarInt`;
+  `api::evm_json_rpc::abi_u128`; see `ARCHITECTURE.md`)
+  - `derivation/bip32.rs` reads every derivation path and holds the secp256k1
+    extended keys on rust-bitcoin's, replacing the BIP-32 code in
+    `derivation/bitcoin.rs` and `primitives.rs`: `'`, `h` and `H` are one
+    hardened step, `m/` is optional, and an index at or past 2^31 is refused
+    rather than wrapped.
+  - The `blake2` crate is dropped; LEB128 numbers, CompactSize and uint256 ABI
+    words each have one writer or reader, the last `abi_u128` for EVM's words
+    and Tron's alike.
+- **A history row is its `TransactionRecord`** (`wallet_db/history.rs`;
+  `HistoryRecord` removed): the indexed columns (lowercased id, wallet and hash,
+  network, sort key) are derived from the record when it is written.
+- **A send keeps its signed transaction only in its send record**
+  (`service/send_records.rs`): `TransactionRecord.signed_transaction_payload`
+  and `signed_transaction_payload_format` are removed, and a rebroadcast submits
+  the send record's submission (before: it fell back to the history record's
+  copy).
+- **Every UTXO network merges provider history by Dogecoin's rule**
+  (`store/transaction_merge.rs` `TransactionMergeStrategy::Utxo`): a provider
+  row matches a stored one only under the same, present wallet id (before: the
+  other UTXO networks also matched two rows without one).
+- **Wallet and address-book tables drop columns nothing read**
+  (`wallet_db/connection.rs`, `wallets.rs`): `wallets.chain_id`, `is_watch_only`
+  and `include_in_portfolio_total`, `address_book.chain_id` and `address`, and
+  their indexes.
+- **Diagnostics runs belong to the service** (`diagnostics::DiagnosticRuns`,
+  `WalletService.diagnostic_runs`; before: a process-wide registry).
+- **Removed:** the `apply_transaction_command` export and `TransactionCommand`,
+  and `seed_derivation_chain_raw`, which always answered.
+- **Grab-bag modules dispersed beside their callers** (`service/helpers.rs`,
+  `service/types.rs`, `service/standalone.rs` deleted; `store/mod.rs` into
+  `store/status_tracker.rs`, `store/price_alerts.rs`, `service/keypool.rs`,
+  `service/endpoint_directory.rs`); behaviour unchanged.
+- Tests: 3 new, 5 removed
+  - BIP-32 2: a path that reads differently by spelling, an account key that
+    does not round-trip in its own version.
+  - LEB128 1: an encoding that is not seven bits a byte.
+  - Removed: four transaction-store command tests and
+    `testnet_derivation_metadata_names_the_concrete_network`, with what they
+    tested.
+- Docs: `ARCHITECTURE.md` (one implementation per primitive, history rows, send
+  records); `FFI-BOUNDARY.md` timestamps; `OPEN-ITEMS.md` (duplicated
+  primitives, grab-bag modules, storage leftovers, dead paths removed).
+- Total: 143 .rs files changed (3 new, 3 deleted), +2503 −3505 lines; data and
+  config files: `Cargo.lock`, `core/Cargo.toml`; dependencies: removed blake2
+  (`core/Cargo.toml`); `#[test]` functions 1473 → 1471.
+
 ## Beta 237: Move multisig read models into api
 
 - **The multisig read models live in `api/`** (`api/evm_safe.rs` `SafeState`,

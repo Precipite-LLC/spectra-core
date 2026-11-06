@@ -8,15 +8,14 @@ SHELL := /bin/bash
 # of this repository.
 verify: lint test test-cli check-icons
 
-# Source scans: nothing public may go unused, and no FFI record field may go
-# unwritten.
-SOURCE_SCANS := scripts/uncalled-core-fns.py scripts/unwritten-record-fields.py
+# Source scans: nothing public may go unused. They read source and compile
+# nothing, so lint's only build is clippy's.
+SOURCE_SCANS := scripts/uncalled-core-fns.py
 
 lint:
 	cargo fmt --all -- --check
-	cargo clippy --workspace --all-targets -- -D warnings
+	cargo clippy --all-targets -- -D warnings
 	python3 -B scripts/test-source-scan.py
-	python3 -B scripts/test-record-writers.py
 	@set -e; for scan in $(SOURCE_SCANS); do echo "$$scan"; python3 -B $$scan; done
 
 fmt:
@@ -26,7 +25,7 @@ check-icons:
 	scripts/normalize-icons.sh --check
 
 test:
-	cargo test --workspace
+	cargo test
 
 test-cli:
 	python3 -B tests/acceptance

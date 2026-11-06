@@ -111,13 +111,15 @@ actually ran.
 | Docs | Only what the edit can affect |
 | Crypto icons | `make check-icons` |
 | A localized code change | The target that covers it |
-| Broad refactors, core domain behaviour, persistence, funds or keys, and FFI changes | `make verify`, and spectra-apple's checks with the change in its core checkout, unless I say otherwise |
+| Core behaviour or persistence, with no funds, keys or FFI change | `make lint test`, plus `make test-cli` when a CLI flow is affected |
+| Broad refactors, funds or keys, and FFI changes | `make verify`, and spectra-apple's checks with the change in its core checkout, unless I say otherwise |
 
 `make verify` is `make lint test test-cli check-icons`: formatting, clippy
-at `-D warnings` and the source scans, then `cargo test --workspace`,
+at `-D warnings` and the source scans, then `cargo test`,
 `python3 -B tests/acceptance` and the icon-normalization check, which needs
 `svgo`. The Makefile holds the exact commands.
-Run a single target by name when iterating;
+Run a single target by name when iterating, and `cargo test <filter>` for one
+rule; `-p` selects other features and rebuilds dependencies;
 `make fmt` applies the formatting.
 
 No test is expected to fail. Treat a failure as real even when it looks

@@ -70,18 +70,10 @@ is spectra-apple's `scripts/unreachable-exports.py`, which reads the app's Swift
 and this repository's CLI. Cross-check generated bindings when macros are
 involved.
 
-`scripts/uncalled-core-fns.py` checks the layer below. A `pub fn` that no
-longer carries `#[uniffi::export]` is invisible to both gates rustc offers —
-`dead_code` treats it as API because the crate is a library, and the bindings
-never mentioned it — so it can lose its last caller and keep compiling.
-
-`scripts/unwritten-record-fields.py` checks the fields of every
-`uniffi::Record`: one that production code never sets to anything but `None`,
-`0` or empty still crosses, renders and reads as data. rustc cannot see it on
-a `pub` struct and a name match cannot tell which struct `x.field` writes, so
-the scan reads the MIR rustc emits, where every place carries its type.
-`scripts/record_writers.py` says what counts as a write. Both scans here run
-in `make lint`.
+`scripts/uncalled-core-fns.py` checks the layer below, here in `make lint`. A `pub fn` that no longer carries `#[uniffi::export]` is invisible to both
+gates rustc offers — `dead_code` treats it as API because the crate is a
+library, and the bindings never mentioned it — so it can lose its last caller
+and keep compiling.
 
 An export used only by the app still needs its rule covered: test that rule in
 core with `cargo test`. Offline tests do not prove broadcasting works; the

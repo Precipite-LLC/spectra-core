@@ -1,5 +1,35 @@
 # Changelog
 
+## Beta 242: Remove MIR record-field scan; speed up test builds
+
+- **The MIR record-field scan is removed**
+  (`scripts/unwritten-record-fields.py`, `record_writers.py`,
+  `test-record-writers.py`, `emit-mir.sh` deleted; `Cargo.toml`
+  `[profile.mir-scan]` removed): `make lint`'s only build is clippy's.
+- **Debug and test builds optimize only the dependencies run time goes to**
+  (`Cargo.toml`)
+  - 38 named crates (key stretching, hashing, curve arithmetic, Zcash's proofs)
+    at opt-level 3 and `libsqlite3-sys` at 1; every other dependency unoptimized
+    and without debug info (before: every dependency at opt-level 3). Proc
+    macros and build scripts build at opt-level 1.
+  - `default-members` makes a bare `cargo build`, `test` and `clippy` select
+    core, the CLI and the two fixtures, leaving out the bindgen; `make lint` and
+    `make test` drop `--workspace`, and `tests/acceptance` builds
+    `--all-targets` to share `cargo test`'s dependency build.
+  - The bindgen binary is named `spectra_uniffi_bindgen`; the bindgen and
+    fixtures build no test target, and core no doc tests.
+- **An endpoint health retry does not wait under test**
+  (`core/src/api/health.rs`; before: 600 ms there too).
+- Docs: `AGENTS.md` Verification (a row for core behaviour or persistence
+  without funds, keys or FFI: `make lint test`, plus `test-cli`; `cargo test
+  <filter>`); `README.md` targets table; `FFI-BOUNDARY.md` scans;
+  `scripts/README.md`.
+- Total: 1 .rs file changed, +3 −1 lines; data and config files: `scripts/`
+  (4), `tests/acceptance/` (2), `Cargo.lock`,
+  `Cargo.toml`, `Makefile`, `core/` (1), `tools/litecoin-mweb-fixture/` (1),
+  `tools/uniffi-bindgen/` (1), `tools/zcash-fixture/` (1); dependencies
+  unchanged; `#[test]` functions unchanged at 1572.
+
 ## Beta 241: Add a windowed terminal interface to the CLI
 
 - **`spectra` alone at a terminal opens windows that run the CLI's own

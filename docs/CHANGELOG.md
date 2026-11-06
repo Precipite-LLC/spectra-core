@@ -1,5 +1,54 @@
 # Changelog
 
+## Beta 241: Add a windowed terminal interface to the CLI
+
+- **`spectra` alone at a terminal opens windows that run the CLI's own
+  commands** (new `cli/src/tui/`: `app`, `complete`, `editor`, `hints`, `job`,
+  `keys`, `layout`, `view`, `window`; `cli/src/main.rs`; see `ARCHITECTURE.md`
+  and `README.md`)
+  - Tabs and windows in kitty's model, in tall, fat, stack and grid layouts,
+    with kitty's key table behind the `Ctrl+B` leader; `Ctrl+B` then `?` lists
+    the keys.
+  - Each window is a prompt that runs what is typed as a separate `spectra`
+    process in a pseudo-terminal, with its own hidden password prompt, colour
+    and exit code; the interface adds no operation and holds no domain state.
+  - `Tab` completes commands, flags and positionals read from the clap
+    definitions; the prompt has history and line editing; a drag, a double click
+    or a labelled hint copies text, an address or a URL.
+  - Without a command, when stdin or stdout is not a terminal, with `--json`, or
+    inside one of its own windows, `spectra` exits with a usage error that says
+    a command is required.
+- **LEB128 reads and every plain BLAKE2b go through core's one implementation**
+  (`send/leb128.rs` `read`; `derivation::primitives::blake2b`; `send/sui.rs`,
+  `sui_multisig.rs`, `tron.rs`, `tron_multisig.rs`, `message.rs`,
+  `message_schemes.rs`, `zcash_shielded.rs`, `derivation/sui.rs`,
+  `sui_multisig.rs`): `leb128::read` refuses a number that ends early or passes
+  64 bits; the call sites' own `blake2b_simd` hashing is removed.
+- **`make verify` includes `make check-icons`** (`Makefile`).
+- Tests: 92 new
+  - Windowed interface 89: a key after the leader typed into the prompt, a
+    closed window's output drawn or a hidden tab's not marked, completion
+    offering a flag already given or failing on an unknown word, an open quote
+    or a pasted newline running something, the cursor drifting from wide text, a
+    layout overlapping or leaving its area, a terminal too small panicking,
+    scrollback cutting lines, hints repeating labels or offering prose and
+    abbreviated hashes.
+  - LEB128 3: a number that ends early or passes 64 bits read silently.
+  - Acceptance: `tests/acceptance/tui.py` drives the binary at a
+    pseudo-terminal.
+- Docs: `AGENTS.md` reorganized (Rule 0's limits, "Docs" table, "Funds and
+  keys", Verification); `README.md` (running the CLI, links, four targets);
+  `ARCHITECTURE.md` intro, module table, the interface paragraph, module
+  boundaries, error enums, `api` dependencies, `wallet_actions`, `wallet_db`,
+  asset presentation; `CHAIN-SUPPORT.md` (Peercoin account-key versions, Bitcoin
+  Cash REST v2); `FFI-BOUNDARY.md`; `OPEN-ITEMS.md` intro; `scripts/README.md`;
+  `tests/README.md` (where tests live, `tui.py`).
+- Total: 24 .rs files changed (10 new), +3884 −127 lines; data and config
+  files: `tests/acceptance/` (2), `Cargo.lock`,
+  `Makefile`, `cli/` (1), `scripts/` (1); dependencies: added base64 0.23.1,
+  portable-pty 0.9.0, ratatui 0.30.2, unicode-width 0.2.3, vt100 0.18.1
+  (`cli/Cargo.toml`); `#[test]` functions 1480 → 1572.
+
 ## Beta 240: Unify staged-transaction review warnings and fee
 
 - **A staged transaction's review is one ordered list of `ReviewWarning`s and

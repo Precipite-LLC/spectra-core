@@ -5,7 +5,7 @@ acceptance suites, their helpers and independent test-fixture generators live
 in [`tests/`](../tests/README.md). Use the Makefile for routine work:
 
 ```sh
-make verify       # Formatting, Rust lint/tests and CLI tests
+make verify       # Formatting, Rust lint/tests, CLI tests and icon checks
 make check-icons     # SVG formatting of the icon library
 ```
 
@@ -14,7 +14,8 @@ make check-icons     # SVG formatting of the icon library
 These source scans help identify problems. Review findings for dynamic calls and
 other cases a scan cannot resolve. Each scan is a Python script run as
 `python3 -B scripts/<scan>.py` from any directory; it prints its findings and
-a count, and exits non-zero when it found anything. `make lint` runs every scan below.
+a count, and exits non-zero when it found anything. `make lint` runs every scan
+below.
 
 | File | Purpose |
 |---|---|
@@ -34,6 +35,8 @@ follow a value through a function call, so a field set from a call's result
 counts as written whatever the call returns.
 
 ## Icons
+
+Normalizing needs `svgo` (`brew install svgo`).
 
 | File | Purpose |
 |---|---|

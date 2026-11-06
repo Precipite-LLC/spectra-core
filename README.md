@@ -32,8 +32,11 @@ decisions; the front ends render its results and forward user intent.
   first. Read first.
 - [Open items](docs/OPEN-ITEMS.md): remaining work and known limitations.
 - [Architecture](docs/ARCHITECTURE.md): design decisions and ownership boundaries.
+- [Chain support](docs/CHAIN-SUPPORT.md): what each network supports and refuses.
 - [FFI boundary](docs/FFI-BOUNDARY.md): what core exports to the apps through
-  UniFFI 0.31.
+  UniFFI 0.31.2.
+- [Tests](tests/README.md) and [scripts](scripts/README.md): the suites and tools
+  behind the Makefile.
 
 It builds with the current stable Rust, with rustfmt and clippy for
 `make lint`; `rustup update` keeps it current.
@@ -44,13 +47,21 @@ The CLI is the front end with no platform under it. It needs nothing but a Rust
 toolchain:
 
 ```sh
+cargo run -p spectra_cli
+```
+
+With no command, at a terminal, that opens tabs and windows in the manner of
+kitty, each window a prompt that runs the commands `--help` lists; `Tab`
+completes them and `Ctrl+B` then `?` lists the keys. The same commands work
+directly for scripts, with `--json` for a report to parse:
+
+```sh
 cargo run -p spectra_cli -- --help
 ```
 
 ### Verification
 
-Three targets gate a change, and `make verify` runs all of them;
-`make check-icons` is a separate check run by hand:
+Four targets gate a change, and `make verify` runs all of them:
 
 ```sh
 make verify
@@ -61,11 +72,10 @@ make verify
 | `make lint` | `cargo fmt --all -- --check`, `cargo clippy --workspace --all-targets -- -D warnings`, unused-code source scans |
 | `make test` | `cargo test --workspace` |
 | `make test-cli` | `python3 -B tests/acceptance` — the real binary end to end, offline, throwaway data directory |
-| `make check-icons` | the icon-normalization check |
+| `make check-icons` | the icon-normalization check; needs `svgo` |
 
-CLI acceptance suites and independent SDK generators live in
-[`tests/`](tests/README.md). Their checked-in reference data stays in
-`core/tests/fixtures/`; normal tests do not regenerate it.
+The checked-in reference data for the SDK generators in `tests/vectors/` stays
+in `core/tests/fixtures/`; normal tests do not regenerate it.
 
 ## License
 

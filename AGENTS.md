@@ -4,10 +4,13 @@ Do not git commit or push unless I said so.
 
 ## Rule 0
 
-Rule 0 outranks every other rule here: **change behaviour, or remove
-functionality, when doing so makes the system simpler or more correct.**
-Preserving existing behaviour is not the goal. When the code as it stands and
-the code as it should be disagree, write the second and delete the first.
+**Change behaviour, or remove functionality, when doing so makes the system
+simpler or more correct.** Preserving existing behaviour is not the goal. When
+the code as it stands and the code as it should be disagree, write the second
+and delete the first.
+
+Rule 0 outranks any reason to keep something as it is: precedent, callers, an
+existing test. It does not suspend the other rules in this file.
 
 - **Fix an inconsistency instead of preserving it.** If twenty chains do one
   thing and three do another, pick the right one for all of them. Do not write
@@ -21,73 +24,126 @@ the code as it should be disagree, write the second and delete the first.
 
 What it does not license:
 
-- **Guessing at the safe side.** For funds, keys and addresses, refuse early,
-  validate before storing and derive rather than trust caller input.
+- **Guessing about funds, keys or addresses.** Refuse early, validate before
+  storing and derive rather than trust caller input.
 - **Dropping scope quietly.** Removing a feature is a decision stated in the
   change, not an omission to notice later.
+- **Widening a change unasked.** Fix what the task touches. Report an oddity
+  elsewhere instead of folding it in.
 
 If you find yourself writing "preserved exactly" or a test that asserts
 today's oddity, stop and fix the oddity instead.
 
-## Architecture
+## Repositories
 
-[docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) explains ownership and the
-boundary rules; [docs/OPEN-ITEMS.md](docs/OPEN-ITEMS.md) holds remaining work.
+Spectra is three repositories. This one holds the Rust core, the CLI and the
+crypto icon library. The apps live beside it, and each builds core from a
+checkout of this repository:
+
+| Repository | Holds |
+|---|---|
+| `spectra-core` (this one) | `core/`, `cli/`, `tools/`, `tests/`, `icons/crypto/` |
+| `spectra-apple` | The iOS app |
+| `spectra-android` | The Android app, not started |
+
+An app sees a change here only once its core checkout holds that change.
+Check an FFI change against the app before it lands: put it in spectra-apple's
+core checkout and run that repository's checks.
+
+## Docs
+
+Read the one that covers what you are changing:
+
+| Doc | Covers |
+|---|---|
+| [ARCHITECTURE.md](docs/ARCHITECTURE.md) | Ownership and boundary rules, module layout |
+| [CHAIN-SUPPORT.md](docs/CHAIN-SUPPORT.md) | What each network supports and refuses |
+| [FFI-BOUNDARY.md](docs/FFI-BOUNDARY.md) | What core exports to the apps, and how |
+| [OPEN-ITEMS.md](docs/OPEN-ITEMS.md) | Remaining work |
+| [tests/README.md](tests/README.md) | Where tests live, acceptance suites, SDK vector generators |
+| [scripts/README.md](scripts/README.md) | Source-scan, icon and data tools |
+
+Keep them true:
+
+- A change that alters what a doc says updates that doc in the same change: a
+  capability or refusal in `CHAIN-SUPPORT.md`, a suite in `tests/README.md`, a
+  script in `scripts/README.md`.
+- A doc states what is true now. History belongs in git, and a file or symbol
+  is named only while it exists.
+- `OPEN-ITEMS.md` holds remaining work only. Delete an item when it is done.
+
+## Architecture
 
 - Core owns domain state and decisions; the front ends — the CLI here and the
   apps — render and forward. New domain logic belongs in `core/`, and its
   rules are tested there with `cargo test`, without a platform.
 - Per-chain facts belong on `registry::Chain`, not in caller-owned lists.
 - Every request to a chain service, broadcasts included, lives in
-  `core/src/api/<api>.rs`, one file per `EndpointApi` named after its
-  `as_str()`. `api` depends only on its transport and `registry`; `send`,
-  `staking` and `service` call it. `send/` builds and signs per chain and
-  never implements a client.
-- Do not add `core_plan_*` functions; core must own the state it decides about.
+  `core/src/api/`, one `<api>.rs` per `EndpointApi`, named after its `as_str()`
+  with underscores for hyphens. `send`, `staking` and `service` call `api`,
+  never the reverse. `send/` builds and signs per chain and never implements a
+  client.
+- Core must own the state it decides about: do not add an export that takes
+  data an app read from core only to return a decision about it.
 - An app may hold view state, not authoritative domain state. If losing data
   on restart would be a bug, core owns it.
 - Prefer deleting unnecessary app code over moving it into core.
 
+## Funds and keys
+
+- A registry capability is a promise. Add one only when core owns the complete
+  operation and the CLI can prove it; until then the operation is refused.
+- A protocol, derivation, signing or key change needs reference data from an
+  independent SDK (`tests/vectors/`) rather than core's own output, CLI
+  acceptance, its refusal paths, `make verify` and spectra-apple's checks
+  against the change.
+- No test broadcasts to a real chain, and a live endpoint probe stays
+  read-only.
+- A secret operation goes through `SecretStore`, so the CLI can exercise it.
+
 ## Verification
 
-Match verification to the scope and risk of the change. Small, localized edits
-(such as documentation) need only relevant targeted
-checks; do not run the full suite by default. Run the full suite for major
-changes, such as broad refactors, core domain behaviour, persistence, funds/key
-handling or FFI changes, unless the user says otherwise:
+Match verification to the scope and risk of the change, and report which checks
+actually ran.
 
-```sh
-make verify
-```
+| Change | Run |
+|---|---|
+| Docs | Only what the edit can affect |
+| Crypto icons | `make check-icons` |
+| A localized code change | The target that covers it |
+| Broad refactors, core domain behaviour, persistence, funds or keys, and FFI changes | `make verify`, and spectra-apple's checks with the change in its core checkout, unless I say otherwise |
 
-That is `make lint test test-cli` — `cargo fmt --check`,
-`cargo clippy -- -D warnings` and the unused-code source scans, then `cargo test --workspace` and
-`python3 -B tests/acceptance`. Run a single one by name when iterating. Report which checks actually ran.
+`make verify` is `make lint test test-cli check-icons`: formatting, clippy
+at `-D warnings` and the source scans, then `cargo test --workspace`,
+`python3 -B tests/acceptance` and the icon-normalization check, which needs
+`svgo`. The Makefile holds the exact commands.
+Run a single target by name when iterating;
+`make fmt` applies the formatting.
 
-The workspace is clippy-clean at `-D warnings` and rustfmt-clean; `make fmt`
-applies the formatting. Both are gates, so a new warning fails the build rather
-than accumulating.
+No test is expected to fail. Treat a failure as real even when it looks
+unrelated to the change, and report it; do not write it off as flaky or
+pre-existing without evidence.
 
-CLI acceptance drives the real binary in a throwaway directory without
-network. A rule is tested in core; add an acceptance check only for what the
-binary alone shows: state across processes, files on disk, exit codes,
-confirmation gates, and send or staking flows against loopback nodes. No
-test is expected to fail.
+CLI acceptance drives the real binary in a throwaway directory without network.
+A rule is tested in core; add an acceptance check only for what the binary alone
+shows: state across processes, files on disk, exit codes, confirmation gates,
+and send or staking flows against loopback nodes.
 
 ## Platform constraints
 
-- Check APIs, syntax and generated bindings against **UniFFI 0.31** before
+- Check APIs, syntax and generated bindings against **UniFFI 0.31.2** before
   changing an export. See [FFI-BOUNDARY.md](docs/FFI-BOUNDARY.md).
 - An app never hand-edits its generated bindings. Change the Rust API here and
-  regenerate the bindings.
-- iOS `reqwest` must use `rustls-tls-webpki-roots`. Native roots are empty on
+  rebuild the app.
+- Core's `reqwest` must use `rustls-tls-webpki-roots`. Native roots are empty on
   iOS and cause HTTPS `UnknownIssuer` failures.
 
 ## Icons
 
 Edit SVG sources in `icons/`. Each app exports the library into its own assets.
 
-After adding or editing library icons, normalize them:
+After adding or editing library icons, normalize them. This needs `svgo`
+(`brew install svgo`):
 
 ```sh
 scripts/normalize-icons.sh

@@ -4,9 +4,9 @@ SHELL := /bin/bash
 
 # ── Verification ────────────────────────────────────────────────────
 # `verify` runs the full gate for major changes described in AGENTS.md.
-# The app's own checks run in spectra-apple,
-# against a checkout of this repository.
-verify: lint test test-cli
+# The app's own checks run in spectra-apple, against a checkout
+# of this repository.
+verify: lint test test-cli check-icons
 
 # Source scans: nothing public may go unused, and no FFI record field may go
 # unwritten.

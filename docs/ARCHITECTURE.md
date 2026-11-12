@@ -1,8 +1,9 @@
 # Architecture decisions
 
 Spectra is one Rust core with front ends: the `spectra` CLI in this repository
-and the native iOS app in spectra-apple, which builds core from a
-checkout of this repository. Core owns both the data and the decisions, no platform persists a second
+and the native app for iOS and macOS in spectra-apple, which builds core from a
+checkout of this repository. An Android app, spectra-android, is not
+started. Core owns both the data and the decisions, no platform persists a second
 authoritative copy, and the CLI can drive every domain operation.
 [FFI-BOUNDARY.md](FFI-BOUNDARY.md) covers binding mechanics,
 [CHAIN-SUPPORT.md](CHAIN-SUPPORT.md) what each network supports and
@@ -25,7 +26,7 @@ external consumer that needs the isolation. There are no published library APIs
 or semver commitments between these crates. Core builds and tests without Xcode.
 
 spectra-apple's Xcode build compiles core from its core checkout through
-its `scripts/build-ios.sh`, into its own DerivedData
+its `scripts/build-apple.sh`, into its own DerivedData
 (`spectra-rust/cargo-target`), not the workspace `target/`. Keeping
 them apart means terminal cargo and Xcode never wait on each other's build lock
 or invalidate each other's cache with different environments, and Clean Build

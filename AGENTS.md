@@ -43,7 +43,7 @@ checkout of this repository:
 | Repository | Holds |
 |---|---|
 | `spectra-core` (this one) | `core/`, `cli/`, `tools/`, `tests/`, `icons/crypto/` |
-| `spectra-apple` | The iOS app |
+| `spectra-apple` | The iOS and macOS app |
 | `spectra-android` | The Android app, not started |
 
 An app sees a change here only once its core checkout holds that change.
@@ -114,8 +114,8 @@ actually ran.
 | Core behaviour or persistence, with no funds, keys or FFI change | `make lint test`, plus `make test-cli` when a CLI flow is affected |
 | Broad refactors, funds or keys, and FFI changes | `make verify`, and spectra-apple's checks with the change in its core checkout, unless I say otherwise |
 
-`make verify` is `make lint test test-cli check-icons`: formatting, clippy
-at `-D warnings` and the source scans, then `cargo test`,
+`make verify` is `make lint test test-cli check-icons`:
+formatting, clippy at `-D warnings` and the source scans, then `cargo test`,
 `python3 -B tests/acceptance` and the icon-normalization check, which needs
 `svgo`. The Makefile holds the exact commands.
 Run a single target by name when iterating, and `cargo test <filter>` for one

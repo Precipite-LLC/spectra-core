@@ -1,5 +1,15 @@
 # Changelog
 
+## Beta 243: Name spectra-apple's build script in docs
+
+- **The build script the docs and comments name is spectra-apple's
+  `scripts/build-apple.sh`** (`Cargo.toml`,
+  `ARCHITECTURE.md`; before: `scripts/build-ios.sh`).
+- Docs: `AGENTS.md` repositories table; `README.md` and `ARCHITECTURE.md` intro.
+- Total: no .rs files changed; data and config files: `Cargo.toml`;
+  dependencies unchanged; `#[test]` functions unchanged
+  at 1572.
+
 ## Beta 242: Remove MIR record-field scan; speed up test builds
 
 - **The MIR record-field scan is removed**

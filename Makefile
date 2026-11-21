@@ -1,12 +1,11 @@
 SHELL := /bin/bash
 
-.PHONY: verify fmt lint check-icons test test-cli clean
+.PHONY: fmt lint check-icons test test-cli clean
 
 # ── Verification ────────────────────────────────────────────────────
-# `verify` runs the full gate for major changes described in AGENTS.md.
-# The app's own checks run in spectra-apple, against a checkout
-# of this repository.
-verify: lint test test-cli check-icons
+# Four targets, each run by name: lint, test, test-cli and check-icons.
+# AGENTS.md says which a change needs. The app's own
+# checks run in spectra-apple, against a checkout of this repository.
 
 # Source scans: nothing public may go unused. They read source and compile
 # nothing, so lint's only build is clippy's.

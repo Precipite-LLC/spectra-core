@@ -1,5 +1,17 @@
 # Changelog
 
+## Beta 244: Remove make verify; run targets by name
+
+- **`make verify` is removed; the four verification targets are run by name**
+  (`Makefile`; `AGENTS.md` "Verification"): `lint`, `test`, `test-cli` and
+  `check-icons`, and the AGENTS.md table says which a change needs.
+- Docs: `AGENTS.md` "Funds and keys" and "Verification"; `README.md` targets;
+  `OPEN-ITEMS.md` endpoint-audit item; `scripts/README.md`; `tests/README.md`
+  `monero_regtest.py` row and the suite's docstring.
+- Total: no .rs files changed; data and config files: `Makefile`,
+  `tests/acceptance/monero_regtest.py`; dependencies unchanged; `#[test]`
+  functions unchanged at 1572.
+
 ## Beta 243: Name spectra-apple's build script in docs
 
 - **The build script the docs and comments name is spectra-apple's

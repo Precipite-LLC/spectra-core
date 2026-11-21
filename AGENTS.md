@@ -37,8 +37,8 @@ today's oddity, stop and fix the oddity instead.
 ## Repositories
 
 Spectra is three repositories. This one holds the Rust core, the CLI and the
-crypto icon library. The apps live beside it, and each builds core from a
-checkout of this repository:
+crypto icon library. The apps live in their own
+repositories and build against a checkout of this one:
 
 | Repository | Holds |
 |---|---|
@@ -46,9 +46,9 @@ checkout of this repository:
 | `spectra-apple` | The iOS and macOS app |
 | `spectra-android` | The Android app, not started |
 
-An app sees a change here only once its core checkout holds that change.
-Check an FFI change against the app before it lands: put it in spectra-apple's
-core checkout and run that repository's checks.
+An app sees a change here only once its core checkout moves to that change.
+Check an FFI change against the app before it lands: point spectra-apple at a
+checkout with the change and run that repository's checks.
 
 ## Docs
 
@@ -95,8 +95,8 @@ Keep them true:
   operation and the CLI can prove it; until then the operation is refused.
 - A protocol, derivation, signing or key change needs reference data from an
   independent SDK (`tests/vectors/`) rather than core's own output, CLI
-  acceptance, its refusal paths, `make verify` and spectra-apple's checks
-  against the change.
+  acceptance, its refusal paths, every verification target here and
+  spectra-apple's checks against the change.
 - No test broadcasts to a real chain, and a live endpoint probe stays
   read-only.
 - A secret operation goes through `SecretStore`, so the CLI can exercise it.
@@ -112,15 +112,14 @@ actually ran.
 | Crypto icons | `make check-icons` |
 | A localized code change | The target that covers it |
 | Core behaviour or persistence, with no funds, keys or FFI change | `make lint test`, plus `make test-cli` when a CLI flow is affected |
-| Broad refactors, funds or keys, and FFI changes | `make verify`, and spectra-apple's checks with the change in its core checkout, unless I say otherwise |
+| Broad refactors, funds or keys, and FFI changes | All four targets, and spectra-apple's checks with the change in its `spectra/` checkout, unless I say otherwise |
 
-`make verify` is `make lint test test-cli check-icons`:
+The four targets are `make lint`, `test`, `test-cli` and `check-icons`:
 formatting, clippy at `-D warnings` and the source scans, then `cargo test`,
 `python3 -B tests/acceptance` and the icon-normalization check, which needs
-`svgo`. The Makefile holds the exact commands.
-Run a single target by name when iterating, and `cargo test <filter>` for one
-rule; `-p` selects other features and rebuilds dependencies;
-`make fmt` applies the formatting.
+`svgo`. No target runs them all: each is run by name. The Makefile holds the
+exact commands. Run `cargo test <filter>` for one rule; `-p` selects other
+features and rebuilds dependencies; `make fmt` applies the formatting.
 
 No test is expected to fail. Treat a failure as real even when it looks
 unrelated to the change, and report it; do not write it off as flaky or
@@ -142,17 +141,19 @@ and send or staking flows against loopback nodes.
 
 ## Icons
 
-Edit SVG sources in `icons/`. Each app exports the library into its own assets.
+`icons/crypto/` is the 64×64 SVG library the apps draw tokens and chains with.
+Every artwork name core's catalog gives a token or chain has a file here, which
+`cargo test every_named_mark_ships_a_file` checks. Each app exports the library
+into its own assets: spectra-apple to the `crypto` asset group, without a
+namespace, so keep file names and artwork names aligned.
 
-After adding or editing library icons, normalize them. This needs `svgo`
+After adding or editing an icon, normalize it. This needs `svgo`
 (`brew install svgo`):
 
 ```sh
 scripts/normalize-icons.sh
 ```
 
-- `crypto/` is a 64×64 SVG library, and each app exports it to a matching
-  `crypto` asset group. Keep source and asset group names aligned.
 - Use a full-disc `<circle cx="32" cy="32" r="32" fill="…"/>` as the first
   drawable (after any `<defs>`). `usd1` is the exception: its rings form the disc.
 - Formatting is owned by `scripts/svgo.config.mjs`; use

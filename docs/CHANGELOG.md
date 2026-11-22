@@ -1,5 +1,26 @@
 # Changelog
 
+## Beta 245: Add Apple package build script
+
+- **Core builds as the SpectraCore Swift package an Apple app links** (new
+  `scripts/build-apple-package.sh`; see `ARCHITECTURE.md`)
+  - A static library for the iPhone, the arm64 simulator and the Mac, bundled as
+    `spectra_core.xcframework`, with the FFI's C header as the `spectra_coreFFI`
+    module and the UniFFI Swift bindings as the `SpectraCore` target; it builds
+    in `target/apple/`, apart from the workspace's `target/`.
+  - It takes the app's minimum iOS and macOS versions (each must be one
+    version), `PROFILE` `dev` or `release` and `PLATFORMS` (a subset of `ios
+    ios-sim macos`); a run that finds nothing changed leaves the package as it
+    was, and the header and bindings are rewritten only when their text changed.
+  - spectra-apple builds against a checkout of this repository beside it, and
+    its `make core` runs the script.
+- Docs: `AGENTS.md` "Repositories" and verification table; `README.md` intro; `ARCHITECTURE.md` intro and the Apple build paragraph;
+  `FFI-BOUNDARY.md` intro and scans; `scripts/README.md` "Apple package" (new)
+  and svgo 4.1.0; `tests/README.md` generators note.
+- Total: no .rs files changed; data and config files:
+  `Makefile`, `scripts/build-apple-package.sh`; dependencies unchanged; `#[test]`
+  functions unchanged at 1572.
+
 ## Beta 244: Remove make verify; run targets by name
 
 - **`make verify` is removed; the four verification targets are run by name**

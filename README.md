@@ -23,7 +23,7 @@ upsells.
 ## Development
 
 This repository is the Rust wallet core and the `spectra` CLI. The apps live
-in their own repositories and build against a checkout of this one:
+in their own repositories, cloned beside this one, and build against it:
 [spectra-apple](https://github.com/Precipite-LLC/spectra-apple), the SwiftUI
 app for iOS and macOS, and `spectra-android`, not started. Core owns domain
 state and decisions; the front ends render its results and forward user intent.

@@ -1,5 +1,23 @@
 # Changelog
 
+## Beta 246: Write the Apple package to target/SpectraCore
+
+- **`make apple` writes the SpectraCore package to `target/SpectraCore/` for a
+  developer to copy into spectra-apple** (`Makefile` `apple`;
+  `scripts/build-apple-package.sh`): it passes `IPHONEOS_DEPLOYMENT_TARGET` and
+  `MACOSX_DEPLOYMENT_TARGET` (26.0 unless given) and `PROFILE`/`PLATFORMS` to
+  the script (before: spectra-apple's `make core` ran the script against a
+  checkout of this repository beside it).
+- Docs: `AGENTS.md` "Repositories" (an FFI change is checked by copying the
+  package into spectra-apple, with this checkout as its `SPECTRA`) and the
+  verification table; `README.md` intro; `ARCHITECTURE.md` intro and the Apple
+  package paragraph; `scripts/README.md` `make apple` and the
+  `build-apple-package.sh` row (an unchanged FFI recompiles no app Swift only
+  when the copy keeps modification times).
+- Total: no .rs files changed; data and config files: `Makefile`,
+  `scripts/build-apple-package.sh`; dependencies unchanged; `#[test]`
+  functions unchanged at 1572.
+
 ## Beta 245: Add Apple package build script
 
 - **Core builds as the SpectraCore Swift package an Apple app links** (new

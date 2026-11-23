@@ -1,5 +1,121 @@
 # Changelog
 
+## Beta 247: Seal derivation overrides; refuse unparsed amounts
+
+- **A phrase wallet's derivation overrides are sealed beside its phrase; the
+  wallet record keeps only which ones it has** (`core/src/secrets/wallet.rs`
+  `load_mnemonic`, `Mnemonic`; `store::wallet_domain::WalletDerivationFlags`;
+  `WalletState.derivation_flags` replaces `derivation_overrides`; see
+  `ARCHITECTURE.md` "Ownership")
+  - A BIP-39 passphrase or custom HMAC key is its own blob in the seed bucket,
+    under the phrase's password and salt, and comes back with the phrase from
+    one key derivation (before: carried in the clear on the wallet record, in
+    SQLite and in the state the front ends read).
+  - `WalletDerivationFlags` (`passphrase`, `hmac_key`, `uniform_expansion`)
+    answers which networks a wallet may go to, Zcash's refusal of an HMAC
+    override and which Polkadot keys it exports, without unlocking the wallet.
+  - `uniform_expansion` reads the HMAC override trimmed, as Polkadot's
+    derivation does (before: the key-export check compared it exactly, so
+    `uniform` with surrounding whitespace was not read as the mode).
+  - A wallet row in the earlier shape (`derivationOverrides`) does not load:
+    `WalletState` refuses unknown fields.
+  - The `parse_wallet_derivation_input` export and `WalletDerivationInput` are
+    removed (`core/src/derivation/input.rs` deleted); import reads a blank
+    override as none (`WalletDerivationOverrides::normalized`).
+- **The password verifier is removed; one key derivation seals and opens all of
+  a wallet's material** (`core/src/secrets/password_verifier.rs` deleted;
+  `secrets::wallet::write_material`, `read_material`)
+  - Every blob, the salt and scan key included, passes through the device seal
+    on the way to the store (before: only the seed and private key), and that
+    seal tells a wrong password from changed data.
+  - An envelope that does not open under the device key is
+    `WalletSecretError::Corrupt` rather than a backend error
+    (`secrets/device_key.rs`).
+  - Whether a wallet is sealed is read from its salt (before: from its
+    verifier).
+  - The Monero view key and the Litecoin MWEB scan secret are kept through
+    `store_scan_key` and `load_scan_key`, device-sealed (before: written as
+    plain text to the generic bucket; `service/monero_wallet.rs`,
+    `litecoin_mweb.rs`, `wallet_import.rs`).
+- **A wallet password shorter than 4 characters is refused when sealing, not
+  only by the form** (`validation::wallet_password_is_too_short`,
+  `WalletSecretError::PasswordTooShort`; `service/wallet_import.rs`): import
+  refuses it before anything is planned or stored (before: only a blank password
+  was refused there).
+- **The CLI exits with core's classification of a `WalletSecretError`**
+  (`cli/src/error.rs`): a password too short, required or not required exits
+  3, rejected (before: 1, failure, from a mapping of the CLI's own).
+- **Provider amounts and block numbers that do not parse are refused instead of
+  read as 0** (`api/blockscout.rs`, `icp_rosetta.rs`, `kaspa_rest.rs`,
+  `koios.rs`, `toncenter_v2.rs`; Solana token balances in
+  `service/network_tokens.rs`)
+  - Blockscout gas price, gas used, block number and log index; ICP Rosetta
+    balance, block index, operation amount and fee; Kaspa UTXO amounts; Koios
+    lovelace values and fees; TON balance, fees and message values; a Solana
+    token account's balance.
+  - An ICP Rosetta operation other than a transaction, mint, burn or fee (an
+    approval) is skipped, as it states no amount.
+- **A TRC-20 transfer of more than `u64::MAX` base units builds**
+  (`service/send_stage_protocols.rs` `protocol_u64`; `send_stage_tron.rs`): each
+  protocol narrows the amount to its own wire type (before: one `u64` was taken
+  for every protocol but NEAR, Polkadot and TON and XRP tokens, so a larger
+  TRC-20 amount was refused as out of range).
+- **Prepared-transaction fields keep integers past `u64` exactly**
+  (`send/prepared_fields.rs`, read through `serde_json::value::RawValue`): a
+  yoctoNEAR or wei amount is shown as written (before: read as a float).
+- **Destination warnings no longer guess a network from an address's first
+  letters** (`send/flow.rs`; `cli/src/cmd/send/mod.rs`):
+  `HighRiskSendWarning::NonEvmOnEvm`, `EthOnUtxo` and `ForeignAddressFormat` and
+  `Chain::flags_evm_address_as_wrong_chain` are removed, another network's
+  address raises only the chain address rule's `InvalidFormat`, and the
+  ENS-off-Ethereum check remains (before: an ENS name beginning `a`, `d` or `t`
+  on an EVM chain, or a Solana address beginning `T`, raised a warning).
+- **`StateCommand` no longer carries a whole wallet or the whole state**
+  (`store/state.rs`): `ReplaceState`, `UpsertWallet` and `UpdateWalletIfPresent`
+  are removed from the export; import stores its wallets through
+  `store::state::upsert_wallet_in_place`, and tests through the test-only
+  `WalletService::upsert_wallet`.
+- **`spectra balance`, `history`, `pool discover` and `send destination` read a
+  network known only by a custom endpoint** (`cli/src/cmd/chain.rs`,
+  `address_pool.rs`, `send/recipient.rs`): `service_for_chain`, which refused a
+  network with no compatible catalog endpoint before core was asked, is
+  removed.
+- **`AGENTS.md`'s Git rule says to tidy the CHANGELOG before a commit.**
+- Tests: 9 new, 11 removed
+  - Sealed material 4: a passphrase left in the stored wallet row or in the
+    state a front end reads; overrides not coming back with the phrase, or left
+    behind when the phrase is stored again without them; `uniform` not flagged
+    as Polkadot's expansion mode; a scan key stored in the clear.
+  - Provider amounts 3: a malformed ICP Rosetta, Koios or TON amount or fee read
+    as 0.
+  - Wide amounts 2: a TRC-20 amount past `u64` refused or cut; a prepared
+    field's integer past `u64` read as a float.
+  - Removed: the verifier's 8 (`password_verifier.rs`),
+    `wallet_update_if_present.rs`'s 2, and `an_empty_password_is_refused`
+    (`secrets/wallet.rs`), folded with the blank-password test into
+    `a_short_password_stores_nothing_rather_than_storing_unsealed`, which also
+    refuses a short password.
+  - Changed guards: `a_short_password_is_refused_rather_than_stored`
+    (`store/tests/wallet_import.rs`) also guards against `abc` being stored;
+    `derivation/input.rs`'s test, moved to `store/wallet_domain.rs` as
+    `overrides_keep_their_text_and_a_blank_is_none`, also against a blank
+    override read as one; the EVM destination test in `send/mod.rs`, now
+    `destination_warnings_do_not_guess_a_network_from_letters`, against an ENS
+    name beginning `a`, `d` or `t`, or a Solana address beginning `T`, raising
+    a warning (before: a Bitcoin address on an EVM chain raising none).
+  - Acceptance: a 3-character password refused (`tests/acceptance/__main__.py`);
+    a balance read from an endpoint added for a network the catalog lists none
+    for (`tests/acceptance/endpoints.py`).
+- Docs: `AGENTS.md` "Git", docs table, "Keep them true"; `ARCHITECTURE.md` "Ownership" (`SecretStore` paragraph:
+  overrides sealed beside the phrase) and "Core module boundaries"
+  (`wallet_db::scan_cache`: scan key device-sealed); `tests/README.md`
+  `endpoints.py` row.
+- Total: 97 .rs files changed (3 deleted), +1423 −1643 lines; data and config
+  files: `core/Cargo.toml`, `tests/acceptance/__main__.py`,
+  `tests/acceptance/endpoints.py`; dependencies: none added or removed,
+  `serde_json` gains the `raw_value` feature (`core/Cargo.toml`); `#[test]`
+  functions 1572 → 1570, `cargo test` 1570 passing.
+
 ## Beta 246: Write the Apple package to target/SpectraCore
 
 - **`make apple` writes the SpectraCore package to `target/SpectraCore/` for a

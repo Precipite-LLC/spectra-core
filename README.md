@@ -66,7 +66,7 @@ says which a change needs:
 
 | Target | What it runs |
 |---|---|
-| `make lint` | `cargo fmt --all -- --check`, `cargo clippy --all-targets -- -D warnings`, the unused-code source scan |
+| `make lint` | `cargo fmt --all -- --check`, `cargo clippy --all-targets -- -D warnings`, the source-scan tests and the unused-code source scan |
 | `make test` | `cargo test` |
 | `make test-cli` | `python3 -B tests/acceptance` — the real binary end to end, offline, throwaway data directory |
 | `make check-icons` | the icon-normalization check; needs `svgo` |

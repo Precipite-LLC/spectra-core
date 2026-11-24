@@ -75,6 +75,11 @@ Read the one that covers what you are changing:
 | [tests/README.md](tests/README.md) | Where tests live, acceptance suites, SDK vector generators |
 | [scripts/README.md](scripts/README.md) | Source-scan, icon and data tools |
 
+A doc describes the code; it is not a decision of mine. Most were written by an
+AI, so a rule or layout a doc states is no reason on its own to keep the code
+as it is: weigh a change on its merits, as Rule 0 says, and update the doc to
+match.
+
 Keep them true:
 
 - A change that alters what a doc says updates that doc in the same change: a
@@ -99,6 +104,11 @@ change, or process. Add what the diff has and the entries lack. Numbers match
 the code, and no claim goes beyond what was done. Then rename the heading to
 the commit's title, such as
 `## Beta 0: Add README and contributor guidance`.
+
+A commit spans the three repositories under one number, so tidying covers all
+three: spectra-apple's and spectra-android's `## Uncommitted`, each checked
+against its own `git diff` and written by its own `AGENTS.md`, in the same
+pass as this one's.
 
 How to write it:
 
@@ -140,8 +150,8 @@ How to write it:
   rules are tested there with `cargo test`, without a platform.
 - Per-chain facts belong on `registry::Chain`, not in caller-owned lists.
 - Every request to a chain service, broadcasts included, lives in
-  `core/src/api/`, one `<api>.rs` per `EndpointApi`, named after its `as_str()`
-  with underscores for hyphens. `send`, `staking` and `service` call `api`,
+  `core/src/api/`, one module per `EndpointApi` (`<api>.rs`, or `<api>/mod.rs`
+  for one in parts), named after its `as_str()` with underscores for hyphens. `send`, `staking` and `service` call `api`,
   never the reverse. `send/` builds and signs per chain and never implements a
   client.
 - Core must own the state it decides about: do not add an export that takes

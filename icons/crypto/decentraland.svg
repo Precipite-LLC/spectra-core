@@ -1,0 +1,28 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64">
+  <defs>
+    <linearGradient id="a" x1="54.627" x2="9.373" y1="9.373" y2="54.627" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#ff2d55"/>
+      <stop offset="100%" stop-color="#ffbc5b"/>
+    </linearGradient>
+    <linearGradient id="b" x1="49.966%" x2="49.966%" y1="0%" y2="100%">
+      <stop offset="0%" stop-color="#a524b3"/>
+      <stop offset="100%" stop-color="#ff2d55"/>
+    </linearGradient>
+    <linearGradient id="c" x1="49.966%" x2="49.966%" y1="0%" y2="100%">
+      <stop offset="0%" stop-color="#a524b3"/>
+      <stop offset="100%" stop-color="#ff2d55"/>
+    </linearGradient>
+  </defs>
+  <path fill="url(#a)" d="M50.934 55.912 51.2 57.6l-3.346.456a30.5 30.5 0 0 1-31.708 0L12.8 57.6l.266-1.688a30.5 30.5 0 0 1-4.245-4.088L6.4 51.2l.728-1.546a30.5 30.5 0 0 1-2.454-4.107L2.672 44.8A32 32 0 0 1 35.703.215 32 32 0 0 1 57.6 51.2l-2.42.624a30.5 30.5 0 0 1-4.246 4.088"/>
+  <g fill="none" fill-rule="evenodd" transform="scale(1.77778)">
+    <path fill="url(#b)" d="M11.313 0v13.5h11.25z" transform="translate(1.44 11.7)"/>
+    <path fill="#fff" d="M1.503 25.2h11.25V11.7z"/>
+    <path fill="#ff2d55" d="M7.2 32.4a18 18 0 0 0 21.6 0z"/>
+    <path fill="#fc9965" d="M28.8 32.4a18 18 0 0 0 3.6-3.6H3.6a18 18 0 0 0 3.6 3.6z"/>
+    <path fill="#ffbc5b" d="M1.503 25.2A18 18 0 0 0 3.6 28.8h20.556v-3.6z"/>
+    <path fill="url(#c)" d="M8.307 0v9.9h8.253z" transform="translate(15.84 18.9)"/>
+    <path fill="#fff" d="M15.903 28.8h8.244v-9.9z"/>
+    <circle cx="24.147" cy="11.7" r="4.5" fill="#ffc95b"/>
+    <circle cx="12.753" cy="6.75" r="2.25" fill="#ffc95b"/>
+  </g>
+</svg>

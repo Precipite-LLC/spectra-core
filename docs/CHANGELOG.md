@@ -1,5 +1,11 @@
 # Changelog
 
+## Beta 256: Add CHANGELOG detail rules to AGENTS.md
+
+- Docs: `AGENTS.md` "CHANGELOG" (many changes, many sub-items; how a
+  behaviour-keeping refactor was shown goes under `Measured:`).
+- Total: No code changed.
+
 ## Beta 255: Read and write Sui through GraphQL
 
 - **Sui is read and written through Sui GraphQL** (`api/sui_graphql.rs`,

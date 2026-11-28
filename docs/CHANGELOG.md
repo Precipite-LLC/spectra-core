@@ -1,5 +1,49 @@
 # Changelog
 
+## Beta 259: Replace AERO, drop Blast; keep curves when normalizing
+
+- **Icon normalization keeps curves as curves** (`scripts/svgo.config.mjs`):
+  `convertPathData` no longer makes arcs (before: a curve of about half a turn
+  could become an arc on the wrong side of its chord).
+- **AERO is the Aero token** (`core/data/tokens.toml`, `crypto-wiki.toml`,
+  `icons/crypto/`)
+  - Token `aero` ("Aero", CoinGecko `aero`, no CoinPaprika id) on Base at
+    `0x3f5bf3edac59d650d8fdf9657a71f2f904a3a4ee` replaces `aerodrome-finance`,
+    the legacy Aerodrome AERO `0x940181a94a35a4569e4529a3cdfb74e38fd98631`
+    (Aerodrome and Velodrome merged into Aero on 2026-10-21, and the legacy
+    token upgrades to it one way, 1:1).
+  - The wiki row describes Aero's token (before: Aerodrome's).
+  - `aerodrome.svg` is renamed `aero.svg`.
+- **Blast is no longer catalogued** (`core/data/chains.toml`, `tokens.toml`,
+  `explorers.toml`, `chain-wiki.toml`, `crypto-wiki.toml`, `registry::Chain`)
+  - The `blast` network and `Chain::Blast` are removed, with its EIP-155 id
+    81457 and Bedrock fee model, leaving 90 mainnets (Blast shut its L2 down
+    on 2026-11-04).
+  - The BLAST and USDB tokens are removed, as are the Blast deployments of
+    ETH, ENA, USDe and sUSDe.
+  - Mainnets ranked after Blast (36) move up one.
+  - BlastScan and the Blast, BLAST and USDB wiki entries are removed.
+  - `icons/crypto/blast.svg` and `usdb.svg` are removed.
+  - The derivation-profile vectors no longer list Blast
+    (`tests/vectors/generate-derivation-profile-vectors.cjs`; regenerated
+    `core/tests/fixtures/derivation-profiles.json`).
+- Measured: 2026-11-27, Base block `0x3c3bb9c`: the new AERO is a live
+  contract with 18 decimals, name "Aero", symbol "AERO", and CoinGecko's
+  `aero` names it; `aero.svg` against the brand SVG in CoreSVG at 512 px: at
+  most 8/255 in any channel.
+- Measured: 2026-11-27, read-only probes of Blast's own hosts, 12 public
+  Blast RPCs and Routescan: none returned a block; `rpc.blast.io` and
+  `docs.blast.io` no longer resolve.
+- Docs: `AGENTS.md` (Icons: what CoreSVG ignores), `CHAIN-SUPPORT.md`
+  (mainnet count; networks without a keyless provider), `OPEN-ITEMS.md`
+  (restoring default providers).
+- Total: 3 .rs files changed (0 new), +5 −7 lines; data and config files:
+  `chains.toml`, `tokens.toml`, `explorers.toml`, `chain-wiki.toml`,
+  `crypto-wiki.toml`, `derivation-profiles.json`,
+  `generate-derivation-profile-vectors.cjs`, `scripts/svgo.config.mjs`,
+  `icons/crypto/` (1 renamed, 2 removed); dependencies unchanged;
+  `cargo test` 1689 → 1689 passing.
+
 ## Beta 258: Add the runtime string tables
 
 - **The apps' string tables live here** (`strings/`)

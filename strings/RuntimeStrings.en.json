@@ -675,6 +675,7 @@
   "History": "History",
   "History & Cache": "History & Cache",
   "History Source": "History Source",
+  "History before %@ isn't kept by the network's nodes.": "History before %@ isn't kept by the network's nodes.",
   "History cursor does not match this query; restart pagination": "History cursor does not match this query; restart pagination",
   "Holdings": "Holdings",
   "Home": "Home",

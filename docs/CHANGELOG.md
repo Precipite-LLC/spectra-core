@@ -1,5 +1,20 @@
 # Changelog
 
+## Beta 265: Drop unused sentences from the string tables
+
+- **The seed import's Advanced card sentences leave the string tables**
+  (`strings/RuntimeStrings.{en,zh-Hans,zh-Hant}.json`:
+  `import_flow.advanced_in_effect_format`,
+  `import_flow.advanced_seed_subtitle` and `import_flow.advancedSubtitle`;
+  neither app shows the card any more)
+- **The setup and send pages' subtitles leave the string tables**
+  (`strings/RuntimeStrings.{en,zh-Hans,zh-Hant}.json`: 13 sentences, the
+  line under each Add Wallet setup page's title and under Send's first two
+  steps; neither app shows them any more)
+- Total: 0 .rs files changed; data files:
+  `strings/RuntimeStrings.{en,zh-Hans,zh-Hant}.json`; dependencies unchanged;
+  `cargo test` not run (no code changed).
+
 ## Beta 264: Order dashboard pins; add chain picker filters
 
 - **The dashboard's pins come in their order, apart from every asset that can

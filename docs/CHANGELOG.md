@@ -1,5 +1,83 @@
 # Changelog
 
+## Beta 264: Order dashboard pins; add chain picker filters
+
+- **The dashboard's pins come in their order, apart from every asset that can
+  be pinned** (`DashboardPins`, `WalletService::dashboard_pins`,
+  `PortfolioSnapshot.pins`; before: `dashboard_pin_options` and `pin_options`,
+  one list with the pins first, by symbol)
+  - `pinned` holds the pins in the order Home leads with them; a saved pin
+    whose asset is gone is left out.
+  - `options` holds every pinnable asset by symbol then token id, pinned or
+    not (before: pins first, so pinning moved an option).
+  - `DashboardPinOption.subtitle` is `None` for a catalog asset, whose pin
+    covers every network (before: the network of the deployment its artwork
+    came from, such as Ethereum for USDC); a custom token's is still
+    `network · contract`.
+  - `DashboardPinOption` serializes in camelCase, as its neighbours do:
+    `portfolio pins --json` reports `pinned` and `options`, each with
+    `tokenId` and `isPinned` (before: `options` with `token_id`, `is_pinned`).
+- **A pin moves before another pin or to the end**
+  (`StateCommand::MoveDashboardAssetPin`; the CLI's `portfolio move-pin
+  <token-id> [--before <token-id>]`)
+  - A token id or `before` that is not pinned is refused with `InvalidInput`.
+  - `portfolio pins` numbers the pins in order, then lists the rest.
+- **String tables** (`strings/`: "Pinned assets stay in the Assets list even
+  when their balance is zero." replaced, since a pin with no balance has no
+  row; `No pinned assets`, `Search for an asset to pin it.`, `Pin`, `Unpin`,
+  `Move Up` and `Move Down` new; `Pinned Assets` and `Pin Assets` are
+  置顶资产 and 置頂資產 in Chinese (before: 固定资产, fixed assets))
+- **The chain picker filters by Cosmos, Staking and ZK Rollup**
+  (`ChainTag::{Cosmos, Staking, ZkRollup}`, 14 tags; `core/data/chains.toml`;
+  the CLI's `chains --tag`)
+  - `cosmos` is derived from `Chain::is_cosmos`, the 13 Cosmos SDK networks
+    with Cosmos accounts; an SDK network with EVM accounts, such as Cronos or
+    Sei, stays `evm` alone.
+  - `staking` is derived from `Chain::supports_staking`: Solana, Sui, Aptos,
+    NEAR, Polkadot and ICP, never their testnets.
+  - `zk-rollup` is written on Scroll, zkSync Era, Linea, Starknet, Merlin and
+    Katana, and inherited by their testnets.
+  - The picker shows ZK Rollup after Layer 2, Cosmos after Substrate and
+    Staking after Payments.
+  - A chain search for `cosmos`, `staking` or `zk` now finds the chains with
+    that tag.
+  - `Cosmos` and `ZK Rollup` are new in `strings/`, the same in all three
+    tables.
+- **`utxo` and `substrate` are derived from the registry**
+  (`Chain::uses_account_utxo`, `Chain::is_substrate`; before: written on 15
+  and 4 mainnets in `core/data/chains.toml` and checked against those
+  functions; the same networks carry them, and `chains.toml` refuses them)
+- **A wallet has more history only once a page of it has been read, and a
+  failed read is reported** (`TransactionSnapshot`, `AppRefreshResult`)
+  - `wallets_with_more_history` leaves out a wallet with no page read (before:
+    every wallet not read to its end, so a wallet never read, or whose first
+    read failed, offered Load more over "No activity yet").
+  - `wallets_with_failed_history` is new: the wallets whose last history read
+    failed, from the run's diagnostics rows.
+  - `transactions_changed` is also set when a refresh changes either list
+    without storing a record (before: a failed read, or a first page that was
+    the last, left the front ends' lists as they were).
+  - `Some history couldn't be read from the network.` is new in `strings/`.
+- Tests: 6 new
+  - dashboard pins 5: pinning moving an option, a catalog asset naming one
+    network, a move landing in the wrong place or reporting an unchanged
+    order, a move naming an unpinned asset, and a gone asset's pin listed
+    (replaces the test of pins-first options).
+  - catalog tags (`tags_agree_with_the_registry` extended): a `cosmos` or
+    `staking` tag that disagrees with the registry, and a ZK rollup that is
+    not a layer 2.
+  - history status 1: a wallet with no page read offered more history, and a
+    failed read not reported or not cleared by a read that works.
+- Docs: `AGENTS.md` (Icons: each stretch of the edge drawn once, the full disc
+  or tile only where one colour shows all round, round joins on a closed
+  stroke, Skia as a second renderer to compare in).
+- Total: 13 .rs files changed, +464 −119 lines; data files:
+  `core/data/chains.toml`,
+  `strings/RuntimeStrings.{en,zh-Hans,zh-Hant}.json`;
+  dependencies unchanged;
+  `cargo test` 1692 → 1697 passing; `make test-cli` 62 → 62 passing;
+  `make lint` and `make check-icons` passing.
+
 ## Beta 263: List every token a wallet's address holds
 
 - **A wallet lists every token its address holds** (`WalletService::wallet_held_tokens`,

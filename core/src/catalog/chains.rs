@@ -841,8 +841,9 @@ mod explicit_network_catalog {
         ));
     }
 
-    /// Every test network's faucet is the one the audit checked live, and
-    /// only test networks have one.
+    /// Every test network's faucet is the one an audit checked live, the
+    /// newest record answering for a network, and only test networks have
+    /// one.
     #[test]
     #[should_panic(expected = "faucet must be an https page on a testnet")]
     fn a_mainnet_has_no_faucet() {

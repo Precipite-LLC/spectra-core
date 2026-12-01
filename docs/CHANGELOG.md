@@ -1,5 +1,90 @@
 # Changelog
 
+## Beta 277: Record token deployment sources; add 64 tokens
+
+- **Every token contract deployment's source is recorded or its absence
+  stated** ([record](../audits/tokens/notes.md#token-contract-sources-2026-11-30))
+  - 208 deployments no earlier record sourced, all 23 test contracts among
+    them, are named by their issuer or the list of the bridge that mints
+    them.
+  - 8 earlier-sourced deployments whose recorded source moved, closed or
+    stopped answering curl (ARB on Ethereum and Arbitrum, GNO on Arbitrum,
+    AXS on BNB Smart Chain, LEO, wBETH on two networks, NOT) are named by a
+    current one.
+- **Three deployments no issuer or bridge page names are removed**
+  (`core/data/tokens.toml`)
+  - CRV on Ink (`0xac73671a…`): neither Curve nor the Superchain token list
+    names it on Ink, the latter naming it for Unichain.
+  - ZK on Ethereum (`0x66a5cfb2…`) and DAI on zkSync Era (`0x4b9eb6c0…`):
+    only their bridges' on-chain registrations identified them.
+- **64 tokens are added, with 156 deployments**
+  ([2026-11-30 record](../audits/tokens/notes.md#thirty-three-tokens-added-on-2026-11-30),
+  [2026-12-01 record](../audits/tokens/notes.md#thirty-one-tokens-added-on-2026-12-01);
+  `core/data/tokens.toml`)
+  - WBT, BTW, RAIN, HTX, VVV, PIEVERSE, GT, NIGHT, LIT, 币安人生, DRV,
+    APEPE, FF, KITE, UB, GRASS, NFT (AINFT), BP, SENT, BEAM, ZBCN, SOON,
+    GEOD, GOMINING and JASMY, on the networks their issuer or the bridge
+    that mints them names.
+  - Eight stablecoins: U, USDGO, SOFID, EURCV, AUSD, USDF, USD0 and OUSD.
+  - FLUID, CVX, YFI, COW, SUSHI, ZRX, SYRUP, RSR, LPT, ARKM, NMR, GLM, AIOZ,
+    TRAC, ZEN, AXL, KAITO, ZAMA, VSN, KNTQ, MET, DBR, ICNT, 2Z, ATH, IO,
+    LISTA, WIN, USELESS, BABYDOGE and TURBO.
+  - 49 draw their issuer's mark (`icons/crypto/`, 49 new); HTX, PIEVERSE,
+    GT, whose brand terms forbid reproducing its mark, ZBCN, GOMINING,
+    USDGO, USD0, NMR, KAITO, VSN and the memecoins 币安人生, APEPE, USELESS,
+    BABYDOGE and TURBO draw the letter mark.
+- **The audits are seven folders of current information** (`audits/`,
+  [index](../audits/README.md))
+  - Tokens, icons, networks, endpoints, explorers, faucets and staking each
+    have a `README.md` table: one row per item, its source and the date it
+    was last checked. File names carry no dates.
+  - Each folder keeps every check: files of one kind are combined, each entry
+    carrying its check date, newest first, and each check's findings are a
+    dated section of the folder's `notes.md`.
+  - The tables also list items no check has covered: 4 test networks, the
+    sources of the 92 chain icons, and Polkadot's staking.
+  - BERA's icon is recorded as matching Berachain's brand-asset logo.
+  - `core/data/tokens.toml` and `testnet-tokens.toml` point to
+    `audits/tokens/README.md`; code and data comments point to these
+    folders.
+  - A test holds each test network's faucet to `audits/faucets/faucets.json`,
+    whose rows are each test network's newest check (`catalog::chains`
+    `faucets_are_the_audited_ones`).
+  - The endpoint probe runs from `audits/endpoints/probe` and finds the
+    repository root from there.
+- Measured: 2026-11-30, 555 contract deployments (532 mainnet, 23 test)
+  against issuer and bridge lists: none contradicts its issuer; 336 of 346
+  earlier sources still name theirs; CRV on Ink is the standard bridge's
+  token with 1 CRV in circulation
+  ([record](../audits/tokens/notes.md#token-contract-sources-2026-11-30)).
+- Measured: 2026-11-30, the 150 coin icons whose mark sits on a plain disc:
+  the median mark spans 66% of the disc on its longer side (quartiles 59%
+  and 71%).
+- Measured: 2026-11-30, 78 candidate deployments of 34 tokens CoinGecko
+  ranks among its 500 largest, each $150 million or more, read on chain at a
+  fixed block: all live, with their issuer's decimals; 73 added
+  ([record](../audits/tokens/notes.md#thirty-three-tokens-added-on-2026-11-30)).
+- Measured: 2026-12-01, 104 candidate deployments of 31 tokens CoinGecko
+  ranks among its 500 largest, each $37 million to $136 million, read on
+  chain at a fixed block: all live, with their issuer's decimals; 83 added,
+  21 with under $1,000 in circulation left out
+  ([record](../audits/tokens/notes.md#thirty-one-tokens-added-on-2026-12-01)).
+- Tests: 1 new
+  - Faucets 1: a test network's faucet differing from the audited one, or a
+    mainnet given a faucet.
+- Docs: `AGENTS.md` ("Docs": the audits row; "Keep them true": the audits
+  rule; "CHANGELOG": where measurements go), `CHAIN-SUPPORT.md` ("Fungible
+  assets": the source-audit paragraph and the 2026-11-30 and 2026-12-01
+  additions; its audit links), `OPEN-ITEMS.md` (its audit links); `audits/`
+  (new, 42 files).
+- Total: 10 .rs files changed, +51 −17 lines; data files `core/data/tokens.toml`
+  (three deployments removed, 64 tokens and 156 deployments added, header
+  comment), `core/data/testnet-tokens.toml` (header
+  comment), `core/data/endpoints.toml` and `chains.toml` (comments),
+  `icons/crypto/` (49 new);
+  dependencies unchanged; `cargo test` 1761 → 1762 passing; `make lint`, `make
+  test-cli` and `make check-icons` passing.
+
 ## Beta 276: Add test networks for nine chain families
 
 - **Cosmos Hub, Osmosis and Injective test networks**

@@ -4,7 +4,9 @@
 //! Every fact here is bound into what a transaction signs (the chain id, the
 //! fee denomination, the public key's type) or decides what an address is
 //! (the prefix, the key type), so a network is known by its variant rather
-//! than by anything a node answers. Each test network
+//! than by anything a node answers. The sources and the dated readings that
+//! confirm each value, the mainnets' and the test networks', are in
+//! `audits/networks/` (`network-facts.json`). Each test network
 //! has its mainnet's facts but for its chain id and measured block time.
 
 use super::*;

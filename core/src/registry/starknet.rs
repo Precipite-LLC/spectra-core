@@ -5,7 +5,8 @@
 //! address is the hash of the account class, its constructor's arguments and
 //! a salt. Spectra's accounts are Ready's (formerly Argent X), the most used
 //! Starknet wallet: Argent account 0.4.0, owned by one Stark key with no
-//! guardian, deployed by the account itself.
+//! guardian, deployed by the account itself. The sources and the dated
+//! readings behind each value are in `audits/networks/notes.md`.
 
 use super::*;
 
@@ -32,7 +33,8 @@ const MAINNET: StarknetNetwork = StarknetNetwork {
 };
 
 /// Sepolia, whose STRK contract and Argent 0.4.0 class are mainnet's: only
-/// the chain id a transaction hash binds differs.
+/// the chain id a transaction hash binds differs
+/// (audits/networks/notes.md#five-account-test-networks-2026-11-30).
 const SEPOLIA: StarknetNetwork = StarknetNetwork {
     chain_id: "SN_SEPOLIA",
     ..MAINNET

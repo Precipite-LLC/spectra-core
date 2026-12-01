@@ -6,7 +6,9 @@
 //! of the protocol that will apply it, so `send::tezos` refuses to build or
 //! sign while a node names a protocol that is not listed here; a new
 //! protocol is added once its manager-operation encoding has been checked
-//! against Taquito's forger and the network's own operations.
+//! against Taquito's forger and the network's own operations. The sources
+//! and the dated readings that confirm each value are in
+//! `audits/networks/notes.md`.
 
 use super::*;
 
@@ -94,7 +96,8 @@ const MAINNET: TezosNetwork = TezosNetwork {
 };
 
 /// Shadownet, the long-running test network that replaced Ghostnet, runs
-/// mainnet's protocol and fee rule; only its chain id differs.
+/// mainnet's protocol and fee rule; only its chain id differs
+/// (audits/networks/notes.md#tezos-shadownet-2026-11-30).
 const SHADOWNET: TezosNetwork = TezosNetwork {
     chain_id: "NetXsqzbfFenSTS",
     ..MAINNET

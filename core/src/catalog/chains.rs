@@ -841,9 +841,33 @@ mod explicit_network_catalog {
         ));
     }
 
-    /// Every test network's faucet is the one an audit checked live, the
-    /// newest record answering for a network, and only test networks have
-    /// one.
+    /// Every test network's faucet is the one the newest audit of it checked
+    /// live, and only test networks have one.
+    #[test]
+    fn faucets_are_the_audited_ones() {
+        let audit: serde_json::Value =
+            serde_json::from_str(include_str!("../../../audits/faucets/faucets.json")).unwrap();
+        let audited: std::collections::HashMap<&str, Option<&str>> = audit["faucets"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|row| (row["chain"].as_str().unwrap(), row["url"].as_str()))
+            .collect();
+        for chain in crate::registry::Chain::all() {
+            if chain.is_testnet() {
+                assert_eq!(
+                    chain.faucet_url(),
+                    *audited
+                        .get(chain.str_id())
+                        .unwrap_or_else(|| panic!("{chain} unaudited")),
+                    "{chain}"
+                );
+            } else {
+                assert_eq!(chain.faucet_url(), None, "{chain}");
+            }
+        }
+    }
+
     #[test]
     #[should_panic(expected = "faucet must be an https page on a testnet")]
     fn a_mainnet_has_no_faucet() {

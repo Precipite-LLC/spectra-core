@@ -2,6 +2,37 @@
 
 What each icon check found, newest first. Per-icon data is in [icons.json](icons.json).
 
+## Structure against the official artwork, 2026-12-01
+
+Checked: 2026-12-01.
+
+All 316 icons were compared with the issuer's own artwork:
+- a coin or token with the issuer's round token icon, or its logomark where it has none;
+- a chain with the project's own square icon: a brand-kit app icon or avatar, the official GitHub organisation avatar, or the site's touch icon.
+
+For each icon the record in [icons.json](icons.json) holds the official files and their URLs and the anatomy of ours: which layers are the logo, and whether the container colour is part of it, as Bitcoin Gold's gold ring is. It also holds the mark's width, height and offset as a share of the container, measured the same way in CoreSVG for the official file and for ours, and for an icon drawn from an official file, that file, its SHA-256 and where it came from. Each icon was viewed beside the official artwork, at full size and at 40 points on light and dark backgrounds.
+
+**Findings.**
+- Coin icons: 158 of 224 match the issuer's round token, 2 differ and 60 have no official container to compare. 4 could not be verified, because the official site refused automated access or offers only a 3D render.
+- Chain icons: 64 of 92 match the project's own square icon, 5 differ and 23 have none.
+
+**Single icons.**
+- `chain/unichain` draws Unichain's own network icon, not Uniswap's unicorn.
+- Both Polkadot icons draw the current mark.
+- Both Akash icons draw the red sign on white: the 2026 brand book says Akash Red is "never used as a full background".
+- `chain/optimism` draws the OP Mainnet symbol; Optimism's brand reserves the OP token icon for avatars and tokens.
+- `crypto/allora` draws the ALLO token's squid, not the ring-and-squid logo.
+- `crypto/immutable` draws our symbol's paths, set white on black as its own token draws it, because that token exists only as PNG.
+- `chain/world-chain` draws the logomark with its ring on the black tile.
+
+**Sizes.**
+- Avalanche's and Dash's chain icons and 1inch's coin icon are smaller than the official proportion: 85%, 90% and 90% of it.
+- 7 icons differ from the official artwork, among them:
+  - `chain/digibyte`: the official square is the round symbol on white, which the chain library does not draw.
+  - `crypto/axieinfinity`: Sky Mavis's own token icon exists only as PNG and is not traced.
+
+**Edges.** Many icons have a container edge that nearly disappears on one app background, with an edge contrast under 1.3: 67 on white and 90 on #1C1C1E. Each record in [icons.json](icons.json) holds that contrast as `edge_contrast`. The artwork keeps the issuers' colours. Instead, both apps draw a 0.5-point hairline inside every badge, in the text colour at 8%. 8% was chosen over 12% from a preview of the whole library on white, #F2F2F7, #1C1C1E and black.
+
 ## Layout and letter marks, 2026-11-30
 
 Checked: 2026-11-30.

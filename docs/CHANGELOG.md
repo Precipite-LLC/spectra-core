@@ -1,5 +1,16 @@
 # Changelog
 
+## Beta 278: Record icon checks against issuer artwork
+
+- **Every icon is recorded against its issuer's own artwork** (`audits/icons/`,
+  [record](../audits/icons/notes.md#structure-against-the-official-artwork-2026-12-01)).
+- Docs: `AGENTS.md` ("Icons": sizing and placing a mark as its issuer does,
+  judging icons as the apps show them, the apps' badge hairline);
+  `audits/icons/` (README, `icons.json`, `notes.md`).
+- Total: 0 .rs files changed; dependencies unchanged; `make check-icons` and
+  `cargo test every_named_mark_ships_a_file` passing, the full `cargo test`
+  not run.
+
 ## Beta 277: Record token deployment sources; add 64 tokens
 
 - **Every token contract deployment's source is recorded or its absence

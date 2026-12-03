@@ -2,6 +2,34 @@
 
 What each icon check found, newest first. Per-icon data is in [icons.json](icons.json).
 
+## cbBTC's ring, 2026-12-02
+
+Checked: 2026-12-02.
+
+Coinbase's two wrapped assets share one style: a white disc in a #0052FF
+ring. `cbeth`'s white disc is r 29.05, 90.8% of the disc, as Coinbase's own
+cbETH icon; `cbbtc`, which has no official icon, has the same r 29.05, and
+the two rings measure the same width in CoreSVG.
+
+## Chain icon sizes: Avalanche, Kaspa and Babylon, 2026-12-02
+
+Checked: 2026-12-02.
+
+Each icon was drawn beside the official artwork, at full size and at 40
+points among the library on white and #1C1C1E with the apps' hairline.
+CoreSVG and Chromium measure the same box for each.
+
+- `chain/avalanche`: the mark is at 85% of the official touch icon's
+  proportion, 65.1% × 57.1% of the tile, its box centred as in the official
+  icon. At the official proportion the mark looks too large beside the
+  library.
+- `chain/kaspa`: Kaspa has no square icon. The tile stands in for the logo's
+  teal blob and the K is drawn white on it by itself: 40.6% × 57.1% of the
+  tile, its proportion to the blob in the official logo.
+- `chain/babylon`: babylonlabs.io's icon draws its square symbol at 75.0% ×
+  72.8%, which fills the tile beside the library. Ours is at 80% of that:
+  60.0% × 58.2%.
+
 ## Structure against the official artwork, 2026-12-01
 
 Checked: 2026-12-01.

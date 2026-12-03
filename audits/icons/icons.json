@@ -2729,6 +2729,13 @@
    "artwork_name": "cbbtc",
    "checks": [
     {
+     "checked": "2026-12-02",
+     "check": "layout",
+     "kind": "layout",
+     "renderers": "the two rings measure the same width in CoreSVG",
+     "reason": "Coinbase's two wrapped assets share one ring; cbETH's follows Coinbase's own cbETH icon, and cbBTC has no official icon"
+    },
+    {
      "checked": "2026-12-01",
      "check": "structure inventory",
      "kind": "structure",
@@ -2782,7 +2789,7 @@
     }
    ],
    "file": "icons/crypto/cbbtc.svg",
-   "latest_checked": "2026-12-01"
+   "latest_checked": "2026-12-02"
   },
   {
    "artwork_name": "cbeth",
@@ -15324,6 +15331,13 @@
    "artwork_name": "chain/avalanche",
    "checks": [
     {
+     "checked": "2026-12-02",
+     "check": "layout",
+     "kind": "layout",
+     "adjustment": "mark scaled to 85% of the official proportion by choice",
+     "renderers": "CoreSVG and Chromium measure the same box"
+    },
+    {
      "checked": "2026-12-01",
      "check": "structure inventory",
      "kind": "structure",
@@ -15372,11 +15386,18 @@
     }
    ],
    "file": "icons/chain/avalanche.svg",
-   "latest_checked": "2026-12-01"
+   "latest_checked": "2026-12-02"
   },
   {
    "artwork_name": "chain/babylon",
    "checks": [
+    {
+     "checked": "2026-12-02",
+     "check": "layout",
+     "kind": "layout",
+     "adjustment": "mark scaled to 80% of the official proportion by choice",
+     "renderers": "CoreSVG and Chromium measure the same box"
+    },
     {
      "checked": "2026-12-01",
      "check": "structure inventory",
@@ -15425,7 +15446,7 @@
     }
    ],
    "file": "icons/chain/babylon.svg",
-   "latest_checked": "2026-12-01"
+   "latest_checked": "2026-12-02"
   },
   {
    "artwork_name": "chain/band",
@@ -17182,6 +17203,15 @@
    "artwork_name": "chain/kaspa",
    "checks": [
     {
+     "checked": "2026-12-02",
+     "check": "layout",
+     "kind": "layout",
+     "adjustment": "the K at the logo's own proportion to its blob, by choice",
+     "source_file": "icon.svg (kaspa.org's site icon, the K path)",
+     "source_sha256": "661189d5b74289214107f246fbfdf893487149bd3acd1b80982d38751af51f32",
+     "renderers": "CoreSVG and Chromium measure the same box"
+    },
+    {
      "checked": "2026-12-01",
      "check": "structure inventory",
      "kind": "structure",
@@ -17226,7 +17256,7 @@
     }
    ],
    "file": "icons/chain/kaspa.svg",
-   "latest_checked": "2026-12-01"
+   "latest_checked": "2026-12-02"
   },
   {
    "artwork_name": "chain/katana",

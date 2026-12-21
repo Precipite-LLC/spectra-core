@@ -329,6 +329,23 @@ fn encode_fields(
     Ok(out)
 }
 
+/// A signed transaction's id, single- or multi-signed: SHA-512Half of the
+/// `TXN\0` prefix and the whole serialization, as rippled's
+/// `STTx::getTransactionID` hashes it.
+pub(crate) fn transaction_hash(blob: &[u8]) -> [u8; 32] {
+    let mut data = b"TXN\0".to_vec();
+    data.extend_from_slice(blob);
+    sha512_half(&data)
+}
+
+/// [`transaction_hash`] of a signed blob in hex, spelled as rippled names a
+/// transaction: in uppercase hex.
+pub(crate) fn transaction_id(signed_hex: &str) -> Result<String, SendError> {
+    let blob = hex::decode(signed_hex)
+        .map_err(|_| SendError::invalid("XRP: the signed transaction is not hex"))?;
+    Ok(hex::encode_upper(transaction_hash(&blob)))
+}
+
 pub(super) fn push_vl(out: &mut Vec<u8>, data: &[u8]) {
     let len = data.len();
     if len < 193 {

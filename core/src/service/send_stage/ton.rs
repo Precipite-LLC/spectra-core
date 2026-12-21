@@ -55,8 +55,7 @@ impl WalletService {
                     "Jetton precision changed; review again",
                 ));
             }
-            if self
-                .ton_transfer_wallet(chain, &stored.view.sender, &plan.master, *amount)
+            if ton_transfer_wallet(&client, chain, &stored.view.sender, &plan.master, *amount)
                 .await?
                 != plan.source_wallet
             {
@@ -96,9 +95,8 @@ impl WalletService {
                 }
                 let client = ToncenterV2Client::new(eps);
                 let jetton = if let Some(master) = &request.contract_address {
-                    let source_wallet = self
-                        .ton_transfer_wallet(chain, sender, master, amount)
-                        .await?;
+                    let source_wallet =
+                        ton_transfer_wallet(&client, chain, sender, master, amount).await?;
                     Some(crate::send::ton::PreparedJettonTransfer {
                         master: master.clone(),
                         source_wallet,
@@ -222,46 +220,38 @@ impl WalletService {
             _ => false,
         })
     }
+}
 
-    async fn ton_transfer_wallet(
-        &self,
-        chain: Chain,
-        owner: &str,
-        master: &str,
-        amount: u128,
-    ) -> Result<String, SpectraBridgeError> {
-        let canonical = |value: &str| {
-            crate::catalog::tokens::normalize_token_identifier(Some(value.to_string()), chain)
-                .ok_or_else(|| SpectraBridgeError::invalid("Invalid TON account identity"))
-        };
-        let master = canonical(master)?;
-        let owner = canonical(owner)?;
-        let client = crate::api::toncenter_v3::ToncenterV3Client::new(Arc::new(
-            self.api_endpoints(
-                chain,
-                EndpointApi::ToncenterV3,
-                &[
-                    EndpointCapability::Verification,
-                    EndpointCapability::TokenBalance,
-                ],
-            )
-            .await?,
+/// The sender's jetton wallet for `master`: the one the master's TEP-74
+/// `get_wallet_address` computes for `owner`, once that wallet's own
+/// `get_wallet_data` names the same owner and master and holds `amount`.
+/// The master is the reviewed token's contract, never an indexer's answer,
+/// and no indexer row is read: it could only repeat what the master
+/// computes, or name another contract.
+async fn ton_transfer_wallet(
+    client: &ToncenterV2Client,
+    chain: Chain,
+    owner: &str,
+    master: &str,
+    amount: u128,
+) -> Result<String, SpectraBridgeError> {
+    let canonical = |value: &str| {
+        crate::catalog::tokens::normalize_token_identifier(Some(value.to_string()), chain)
+            .ok_or_else(|| SpectraBridgeError::invalid("Invalid TON account identity"))
+    };
+    let master = canonical(master)?;
+    let owner = canonical(owner)?;
+    let wallet = client.fetch_jetton_wallet_address(&master, &owner).await?;
+    let held = client.fetch_jetton_wallet_data(&wallet).await?;
+    if held.owner != owner || held.jetton != master {
+        return Err(SpectraBridgeError::invalid(
+            "Jetton source wallet owner or master mismatch",
         ));
-        let wallet = client.fetch_transfer_wallet(&owner, &master).await?;
-        if canonical(&wallet.owner)? != owner || canonical(&wallet.jetton)? != master {
-            return Err(SpectraBridgeError::invalid(
-                "Jetton source wallet owner or master mismatch",
-            ));
-        }
-        let balance: u128 = wallet
-            .balance
-            .parse()
-            .map_err(|_| SpectraBridgeError::invalid("Invalid jetton balance"))?;
-        if balance < amount {
-            return Err(SpectraBridgeError::failure("Insufficient jetton balance"));
-        }
-        canonical(&wallet.address)
     }
+    if held.balance < amount {
+        return Err(SpectraBridgeError::failure("Insufficient jetton balance"));
+    }
+    Ok(wallet)
 }
 
 #[cfg(test)]

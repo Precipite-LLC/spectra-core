@@ -1,7 +1,9 @@
-//! The TON Center v2 adapter: balances, wallet seqno, transaction history
-//! and BOC submission. Jettons are `toncenter_v3`.
+//! The TON Center v2 adapter: balances, get-methods (a wallet's seqno, a
+//! jetton master's wallets and what a jetton wallet holds), transaction
+//! history and BOC submission. The jetton indexer is `toncenter_v3`.
 
 use crate::api::error::{ApiError, OrDecode};
+use base64::{Engine, engine::general_purpose::STANDARD};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
@@ -51,6 +53,17 @@ pub struct TonAccountState {
     pub nanotons: u64,
     pub code: Vec<u8>,
     pub data: Vec<u8>,
+}
+
+/// What TEP-74's `get_wallet_data` says of a jetton wallet. Addresses are
+/// raw, `wc:hex`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct JettonWalletData {
+    /// In the jetton's base units.
+    pub balance: u128,
+    pub owner: String,
+    /// The jetton master the wallet belongs to.
+    pub jetton: String,
 }
 
 pub struct ToncenterV2Client {
@@ -156,7 +169,6 @@ impl ToncenterV2Client {
             if response["ok"].as_bool() != Some(true) {
                 return Err(ApiError::rejected("TON account information refused"));
             }
-            use base64::Engine;
             let boc = |field: &str| {
                 base64::engine::general_purpose::STANDARD
                     .decode(result[field].as_str().unwrap_or_default())
@@ -200,33 +212,76 @@ impl ToncenterV2Client {
                 ));
             }
         }
+        self.run_get_method(address, "seqno", json!([]), |stack| match stack {
+            [seqno] => u32::try_from(stack_number(seqno)?)
+                .map_err(|_| ApiError::decode("TON: invalid seqno range")),
+            _ => Err(ApiError::decode("TON: invalid seqno stack")),
+        })
+        .await
+    }
+
+    /// The jetton wallet the master at `master` keeps for `owner`, as the
+    /// master's own TEP-74 `get_wallet_address` computes it: a raw address.
+    /// Both addresses are raw; the caller has checked their network.
+    pub async fn fetch_jetton_wallet_address(
+        &self,
+        master: &str,
+        owner: &str,
+    ) -> Result<String, ApiError> {
+        let argument = address_argument(owner)?;
+        self.run_get_method(
+            master,
+            "get_wallet_address",
+            json!([argument]),
+            wallet_address_answer,
+        )
+        .await
+    }
+
+    /// TEP-74 `get_wallet_data` of the jetton wallet at the raw address
+    /// `wallet`.
+    pub async fn fetch_jetton_wallet_data(
+        &self,
+        wallet: &str,
+    ) -> Result<JettonWalletData, ApiError> {
+        self.run_get_method(wallet, "get_wallet_data", json!([]), wallet_data_answer)
+            .await
+    }
+
+    /// What `read` makes of the stack `method` leaves on the contract at
+    /// `address`, from the first endpoint whose run exits with code 0, as
+    /// @ton/ton's `runMethod` requires, and whose stack `read` accepts.
+    async fn run_get_method<T>(
+        &self,
+        address: &str,
+        method: &str,
+        stack: Value,
+        read: impl Fn(&[Value]) -> Result<T, ApiError>,
+    ) -> Result<T, ApiError> {
+        let body = json!({"address": address, "method": method, "stack": stack});
+        let (body, read) = (&body, &read);
         race(&self.endpoints, |base| {
             let client = self.client.clone();
             let url = format!("{}/runGetMethod", base.trim_end_matches('/'));
-            let body = json!({"address": address, "method": "seqno", "stack": []});
             async move {
                 let response: Value = client
-                    .post_json(&url, &body, RetryProfile::ChainRead)
+                    .post_json(&url, body, RetryProfile::ChainRead)
                     .await?;
-                if response["ok"].as_bool() != Some(true)
-                    || response["result"]["exit_code"].as_i64() != Some(0)
-                {
-                    return Err(ApiError::Decode("TON: seqno get method failed".into()));
+                let result = &response["result"];
+                let exit_code = result["exit_code"]
+                    .as_i64()
+                    .filter(|_| response["ok"].as_bool() == Some(true))
+                    .ok_or_else(|| ApiError::decode(format!("TON: {method} did not run")))?;
+                if exit_code != 0 {
+                    return Err(ApiError::decode(format!(
+                        "TON: {method} failed with exit code {exit_code}"
+                    )));
                 }
-                let stack = response["result"]["stack"]
-                    .as_array()
-                    .or_decode("TON: missing seqno stack")?;
-                if stack.len() != 1 || stack[0][0].as_str() != Some("num") {
-                    return Err(ApiError::Decode("TON: invalid seqno stack".into()));
-                }
-                let value = stack[0][1].as_str().or_decode("TON: missing seqno value")?;
-                u32::from_str_radix(
-                    value
-                        .strip_prefix("0x")
-                        .or_decode("TON: invalid seqno encoding")?,
-                    16,
+                read(
+                    result["stack"].as_array().ok_or_else(|| {
+                        ApiError::decode(format!("TON: {method} returned no stack"))
+                    })?,
                 )
-                .map_err(|_| ApiError::Decode("TON: invalid seqno range".into()))
             }
         })
         .await
@@ -273,6 +328,84 @@ impl ToncenterV2Client {
             truncated_before: None,
         })
     }
+}
+
+/// An address as a get-method argument: a slice holding its `addr_std`,
+/// written as @ton/ton's HttpApi writes one, `["tvm.Slice", <BoC>]`.
+fn address_argument(address: &str) -> Result<Value, ApiError> {
+    let address = crate::derivation::ton::parse_ton_address(address).map_err(ApiError::invalid)?;
+    let mut cell = crate::derivation::ton_cell::Cell::default();
+    cell.address(address.workchain, &address.account_id)
+        .map_err(ApiError::invalid)?;
+    let boc = cell.to_boc().map_err(ApiError::invalid)?;
+    Ok(json!(["tvm.Slice", STANDARD.encode(boc)]))
+}
+
+/// `get_wallet_address`'s answer: one slice, the wallet's address.
+fn wallet_address_answer(stack: &[Value]) -> Result<String, ApiError> {
+    match stack {
+        [wallet] => stack_address(wallet),
+        _ => Err(ApiError::decode(
+            "TON: get_wallet_address must return one address",
+        )),
+    }
+}
+
+/// `get_wallet_data`'s answer, in TEP-74's order: the balance, the owner,
+/// the master and the wallet's code, which is not read.
+fn wallet_data_answer(stack: &[Value]) -> Result<JettonWalletData, ApiError> {
+    let [balance, owner, jetton, code] = stack else {
+        return Err(ApiError::decode(
+            "TON: get_wallet_data must return four values",
+        ));
+    };
+    if code[0].as_str() != Some("cell") || !code[1]["bytes"].is_string() {
+        return Err(ApiError::decode(
+            "TON: get_wallet_data returned no wallet code",
+        ));
+    }
+    Ok(JettonWalletData {
+        balance: stack_number(balance)?,
+        owner: stack_address(owner)?,
+        jetton: stack_address(jetton)?,
+    })
+}
+
+/// A `num` stack entry that is not negative. TON Center writes one in hex,
+/// `["num", "0x2a"]`, and a negative one as `-0x…`.
+fn stack_number(entry: &Value) -> Result<u128, ApiError> {
+    let digits = match entry.as_array().map(Vec::as_slice) {
+        Some([kind, Value::String(value)]) if kind == "num" => value.strip_prefix("0x"),
+        _ => None,
+    }
+    .filter(|digits| !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_hexdigit()))
+    .or_decode("TON: get-method value is not a non-negative number")?;
+    u128::from_str_radix(digits, 16)
+        .map_err(|_| ApiError::decode("TON: get-method number exceeds 128 bits"))
+}
+
+/// A slice stack entry holding one `addr_std` and nothing else, on the basic
+/// or master workchain: the raw address `wc:hex`. TON Center writes a slice
+/// it returns as a cell, `["cell", {"bytes": <BoC>}]`.
+fn stack_address(entry: &Value) -> Result<String, ApiError> {
+    let boc = match entry.as_array().map(Vec::as_slice) {
+        Some([kind, cell]) if kind == "cell" || kind == "slice" => cell["bytes"].as_str(),
+        _ => None,
+    }
+    .or_decode("TON: get-method value is not a slice")?;
+    let bytes = STANDARD
+        .decode(boc)
+        .map_err(|_| ApiError::decode("TON: get-method slice is not base64"))?;
+    let cell = crate::derivation::ton::cell_from_boc(&bytes).map_err(ApiError::decode)?;
+    let mut reader = cell.reader();
+    let (workchain, account) = reader.address().map_err(ApiError::decode)?;
+    reader.end().map_err(ApiError::decode)?;
+    if !matches!(workchain, 0 | -1) {
+        return Err(ApiError::decode(
+            "TON: get-method address on another workchain",
+        ));
+    }
+    Ok(format!("{workchain}:{}", hex::encode(account)))
 }
 
 #[derive(Deserialize)]
@@ -364,7 +497,6 @@ impl ToncenterV2Client {
                     .and_then(Value::as_str)
                     .or_decode("TON broadcast: missing message hash")?
                     .to_string();
-                use base64::Engine;
                 if base64::engine::general_purpose::STANDARD
                     .decode(&hash)
                     .map_err(|_| ApiError::Decode("TON broadcast: invalid hash".into()))?
@@ -535,5 +667,196 @@ mod network_identity_tests {
                 assert_eq!(client.verify_network(chain).await.is_ok(), accepted);
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod jetton_get_method_tests {
+    use super::*;
+    use std::sync::Arc;
+    use wiremock::{Mock, MockServer, ResponseTemplate, matchers::path};
+
+    /// @ton/ton's requests and answers: core/tests/fixtures/ton-get-method.json.
+    fn vectors() -> Value {
+        serde_json::from_str(include_str!("../../tests/fixtures/ton-get-method.json")).unwrap()
+    }
+
+    fn cell(boc: &str) -> crate::derivation::ton_cell::Cell {
+        crate::derivation::ton::cell_from_boc(&STANDARD.decode(boc).unwrap()).unwrap()
+    }
+
+    /// A node answering every get-method with `result`.
+    async fn node(result: Value) -> (MockServer, ToncenterV2Client) {
+        let server = MockServer::start().await;
+        Mock::given(path("/runGetMethod"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(result))
+            .mount(&server)
+            .await;
+        let client = ToncenterV2Client::new(Arc::new(vec![server.uri()]));
+        (server, client)
+    }
+
+    fn ran(stack: Value) -> Value {
+        json!({"ok": true, "result": {"exit_code": 0, "stack": stack}})
+    }
+
+    /// The owner goes to `get_wallet_address` as the slice @ton/ton sends,
+    /// the master answers in TON Center's form, and the address read is the
+    /// one the SDK reads.
+    #[tokio::test]
+    async fn the_masters_answer_is_read_as_the_sdk_reads_it() {
+        let vectors = vectors();
+        let master = vectors["master"].as_str().unwrap();
+        let answer = &vectors["wallet_address"][0];
+        for argument in vectors["arguments"].as_array().unwrap() {
+            let (server, client) = node(ran(answer["stack"].clone())).await;
+            let owner =
+                crate::derivation::ton::parse_ton_address(argument["owner"].as_str().unwrap())
+                    .unwrap();
+            assert_eq!(
+                format!("{}:{}", owner.workchain, hex::encode(owner.account_id)),
+                argument["raw"].as_str().unwrap()
+            );
+            assert_eq!(
+                client
+                    .fetch_jetton_wallet_address(master, argument["raw"].as_str().unwrap())
+                    .await
+                    .unwrap(),
+                answer["address"].as_str().unwrap()
+            );
+            let request = &server.received_requests().await.unwrap()[0];
+            let body: Value = serde_json::from_slice(&request.body).unwrap();
+            assert_eq!(body["address"], master);
+            assert_eq!(body["method"], "get_wallet_address");
+            let [sent] = body["stack"].as_array().unwrap().as_slice() else {
+                panic!("one argument: {body}");
+            };
+            let [expected] = argument["stack"].as_array().unwrap().as_slice() else {
+                panic!("one argument in the vector");
+            };
+            assert_eq!(sent[0], expected[0], "the stack entry's type");
+            // The BoC's framing may differ (@ton/ton adds a CRC); the cell
+            // it carries may not.
+            assert_eq!(
+                cell(sent[1].as_str().unwrap()),
+                cell(expected[1].as_str().unwrap())
+            );
+            assert_eq!(
+                hex::encode(cell(sent[1].as_str().unwrap()).hash_depth().0),
+                argument["cell_hash"].as_str().unwrap()
+            );
+        }
+        for answer in vectors["wallet_address"].as_array().unwrap() {
+            assert_eq!(
+                wallet_address_answer(answer["stack"].as_array().unwrap()).unwrap(),
+                answer["address"].as_str().unwrap()
+            );
+        }
+    }
+
+    /// `get_wallet_data` is read in TEP-74's order, as the SDK reads it,
+    /// up to a balance of 2^120 − 1.
+    #[test]
+    fn wallet_data_is_read_as_the_sdk_reads_it() {
+        for data in vectors()["wallet_data"].as_array().unwrap() {
+            assert_eq!(
+                wallet_data_answer(data["stack"].as_array().unwrap()).unwrap(),
+                JettonWalletData {
+                    balance: data["balance"].as_str().unwrap().parse().unwrap(),
+                    owner: data["owner"].as_str().unwrap().into(),
+                    jetton: data["jetton"].as_str().unwrap().into(),
+                }
+            );
+        }
+    }
+
+    /// A run that exits with another code, did not run, or leaves anything
+    /// but the values TEP-74 names is refused: the SDK's refusals, and an
+    /// address slice with more in it, an address off both workchains, a
+    /// negative or too wide balance and a missing wallet code.
+    #[tokio::test]
+    async fn a_failed_or_malformed_get_method_names_no_wallet() {
+        let vectors = vectors();
+        let master = vectors["master"].as_str().unwrap();
+        let owner = vectors["arguments"][0]["raw"].as_str().unwrap();
+        for refused in vectors["refused"].as_array().unwrap() {
+            let (_server, client) = node(refused["response"].clone()).await;
+            assert!(
+                client
+                    .fetch_jetton_wallet_address(master, owner)
+                    .await
+                    .is_err(),
+                "{}",
+                refused["name"]
+            );
+        }
+        let address = |bits: &[(u64, usize)]| {
+            let mut cell = crate::derivation::ton_cell::Cell::default();
+            for (value, width) in bits {
+                cell.uint(*value, *width).unwrap();
+            }
+            json!(["cell", {"bytes": STANDARD.encode(cell.to_boc().unwrap())}])
+        };
+        let account = (0x33, 8);
+        let standard = [(4, 3), (0, 8)]
+            .into_iter()
+            .chain(std::iter::repeat_n(account, 32))
+            .collect::<Vec<_>>();
+        assert_eq!(
+            wallet_address_answer(&[address(&standard)]).unwrap(),
+            format!("0:{}", "33".repeat(32))
+        );
+        let mut longer = standard.clone();
+        longer.push((1, 1));
+        let mut workchain = standard.clone();
+        workchain[1] = (1, 8);
+        for (name, response) in [
+            ("did not run", json!({"ok": false, "error": "not found"})),
+            ("no exit code", json!({"ok": true, "result": {"stack": []}})),
+            (
+                "uninitialized",
+                json!({"ok": true, "result": {"exit_code": -13, "stack": [["num", "0x0"]]}}),
+            ),
+            (
+                "alternative exit",
+                json!({"ok": true, "result": {"exit_code": 1, "stack": [address(&standard)]}}),
+            ),
+            ("more than an address", ran(json!([address(&longer)]))),
+            ("another workchain", ran(json!([address(&workchain)]))),
+            (
+                "two values",
+                ran(json!([address(&standard), address(&standard)])),
+            ),
+        ] {
+            let (_server, client) = node(response).await;
+            assert!(
+                client
+                    .fetch_jetton_wallet_address(master, owner)
+                    .await
+                    .is_err(),
+                "{name}"
+            );
+        }
+        let data = &vectors["wallet_data"][1]["stack"];
+        assert!(wallet_data_answer(data.as_array().unwrap()).is_ok());
+        for (index, entry, name) in [
+            (0, json!(["num", "-0x1"]), "negative balance"),
+            (
+                0,
+                json!(["num", format!("0x1{}", "0".repeat(32))]),
+                "balance past 128 bits",
+            ),
+            (0, json!(["num", "0x+1"]), "signed digits"),
+            (1, json!(["num", "0x1"]), "owner as a number"),
+            (3, json!(["num", "0x1"]), "code as a number"),
+        ] {
+            let mut stack = data.clone();
+            stack[index] = entry;
+            assert!(
+                wallet_data_answer(stack.as_array().unwrap()).is_err(),
+                "{name}"
+            );
+        }
+        assert!(wallet_data_answer(&data.as_array().unwrap()[..3]).is_err());
     }
 }

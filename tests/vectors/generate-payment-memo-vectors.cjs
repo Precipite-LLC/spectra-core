@@ -1,11 +1,13 @@
 // Destination tags and memos as each network's own SDK builds and signs
 // them: XRP Payments (XRP and an issued currency) and AccountDelete with a
 // DestinationTag, Stellar payments (native and a credit asset) and
-// AccountMerge with a text or ID memo.
+// AccountMerge with a text or ID memo; each with the id its SDK gives the
+// signed transaction.
 // node tests/vectors/generate-payment-memo-vectors.cjs
 const fs = require('node:fs');
 const codec = require('ripple-binary-codec');
 const keypairs = require('ripple-keypairs');
+const { hashes } = require('xrpl');
 const stellar = require('@stellar/stellar-base');
 
 const ISSUER = 'rhub8VRN55s94qWKDv6jmDy1pUykJzF3wq';
@@ -20,7 +22,8 @@ function xrpl() {
   const sign = transaction => {
     const signingHex = codec.encodeForSigning(transaction);
     transaction.TxnSignature = keypairs.sign(signingHex, privateKey);
-    return { transaction, signed_hex: codec.encode(transaction) };
+    const signedHex = codec.encode(transaction);
+    return { transaction, signed_hex: signedHex, hash: hashes.hashSignedTx(signedHex) };
   };
   const base = (type, sequence) => ({
     TransactionType: type, Flags: 0, Sequence: sequence, LastLedgerSequence: sequence + 95_000_000, Fee: '12',
@@ -54,7 +57,7 @@ function stellarVectors() {
       { fee: '100', networkPassphrase: passphrase, memo, timebounds: { minTime: 0, maxTime: MAX_TIME } },
     ).addOperation(operation).build();
     transaction.sign(source);
-    return transaction.toEnvelope().toXDR('base64');
+    return { envelope_b64: transaction.toEnvelope().toXDR('base64'), hash: transaction.hash().toString('hex') };
   };
   const usdc = new stellar.Asset('USDC', issuer);
   const native = stellar.Asset.native();
@@ -76,18 +79,18 @@ function stellarVectors() {
     max_time: MAX_TIME,
     payments: cases.map(c => ({
       ...c,
-      envelope_b64: envelope(c.sequence, memoOf(c.kind, c.memo),
+      ...envelope(c.sequence, memoOf(c.kind, c.memo),
         stellar.Operation.payment({ destination, asset: c.asset ? usdc : native, amount: c.amount })),
     })),
     account_merge: {
       kind: 'memoText', memo: 'close 77', sequence: '123456789019',
-      envelope_b64: envelope('123456789019', stellar.Memo.text('close 77'), stellar.Operation.accountMerge({ destination })),
+      ...envelope('123456789019', stellar.Memo.text('close 77'), stellar.Operation.accountMerge({ destination })),
     },
   };
 }
 
 fs.writeFileSync('core/tests/fixtures/payment-memos.json', JSON.stringify({
-  provenance: 'ripple-binary-codec 2.11.0, ripple-keypairs 3.1.0, @stellar/stellar-base 14.1.0',
+  provenance: 'ripple-binary-codec 2.11.0, ripple-keypairs 3.1.0, xrpl 4.7.0, @stellar/stellar-base 14.1.0',
   xrpl: xrpl(),
   stellar: stellarVectors(),
 }, null, 2) + '\n');

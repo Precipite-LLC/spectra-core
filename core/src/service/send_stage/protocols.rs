@@ -448,7 +448,7 @@ impl WalletService {
                     )
                     .await?;
                 let tip = crate::api::lightwalletd::LightwalletdClient::new(Arc::new(lightwalletd))
-                    .session()
+                    .session_on(chain)
                     .await?
                     .tip;
                 expiry != 0 && tip >= expiry

@@ -365,8 +365,9 @@ fn entries(eras: impl IntoIterator<Item = u32>) -> Option<Vec<(u32, u128)>> {
     Some(eras.into_iter().map(|era| (era, 10_000_000_000)).collect())
 }
 /// `MaxUnbonding` is 32 and the active era 10; an unbond now goes to era
-/// 12. Only a free entry is room: the extrinsic is immortal, so an era that
-/// turns before it lands moves the unbond to an era with no entry.
+/// 12. Only a free entry is room: an era that turns before it lands, which
+/// Asset Hub's state does not bound, moves the unbond to an era with no
+/// entry.
 #[tokio::test]
 async fn unbond_room_is_a_free_entry_below_max_unbonding() {
     let (client, state, _server) = node().await;

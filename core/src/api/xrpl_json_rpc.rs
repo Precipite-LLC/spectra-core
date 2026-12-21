@@ -1167,13 +1167,14 @@ impl XrplClient {
                 "submit: {engine_result}: {message}"
             )));
         }
+        // rippled names a transaction in uppercase hex, as core computes it.
         let txid = result
             .get("tx_json")
             .and_then(|t| t.get("hash"))
             .and_then(|v| v.as_str())
-            .filter(|hash| !hash.is_empty())
+            .filter(|hash| hash.len() == 64 && hash.bytes().all(|b| b.is_ascii_hexdigit()))
             .or_decode("submit: missing transaction hash")?
-            .to_string();
+            .to_ascii_uppercase();
         Ok(txid)
     }
 }

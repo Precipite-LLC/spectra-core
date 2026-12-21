@@ -148,3 +148,37 @@ fn a_node_message_is_read_from_its_error_body() {
     );
     assert_eq!(node_message("bad gateway"), "bad gateway");
 }
+
+/// A round's header as `/v2/blocks/{round}?header-only=true` answers it,
+/// its fields read from a mainnet node's answer on 2026-12-20.
+fn header(round: u64) -> Value {
+    json!({"block": {
+        "rnd": round,
+        "ts": 1797821736,
+        "gen": "mainnet-v1.0",
+        "gh": "wGHE2Pwdvd7S12BL5FaOP20EGYesN73ktiC1qzkkit8=",
+        "proto": "https://github.com/algorandfoundation/specs/tree/73c43b4a9699390884c51e2a9598d49e28373d10",
+    }})
+}
+
+#[test]
+fn a_round_time_is_read_only_from_that_rounds_mainnet_header() {
+    assert_eq!(
+        round_time_from(Chain::Algorand, 68_078_085, &header(68_078_085)).unwrap(),
+        1_797_821_736
+    );
+    // Another round's header, another network's, or none with a time.
+    assert!(round_time_from(Chain::Algorand, 68_078_086, &header(68_078_085)).is_err());
+    assert!(round_time_from(Chain::AlgorandTestnet, 68_078_085, &header(68_078_085)).is_err());
+    let mut renamed = header(68_078_085);
+    renamed["block"]["gen"] = json!("testnet-v1.0");
+    assert!(round_time_from(Chain::Algorand, 68_078_085, &renamed).is_err());
+    for field in ["gh", "ts"] {
+        let mut missing = header(68_078_085);
+        missing["block"].as_object_mut().unwrap().remove(field);
+        assert!(
+            round_time_from(Chain::Algorand, 68_078_085, &missing).is_err(),
+            "{field}"
+        );
+    }
+}

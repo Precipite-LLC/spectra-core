@@ -240,6 +240,15 @@ impl EvmClient {
                         indexed.len()
                     )));
                 }
+                // One answer per request: a repeated or foreign id would
+                // hand one call another's result.
+                if indexed
+                    .iter()
+                    .enumerate()
+                    .any(|(index, (id, _))| *id != index + 1)
+                {
+                    return Err(ApiError::decode("batch: answers do not match the requests"));
+                }
                 Ok(indexed
                     .into_iter()
                     .map(|(_, v)| {

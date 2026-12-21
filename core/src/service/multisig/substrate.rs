@@ -15,7 +15,6 @@ use super::{
     MultisigAccount, MultisigOutput, MultisigPermission, MultisigScheme, MultisigSigner,
     MultisigSpend, SessionBody, SessionReview, StoredSession,
 };
-use crate::api::substrate_json_rpc::PolkadotContext;
 use crate::api::substrate_json_rpc::multisig::{
     ApprovalOutcome, MultisigSnapshot, PendingMultisig,
 };
@@ -73,6 +72,9 @@ pub(crate) struct Execution {
     pub signatory: String,
     /// The last finalized block read without finding it.
     pub through: u64,
+    /// The last block that can hold it: once that block is finalized
+    /// without it, it never lands.
+    pub last_valid: u64,
 }
 
 fn policy(wallet: &WalletState) -> Result<SubstrateMultisig, SpectraBridgeError> {
@@ -202,15 +204,6 @@ pub(super) fn refuse_submission() -> SpectraBridgeError {
     )
 }
 
-/// `context`, for an approval built under it.
-fn context_of(context: &PolkadotContext) -> PolkadotContext {
-    PolkadotContext {
-        runtime: context.runtime.clone(),
-        block_hash: context.block_hash.clone(),
-        finalized_number: context.finalized_number,
-    }
-}
-
 /// The approval `signatory` submits for the operation on `call` at
 /// `timepoint`, and what it reserves: by hash, the first reserving the
 /// pallet's deposit, until the one that `executes` carries the call and the
@@ -227,16 +220,14 @@ async fn approval(
     let others = policy.others(signatory);
     let context = &snapshot.context;
     if executes {
-        let dispatch = PreparedPolkadotTransaction {
-            runtime: context.runtime.clone(),
-            sender: policy.account_id(),
-            call_data: call.to_vec(),
-            nonce: 0,
-            amount: 0,
-            asset: None,
-            fee: 0,
-            finalized_number: context.finalized_number,
-        };
+        let dispatch = PreparedPolkadotTransaction::new(
+            context,
+            policy.account_id(),
+            call.to_vec(),
+            0,
+            0,
+            None,
+        )?;
         let weight = client
             .query_weight(&dispatch.fee_extrinsic()?, &context.block_hash)
             .await?;
@@ -290,16 +281,14 @@ async fn quote(
         client, snapshot, policy, &signatory, call, executes, timepoint,
     )
     .await?;
-    let quoted = PreparedPolkadotTransaction {
-        runtime: snapshot.context.runtime.clone(),
-        sender: signatory,
+    let quoted = PreparedPolkadotTransaction::new(
+        &snapshot.context,
+        signatory,
         call_data,
-        nonce: u32::MAX,
-        amount: 0,
-        asset: None,
-        fee: 0,
-        finalized_number: snapshot.context.finalized_number,
-    };
+        u32::MAX,
+        0,
+        None,
+    )?;
     Ok(ApprovalCost {
         fee: client
             .query_fee(&quoted.fee_extrinsic()?, &snapshot.context.block_hash)
@@ -617,12 +606,7 @@ impl WalletService {
                 )
                 .await?;
                 let prepared = crate::send::polkadot::prepare_call(
-                    &client,
-                    chain,
-                    sender_ref,
-                    context_of(context),
-                    approval,
-                    reserve,
+                    &client, chain, sender_ref, context, approval, reserve,
                 )
                 .await?;
                 if prepared.fee > session_ref.cost.fee || reserve > session_ref.cost.deposit {
@@ -670,6 +654,7 @@ impl WalletService {
         };
         let key = zeroize::Zeroizing::new(hex::decode(identity.private_key_hex.as_str())?);
         let raw = prepared.sign(&key, &signatory)?;
+        let last_valid = prepared.last_valid_block();
         let sent = SubstrateClient::new(
             self.endpoints_for(chain, &[EndpointCapability::Broadcast])
                 .await?,
@@ -686,6 +671,7 @@ impl WalletService {
                 extrinsic: sent,
                 signatory: sender,
                 through: finalized,
+                last_valid,
             }),
         });
         Ok(())
@@ -693,8 +679,9 @@ impl WalletService {
 
     /// Read what came of the session's executing approval from the
     /// finalized blocks after the last one read. The transfer is sent once
-    /// its block shows the call succeeded; otherwise the session takes the
-    /// network's state again, and the refusal says why.
+    /// its block shows the call succeeded; otherwise, or once its last valid
+    /// block is finalized without it, the session takes the network's state
+    /// again, and the refusal says why.
     async fn settle_substrate(
         &self,
         wallet: &WalletState,
@@ -735,7 +722,7 @@ impl WalletService {
             )
             .await?
         };
-        let outcome = match outcome {
+        let refusal = match outcome {
             Some(ApprovalOutcome::Executed(true)) => {
                 stored.body = SessionBody::Substrate(SubstrateSession {
                     execution: None,
@@ -744,7 +731,7 @@ impl WalletService {
                 stored.submitted_txid = Some(execution.extrinsic);
                 return Ok(());
             }
-            None => {
+            None if through < execution.last_valid => {
                 stored.body = SessionBody::Substrate(SubstrateSession {
                     execution: Some(Execution {
                         through,
@@ -757,7 +744,19 @@ impl WalletService {
                     "The approval that executes the transfer is not in a finalized block yet; try again shortly.",
                 ));
             }
-            Some(outcome) => outcome,
+            // Every block that could hold it is finalized without it.
+            None => SpectraBridgeError::invalid(
+                "The approval that was to execute the transfer expired before a block took it; nothing was sent.",
+            ),
+            // The pallet ended the operation before dispatching its call.
+            Some(ApprovalOutcome::Executed(_)) => SpectraBridgeError::invalid(
+                "The approvals met the threshold, but the network refused the transfer: nothing was sent, and it needs every approval again.",
+            ),
+            Some(ApprovalOutcome::Failed | ApprovalOutcome::Approved) => {
+                SpectraBridgeError::invalid(
+                    "The approval that was to execute the transfer did not execute it; nothing was sent.",
+                )
+            }
         };
         // A runtime that changed since is refused at the next approval.
         let indices = session.indices;
@@ -773,15 +772,7 @@ impl WalletService {
         .await?;
         stored.body = SessionBody::Substrate(current);
         self.multisig_save(stored).await?;
-        Err(match outcome {
-            // The pallet ended the operation before dispatching its call.
-            ApprovalOutcome::Executed(_) => SpectraBridgeError::invalid(
-                "The approvals met the threshold, but the network refused the transfer: nothing was sent, and it needs every approval again.",
-            ),
-            ApprovalOutcome::Failed | ApprovalOutcome::Approved => SpectraBridgeError::invalid(
-                "The approval that was to execute the transfer did not execute it; nothing was sent.",
-            ),
-        })
+        Err(refusal)
     }
 }
 

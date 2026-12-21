@@ -27,9 +27,14 @@ const VERSION_NO_WITNESS: u32 = (1u32 << 16) | 1; // serType = 1 (no witness) <<
 
 const SIGHASH_ALL: u32 = 1;
 
-/// Block-index sentinel used in unsigned witnesses to indicate a UTXO whose
-/// confirmation height is not being committed to.
+/// An outpoint's tree: every input here spends a regular-tree output.
 const TX_TREE_REGULAR: u8 = 0;
+
+/// dcrd's `NullBlockHeight` and `NullBlockIndex`: an input witness's null
+/// fraud proof, which `wire.NewTxIn` writes and dcrwallet signs with. A
+/// block template fills in the spent output's own height and index.
+const NULL_BLOCK_HEIGHT: u32 = 0;
+const NULL_BLOCK_INDEX: u32 = 0xFFFF_FFFF;
 
 /// The script a wallet's own address pays: a secp256k1 key's P2PKH, the
 /// only kind a Decred wallet signs for.
@@ -53,12 +58,18 @@ pub(crate) struct DecredSigningInput<'a> {
     pub private_key: &'a [u8],
 }
 
+/// A signed transaction in its full serialization, and its id.
+pub(crate) struct SignedDecredTransaction {
+    pub raw: Vec<u8>,
+    pub txid: String,
+}
+
 /// Sign `inputs`, each with its own key, into a transaction paying
 /// `outputs` in order. Every input must pay its key's P2PKH script.
 pub(crate) fn sign(
     inputs: &[DecredSigningInput<'_>],
     outputs: &[(Vec<u8>, u64)],
-) -> Result<Vec<u8>, SendError> {
+) -> Result<SignedDecredTransaction, SendError> {
     let builds: Vec<DcrInputBuild> = inputs
         .iter()
         .map(|input| DcrInputBuild {
@@ -88,7 +99,7 @@ fn sign_dcr_tx(
     inputs: &[DcrInputBuild],
     outputs: &[(Vec<u8>, u64)],
     private_keys: &[&[u8]],
-) -> Result<Vec<u8>, SendError> {
+) -> Result<SignedDecredTransaction, SendError> {
     use secp256k1::{Message, Secp256k1, SecretKey};
 
     let secp = Secp256k1::new();
@@ -139,7 +150,18 @@ fn sign_dcr_tx(
         signed_sig_scripts.push(script_sig);
     }
 
-    Ok(serialize_full(inputs, outputs, &signed_sig_scripts, 0, 0))
+    Ok(SignedDecredTransaction {
+        raw: serialize_full(inputs, outputs, &signed_sig_scripts, 0, 0),
+        txid: transaction_id(&prefix_serialization),
+    })
+}
+
+/// dcrd's `TxHash`: BLAKE-256 of the prefix serialization (type 1), which
+/// leaves the witnesses out, spelled reversed as a txid is.
+fn transaction_id(prefix_serialization: &[u8]) -> String {
+    let mut hash = blake256(prefix_serialization);
+    hash.reverse();
+    hex::encode(hash)
 }
 
 /// dcrd's `CalcSignatureHash` for `SIGHASH_ALL`: the hash type, the prefix
@@ -173,8 +195,20 @@ fn serialize_prefix(
     locktime: u32,
     expiry: u32,
 ) -> Vec<u8> {
-    let mut buf = Vec::new();
-    buf.extend_from_slice(&VERSION_NO_WITNESS.to_le_bytes());
+    let mut buf = VERSION_NO_WITNESS.to_le_bytes().to_vec();
+    write_prefix(&mut buf, inputs, outputs, locktime, expiry);
+    buf
+}
+
+/// dcrd's `encodePrefix`: the inputs' outpoints and sequences, the outputs,
+/// the lock time and the expiry.
+fn write_prefix(
+    buf: &mut Vec<u8>,
+    inputs: &[DcrInputBuild],
+    outputs: &[(Vec<u8>, u64)],
+    locktime: u32,
+    expiry: u32,
+) {
     buf.extend_from_slice(&varint(inputs.len()));
     for input in inputs {
         buf.extend_from_slice(&input.txid.wire_bytes());
@@ -182,10 +216,9 @@ fn serialize_prefix(
         buf.push(input.tree);
         buf.extend_from_slice(&input.sequence.to_le_bytes());
     }
-    serialize_outputs(&mut buf, outputs);
+    serialize_outputs(buf, outputs);
     buf.extend_from_slice(&locktime.to_le_bytes());
     buf.extend_from_slice(&expiry.to_le_bytes());
-    buf
 }
 
 /// Decred witness-only serialization for the sighash digest (serType = 3).
@@ -221,28 +254,16 @@ fn serialize_full(
     locktime: u32,
     expiry: u32,
 ) -> Vec<u8> {
-    let mut buf = Vec::new();
-    buf.extend_from_slice(&VERSION_FULL.to_le_bytes());
-    buf.extend_from_slice(&varint(inputs.len()));
-    for input in inputs {
-        buf.extend_from_slice(&input.txid.wire_bytes());
-        buf.extend_from_slice(&input.vout.to_le_bytes());
-        buf.push(input.tree);
-        buf.extend_from_slice(&input.sequence.to_le_bytes());
-    }
-    serialize_outputs(&mut buf, outputs);
-    buf.extend_from_slice(&locktime.to_le_bytes());
-    buf.extend_from_slice(&expiry.to_le_bytes());
+    let mut buf = VERSION_FULL.to_le_bytes().to_vec();
+    write_prefix(&mut buf, inputs, outputs, locktime, expiry);
 
-    // Witness section: one entry per input.
+    // Witness section: one entry per input, its amount and a null fraud
+    // proof.
     buf.extend_from_slice(&varint(inputs.len()));
     for (input, script) in inputs.iter().zip(signed_sig_scripts) {
         buf.extend_from_slice(&input.amount.to_le_bytes()); // value_in
-        // block_height: signing wallet doesn't know the UTXO's confirmation
-        // height; setting 0xFFFFFFFF (the "unknown" sentinel) is accepted by
-        // mempool when paired with block_index = 0xFFFFFFFF.
-        buf.extend_from_slice(&0xFFFF_FFFFu32.to_le_bytes());
-        buf.extend_from_slice(&0xFFFF_FFFFu32.to_le_bytes()); // block_index
+        buf.extend_from_slice(&NULL_BLOCK_HEIGHT.to_le_bytes());
+        buf.extend_from_slice(&NULL_BLOCK_INDEX.to_le_bytes());
         buf.extend_from_slice(&varint(script.len()));
         buf.extend_from_slice(script);
     }

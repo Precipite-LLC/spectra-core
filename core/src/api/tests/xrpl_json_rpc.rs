@@ -168,42 +168,48 @@ async fn a_sponsored_reserve_is_refused_rather_than_miscounted() {
 
 #[tokio::test]
 async fn submit_distinguishes_accepted_payments_from_refusal_and_malformed_responses() {
+    // rippled's hash in another case is one id, spelled as core spells it.
+    let hash = "ab".repeat(32);
     for (result, expected) in [
         (
             json!({"accepted":true,"engine_result":"tesSUCCESS","tx_json":{"hash":"ABC"}}),
+            "decode",
+        ),
+        (
+            json!({"accepted":true,"engine_result":"tesSUCCESS","tx_json":{"hash":hash}}),
             "accepted",
         ),
         (
-            json!({"accepted":true,"engine_result":"terQUEUED","tx_json":{"hash":"ABC"}}),
+            json!({"accepted":true,"engine_result":"terQUEUED","tx_json":{"hash":hash}}),
             "accepted",
         ),
         (
-            json!({"accepted":false,"engine_result":"tesSUCCESS","tx_json":{"hash":"ABC"}}),
+            json!({"accepted":false,"engine_result":"tesSUCCESS","tx_json":{"hash":hash}}),
             "rejected",
         ),
         (
-            json!({"accepted":false,"engine_result":"temMALFORMED","engine_result_message":"Malformed transaction","tx_json":{"hash":"ABC"}}),
+            json!({"accepted":false,"engine_result":"temMALFORMED","engine_result_message":"Malformed transaction","tx_json":{"hash":hash}}),
             "rejected",
         ),
         (
-            json!({"accepted":true,"engine_result":"tecUNFUNDED_PAYMENT","tx_json":{"hash":"ABC"}}),
+            json!({"accepted":true,"engine_result":"tecUNFUNDED_PAYMENT","tx_json":{"hash":hash}}),
             "rejected",
         ),
         (
-            json!({"accepted":false,"engine_result":"tefPAST_SEQ","tx_json":{"hash":"ABC"}}),
+            json!({"accepted":false,"engine_result":"tefPAST_SEQ","tx_json":{"hash":hash}}),
             "rejected",
         ),
         (
-            json!({"accepted":false,"engine_result":"terPRE_SEQ","tx_json":{"hash":"ABC"}}),
+            json!({"accepted":false,"engine_result":"terPRE_SEQ","tx_json":{"hash":hash}}),
             "rejected",
         ),
         (
             json!({"accepted":true,"engine_result":"tesSUCCESS","tx_json":{"hash":""}}),
             "decode",
         ),
-        (json!({"accepted":true,"tx_json":{"hash":"ABC"}}), "decode"),
+        (json!({"accepted":true,"tx_json":{"hash":hash}}), "decode"),
         (
-            json!({"engine_result":"tesSUCCESS","tx_json":{"hash":"ABC"}}),
+            json!({"engine_result":"tesSUCCESS","tx_json":{"hash":hash}}),
             "decode",
         ),
     ] {
@@ -220,7 +226,7 @@ async fn submit_distinguishes_accepted_payments_from_refusal_and_malformed_respo
             .await;
         match expected {
             "accepted" => {
-                assert_eq!(submission.unwrap(), "ABC");
+                assert_eq!(submission.unwrap(), "AB".repeat(32));
             }
             "rejected" => assert!(
                 matches!(submission, Err(ApiError::Rejected(_))),

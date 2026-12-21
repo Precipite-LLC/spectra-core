@@ -13,7 +13,6 @@
 //! something no review here shows, and is refused.
 
 use ed25519_dalek::{Signer, SigningKey, Verifier, VerifyingKey};
-use sha2::{Digest, Sha256};
 
 use crate::api::horizon::{MAX_SIGNERS, StellarSigners};
 use crate::derivation::primitives::ByteReader;
@@ -109,12 +108,13 @@ impl StellarPayment {
         Ok(tx)
     }
 
-    /// The hash each signer signs, on the network `passphrase` names.
+    /// The hash each signer signs, which is the transaction's id, on the
+    /// network `passphrase` names.
     pub(crate) fn hash(&self, passphrase: &str) -> Result<[u8; 32], SendError> {
-        let mut payload = Sha256::digest(passphrase.as_bytes()).to_vec();
-        payload.extend(2u32.to_be_bytes()); // ENVELOPE_TYPE_TX
-        payload.extend(self.tx()?);
-        Ok(Sha256::digest(&payload).into())
+        Ok(super::stellar::transaction_hash(
+            passphrase.as_bytes(),
+            &self.tx()?,
+        ))
     }
 
     /// The envelope with `signatures`, as the network takes it.

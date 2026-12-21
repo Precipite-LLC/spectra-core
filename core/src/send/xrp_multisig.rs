@@ -109,14 +109,6 @@ impl XrpPayment {
         self.fields(Some(&signers))
     }
 
-    /// The transaction's id once `blob` is what the ledger holds:
-    /// SHA-512Half of `TXN\0` and the blob.
-    pub(crate) fn hash(blob: &[u8]) -> [u8; 32] {
-        let mut data = b"TXN\0".to_vec();
-        data.extend(blob);
-        sha512_half(&data)
-    }
-
     /// What signing commits to, the same for every signer: SHA-512Half of
     /// the signing fields.
     pub(crate) fn digest(&self) -> Result<[u8; 32], SendError> {

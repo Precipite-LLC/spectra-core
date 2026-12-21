@@ -33,6 +33,44 @@ fn signature_hash_matches_dcrd() {
     );
 }
 
+/// dcrd's `TestTxHash` (wire/msgtx_test.go), the first transaction of block
+/// 113875: its id is BLAKE-256 of the prefix alone, spelled reversed. Core
+/// writes every output at script version 0, the vector's at 0xf0f0.
+#[test]
+fn transaction_id_matches_dcrd() {
+    let script = hex::decode(
+        "4104d64bdfd09eb1c5fe295abdeb1dca4281be988e2da0b6c1c6a59dc226c28624e18175e851c96b973d81b01cc31f047834bc06d6d6edf620d184241a6aed8b63a6ac",
+    )
+    .unwrap();
+    let inputs = [DcrInputBuild {
+        txid: "00".repeat(32).parse().unwrap(),
+        vout: 0xFFFF_FFFF,
+        tree: TX_TREE_REGULAR,
+        sequence: 0xFFFF_FFFF,
+        amount: 5_000_000_000,
+        script_pubkey: Vec::new(),
+    }];
+    let mut prefix = serialize_prefix(&inputs, &[(script.clone(), 5_000_000_000)], 0, 0);
+    let mut expected = vec![0x01, 0x00, 0x01, 0x00, 0x01];
+    expected.extend_from_slice(&[0; 32]);
+    expected.extend_from_slice(&[0xFF; 4]);
+    expected.push(TX_TREE_REGULAR);
+    expected.extend_from_slice(&[0xFF; 4]);
+    expected.push(1);
+    expected.extend_from_slice(&5_000_000_000u64.to_le_bytes());
+    expected.extend_from_slice(&[0x00, 0x00]);
+    expected.push(script.len() as u8);
+    expected.extend_from_slice(&script);
+    expected.extend_from_slice(&[0; 8]);
+    assert_eq!(prefix, expected);
+    let version = prefix.len() - 8 - script.len() - 1 - 2;
+    prefix[version..version + 2].copy_from_slice(&0xf0f0u16.to_le_bytes());
+    assert_eq!(
+        transaction_id(&prefix),
+        "4538fc1618badd058ee88fd020984451024858796be0a1ed111877f887e1bd53"
+    );
+}
+
 /// The recipients of dcrd's address vectors, with the scripts dcrd says they
 /// pay. https://github.com/decred/dcrd/blob/master/txscript/stdaddr/address_test.go
 const RECIPIENTS: [(Chain, &str, &str); 4] = [
@@ -78,10 +116,21 @@ impl<'a> Reader<'a> {
     }
 }
 
-/// Read a full (serType 0) Decred transaction back, as dcrd's wire format
-/// lays it out: the outputs with their script versions, and each input's
-/// signature script.
-fn decode(raw: &[u8]) -> (Vec<(u64, u16, Vec<u8>)>, Vec<Vec<u8>>) {
+/// A full (serType 0) Decred transaction read back, as dcrd's wire format
+/// lays it out.
+struct Decoded {
+    /// Each output's amount, script version and script.
+    outputs: Vec<(u64, u16, Vec<u8>)>,
+    /// Each input's witness: its amount, block height and block index.
+    witnesses: Vec<(u64, u32, u32)>,
+    /// Each input's signature script.
+    scripts: Vec<Vec<u8>>,
+    /// dcrd's `TxHash` of the bytes: BLAKE-256 of the prefix as serType 1,
+    /// spelled reversed.
+    txid: String,
+}
+
+fn decode(raw: &[u8]) -> Decoded {
     let mut reader = Reader { raw, at: 0 };
     assert_eq!(reader.take(4), [1, 0, 0, 0], "version 1, serType full");
     let inputs = reader.compact();
@@ -97,16 +146,29 @@ fn decode(raw: &[u8]) -> (Vec<(u64, u16, Vec<u8>)>, Vec<Vec<u8>>) {
         })
         .collect();
     assert_eq!(reader.take(8), [0; 8], "lock time and expiry");
+    let mut prefix = VERSION_NO_WITNESS.to_le_bytes().to_vec();
+    prefix.extend_from_slice(&raw[4..reader.at]);
+    let mut txid = blake256(&prefix);
+    txid.reverse();
     assert_eq!(reader.compact(), inputs);
-    let scripts = (0..inputs)
+    let (witnesses, scripts) = (0..inputs)
         .map(|_| {
-            reader.take(8 + 4 + 4);
+            let witness = (
+                u64::from_le_bytes(reader.take(8).try_into().unwrap()),
+                u32::from_le_bytes(reader.take(4).try_into().unwrap()),
+                u32::from_le_bytes(reader.take(4).try_into().unwrap()),
+            );
             let length = reader.compact();
-            reader.take(length).to_vec()
+            (witness, reader.take(length).to_vec())
         })
-        .collect();
+        .unzip();
     assert_eq!(reader.at, raw.len());
-    (outputs, scripts)
+    Decoded {
+        outputs,
+        witnesses,
+        scripts,
+        txid: hex::encode(txid),
+    }
 }
 
 #[test]
@@ -139,10 +201,16 @@ fn signed_transaction_pays_the_script_each_address_names() {
             ),
             (from_script.clone(), 40_000),
         ];
-        let raw = sign_dcr_tx(&inputs, &outputs, &[&key]).unwrap();
-        let (decoded, scripts) = decode(&raw);
+        let signed = sign_dcr_tx(&inputs, &outputs, &[&key]).unwrap();
+        let decoded = decode(&signed.raw);
+        assert_eq!(signed.txid, decoded.txid);
+        // The witness dcrwallet writes through dcrd's `wire.NewTxIn`: the
+        // amount spent and a null fraud proof, block height 0 and block
+        // index 0xffffffff.
+        assert_eq!(decoded.witnesses, [(100_000, 0, 0xFFFF_FFFF)]);
+        let scripts = decoded.scripts;
         assert_eq!(
-            decoded,
+            decoded.outputs,
             vec![
                 (50_000, 0, hex::decode(script).unwrap()),
                 (40_000, 0, from_script.clone()),
@@ -233,8 +301,11 @@ fn each_input_signs_with_the_key_of_the_address_it_pays() {
             private_key: &keys[owner],
         })
         .collect();
-    let raw = sign(&signing, &outputs).unwrap();
-    let (_, scripts) = decode(&raw);
+    let signed = sign(&signing, &outputs).unwrap();
+    let decoded = decode(&signed.raw);
+    assert_eq!(signed.txid, decoded.txid);
+    assert_eq!(decoded.witnesses, [(100_000, 0, 0xFFFF_FFFF); 3]);
+    let scripts = decoded.scripts;
     let inputs: Vec<DcrInputBuild> = utxos
         .iter()
         .map(|utxo| DcrInputBuild {

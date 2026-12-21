@@ -2,10 +2,13 @@
 //! before it is built and again before it is signed: one that creates its
 //! destination with less than the base reserve, and one that leaves the
 //! sender less than its reserve. The preview's spendable balance and maximum
-//! keep that reserve, read from the validated ledger.
+//! keep that reserve, read from the validated ledger. A signed payment is
+//! known by the id core computes from its bytes.
 use super::*;
 use crate::api::xrpl_json_rpc::{XrpPaymentState, XrpReserveState};
-use crate::send::stages::SendStage;
+use crate::registry::PaymentMemoKind;
+use crate::send::payment_memo::PaymentMemo;
+use crate::send::stages::{SendStage, SubmissionOutcome};
 use crate::service::send_stage_support::{Secret, Wallet, node, refusal};
 use serde_json::{Value, json};
 use std::sync::Mutex;
@@ -21,6 +24,10 @@ struct Ledger {
     balance: u64,
     owner_count: u64,
     destination_exists: bool,
+    /// The open ledger's index, which a payment's last ledger follows by 20.
+    current_ledger: u64,
+    /// What `submit` answers, or no answer (404).
+    submit: Option<Value>,
 }
 
 fn vectors() -> Value {
@@ -56,7 +63,8 @@ async fn xrpl(ledger: Arc<Mutex<Ledger>>) -> wiremock::MockServer {
             }
             "account_info" => json!({"account_data": {"Balance": ledger.balance.to_string(),
                 "Sequence": 7, "OwnerCount": ledger.owner_count, "Flags": 0},
-                "ledger_current_index": 1_001}),
+                "ledger_current_index": ledger.current_ledger}),
+            "submit" => ledger.submit.clone()?,
             other => panic!("unexpected XRPL request {other}"),
         };
         Some(json!({"result": result}))
@@ -83,6 +91,8 @@ fn funded(destination_exists: bool) -> Ledger {
         balance: 25_000_000,
         owner_count: 3,
         destination_exists,
+        current_ledger: 1_001,
+        submit: None,
     }
 }
 
@@ -189,6 +199,69 @@ async fn the_preview_keeps_the_reserve_the_ledger_states() {
         .unwrap();
     assert_eq!(preview.spendable_balance, "0");
     assert_eq!(preview.max_sendable, "0");
+}
+
+/// A payment is signed with the id xrpl.js gives its blob, which the history
+/// record holds from the broadcast on: a submission no node answers leaves
+/// it for the status poll, and an answer naming another id is not taken.
+#[tokio::test]
+async fn a_signed_payment_is_known_by_the_id_of_its_bytes() {
+    let vector = &vectors()["xrpl"]["payments"][0];
+    let tx = &vector["transaction"];
+    let id = vector["hash"].as_str().unwrap();
+    let (wallet, _server, ledger) = sender(Ledger {
+        current_ledger: tx["LastLedgerSequence"].as_u64().unwrap() - 20,
+        ..funded(true)
+    })
+    .await;
+    let built = wallet
+        .build(crate::send::SendExecutionRequest {
+            memo: Some(PaymentMemo {
+                kind: PaymentMemoKind::DestinationTag,
+                value: tx["DestinationTag"].to_string(),
+            }),
+            ..wallet.request(&destination(), "1")
+        })
+        .await
+        .unwrap();
+    let signed = wallet.sign(&built).await.unwrap();
+    assert_eq!(
+        signed.signed_payload.as_deref(),
+        vector["signed_hex"].as_str()
+    );
+    assert_eq!(signed.transaction_hash.as_deref(), Some(id));
+    let recorded = || async {
+        let history = wallet.service.fetch_all_history_records().await.unwrap();
+        assert_eq!(history.len(), 1);
+        history[0].transaction_hash.clone()
+    };
+
+    let sent = wallet.broadcast(&signed).await.unwrap();
+    assert_eq!(sent.attempts[0].outcome, SubmissionOutcome::Uncertain);
+    assert_eq!(recorded().await.as_deref(), Some(id));
+
+    ledger.lock().unwrap().submit = Some(json!({"engine_result": "tesSUCCESS",
+        "accepted": true, "tx_json": {"hash": "AB".repeat(32)}}));
+    let sent = wallet.broadcast(&signed).await.unwrap();
+    let attempt = sent.attempts.last().unwrap();
+    assert_eq!(attempt.outcome, SubmissionOutcome::Uncertain);
+    assert!(
+        attempt.detail.contains("different transaction identifier"),
+        "{}",
+        attempt.detail
+    );
+    assert_eq!(recorded().await.as_deref(), Some(id));
+
+    // rippled's own id, in either case, is the payment's.
+    ledger.lock().unwrap().submit = Some(json!({"engine_result": "tesSUCCESS",
+        "accepted": true, "tx_json": {"hash": id.to_ascii_lowercase()}}));
+    let sent = wallet.broadcast(&signed).await.unwrap();
+    assert_eq!(
+        sent.attempts.last().unwrap().outcome,
+        SubmissionOutcome::Accepted
+    );
+    assert_eq!(sent.transaction_hash.as_deref(), Some(id));
+    assert_eq!(recorded().await.as_deref(), Some(id));
 }
 
 /// The rule itself: the fee may not dip into the reserve, and the base

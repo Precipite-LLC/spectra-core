@@ -14,7 +14,8 @@
 // transactions are compared byte for byte. A Schnorr signature carries
 // auxiliary randomness, so a Taproot vector gives its unsigned transaction and
 // its sighashes, which a signature must verify against. kaspa-wasm gives
-// Kaspa's per-input sighashes the same way.
+// Kaspa's per-input sighashes the same way, and the transaction's id, which
+// leaves the signature scripts out.
 const crypto = require('node:crypto');
 const fs = require('node:fs');
 const bitcoin = require('bitcoinjs-lib');
@@ -216,11 +217,12 @@ const entries = new kaspa.UtxoEntries(kaspaInputs.map((input) => ({
 })));
 const signable = new kaspa.SignableTransaction(kaspaTx, entries);
 const kaspaSighashes = signable.getScriptHashes().map((hash) => String(hash));
+const kaspaTxid = kaspaTx.finalize().toString();
 
 fs.writeFileSync('core/tests/fixtures/account-utxo-transactions.json', JSON.stringify({
   provenance: 'bitcoinjs-lib 7.0.2, ecpair 3.0.1, tiny-secp256k1 2.2.4, kaspa-wasm 0.13.0, ecash-lib 4.12.0 (tests/vectors/generate-account-utxo-vectors.cjs)',
   bitcoin: bitcoinVectors,
   legacy: legacyVectors,
   networks: networkVectors,
-  kaspa: vector('kaspa', kaspaInputs, kaspaOutputs, { sighashes: kaspaSighashes }),
+  kaspa: vector('kaspa', kaspaInputs, kaspaOutputs, { sighashes: kaspaSighashes, txid: kaspaTxid }),
 }, null, 2) + '\n');

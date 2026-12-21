@@ -8,6 +8,7 @@ with exactly the signed bytes, and recorded in the wallet's history; a
 refused closing stores nothing. What each operation lists, costs and
 refuses is tested in core."""
 import base64
+import hashlib
 import json
 import sqlite3
 
@@ -22,6 +23,20 @@ NEAR_CONFIG = fixture('near-staking-fee-protocol86.json')
 NEAR_IMPLICIT = '5510e2b44cae6eb807e3e0e45d579dda058c274abcba15e5cb84636f5d1ee412'
 NEAR_DEPOSIT = 1250000000000000000000
 SUI_TOKEN = '0x' + 'aa' * 32 + '::usdc::USDC'
+
+
+def xrp_id(blob):
+    """rippled's id of a signed blob: SHA-512Half of `TXN\\0` and the blob."""
+    return hashlib.sha512(b'TXN\0' + bytes.fromhex(blob)).digest()[:32].hex().upper()
+
+
+def stellar_id(envelope):
+    """Horizon's hash of a singly signed envelope: SHA-256 of the network id,
+    `ENVELOPE_TYPE_TX` and the transaction, the 76 bytes of one decorated
+    signature left off."""
+    raw = base64.b64decode(envelope)
+    network = hashlib.sha256(merge['network_passphrase'].encode()).digest()
+    return hashlib.sha256(network + raw[:-76]).hexdigest()
 
 
 def ed25519(hex_key: str) -> str:
@@ -143,7 +158,7 @@ class Node(Handler):
             envelope = self.horizon_submission()
             if envelope is not None:
                 self.state['submitted'].append(envelope)
-                self.reply({'hash': 'cc' * 32})
+                self.reply({'hash': stellar_id(envelope)})
             return
         body = self.raw_body()
         if self.path.startswith('/solana'):
@@ -172,7 +187,7 @@ class Node(Handler):
             result = {'account_objects': state['blockers']}
         elif method == 'submit':
             self.state['submitted'].append(params['tx_blob'])
-            result = {'engine_result': 'tesSUCCESS', 'accepted': True, 'tx_json': {'hash': 'AB' * 32}}
+            result = {'engine_result': 'tesSUCCESS', 'accepted': True, 'tx_json': {'hash': xrp_id(params['tx_blob'])}}
         else:
             raise AssertionError(call)
         self.reply({'result': result})
@@ -214,8 +229,9 @@ class WalletOperations:
         assert self.spectra.run('send', 'list')['artifacts'] == [], 'a refusal builds nothing'
         self.state['blockers'] = []
         built = self.spectra.run('wallet', 'close', 'XRP', '--to', XRP_DESTINATION)['artifact']
-        blob = self.sign_and_broadcast(built, '/xrpl')
-        assert self.submitted == [blob], self.submitted
+        signed = self.spectra.sign_and_broadcast(built, self.base + '/xrpl')
+        assert self.submitted == [signed['signed_payload']], self.submitted
+        assert signed['transaction_hash'] == xrp_id(signed['signed_payload']), signed
         assert [(row['kind'], row['amount']) for row in self.history()] == [('send', '24.8')], self.history()
 
     def stellar_merges_the_account_as_the_sdk_signs_it(self):
@@ -231,8 +247,9 @@ class WalletOperations:
                          env={'CLOSING_KEY': stellar_secret(bytes.fromhex(merge['seed']))})
         self.endpoint('stellar-testnet', 'horizon', '/horizon')
         built = self.spectra.run('wallet', 'close', 'XLM', '--to', destination)['artifact']
-        signed = self.sign_and_broadcast(built, '/horizon')
-        assert self.submitted == [signed], self.submitted
+        signed = self.spectra.sign_and_broadcast(built, self.base + '/horizon')
+        assert self.submitted == [signed['signed_payload']], self.submitted
+        assert signed['transaction_hash'] == stellar_id(signed['signed_payload']), signed
         assert [row['kind'] for row in self.history()] == ['send'], self.history()
 
     def near_deletes_a_function_call_key(self):

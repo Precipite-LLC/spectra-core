@@ -370,10 +370,13 @@ impl BlockscoutClient {
                     "module=account&action=addresstokenbalance&address={address}&page={page}&offset={PAGE_SIZE}"
                 ),
             );
-            let rows =
-                parse_token_list(self.client.get_json(&url, RetryProfile::ChainRead).await?)?;
-            let last = rows.len() < PAGE_SIZE;
-            held.extend(rows);
+            let response: Value = self.client.get_json(&url, RetryProfile::ChainRead).await?;
+            // Whether the page was full counts the rows the explorer sent,
+            // not the balances left once an NFT's or an unreadable row is
+            // dropped.
+            let sent = response["result"].as_array().map_or(0, Vec::len);
+            held.extend(parse_token_list(response)?);
+            let last = sent < PAGE_SIZE;
             if last {
                 return Ok(held);
             }
@@ -1156,5 +1159,48 @@ mod approval_logs {
             .unwrap();
         assert_eq!(logs.logs.len(), 150);
         assert!(logs.complete);
+    }
+}
+
+#[cfg(test)]
+mod routescan_holdings {
+    use super::BlockscoutClient;
+    use serde_json::json;
+    use wiremock::{Mock, MockServer, Request, ResponseTemplate, matchers::any};
+
+    /// Routescan's token balances are read to the first page it sends short,
+    /// counting the rows it sent: a full page with an NFT's row among them
+    /// is followed by the next, where a tracked token may be.
+    #[tokio::test]
+    async fn a_full_page_is_followed_however_many_rows_are_balances() {
+        let row = |index: u64, kind: &str| {
+            json!({"TokenAddress": format!("0x{index:040x}"), "TokenQuantity": "1",
+                "TokenDivisor": "6", "type": kind})
+        };
+        let server = MockServer::start().await;
+        Mock::given(any())
+            .respond_with(move |request: &Request| {
+                let query: std::collections::HashMap<String, String> =
+                    request.url.query_pairs().into_owned().collect();
+                let rows: Vec<_> = match query["page"].as_str() {
+                    "1" => (0..1000)
+                        .map(|index| row(index, if index == 7 { "ERC-721" } else { "ERC-20" }))
+                        .collect(),
+                    _ => vec![row(5000, "ERC-20")],
+                };
+                ResponseTemplate::new(200)
+                    .set_body_json(json!({"status": "1", "message": "OK", "result": rows}))
+            })
+            .mount(&server)
+            .await;
+        let held = BlockscoutClient::new()
+            .fetch_token_holdings("0xabc", &format!("{}/etherscan", server.uri()))
+            .await
+            .unwrap();
+        assert_eq!(held.len(), 1000);
+        assert!(
+            held.iter()
+                .any(|token| token.contract == format!("0x{:040x}", 5000))
+        );
     }
 }

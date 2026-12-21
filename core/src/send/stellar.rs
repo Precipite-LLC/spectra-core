@@ -47,6 +47,23 @@ pub(crate) fn max_time(envelope: &[u8]) -> Result<u64, SendError> {
     }
 }
 
+/// A transaction's hash, which is its id and what each signer signs:
+/// SHA-256 of the `TransactionSignaturePayload`, the network id (SHA-256 of
+/// its passphrase), `ENVELOPE_TYPE_TX` and the `Transaction` XDR.
+pub(crate) fn transaction_hash(network_passphrase: &[u8], tx_xdr: &[u8]) -> [u8; 32] {
+    use sha2::{Digest, Sha256};
+    let mut payload = Sha256::digest(network_passphrase).to_vec();
+    payload.extend_from_slice(&2u32.to_be_bytes()); // ENVELOPE_TYPE_TX
+    payload.extend_from_slice(tx_xdr);
+    Sha256::digest(&payload).into()
+}
+
+/// A signed `TransactionEnvelope` and the hash the network names it by.
+pub(crate) struct SignedEnvelope {
+    pub envelope: Vec<u8>,
+    pub hash: [u8; 32],
+}
+
 /// Build a signed Stellar Payment transaction: native XLM, or `asset`, with
 /// `memo` for the recipient.
 #[allow(clippy::too_many_arguments)]
@@ -62,7 +79,7 @@ pub(crate) fn build_signed_payment_xdr(
     network_passphrase: &[u8],
     private_key: &[u8; 64],
     public_key: &[u8; 32],
-) -> Result<Vec<u8>, SendError> {
+) -> Result<SignedEnvelope, SendError> {
     let _from_bytes = decode_stellar_address(from)?;
     let to = decode_stellar_address(to)?;
     if stroops <= 0 {
@@ -98,7 +115,7 @@ pub(crate) fn build_signed_change_trust_xdr(
     network_passphrase: &[u8],
     private_key: &[u8; 64],
     public_key: &[u8; 32],
-) -> Result<Vec<u8>, SendError> {
+) -> Result<SignedEnvelope, SendError> {
     if limit < 0 || asset.issuer == from {
         return Err(SendError::invalid(
             "Stellar: a trustline is to another account, for a limit of zero or more",
@@ -130,7 +147,7 @@ pub(crate) fn build_signed_account_merge_xdr(
     network_passphrase: &[u8],
     private_key: &[u8; 64],
     public_key: &[u8; 32],
-) -> Result<Vec<u8>, SendError> {
+) -> Result<SignedEnvelope, SendError> {
     let from = decode_stellar_address(from)?;
     let to = decode_stellar_address(to)?;
     if from == to {
@@ -159,29 +176,19 @@ fn build_signed(
     network_passphrase: &[u8],
     private_key: &[u8; 64],
     public_key: &[u8; 32],
-) -> Result<Vec<u8>, SendError> {
+) -> Result<SignedEnvelope, SendError> {
     use ed25519_dalek::{Signer, SigningKey};
-    use sha2::{Digest, Sha256};
-
-    // Network hash prefix for transaction signing.
-    let network_hash: [u8; 32] = Sha256::digest(network_passphrase).into();
 
     // TransactionV0/Transaction XDR encoding (manual).
     let tx_xdr = encode_tx(&operation, memo, base_fee, sequence, max_time, public_key)?;
-
-    // Signing payload: sha256(network_hash || ENVELOPE_TYPE_TX(2) || tx_xdr)
-    let mut payload = Vec::new();
-    payload.extend_from_slice(&network_hash);
-    payload.extend_from_slice(&2u32.to_be_bytes()); // ENVELOPE_TYPE_TX
-    payload.extend_from_slice(&tx_xdr);
-    let sig_payload: [u8; 32] = Sha256::digest(&payload).into();
+    let hash = transaction_hash(network_passphrase, &tx_xdr);
 
     let signing_key = SigningKey::from_bytes(
         &private_key[..32]
             .try_into()
             .map_err(|_| SendError::Invalid("privkey too short".into()))?,
     );
-    let signature = signing_key.sign(&sig_payload);
+    let signature = signing_key.sign(&hash);
 
     // TransactionEnvelope: type=ENVELOPE_TYPE_TX(2), tx, signatures
     let mut envelope = Vec::new();
@@ -194,7 +201,7 @@ fn build_signed(
     // signature (VarOpaque, max 64)
     xdr_write_bytes(&mut envelope, signature.to_bytes().as_ref());
 
-    Ok(envelope)
+    Ok(SignedEnvelope { envelope, hash })
 }
 
 /// An `Asset`: native, or `credit_alphanum4`/`12` with the code padded
@@ -319,7 +326,7 @@ mod tests {
         strkey.extend_from_slice(&checksum.to_le_bytes());
         let address = data_encoding::BASE32_NOPAD.encode(&strkey);
         let network = b"Test SDF Network ; September 2015";
-        let envelope = build_signed_payment_xdr(
+        let signed = build_signed_payment_xdr(
             &address,
             &address,
             None,
@@ -333,6 +340,7 @@ mod tests {
             &public,
         )
         .unwrap();
+        let envelope = signed.envelope;
         // Time bounds, one native Payment and one decorated Ed25519
         // signature.
         assert_eq!(envelope.len(), 216);
@@ -355,6 +363,10 @@ mod tests {
         key.verifying_key()
             .verify_strict(&Sha256::digest(payload), &signature)
             .unwrap();
+        // The id is the hash signed.
+        key.verifying_key()
+            .verify_strict(&signed.hash, &signature)
+            .unwrap();
     }
 
     /// AccountMerge exactly as the Stellar SDK builds and signs it.
@@ -372,7 +384,7 @@ mod tests {
         let key = SigningKey::from_bytes(&seed);
         let public = key.verifying_key().to_bytes();
         let source = vector["source"].as_str().unwrap();
-        let envelope = build_signed_account_merge_xdr(
+        let signed = build_signed_account_merge_xdr(
             source,
             vector["destination"].as_str().unwrap(),
             None,
@@ -385,9 +397,10 @@ mod tests {
         )
         .unwrap();
         assert_eq!(
-            base64::engine::general_purpose::STANDARD.encode(envelope),
+            base64::engine::general_purpose::STANDARD.encode(signed.envelope),
             vector["envelope_b64"].as_str().unwrap()
         );
+        assert_eq!(hex::encode(signed.hash), vector["hash"].as_str().unwrap());
         assert!(
             build_signed_account_merge_xdr(
                 source,
@@ -434,7 +447,7 @@ mod tests {
             let asset = vector["asset"]
                 .as_str()
                 .map(|asset| StellarAsset::parse(asset).unwrap());
-            let envelope = build_signed_payment_xdr(
+            let signed = build_signed_payment_xdr(
                 &text(&vectors["source"]),
                 &text(&vectors["destination"]),
                 PaymentMemo::stellar(Some(&memo)).unwrap(),
@@ -449,14 +462,15 @@ mod tests {
             )
             .unwrap();
             assert_eq!(
-                encode.encode(envelope),
+                encode.encode(signed.envelope),
                 text(&vector["envelope_b64"]),
                 "{vector}"
             );
+            assert_eq!(hex::encode(signed.hash), text(&vector["hash"]));
         }
         let vector = &vectors["account_merge"];
         let memo = memo(vector);
-        let envelope = build_signed_account_merge_xdr(
+        let signed = build_signed_account_merge_xdr(
             &text(&vectors["source"]),
             &text(&vectors["destination"]),
             PaymentMemo::stellar(Some(&memo)).unwrap(),
@@ -468,7 +482,11 @@ mod tests {
             &public,
         )
         .unwrap();
-        assert_eq!(encode.encode(envelope), text(&vector["envelope_b64"]));
+        assert_eq!(
+            encode.encode(signed.envelope),
+            text(&vector["envelope_b64"])
+        );
+        assert_eq!(hex::encode(signed.hash), text(&vector["hash"]));
     }
 
     /// Credit-asset payments and trustlines exactly as the Stellar SDK
@@ -493,7 +511,7 @@ mod tests {
         let encode = base64::engine::general_purpose::STANDARD;
         for vector in vectors["payments"].as_array().unwrap() {
             let asset = StellarAsset::parse(&text(&vector["asset"])).unwrap();
-            let envelope = build_signed_payment_xdr(
+            let signed = build_signed_payment_xdr(
                 &text(&vectors["source"]),
                 &text(&vectors["destination"]),
                 None,
@@ -507,11 +525,15 @@ mod tests {
                 &public,
             )
             .unwrap();
-            assert_eq!(encode.encode(envelope), text(&vector["envelope_b64"]));
+            assert_eq!(
+                encode.encode(signed.envelope),
+                text(&vector["envelope_b64"])
+            );
+            assert_eq!(hex::encode(signed.hash), text(&vector["hash"]));
         }
         for vector in vectors["trustlines"].as_array().unwrap() {
             let asset = StellarAsset::parse(&text(&vector["asset"])).unwrap();
-            let envelope = build_signed_change_trust_xdr(
+            let signed = build_signed_change_trust_xdr(
                 &text(&vectors["source"]),
                 &asset,
                 stroops(&vector["limit"]),
@@ -523,7 +545,11 @@ mod tests {
                 &public,
             )
             .unwrap();
-            assert_eq!(encode.encode(envelope), text(&vector["envelope_b64"]));
+            assert_eq!(
+                encode.encode(signed.envelope),
+                text(&vector["envelope_b64"])
+            );
+            assert_eq!(hex::encode(signed.hash), text(&vector["hash"]));
         }
         assert_eq!(
             stroops(&vectors["trustlines"][0]["limit"]),

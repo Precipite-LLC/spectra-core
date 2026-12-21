@@ -127,9 +127,15 @@ impl WalletService {
             if outputs.items.is_empty() {
                 continue;
             }
-            let inscribed: BTreeSet<_> = ordinals
-                .fetch_inscribed_outputs(&source.address)
-                .await?
+            let inscribed = ordinals.fetch_inscribed_outputs(&source.address).await?;
+            // A list cut short may leave out an inscription on a rune
+            // output, which would then be spent as a plain one.
+            if !inscribed.complete {
+                return Err(SpectraBridgeError::failure(
+                    "The indexer listed only part of this address's inscriptions",
+                ));
+            }
+            let inscribed: BTreeSet<_> = inscribed
                 .items
                 .into_iter()
                 .map(|output| (output.txid, output.vout))

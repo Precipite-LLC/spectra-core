@@ -1,9 +1,11 @@
 #!/usr/bin/env python3
 """XRP Ledger issued currencies and Stellar credit assets, against loopback
 nodes: on each network a trust line is opened, paid through and removed,
-each staged transaction signed, broadcast once and recorded in history by
-what it did. The rules themselves — trust lines, issuer fees, balances by
+each staged transaction signed with its own id, broadcast once and recorded
+in history by what it did. The rules themselves — trust lines, issuer fees, balances by
 issuer, the signed bytes — are tested in core."""
+import base64
+import hashlib
 import json
 import sqlite3
 
@@ -14,6 +16,20 @@ XRPL, STELLAR = ASSETS['xrpl'], ASSETS['stellar']
 ISSUER = XRPL['issuer']
 DESTINATION = 'rPT1Sjq2YGrBMTttX4GZHjKu9dyfzbpAYe'
 SOLO = '534F4C4F00000000000000000000000000000000'
+
+
+def xrp_id(blob):
+    """rippled's id of a signed blob: SHA-512Half of `TXN\\0` and the blob."""
+    return hashlib.sha512(b'TXN\0' + bytes.fromhex(blob)).digest()[:32].hex().upper()
+
+
+def stellar_id(envelope):
+    """Horizon's hash of a singly signed envelope: SHA-256 of the network id,
+    `ENVELOPE_TYPE_TX` and the transaction, the 76 bytes of one decorated
+    signature left off."""
+    raw = base64.b64decode(envelope)
+    network = hashlib.sha256(STELLAR['network_passphrase'].encode()).digest()
+    return hashlib.sha256(network + raw[:-76]).hexdigest()
 
 
 def xrp_line(peer, balance, currency='USD'):
@@ -41,7 +57,7 @@ class Node(Handler):
             envelope = self.horizon_submission()
             if envelope is not None:
                 self.state['submitted'].append(envelope)
-                self.reply({'hash': 'cc' * 32})
+                self.reply({'hash': stellar_id(envelope)})
             return
         body = self.body()
         method, params, state = body['method'], (body.get('params') or [{}])[0], self.state
@@ -64,7 +80,7 @@ class Node(Handler):
                 result = {'account': account, 'lines': lines}
         elif method == 'submit':
             state['submitted'].append(params['tx_blob'])
-            result = {'engine_result': 'tesSUCCESS', 'accepted': True, 'tx_json': {'hash': 'AB' * 32}}
+            result = {'engine_result': 'tesSUCCESS', 'accepted': True, 'tx_json': {'hash': xrp_id(params['tx_blob'])}}
         else:
             raise AssertionError(body)
         self.reply({'result': result})
@@ -89,10 +105,13 @@ class IssuedAssets:
 
     def sign_and_broadcast(self, artifact, path):
         """Signs the reviewed transaction and broadcasts it: the node receives
-        exactly the signed bytes, once."""
+        exactly the signed bytes, once, and the id signing gave them is the
+        node's."""
         before = len(self.submitted)
         signed = self.spectra.sign_and_broadcast(artifact, self.base + path)
         assert self.submitted[before:] == [signed['signed_payload']], self.submitted
+        node_id = (stellar_id if path == '/horizon' else xrp_id)(signed['signed_payload'])
+        assert signed['transaction_hash'] == node_id, signed
 
     def xrpl_trust_pay_and_remove(self):
         holder = XRPL['account']

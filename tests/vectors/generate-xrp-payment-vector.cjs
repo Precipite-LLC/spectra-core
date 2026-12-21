@@ -1,8 +1,10 @@
-// Independent XRP signing fixture from the official XRPL packages.
+// Independent XRP signing fixture from the official XRPL packages, with
+// the transaction's id as xrpl.js hashes a signed blob.
 // node tests/vectors/generate-xrp-payment-vector.cjs
 const fs = require('node:fs');
 const codec = require('ripple-binary-codec');
 const keypairs = require('ripple-keypairs');
+const xrpl = require('xrpl');
 const { HDKey } = require('@scure/bip32');
 const { mnemonicToSeedSync } = require('@scure/bip39');
 function paymentVector(publicKey, privateKey) {
@@ -19,11 +21,13 @@ function paymentVector(publicKey, privateKey) {
   };
   const signingHex = codec.encodeForSigning(transaction);
   transaction.TxnSignature = keypairs.sign(signingHex, privateKey);
+  const signedHex = codec.encode(transaction);
   return {
-    provenance: 'ripple-binary-codec 2.11.0, ripple-keypairs 3.1.0',
+    provenance: 'ripple-binary-codec 2.11.0, ripple-keypairs 3.1.0, xrpl 4.7.0',
     transaction,
     signing_hex: signingHex,
-    signed_hex: codec.encode(transaction),
+    signed_hex: signedHex,
+    hash: xrpl.hashes.hashSignedTx(signedHex),
   };
 }
 const fixture = paymentVector(

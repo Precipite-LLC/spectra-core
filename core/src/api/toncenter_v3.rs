@@ -11,14 +11,6 @@ pub struct ToncenterV3Client {
     pub(crate) client: std::sync::Arc<HttpClient>,
 }
 
-#[derive(Debug, Deserialize)]
-pub struct JettonTransferWallet {
-    pub address: String,
-    pub owner: String,
-    pub jetton: String,
-    pub balance: String,
-}
-
 /// Reviewed identities and base units, supplied by core's durable send.
 /// The adapter does not infer the intended asset from a provider's action.
 #[derive(Clone)]
@@ -128,34 +120,6 @@ impl ToncenterV3Client {
             "holds more than {} jetton wallets; the list cannot be read whole",
             PAGE_SIZE * MAX_PAGES
         )))
-    }
-
-    /// Indexer association is checked again by the service against the
-    /// requested owner/master before it becomes a reviewed send destination.
-    pub async fn fetch_transfer_wallet(
-        &self,
-        owner: &str,
-        master: &str,
-    ) -> Result<JettonTransferWallet, ApiError> {
-        #[derive(Deserialize)]
-        struct Envelope {
-            jetton_wallets: Vec<JettonTransferWallet>,
-        }
-        let response: Envelope = self
-            .get(&format!(
-                "/jetton/wallets?owner_address={owner}&jetton_address={master}&limit=2"
-            ))
-            .await?;
-        if response.jetton_wallets.len() != 1 {
-            return Err(ApiError::Rejected(
-                "Jetton sender wallet is missing or ambiguous".into(),
-            ));
-        }
-        response
-            .jetton_wallets
-            .into_iter()
-            .next()
-            .ok_or_else(|| ApiError::Decode("Missing jetton sender wallet".into()))
     }
 
     /// Indexed TEP-74 transfers between owners. The cursor advances over the

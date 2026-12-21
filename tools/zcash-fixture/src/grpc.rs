@@ -108,7 +108,15 @@ impl Streamer {
                 .network
                 .activation_height(NetworkUpgrade::Sapling)
                 .map_or(0, u64::from),
-            consensus_branch_id: format!("{:08x}", u32::from(chain.branch())),
+            // lightwalletd's is the node's `consensus.chaintip`: the tip
+            // block's branch, not the next block's.
+            consensus_branch_id: format!(
+                "{:08x}",
+                u32::from(zcash_protocol::consensus::BranchId::for_height(
+                    &chain.network,
+                    zcash_protocol::consensus::BlockHeight::from_u32(chain.tip()),
+                ))
+            ),
             block_height: u64::from(chain.tip()),
             ..Default::default()
         })

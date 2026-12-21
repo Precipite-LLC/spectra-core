@@ -26,7 +26,7 @@ newest check; the column before it lists each check with its date.
 | TRON (`tron`) | free-bandwidth pool and energy rules (notes.md) 2026-12-16; every endpoint's network identity (../endpoints/identity.json) 2026-11-26; network identity (evidence.json) 2026-10-04; TRC-10 fees and name activation (evidence.json) 2026-10-04 | 2026-12-16 |
 | Stellar (`stellar`) | payment and reserve rules (notes.md) 2026-12-15; every endpoint's network identity (../endpoints/identity.json) 2026-11-26 | 2026-12-15 |
 | Cardano (`cardano`) | fee parameter ceilings (notes.md) 2026-12-15; CIP-113 deployment (evidence.json `cip113_deployments`) 2026-12-02; every endpoint's network identity (../endpoints/identity.json) 2026-11-26 | 2026-12-15 |
-| Polkadot Asset Hub (`polkadot`) | nomination-pool payout and pool bond rules (notes.md) 2026-12-16; nomination-pool unbond rule (notes.md) 2026-12-15; every endpoint's network identity (../endpoints/identity.json) 2026-11-26; metadata hash compiled into the runtime and core's confirmed on it (notes.md) 2026-12-12 | 2026-12-16 |
+| Polkadot Asset Hub (`polkadot`) | block time, finality lag and `BlockHashCount` (notes.md) 2026-12-20; nomination-pool payout and pool bond rules (notes.md) 2026-12-16; nomination-pool unbond rule (notes.md) 2026-12-15; every endpoint's network identity (../endpoints/identity.json) 2026-11-26; metadata hash compiled into the runtime and core's confirmed on it (notes.md) 2026-12-12 | 2026-12-20 |
 | Arbitrum One (`arbitrum`) | base fees (evm-base-fees.json) 2026-12-16; suggested tips and gas prices (evm-tips.json) 2026-12-15; every endpoint's network identity (../endpoints/identity.json) 2026-11-26 | 2026-12-16 |
 | OP Mainnet (`optimism`) | base fees (evm-base-fees.json) 2026-12-16; suggested tips and gas prices (evm-tips.json) 2026-12-15; every endpoint's network identity (../endpoints/identity.json) 2026-11-26; OP Stack configuration (op-stack/) 2026-10-04 | 2026-12-16 |
 | Avalanche C-Chain (`avalanche`) | base fees (evm-base-fees.json) 2026-12-16; suggested tips and gas prices (evm-tips.json) 2026-12-16; every endpoint's network identity (../endpoints/identity.json) 2026-11-26 | 2026-12-16 |
@@ -60,7 +60,7 @@ newest check; the column before it lists each check with its date.
 | Ink (`ink`) | base fees (evm-base-fees.json) 2026-12-16; suggested tips and gas prices (evm-tips.json) 2026-12-15; every endpoint's network identity (../endpoints/identity.json) 2026-11-26; OP Stack configuration (op-stack/) 2026-10-04 | 2026-12-16 |
 | Dash (`dash`) | every endpoint's network identity (../endpoints/identity.json) 2026-11-26 | 2026-11-26 |
 | X Layer (`x-layer`) | base fees (evm-base-fees.json) 2026-12-16; suggested tips and gas prices (evm-tips.json) 2026-12-15; every endpoint's network identity (../endpoints/identity.json) 2026-11-26 | 2026-12-16 |
-| Bittensor (`bittensor`) | every endpoint's network identity (../endpoints/identity.json) 2026-11-26; metadata hash compiled into the runtime and core's confirmed on it (notes.md) 2026-12-12 | 2026-12-12 |
+| Bittensor (`bittensor`) | block time, finality lag and `BlockHashCount` (notes.md) 2026-12-20; every endpoint's network identity (../endpoints/identity.json) 2026-11-26; metadata hash compiled into the runtime and core's confirmed on it (notes.md) 2026-12-12 | 2026-12-20 |
 | Plasma (`plasma`) | base fees (evm-base-fees.json) 2026-12-16; suggested tips and gas prices (evm-tips.json) 2026-12-15; every endpoint's network identity (../endpoints/identity.json) 2026-11-26 | 2026-12-16 |
 | Monad (`monad`) | base fees (evm-base-fees.json) 2026-12-16; suggested tips and gas prices (evm-tips.json) 2026-12-15; every endpoint's network identity (../endpoints/identity.json) 2026-11-26 | 2026-12-16 |
 | World Chain (`world-chain`) | base fees (evm-base-fees.json) 2026-12-16; suggested tips and gas prices (evm-tips.json) 2026-12-15; every endpoint's network identity (../endpoints/identity.json) 2026-11-26; OP Stack configuration (op-stack/) 2026-10-04 | 2026-12-16 |
@@ -94,9 +94,9 @@ newest check; the column before it lists each check with its date.
 | Saga (`saga`) | every endpoint's network identity (../endpoints/identity.json) 2026-11-26; chain id, keys, fees, parameters (network-facts.json) 2026-11-24 | 2026-11-26 |
 | Allora (`allora`) | every endpoint's network identity (../endpoints/identity.json) 2026-11-26; chain id, keys, fees, parameters (network-facts.json) 2026-11-24 | 2026-11-26 |
 | BandChain (`band`) | every endpoint's network identity (../endpoints/identity.json) 2026-11-26; chain id, keys, fees, parameters (network-facts.json) 2026-11-24 | 2026-11-26 |
-| Kusama Asset Hub (`kusama`) | every endpoint's network identity (../endpoints/identity.json) 2026-11-26; runtime, fees, accounts (evidence.json) 2026-11-24; metadata hash compiled into the runtime and core's confirmed on it (notes.md) 2026-12-12 | 2026-12-12 |
-| Astar (`astar`) | every endpoint's network identity (../endpoints/identity.json) 2026-11-26; runtime, fees, accounts (evidence.json) 2026-11-24; metadata hash compiled into the runtime and core's confirmed on it (notes.md) 2026-12-12 | 2026-12-12 |
-| Algorand (`algorand`) | fee rules (notes.md) 2026-12-15; every endpoint's network identity (../endpoints/identity.json) 2026-11-26 | 2026-12-15 |
+| Kusama Asset Hub (`kusama`) | block time, finality lag and `BlockHashCount` (notes.md) 2026-12-20; every endpoint's network identity (../endpoints/identity.json) 2026-11-26; runtime, fees, accounts (evidence.json) 2026-11-24; metadata hash compiled into the runtime and core's confirmed on it (notes.md) 2026-12-12 | 2026-12-20 |
+| Astar (`astar`) | block time, finality lag and `BlockHashCount` (notes.md) 2026-12-20; every endpoint's network identity (../endpoints/identity.json) 2026-11-26; runtime, fees, accounts (evidence.json) 2026-11-24; metadata hash compiled into the runtime and core's confirmed on it (notes.md) 2026-12-12 | 2026-12-20 |
+| Algorand (`algorand`) | block timestamps and round time (notes.md) 2026-12-20; fee rules (notes.md) 2026-12-15; every endpoint's network identity (../endpoints/identity.json) 2026-11-26 | 2026-12-20 |
 | Qtum (`qtum`) | every endpoint's network identity (../endpoints/identity.json) 2026-11-26 | 2026-11-26 |
 | Fractal Bitcoin (`fractal-bitcoin`) | every endpoint's network identity (../endpoints/identity.json) 2026-11-26 | 2026-11-26 |
 | eCash (`ecash`) | every endpoint's network identity (../endpoints/identity.json) 2026-11-26 | 2026-11-26 |
@@ -105,7 +105,7 @@ newest check; the column before it lists each check with its date.
 | Filecoin (`filecoin`) | every endpoint's network identity (../endpoints/identity.json) 2026-11-26 | 2026-11-26 |
 | Tezos (`tezos`) | every endpoint's network identity (../endpoints/identity.json) 2026-11-26; protocol, accounts, fees (notes.md) 2026-11-24; protocol 026 (`PtUSHuai…`): its source against 025's, constants, simulations and included operations (notes.md) 2026-12-12 | 2026-12-12 |
 | Starknet (`starknet`) | every endpoint's network identity (../endpoints/identity.json) 2026-11-26; protocol, accounts, fees (notes.md) 2026-11-24 | 2026-11-26 |
-| Hedera (`hedera`) | exchange-rate history (notes.md) 2026-12-15; every endpoint's network identity (../endpoints/identity.json) 2026-11-26 | 2026-12-15 |
+| Hedera (`hedera`) | valid start rules and mirror lag (notes.md) 2026-12-20; exchange-rate history (notes.md) 2026-12-15; every endpoint's network identity (../endpoints/identity.json) 2026-11-26 | 2026-12-20 |
 | Bitcoin Testnet 3 (`bitcoin-testnet`) | every endpoint's network identity (../endpoints/identity.json) 2026-11-26 | 2026-11-26 |
 | Bitcoin Testnet 4 (`bitcoin-testnet-4`) | every endpoint's network identity (../endpoints/identity.json) 2026-11-26 | 2026-11-26 |
 | Bitcoin Signet (`bitcoin-signet`) | every endpoint's network identity (../endpoints/identity.json) 2026-11-26 | 2026-11-26 |
@@ -144,7 +144,7 @@ newest check; the column before it lists each check with its date.
 | Aptos Testnet (`aptos-testnet`) | every endpoint's network identity (../endpoints/identity.json) 2026-11-26 | 2026-11-26 |
 | TON Testnet (`ton-testnet`) | every endpoint's network identity (../endpoints/identity.json) 2026-11-26; network identity (evidence.json) 2026-10-04 | 2026-11-26 |
 | NEAR Testnet (`near-testnet`) | every endpoint's network identity (../endpoints/identity.json) 2026-11-26 | 2026-11-26 |
-| Westend Asset Hub (`polkadot-westend`) | every endpoint's network identity (../endpoints/identity.json) 2026-11-26; metadata hash compiled into the runtime and core's confirmed on it (notes.md) 2026-12-12 | 2026-12-12 |
+| Westend Asset Hub (`polkadot-westend`) | block time, finality lag and `BlockHashCount` (notes.md) 2026-12-20; every endpoint's network identity (../endpoints/identity.json) 2026-11-26; metadata hash compiled into the runtime and core's confirmed on it (notes.md) 2026-12-12 | 2026-12-20 |
 | Monero Stagenet (`monero-stagenet`) | every endpoint's network identity (../endpoints/identity.json) 2026-11-26 | 2026-11-26 |
 | Cosmos Hub Testnet (`cosmos-hub-testnet`) | chain id, keys, fees, parameters (network-facts.json) 2026-11-30 | 2026-11-30 |
 | Osmosis Testnet (`osmosis-testnet`) | chain id, keys, fees, parameters (network-facts.json) 2026-11-30 | 2026-11-30 |

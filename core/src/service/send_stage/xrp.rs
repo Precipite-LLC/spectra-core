@@ -365,7 +365,10 @@ impl WalletService {
             }
             _ => unreachable!("the sequence match above refused every other payload"),
         };
-        Ok((SignedPayload::Hex(blob), None))
+        // The id the ledger will know it by, from the bytes signed: a node's
+        // answer naming another is not taken.
+        let id = crate::send::xrp::transaction_id(&blob)?;
+        Ok((SignedPayload::Hex(blob), Some(id)))
     }
 
     /// Whether a signed XRP Ledger transaction can no longer be included:

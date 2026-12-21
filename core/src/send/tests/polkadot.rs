@@ -11,8 +11,9 @@ fn bytes(value: &Value) -> Vec<u8> {
 
 /// On every Substrate mainnet, a `transfer_keep_alive` encodes the call,
 /// signing payload and signed extrinsic polkadot.js builds from the same
-/// runtime metadata, byte for byte, with the metadata hash enabled and the
-/// hash @polkadot-api/merkleize-metadata computes; polkadot.js's signature
+/// runtime metadata, byte for byte: mortal from its birth block, with that
+/// block's hash signed, and with the metadata hash enabled and the hash
+/// @polkadot-api/merkleize-metadata computes. polkadot.js's signature
 /// verifies over Spectra's payload and Spectra's own signature sits in the
 /// same envelope.
 #[test]
@@ -52,6 +53,11 @@ fn native_transfers_match_polkadot_js_on_every_network() {
             bytes(&vectors["metadataHash"]),
             "{chain}"
         );
+        assert_eq!(
+            u64::from(runtime.block_hash_count),
+            vectors["blockHashCount"].as_u64().unwrap(),
+            "{chain}"
+        );
         for case in vectors["cases"].as_array().unwrap() {
             let amount: u128 = case["amount"].as_str().unwrap().parse().unwrap();
             let prepared = PreparedPolkadotTransaction {
@@ -62,7 +68,9 @@ fn native_transfers_match_polkadot_js_on_every_network() {
                 amount,
                 asset: None,
                 fee: 0,
-                finalized_number: 0,
+                finalized_number: case["era"]["birth"].as_u64().unwrap(),
+                finalized_hash: bytes(&case["era"]["birthHash"]).try_into().unwrap(),
+                era_period: case["era"]["period"].as_u64().unwrap(),
             };
             assert_eq!(prepared.call_data, bytes(&case["call"]), "{chain}");
             let payload = prepared.signing_payload().unwrap();
@@ -106,7 +114,7 @@ fn native_transfers_match_polkadot_js_on_every_network() {
 }
 
 /// A multisig approval is signed as any other extrinsic: the call a signatory
-/// approves with, under the metadata hash, as polkadot.js signs it
+/// approves with, mortal and under the metadata hash, as polkadot.js signs it
 /// (`substrate-multisig.json`, from
 /// tests/vectors/generate-substrate-multisig-vectors.cjs).
 #[test]
@@ -146,7 +154,9 @@ fn multisig_approvals_sign_the_metadata_hash_as_polkadot_js_does() {
             amount: 0,
             asset: None,
             fee: 0,
-            finalized_number: 0,
+            finalized_number: vector["era"]["birth"].as_u64().unwrap(),
+            finalized_hash: bytes(&vector["era"]["birth_hash"]).try_into().unwrap(),
+            era_period: vector["era"]["period"].as_u64().unwrap(),
         };
         assert_eq!(
             prepared.signing_payload().unwrap(),

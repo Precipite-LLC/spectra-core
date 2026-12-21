@@ -197,8 +197,8 @@ impl PreparedAccountTransfer {
                     transaction_hash: Some(txid),
                 }
             }
-            AccountProtocol::Decred => SignedAccountTransfer {
-                payload: SignedPayload::Hex(hex::encode(super::decred::sign(
+            AccountProtocol::Decred => {
+                let signed = super::decred::sign(
                     &utxos
                         .zip(keys)
                         .map(|(utxo, key)| super::decred::DecredSigningInput {
@@ -207,11 +207,14 @@ impl PreparedAccountTransfer {
                         })
                         .collect::<Vec<_>>(),
                     &self.outputs,
-                )?)),
-                transaction_hash: None,
-            },
-            AccountProtocol::Kaspa => SignedAccountTransfer {
-                payload: SignedPayload::Kaspa(super::kaspa::sign(
+                )?;
+                SignedAccountTransfer {
+                    payload: SignedPayload::Hex(hex::encode(signed.raw)),
+                    transaction_hash: Some(signed.txid),
+                }
+            }
+            AccountProtocol::Kaspa => {
+                let (transaction, txid) = super::kaspa::sign(
                     &utxos
                         .zip(keys)
                         .map(|(utxo, key)| super::kaspa::KaspaSigningInput {
@@ -220,9 +223,12 @@ impl PreparedAccountTransfer {
                         })
                         .collect::<Vec<_>>(),
                     &self.outputs,
-                )?),
-                transaction_hash: None,
-            },
+                )?;
+                SignedAccountTransfer {
+                    payload: SignedPayload::Kaspa(transaction),
+                    transaction_hash: Some(txid),
+                }
+            }
         })
     }
 

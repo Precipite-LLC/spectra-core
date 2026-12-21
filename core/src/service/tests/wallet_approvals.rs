@@ -73,6 +73,9 @@ struct Approvals {
     /// The address the wallet's ENS name resolves to.
     ens_address: String,
     submitted: Vec<String>,
+    /// How many more times the allowance read of the `UNLIMITED` spender
+    /// answers with an error.
+    unlimited_read_failures: u32,
 }
 
 /// An Ethereum node at `/rpc` and a Blockscout-compatible indexer at
@@ -117,6 +120,13 @@ async fn approvals_node(state: Arc<std::sync::Mutex<Approvals>>) -> wiremock::Mo
                         let to = call["params"][0]["to"].as_str().unwrap_or_default();
                         match &data[2..10] {
                             // allowance(owner, spender)
+                            "dd62ed3e"
+                                if data.ends_with(&UNLIMITED[2..])
+                                    && state.unlimited_read_failures > 0 =>
+                            {
+                                state.unlimited_read_failures -= 1;
+                                Value::Null
+                            }
                             "dd62ed3e" if data.ends_with(&UNLIMITED[2..]) => json!(word(&"f".repeat(64))),
                             "dd62ed3e" => json!(word("0")),
                             "313ce567" => json!(word("12")),
@@ -165,6 +175,63 @@ async fn approvals_node(state: Arc<std::sync::Mutex<Approvals>>) -> wiremock::Mo
         .mount(&server)
         .await;
     server
+}
+
+/// An allowance read that fails is asked again; one that fails again leaves
+/// its approval unshown and the list incomplete, since that approval may
+/// stand unlimited.
+#[tokio::test]
+async fn a_failed_allowance_read_leaves_the_list_incomplete() {
+    use crate::derivation::setup::{WalletSetupMethod, tests::fixture};
+    use crate::store::state::{AppSettingUpdate, StateCommand};
+    let state = Arc::new(std::sync::Mutex::new(Approvals::default()));
+    let server = approvals_node(state.clone()).await;
+    let service = WalletService::serving(vec![ChainEndpoints {
+        capabilities: EndpointCapability::ALL.to_vec(),
+        chain_id: Chain::Ethereum,
+        endpoints: vec![format!("{}/rpc", server.uri())],
+    }])
+    .unwrap();
+    service.set_secret_store(Arc::new(
+        crate::secrets::backends::InMemorySecretStore::new(),
+    ));
+    let database = crate::test_support::temp_path("approvals-unread.sqlite");
+    service.opened(database.string()).await.unwrap();
+    let approver = service
+        .import_wallets(fixture(Chain::Ethereum, WalletSetupMethod::ImportPhrase))
+        .await
+        .unwrap()
+        .wallets
+        .remove(0);
+    service
+        .apply_state_command(StateCommand::SetAppSetting {
+            update: AppSettingUpdate::AddCustomEndpoint {
+                capabilities: vec![EndpointCapability::History],
+                chain_id: Chain::Ethereum,
+                api: crate::api::endpoint::EndpointApi::Blockscout,
+                endpoint: format!("{}/scout", server.uri()),
+            },
+        })
+        .await
+        .unwrap();
+    let read = |failures| {
+        state.lock().unwrap().unlimited_read_failures = failures;
+        service.wallet_token_approvals(approver.id.clone())
+    };
+
+    let once = read(1).await.unwrap();
+    assert!(once.complete);
+    assert_eq!(
+        once.approvals
+            .iter()
+            .map(|a| (a.spender.as_str(), a.unlimited))
+            .collect::<Vec<_>>(),
+        [(UNLIMITED, true)]
+    );
+
+    let twice = read(2).await.unwrap();
+    assert!(!twice.complete);
+    assert!(twice.approvals.is_empty());
 }
 
 /// The wallet's approvals are its logged `Approval` events that a live

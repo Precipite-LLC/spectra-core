@@ -24,7 +24,13 @@ const SYSTEM_EVENTS_KEY: &str =
 #[derive(Debug)]
 pub struct PolkadotContext {
     pub runtime: PolkadotRuntime,
+    /// The best block, whose state the context was read at.
     pub block_hash: String,
+    /// Its number: the next block, which a transaction submitted now goes
+    /// into, is the one after it.
+    pub best_number: u64,
+    /// The finalized head, a transaction's birth block: no fork can drop it.
+    pub finalized_hash: String,
     pub finalized_number: u64,
 }
 
@@ -173,15 +179,16 @@ impl SubstrateClient {
     ) -> Result<(PolkadotContext, metadata::Metadata), ApiError> {
         let genesis_hash = self.verify_substrate_genesis(chain).await?;
         let block_hash = decode_hash(&self.rpc_call("chain_getBlockHash", json!([])).await?)?;
+        let best_number = self.header_number(&block_hash).await?;
         let version = self
             .rpc_call("state_getRuntimeVersion", json!([block_hash]))
             .await?;
         let (spec_name, spec_version, transaction_version) = decode_runtime_version(&version)?;
         let metadata = self.metadata_at(&block_hash).await?;
-        let (transfer_pallet, transfer_call, existential_deposit, extensions) =
+        let (transfer_pallet, transfer_call, existential_deposit, extensions, block_hash_count) =
             metadata.contract(chain)?;
         let metadata_hash = metadata.metadata_hash(chain, &spec_name, spec_version)?;
-        let (_, finalized_number) = self.finalized_head().await?;
+        let (finalized_hash, finalized_number) = self.finalized_head().await?;
         Ok((
             PolkadotContext {
                 runtime: PolkadotRuntime {
@@ -193,8 +200,11 @@ impl SubstrateClient {
                     transfer_call,
                     existential_deposit,
                     extensions,
+                    block_hash_count,
                 },
                 block_hash,
+                best_number,
+                finalized_hash,
                 finalized_number,
             },
             metadata,
@@ -300,9 +310,22 @@ impl SubstrateClient {
 
     pub async fn finalized_head(&self) -> Result<(String, u64), ApiError> {
         let hash = decode_hash(&self.rpc_call("chain_getFinalizedHead", json!([])).await?)?;
-        let header = self.rpc_call("chain_getHeader", json!([hash])).await?;
-        let number = parse_block_number(&header["number"])?;
+        let number = self.header_number(&hash).await?;
         Ok((hash, number))
+    }
+
+    /// The number of block `hash`, from its header.
+    async fn header_number(&self, hash: &str) -> Result<u64, ApiError> {
+        let header = self.rpc_call("chain_getHeader", json!([hash])).await?;
+        parse_block_number(&header["number"])
+    }
+
+    /// The finalized head's number on `chain`'s network: once it reaches a
+    /// mortal transaction's last valid block without it, no block can hold
+    /// it.
+    pub async fn finalized_number(&self, chain: Chain) -> Result<u64, ApiError> {
+        self.verify_substrate_genesis(chain).await?;
+        Ok(self.finalized_head().await?.1)
     }
 
     /// Scan a bounded contiguous range of finalized blocks. The returned

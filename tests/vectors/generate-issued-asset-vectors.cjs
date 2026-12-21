@@ -1,11 +1,12 @@
 // Issued assets as each network's own SDK builds and signs them: XRP Ledger
 // issued-currency payments (with SendMax for an issuer's transfer rate) and
 // TrustSet, rippled's amount encoding, and Stellar credit-asset payments and
-// ChangeTrust.
+// ChangeTrust; each with the id its SDK gives the signed transaction.
 // node tests/vectors/generate-issued-asset-vectors.cjs
 const fs = require('node:fs');
 const codec = require('ripple-binary-codec');
 const keypairs = require('ripple-keypairs');
+const { hashes } = require('xrpl');
 const stellar = require('@stellar/stellar-base');
 
 const ISSUER = 'rhub8VRN55s94qWKDv6jmDy1pUykJzF3wq';
@@ -21,7 +22,8 @@ function xrpl() {
   const sign = transaction => {
     const signingHex = codec.encodeForSigning(transaction);
     transaction.TxnSignature = keypairs.sign(signingHex, privateKey);
-    return { transaction, signing_hex: signingHex, signed_hex: codec.encode(transaction) };
+    const signedHex = codec.encode(transaction);
+    return { transaction, signing_hex: signingHex, signed_hex: signedHex, hash: hashes.hashSignedTx(signedHex) };
   };
   const base = (type, sequence, flags) => ({
     TransactionType: type, Flags: flags, Sequence: sequence, LastLedgerSequence: sequence + 95_000_000, Fee: '12',
@@ -66,7 +68,7 @@ function stellarVectors() {
       { fee: '100', networkPassphrase: passphrase, timebounds: { minTime: 0, maxTime: MAX_TIME } },
     ).addOperation(operation).build();
     transaction.sign(source);
-    return transaction.toEnvelope().toXDR('base64');
+    return { envelope_b64: transaction.toEnvelope().toXDR('base64'), hash: transaction.hash().toString('hex') };
   };
   const usdc = new stellar.Asset('USDC', issuer);
   const long = new stellar.Asset('LONGASSET12', issuer);
@@ -79,21 +81,21 @@ function stellarVectors() {
     max_time: MAX_TIME,
     payments: [
       { asset: `USDC:${issuer}`, amount: '12.3456789', sequence: '123456789013',
-        envelope_b64: envelope('123456789013', stellar.Operation.payment({ destination, asset: usdc, amount: '12.3456789' })) },
+        ...envelope('123456789013', stellar.Operation.payment({ destination, asset: usdc, amount: '12.3456789' })) },
       { asset: `LONGASSET12:${issuer}`, amount: '0.0000001', sequence: '123456789014',
-        envelope_b64: envelope('123456789014', stellar.Operation.payment({ destination, asset: long, amount: '0.0000001' })) },
+        ...envelope('123456789014', stellar.Operation.payment({ destination, asset: long, amount: '0.0000001' })) },
     ],
     trustlines: [
       { asset: `USDC:${issuer}`, limit: '922337203685.4775807', sequence: '123456789015',
-        envelope_b64: envelope('123456789015', stellar.Operation.changeTrust({ asset: usdc })) },
+        ...envelope('123456789015', stellar.Operation.changeTrust({ asset: usdc })) },
       { asset: `LONGASSET12:${issuer}`, limit: '0', sequence: '123456789016',
-        envelope_b64: envelope('123456789016', stellar.Operation.changeTrust({ asset: long, limit: '0' })) },
+        ...envelope('123456789016', stellar.Operation.changeTrust({ asset: long, limit: '0' })) },
     ],
   };
 }
 
 fs.writeFileSync('core/tests/fixtures/issued-assets.json', JSON.stringify({
-  provenance: 'ripple-binary-codec 2.11.0, ripple-keypairs 3.1.0, @stellar/stellar-base 14.1.0',
+  provenance: 'ripple-binary-codec 2.11.0, ripple-keypairs 3.1.0, xrpl 4.7.0, @stellar/stellar-base 14.1.0',
   xrpl: xrpl(),
   stellar: stellarVectors(),
 }, null, 2) + '\n');

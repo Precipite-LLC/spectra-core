@@ -4,7 +4,7 @@ use crate::service::send_stage_support::{Secret, Wallet, refusal};
 use serde_json::{Value, json};
 use sha2::Digest as _;
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
 use wiremock::{Mock, MockServer, Request, ResponseTemplate, matchers::any};
 
 fn vectors() -> Value {
@@ -43,6 +43,11 @@ struct Ledger {
     /// indexer does.
     committed: Mutex<Option<String>>,
     indexed: Mutex<Option<String>>,
+    /// How far the node's last round's timestamp is from the device's
+    /// clock, in seconds.
+    round_time_offset: AtomicI64,
+    /// The last round the indexer has read.
+    indexer_round: AtomicU64,
 }
 
 impl Ledger {
@@ -59,6 +64,8 @@ impl Ledger {
             submitted: Mutex::new(None),
             committed: Mutex::new(None),
             indexed: Mutex::new(None),
+            round_time_offset: AtomicI64::new(0),
+            indexer_round: AtomicU64::new(67_257_603),
         })
     }
 }
@@ -109,6 +116,26 @@ async fn node(ledger: Arc<Ledger>) -> MockServer {
                 "/v2/blocks/0" => reply(json!({
                     "genesis-id": "mainnet-v1.0",
                     "genesis-hash": "wGHE2Pwdvd7S12BL5FaOP20EGYesN73ktiC1qzkkit8=",
+                })),
+                // The header of the node's last round, and of no later one.
+                _ if path.starts_with("/v2/blocks/") => {
+                    assert_eq!(request.url.query(), Some("header-only=true"));
+                    let round: u64 = path.trim_start_matches("/v2/blocks/").parse().unwrap();
+                    if round > ledger.round.load(Ordering::SeqCst) {
+                        return missing();
+                    }
+                    reply(json!({"block": {
+                        "rnd": round,
+                        "ts": crate::wallet_db::now_secs()
+                            + ledger.round_time_offset.load(Ordering::SeqCst),
+                        "gen": "mainnet-v1.0",
+                        "gh": "wGHE2Pwdvd7S12BL5FaOP20EGYesN73ktiC1qzkkit8=",
+                    }}))
+                }
+                "/health" => reply(json!({
+                    "round": ledger.indexer_round.load(Ordering::SeqCst),
+                    "db-available": true, "is-migrating": false,
+                    "message": "", "version": "",
                 })),
                 "/v2/transactions/params" => reply(json!({
                     "fee": ledger.fee_per_byte.load(Ordering::SeqCst),
@@ -509,4 +536,104 @@ async fn the_review_states_the_fee_the_payment_was_priced_at() {
         })
     );
     assert_eq!(built.review.total.as_deref(), Some("1.501"));
+}
+
+/// A payment's first valid round is the last round a node states, held to
+/// the device's clock by the timestamp of that round's block from the same
+/// node: a round ahead of the clock has not happened, and a node a minute
+/// behind it has stopped following the chain. At signing, a node short of
+/// the first valid round by more than the round it builds next refuses it.
+#[tokio::test]
+async fn a_round_away_from_the_clock_does_not_date_a_payment() {
+    let (phrase, address) = mnemonic(2);
+    let (_, recipient) = mnemonic(3);
+    let ledger = Ledger::new(&address);
+    let server = node(ledger.clone()).await;
+    let wallet = Wallet::import(Chain::Algorand, &server.uri(), Secret::Phrase(&phrase)).await;
+    let build = || wallet.build(wallet.request(&recipient, "1"));
+    for offset in [61, -61] {
+        ledger.round_time_offset.store(offset, Ordering::SeqCst);
+        assert!(refusal(build().await).contains("61 seconds from Algorand's network time"));
+    }
+    assert!(wallet.built_nothing().await);
+    ledger.round_time_offset.store(60, Ordering::SeqCst);
+    build().await.unwrap();
+    ledger.round_time_offset.store(-60, Ordering::SeqCst);
+    let built = build().await.unwrap();
+
+    // Signed against a node two rounds short of the first valid round, then
+    // against one a round short.
+    ledger.round_time_offset.store(0, Ordering::SeqCst);
+    ledger.round.store(67_257_601, Ordering::SeqCst);
+    assert!(refusal(wallet.sign(&built).await).contains("has not reached"));
+    ledger.round.store(67_257_602, Ordering::SeqCst);
+    wallet.sign(&built).await.unwrap();
+}
+
+/// An accepted payment that was never committed closes as failed, with no
+/// reason a node gave, once a node is at its last valid round and an
+/// indexer that has read 20 rounds past it has no such transaction. Not
+/// before either, and not when that indexer has it.
+#[tokio::test]
+async fn an_expired_payment_that_never_landed_closes_as_failed() {
+    use crate::store::wallet_domain::TransactionStatus as Status;
+    let (phrase, address) = mnemonic(2);
+    let (_, recipient) = mnemonic(3);
+    let ledger = Ledger::new(&address);
+    let server = node(ledger.clone()).await;
+    let wallet = Wallet::import(Chain::Algorand, &server.uri(), Secret::Phrase(&phrase)).await;
+    wallet.add_endpoint("algod", &server.uri()).await;
+    wallet.add_endpoint("algorand-indexer", &server.uri()).await;
+    let service = &wallet.service;
+    let mut ids = Vec::new();
+    for amount in ["1", "2"] {
+        let built = wallet
+            .build(wallet.request(&recipient, amount))
+            .await
+            .unwrap();
+        let signed = wallet.sign(&built).await.unwrap();
+        wallet.broadcast(&signed).await.unwrap();
+        ids.push(built.id);
+    }
+    let record = |id: &str| {
+        let id = id.to_string();
+        async move { service.transaction(id).await.unwrap().unwrap() }
+    };
+    let poll = || async {
+        for tracker in service.status_trackers.write().await.values_mut() {
+            tracker.next_check_at_unix = 0.0;
+        }
+        service
+            .poll_pending_transactions(Chain::Algorand)
+            .await
+            .unwrap()
+    };
+    let last_valid = 67_257_603 + 1_000;
+
+    // A round short of the last valid round: open, however far the indexer
+    // has read.
+    ledger.round.store(last_valid - 1, Ordering::SeqCst);
+    ledger
+        .indexer_round
+        .store(last_valid + 1_000, Ordering::SeqCst);
+    assert!(poll().await.is_empty());
+
+    // At it, with the indexer a round short of 20 past it: open.
+    ledger.round.store(last_valid, Ordering::SeqCst);
+    ledger
+        .indexer_round
+        .store(last_valid + 19, Ordering::SeqCst);
+    assert!(poll().await.is_empty());
+    assert_eq!(record(&ids[0]).await.status, Status::Pending);
+
+    // 20 past it, with the second payment indexed: the first closes.
+    ledger
+        .indexer_round
+        .store(last_valid + 20, Ordering::SeqCst);
+    *ledger.indexed.lock().unwrap() = record(&ids[1]).await.transaction_hash;
+    assert_eq!(poll().await.len(), 2);
+    let closed = record(&ids[0]).await;
+    assert_eq!(closed.status, Status::Failed);
+    assert_eq!(closed.failure_reason, None);
+    assert_eq!(record(&ids[1]).await.status, Status::Confirmed);
 }

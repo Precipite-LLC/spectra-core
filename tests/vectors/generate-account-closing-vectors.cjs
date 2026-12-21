@@ -1,9 +1,11 @@
 // Account-closing transactions from each network's own SDK: XRP
-// AccountDelete and Stellar AccountMerge, each signed with a fixed key.
+// AccountDelete and Stellar AccountMerge, each signed with a fixed key,
+// with the id each SDK gives the signed transaction.
 // node tests/vectors/generate-account-closing-vectors.cjs
 const fs = require('node:fs');
 const codec = require('ripple-binary-codec');
 const keypairs = require('ripple-keypairs');
+const xrpl = require('xrpl');
 const stellar = require('@stellar/stellar-base');
 
 function xrpAccountDelete() {
@@ -21,11 +23,13 @@ function xrpAccountDelete() {
   };
   const signingHex = codec.encodeForSigning(transaction);
   transaction.TxnSignature = keypairs.sign(signingHex, privateKey);
+  const signedHex = codec.encode(transaction);
   return {
     key: privateKey.slice(2),
     transaction,
     signing_hex: signingHex,
-    signed_hex: codec.encode(transaction),
+    signed_hex: signedHex,
+    hash: xrpl.hashes.hashSignedTx(signedHex),
   };
 }
 
@@ -52,11 +56,12 @@ function stellarAccountMerge() {
     fee: transaction.fee,
     network_passphrase: passphrase,
     envelope_b64: transaction.toEnvelope().toXDR('base64'),
+    hash: transaction.hash().toString('hex'),
   };
 }
 
 const fixture = {
-  provenance: 'ripple-binary-codec 2.11.0, ripple-keypairs 3.1.0, @stellar/stellar-base 14.1.0',
+  provenance: 'ripple-binary-codec 2.11.0, ripple-keypairs 3.1.0, xrpl 4.7.0, @stellar/stellar-base 14.1.0',
   xrp_account_delete: xrpAccountDelete(),
   stellar_account_merge: stellarAccountMerge(),
 };

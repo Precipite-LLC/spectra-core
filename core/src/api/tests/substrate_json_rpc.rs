@@ -74,7 +74,7 @@ pub(crate) fn independent_metadata_hash(chain: Chain) -> [u8; 32] {
 
 pub(crate) fn runtime_fixture(chain: Chain) -> PolkadotRuntime {
     let metadata = metadata::Metadata::decode(fixture(chain)).unwrap();
-    let (transfer_pallet, transfer_call, existential_deposit, extensions) =
+    let (transfer_pallet, transfer_call, existential_deposit, extensions, block_hash_count) =
         metadata.contract(chain).unwrap();
     let (spec_name, spec_version, transaction_version) = runtime_version_fixture(chain);
     PolkadotRuntime {
@@ -88,6 +88,7 @@ pub(crate) fn runtime_fixture(chain: Chain) -> PolkadotRuntime {
         transfer_call,
         existential_deposit,
         extensions,
+        block_hash_count,
     }
 }
 
@@ -97,7 +98,14 @@ struct State {
     nonce: u64,
     fee: u128,
     free: u128,
+    /// The best block's number, its hash `0x22` × 32.
+    best: u64,
+    /// The finalized head's number, its hash `0x11` × 32.
+    finalized: u64,
 }
+
+/// The finalized head's hash in `node`.
+const FINALIZED: [u8; 32] = [0x11; 32];
 
 async fn node(chain: Chain) -> (SubstrateClient, Arc<Mutex<State>>, MockServer) {
     let state = Arc::new(Mutex::new(State {
@@ -105,6 +113,8 @@ async fn node(chain: Chain) -> (SubstrateClient, Arc<Mutex<State>>, MockServer) 
         nonce: 7,
         fee: 8_758_355,
         free: 100_000_000_000,
+        best: 100,
+        finalized: 100,
     }));
     let server = MockServer::start().await;
     let copy = state.clone();
@@ -114,10 +124,16 @@ async fn node(chain: Chain) -> (SubstrateClient, Arc<Mutex<State>>, MockServer) 
             let live = copy.lock().unwrap();
             let result = match body["method"].as_str().unwrap() {
                 "chain_getBlockHash" if body["params"][0] == 0 => json!(live.genesis),
-                "chain_getBlockHash" | "chain_getFinalizedHead" => {
-                    json!(format!("0x{}", "11".repeat(32)))
+                "chain_getBlockHash" => json!(format!("0x{}", "22".repeat(32))),
+                "chain_getFinalizedHead" => json!(format!("0x{}", hex::encode(FINALIZED))),
+                "chain_getHeader" => {
+                    let number = if body["params"][0] == format!("0x{}", hex::encode(FINALIZED)) {
+                        live.finalized
+                    } else {
+                        live.best
+                    };
+                    json!({"number": format!("{number:#x}")})
                 }
-                "chain_getHeader" => json!({"number":"0x64"}),
                 "state_call" if asks_for_metadata(&body) => metadata_result(chain),
                 "state_getRuntimeVersion" => runtime_version_result(chain),
                 "system_accountNextIndex" => json!(live.nonce),
@@ -209,7 +225,10 @@ async fn asset_hub_signing_uses_genesis_and_all_current_extensions_and_rechecks_
     let mut expected = vec![10, 3, 0];
     expected.extend(pair.public.to_bytes());
     expected.extend(Compact(10_000_000_000u128).encode());
-    expected.extend([0, 28, 0, 0, 1]); // immortal, nonce 7, zero tip, None asset, metadata hash enabled
+    // Mortal for 512 blocks from block 100, as polkadot.js encodes it
+    // (`substrate-transfers.json`'s `eras`); nonce 7, zero tip, None asset,
+    // metadata hash enabled.
+    expected.extend([0x48, 0x06, 28, 0, 0, 1]);
     expected.extend(2_007_001u32.to_le_bytes());
     expected.extend(15u32.to_le_bytes());
     let genesis = hex::decode(
@@ -220,7 +239,7 @@ async fn asset_hub_signing_uses_genesis_and_all_current_extensions_and_rechecks_
     )
     .unwrap();
     expected.extend(&genesis);
-    expected.extend(&genesis);
+    expected.extend(FINALIZED); // the era's birth block
     expected.push(1); // Some(metadata hash)
     expected.extend(independent_metadata_hash(Chain::Polkadot));
     assert_eq!(prepared.signing_payload().unwrap(), expected);
@@ -249,7 +268,7 @@ async fn asset_hub_signing_uses_genesis_and_all_current_extensions_and_rechecks_
             &signature,
         )
         .unwrap();
-    assert_eq!(&bytes[99..104], &[0, 28, 0, 0, 1]);
+    assert_eq!(&bytes[99..105], &[0x48, 0x06, 28, 0, 0, 1]);
     assert!(prepared.sign(&[8; 32], &pair.public.to_bytes()).is_err());
     // A soft junction's 64-byte expanded key signs as its own account, and
     // as no other.
@@ -324,6 +343,89 @@ async fn asset_hub_signing_uses_genesis_and_all_current_extensions_and_rechecks_
     );
 }
 
+/// A transaction is born at the finalized head, whose hash it signs, and
+/// lives 512 blocks from it: signing it is refused, and so is submitting
+/// its signature, once the node's next block is past its last valid block,
+/// and none is built while finality is a whole era behind. A runtime
+/// keeping fewer block hashes gets the longest era they cover, and one
+/// keeping fewer than the shortest era gets none.
+#[tokio::test]
+async fn a_transaction_lives_one_era_from_the_finalized_head() {
+    let (client, live, _server) = node(Chain::Polkadot).await;
+    let key = [7u8; 32];
+    let public = schnorrkel::MiniSecretKey::from_bytes(&key)
+        .unwrap()
+        .expand_to_keypair(schnorrkel::ExpansionMode::Ed25519)
+        .public
+        .to_bytes();
+    let sender = crate::derivation::primitives::encode_ss58(&public, 0);
+    live.lock().unwrap().best = 103;
+    let prepared = crate::send::polkadot::prepare_transfer(
+        &client,
+        Chain::Polkadot,
+        &sender,
+        &sender,
+        10_000_000_000,
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        (
+            prepared.finalized_number,
+            prepared.finalized_hash,
+            prepared.era_period,
+            prepared.last_valid_block()
+        ),
+        (100, FINALIZED, 512, 611)
+    );
+    // The next block, 611, is the last that can hold it.
+    live.lock().unwrap().best = 610;
+    prepared
+        .validate_for_signing(&client, Chain::Polkadot, &sender)
+        .await
+        .unwrap();
+    prepared
+        .validate_for_submission(&client, Chain::Polkadot)
+        .await
+        .unwrap();
+    live.lock().unwrap().best = 611;
+    let error = prepared
+        .validate_for_signing(&client, Chain::Polkadot, &sender)
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(
+        error.contains("Substrate transaction expired; build and review again"),
+        "{error}"
+    );
+    let error = prepared
+        .validate_for_submission(&client, Chain::Polkadot)
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(error.contains("Signed transaction expired"), "{error}");
+    // Finality 511 blocks behind leaves nothing to build.
+    let error = crate::send::polkadot::prepare_transfer(
+        &client,
+        Chain::Polkadot,
+        &sender,
+        &sender,
+        10_000_000_000,
+    )
+    .await
+    .unwrap_err()
+    .to_string();
+    assert!(error.contains("Substrate finality has stalled"), "{error}");
+    live.lock().unwrap().best = 103;
+    let mut context = client.polkadot_context(Chain::Polkadot).await.unwrap();
+    context.runtime.block_hash_count = 300;
+    let short =
+        PreparedPolkadotTransaction::new(&context, public, vec![10, 3], 7, 0, None).unwrap();
+    assert_eq!(short.era_period, 256);
+    context.runtime.block_hash_count = 3;
+    assert!(PreparedPolkadotTransaction::new(&context, public, vec![10, 3], 7, 0, None).is_err());
+}
+
 #[test]
 fn keep_alive_reductions_follow_runtime_freeze_and_reserve_rules() {
     let balance = SubstrateBalance {
@@ -346,6 +448,8 @@ fn keep_alive_reductions_follow_runtime_freeze_and_reserve_rules() {
         asset: None,
         fee: 1,
         finalized_number: 0,
+        finalized_hash: [0; 32],
+        era_period: 512,
     };
     assert!(!prepared.fee_extrinsic().unwrap().is_empty());
 }
@@ -372,7 +476,7 @@ async fn finney_signing_uses_runtime_call_extensions_and_balance_width() {
     let mut body = raw.as_slice();
     let length = Compact::<u32>::decode(&mut body).unwrap().0 as usize;
     assert_eq!(length, body.len());
-    assert_eq!(&body[99..106], &[0, 28, 0, 1, 5, 3, 0]); // immortal, nonce, tip, metadata mode, call
+    assert_eq!(&body[99..107], &[0x48, 0x06, 28, 0, 1, 5, 3, 0]); // era, nonce, tip, metadata mode, call
     let payload = prepared.signing_payload().unwrap();
     pair.public
         .verify_simple(

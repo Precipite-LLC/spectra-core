@@ -48,7 +48,16 @@ pub struct PolkadotRuntime {
     pub transfer_call: u8,
     pub existential_deposit: u128,
     pub extensions: Vec<PolkadotExtension>,
+    /// `System::BlockHashCount`: how many past blocks' hashes the runtime
+    /// keeps (`BlockHash`). A mortal transaction's birth block must be one
+    /// of them for as long as it is valid, so its period stays within this.
+    pub block_hash_count: u32,
 }
+
+/// What `contract` reads from a runtime for a transfer: `Balances`'
+/// pallet and `transfer_keep_alive` indices, the existential deposit, the
+/// transaction extensions and `System::BlockHashCount`.
+pub(super) type Contract = (u8, u8, u128, Vec<PolkadotExtension>, u32);
 
 pub(super) struct Metadata(RuntimeMetadataV15);
 
@@ -303,10 +312,7 @@ impl Metadata {
         Ok(())
     }
 
-    pub(super) fn contract(
-        &self,
-        chain: Chain,
-    ) -> Result<(u8, u8, u128, Vec<PolkadotExtension>), ApiError> {
+    pub(super) fn contract(&self, chain: Chain) -> Result<Contract, ApiError> {
         let network = chain.substrate().ok_or_else(unsupported)?;
         let balance_type = match network.balance_bytes {
             8 => TypeDefPrimitive::U64,
@@ -410,12 +416,9 @@ impl Metadata {
                 "CheckGenesis" if self.unit(ty) && self.bytes(additional, 32) => {
                     PolkadotExtension::Genesis
                 }
-                "CheckMortality"
-                    if self.bytes(additional, 32)
-                        && self.variants(ty)?.iter().any(|v| {
-                            v.name == "Immortal" && v.index == 0 && v.fields.is_empty()
-                        }) =>
-                {
+                // `Era`: `Immortal` at 0, then `Mortal1`..`Mortal255`, each
+                // its first byte as the index and its second as a `u8`.
+                "CheckMortality" if self.bytes(additional, 32) && self.era(ty) => {
                     PolkadotExtension::Mortality
                 }
                 "CheckNonce" if self.compact(ty, TypeDefPrimitive::U32) && unit_additional => {
@@ -487,7 +490,40 @@ impl Metadata {
                 return Err(unsupported());
             }
         }
-        Ok((balances.index, call.index, ed, extensions))
+        // `BlockNumber`, a `u32` on every supported runtime; a count below
+        // the shortest era leaves no period to sign.
+        let block_hash_count = self
+            .pallet("System")?
+            .constants
+            .iter()
+            .find(|c| c.name == "BlockHashCount")
+            .filter(|c| self.primitive(c.ty.id, TypeDefPrimitive::U32))
+            .and_then(|c| <[u8; 4]>::try_from(c.value.as_slice()).ok())
+            .map(u32::from_le_bytes)
+            .filter(|count| *count >= 4)
+            .ok_or_else(unsupported)?;
+        Ok((balances.index, call.index, ed, extensions, block_hash_count))
+    }
+
+    /// Whether `id` is `sp_runtime::generic::Era` as its `TypeInfo` lays it
+    /// out: `Immortal` at index 0, and `Mortal{n}` at every index `n` from
+    /// 1 to 255 with one `u8`, so a mortal era's two bytes read as one of
+    /// them.
+    fn era(&self, id: u32) -> bool {
+        self.variants(id).is_ok_and(|variants| {
+            variants.len() == 256
+                && variants
+                    .iter()
+                    .any(|v| v.name == "Immortal" && v.index == 0 && v.fields.is_empty())
+                && (1..=255u8).all(|index| {
+                    variants.iter().any(|v| {
+                        v.index == index
+                            && v.name == format!("Mortal{index}")
+                            && v.fields.len() == 1
+                            && self.primitive(v.fields[0].ty.id, TypeDefPrimitive::U8)
+                    })
+                })
+        })
     }
 
     /// Resolve only the target extrinsic's dispatch outcome; skip every other
@@ -979,16 +1015,16 @@ mod tests {
             Chain::Bittensor,
         ))
         .unwrap();
-        let (pallet, call, _, extensions) = metadata.contract(Chain::Bittensor).unwrap();
+        let (pallet, call, _, extensions, _) = metadata.contract(Chain::Bittensor).unwrap();
         assert_eq!((pallet, call), (5, 3));
         assert!(extensions.contains(&PolkadotExtension::NativePayment));
         assert!(extensions.contains(&PolkadotExtension::MetadataHash));
         assert!(metadata.contract(Chain::Polkadot).is_err());
     }
 
-    /// Each network's transfer call, existential deposit and extensions are
-    /// read from its runtime as @polkadot/types reads them
-    /// (`substrate-transfers.json`), and a runtime paying fees through the
+    /// Each network's transfer call, existential deposit, extensions and
+    /// `System::BlockHashCount` are read from its runtime as @polkadot/types
+    /// reads them (`substrate-transfers.json`), and a runtime paying fees through the
     /// other extension is refused: Kusama Asset Hub's `ChargeAssetTxPayment`
     /// is not Astar's `ChargeTransactionPayment`.
     #[test]
@@ -1001,7 +1037,13 @@ mod tests {
             let vectors = &fixture[chain.str_id()];
             let metadata =
                 Metadata::decode(crate::api::substrate_json_rpc::tests::fixture(chain)).unwrap();
-            let (pallet, call, deposit, extensions) = metadata.contract(chain).unwrap();
+            let (pallet, call, deposit, extensions, block_hash_count) =
+                metadata.contract(chain).unwrap();
+            assert_eq!(
+                u64::from(block_hash_count),
+                vectors["blockHashCount"].as_u64().unwrap(),
+                "{chain}"
+            );
             assert_eq!(
                 (u64::from(pallet), u64::from(call)),
                 (
@@ -1029,10 +1071,10 @@ mod tests {
             Metadata::decode(crate::api::substrate_json_rpc::tests::fixture(Chain::Astar)).unwrap();
         assert!(kusama.contract(Chain::Astar).is_err());
         assert!(astar.contract(Chain::Kusama).is_err());
-        let (_, _, _, extensions) = astar.contract(Chain::Astar).unwrap();
+        let (_, _, _, extensions, _) = astar.contract(Chain::Astar).unwrap();
         assert!(extensions.contains(&PolkadotExtension::NativePayment));
         assert!(!extensions.contains(&PolkadotExtension::AssetPayment));
-        let (_, _, _, extensions) = kusama.contract(Chain::Kusama).unwrap();
+        let (_, _, _, extensions, _) = kusama.contract(Chain::Kusama).unwrap();
         assert!(extensions.contains(&PolkadotExtension::AssetPayment));
     }
 }

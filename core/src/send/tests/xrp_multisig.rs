@@ -89,7 +89,7 @@ fn signing_data_signatures_and_blobs_are_xrpl_jss() {
         signers.reverse();
         assert_eq!(payment.blob(&signers).unwrap(), blob);
         assert_eq!(
-            upper(&XrpPayment::hash(&blob)),
+            upper(&crate::send::xrp::transaction_hash(&blob)),
             vector["multisigned"]["hash"].as_str().unwrap()
         );
         let (decoded, read) = decode(&blob).unwrap();

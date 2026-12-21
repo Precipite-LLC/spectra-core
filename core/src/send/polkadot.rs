@@ -1,16 +1,27 @@
 //! Substrate transfers — the network's coin, and on Asset Hub an `Assets`
 //! pallet asset — bound to a validated runtime contract.
 
-use super::substrate::decode_hash_hex;
+use super::substrate::{MortalEra, decode_hash_hex};
 use crate::api::substrate_json_rpc::assets::{AssetAccountStatus, AssetStatus, AssetTransferState};
 use crate::api::substrate_json_rpc::{
-    AssetTransferCall, PolkadotExtension, PolkadotRuntime, SubstrateClient,
+    AssetTransferCall, PolkadotContext, PolkadotExtension, PolkadotRuntime, SubstrateClient,
 };
 use crate::derivation::polkadot::decode_ss58;
 use crate::registry::Chain;
 use crate::send::error::SendError;
 use parity_scale_codec::{Compact, Encode};
 use serde::{Deserialize, Serialize};
+
+/// How many blocks a transaction's era lasts from its birth block, the
+/// finalized head it is built at, where the runtime keeps that many block
+/// hashes. Its life covers the review, signing and broadcast, so it is
+/// counted on the fastest network: Asset Hub's blocks come about every two
+/// seconds, which makes this about seventeen minutes less finality's lag
+/// there, about fifty minutes on Astar's six-second blocks and an hour
+/// and three-quarters on Bittensor's twelve-second ones. Every supported
+/// runtime keeps more hashes (`System::BlockHashCount`: 4,096 on the Asset
+/// Hubs and Astar, 2,400 on Bittensor).
+pub(crate) const ERA_PERIOD: u64 = 512;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PreparedPolkadotTransaction {
@@ -26,8 +37,13 @@ pub struct PreparedPolkadotTransaction {
     pub asset: Option<PreparedAssetTransfer>,
     #[serde(with = "crate::amount::units_u128")]
     pub fee: u128,
-    /// Polling starts after this finalized head, then persists progress.
+    /// The finalized head the transaction was built at: its era's birth
+    /// block, whose hash it signs. No block up to it holds the
+    /// transaction, so polling starts after it, then persists progress.
     pub finalized_number: u64,
+    pub finalized_hash: [u8; 32],
+    /// How many blocks its era lasts from `finalized_number`.
+    pub era_period: u64,
 }
 
 /// An `Assets.transfer`: which asset, to whom, how much of it, and the
@@ -42,10 +58,77 @@ pub struct PreparedAssetTransfer {
 }
 
 impl PreparedPolkadotTransaction {
+    /// `call_data` from `sender` at `nonce`, under `context`'s runtime and
+    /// born at its finalized head, its era `ERA_PERIOD` long or the longest
+    /// power of two the runtime's `BlockHashCount` covers. Its fee is quoted
+    /// once the transaction is whole.
+    pub(crate) fn new(
+        context: &PolkadotContext,
+        sender: [u8; 32],
+        call_data: Vec<u8>,
+        nonce: u32,
+        amount: u128,
+        asset: Option<PreparedAssetTransfer>,
+    ) -> Result<Self, SendError> {
+        let kept = 1u64 << context.runtime.block_hash_count.max(1).ilog2();
+        let prepared = Self {
+            runtime: context.runtime.clone(),
+            sender,
+            call_data,
+            nonce,
+            amount,
+            asset,
+            fee: 0,
+            finalized_number: context.finalized_number,
+            finalized_hash: decode_hash_hex(&context.finalized_hash)?,
+            era_period: ERA_PERIOD.min(kept),
+        };
+        prepared.era()?;
+        // Finality stalled for a whole era: no block the node builds next
+        // could hold a transaction born at its finalized head.
+        if !prepared.includable_after(context.best_number) {
+            return Err(SendError::invalid(
+                "Substrate finality has stalled; try again later",
+            ));
+        }
+        Ok(prepared)
+    }
+
+    /// Its era, born at `finalized_number`: a period the encoding holds as
+    /// it is, within the block hashes the runtime keeps, and a phase it
+    /// holds unrounded, so the block the runtime counts the era from is the
+    /// one whose hash is signed.
+    fn era(&self) -> Result<MortalEra, SendError> {
+        let era = MortalEra::new(self.era_period, self.finalized_number);
+        if era.period != self.era_period
+            || era.period > u64::from(self.runtime.block_hash_count)
+            || era.birth(self.finalized_number) != self.finalized_number
+        {
+            return Err(SendError::invalid("Invalid Substrate transaction era"));
+        }
+        Ok(era)
+    }
+
+    /// The last block that can hold the transaction: `CheckMortality` reads
+    /// the birth block's hash from `BlockHash`, which holds a block's hash
+    /// from the next block on, and the era ends `era_period` blocks after
+    /// its birth.
+    pub(crate) fn last_valid_block(&self) -> u64 {
+        self.finalized_number
+            .saturating_add(self.era_period)
+            .saturating_sub(1)
+    }
+
+    /// Whether the block after `best_number`, the next a node builds, can
+    /// still hold the transaction.
+    fn includable_after(&self, best_number: u64) -> bool {
+        best_number < self.last_valid_block()
+    }
+
     /// SignedPayload encodes call, all Extra, then all AdditionalSigned in
-    /// metadata order. Immortal mortality uses genesis for its checkpoint.
-    /// Fees are paid in the chain's native asset, without a tip. The
-    /// metadata hash is enabled, so the runtime refuses a signature made
+    /// metadata order. The era is mortal, its birth block's hash in the
+    /// payload. Fees are paid in the chain's native asset, without a tip.
+    /// The metadata hash is enabled, so the runtime refuses a signature made
     /// over a call laid out by any metadata but its own.
     fn extensions(&self) -> Result<(Vec<u8>, Vec<u8>), SendError> {
         let mut extra = Vec::new();
@@ -62,8 +145,8 @@ impl PreparedPolkadotTransaction {
                 }
                 PolkadotExtension::Genesis => additional.extend(genesis),
                 PolkadotExtension::Mortality => {
-                    extra.push(0);
-                    additional.extend(genesis);
+                    extra.extend(self.era()?.encode());
+                    additional.extend(self.finalized_hash);
                 }
                 PolkadotExtension::Nonce => extra.extend(Compact(self.nonce).encode()),
                 PolkadotExtension::NativePayment => extra.push(0), // zero native tip
@@ -151,6 +234,11 @@ impl PreparedPolkadotTransaction {
                 "Substrate runtime, network or nonce changed; build and review again",
             ));
         }
+        if !self.includable_after(context.best_number) {
+            return Err(SendError::invalid(
+                "Substrate transaction expired; build and review again",
+            ));
+        }
         if let Some(asset) = &self.asset {
             let state = client
                 .asset_transfer_state(chain, asset.id, &self.sender, &asset.recipient)
@@ -181,7 +269,8 @@ impl PreparedPolkadotTransaction {
         )
     }
     /// A Substrate signature has no fee cap: check the reviewed budget on
-    /// every selected broadcast node, without requiring an unused nonce.
+    /// every selected broadcast node, without requiring an unused nonce, and
+    /// that the node's next block can still hold the transaction.
     pub async fn validate_for_submission(
         &self,
         client: &SubstrateClient,
@@ -191,6 +280,11 @@ impl PreparedPolkadotTransaction {
         if context.runtime != self.runtime {
             return Err(SendError::invalid(
                 "Substrate runtime changed; build and review again",
+            ));
+        }
+        if !self.includable_after(context.best_number) {
+            return Err(SendError::invalid(
+                "Signed transaction expired; inspect its on-chain status before building a new transaction",
             ));
         }
         if client
@@ -226,16 +320,14 @@ pub async fn prepare_transfer(
     let sender_key = decode_ss58(chain, sender)?;
     let recipient_key = decode_ss58(chain, recipient)?;
     let context = client.polkadot_context(chain).await?;
-    let mut prepared = PreparedPolkadotTransaction {
-        call_data: native_transfer_call(&context.runtime, &recipient_key, amount),
-        runtime: context.runtime,
-        sender: sender_key,
-        nonce: client.fetch_nonce(sender).await?,
+    let mut prepared = PreparedPolkadotTransaction::new(
+        &context,
+        sender_key,
+        native_transfer_call(&context.runtime, &recipient_key, amount),
+        client.fetch_nonce(sender).await?,
         amount,
-        asset: None,
-        fee: 0,
-        finalized_number: context.finalized_number,
-    };
+        None,
+    )?;
     prepared.fee = client
         .query_fee(&prepared.fee_extrinsic()?, &context.block_hash)
         .await?;
@@ -267,28 +359,19 @@ pub async fn preview_transfer(
 ) -> Result<(u128, u128, usize), SendError> {
     let context = client.polkadot_context(chain).await?;
     let sender = decode_ss58(chain, address)?;
-    let prepared = PreparedPolkadotTransaction {
-        call_data: native_transfer_call(
-            &context.runtime,
-            &sender,
-            if chain.substrate_balance_bytes() == Some(8) {
-                u128::from(u64::MAX)
-            } else {
-                u128::MAX
-            },
-        ),
-        runtime: context.runtime,
-        sender,
-        nonce: client.fetch_nonce(address).await?,
-        amount: if chain.substrate_balance_bytes() == Some(8) {
-            u128::from(u64::MAX)
-        } else {
-            u128::MAX
-        },
-        asset: None,
-        fee: 0,
-        finalized_number: context.finalized_number,
+    let largest = if chain.substrate_balance_bytes() == Some(8) {
+        u128::from(u64::MAX)
+    } else {
+        u128::MAX
     };
+    let prepared = PreparedPolkadotTransaction::new(
+        &context,
+        sender,
+        native_transfer_call(&context.runtime, &sender, largest),
+        client.fetch_nonce(address).await?,
+        largest,
+        None,
+    )?;
     let extrinsic = prepared.fee_extrinsic()?;
     let fee = client.query_fee(&extrinsic, &context.block_hash).await?;
     let balance = client
@@ -326,7 +409,7 @@ pub async fn prepare_call(
     client: &SubstrateClient,
     chain: Chain,
     sender: &str,
-    context: crate::api::substrate_json_rpc::PolkadotContext,
+    context: &PolkadotContext,
     call_data: Vec<u8>,
     spend_amount: u128,
 ) -> Result<PreparedPolkadotTransaction, SendError> {
@@ -334,16 +417,14 @@ pub async fn prepare_call(
         return Err(SendError::invalid("Invalid Substrate call"));
     }
     let sender_key = decode_ss58(chain, sender)?;
-    let mut prepared = PreparedPolkadotTransaction {
-        runtime: context.runtime,
-        sender: sender_key,
+    let mut prepared = PreparedPolkadotTransaction::new(
+        context,
+        sender_key,
         call_data,
-        nonce: client.fetch_nonce(sender).await?,
-        amount: spend_amount,
-        asset: None,
-        fee: 0,
-        finalized_number: context.finalized_number,
-    };
+        client.fetch_nonce(sender).await?,
+        spend_amount,
+        None,
+    )?;
     prepared.fee = client
         .query_fee(&prepared.fee_extrinsic()?, &context.block_hash)
         .await?;
@@ -458,16 +539,14 @@ pub async fn prepare_asset_transfer(
         amount,
         decimals: state.decimals,
     };
-    let mut prepared = PreparedPolkadotTransaction {
-        call_data: asset_transfer_call(state.call, &asset),
-        runtime: state.context.runtime,
-        sender: sender_key,
-        nonce: client.fetch_nonce(sender).await?,
-        amount: 0,
-        asset: Some(asset),
-        fee: 0,
-        finalized_number: state.context.finalized_number,
-    };
+    let mut prepared = PreparedPolkadotTransaction::new(
+        &state.context,
+        sender_key,
+        asset_transfer_call(state.call, &asset),
+        client.fetch_nonce(sender).await?,
+        0,
+        Some(asset),
+    )?;
     let block = state.context.block_hash;
     prepared.fee = client.query_fee(&prepared.fee_extrinsic()?, &block).await?;
     prepared.validate_funds(client.fetch_balance_at(chain, &sender_key, &block).await?)?;
@@ -492,16 +571,14 @@ pub async fn preview_asset_transfer(
         amount: u128::MAX,
         decimals: state.decimals,
     };
-    let prepared = PreparedPolkadotTransaction {
-        call_data: asset_transfer_call(state.call, &asset),
-        runtime: state.context.runtime,
+    let prepared = PreparedPolkadotTransaction::new(
+        &state.context,
         sender,
-        nonce: client.fetch_nonce(address).await?,
-        amount: 0,
-        asset: Some(asset),
-        fee: 0,
-        finalized_number: state.context.finalized_number,
-    };
+        asset_transfer_call(state.call, &asset),
+        client.fetch_nonce(address).await?,
+        0,
+        Some(asset),
+    )?;
     let extrinsic = prepared.fee_extrinsic()?;
     let fee = client
         .query_fee(&extrinsic, &state.context.block_hash)

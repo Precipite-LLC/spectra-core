@@ -1,5 +1,6 @@
-//! An Algorand indexer (v2): an address's transactions and a committed
-//! transaction by id, each on the network its genesis names.
+//! An Algorand indexer (v2): the last round it has read, an address's
+//! transactions and a committed transaction by id, each on the network its
+//! genesis names.
 
 use std::sync::Arc;
 
@@ -35,6 +36,14 @@ impl AlgorandIndexerClient {
     /// names the genesis every transaction binds.
     pub(crate) async fn verify_network(&self, chain: Chain) -> Result<(), ApiError> {
         check_genesis(chain, &self.get("/v2/blocks/0").await?)
+    }
+
+    /// The last round the indexer has read in full (`/health`'s `round`):
+    /// it stores a round's transactions before it counts the round. Refused
+    /// while its database is unavailable or migrating, when what it holds
+    /// may be partial.
+    pub(crate) async fn fetch_round(&self) -> Result<u64, ApiError> {
+        health_round(&self.get("/health").await?)
     }
 
     /// The round `txid` was committed in, or `None` while the indexer has
@@ -106,6 +115,21 @@ impl AlgorandIndexerClient {
             truncated_before: None,
         })
     }
+}
+
+/// The round a `/health` answer counts, refused while its database is
+/// unavailable or migrating.
+fn health_round(value: &Value) -> Result<u64, ApiError> {
+    if value["db-available"].as_bool() != Some(true)
+        || value["is-migrating"].as_bool() != Some(false)
+    {
+        return Err(ApiError::decode(
+            "Algorand indexer: database unavailable or migrating",
+        ));
+    }
+    value["round"]
+        .as_u64()
+        .or_decode("Algorand indexer: missing round")
 }
 
 /// What a transaction moved to and from `address`, its inner

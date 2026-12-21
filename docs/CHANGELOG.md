@@ -1,5 +1,127 @@
 # Changelog
 
+## Beta 292: Compute transaction ids locally; expire Substrate sends
+
+- **A send on the XRP Ledger, Stellar, Decred and Kaspa is known by the id
+  of its signed bytes** (`send/xrp.rs`, `send/stellar.rs`, `send/decred.rs`,
+  `send/kaspa.rs`, `service/send_stage/xrp.rs`, `send_stage/stellar.rs`,
+  `send/account_utxo.rs`)
+  - Signing returns the transaction's id (before: none, so the record took
+    whatever id the broadcasting node named, and a lost answer left nothing
+    to poll).
+  - A node's answer naming another id leaves the submission uncertain, as
+    on the other networks; a submit answer's id is read in either case, and
+    an XRP Ledger one that is not 64 hex digits is refused.
+  - A Decred witness's null fraud proof is block height 0 and block index
+    0xffffffff, as dcrwallet writes it (before: 0xffffffff for both).
+- **Every Substrate transaction is mortal** (`send/polkadot.rs`,
+  `send/substrate.rs`, `api/substrate_json_rpc/`,
+  `service/send_stage/substrate.rs`, `service/multisig/substrate.rs`)
+  - A transfer, pool call, multisig approval and fee quote is born at the
+    finalized head it is built at and valid for 512 blocks, or the longest
+    power of two the runtime's `System::BlockHashCount` covers (before:
+    immortal). See `CHAIN-SUPPORT.md`, Substrate.
+  - Building is refused while finality is an era behind, signing and
+    broadcast once the node's next block is past the last valid block, and
+    a signed send's nonce is released once that block is finalized (before:
+    never).
+  - A multisig session whose executing approval passed its last valid
+    block unfinalized takes the network's state again (before: it waited
+    for good).
+  - Stored Substrate sends, staking artifacts and multisig sessions with an
+    executing approval out no longer load.
+- **A nomination-pool top-up is refused, and not offered, to a member with
+  no points** (`service/staking_substrate.rs`; the call fails with
+  `FullyUnbonding`).
+- **A Hedera or Algorand transaction is held to the device's clock, and one
+  that expires unlanded is closed** (`service/send_stage/hedera.rs`,
+  `send_stage/algorand.rs`, `service/pending_status.rs`, `api/algod.rs`,
+  `api/algorand_indexer.rs`)
+  - Hedera's valid start is a second before the earlier of the device's
+    clock and the mirror node's, refused when they are more than 30 seconds
+    apart (before: the mirror node's time alone).
+  - An Algorand node's last round must be dated, by the same node's header
+    of it, within 60 seconds of the device's clock at build and before
+    signing, and signing is refused while the node is more than one round
+    short of the first valid round.
+  - Status polling marks an expired transfer failed once an Algorand
+    indexer 20 rounds past its last valid round, or a Hedera mirror node 60
+    seconds past its validity, has no record of it (before: pending for
+    good).
+- **A jetton send takes the sender's jetton wallet from the token's master**
+  (`service/send_stage/ton.rs`, `api/toncenter_v2.rs`,
+  `api/toncenter_v3.rs`)
+  - The master's `get_wallet_address` names the wallet and the wallet's
+    `get_wallet_data` its owner, master and balance, before review and
+    again before signing (before: one row of the TON Center v3 indexer).
+  - A get-method that fails or answers another shape refuses the send.
+- **What lightwalletd answers is bound to what was asked**
+  (`api/lightwalletd.rs`, `service/zcash_shielded.rs`,
+  `service/send_broadcast.rs`, `service/send_stage/protocols.rs`)
+  - A transaction must hash to the id asked for and end where its bytes
+    do, a tree state must be the height's, a range of blocks one chain, and
+    a batch's first block the child of its tree state's; nothing of a
+    refused answer is stored.
+  - Every session asks the server's network first and passes over one on
+    another network (before: only when an endpoint was admitted).
+  - Signing compares the server's consensus branch at the tip, which is
+    what lightwalletd reports (before: at the block after it, so signing
+    was refused at the last block before an upgrade).
+- **Lists are read to their end or refused** (`api/koios.rs`,
+  `api/blockcypher.rs`, `api/blockscout.rs`,
+  `service/send_stage/runes.rs`)
+  - Koios's UTXO lists are read 1,000 rows at a time from one node in
+    transaction order and refused at 10,000 (before: the first 1,000); a
+    balance asks 1,000 addresses at a time; the DRep list is refused past
+    its bound (before: cut short).
+  - BlockCypher's unspent outputs are read 2,000 at a time to the end of
+    `hasMore` and refused past 10,000 (before: the first 200).
+  - Routescan's token holdings count a page by the rows sent (before: by
+    the balances kept, so a full page with an NFT row ended the list).
+  - A rune send is refused for an address whose inscriptions the indexer
+    lists in part (before: an inscription past the first 500 could be
+    spent with the rune).
+- **An approvals list with an unread allowance says it is incomplete**
+  (`service/wallet_approvals.rs`; a failed read is asked once more).
+- **An EVM batch's answers must carry the ids asked** (`call_batch_each`
+  in `api/evm_json_rpc.rs`; before: sorted by id and paired by position).
+- **Strings**: four sentences added and the approvals footer reworded
+  (`strings/RuntimeStrings.*.json`, 2,493 → 2,496 keys).
+
+Measured:
+- 2026-12-20, read-only against public endpoints: TON Center v2's
+  get-methods, Koios's and BlockCypher's paging, Substrate block times and
+  finality lag, Hedera mirror lag and Algorand block timestamps; records in
+  [audits/endpoints](../audits/endpoints/notes.md) and
+  [audits/networks](../audits/networks/notes.md).
+- 2026-12-20: `make lint`, `make test` and `make test-cli` pass.
+
+Tests: 34 new
+- Transaction ids 5: an id that differs from the reference
+  implementation's, a send left without one, a node's id taken for it.
+- Substrate 5: an era encoded unlike polkadot.js's, a transaction signed
+  or sent past its last valid block, a nonce held for good, a stuck
+  multisig session, a top-up with no points.
+- Hedera and Algorand 8: a transaction dated by a server ahead of the
+  clock, a send closed inside its window or left pending past it.
+- TON 3: a jetton wallet other than the master's, a failed get-method read
+  as an answer.
+- Zcash 5: another transaction's bytes, a tree state or block range that
+  is not the one asked, a server on another network.
+- Complete reads 8: a list cut short without an error, an approvals list
+  called complete after a failed read.
+
+Docs: `CHAIN-SUPPORT.md` (confirmation polling, UTXO networks, runes,
+Zcash, token approvals, XRP Ledger, Cardano, TON, Substrate, Algorand,
+Hedera); `OPEN-ITEMS.md` (six items deleted, six rewritten, three amended);
+`tests/README.md` (vector generators); `audits/security` (19 rows changed,
+9 new), `audits/endpoints`, `audits/networks`.
+
+Total: 60 .rs files changed (0 new), +3694 −628 lines; data: three string
+tables, nine regenerated or new fixtures in `core/tests/fixtures/`, eight
+vector generators (1 new), five acceptance files; dependencies unchanged;
+`cargo test` passing 2101 → 2135.
+
 ## Beta 291: Fix UTXO maximum quotes; simulate Aptos gas
 
 - **A quoted UTXO maximum is one the build accepts, with a Bitcoin memo's

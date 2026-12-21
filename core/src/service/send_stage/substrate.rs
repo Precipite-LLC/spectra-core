@@ -109,30 +109,27 @@ impl WalletService {
         })
     }
 
-    /// Whether a signed Substrate transaction can no longer land.
+    /// Whether a signed Substrate transaction can no longer land: the
+    /// network finalized its era's last valid block, and every block after
+    /// it is past the era.
     pub(super) async fn substrate_signature_expired(
         &self,
         chain: Chain,
         stored: &StoredSend,
     ) -> Result<bool, SpectraBridgeError> {
+        let PreparedPayload::Substrate(prepared) = &stored.prepared else {
+            return Ok(false);
+        };
         let endpoints = self
             .endpoints_for(chain, &[EndpointCapability::Verification])
             .await?;
-        Ok(match &stored.prepared {
-            PreparedPayload::Substrate(prepared) => {
-                crate::api::http::race(&endpoints, |endpoint| async move {
-                    prepared
-                        .validate_for_submission(
-                            &SubstrateClient::new(Arc::new(vec![endpoint])),
-                            chain,
-                        )
-                        .await
-                })
-                .await?;
-                false
-            }
-            _ => false,
+        let finalized = crate::api::http::race(&endpoints, |endpoint| async move {
+            SubstrateClient::new(Arc::new(vec![endpoint]))
+                .finalized_number(chain)
+                .await
         })
+        .await?;
+        Ok(finalized >= prepared.last_valid_block())
     }
 }
 

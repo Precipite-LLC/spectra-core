@@ -344,6 +344,10 @@ struct Native {
     others_free: u128,
     sender: String,
     submitted: Vec<String>,
+    /// The best block's number, its hash `0x22` × 32.
+    best: u64,
+    /// The finalized head's number, its hash `0x11` × 32.
+    finalized: u64,
 }
 
 async fn native_node(chain: Chain, live: Arc<Mutex<Native>>) -> wiremock::MockServer {
@@ -351,11 +355,19 @@ async fn native_node(chain: Chain, live: Arc<Mutex<Native>>) -> wiremock::MockSe
         crate::api::substrate_json_rpc::tests::runtime_version_fixture(chain);
     node(move |_, body| {
         let mut live = live.lock().unwrap();
-        let block = format!("0x{}", "11".repeat(32));
+        let finalized = format!("0x{}", "11".repeat(32));
         let result = match body["method"].as_str().unwrap() {
             "chain_getBlockHash" if body["params"][0] == 0 => json!(live.genesis),
-            "chain_getBlockHash" | "chain_getFinalizedHead" => json!(block),
-            "chain_getHeader" => json!({"number": "0x64"}),
+            "chain_getBlockHash" => json!(format!("0x{}", "22".repeat(32))),
+            "chain_getFinalizedHead" => json!(finalized),
+            "chain_getHeader" => {
+                let number = if body["params"][0] == finalized.as_str() {
+                    live.finalized
+                } else {
+                    live.best
+                };
+                json!({"number": format!("{number:#x}")})
+            }
             "state_getRuntimeVersion" => {
                 json!({"specName": name, "specVersion": live.spec, "transactionVersion": transaction_version})
             }
@@ -424,6 +436,8 @@ async fn native_wallet(
         others_free: 10 * coin,
         sender: String::new(),
         submitted: Vec::new(),
+        best: 100,
+        finalized: 100,
     }));
     let server = native_node(chain, live.clone()).await;
     let wallet = Wallet::import(chain, &server.uri(), Secret::Phrase(PHRASE)).await;
@@ -553,4 +567,38 @@ async fn kusama_and_astar_refuse_before_building_or_signing() {
         live.lock().unwrap().spec -= 1;
         assert_eq!(wallet.sign(&built).await.unwrap().stage, SendStage::Signed);
     }
+}
+
+/// A signed transfer holds its nonce until the network finalizes the last
+/// block its era allows, and no longer: another transfer at that nonce is
+/// signed once that block is final. Broadcasting it is refused once the
+/// next block is past that block.
+#[tokio::test]
+async fn a_signed_transfer_holds_its_nonce_until_its_era_ends() {
+    let (chain, coin, fee, _) = NATIVE[0];
+    let (wallet, _server, live) = native_wallet(chain, coin, fee).await;
+    let first = wallet
+        .build(wallet.request(&recipient_on(chain), "1"))
+        .await
+        .unwrap();
+    let first = wallet.sign(&first).await.unwrap();
+    // Built at finalized block 100, it can land up to block 611.
+    {
+        let mut live = live.lock().unwrap();
+        (live.best, live.finalized) = (610, 610);
+    }
+    let second = wallet
+        .build(wallet.request(&recipient_on(chain), "2"))
+        .await
+        .unwrap();
+    let error = refusal(wallet.sign(&second).await);
+    assert!(error.contains("already reserved"), "{error}");
+    {
+        let mut live = live.lock().unwrap();
+        (live.best, live.finalized) = (611, 611);
+    }
+    let error = refusal(wallet.broadcast(&first).await);
+    assert!(error.contains("Signed transaction expired"), "{error}");
+    assert!(live.lock().unwrap().submitted.is_empty());
+    assert_eq!(wallet.sign(&second).await.unwrap().stage, SendStage::Signed);
 }

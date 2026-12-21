@@ -363,7 +363,7 @@ impl KaspaClient {
                         "kaspa broadcast rejected: {err}"
                     )));
                 }
-                Ok(resp.transaction_id)
+                Ok(resp.transaction_id.to_ascii_lowercase())
             }
         })
         .await

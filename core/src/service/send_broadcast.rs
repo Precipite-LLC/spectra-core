@@ -73,7 +73,7 @@ impl WalletService {
                 let network = chain.zcash_network()?;
                 let txid = super::zcash_shielded::zcash_txid(&network, &raw)?;
                 crate::api::lightwalletd::LightwalletdClient::new(eps)
-                    .session()
+                    .session_on(chain)
                     .await?
                     .submit(raw)
                     .await?;
@@ -88,7 +88,7 @@ impl WalletService {
             (Api::Lightwalletd, SignedPayload::ZcashTransactions(raws)) => {
                 let network = chain.zcash_network()?;
                 let mut session = crate::api::lightwalletd::LightwalletdClient::new(eps)
-                    .session()
+                    .session_on(chain)
                     .await?;
                 let mut txid = String::new();
                 for (index, raw) in raws.iter().enumerate() {

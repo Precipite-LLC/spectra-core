@@ -117,9 +117,13 @@ class Node(JsonRpc):
         assert name == 'author_submitExtrinsic', 'unexpected method: ' + name
         raw = bytes.fromhex(params[0][2:])
         size, body = read_compact(raw)
-        assert size == len(body) and body[:2] == b'\x84\x00' and body[34] == 1 and body[99] == 0
+        assert size == len(body) and body[:2] == b'\x84\x00' and body[34] == 1
+        # Mortal for 512 blocks, born at the finalized head it was built at.
+        era = int.from_bytes(body[99:101], 'little')
+        period = 2 << (era % 16)
+        assert (period, (era >> 4) * max(period >> 12, 1)) == (512, live['height'] % 512), era
         sender = body[2:34]
-        _, after_nonce = read_compact(body[100:])
+        _, after_nonce = read_compact(body[101:])
         # No tip, the fee in DOT, the metadata hash enabled.
         assert after_nonce[:3] == b'\x00\x00\x01'
         live['submitted'].append(sender)

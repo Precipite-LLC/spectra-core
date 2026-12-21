@@ -1,11 +1,12 @@
 #!/usr/bin/env python3
 """A TON jetton staged send against loopback TON Center v2 and v3 nodes,
-across processes: built with an exchange's comment, signed with it,
-broadcast once as signed, and resolved from its trace by the locally derived
-message hash — not final while the trace is incomplete, failed when its root
-transaction aborted, and resolved again by a fresh process after a lost
-status write. Token reads, payloads and the
-build and signing refusals of every token network are tested in core."""
+across processes: built with an exchange's comment from the jetton wallet
+the master names for the sender, signed with it, broadcast once as signed,
+and resolved from its trace by the locally derived message hash — not final
+while the trace is incomplete, failed when its root transaction aborted, and
+resolved again by a fresh process after a lost status write. Token reads,
+payloads and the build and signing refusals of every token network are
+tested in core."""
 import base64
 import urllib.parse
 
@@ -16,6 +17,46 @@ OWNER = '0:9d1e1843624c4d175a695a8c2de8a5a61f03b93336e8caa4e164bf6cbbab205e'
 CONTRACT = '0:' + '44' * 32
 DESTINATION = '0:' + '22' * 32
 JETTON_WALLET = '0:' + '33' * 32
+
+
+def address_slice(raw):
+    """`raw` as TON Center returns a slice: a one-cell BoC holding its
+    `addr_std`, 267 bits, written `["cell", {"bytes": …}]`."""
+    workchain, account = raw.split(':')
+    bits = '100' + format(int(workchain) & 0xff, '08b') + format(int(account, 16), '0256b') + '1'
+    cell = bytes([0, 267 // 8 + 34]) + int(bits.ljust(272, '0'), 2).to_bytes(34, 'big')
+    boc = bytes.fromhex('b5ee9c72') + bytes([1, 1, 1, 1, 0, len(cell), 0]) + cell
+    return ['cell', {'bytes': base64.b64encode(boc).decode()}]
+
+
+def argument_address(stack):
+    """The address in a get-method's one slice argument, `["tvm.Slice", <BoC>]`
+    of one cell."""
+    [[kind, value]] = stack
+    boc = base64.b64decode(value)
+    assert kind == 'tvm.Slice' and boc[:4] == bytes.fromhex('b5ee9c72'), stack
+    size, offset = boc[4] & 7, boc[5]
+    assert int.from_bytes(boc[6:6 + size], 'big') == 1 and not boc[4] & 0x80, stack
+    cell = boc[6 + 4 * size + offset:]
+    assert cell[:2] == bytes([0, 267 // 8 + 34]), stack
+    bits = format(int.from_bytes(cell[2:36], 'big'), '0272b')
+    assert bits[:3] == '100' and bits[267:] == '1' + '0' * 4, stack
+    workchain = int(bits[3:11], 2)
+    return f'{workchain - 256 if workchain > 127 else workchain}:{int(bits[11:267], 2):064x}'
+
+
+def get_method(body):
+    """The wallet's seqno, the master's `get_wallet_address` for the sender
+    and that jetton wallet's `get_wallet_data`."""
+    method = body['method']
+    if method == 'seqno':
+        return [['num', hex(7)]]
+    if method == 'get_wallet_address':
+        assert body['address'] == CONTRACT and argument_address(body['stack']) == OWNER, body
+        return [address_slice(JETTON_WALLET)]
+    assert method == 'get_wallet_data' and body['address'] == JETTON_WALLET, body
+    return [['num', hex(223456789)], address_slice(OWNER), address_slice(CONTRACT),
+            ['cell', {'bytes': base64.b64encode(bytes.fromhex('b5ee9c72010101010002000000')).decode()}]]
 
 
 class Node(Handler):
@@ -37,11 +78,6 @@ class Node(Handler):
                 'file_hash': 'V+XzykEwun4yePZhAEPZk77RbMfMOgS/S4GiJkSKY6s='}})
         elif path == '/v3/jetton/masters':
             self.reply({'jetton_masters': [{'jetton_content': {'decimals': '6'}}]})
-        elif path == '/v3/jetton/wallets':
-            self.reply({'jetton_wallets': [{'address': JETTON_WALLET, 'owner': query['owner_address'][0],
-                                            'jetton': CONTRACT, 'balance': '223456789'}],
-                        'metadata': {CONTRACT: {'token_info': [{'type': 'jetton_masters',
-                                                                'extra': {'decimals': '6'}}]}}})
         elif path == '/v3/traces':
             assert query['msg_hash'] == [base64.b64decode(live['external_hash']).hex()], query
             live['traces'] += 1
@@ -54,7 +90,7 @@ class Node(Handler):
         body = self.body()
         path = urllib.parse.urlsplit(self.path).path
         if path == '/runGetMethod':
-            return self.reply({'ok': True, 'result': {'exit_code': 0, 'stack': [['num', hex(7)]]}})
+            return self.reply({'ok': True, 'result': {'exit_code': 0, 'stack': get_method(body)}})
         assert path == '/sendBocReturnHash', self.path
         live['submitted'].append(body['boc'])
         self.reply({'ok': True, 'result': {'hash': live['external_hash']}})

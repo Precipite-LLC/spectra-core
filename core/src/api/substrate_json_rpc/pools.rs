@@ -57,8 +57,10 @@ pub struct UnbondLimit {
     /// unlocked ones counted until withdrawn. `PoolMember::try_unbond` adds
     /// to the entry for the active era at inclusion plus the bonding
     /// duration, and a new entry fails with `MaxUnbondingLimit` once there
-    /// are `MaxUnbonding` of them. The extrinsic is immortal, so it may land
-    /// in any later era: an existing entry for the current unbond era is not
+    /// are `MaxUnbonding` of them. The active era turns when a relay chain
+    /// session report activates the planned one, which Asset Hub's state
+    /// does not schedule, so a transaction may land in the next era however
+    /// short its life: an existing entry for the current unbond era is not
     /// room.
     pub room: bool,
     /// The pool's active stake: its bonded account's `Staking::Ledger`

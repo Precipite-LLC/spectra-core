@@ -29,8 +29,9 @@ pub struct TokenApproval {
     pub unlimited: bool,
 }
 
-/// The allowances a wallet has granted, and whether the indexer scan read
-/// every approval the wallet logged.
+/// The allowances a wallet has granted, and whether the list holds every
+/// approval the wallet logged: the indexer's scan reached the end of them
+/// and each one's allowance was read.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, uniffi::Record)]
 #[serde(rename_all = "camelCase")]
 pub struct TokenApprovals {
@@ -85,10 +86,25 @@ impl WalletService {
                 this.endpoints_for(chain, &[EndpointCapability::TokenBalance]).await?,
                 chain.evm_chain_id()?,
             );
-            let allowances = rpc.fetch_erc20_allowances(&owner, &pairs).await?;
+            let mut allowances = rpc.fetch_erc20_allowances(&owner, &pairs).await?;
+            // A read that failed is asked once more.
+            let failed: Vec<usize> = (0..allowances.len())
+                .filter(|index| allowances[*index].is_err())
+                .collect();
+            if !failed.is_empty() {
+                let again: Vec<(String, String)> =
+                    failed.iter().map(|index| pairs[*index].clone()).collect();
+                if let Ok(answers) = rpc.fetch_erc20_allowances(&owner, &again).await {
+                    for (index, answer) in failed.into_iter().zip(answers) {
+                        allowances[index] = answer;
+                    }
+                }
+            }
+            // Only a live read says an approval stands, so one whose
+            // allowance cannot be read is not shown; the list then says it
+            // is incomplete, since that approval may stand unlimited.
+            let unread = allowances.iter().any(Result::is_err);
             let unlimited_from = (num_bigint::BigUint::from(1u8) << 96u32) - 1u8;
-            // Only a live read says an approval stands: one whose allowance
-            // cannot be read is not shown as granted.
             let standing: Vec<((String, String), num_bigint::BigUint)> = pairs
                 .into_iter()
                 .zip(allowances)
@@ -129,7 +145,7 @@ impl WalletService {
             Ok(TokenApprovals {
                 chain,
                 approvals,
-                complete: logs.complete,
+                complete: logs.complete && !unread,
             })
         })
         .await

@@ -103,6 +103,27 @@ impl BlockSource for Blocks {
     }
 }
 
+/// The chain state a batch of `blocks` scans from: the server's tree state
+/// of the block before the first, which must be that block's parent.
+/// librustzcash checks a block against the one before it only when it has
+/// stored that one, and the tree sizes against the state; nothing else ties
+/// the state to the blocks.
+fn prior_state(
+    prior: &crate::api::lightwalletd::TreeState,
+    blocks: &[CompactBlock],
+) -> Result<ChainState, SpectraBridgeError> {
+    let state = prior.to_chain_state().map_err(internal)?;
+    if let Some(first) = blocks.first()
+        && first.prev_hash() != state.block_hash()
+    {
+        return Err(internal(format!(
+            "lightwalletd: block {}'s parent is not the block of the tree state before it",
+            first.height
+        )));
+    }
+    Ok(state)
+}
+
 /// A failure inside the wallet's database or a server's answer, worded by
 /// whoever raised it.
 const NO_SEED: &str = "Shielded funds need a Zcash wallet restored from its seed phrase.";
@@ -764,7 +785,7 @@ impl WalletService {
             .lock_sender(chain, &format!("zcash-shielded:{wallet_id}"))
             .await?;
         let client = LightwalletdClient::new(Arc::new(endpoints));
-        let mut session = client.session().await?;
+        let mut session = client.session_on(chain).await?;
         let tip = session.tip;
         if u64::from(tip) < restore_height {
             return Err(SpectraBridgeError::invalid(
@@ -928,7 +949,7 @@ impl WalletService {
             let path = path.clone();
             tokio::task::spawn_blocking(move || {
                 let mut db = open_zcash_db(&path, network)?;
-                let state: ChainState = prior.to_chain_state().map_err(internal)?;
+                let state = prior_state(&prior, &blocks)?;
                 let count = blocks.len();
                 match scan_cached_blocks(
                     &network,
@@ -996,8 +1017,11 @@ impl WalletService {
                             &network,
                             BlockHeight::from_u32(height.unwrap_or(tip + 1)),
                         );
-                        let tx = zcash_primitives::transaction::Transaction::read(&raw[..], branch)
-                            .map_err(internal)?;
+                        let tx = crate::api::lightwalletd::bound_transaction(
+                            &raw,
+                            txid.as_ref(),
+                            branch,
+                        )?;
                         zcash_client_backend::data_api::wallet::decrypt_and_store_transaction(
                             &network,
                             &mut db,
@@ -1035,7 +1059,7 @@ impl WalletService {
         if let Some(check) = due {
             let address = zcash_keys::encoding::AddressCodec::encode(&check.address(), &network);
             let utxos = client
-                .session()
+                .session_on(chain)
                 .await?
                 .utxos(vec![address], u32::from(check.block_range_start()))
                 .await?;
@@ -1271,11 +1295,11 @@ impl WalletService {
             )
             .await?;
         let session = LightwalletdClient::new(Arc::new(endpoints))
-            .session()
+            .session_on(chain)
             .await?;
         let known = u32::from(BranchId::for_height(
             &network,
-            BlockHeight::from_u32(session.tip + 1),
+            BlockHeight::from_u32(session.tip),
         ));
         if session.branch != known {
             return Err(SpectraBridgeError::failure(

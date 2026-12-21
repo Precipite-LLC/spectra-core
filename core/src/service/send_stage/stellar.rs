@@ -330,7 +330,7 @@ impl WalletService {
         let memo = || PaymentMemo::stellar(stored.request.memo.as_ref());
         let max_time =
             crate::store::now_unix() as u64 + crate::send::stellar::TRANSACTION_LIFETIME_SECS;
-        let raw = match &stored.prepared {
+        let signed = match &stored.prepared {
             PreparedPayload::Stellar {
                 fee_stroops,
                 amount_stroops,
@@ -391,7 +391,12 @@ impl WalletService {
             }
             _ => unreachable!("the sequence match above refused every other payload"),
         };
-        Ok((SignedPayload::Base64(STANDARD.encode(raw)), None))
+        // The id Horizon will know it by, from the bytes signed: a node's
+        // answer naming another is not taken.
+        Ok((
+            SignedPayload::Base64(STANDARD.encode(signed.envelope)),
+            Some(hex::encode(signed.hash)),
+        ))
     }
 
     /// Whether a signed Stellar transaction's time bounds have passed.

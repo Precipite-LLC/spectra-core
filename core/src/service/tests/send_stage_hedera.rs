@@ -16,7 +16,12 @@ const PHRASE: &str =
 const KEY: &str = "10fcec8c5db29aeab62272a08be39b1ec75eba50624351fba9948ff5d3d78ecf";
 const SENDER: &str = "0.0.1234";
 const RECIPIENT: &str = "0.0.98765";
-const NOW: u64 = 1_795_522_576;
+
+/// This device's clock, in whole seconds: what a mirror node that follows
+/// the network states, give or take its lag.
+fn device_now() -> u64 {
+    crate::wallet_db::now_secs() as u64
+}
 
 /// What the mock network holds, which a test moves between stages.
 struct Ledger {
@@ -24,6 +29,7 @@ struct Ledger {
     balance: AtomicU64,
     /// The US cents 30,000 HBAR buy at the current exchange rate.
     cents: AtomicU64,
+    /// The newest consensus time, in seconds.
     now: AtomicU64,
     /// The accounts the payer's key holds.
     holders: Mutex<Vec<&'static str>>,
@@ -33,6 +39,11 @@ struct Ledger {
     recipient_signs: AtomicBool,
     /// The loopback port every node of the address book answers on.
     node_port: AtomicU64,
+    /// The transaction id the mirror node has a record of, from which of its
+    /// lookups of that id on (counting from 1), and how many it has had.
+    landed: Mutex<Option<String>>,
+    landed_from_lookup: AtomicU64,
+    lookups: AtomicU64,
 }
 
 impl Ledger {
@@ -41,12 +52,15 @@ impl Ledger {
             genesis: Chain::Hedera.hedera_network().unwrap().genesis_block_hash,
             balance: AtomicU64::new(500_000_000),
             cents: AtomicU64::new(153_925),
-            now: AtomicU64::new(NOW),
+            now: AtomicU64::new(device_now()),
             holders: Mutex::new(vec![SENDER]),
             key: Mutex::new(KEY.into()),
             recipient_exists: AtomicBool::new(true),
             recipient_signs: AtomicBool::new(false),
             node_port: AtomicU64::new(0),
+            landed: Mutex::new(None),
+            landed_from_lookup: AtomicU64::new(1),
+            lookups: AtomicU64::new(0),
         })
     }
 }
@@ -119,6 +133,18 @@ async fn mirror(state: Arc<Ledger>) -> wiremock::MockServer {
                 )
             }
             _ if path.starts_with("/api/v1/accounts/") => return None,
+            _ if path.starts_with("/api/v1/transactions/") => {
+                let id = path.trim_start_matches("/api/v1/transactions/");
+                if state.landed.lock().unwrap().as_deref() != Some(id)
+                    || state.lookups.fetch_add(1, Ordering::SeqCst) + 1
+                        < state.landed_from_lookup.load(Ordering::SeqCst)
+                {
+                    return None;
+                }
+                json!({"transactions": [{
+                    "transaction_id": id, "scheduled": false, "nonce": 0, "result": "SUCCESS",
+                }]})
+            }
             other => panic!("unexpected request {other}"),
         })
     })
@@ -213,10 +239,12 @@ async fn a_transfer_is_bounded_signed_for_its_nodes_and_accepted() {
     assert_eq!(nodes, ["0.0.3", "0.0.4", "0.0.5"]);
     assert_eq!(stored.request.fee_amount.as_deref(), Some("0.01949002"));
 
+    let now = state.now.load(Ordering::SeqCst);
     let signed = wallet.sign(&built).await.unwrap();
     let id = signed.transaction_hash.clone().unwrap();
-    // A second before the mirror node's newest consensus time.
-    assert!(id.starts_with(&format!("{SENDER}-{}-", NOW - 1)), "{id}");
+    // A second before the mirror node's newest consensus time, which is
+    // the device clock's second or behind it.
+    assert!(id.starts_with(&format!("{SENDER}-{}-", now - 1)), "{id}");
     let list = hex::decode(signed.signed_payload.as_deref().unwrap()).unwrap();
     let split = crate::send::hedera::node_transactions(&list).unwrap();
     assert_eq!(
@@ -301,7 +329,7 @@ async fn what_the_network_would_refuse_is_refused_before_signing() {
     // Signed, then left past its 120 seconds: no node gets it.
     let signed = wallet.sign(&built).await.unwrap();
     state.now.store(
-        NOW + crate::registry::HEDERA_TRANSACTION_VALID_SECS as u64,
+        device_now() + crate::registry::HEDERA_TRANSACTION_VALID_SECS as u64,
         Ordering::SeqCst,
     );
     assert!(refusal(wallet.broadcast(&signed).await).contains("expired"));
@@ -388,6 +416,125 @@ async fn a_refusing_node_leaves_the_submission_unaccepted() {
                 && attempt.detail.contains("INSUFFICIENT_PAYER_BALANCE"))
     );
     assert_eq!(node.received.lock().unwrap().len(), 1);
+}
+
+/// A valid start is a second before the earlier of the mirror node's time
+/// and the device's clock, which may be 30 seconds apart at most: neither a
+/// mirror node stating a future time nor a clock running ahead dates a
+/// transfer the network would refuse now and take later.
+#[test]
+fn a_valid_start_is_never_after_either_clock() {
+    let at = |seconds| crate::api::hedera_mirror::HederaTimestamp { seconds, nanos: 0 };
+    let device = 1_800_000_000;
+    let (seconds, nanos) = valid_start(Chain::Hedera, at(device + 30), device).unwrap();
+    assert_eq!(seconds, device - 1);
+    assert!((0..1_000_000_000).contains(&nanos));
+    assert_eq!(
+        valid_start(Chain::Hedera, at(device - 30), device)
+            .unwrap()
+            .0,
+        device - 31
+    );
+    for network in [device + 31, device - 31] {
+        assert!(
+            refusal(valid_start(Chain::Hedera, at(network), device))
+                .contains("31 seconds from Hedera's network time")
+        );
+    }
+}
+
+#[tokio::test]
+async fn a_mirror_node_ahead_of_the_clock_does_not_date_a_transfer() {
+    let state = Ledger::new();
+    let (wallet, _server, _node) = wallet(&state, Secret::Phrase(PHRASE), 0).await;
+    let built = wallet.build(wallet.request(RECIPIENT, "1")).await.unwrap();
+
+    // An hour ahead: nothing is signed.
+    state.now.store(device_now() + 3600, Ordering::SeqCst);
+    assert!(refusal(wallet.sign(&built).await).contains("seconds from Hedera's network time"));
+    assert_eq!(wallet.stored(&built).await.stage, SendStage::Prepared);
+
+    // Twenty seconds ahead: signed from the device's clock.
+    let before = device_now();
+    state.now.store(before + 20, Ordering::SeqCst);
+    let signed = wallet.sign(&built).await.unwrap();
+    let start = valid_start_seconds(signed.transaction_hash.as_deref().unwrap()).unwrap() as u64;
+    assert!(
+        (before - 1..device_now()).contains(&start),
+        "{start} from {before}"
+    );
+}
+
+/// An accepted transfer that never reached consensus closes as failed, with
+/// no reason a node gave, once its validity is a minute behind the device's
+/// clock and a mirror node's newest time, and that mirror node, asked after,
+/// has no such transaction. Not before, and not when that read finds it.
+#[tokio::test]
+async fn an_expired_transfer_that_never_landed_closes_as_failed() {
+    use crate::store::wallet_domain::TransactionStatus as Status;
+    let state = Ledger::new();
+    let (wallet, _server, _node) = wallet(&state, Secret::Phrase(PHRASE), 0).await;
+    let service = &wallet.service;
+    let mut ids = Vec::new();
+    for _ in 0..2 {
+        let built = wallet.build(wallet.request(RECIPIENT, "1")).await.unwrap();
+        let signed = wallet.sign(&built).await.unwrap();
+        wallet.broadcast(&signed).await.unwrap();
+        ids.push(built.id);
+    }
+    let record = |id: &str| {
+        let id = id.to_string();
+        async move { service.transaction(id).await.unwrap().unwrap() }
+    };
+    let poll = || async {
+        for tracker in service.status_trackers.write().await.values_mut() {
+            tracker.next_check_at_unix = 0.0;
+        }
+        service
+            .poll_pending_transactions(Chain::Hedera)
+            .await
+            .unwrap()
+    };
+
+    // Just signed: open, whatever time a mirror node states.
+    state.now.store(device_now() + 3600, Ordering::SeqCst);
+    assert!(poll().await.is_empty());
+    assert_eq!(record(&ids[0]).await.status, Status::Pending);
+
+    // As if each had been signed ten minutes ago.
+    let start = device_now() as i64 - 600;
+    for (index, id) in ids.iter().enumerate() {
+        let old = crate::send::hedera::transaction_id(SENDER, start, index as i32);
+        let mut stored = service.load_send_artifact(id.clone()).await.unwrap();
+        stored.submission.as_mut().unwrap().transaction_hash = Some(old.clone());
+        stored.view.transaction_hash = Some(old.clone());
+        stored.signed_digest = stored.submission_digest().unwrap();
+        stored.view.revision += 1;
+        service.save_send_artifact(&stored, &[]).await.unwrap();
+        let mut history = record(id).await;
+        history.transaction_hash = Some(old);
+        history.failure_reason =
+            Some(crate::store::persistence_models::TransactionFailure::SubmissionOutcomeUnknown);
+        service.upsert_history_records(vec![history]).await.unwrap();
+    }
+    let expiry = (start + crate::registry::HEDERA_TRANSACTION_VALID_SECS) as u64;
+
+    // A mirror node a second short of the minute after expiry: open.
+    state.now.store(expiry + 59, Ordering::SeqCst);
+    assert!(poll().await.is_empty());
+
+    // Past it: the second transfer is found by the read made after its
+    // window, not by the status read before it; the first by neither.
+    *state.landed.lock().unwrap() = record(&ids[1]).await.transaction_hash;
+    state.landed_from_lookup.store(2, Ordering::SeqCst);
+    state.now.store(expiry + 60, Ordering::SeqCst);
+    let changes = poll().await;
+    assert_eq!(changes.len(), 2);
+    let closed = record(&ids[0]).await;
+    assert_eq!(closed.status, Status::Failed);
+    assert_eq!(closed.failure_reason, None);
+    assert_eq!(record(&ids[1]).await.status, Status::Confirmed);
+    assert!(poll().await.is_empty());
 }
 
 fn commit(kind: WalletImportKind, secret: &str, named: Option<&str>) -> WalletImportCommit {

@@ -1,0 +1,272 @@
+{
+  "provenance": "@ton/ton 16.3.0, @ton/core 0.63.1, @ton/crypto 3.3.0",
+  "master": "0:4444444444444444444444444444444444444444444444444444444444444444",
+  "arguments": [
+    {
+      "owner": "EQCdHhhDYkxNF1ppWowt6KWmHwO5MzboyqThZL9su6sgXsq8",
+      "raw": "0:9d1e1843624c4d175a695a8c2de8a5a61f03b93336e8caa4e164bf6cbbab205e",
+      "stack": [
+        [
+          "tvm.Slice",
+          "te6cckEBAQEAJAAAQ4ATo8MIbEmJoutNK1GFvRS0w+B3JmbdGVScLJftl3VkC9Cxanl/"
+        ]
+      ],
+      "cell_hash": "d86841962a41ce89b43d220ae8f498b54ed2ee21d28e4f7f983a9470afe0a827",
+      "type": "tvm.Slice"
+    },
+    {
+      "owner": "UQCdHhhDYkxNF1ppWowt6KWmHwO5MzboyqThZL9su6sgXpd5",
+      "raw": "0:9d1e1843624c4d175a695a8c2de8a5a61f03b93336e8caa4e164bf6cbbab205e",
+      "stack": [
+        [
+          "tvm.Slice",
+          "te6cckEBAQEAJAAAQ4ATo8MIbEmJoutNK1GFvRS0w+B3JmbdGVScLJftl3VkC9Cxanl/"
+        ]
+      ],
+      "cell_hash": "d86841962a41ce89b43d220ae8f498b54ed2ee21d28e4f7f983a9470afe0a827",
+      "type": "tvm.Slice"
+    },
+    {
+      "owner": "kQAiIiIiIiIiIiIiIiIiIiIiIiIiIiIiIiIiIiIiIiIiIiZI",
+      "raw": "0:2222222222222222222222222222222222222222222222222222222222222222",
+      "stack": [
+        [
+          "tvm.Slice",
+          "te6cckEBAQEAJAAAQ4AERERERERERERERERERERERERERERERERERERERERERFCbtg2B"
+        ]
+      ],
+      "cell_hash": "1292d44bce881ac1153346153718bfe12ea1aaff157d7569d95cd6c454681b16",
+      "type": "tvm.Slice"
+    },
+    {
+      "owner": "0:0000000000000000000000000000000000000000000000000000000000000000",
+      "raw": "0:0000000000000000000000000000000000000000000000000000000000000000",
+      "stack": [
+        [
+          "tvm.Slice",
+          "te6cckEBAQEAJAAAQ4AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAABBK7IKd"
+        ]
+      ],
+      "cell_hash": "61ab4641fa30d9310391025086eec65d200d79268e1b7cd402565e01ba64be3c",
+      "type": "tvm.Slice"
+    },
+    {
+      "owner": "0:ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff",
+      "raw": "0:ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff",
+      "stack": [
+        [
+          "tvm.Slice",
+          "te6cckEBAQEAJAAAQ4Af//////////////////////////////////////////CLhmvT"
+        ]
+      ],
+      "cell_hash": "a1b8b8cf2fe9fea1c26a04f5999c96ba10fbfbb6951d8e005d010af8a47207c1",
+      "type": "tvm.Slice"
+    },
+    {
+      "owner": "-1:abababababababababababababababababababababababababababababababab",
+      "raw": "-1:abababababababababababababababababababababababababababababababab",
+      "stack": [
+        [
+          "tvm.Slice",
+          "te6cckEBAQEAJAAAQ5/1dXV1dXV1dXV1dXV1dXV1dXV1dXV1dXV1dXV1dXV1dXCA+2TF"
+        ]
+      ],
+      "cell_hash": "b519f2dfcf352803f28dfc34edfddf7afb4b172c93b185d21b40742bb5a7d9fa",
+      "type": "tvm.Slice"
+    }
+  ],
+  "wallet_address": [
+    {
+      "stack": [
+        [
+          "cell",
+          {
+            "bytes": "te6cckEBAQEAJAAAQ4AGZmZmZmZmZmZmZmZmZmZmZmZmZmZmZmZmZmZmZmZmZnCLILwN"
+          }
+        ]
+      ],
+      "address": "0:3333333333333333333333333333333333333333333333333333333333333333"
+    },
+    {
+      "stack": [
+        [
+          "cell",
+          {
+            "bytes": "te6cckEBAQEAJAAAQ5/rS0tLS0tLS0tLS0tLS0tLS0tLS0tLS0tLS0tLS0tLS1Cg4CNk"
+          }
+        ]
+      ],
+      "address": "-1:5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a"
+    },
+    {
+      "stack": [
+        [
+          "cell",
+          {
+            "bytes": "te6cckEBAQEAJAAAQ4AQAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAADBRffAM"
+          }
+        ]
+      ],
+      "address": "0:8000000000000000000000000000000000000000000000000000000000000001"
+    }
+  ],
+  "wallet_data": [
+    {
+      "stack": [
+        [
+          "num",
+          "0x0"
+        ],
+        [
+          "cell",
+          {
+            "bytes": "te6cckEBAQEAJAAAQ4ATo8MIbEmJoutNK1GFvRS0w+B3JmbdGVScLJftl3VkC9Cxanl/"
+          }
+        ],
+        [
+          "cell",
+          {
+            "bytes": "te6cckEBAQEAJAAAQ4AIiIiIiIiIiIiIiIiIiIiIiIiIiIiIiIiIiIiIiIiIiJDoWZyk"
+          }
+        ],
+        [
+          "cell",
+          {
+            "bytes": "te6cckEBAQEABgAACP8A9KS6hW1I"
+          }
+        ]
+      ],
+      "balance": "0",
+      "owner": "0:9d1e1843624c4d175a695a8c2de8a5a61f03b93336e8caa4e164bf6cbbab205e",
+      "jetton": "0:4444444444444444444444444444444444444444444444444444444444444444",
+      "code_hash": "7cadf692d32430c1373da6ec014413e61cc2fffecf46707a151f3fdc9092e735"
+    },
+    {
+      "stack": [
+        [
+          "num",
+          "0x2710"
+        ],
+        [
+          "cell",
+          {
+            "bytes": "te6cckEBAQEAJAAAQ4ATo8MIbEmJoutNK1GFvRS0w+B3JmbdGVScLJftl3VkC9Cxanl/"
+          }
+        ],
+        [
+          "cell",
+          {
+            "bytes": "te6cckEBAQEAJAAAQ4AIiIiIiIiIiIiIiIiIiIiIiIiIiIiIiIiIiIiIiIiIiJDoWZyk"
+          }
+        ],
+        [
+          "cell",
+          {
+            "bytes": "te6cckEBAQEABgAACP8A9KS6hW1I"
+          }
+        ]
+      ],
+      "balance": "10000",
+      "owner": "0:9d1e1843624c4d175a695a8c2de8a5a61f03b93336e8caa4e164bf6cbbab205e",
+      "jetton": "0:4444444444444444444444444444444444444444444444444444444444444444",
+      "code_hash": "7cadf692d32430c1373da6ec014413e61cc2fffecf46707a151f3fdc9092e735"
+    },
+    {
+      "stack": [
+        [
+          "num",
+          "0xffffffffffffffffffffffffffffff"
+        ],
+        [
+          "cell",
+          {
+            "bytes": "te6cckEBAQEAJAAAQ4ATo8MIbEmJoutNK1GFvRS0w+B3JmbdGVScLJftl3VkC9Cxanl/"
+          }
+        ],
+        [
+          "cell",
+          {
+            "bytes": "te6cckEBAQEAJAAAQ4AIiIiIiIiIiIiIiIiIiIiIiIiIiIiIiIiIiIiIiIiIiJDoWZyk"
+          }
+        ],
+        [
+          "cell",
+          {
+            "bytes": "te6cckEBAQEABgAACP8A9KS6hW1I"
+          }
+        ]
+      ],
+      "balance": "1329227995784915872903807060280344575",
+      "owner": "0:9d1e1843624c4d175a695a8c2de8a5a61f03b93336e8caa4e164bf6cbbab205e",
+      "jetton": "0:4444444444444444444444444444444444444444444444444444444444444444",
+      "code_hash": "7cadf692d32430c1373da6ec014413e61cc2fffecf46707a151f3fdc9092e735"
+    }
+  ],
+  "refused": [
+    {
+      "name": "exit code",
+      "response": {
+        "ok": true,
+        "result": {
+          "@type": "smc.runResult",
+          "gas_used": 3143,
+          "stack": [
+            [
+              "num",
+              "0x17b02"
+            ]
+          ],
+          "exit_code": -13
+        }
+      }
+    },
+    {
+      "name": "no address",
+      "response": {
+        "ok": true,
+        "result": {
+          "@type": "smc.runResult",
+          "gas_used": 3143,
+          "stack": [
+            [
+              "cell",
+              {
+                "bytes": "te6cckEBAQEAAwAAASCUQYZV"
+              }
+            ]
+          ],
+          "exit_code": 0
+        }
+      }
+    },
+    {
+      "name": "a number",
+      "response": {
+        "ok": true,
+        "result": {
+          "@type": "smc.runResult",
+          "gas_used": 3143,
+          "stack": [
+            [
+              "num",
+              "0x33"
+            ]
+          ],
+          "exit_code": 0
+        }
+      }
+    },
+    {
+      "name": "empty stack",
+      "response": {
+        "ok": true,
+        "result": {
+          "@type": "smc.runResult",
+          "gas_used": 3143,
+          "stack": [],
+          "exit_code": 0
+        }
+      }
+    }
+  ]
+}

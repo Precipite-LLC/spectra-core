@@ -82,10 +82,11 @@ impl WalletService {
                 return Ok(Vec::new());
             };
             // A top-up, an unbond and a claim each pay out the pending
-            // rewards first, and fail when the pool cannot pay them.
+            // rewards first, and fail when the pool cannot pay them, or
+            // with `FullyUnbonding` for a member left with no points.
             let rewards_payable = client.pool_rewards_payable(&snapshot).await?;
             let mut available_actions = Vec::new();
-            if rewards_payable {
+            if member.points > 0 && rewards_payable {
                 available_actions.push(StakingAction::Stake);
             }
             if member.active_balance > 0 && rewards_payable {
@@ -213,6 +214,13 @@ async fn prepare_pool_call(
                 {
                     return Err(refusal(
                         "Existing pool membership must be withdrawn before choosing another pool",
+                    ));
+                }
+                // `bond_extra` pays out the member's rewards first, which
+                // fails with `FullyUnbonding` for a member with no points.
+                if member.points == 0 {
+                    return Err(refusal(
+                        "This nomination pool position is fully unbonding; withdraw it before staking again",
                     ));
                 }
                 if !client.pool_rewards_payable(&snapshot).await? {
@@ -363,7 +371,7 @@ async fn prepare_pool_call(
         &client,
         Chain::Polkadot,
         owner,
-        snapshot.context,
+        &snapshot.context,
         bytes,
         spend,
     )
@@ -517,6 +525,8 @@ mod tests {
         "The nomination pool's reward account cannot pay the pending rewards";
     const NOT_UNBONDED: &str = "Nomination pool funds have not finished unbonding";
     const NOTHING_LEFT: &str = "Nothing is left in this nomination pool position to withdraw";
+    const FULLY_UNBONDING: &str =
+        "This nomination pool position is fully unbonding; withdraw it before staking again";
 
     /// Unbonding entries at `eras`, a DOT of points each.
     fn entries(eras: impl IntoIterator<Item = u32>) -> Option<Vec<(u32, u128)>> {
@@ -534,9 +544,9 @@ mod tests {
 
     /// `MaxUnbonding` is 32 and an unbond in active era 10 goes to era 12:
     /// with 32 entries and none for era 12 the pallet fails it with
-    /// `MaxUnbondingLimit`, unlocked entries included. The extrinsic is
-    /// immortal, so an entry for era 12 is no room either: an era that
-    /// turns before inclusion moves the unbond to era 13.
+    /// `MaxUnbondingLimit`, unlocked entries included. An entry for era 12
+    /// is no room either: an era that turns before inclusion, which nothing
+    /// on Asset Hub bounds, moves the unbond to era 13.
     #[tokio::test]
     async fn a_pool_unbond_without_a_free_unbonding_entry_is_refused() {
         let (_, state, server) = node().await;
@@ -674,6 +684,23 @@ mod tests {
         let error = refused(&service, request(StakingAction::Withdraw, None)).await;
         assert!(error.contains(NOTHING_LEFT), "{error}");
         assert!(!actions(&service).await.contains(&StakingAction::Withdraw));
+    }
+
+    /// A member that unbonded all its points and has not withdrawn them is
+    /// still a member, and `bond_extra` pays out its rewards first, which
+    /// fails with `FullyUnbonding`: a top-up is refused and not offered.
+    #[tokio::test]
+    async fn a_fully_unbonding_member_is_refused_a_top_up() {
+        let (_, state, server) = node().await;
+        let service = pool_service(&server);
+        {
+            let mut state = state.lock().unwrap();
+            state.unbonding_eras = entries([20]);
+            state.member_points = Some(0);
+        }
+        let error = refused(&service, request(StakingAction::Stake, Some("1"))).await;
+        assert!(error.contains(FULLY_UNBONDING), "{error}");
+        assert!(!actions(&service).await.contains(&StakingAction::Stake));
     }
 
     /// The member holds 90 DOT. As the depositor it is offered Unstake only

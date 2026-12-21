@@ -125,7 +125,7 @@
   {
    "id": "CORE-9",
    "area": "Secrets, derivation, amounts and the send flow",
-   "finding": "An XRP Ledger, Stellar, Decred or Kaspa send is tracked under whatever id the broadcasting node names, so a node can point the record at another transaction; the single-key XRP Ledger and Stellar transactions also carried no expiry, which they now do.",
+   "finding": "An XRP Ledger, Stellar, Decred or Kaspa send is tracked under whatever id the broadcasting node names, so a node can point the record at another transaction; the single-key XRP Ledger and Stellar transactions also carried no expiry, which they now do. Each of the four now computes its id at signing, and a node naming another leaves the submission uncertain.",
    "where": [
     "core/src/service/send_stage/mod.rs",
     "core/src/service/send_stage/xrp.rs",
@@ -134,9 +134,9 @@
     "core/src/send/stellar.rs"
    ],
    "severity": "information",
-   "state": "fixed-in-part",
-   "open_item": "Compute a transaction's id locally on every network",
-   "checked": "2026-12-12"
+   "state": "fixed",
+   "open_item": "",
+   "checked": "2026-12-20"
   },
   {
    "id": "CORE-10",
@@ -252,9 +252,9 @@
     "core/src/service/send_stage/hedera.rs"
    ],
    "severity": "funds",
-   "state": "open",
-   "open_item": "Hold a validity window to the local clock",
-   "checked": "2026-12-12"
+   "state": "fixed",
+   "open_item": "",
+   "checked": "2026-12-20"
   },
   {
    "id": "CORE-19",
@@ -665,6 +665,32 @@
    "checked": "2026-12-12"
   },
   {
+   "id": "CORE-38",
+   "area": "Secrets, derivation, amounts and the send flow",
+   "finding": "VeChainThor's BlockRef is the node's best block and a Zcash transaction's consensus branch follows the server's height, neither held to anything local, so a server stating a future block has a transaction signed that is refused now and valid later.",
+   "where": [
+    "core/src/send/vechain.rs",
+    "core/src/service/zcash_shielded.rs"
+   ],
+   "severity": "funds",
+   "state": "open",
+   "open_item": "Hold a server-stated \"not before\" outside Hedera and Algorand",
+   "checked": "2026-12-20"
+  },
+  {
+   "id": "CORE-39",
+   "area": "Secrets, derivation, amounts and the send flow",
+   "finding": "An Algorand or Hedera send closed for its expiry, and every other expired send, has no failure reason of its own: `TransactionFailure` has no variant for an expiry, and an expired XRP Ledger or Substrate send stays pending.",
+   "where": [
+    "core/src/service/pending_status.rs",
+    "core/src/store/persistence_models.rs"
+   ],
+   "severity": "information",
+   "state": "open",
+   "open_item": "Close a send that expired without landing, outside Hedera and Algorand",
+   "checked": "2026-12-20"
+  },
+  {
    "id": "SEND-1",
    "area": "Staged send pipeline",
    "finding": "A signed artifact's reservations were deleted only with its wallet, so one signed send that could not land blocked every later send from the account on a network that counts sequences, and its coins on a UTXO network or Monero; an expired holder's are now freed when the next send asks for the same resource, and a signed send with no expiry that is never broadcast still holds what it reserved, with no operation to discard it.",
@@ -729,7 +755,7 @@
   {
    "id": "SEND-5",
    "area": "Staged send pipeline",
-   "finding": "A single-key XRP Ledger or Stellar send carried no expiry and no locally computed hash; it now expires, and the stage still returns no hash, so whatever id the broadcasting node names marks the attempt accepted and becomes the record's, and a submission whose answer is lost leaves a record with nothing to poll.",
+   "finding": "A single-key XRP Ledger or Stellar send carried no expiry and no locally computed hash; it now expires, and the stage still returns no hash, so whatever id the broadcasting node names marks the attempt accepted and becomes the record's, and a submission whose answer is lost leaves a record with nothing to poll. The stage now returns the id it computes from the signed bytes.",
    "where": [
     "core/src/service/send_stage/xrp.rs",
     "core/src/service/send_stage/stellar.rs",
@@ -738,9 +764,9 @@
     "core/src/send/stellar.rs"
    ],
    "severity": "information",
-   "state": "fixed-in-part",
-   "open_item": "Compute a transaction's id locally on every network",
-   "checked": "2026-12-12"
+   "state": "fixed",
+   "open_item": "",
+   "checked": "2026-12-20"
   },
   {
    "id": "SEND-6",
@@ -1210,9 +1236,9 @@
     "core/src/send/account_utxo.rs"
    ],
    "severity": "information",
-   "state": "open",
-   "open_item": "Compute a transaction's id locally on every network",
-   "checked": "2026-12-12"
+   "state": "fixed",
+   "open_item": "",
+   "checked": "2026-12-20"
   },
   {
    "id": "NET-2",
@@ -1266,15 +1292,15 @@
   {
    "id": "NET-9",
    "area": "Network trust and dependencies",
-   "finding": "A JSON-RPC response's `id` is never compared with the request's (`core/src/api/json_rpc.rs`), and an EVM batch's answers are sorted by id without checking that the ids are the ones asked (`core/src/api/evm_json_rpc.rs`), so a node can pair an answer with another call of the batch.",
+   "finding": "A JSON-RPC response's `id` is never compared with the request's (`core/src/api/json_rpc.rs`), and an EVM batch's answers are sorted by id without checking that the ids are the ones asked (`core/src/api/evm_json_rpc.rs`), so a node can pair an answer with another call of the batch. An EVM batch's ids are now checked to be the ones asked.",
    "where": [
     "core/src/api/json_rpc.rs",
     "core/src/api/evm_json_rpc.rs"
    ],
    "severity": "information",
-   "state": "open",
+   "state": "fixed-in-part",
    "open_item": "Close the HTTP client's gaps",
-   "checked": "2026-12-12"
+   "checked": "2026-12-20"
   },
   {
    "id": "NET-10",
@@ -1368,6 +1394,22 @@
    "state": "open",
    "open_item": "Do not close a send's status on one endpoint's word",
    "checked": "2026-12-12"
+  },
+  {
+   "id": "NET-11",
+   "area": "Network trust and dependencies",
+   "finding": "List reads that end short with nothing said: Fractal's spendable set and a Bitcoin send's plain outputs past the Ordinals indexer's 500, Babylon's delegations past one page, an XRP Ledger `account_objects` marker; a tracked token missing from a holdings list reads as a balance of 0.",
+   "where": [
+    "core/src/api/unisat_open_api.rs",
+    "core/src/service/send_stage/utxo.rs",
+    "core/src/api/cosmos_rest/babylon.rs",
+    "core/src/api/xrpl_json_rpc.rs",
+    "core/src/service/network_tokens.rs"
+   ],
+   "severity": "information",
+   "state": "open",
+   "open_item": "Read every list to its end",
+   "checked": "2026-12-20"
   },
   {
    "id": "BTC-1",
@@ -1573,6 +1615,18 @@
    "checked": "2026-12-16"
   },
   {
+   "id": "BTC-10",
+   "area": "Bitcoin send path and Babylon staking",
+   "finding": "A rune send read the address's inscribed outputs without the list's completeness flag, so past the indexer's 500 an output holding both a rune and an inscription could be spent as a rune input; an address whose inscriptions are listed in part is now refused.",
+   "where": [
+    "core/src/service/send_stage/runes.rs"
+   ],
+   "severity": "funds",
+   "state": "fixed",
+   "open_item": "",
+   "checked": "2026-12-20"
+  },
+  {
    "id": "UTXO-1",
    "area": "UTXO networks other than Bitcoin",
    "finding": "Kaspa's fee was counted over a size of 62 bytes of overhead and 119 per input where rusty-kaspa's transaction_estimated_serialized_size gives 94 and 118, so a spend with fewer than 32 inputs paid less than the node's minimum and was refused on submission; the sizes are now rusty-kaspa's, and its test still asserts numbers entered by hand, not an SDK's mass.",
@@ -1608,9 +1662,9 @@
     "core/src/send/decred.rs"
    ],
    "severity": "debt",
-   "state": "open",
-   "open_item": "Write a Decred witness's null block height as zero",
-   "checked": "2026-12-12"
+   "state": "fixed",
+   "open_item": "",
+   "checked": "2026-12-20"
   },
   {
    "id": "UTXO-TD1",
@@ -1652,14 +1706,14 @@
   {
    "id": "UTXO-TD5",
    "area": "UTXO networks other than Bitcoin",
-   "finding": "BlockCypher's unspent read asks for no limit and reads one page, so a wallet with more outputs than the default page sees part of its coins; the page size is from memory.",
+   "finding": "BlockCypher's unspent read asks for no limit and reads one page, so a wallet with more outputs than the default page sees part of its coins; the page size is from memory. BlockCypher's documentation gives 200 as the default and 2,000 as the most; every page is now read.",
    "where": [
     "core/src/api/blockcypher.rs"
    ],
    "severity": "information",
-   "state": "open",
-   "open_item": "Read every page of a wallet's outputs",
-   "checked": "2026-12-12"
+   "state": "fixed",
+   "open_item": "",
+   "checked": "2026-12-20"
   },
   {
    "id": "UTXO-TD6",
@@ -1784,9 +1838,9 @@
     "core/src/api/lightwalletd.rs"
    ],
    "severity": "information",
-   "state": "open",
-   "open_item": "Bind a lightwalletd transaction to the id asked for",
-   "checked": "2026-12-12"
+   "state": "fixed",
+   "open_item": "",
+   "checked": "2026-12-20"
   },
   {
    "id": "PRIV-7",
@@ -1890,6 +1944,31 @@
    "checked": "2026-12-12"
   },
   {
+   "id": "PRIV-9",
+   "area": "Monero and Zcash shielded",
+   "finding": "A lightwalletd tree state for another height moved an account's birthday or panicked the scanner, a block without its 32-byte hashes panicked librustzcash, and a range that was not one chain was scanned as a reorganization; each is now refused, with a batch whose first block is not the child of its tree state's block.",
+   "where": [
+    "core/src/api/lightwalletd.rs",
+    "core/src/service/zcash_shielded.rs"
+   ],
+   "severity": "availability",
+   "state": "fixed",
+   "open_item": "",
+   "checked": "2026-12-20"
+  },
+  {
+   "id": "PRIV-10",
+   "area": "Monero and Zcash shielded",
+   "finding": "Signing compared the server's consensus branch with the build's for the block after the tip, while lightwalletd reports the tip block's, so signing was refused at the last block before an upgrade; the comparison is now at the tip.",
+   "where": [
+    "core/src/service/zcash_shielded.rs"
+   ],
+   "severity": "availability",
+   "state": "fixed",
+   "open_item": "",
+   "checked": "2026-12-20"
+  },
+  {
    "id": "EVM-1",
    "area": "EVM networks, Safe multisig and ENS",
    "finding": "A Safe transaction read from another owner with `safeTxGas`, `baseGas`, `gasPrice`, `gasToken` or `refundReceiver` set was signed under a review of one output and a fee of zero, so one owner could have the Safe pay its tokens to a refund receiver on execution.",
@@ -1951,9 +2030,9 @@
     "core/src/service/wallet_approvals.rs"
    ],
    "severity": "information",
-   "state": "open",
-   "open_item": "Do not call an approvals list complete when a read failed",
-   "checked": "2026-12-12"
+   "state": "fixed",
+   "open_item": "",
+   "checked": "2026-12-20"
   },
   {
    "id": "EVM-6",
@@ -2074,8 +2153,8 @@
    ],
    "severity": "information",
    "state": "open",
-   "open_item": "Do not call an approvals list complete when a read failed",
-   "checked": "2026-12-12"
+   "open_item": "List approvals beyond ERC-20 `approve`",
+   "checked": "2026-12-20"
   },
   {
    "id": "EVM-TD10",
@@ -2101,6 +2180,18 @@
    "state": "open",
    "open_item": "Bound the fees a ceiling still misses",
    "checked": "2026-12-16"
+  },
+  {
+   "id": "EVM-8",
+   "area": "EVM networks, Safe multisig and ENS",
+   "finding": "Routescan's token holdings counted a page as full after NFT and unreadable rows were dropped, so a full page holding one such row ended the read and later tokens showed a balance of 0; the rows the explorer sent are now counted.",
+   "where": [
+    "core/src/api/blockscout.rs"
+   ],
+   "severity": "information",
+   "state": "fixed",
+   "open_item": "",
+   "checked": "2026-12-20"
   },
   {
    "id": "ACCT-1",
@@ -2430,7 +2521,7 @@
   {
    "id": "MISC-7",
    "area": "Tron, XRP Ledger and Stellar",
-   "finding": "An ordinary XRP Ledger or Stellar send never expired, its hash is the node's own, and a provisional XRP Ledger result is read as final, so a send reported failed can land later and be paid twice; both now expire; the provisional result is also the open item \"Do not show a provisional submission as final\".",
+   "finding": "An ordinary XRP Ledger or Stellar send never expired, its hash is the node's own, and a provisional XRP Ledger result is read as final, so a send reported failed can land later and be paid twice; both now expire; the provisional result is also the open item \"Do not show a provisional submission as final\". The id is now computed at signing; the provisional result was read again and is not shown as final: the record stays pending until a validated ledger holds it.",
    "where": [
     "core/src/send/xrp.rs",
     "core/src/send/stellar.rs",
@@ -2441,9 +2532,9 @@
     "core/src/api/horizon.rs"
    ],
    "severity": "funds",
-   "state": "fixed-in-part",
-   "open_item": "Compute a transaction's id locally on every network",
-   "checked": "2026-12-12"
+   "state": "fixed",
+   "open_item": "",
+   "checked": "2026-12-20"
   },
   {
    "id": "MISC-8",
@@ -2581,14 +2672,14 @@
   {
    "id": "MISC-TD6",
    "area": "Tron, XRP Ledger and Stellar",
-   "finding": "Horizon's adapter turned a malformed answer into a value: a fee of 100 stroops, now refused, and an empty transaction hash, which it still stores.",
+   "finding": "Horizon's adapter turned a malformed answer into a value: a fee of 100 stroops, now refused, and an empty transaction hash, which it still stores. A send is now known by the id core computes, and an answer without one is refused.",
    "where": [
     "core/src/api/horizon.rs"
    ],
    "severity": "debt",
-   "state": "fixed-in-part",
-   "open_item": "Compute a transaction's id locally on every network",
-   "checked": "2026-12-12"
+   "state": "fixed",
+   "open_item": "",
+   "checked": "2026-12-20"
   },
   {
    "id": "MISC-TD10",
@@ -2716,21 +2807,21 @@
     "core/src/service/send_stage/ton.rs"
    ],
    "severity": "funds",
-   "state": "open",
-   "open_item": "Check a TON jetton wallet against its master",
-   "checked": "2026-12-12"
+   "state": "fixed",
+   "open_item": "",
+   "checked": "2026-12-20"
   },
   {
    "id": "CTIS-6",
    "area": "Cardano, TON, Internet Computer and Starknet",
-   "finding": "Koios's /address_utxos and /account_addresses are read as one page, so past 1,000 rows token balances and the spendable set are cut short without notice.",
+   "finding": "Koios's /address_utxos and /account_addresses are read as one page, so past 1,000 rows token balances and the spendable set are cut short without notice. `/address_utxos` and `/asset_utxos` are now read page by page and refused past 10,000 rows; `/account_addresses` answers one row per stake address and was never cut short. A page under 1,000 rows is still taken as the last.",
    "where": [
     "core/src/api/koios.rs"
    ],
    "severity": "information",
-   "state": "open",
-   "open_item": "Read every page of a wallet's outputs",
-   "checked": "2026-12-12"
+   "state": "fixed-in-part",
+   "open_item": "Read every list to its end",
+   "checked": "2026-12-20"
   },
   {
    "id": "CTIS-7",
@@ -2884,6 +2975,18 @@
    "checked": "2026-12-12"
   },
   {
+   "id": "CTIS-13",
+   "area": "Cardano, TON, Internet Computer and Starknet",
+   "finding": "Koios's DRep list stopped without notice after 10,000 rows, a balance asked about every address in one request that answers 1,000 rows, and pages of one list could come from different nodes; a list is now read from one node and refused past its bound, and a balance asks 1,000 addresses at a time.",
+   "where": [
+    "core/src/api/koios.rs"
+   ],
+   "severity": "information",
+   "state": "fixed",
+   "open_item": "",
+   "checked": "2026-12-20"
+  },
+  {
    "id": "SUBCOS-1",
    "area": "Substrate and Cosmos SDK networks",
    "finding": "A Cosmos SDK transfer's fee was simulated gas at a fee-market price, both a node's answers without a ceiling, a fee above the reviewed one was signed and the review kept the quote's figure, so a wrong node could have the spendable balance paid as fee; a gas price and a transfer's gas now have ceilings and the review states the built fee, a built fee above the quote is still not refused, and a Babylon registration's simulated gas is under \"Bound the fees that have no ceiling\" (`prepare_cosmos`, `price_transfer` in `core/src/service/send_stage/cosmos.rs`; `core/src/service/staking_babylon.rs`).",
@@ -2928,9 +3031,9 @@
     "core/src/send/polkadot.rs"
    ],
    "severity": "funds",
-   "state": "open",
-   "open_item": "Give a Substrate transaction a mortal era",
-   "checked": "2026-12-12"
+   "state": "fixed",
+   "open_item": "",
+   "checked": "2026-12-20"
   },
   {
    "id": "SUBCOS-5",
@@ -2984,14 +3087,14 @@
   {
    "id": "SUBCOS-9",
    "area": "Substrate and Cosmos SDK networks",
-   "finding": "A Substrate multisig session whose executing approval is out waits for that immortal extrinsic's finalized block, so one a node dropped, or one another signatory's execution made moot, leaves the session waiting.",
+   "finding": "A Substrate multisig session whose executing approval is out waits for that immortal extrinsic's finalized block, so one a node dropped, or one another signatory's execution made moot, leaves the session waiting. The executing approval is now mortal, and a session whose approval passed its last valid block unfinalized takes the network's state again.",
    "where": [
     "core/src/service/multisig/substrate.rs"
    ],
    "severity": "availability",
-   "state": "open",
-   "open_item": "Settle a Substrate multisig execution that never finalizes",
-   "checked": "2026-12-12"
+   "state": "fixed-in-part",
+   "open_item": "Settle a Substrate multisig approval without a signature",
+   "checked": "2026-12-20"
   },
   {
    "id": "SUBCOS-10",
@@ -3159,14 +3262,14 @@
   {
    "id": "SUBCOS-14",
    "area": "Substrate and Cosmos SDK networks",
-   "finding": "A nomination-pool top-up or claim is signed while the pool's reward account cannot pay the member's pending rewards, and fails on chain; both are now refused and not offered. A member who unbonded everything is still offered a top-up, which fails with `FullyUnbonding`, and an unbond the pool's own staking ledger cannot take is not refused.",
+   "finding": "A nomination-pool top-up or claim is signed while the pool's reward account cannot pay the member's pending rewards, and fails on chain; both are now refused and not offered. A member who unbonded everything is still offered a top-up, which fails with `FullyUnbonding`, and an unbond the pool's own staking ledger cannot take is not refused. A member left with no points is now refused a top-up and not offered one.",
    "where": [
     "core/src/service/staking_substrate.rs"
    ],
    "severity": "funds",
-   "state": "fixed-in-part",
-   "open_item": "Refuse the pool calls that still fail",
-   "checked": "2026-12-16"
+   "state": "fixed",
+   "open_item": "",
+   "checked": "2026-12-20"
   },
   {
    "id": "TVF-F1",
@@ -3351,15 +3454,15 @@
   {
    "id": "ALH-F4",
    "area": "Algorand and Hedera",
-   "finding": "Hedera's valid start is the mirror's time and Algorand's first valid round the node's, neither checked against anything local, so a server stating a future time has a transaction signed that is refused now and can be submitted later, after the payment was sent again (`valid_start` in `core/src/service/send_stage/hedera.rs`, `prepare_algorand` in `send_stage/algorand.rs`).",
+   "finding": "Hedera's valid start is the mirror's time and Algorand's first valid round the node's, neither checked against anything local, so a server stating a future time has a transaction signed that is refused now and can be submitted later, after the payment was sent again (`valid_start` in `core/src/service/send_stage/hedera.rs`, `prepare_algorand` in `send_stage/algorand.rs`). Hedera's valid start is now the earlier of the device's clock and the mirror's, and Algorand's round is held to its block's time; an Algorand header is not checked against its certificate.",
    "where": [
     "core/src/service/send_stage/hedera.rs",
     "core/src/service/send_stage/algorand.rs"
    ],
    "severity": "funds",
-   "state": "open",
-   "open_item": "Hold a validity window to the local clock",
-   "checked": "2026-12-12"
+   "state": "fixed-in-part",
+   "open_item": "Hold a server-stated \"not before\" outside Hedera and Algorand",
+   "checked": "2026-12-20"
   },
   {
    "id": "ALH-F5",
@@ -3430,9 +3533,9 @@
     "core/src/service/pending_status.rs"
    ],
    "severity": "information",
-   "state": "open",
-   "open_item": "Close a send that expired without landing",
-   "checked": "2026-12-12"
+   "state": "fixed",
+   "open_item": "",
+   "checked": "2026-12-20"
   },
   {
    "id": "ALH-TD4",
@@ -3458,6 +3561,19 @@
    "state": "open",
    "open_item": "Account networks",
    "checked": "2026-12-12"
+  },
+  {
+   "id": "ALH-F8",
+   "area": "Algorand and Hedera",
+   "finding": "An Algorand payment is closed as failed once one node states a round at its last valid round and one indexer, 20 rounds past it, has no record of it, with no bound from the device's clock, so the two together can close a payment that can still land.",
+   "where": [
+    "core/src/service/send_stage/algorand.rs",
+    "core/src/service/pending_status.rs"
+   ],
+   "severity": "funds",
+   "state": "open",
+   "open_item": "Do not close a send's status on one endpoint's word",
+   "checked": "2026-12-20"
   },
   {
    "id": "DEP-rustls",

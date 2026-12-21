@@ -908,8 +908,8 @@ pub(crate) fn parse_stellar_amount(s: &str) -> Result<i64, ApiError> {
 }
 
 impl HorizonClient {
-    /// Submit a signed XDR envelope; the hash Horizon names it by.
-    /// Submit a signed envelope as Horizon takes one: `tx`, form-encoded.
+    /// Submit a signed envelope as Horizon takes one: `tx`, form-encoded;
+    /// the hash Horizon names it by, in lowercase hex as core computes it.
     /// Horizon refuses a JSON body (HTTP 415), as every built-in Horizon did
     /// on 2026-11-26.
     pub async fn submit_envelope_b64(&self, tx_b64: &str) -> Result<String, ApiError> {
@@ -939,7 +939,7 @@ impl HorizonClient {
                     .get("hash")
                     .and_then(|v| v.as_str())
                     .unwrap_or("")
-                    .to_string();
+                    .to_ascii_lowercase();
                 Ok(hash)
             }
         })
@@ -1296,7 +1296,8 @@ mod submission_tests {
 
     /// An envelope goes as Horizon takes it, `tx` form-encoded with base64's
     /// `+`, `/` and `=` escaped; Horizon answers a JSON body with 415, as
-    /// stellar.org's did on 2026-11-26.
+    /// stellar.org's did on 2026-11-26. The hash it names, in either case,
+    /// is spelled as core spells the id it computes.
     #[tokio::test]
     async fn an_envelope_is_submitted_form_encoded() {
         let server = MockServer::start().await;
@@ -1305,7 +1306,7 @@ mod submission_tests {
             .and(header("Content-Type", "application/x-www-form-urlencoded"))
             .and(body_string("tx=AA%2B%2F%3D"))
             .respond_with(
-                ResponseTemplate::new(200).set_body_json(json!({"hash": "ab".repeat(32)})),
+                ResponseTemplate::new(200).set_body_json(json!({"hash": "AB".repeat(32)})),
             )
             .expect(1)
             .mount(&server)

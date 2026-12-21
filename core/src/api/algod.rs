@@ -1,6 +1,7 @@
 //! An Algorand node's REST API (algod v2): the network's genesis, the
-//! suggested fee and current round, an account's balance, submission of a
-//! signed transaction and a transaction the node still remembers.
+//! suggested fee and current round, a round's timestamp, an account's
+//! balance, submission of a signed transaction and a transaction the node
+//! still remembers.
 
 use std::sync::Arc;
 
@@ -131,6 +132,16 @@ impl AlgodClient {
         self.fetch_params(chain).await.map(|_| ())
     }
 
+    /// The timestamp of `round`'s block, in seconds since the Unix epoch:
+    /// its header's `ts`, refused unless the header is that round's on
+    /// `chain`'s network.
+    pub(crate) async fn fetch_round_time(&self, chain: Chain, round: u64) -> Result<i64, ApiError> {
+        let value = self
+            .get(&format!("/v2/blocks/{round}?header-only=true"))
+            .await?;
+        round_time_from(chain, round, &value)
+    }
+
     /// An account's amount, minimum and signer. An address that holds
     /// nothing answers an amount of zero.
     pub(crate) async fn fetch_account(&self, address: &str) -> Result<AlgorandAccount, ApiError> {
@@ -214,6 +225,35 @@ pub(crate) fn params_from(chain: Chain, value: &Value) -> Result<AlgorandParams,
         return Err(ApiError::decode("Algorand params: no round or minimum fee"));
     }
     Ok(params)
+}
+
+/// The timestamp in a `/v2/blocks/{round}` answer, refused unless its header
+/// names `round` and `chain`'s genesis hash, and its genesis id where it
+/// names one.
+pub(crate) fn round_time_from(chain: Chain, round: u64, value: &Value) -> Result<i64, ApiError> {
+    let network = chain.algorand_network()?;
+    let header = &value["block"];
+    if header["rnd"].as_u64() != Some(round) {
+        return Err(ApiError::decode("Algorand block: another round"));
+    }
+    let hash = header["gh"]
+        .as_str()
+        .and_then(|hash| base64::engine::general_purpose::STANDARD.decode(hash).ok())
+        .or_decode("Algorand block: missing genesis hash")?;
+    if hash != network.genesis_hash
+        || header["gen"]
+            .as_str()
+            .is_some_and(|id| id != network.genesis_id)
+    {
+        return Err(ApiError::wrong_network(format!(
+            "Algorand block is not on {}",
+            network.genesis_id
+        )));
+    }
+    header["ts"]
+        .as_i64()
+        .filter(|time| *time > 0)
+        .or_decode("Algorand block: missing timestamp")
 }
 
 /// An account answer for `address`, refused when it is another's.

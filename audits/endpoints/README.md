@@ -7,6 +7,8 @@ makes; a broadcast route was sent a payload that decodes to no transaction.
 Each endpoint's network was last asked through core on the date its row gives
 beside it: 2026-11-26 for the full check, later for endpoints added since.
 The lightwalletd servers' transaction lookups were checked on 2026-12-12.
+TON Center's get-methods and Koios's and BlockCypher's paging were checked on
+2026-12-20.
 
 | File | What it holds |
 |---|---|

@@ -70,6 +70,11 @@ fn block_hash() -> String {
     format!("0x{}", "11".repeat(32))
 }
 
+/// Block `number`'s hash, as `chain_getBlockHash` names it.
+fn numbered(number: u64) -> String {
+    format!("0x{number:064x}")
+}
+
 async fn node() -> (MockServer, Arc<Mutex<Pallet>>) {
     let live = Arc::new(Mutex::new(Pallet {
         free: HashMap::new(),
@@ -92,12 +97,25 @@ async fn node() -> (MockServer, Arc<Mutex<Pallet>>) {
                 "chain_getBlockHash" if params[0] == 0 => {
                     json!(CHAIN.substrate_genesis_hash().unwrap())
                 }
+                "chain_getBlockHash" if params[0].is_u64() => {
+                    json!(numbered(params[0].as_u64().unwrap()))
+                }
                 "chain_getBlockHash" | "chain_getFinalizedHead" => json!(block_hash()),
                 "chain_getHeader" => json!({"number": format!("{:#x}", live.finalized)}),
-                "chain_getBlock" => json!({"block": {
-                    "header": {"number": format!("{:#x}", live.finalized), "parentHash": block_hash()},
-                    "extrinsics": live.block,
-                }}),
+                "chain_getBlock" => {
+                    // Only the finalized head holds `block`.
+                    let hash = params[0].as_str().unwrap().trim_start_matches("0x");
+                    let number = u64::from_str_radix(hash, 16).unwrap();
+                    let held = if number == live.finalized {
+                        live.block.clone()
+                    } else {
+                        Vec::new()
+                    };
+                    json!({"block": {
+                        "header": {"number": format!("{number:#x}"), "parentHash": block_hash()},
+                        "extrinsics": held,
+                    }})
+                }
                 "state_getRuntimeVersion" => {
                     crate::api::substrate_json_rpc::tests::runtime_version_result(CHAIN)
                 }
@@ -139,7 +157,7 @@ async fn node() -> (MockServer, Arc<Mutex<Pallet>>) {
                     let mut input = raw.as_slice();
                     Compact::<u32>::decode(&mut input).unwrap();
                     assert_eq!(input[..2], [0x84, 0x00]);
-                    assert_signs_metadata_hash(input);
+                    assert_signs_metadata_hash(input, live.finalized);
                     live.submitted.push(input[2..34].try_into().unwrap());
                     live.raw.push(params[0].as_str().unwrap().to_string());
                     let hash = blake2b_simd::Params::new().hash_length(32).hash(&raw);
@@ -156,9 +174,10 @@ async fn node() -> (MockServer, Arc<Mutex<Pallet>>) {
 }
 
 /// An approval's signature verifies over its call under the runtime's
-/// metadata hash, as @polkadot-api/merkleize-metadata computes it: what
-/// the runtime checks it against.
-fn assert_signs_metadata_hash(body: &[u8]) {
+/// metadata hash, as @polkadot-api/merkleize-metadata computes it, mortal
+/// from the finalized head it was built at: what the runtime checks it
+/// against.
+fn assert_signs_metadata_hash(body: &[u8], finalized: u64) {
     let mut runtime = crate::api::substrate_json_rpc::tests::runtime_fixture(CHAIN);
     runtime.metadata_hash = crate::api::substrate_json_rpc::tests::independent_metadata_hash(CHAIN);
     let mut prepared = crate::send::polkadot::PreparedPolkadotTransaction {
@@ -169,7 +188,9 @@ fn assert_signs_metadata_hash(body: &[u8]) {
         amount: 0,
         asset: None,
         fee: 0,
-        finalized_number: 0,
+        finalized_number: finalized,
+        finalized_hash: [0x11; 32],
+        era_period: 512,
     };
     // An extrinsic of no call is the envelope and the extensions alone.
     let mut envelope = prepared.fee_extrinsic().unwrap();
@@ -616,6 +637,36 @@ async fn a_transfer_that_failed_on_execution_is_not_sent() {
     assert_eq!(reset.deposit, Some(deposit().to_string()));
     // It can be approved again, from the start.
     account.sign(&reset, "s0").await.unwrap();
+    assert_eq!(account.submitted().len(), 3);
+}
+
+/// An executing approval no block took is told so once the last block its
+/// era allows is final, not before: nothing was sent, and the session takes
+/// the network's state again, ready for that approval anew.
+#[tokio::test]
+async fn an_executing_approval_that_expired_sends_nothing() {
+    let account = account().await;
+    let executing = account.executing().await;
+    // Built at finalized block 200, it can land up to block 711.
+    account.live.lock().unwrap().finalized = 710;
+    for _ in 0..9 {
+        let refusal = account.sign(&executing, "s2").await.unwrap_err();
+        assert!(
+            refusal.contains("not in a finalized block yet"),
+            "{refusal}"
+        );
+    }
+    account.live.lock().unwrap().finalized = 711;
+    let refusal = account.sign(&executing, "s2").await.unwrap_err();
+    assert!(
+        refusal.contains("expired before a block took it; nothing was sent"),
+        "{refusal}"
+    );
+    let current = account.session(&executing).await;
+    assert!(current.submitted_txid.is_none() && !current.complete);
+    assert_eq!(current.signed_weight, 1);
+    assert_eq!(account.submitted().len(), 2);
+    account.sign(&current, "s1").await.unwrap();
     assert_eq!(account.submitted().len(), 3);
 }
 

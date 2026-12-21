@@ -96,6 +96,19 @@ pub(super) fn utxo_resolution(
     })
 }
 
+/// What a signed send's validity window says of a transaction its status
+/// read did not find.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum UnlandedSend {
+    /// It may still land, or that it cannot is not yet proved.
+    Open,
+    /// Its window has passed, and a read made after that proves it never
+    /// landed.
+    Expired,
+    /// A read made after its window found it after all.
+    Landed(crate::api::transaction_status::TransactionStatus),
+}
+
 #[derive(Debug, Clone, serde::Serialize, uniffi::Record)]
 pub struct PendingMaintenanceFailure {
     pub chain_id: crate::registry::Chain,
@@ -209,6 +222,7 @@ impl WalletService {
             // may have changed since submission and must not redirect old hashes.
 
             let mut resolutions = Vec::new();
+            let mut unlanded = Vec::new();
             match poll {
                 PendingStatusPoll::Utxo { .. } => {
                     for record in records.iter().filter(|r| due.contains(&r.id)) {
@@ -339,9 +353,27 @@ impl WalletService {
                 }
                 PendingStatusPoll::TransactionStatus(api) => {
                     for record in records.iter().filter(|record| due.contains(&record.id)) {
-                        let outcome = this
+                        let outcome = match this
                             .fetch_pending_transaction_status(chain, api, record)
-                            .await;
+                            .await
+                        {
+                            // Not found: a send whose window has passed may
+                            // be proved never to land. A failed proof leaves
+                            // it pending, as the read that did succeed says.
+                            Ok(crate::api::transaction_status::TransactionStatus::Pending) => {
+                                match this.unlanded_send(chain, api, record).await {
+                                    Ok(UnlandedSend::Expired) => {
+                                        unlanded.push(record.clone());
+                                        continue;
+                                    }
+                                    Ok(UnlandedSend::Landed(status)) => Ok(status),
+                                    Ok(UnlandedSend::Open) | Err(_) => Ok(
+                                        crate::api::transaction_status::TransactionStatus::Pending,
+                                    ),
+                                }
+                            }
+                            outcome => outcome,
+                        };
                         match outcome {
                             Ok(crate::api::transaction_status::TransactionStatus::Pending) => {
                                 this.record_status_poll(
@@ -388,10 +420,103 @@ impl WalletService {
                 PendingStatusPoll::None => {}
             }
 
-            this.apply_polled_pending_statuses(chain, resolutions, Some(records))
-                .await
+            let mut changes = this
+                .apply_polled_pending_statuses(chain, resolutions, Some(records))
+                .await?;
+            changes.extend(this.close_unlanded(chain, unlanded).await?);
+            Ok(changes)
         })
         .await
+    }
+
+    /// What `record`'s signed send's validity window says of it, where the
+    /// send carries one whose passing can be proved: an Algorand payment's
+    /// last valid round, a Hedera transfer's valid start and duration. Open
+    /// for every other send, and for a record whose artifact is gone or
+    /// names another transaction.
+    async fn unlanded_send(
+        &self,
+        chain: Chain,
+        api: EndpointApi,
+        record: &crate::store::persistence_models::TransactionRecord,
+    ) -> Result<UnlandedSend, SpectraBridgeError> {
+        if !matches!(api, EndpointApi::Algod | EndpointApi::HederaMirror) {
+            return Ok(UnlandedSend::Open);
+        }
+        let stored = self.load_send_artifact(record.id.clone()).await?;
+        stored.validate()?;
+        if stored.view.chain_id != chain
+            || stored.view.transaction_hash.is_none()
+            || stored.view.transaction_hash != record.transaction_hash
+        {
+            return Ok(UnlandedSend::Open);
+        }
+        match &stored.prepared {
+            crate::send::stages::PreparedPayload::Algorand(_) => {
+                self.algorand_unlanded(chain, &stored).await
+            }
+            crate::send::stages::PreparedPayload::Hedera(_) => {
+                self.hedera_unlanded(chain, &stored).await
+            }
+            _ => Ok(UnlandedSend::Open),
+        }
+    }
+
+    /// Mark each of `records` failed, with no reason a node gave: a send
+    /// whose window passed without it landing. A record that changed since
+    /// it was read is left as it now is.
+    async fn close_unlanded(
+        &self,
+        chain: Chain,
+        records: Vec<crate::store::persistence_models::TransactionRecord>,
+    ) -> Result<Vec<TransactionStatusChange>, SpectraBridgeError> {
+        if records.is_empty() {
+            return Ok(Vec::new());
+        }
+        let database = self.bound_database().await?;
+        let mut changes = tokio::task::spawn_blocking(move || {
+            crate::wallet_db::history_update_chain(&database, chain, |rows| {
+                let mut writes = Vec::new();
+                let mut changes = Vec::new();
+                for row in rows {
+                    let unchanged = records.iter().any(|old| {
+                        old.id == row.id
+                            && old.wallet_id == row.wallet_id
+                            && old.transaction_hash == row.transaction_hash
+                            && old.kind == row.kind
+                            && old.status == row.status
+                    });
+                    if !unchanged || row.status != TransactionStatus::Pending {
+                        continue;
+                    }
+                    let mut closed = row;
+                    closed.status = TransactionStatus::Failed;
+                    closed.failure_reason = None;
+                    changes.push(TransactionStatusChange {
+                        id: closed.id.clone(),
+                        chain_id: closed.chain_id,
+                        transaction_hash: closed.transaction_hash.clone(),
+                        old_status: TransactionStatus::Pending,
+                        new_status: TransactionStatus::Failed,
+                        status_changed: true,
+                        notify: false,
+                    });
+                    writes.push(closed);
+                }
+                Ok::<_, SpectraBridgeError>((writes, changes))
+            })
+        })
+        .await
+        .map_err(|e| SpectraBridgeError::failure(format!("spawn_blocking: {e}")))??;
+        for change in &changes {
+            self.record_status_poll(
+                change.id.clone(),
+                crate::service::StatusPollOutcome::Confirmed,
+            )
+            .await;
+        }
+        self.record_status_changes(&mut changes).await;
+        Ok(changes)
     }
 }
 
@@ -852,6 +977,56 @@ mod tests {
         for id in ids {
             assert_eq!(trackers[&id].consecutive_failures, 2, "{id}");
         }
+    }
+
+    /// A send proved never to land closes as failed with no reason, its
+    /// uncertain submission settled; a record that changed after the poll
+    /// read it is left as it now is.
+    #[tokio::test]
+    async fn closing_an_unlanded_send_leaves_a_record_that_changed() {
+        use crate::store::persistence_models::TransactionFailure;
+        let (service, _database) = stored_service().await;
+        let uncertain = record(
+            "uncertain",
+            Chain::Hedera,
+            json!({"failureReason": {"kind": "submissionOutcomeUnknown"}}),
+        );
+        let moved = record("moved", Chain::Hedera, json!({}));
+        service
+            .upsert_history_records(vec![uncertain.clone(), moved.clone()])
+            .await
+            .unwrap();
+        assert_eq!(
+            uncertain.failure_reason,
+            Some(TransactionFailure::SubmissionOutcomeUnknown)
+        );
+        service
+            .upsert_history_records(vec![record(
+                "moved",
+                Chain::Hedera,
+                json!({"status": "confirmed"}),
+            )])
+            .await
+            .unwrap();
+        let changes = service
+            .close_unlanded(Chain::Hedera, vec![uncertain, moved])
+            .await
+            .unwrap();
+        assert_eq!(
+            changes.iter().map(|c| c.id.as_str()).collect::<Vec<_>>(),
+            ["uncertain"]
+        );
+        assert_eq!(changes[0].new_status, TransactionStatus::Failed);
+        let closed = service
+            .transaction("uncertain".into())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(closed.status, TransactionStatus::Failed);
+        assert_eq!(closed.failure_reason, None);
+        let moved = service.transaction("moved".into()).await.unwrap().unwrap();
+        assert_eq!(moved.status, TransactionStatus::Confirmed);
+        assert!(service.status_trackers.read().await["uncertain"].polling_complete);
     }
 
     #[tokio::test]

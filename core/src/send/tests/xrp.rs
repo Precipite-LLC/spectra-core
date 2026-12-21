@@ -25,6 +25,7 @@ fn signed_payment_matches_official_xrpl_codec_and_signature() {
     )
     .unwrap();
     assert_eq!(signed, fixture["signed_hex"]);
+    assert_eq!(transaction_id(&signed).unwrap(), fixture["hash"]);
 }
 
 #[test]
@@ -59,6 +60,7 @@ fn signed_account_delete_matches_official_xrpl_codec_and_signature() {
     )
     .unwrap();
     assert_eq!(signed, vector["signed_hex"]);
+    assert_eq!(transaction_id(&signed).unwrap(), vector["hash"]);
     // Into itself is no deletion.
     assert!(
         build_signed_account_delete(
@@ -114,6 +116,7 @@ fn issued_currency_transactions_match_the_official_codec() {
         )
         .unwrap();
         assert_eq!(signed, vector["signed_hex"], "{tx}");
+        assert_eq!(transaction_id(&signed).unwrap(), vector["hash"], "{tx}");
     }
     for vector in vectors["trust_sets"].as_array().unwrap() {
         let tx = &vector["transaction"];
@@ -132,6 +135,7 @@ fn issued_currency_transactions_match_the_official_codec() {
         )
         .unwrap();
         assert_eq!(signed, vector["signed_hex"], "{tx}");
+        assert_eq!(transaction_id(&signed).unwrap(), vector["hash"], "{tx}");
     }
     // A SendMax below what is delivered, or of another currency, is refused.
     let tx = &vectors["payments"][0]["transaction"];
@@ -215,6 +219,7 @@ fn destination_tags_match_the_official_codec() {
         )
         .unwrap();
         assert_eq!(signed, vector["signed_hex"], "{tx}");
+        assert_eq!(transaction_id(&signed).unwrap(), vector["hash"], "{tx}");
     }
     let vector = &vectors["account_delete"];
     let tx = &vector["transaction"];
@@ -234,4 +239,5 @@ fn destination_tags_match_the_official_codec() {
     )
     .unwrap();
     assert_eq!(signed, vector["signed_hex"]);
+    assert_eq!(transaction_id(&signed).unwrap(), vector["hash"]);
 }

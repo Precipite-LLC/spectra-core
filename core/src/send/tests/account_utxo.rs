@@ -61,9 +61,12 @@ fn each_protocol_signs_its_vector_through_the_transfer() {
     }
 
     let (prepared, keys) = transfer(&fixtures["kaspa"], AccountProtocol::Kaspa);
-    let crate::send::payload::SignedPayload::Kaspa(transaction) =
-        prepared.sign(Chain::Bitcoin, &keys).unwrap().payload
-    else {
+    let signed = prepared.sign(Chain::Bitcoin, &keys).unwrap();
+    assert_eq!(
+        signed.transaction_hash.as_deref(),
+        fixtures["kaspa"]["txid"].as_str()
+    );
+    let crate::send::payload::SignedPayload::Kaspa(transaction) = signed.payload else {
         panic!("Kaspa submits a typed transaction")
     };
     assert_eq!(transaction.inputs.len(), 3);
@@ -79,6 +82,50 @@ fn each_protocol_signs_its_vector_through_the_transfer() {
     foreign.inputs[0].source.script_pubkey = foreign.inputs[1].utxo.script_pubkey.clone();
     foreign.inputs[0].source.script_pubkey[5] ^= 1;
     assert!(foreign.sign(Chain::Bitcoin, &keys).is_err());
+}
+
+/// A Decred transfer carries the id of the transaction its signer writes.
+#[test]
+fn a_decred_transfer_carries_its_signers_transaction_id() {
+    let secp = secp256k1::Secp256k1::new();
+    let key = [7u8; 32];
+    let public = secp256k1::PublicKey::from_secret_key(
+        &secp,
+        &secp256k1::SecretKey::from_slice(&key).unwrap(),
+    );
+    let script = crate::derivation::utxo_address::ParsedUtxoAddress::P2pkh(
+        crate::derivation::decred::dcr_hash160(&public.serialize()),
+    )
+    .script_pubkey();
+    let utxo = crate::api::utxo::UtxoInput::fixture(&"11".repeat(32), 0, 100_000, script.clone());
+    let outputs = vec![(script.clone(), 90_000)];
+    let prepared = PreparedAccountTransfer {
+        inputs: vec![UtxoPreparedInput {
+            source: UtxoSendSource {
+                address: "source".into(),
+                derivation_path: None,
+                script_pubkey: script,
+            },
+            utxo: utxo.clone(),
+        }],
+        outputs: outputs.clone(),
+        fee: 10_000,
+        protocol: AccountProtocol::Decred,
+        silent_payments: Vec::new(),
+    };
+    let signed = prepared
+        .sign(Chain::Decred, &[Zeroizing::new(key.to_vec())])
+        .unwrap();
+    let expected = crate::send::decred::sign(
+        &[crate::send::decred::DecredSigningInput {
+            utxo: &utxo,
+            private_key: &key,
+        }],
+        &outputs,
+    )
+    .unwrap();
+    assert_eq!(signed.payload.raw_hex().unwrap(), hex::encode(expected.raw));
+    assert_eq!(signed.transaction_hash, Some(expected.txid));
 }
 
 /// Qtum, Fractal Bitcoin, DigiByte and eCash: a spend between the network's

@@ -125,7 +125,7 @@ pub(super) fn review(
     let (signed, weight) = xrp::signed_weight(&payment, &session.list, &read)?;
     let blob = payment.blob(&read)?;
     Ok(SessionReview {
-        transaction_id: hex::encode_upper(XrpPayment::hash(&blob)),
+        transaction_id: hex::encode_upper(crate::send::xrp::transaction_hash(&blob)),
         digest: hex::encode(payment.digest()?),
         threshold: session.list.quorum,
         signers: signers(&session.list, &signed),

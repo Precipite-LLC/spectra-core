@@ -211,7 +211,10 @@ Submitted transfers have confirmation polling. Account chains read the exact
 transaction's execution result, including failed transactions omitted by
 transfer history; the UTXO networks read their transaction status. Manual
 status checks bypass background poll backoff. No age, provider failure or node
-acceptance alone proves success or failure. Official SDK fixtures and loopback
+acceptance alone proves success or failure. A signed transaction carries the
+id computed from its signed bytes, recorded before it is broadcast: a node's
+answer naming another id leaves the submission uncertain, and a submission
+whose answer is lost is still polled by that id. Official SDK fixtures and loopback
 CLI checks exercise signing, reopen, uncertain submission, final outcomes and
 refusal paths without sending real funds.
 
@@ -297,7 +300,9 @@ Dash, Peercoin and Decred — and on Qtum, the output is read from its
 transaction, whose bytes must hash to its txid (Decred's prefix under
 BLAKE-256), and an amount the indexer lists that the transaction does not pay
 is refused before a build and again at signing; an output whose transaction
-pays another script than its address's is not spent. A native witness output
+pays another script than its address's is not spent. BlockCypher's unspent
+outputs are read 2,000 at a time, each page below the last block read, to the
+end of `hasMore`; an address with more than 10,000 is refused. A native witness output
 and every output under a fork id (Bitcoin Cash, BSV, Bitcoin Gold, eCash),
 ZIP-244 (Zcash) or Kaspa's signature hash, which commit the amounts they spend,
 take the indexer's listing.
@@ -440,7 +445,8 @@ summed over every address the wallet holds; a listing the indexer pages only
 part of is refused. Their places are the indexer's: a rune's divisibility, a
 BRC-20 token's decimals. A rune's send spends the wallet's confirmed outputs
 holding it, largest first, never one that also holds an inscription or is
-frozen, and the fee from plain coins. It pays the recipient 546 sat and the
+frozen (an address whose inscriptions the indexer lists only in part is
+refused), and the fee from plain coins. It pays the recipient 546 sat and the
 wallet 546 sat, then an `OP_RETURN OP_13` runestone whose edict moves the
 amount to the recipient and whose pointer returns every other rune those
 outputs hold to the wallet's output. It carries no memo, coin choice or
@@ -861,17 +867,25 @@ Ironwood pool. A payment to a transparent address spends the Sapling pool first
 when it covers the amount, as librustzcash prefers. The proposal is what is
 reviewed: its encoding and what it pays, its memo and fee are bound into the
 review digest, and signing decodes it against the database again and refuses it
-if anything changed. Before signing, the server's consensus branch must be the
-one librustzcash gives for the next block; a network past the upgrades this
+if anything changed. Before signing, the server's consensus branch, its tip block's, must be the
+one librustzcash gives for that block; a network past the upgrades this
 build knows, NU7 the last, scans but does not sign. Every Zcash address form
 is a valid address on its network for
 the address book and the send screen. A restored wallet recovers a payment it
 sent from the chain with its outgoing viewing key, which gives the receiver the
 payment reached, not the whole unified address it was sent to.
 
-A session reads one server that has said it is on the wallet's network, with
-Sapling's activation where the network has it; a server on another network is
-never read. lightwalletd learns the restore height, which transactions the
+A sync, a signing or a broadcast reads one server that has said, before
+anything else is asked, it is on the wallet's network, with Sapling's
+activation where the network has it; a server on another network is passed
+over for the next and never read. What a server answers for an id or a height
+must be that id's or that height's: a transaction whose bytes do not hash to
+the id asked for (ZIP-244 from V5, SHA-256d of its bytes before) or that
+carries bytes after its end, a tree state of another block, a range of blocks
+that is not one chain, and a range whose first block is not the child of the
+tree state it scans from are refused, and nothing of them is stored. The
+heights, subtree roots and transparent outputs a server reports are otherwise
+its word. lightwalletd learns the restore height, which transactions the
 wallet reads whole, every transparent address of librustzcash's gap window,
 asked about together, and which transactions' status is polled. An ephemeral
 address is asked about alone, over a connection of its own, at the random
@@ -1113,8 +1127,9 @@ short.
 
 **Token approvals.** A wallet lists the ERC-20 allowances it has granted, from
 the indexer's `Approval` logs (up to 20 pages of 1,000, each asked for as its
-`offset`, marked incomplete past that), each confirmed by a live `allowance()` read; 2⁹⁶−1 or more counts as
-unlimited. An NFT approval (a log naming a token id, or `ApprovalForAll`) is
+`offset`, marked incomplete past that), each confirmed by a live `allowance()` read, asked once more when it fails;
+an approval whose allowance still cannot be read is not shown and marks the
+list incomplete. 2⁹⁶−1 or more counts as unlimited. An NFT approval (a log naming a token id, or `ApprovalForAll`) is
 not read. Revoking is `approve(spender, 0)`, refused when the allowance is
 already zero. A network with no indexer refuses the list.
 
@@ -1423,7 +1438,9 @@ rather than counted without them.
 **Expiry.** A payment, trust line change or account deletion is signed with a
 `LastLedgerSequence` twenty ledgers past the open one, about a minute, as
 xrpl.js sets it. Once the network has validated that ledger the signed
-transaction is not sent again.
+transaction is not sent again. A `submit` answer of `tesSUCCESS` or
+`terQUEUED` records only that a node took the transaction; the send stays
+pending until it is in a validated ledger.
 
 **Destination tags.** A payment or account deletion carries a destination tag.
 A destination that sets `lsfRequireDestTag` is refused without one, read from a
@@ -1554,7 +1571,10 @@ that has held funds: on the receive (role 0) and change (role 1) chains, to
 twenty unused addresses past each chain's last used one, as CIP-1852 takes
 BIP-44's gap. Koios lists the addresses that have named the account's stake
 key; one whose payment key the account does not derive is not the wallet's,
-since any address may name any stake key. Change returns to the wallet's own
+since any address may name any stake key. Koios answers a list 1,000 rows at
+a time: a wallet's outputs are read page by page from one node in transaction
+order, and 10,000 or more are refused rather than read short; a balance asks
+about the addresses 1,000 at a time. Change returns to the wallet's own
 address, and each address a spend draws on witnesses it with its own payment
 key.
 
@@ -1700,7 +1720,8 @@ again before signing and before the first broadcast, and a transaction that
 would now certify or withdraw anything else is refused. The pool picker lists
 the hundred registered pools with the most active stake, none retiring; the
 DRep picker lists Always Abstain and Always No Confidence, then the hundred
-active DReps with the most voting power, named by their CIP-119 metadata.
+active DReps with the most voting power, named by their CIP-119 metadata. Pools and DReps are read to the end of
+Koios's list, and refused past 10,000.
 Byte-for-byte certificate, withdrawal and witness encoding is checked against
 cardano-serialization-lib.
 
@@ -1889,8 +1910,11 @@ code's `text` comes with its address, and a code with a `bin` message body or
 an `init` is refused. Its `amount` is read in nanotons; a code naming a
 `jetton` states the amount in that jetton's own units, which is not read.
 
-**Jettons.** TEP-74 jettons move through the owner's jetton wallet, the one
-row TON Center v3 indexes for the owner and the master, both checked to match.
+**Jettons.** TEP-74 jettons move through the owner's jetton wallet: the one
+the token's master computes for the owner (`get_wallet_address`), whose own
+`get_wallet_data` names that owner and master and holds the amount, both read
+from TON Center v2 before review and again before signing. A failed or
+malformed get-method refuses the send.
 A jetton master is identified by its raw account address, with friendly-address
 network flags checked first; raw, bounceable and non-bounceable aliases cannot
 create duplicate holdings. Jetton amounts use TEP-74's 120-bit integer range,
@@ -2019,8 +2043,14 @@ V15 metadata rather than hard-coded pallet indices, and sends its coin with
 their fees through `ChargeAssetTxPayment`, Astar and Bittensor through
 `ChargeTransactionPayment` (Bittensor's five inert extensions of its own
 accepted); metadata naming another fee extension is refused. Every
-transaction is immortal, tips nothing, pays in the network's coin and signs
-with `CheckMetadataHash` enabled: the hash is RFC-0078's, of the metadata
+transaction is mortal: born at the finalized head it is built at, whose hash
+it signs, and valid for 512 blocks from it, or the longest power of two the
+runtime's `System::BlockHashCount` covers where that is fewer (a runtime
+keeping fewer than 4 is refused). None is built while finality is a whole era
+behind; one is refused at signing, and its signature at broadcast, once the
+node's next block is past its last valid block, and a signed send's nonce is
+released once that block is finalized. Each tips nothing, pays in the
+network's coin and signs with `CheckMetadataHash` enabled: the hash is RFC-0078's, of the metadata
 its call was built from, the runtime's name and version, and the network's
 SS58 prefix, symbol and decimals (DOT 10, KSM 12, WND 12, ASTR 18, TAO 9,
 registry facts), so a node serving other metadata gets a signature the
@@ -2071,7 +2101,9 @@ now. The approval that executes the call does not mark the transfer sent:
 the next signature of the session reads that approval's finalized block,
 and the transfer is sent only when `MultisigExecuted` reports success. If
 the call failed, the operation has ended, nothing was sent, and the session
-starts again from a first approval. A runtime whose Multisig pallet lacks
+starts again from a first approval. If the executing approval's last valid
+block is finalized without it, nothing was sent, and the session takes the
+network's state again. A runtime whose Multisig pallet lacks
 that event is refused.
 
 **Staking.** On Polkadot, Asset Hub nomination-pool join and top-up, unbond,
@@ -2086,9 +2118,12 @@ nominator bond, the minimum create bond, the minimum join and the existential
 deposit) and may unbond everything only from a destroying pool it is the only
 member of, and is not offered Unstake while at or below that bond. An unbond is
 refused while the member holds the runtime's `MaxUnbonding` unbonding entries,
-unlocked ones counted until withdrawn: the extrinsic is immortal, so the era it
-unbonds to is fixed only at inclusion, and an entry for the current unbond era
-is not counted as room. A top-up, an unbond and a claim each pay out the
+unlocked ones counted until withdrawn: the era it unbonds to is fixed only at inclusion, and Asset Hub's active era
+turns when a relay chain session report activates the planned one, which
+nothing in its state schedules, so an entry for the current unbond era is not
+counted as room. A top-up is also refused, and not offered, to a member left
+with no points (it unbonded everything and has not withdrawn), whose payout
+fails with `FullyUnbonding`. A top-up, an unbond and a claim each pay out the
 member's pending rewards first, and are refused, and not offered, when the
 pool's reward account could not pay them and keep its existential deposit and
 freezes; joining pays nothing out. While the pool nominates, an unbond that
@@ -2198,8 +2233,13 @@ wallet exports only its phrase.
 over `TX` and its bytes. Its fee is the network's minimum or its per-byte fee
 for the signed size, whichever is more, or the reviewed fee where that is
 higher; either above 1 ALGO is refused, and it is valid for 1,000 rounds from
-the node's last round; the network's genesis id and hash, which the node must
-name beside that round, are bound in. Refused before signing: a rekeyed
+the node's last round, whose block the same node must date within 60 seconds
+of the device's clock, at build and again before signing, when a node more
+than one round short of the first valid round refuses it; the network's
+genesis id and hash, which the node must name beside that round, are bound
+in. A payment that never commits is closed as failed once a node is at its
+last valid round and an indexer that has read 20 rounds past it has no record
+of it. Refused before signing: a rekeyed
 sender, an amount and fee more than the balance above the account's minimum
 balance, and a recipient left below its own minimum balance as the node
 reports it (0.1 ALGO for an account that has opted into nothing). A scanned
@@ -2350,7 +2390,12 @@ the network.
 $0.0001 base fee, in tinybars at the better of the current and next exchange
 rates; or the reviewed bound where that is higher; a bound above 1 HBAR, from
 the rate or the review, is refused. It is valid for 120 seconds from a start
-set at signing, signed for three nodes of the address book and sent over gRPC
+set at signing a second before the earlier of the device's clock and a
+verified mirror node's newest consensus time, refused when the two are more
+than 30 seconds apart; a transfer that never lands is closed as failed once
+the device's clock and a mirror node's newest consensus time are both 60
+seconds past its validity and that mirror node has no record of it. It is
+signed for three nodes of the address book and sent over gRPC
 TLS pinned to each node's certificate hash. Refused at build and again before
 signing: a recipient that does not exist, is deleted or requires its own
 signature, a payment to the sender itself, and a balance below the amount and

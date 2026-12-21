@@ -3,9 +3,10 @@
 //! is not on the network, which a payment does not create, and one the
 //! sender's available balance does not cover with the fee. The preview's
 //! spendable balance and maximum keep the account's minimum balance and its
-//! offers' selling liabilities, read from the latest ledger.
+//! offers' selling liabilities, read from the latest ledger. A signed
+//! payment is known by the hash core computes from its bytes.
 use super::*;
-use crate::send::stages::SendStage;
+use crate::send::stages::{SendStage, SubmissionOutcome};
 use crate::service::send_stage_support::{Secret, Wallet, node, refusal};
 use serde_json::{Value, json};
 use std::sync::Mutex;
@@ -16,6 +17,8 @@ struct Ledger {
     selling_liabilities: &'static str,
     subentries: u32,
     destination_exists: bool,
+    /// What a submission is answered with, or no answer (404).
+    submit: Option<Value>,
 }
 
 fn vectors() -> Value {
@@ -47,6 +50,7 @@ async fn horizon(ledger: Arc<Mutex<Ledger>>) -> wiremock::MockServer {
             "/ledgers" => json!({"_embedded": {"records":
                 [{"sequence": 1_000, "base_reserve_in_stroops": 5_000_000}]}}),
             "/fee_stats" => json!({"fee_charged": {"mode": "100"}}),
+            "/transactions" => return ledger.submit.clone(),
             path if path == destination => {
                 if !ledger.destination_exists {
                     return None;
@@ -84,6 +88,7 @@ fn funded(destination_exists: bool) -> Ledger {
         selling_liabilities: "1.0000000",
         subentries: 1,
         destination_exists,
+        submit: None,
     }
 }
 
@@ -180,4 +185,75 @@ async fn the_preview_keeps_the_minimum_balance_and_what_offers_sell() {
         .unwrap();
     assert_eq!(preview.spendable_balance, "0");
     assert_eq!(preview.max_sendable, "0");
+}
+
+/// A payment is signed with its hash as its id, the hash its signature
+/// signs, which the history record holds from the broadcast on: a
+/// submission no Horizon answers leaves it for the status poll, and an
+/// answer naming another hash is not taken.
+#[tokio::test]
+async fn a_signed_payment_is_known_by_the_hash_it_signs() {
+    use base64::Engine;
+    use sha2::{Digest, Sha256};
+    let (wallet, _server, ledger) = sender(funded(true)).await;
+    let built = wallet
+        .build(wallet.request(&destination(), "2"))
+        .await
+        .unwrap();
+    let signed = wallet.sign(&built).await.unwrap();
+    let envelope = base64::engine::general_purpose::STANDARD
+        .decode(signed.signed_payload.as_deref().unwrap())
+        .unwrap();
+    // `ENVELOPE_TYPE_TX`, the transaction and one decorated signature.
+    let (tx, signature) = (
+        &envelope[4..envelope.len() - 76],
+        &envelope[envelope.len() - 64..],
+    );
+    let mut payload = Sha256::digest(b"Test SDF Network ; September 2015").to_vec();
+    payload.extend_from_slice(&2u32.to_be_bytes());
+    payload.extend_from_slice(tx);
+    let hash: [u8; 32] = Sha256::digest(&payload).into();
+    let seed: [u8; 32] = hex::decode(vectors()["stellar"]["seed"].as_str().unwrap())
+        .unwrap()
+        .try_into()
+        .unwrap();
+    ed25519_dalek::SigningKey::from_bytes(&seed)
+        .verifying_key()
+        .verify_strict(
+            &hash,
+            &ed25519_dalek::Signature::from_slice(signature).unwrap(),
+        )
+        .unwrap();
+    let id = hex::encode(hash);
+    assert_eq!(signed.transaction_hash.as_deref(), Some(id.as_str()));
+    let recorded = || async {
+        let history = wallet.service.fetch_all_history_records().await.unwrap();
+        assert_eq!(history.len(), 1);
+        history[0].transaction_hash.clone()
+    };
+
+    let sent = wallet.broadcast(&signed).await.unwrap();
+    assert_eq!(sent.attempts[0].outcome, SubmissionOutcome::Uncertain);
+    assert_eq!(recorded().await, Some(id.clone()));
+
+    ledger.lock().unwrap().submit = Some(json!({"hash": "ab".repeat(32)}));
+    let sent = wallet.broadcast(&signed).await.unwrap();
+    let attempt = sent.attempts.last().unwrap();
+    assert_eq!(attempt.outcome, SubmissionOutcome::Uncertain);
+    assert!(
+        attempt.detail.contains("different transaction identifier"),
+        "{}",
+        attempt.detail
+    );
+    assert_eq!(recorded().await, Some(id.clone()));
+
+    // Horizon's own hash, in either case, is the payment's.
+    ledger.lock().unwrap().submit = Some(json!({"hash": id.to_ascii_uppercase()}));
+    let sent = wallet.broadcast(&signed).await.unwrap();
+    assert_eq!(
+        sent.attempts.last().unwrap().outcome,
+        SubmissionOutcome::Accepted
+    );
+    assert_eq!(sent.transaction_hash, Some(id.clone()));
+    assert_eq!(recorded().await, Some(id));
 }

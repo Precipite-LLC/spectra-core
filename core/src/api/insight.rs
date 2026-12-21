@@ -352,7 +352,7 @@ impl InsightClient {
                 let resp: InsightBroadcastResponse = client
                     .post_json(&url, &body, RetryProfile::ChainWrite)
                     .await?;
-                Ok(resp.txid)
+                Ok(resp.txid.to_ascii_lowercase())
             }
         })
         .await

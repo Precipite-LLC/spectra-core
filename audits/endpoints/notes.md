@@ -2,6 +2,28 @@
 
 What each endpoint check found, newest first. The per-endpoint table is in [README.md](README.md).
 
+## Get-methods and paging, 2026-12-20
+
+Checked: 2026-12-20, read-only and without credentials, with addresses made
+up for the purpose.
+
+- **TON Center v2** (`ton.api.v2`, `ton.testnet.v2`). `runGetMethod`
+  answers a jetton master's `get_wallet_address` for an owner sent as
+  `["tvm.Slice", <BoC>]`, returning the wallet's address as a cell, and a
+  jetton wallet's `get_wallet_data` with four entries, the code sometimes a
+  library cell. An argument typed `slice` is refused with HTTP 422, and a
+  jetton wallet not yet deployed answers exit code -13.
+- **Koios** (both mainnet instances and preprod). A request answers at
+  most 1,000 rows whatever `limit` asks. `POST /address_utxos` takes
+  `order` and a keyset filter on `tx_hash` and `tx_index` and pages
+  correctly with them.
+- **BlockCypher.** `unspentOnly=true&limit=3` answers three references
+  with `hasMore: true`, and `before` the lowest block of that page answers
+  the next three below it.
+- **Algod and the indexer.** `GET /v2/blocks/{round}?header-only=true`
+  answers the round's `rnd`, `ts`, `gh` and `gen`; the indexer's `/health`
+  names its last round with `db-available` and `is-migrating`.
+
 ## Monero Stagenet's daemons over HTTPS, 2026-12-12
 
 Checked: 2026-12-12, read-only and without credentials: the four built-in

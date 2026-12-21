@@ -2,6 +2,36 @@
 
 What each network check found and the registry encodes, newest first. The per-network table is in [README.md](README.md); the data is in the JSON files beside it.
 
+## Transaction lifetimes and clocks, 2026-12-20
+
+Checked: 2026-12-20, read-only: each network's reference implementation or
+documentation, and its built-in endpoints for today's figures. Nothing was
+submitted.
+
+| Network | Block time | Finality lag | `System::BlockHashCount` |
+|---|---|---|---|
+| Polkadot Asset Hub | 2.00 s | 19 blocks | 4,096 |
+| Kusama Asset Hub | 2.08 s | 19 blocks | 4,096 |
+| Westend Asset Hub | 2.00 s | 16 blocks | 4,096 |
+| Astar | 6.32 s | 6 blocks | 4,096 |
+| Bittensor | 12.00 s | 3 blocks | 2,400 |
+
+Block times are means over 600 finalized blocks; `BlockHashCount` is each
+runtime's metadata constant. Core's era of 512 blocks is under every
+network's count, and lasts about 17 minutes on the Asset Hubs, 54 on Astar
+and 102 on Bittensor.
+
+- **Hedera.** A consensus node refuses a valid start after its own clock
+  and one more than the valid duration less 10 seconds behind it; the
+  mirror node's newest consensus time ran 1 to 4 seconds behind the clock.
+  Core signs a start a second before the earlier of the device's clock and
+  the mirror's, and refuses the two more than 30 seconds apart.
+- **Algorand.** A block's timestamp is its proposer's clock, never before
+  its predecessor's and at most 25 seconds after it; rounds came about
+  2.8 seconds apart, and the last round's timestamp ran 7 seconds behind
+  the clock. Core refuses a node whose last round is dated more than 60
+  seconds from the device's clock.
+
 ## Base fees, tips, simulations and pool rules, 2026-12-16
 
 Checked: 2026-12-16, read-only: each network's reference implementation or

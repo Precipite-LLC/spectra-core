@@ -24,15 +24,23 @@ const TOKEN_BALANCE: u128 = 223_456_789;
 const AMOUNT: &str = "123.456789";
 
 /// What the nodes read: the token's precision, the version of the token's
-/// Sui coin object, the account's sequence, whether TON's indexer names
-/// another owner for the jetton wallet, and the balances.
+/// Sui coin object, the account's sequence, the balances, and on TON the
+/// jetton wallet's get-methods: the wallet the master names (`0x33…` unless
+/// changed), whether that wallet names another owner or another master,
+/// and their exit code. TON's indexer names another wallet, `0x66…`, for
+/// the sender.
 struct Live {
     decimals: u8,
     version: u64,
     seqno: u64,
-    wrong_owner: bool,
     native: u128,
     token: u128,
+    master_names: u8,
+    wrong_owner: bool,
+    wrong_jetton: bool,
+    exit_code: i64,
+    /// The owner the master was last asked about.
+    owner: Option<String>,
 }
 
 impl Default for Live {
@@ -41,18 +49,82 @@ impl Default for Live {
             decimals: 6,
             version: 8,
             seqno: 7,
-            wrong_owner: false,
             native: 10_000_000_000,
             token: TOKEN_BALANCE,
+            master_names: 0x33,
+            wrong_owner: false,
+            wrong_jetton: false,
+            exit_code: 0,
+            owner: None,
         }
     }
+}
+
+/// A TON address as TON Center writes a slice a get-method returns.
+fn ton_slice(raw: &str) -> Value {
+    use base64::Engine;
+    let address = crate::derivation::ton::parse_ton_address(raw).unwrap();
+    let mut cell = crate::derivation::ton_cell::Cell::default();
+    cell.address(address.workchain, &address.account_id)
+        .unwrap();
+    json!(["cell", {"bytes": base64::engine::general_purpose::STANDARD
+        .encode(cell.to_boc().unwrap())}])
+}
+
+/// The address a get-method's one slice argument holds.
+fn ton_argument(stack: &Value) -> String {
+    use base64::Engine;
+    let [entry] = stack.as_array().unwrap().as_slice() else {
+        panic!("one argument: {stack}");
+    };
+    assert_eq!(entry[0], "tvm.Slice");
+    let boc = base64::engine::general_purpose::STANDARD
+        .decode(entry[1].as_str().unwrap())
+        .unwrap();
+    let cell = crate::derivation::ton::cell_from_boc(&boc).unwrap();
+    let mut reader = cell.reader();
+    let (workchain, account) = reader.address().unwrap();
+    reader.end().unwrap();
+    format!("{workchain}:{}", hex::encode(account))
+}
+
+/// TON Center v2's `runGetMethod`: the wallet's seqno, the master's
+/// `get_wallet_address` and the jetton wallet's `get_wallet_data`.
+fn ton_get_method(live: &mut Live, contract: &str, body: &Value) -> Value {
+    let wallet = format!("0:{}", format!("{:02x}", live.master_names).repeat(32));
+    let (exit_code, stack) = match body["method"].as_str().unwrap() {
+        "seqno" => (0, json!([["num", format!("0x{:x}", live.seqno)]])),
+        "get_wallet_address" => {
+            assert_eq!(body["address"], contract, "the reviewed token's master");
+            live.owner = Some(ton_argument(&body["stack"]));
+            (live.exit_code, json!([ton_slice(&wallet)]))
+        }
+        "get_wallet_data" => {
+            assert_eq!(body["address"], wallet, "the wallet the master named");
+            let owner = match live.wrong_owner {
+                true => format!("0:{}", "55".repeat(32)),
+                false => live.owner.clone().unwrap(),
+            };
+            let jetton = match live.wrong_jetton {
+                true => format!("0:{}", "77".repeat(32)),
+                false => contract.to_string(),
+            };
+            (
+                live.exit_code,
+                json!([["num", format!("0x{:x}", live.token)], ton_slice(&owner),
+                    ton_slice(&jetton), ["cell", {"bytes": "te6ccgEBAQEAAgAAAAA="}]]),
+            )
+        }
+        other => panic!("unexpected get-method {other}"),
+    };
+    json!({"ok": true, "result": {"exit_code": exit_code, "stack": stack}})
 }
 
 /// One loopback host for every network's API: Sui GraphQL, EVM JSON-RPC, the
 /// Aptos REST API, TON Center v2 and, under `/v3`, TON Center v3.
 async fn nodes(contract: String, live: Arc<Mutex<Live>>) -> wiremock::MockServer {
     node_at(move |url, body| {
-        let live = live.lock().unwrap();
+        let mut live = live.lock().unwrap();
         let rpc = |call: &Value| {
             let params = &call["params"];
             let result = match call["method"].as_str().unwrap() {
@@ -148,8 +220,7 @@ async fn nodes(contract: String, live: Arc<Mutex<Live>>) -> wiremock::MockServer
                     "root_hash": root, "file_hash": file}}})
             }
             "/getAddressInformation" => json!({"ok": true, "result": {"state": "active"}}),
-            "/runGetMethod" => json!({"ok": true, "result": {"exit_code": 0,
-                "stack": [["num", format!("0x{:x}", live.seqno)]]}}),
+            "/runGetMethod" => ton_get_method(&mut live, &contract, body),
             "/v3/masterchainInfo" => json!({"first": {"workchain": -1,
                 "shard": "8000000000000000", "seqno": 1, "global_id": -239,
                 "root_hash": "8GYhhrigd8CwZGrRT59iulLDcgiTYuvOAzFJxugc0Ts=",
@@ -157,13 +228,9 @@ async fn nodes(contract: String, live: Arc<Mutex<Live>>) -> wiremock::MockServer
             "/v3/jetton/masters" => json!({"jetton_masters":
                 [{"jetton_content": {"decimals": live.decimals.to_string()}}]}),
             "/v3/jetton/wallets" => {
-                let owner = if live.wrong_owner {
-                    format!("0:{}", "55".repeat(32))
-                } else {
-                    query("owner_address").unwrap()
-                };
-                json!({"jetton_wallets": [{"address": format!("0:{}", "33".repeat(32)),
-                    "owner": owner, "jetton": contract, "balance": live.token.to_string()}],
+                json!({"jetton_wallets": [{"address": format!("0:{}", "66".repeat(32)),
+                    "owner": query("owner_address").unwrap(), "jetton": contract,
+                    "balance": live.token.to_string()}],
                     "metadata": {contract.as_str(): {"token_info": [{"type": "jetton_masters",
                         "extra": {"decimals": live.decimals.to_string()}}]}}})
             }
@@ -327,13 +394,15 @@ async fn an_aptos_token_send_calls_its_standards_transfer_and_rechecks_the_accou
     }
 }
 
-/// A jetton moves from the sender's jetton wallet, which the indexer must
-/// name as the sender's for the reviewed master; its preview quotes the
-/// network fee and the 0.1 TON attached to that wallet.
+/// A jetton moves from the sender's jetton wallet: the one the reviewed
+/// token's master computes for the sender (TEP-74 `get_wallet_address`),
+/// whose own `get_wallet_data` names that sender and master and holds the
+/// amount. The indexer, which names another wallet, is not asked. Its
+/// preview quotes the network fee and the 0.1 TON attached to that wallet.
 #[tokio::test]
-async fn a_jetton_send_moves_from_the_senders_own_jetton_wallet() {
+async fn a_jetton_send_moves_from_the_wallet_its_master_names() {
     let contract = format!("0:{}", "44".repeat(32));
-    let (wallet, _server, live) = token_wallet(Chain::Ton, &contract).await;
+    let (wallet, server, live) = token_wallet(Chain::Ton, &contract).await;
     let holding = wallet
         .hold_token("TEP-74", &contract, 6, "223.456789")
         .await;
@@ -353,7 +422,17 @@ async fn a_jetton_send_moves_from_the_senders_own_jetton_wallet() {
         .unwrap();
     assert_eq!(preview.preview.estimated_network_fee, "0.107");
     assert_eq!(preview.preview.max_sendable, "223.456789");
+    // The holdings are the indexer's; building and signing never ask it.
+    let indexed = || async {
+        paths(&server)
+            .await
+            .iter()
+            .filter(|path| *path == "/v3/jetton/wallets")
+            .count()
+    };
+    let listed = indexed().await;
     let mismatch = "Jetton source wallet owner or master mismatch";
+    let failed = "get_wallet_address failed with exit code -13";
     refused_at_build(
         &wallet,
         &contract,
@@ -361,14 +440,16 @@ async fn a_jetton_send_moves_from_the_senders_own_jetton_wallet() {
         &[
             (|l| l.decimals = 7, "Token decimals changed"),
             (|l| l.wrong_owner = true, mismatch),
+            (|l| l.wrong_jetton = true, mismatch),
+            (|l| l.token = 0, "Insufficient jetton balance"),
+            (|l| l.exit_code = -13, failed),
         ],
     )
     .await;
     let built = wallet.build(send(&wallet, &contract)).await.unwrap();
-    assert_eq!(
-        prepared(&wallet, &built).await["Ton"]["jetton"]["master"],
-        contract
-    );
+    let plan = &prepared(&wallet, &built).await["Ton"]["jetton"];
+    assert_eq!(plan["master"], contract);
+    assert_eq!(plan["source_wallet"], format!("0:{}", "33".repeat(32)));
     refused_at_signing(
         &wallet,
         &built,
@@ -381,9 +462,16 @@ async fn a_jetton_send_moves_from_the_senders_own_jetton_wallet() {
             ),
             (|l| l.token = 0, "Insufficient jetton balance"),
             (|l| l.wrong_owner = true, mismatch),
+            (|l| l.wrong_jetton = true, mismatch),
+            (
+                |l| l.master_names = 0x77,
+                "Jetton source wallet changed; review again",
+            ),
+            (|l| l.exit_code = -13, failed),
         ],
     )
     .await;
+    assert_eq!(indexed().await, listed, "the indexer's row is not read");
 }
 
 /// An ERC-20 send reads the contract's precision, and is signed only at the
@@ -966,12 +1054,11 @@ async fn an_xrp_payment_is_not_sent_past_its_last_ledger() {
                     {"Balance": "25000000", "Sequence": tx_sequence(), "OwnerCount": 0, "Flags": 0},
                     "ledger_current_index": last - 20}),
                 "submit" => {
-                    submitted
-                        .lock()
-                        .unwrap()
-                        .push(body["params"][0]["tx_blob"].clone());
+                    let blob = body["params"][0]["tx_blob"].clone();
+                    let hash = crate::send::xrp::transaction_id(blob.as_str().unwrap()).unwrap();
+                    submitted.lock().unwrap().push(blob);
                     json!({"engine_result": "tesSUCCESS", "accepted": true,
-                        "tx_json": {"hash": "AB".repeat(32)}})
+                        "tx_json": {"hash": hash}})
                 }
                 other => panic!("unexpected XRPL request {other}"),
             };

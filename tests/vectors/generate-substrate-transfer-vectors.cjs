@@ -2,14 +2,18 @@
 // Substrate native transfers from @polkadot/types and each runtime's own
 // V15 metadata, for core/tests/fixtures/substrate-transfers.json: where
 // `Balances.transfer_keep_alive` sits, the existential deposit and the
-// transaction extensions, and for each case the call, the signing payload
-// and the signed v4 extrinsic, once with a fixed signature and once with
-// polkadot.js's own sr25519 signature over the payload. `CheckMetadataHash`
-// is in mode 1 with @polkadot-api/merkleize-metadata's hash of the same
-// metadata (substrate-metadata-hashes.json, from
+// transaction extensions and `System.BlockHashCount`, and for each case the
+// call, the signing payload and the signed v4 extrinsic, once with a fixed
+// signature and once with polkadot.js's own sr25519 signature over the
+// payload. Each case is mortal, born at a block it names with that block's
+// hash in the payload. `CheckMetadataHash` is in mode 1 with
+// @polkadot-api/merkleize-metadata's hash of the same metadata
+// (substrate-metadata-hashes.json, from
 // generate-substrate-metadata-hash-vectors.cjs, run first). sr25519
 // signatures are randomized: the signed ones are for verifying, not for
 // reproducing.
+// Also `ExtrinsicEra`'s mortal eras: the bytes it encodes for a period and
+// a block, and the period, phase and birth it decodes back from them.
 // Also each captured finalized block's dispatch outcomes, read from its
 // `System.Events` (core/tests/fixtures/substrate-blocks.json).
 // node tests/vectors/generate-substrate-metadata-hash-vectors.cjs
@@ -47,6 +51,21 @@ const NETWORKS = {
 const SEED = '0x' + '07'.repeat(32);
 const RECIPIENT = '0x' + '09'.repeat(32);
 const FIXED_SIGNATURE = u8aConcat(new Uint8Array([1]), new Uint8Array(64).fill(0x42));
+// Each case's era: its period and birth block, and a stand-in for that
+// block's hash. One is born inside its first period, the other at the
+// period's last phase.
+const BIRTHS = [
+  { period: 512, number: 100, hash: '0x' + '3c'.repeat(32) },
+  { period: 512, number: 10240511, hash: '0x' + '5d'.repeat(32) },
+];
+// [period asked for, current block]: a period rounded up to a power of two
+// and clamped to 4..65536, phases at 0 and at the period's end, a block
+// inside the first period, and periods above 4096, whose phase is quantized.
+const ERAS = [
+  [64, 42], [32768, 20000], [200, 513], [2, 1], [0, 7], [4, 5], [1000000, 1000001],
+  [512, 100], [512, 10240000], [512, 10240511], [2400, 5000000], [4096, 23456789],
+  [8192, 23456789], [65536, 23456789],
+];
 
 // Each network's metadata hash, checked to be over the same metadata.
 const HASHES = JSON.parse(fs.readFileSync('core/tests/fixtures/substrate-metadata-hashes.json', 'utf8'));
@@ -79,6 +98,7 @@ function runtime(network, file) {
     transfer: { pallet: balances.index.toNumber(), call: variant.index.toNumber() },
     existentialDeposit: constant(balances, 'ExistentialDeposit').toString(),
     extensions: v15.extrinsic.signedExtensions.map((e) => e.identifier.toString()),
+    blockHashCount: constant(pallet('System'), 'BlockHashCount').toNumber(),
     specVersion: version.specVersion.toNumber(),
     transactionVersion: version.transactionVersion.toNumber(),
     metadataHash: hashed.metadataHash,
@@ -108,26 +128,41 @@ function outcomes(registry, events) {
     seed: SEED,
     recipient: RECIPIENT,
     fixedSignature: u8aToHex(FIXED_SIGNATURE),
+    eras: ERAS.map(([period, current]) => {
+      const built = new TypeRegistry().createType('ExtrinsicEra', { current, period });
+      const decoded = new TypeRegistry().createType('ExtrinsicEra', built.toU8a()).asMortalEra;
+      return {
+        requestedPeriod: period,
+        current,
+        encoded: built.toHex(),
+        period: decoded.period.toNumber(),
+        phase: decoded.phase.toNumber(),
+        birth: decoded.birth(current),
+      };
+    }),
   };
   for (const [network, { file, ss58, genesis }] of Object.entries(NETWORKS)) {
     const r = runtime(network, file);
     const pair = new Keyring({ type: 'sr25519', ss58Format: ss58 }).addFromSeed(Buffer.from(SEED.slice(2), 'hex'));
     if (!r.max) throw new Error(`${network}: unexpected Balance`);
     const cases = [];
-    for (const [nonce, amount] of [[0, '1000000000000'], [70000, r.max]]) {
+    for (const [[nonce, amount], birth] of [[0, '1000000000000'], [70000, r.max]].map((c, i) => [c, BIRTHS[i]])) {
+      if (birth.period > r.blockHashCount) throw new Error(`${network}: era outlives the block hashes kept`);
+      const era = r.registry.createType('ExtrinsicEra', { current: birth.number, period: birth.period });
+      if (era.asMortalEra.birth(birth.number) !== birth.number) throw new Error(`${network}: not born at its block`);
       const call = r.registry.createType('Call', {
         callIndex: new Uint8Array([r.transfer.pallet, r.transfer.call]),
         args: { dest: { Id: RECIPIENT }, value: amount },
       });
       const payload = r.registry.createType('ExtrinsicPayload', {
         method: call.toHex(),
-        era: '0x00',
+        era: era.toHex(),
         nonce,
         tip: 0,
         specVersion: r.specVersion,
         transactionVersion: r.transactionVersion,
         genesisHash: genesis,
-        blockHash: genesis,
+        blockHash: birth.hash,
         mode: 1,
         metadataHash: r.metadataHash,
         assetId: null,
@@ -140,6 +175,7 @@ function outcomes(registry, events) {
       cases.push({
         nonce,
         amount,
+        era: { period: birth.period, birth: birth.number, birthHash: birth.hash, encoded: era.toHex() },
         call: call.toHex(),
         signingPayload: u8aToHex(payload.toU8a({ method: true })),
         signedWithFixedSignature: fixed.toHex(),
@@ -157,6 +193,7 @@ function outcomes(registry, events) {
       transfer: r.transfer,
       existentialDeposit: r.existentialDeposit,
       extensions: r.extensions,
+      blockHashCount: r.blockHashCount,
       cases,
     };
     if (blocks[network]) {

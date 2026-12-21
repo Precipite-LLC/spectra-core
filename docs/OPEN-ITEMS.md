@@ -97,13 +97,11 @@ marks one the second pass could not settle from the code alone.
   × increment + ((no `Sponsor` ? 1 : 0) + SponsoringAccountCount) × base;
   core refuses an account root that carries those fields
   (`owner_count_of` in `core/src/api/xrpl_json_rpc.rs`).
-- [ ] **Refuse the pool calls that still fail.** A member who unbonded
-  everything and has not withdrawn is offered a top-up, which fails with
-  `FullyUnbonding` (`core/src/service/staking_substrate.rs`). An unbond also
-  fails when the pool's own staking ledger is at `MaxUnlockingChunks` or has
-  unapplied slashes from an earlier era, which core does not read. The most
-  that can be unbonded is not shown: it is a `StakingPosition` field and a row
-  in both apps.
+- [ ] **Refuse the pool calls that still fail.** An unbond fails when the
+  pool's own staking ledger is at `MaxUnlockingChunks` or has unapplied
+  slashes from an earlier era, which core does not read
+  (`core/src/service/staking_substrate.rs`). The most that can be unbonded
+  is not shown: it is a `StakingPosition` field and a row in both apps.
 - [ ] **Read a fee bump's evicted set from more than the indexer's word.**
   The fee and weight of each transaction spending the replaced send are
   Esplora's (`fetch_descendants` in `core/src/api/utxo.rs`), and with only
@@ -141,36 +139,24 @@ marks one the second pass could not settle from the code alone.
     same way through its pending history row, which only a receipt resolves,
     and speeding it up or cancelling it reads the old transaction from a
     node (`replacement_draft` in `core/src/service/owned_send.rs`), which
-    fails once no node knows it;
-  - a Substrate transaction is immortal (see below).
+    fails once no node knows it.
   Artifacts are never pruned, and `send_list` skips an invalid row whose
   reservations still hold.
-- [ ] **Give a Substrate transaction a mortal era.** Every Substrate
-  transaction is signed immortal (`core/src/send/polkadot.rs`): one that
-  never landed stays valid while its nonce is unused, and can be replayed
-  after a reaped account is funded again.
-- [ ] **Compute a transaction's id locally on every network.** An XRP
-  Ledger, Stellar, Decred or Kaspa send takes its id from the node it was
-  submitted to (`send_stage/xrp.rs` and `send_stage/stellar.rs` return no
-  hash; `core/src/send/account_utxo.rs`; `core/src/api/horizon.rs` stores an
-  answer without one as an empty id). A node can point the record at
-  another transaction, and a submission whose answer is lost leaves a record
-  with no id to poll (`core/src/service/pending_status.rs`), so the person
-  cannot tell whether it landed.
-- [ ] **Do not show a provisional submission as final.** An XRP Ledger
-  `submit` answers `tesSUCCESS` or `terQUEUED` for a transaction not yet in
-  a validated ledger (`core/src/api/xrpl_json_rpc.rs`). Check what the
-  stored send's status says between that answer and validation.
-- [ ] **Hold a validity window to the local clock.** Hedera's valid start
-  is the mirror node's time and Algorand's first round the node's
-  (`core/src/service/send_stage/hedera.rs`, `send_stage/algorand.rs`),
-  neither compared with the device's clock nor bound into the review. A
-  server stating a future time has a transaction signed that is refused
-  now and valid later, after the person has sent again.
-- [ ] **Close a send that expired without landing.** An accepted Algorand
-  or Hedera transfer that never commits stays Pending: expiry is consulted
-  only when it is broadcast again
-  (`core/src/service/pending_status.rs`).
+- [ ] **Hold a server-stated "not before" outside Hedera and Algorand.**
+  VeChainThor's BlockRef is the node's best block
+  (`core/src/send/vechain.rs`), and a Zcash transaction's consensus branch
+  is chosen from the server's height. A server stating a future block has a
+  transaction signed that is refused now and valid later, after the person
+  has sent again. An Algorand node that states a future round and a header
+  for it dated now is not caught: a header is not checked against its
+  block's certificate.
+- [ ] **Close a send that expired without landing, outside Hedera and
+  Algorand.** An XRP Ledger payment past its `LastLedgerSequence`, a
+  Substrate transaction past its last valid block and every other expired
+  send stay Pending: `core/src/service/pending_status.rs` proves an expiry
+  without a landing on Hedera and Algorand alone. A send closed so is
+  shown as failed with no reason: `TransactionFailure` has no variant for
+  an expiry, and adding one changes the FFI and both apps.
 - [ ] **Do not mark a replaced send failed on a node's acceptance.** When a
   node accepts a Bitcoin replacement the original is marked failed at once
   (`core/src/service/send_stage/fee_bump.rs`); if the original confirms
@@ -216,13 +202,12 @@ marks one the second pass could not settle from the code alone.
   call data in hex (`core/src/service/multisig/safe.rs`), so an ERC-20
   `approve` or `transfer` is "0 to the token contract" and a hex string,
   with no recipient, amount or warning.
-- [ ] **Settle a Substrate multisig execution that never finalizes.** A
-  session whose executing approval is out waits for that extrinsic's
-  finalized block (`settle_substrate` in
-  `core/src/service/multisig/substrate.rs`). The extrinsic is immortal, so
-  one a node dropped, or one made moot by another signatory executing
-  first, leaves the session waiting; reading the outcome also takes a
-  signature request, where a refresh would do.
+- [ ] **Settle a Substrate multisig approval without a signature.**
+  Reading what came of a session's executing approval (`settle_substrate`
+  in `core/src/service/multisig/substrate.rs`) takes a signature request
+  where a refresh would do, and a first approval that never lands is not
+  followed to its last valid block: the session refuses every further
+  approval as not in a block yet until it is discarded.
 - [ ] **Hold a Substrate runtime's version to its metadata.** The runtime
   name and version that go into the metadata hash come from
   `state_getRuntimeVersion` and are not compared with the metadata's own
@@ -259,12 +244,6 @@ marks one the second pass could not settle from the code alone.
   (`core/src/service/send_stage/filecoin.rs`,
   `core/src/api/lotus_json_rpc.rs`); a message binds no network, so a key
   used on both can be replayed. Reported for the last two.
-- [ ] **Check a TON jetton wallet against its master.** The sender's jetton
-  wallet address comes from the TON Center v3 indexer alone
-  (`core/src/api/toncenter_v3.rs`,
-  `core/src/service/send_stage/ton.rs`); core never calls
-  `get_wallet_address`. A wrong row sends the transfer and its 0.1 TON to
-  another contract.
 - [ ] **Read scanned codes as their standards state.** In
   `core/src/send/scanned_payment.rs`: BIP-21's `req-` parameters are not
   recognized; any URL's path segment that passes the address rule is taken
@@ -305,31 +284,35 @@ marks one the second pass could not settle from the code alone.
   endpoint APIs are read without the network identity check the others get
   (`core/src/api/`). A record marked failed is no longer polled, which is
   what leads a person to pay again. Hedera's status takes the first row for
-  an id (`core/src/api/hedera_mirror.rs`).
+  an id (`core/src/api/hedera_mirror.rs`). An Algorand
+  payment is closed as failed on one node's round and one indexer's
+  absence, with no bound from the device's clock
+  (`core/src/service/send_stage/algorand.rs`).
 - [ ] **Read what decides a send from more than one endpoint.** An ENS
   name's address, a token's decimals, balances, the nonce and a Safe's
   state are the first endpoint's answer (`core/src/api/http.rs`,
   `core/src/api/evm_json_rpc.rs`). An ENS answer sets the recipient; it is
   shown and resolved again at review.
-- [ ] **Bind a lightwalletd transaction to the id asked for.** A
-  transaction the server returns is stored without checking that it hashes
-  to the id requested (`core/src/service/zcash_shielded.rs`,
-  `core/src/api/lightwalletd.rs`), and a session does not check the
-  server's network, though the module's comment says it does.
 - [ ] **More than one Monero mainnet daemon.** Mainnet has one built-in
   daemon (`core/data/endpoints.toml`), read without checking proof of work:
   it can show payments that do not exist, choose decoys and withhold
   transactions, and when it is down there is no Monero.
-- [ ] **Read every page of a wallet's outputs.** Koios's `/address_utxos`
-  and `/account_addresses` are read as one page
-  (`core/src/api/koios.rs`): past 1,000 rows balances and the spendable set
-  are cut short. BlockCypher's unspent read has no limit or paging
-  (`core/src/api/blockcypher.rs`). Reported for BlockCypher's page size.
-- [ ] **Do not call an approvals list complete when a read failed.** An
-  approval whose allowance read failed is dropped while the list reports
-  itself complete (`core/src/service/wallet_approvals.rs`), so an unlimited
-  approval can go unrevoked. The list covers ERC-20 `approve` alone, not
-  Permit2 or `setApprovalForAll`.
+- [ ] **Read every list to its end.** Fractal's spendable set stops at
+  500 outputs with nothing said (`fetch_utxos` in
+  `core/src/api/unisat_open_api.rs`), and a Bitcoin or Fractal send leaves
+  out plain outputs past the indexer's 500
+  (`core/src/service/send_stage/utxo.rs`). Babylon's delegations are one
+  page with `next_key` unread (`core/src/api/cosmos_rest/babylon.rs`), and
+  an XRP Ledger `account_objects` marker is not followed
+  (`core/src/api/xrpl_json_rpc.rs`). A Koios list is taken as ended on a
+  page under 1,000 rows, which an endpoint with a lower row cap would cut
+  short (`core/src/api/koios.rs`). Reported, not checked: the caps of
+  WhatsOnChain's unspent read, Blockscout's `tokenlist`, the Aptos indexer
+  and TronGrid's TRC-20 holdings. A tracked token missing from a holdings
+  list reads as a balance of 0 (`core/src/service/network_tokens.rs`).
+- [ ] **List approvals beyond ERC-20 `approve`.** The approvals list
+  covers ERC-20 `approve` alone, not Permit2 or `setApprovalForAll`
+  (`core/src/service/wallet_approvals.rs`).
 - [ ] **Guard the plain-coin list against a lagging Ordinals indexer.**
   Reported: nothing checks that the indexer has seen an output's block
   before listing it as plain (`core/src/service/send_stage/utxo.rs`,
@@ -353,9 +336,9 @@ marks one the second pass could not settle from the code alone.
   blocked client that fails to build falls back to a direct one, where the
   comment says it fails closed; no redirect policy is set and proxies are
   not turned off; a response body has no size limit, and an error body is
-  shown to the person as written (`core/src/api/error.rs`). An EVM batch
-  response's ids are sorted, not checked to be the ones asked
-  (`core/src/api/evm_json_rpc.rs`).
+  shown to the person as written (`core/src/api/error.rs`). A JSON-RPC
+  response's `id` is not compared with the request's
+  (`core/src/api/json_rpc.rs`).
 - [ ] **Hold requests to the stored Tor setting before the store opens.**
   A request made before the store is open, or after it fails to open, does
   not go through Tor (`core/src/api/tor.rs`,
@@ -441,7 +424,9 @@ marks one the second pass could not settle from the code alone.
   wallet's extrapolated birthday past the chain tip is refused
   (`core/src/service/zcash_shielded.rs`,
   `core/src/catalog/restore_heights.rs`), so with a clock a week ahead the
-  shielded account cannot be created.
+  shielded account cannot be created. Nothing stored says
+  whether a wallet was created or restored: the fix needs that on
+  `WalletState`, an FFI change.
 - [ ] **Say which Aptos amount can be unlocked.** A partial unlock or
   withdrawal is refused unless the simulated event's amount matches
   exactly, the event matched by its suffix (`core/src/api/aptos_rest.rs`),
@@ -478,10 +463,6 @@ marks one the second pass could not settle from the code alone.
   next is signed as given (`core/src/service/send_stage/evm.rs` refuses
   only one below it), and the transaction waits until the gap fills. Decide
   whether to refuse it.
-- [ ] **Write a Decred witness's null block height as zero.** The witness
-  writes `0xFFFFFFFF` for `block_height` under a comment that calls it the
-  sentinel (`core/src/send/decred.rs`); dcrd's null is 0. The network
-  accepts either.
 - [ ] **Replay between Bitcoin Cash, BSV and eCash.** Reported: the three
   sign with one fork id (`core/src/registry/utxo.rs`), so a coin from
   before their splits under one key could be replayed across them.
@@ -800,7 +781,6 @@ keep. None changes what a transaction pays today.
   already HTTPS-only", the blocked client failing closed),
   `core/src/api/grpc.rs`, `core/src/api/network.rs`,
   `core/src/api/esplora.rs` (the fee fallback),
-  `core/src/api/lightwalletd.rs` (the network check),
   `core/src/api/tor.rs` (stream isolation),
   `core/src/service/send_stage/protocols.rs`,
   `core/src/service/send_broadcast.rs`, `core/src/service/funds_scan.rs`,

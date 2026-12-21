@@ -34,6 +34,7 @@ const TX_VERSION: u16 = 0;
 const SIGHASH_ALL: u8 = 1;
 const SIG_OP_COUNT_DEFAULT: u8 = 1;
 const KASPA_SIGHASH_KEY: &[u8] = b"TransactionSigningHash";
+const KASPA_TRANSACTION_ID_KEY: &[u8] = b"TransactionID";
 
 /// KIP-9's storage mass parameter C: 10^12, ten thousand kaspa in sompi.
 const STORAGE_MASS_PARAMETER: u64 = 1_000_000_000_000;
@@ -96,11 +97,11 @@ pub(crate) struct KaspaSigningInput<'a> {
 }
 
 /// Sign `inputs`, each with its own key, into a transaction paying `outputs`
-/// in order. Every input must pay its key's Schnorr P2PK.
+/// in order, and its id. Every input must pay its key's Schnorr P2PK.
 pub(crate) fn sign(
     inputs: &[KaspaSigningInput<'_>],
     outputs: &[(Vec<u8>, u64)],
-) -> Result<KaspaTransaction, SendError> {
+) -> Result<(KaspaTransaction, String), SendError> {
     if inputs.is_empty() || outputs.is_empty() {
         return Err(SendError::Invalid(
             "kaspa transaction must have inputs and outputs".into(),
@@ -128,7 +129,38 @@ pub(crate) fn sign(
         .collect();
     let keys: Vec<&[u8]> = inputs.iter().map(|input| input.private_key).collect();
     let signatures = sign_kaspa_inputs(&builds, &outputs, &keys)?;
-    Ok(signed_transaction(&builds, &outputs, signatures))
+    Ok((
+        signed_transaction(&builds, &outputs, signatures),
+        transaction_id(&builds, &outputs),
+    ))
+}
+
+/// rusty-kaspa's `id_v0`: keyed BLAKE2b-256 (key `"TransactionID"`) of the
+/// version-0 transaction with each signature script written empty and its
+/// sig-op count and the mass left out, so signing does not change it. The
+/// lock time is 0, on the native subnetwork with no gas or payload.
+fn transaction_id(inputs: &[KaspaInputBuild], outputs: &[KaspaOutputBuild]) -> String {
+    let mut buf = Vec::new();
+    buf.extend_from_slice(&TX_VERSION.to_le_bytes());
+    buf.extend_from_slice(&(inputs.len() as u64).to_le_bytes());
+    for input in inputs {
+        buf.extend_from_slice(&input.txid.display_bytes());
+        buf.extend_from_slice(&input.vout.to_le_bytes());
+        buf.extend_from_slice(&0u64.to_le_bytes()); // an empty signature script
+        buf.extend_from_slice(&input.sequence.to_le_bytes());
+    }
+    buf.extend_from_slice(&(outputs.len() as u64).to_le_bytes());
+    for output in outputs {
+        buf.extend_from_slice(&output.amount.to_le_bytes());
+        buf.extend_from_slice(&output.script_version.to_le_bytes());
+        buf.extend_from_slice(&(output.script_pubkey.len() as u64).to_le_bytes());
+        buf.extend_from_slice(&output.script_pubkey);
+    }
+    buf.extend_from_slice(&0u64.to_le_bytes()); // lock time
+    buf.extend_from_slice(&[0u8; 20]); // subnetwork_id (zero for native)
+    buf.extend_from_slice(&0u64.to_le_bytes()); // gas
+    buf.extend_from_slice(&0u64.to_le_bytes()); // an empty payload
+    hex::encode(blake2b256_keyed(KASPA_TRANSACTION_ID_KEY, &buf))
 }
 
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
@@ -407,8 +439,8 @@ mod tests {
     }
 
     /// kaspa-wasm's per-input sighashes for an account spend with two keys
-    /// (`account-utxo-transactions.json`), and each signature verifies under
-    /// its own input's key.
+    /// (`account-utxo-transactions.json`), each signature verifying under its
+    /// own input's key, and kaspa-wasm's id for the transaction.
     #[test]
     fn account_inputs_sign_kaspa_wasm_sighashes_each_with_its_key() {
         let fixtures: serde_json::Value = serde_json::from_str(include_str!(
@@ -452,7 +484,8 @@ mod tests {
                 private_key: key,
             })
             .collect();
-        let body = sign(&inputs, &outputs).unwrap();
+        let (body, txid) = sign(&inputs, &outputs).unwrap();
+        assert_eq!(txid, vector["txid"].as_str().unwrap());
         let builds: Vec<KaspaInputBuild> = utxos
             .iter()
             .map(|utxo| KaspaInputBuild {
@@ -513,6 +546,47 @@ mod tests {
             })
             .collect();
         assert!(sign(&wrong, &outputs).is_err());
+    }
+
+    /// rusty-kaspa's `test_transaction_hashing` ids #1 to #3
+    /// (consensus/core/src/tx.rs): an empty transaction, one input whose
+    /// signature script and sig-op count the id leaves out, and an output of
+    /// script version 7.
+    #[test]
+    fn transaction_ids_match_rusty_kaspa() {
+        let input = KaspaInputBuild {
+            txid: "00".repeat(32).parse().unwrap(),
+            vout: 2,
+            sequence: 7,
+            sig_op_count: 5,
+            amount: 0,
+            script_pubkey: Vec::new(),
+            script_version: 0,
+        };
+        let output = KaspaOutputBuild {
+            amount: 1564,
+            script_pubkey: vec![1, 2, 3, 4, 5],
+            script_version: 7,
+        };
+        for (inputs, outputs, id) in [
+            (
+                &[][..],
+                &[][..],
+                "2c18d5e59ca8fc4c23d9560da3bf738a8f40935c11c162017fbf2c907b7e665c",
+            ),
+            (
+                &[input.clone()][..],
+                &[][..],
+                "b2d65ae36e123eb73f253176d7234a57656b84d0d60b9fc746ab0d0f085c9cc7",
+            ),
+            (
+                &[input][..],
+                &[output][..],
+                "67289b12146d1b5ef384332137399791a5cfe89506ff31688b0d95ae821d0a0c",
+            ),
+        ] {
+            assert_eq!(transaction_id(inputs, outputs), id);
+        }
     }
 
     /// rusty-kaspa consensus/core/src/hashing/sighash.rs, native-all-0.

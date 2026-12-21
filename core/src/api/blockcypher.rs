@@ -117,29 +117,53 @@ impl BlockcypherClient {
         })
     }
 
-    /// Unspent outputs, the mempool's included.
+    /// Unspent outputs, the mempool's included, read whole: pages of
+    /// [`UNSPENT_PAGE`] newest first, each below the lowest block the one
+    /// before reached. BlockCypher ends a page on a whole block, so paging
+    /// by height misses none. An address with more than [`UNSPENT_PAGES`]
+    /// pages of them is refused rather than listed short.
     pub async fn fetch_utxos(&self, address: &str) -> Result<Vec<Utxo>, ApiError> {
-        let info: BlockcypherAddress = self
-            .get(&format!("/addrs/{address}?unspentOnly=true"))
-            .await?;
-        Ok(info
-            .txrefs
-            .into_iter()
-            .chain(info.unconfirmed_txrefs)
-            .filter(|r| r.tx_output_n >= 0 && !r.spent && r.value >= 0)
-            .map(|r| {
-                let block_height = (r.block_height > 0).then_some(r.block_height as u64);
-                Utxo {
-                    txid: r.tx_hash,
-                    vout: r.tx_output_n as u32,
-                    value: r.value as u64,
-                    status: UtxoStatus {
-                        confirmed: block_height.is_some(),
-                        block_height,
-                    },
+        let mut refs: Vec<BlockcypherTxref> = Vec::new();
+        let mut seen = std::collections::HashSet::new();
+        let mut before: Option<i64> = None;
+        for _ in 0..UNSPENT_PAGES {
+            let below = before
+                .map(|height| format!("&before={height}"))
+                .unwrap_or_default();
+            let page: BlockcypherAddress = self
+                .get(&format!(
+                    "/addrs/{address}?unspentOnly=true&limit={UNSPENT_PAGE}{below}"
+                ))
+                .await?;
+            let more = page.has_more.unwrap_or(page.txrefs.len() >= UNSPENT_PAGE);
+            let lowest = page
+                .txrefs
+                .iter()
+                .map(|r| r.block_height)
+                .filter(|height| *height > 0)
+                .min();
+            // Mempool refs may come again on a later page.
+            for r in page.txrefs.into_iter().chain(page.unconfirmed_txrefs) {
+                if seen.insert((r.tx_hash.clone(), r.tx_output_n)) {
+                    refs.push(r);
                 }
-            })
-            .collect())
+            }
+            if !more {
+                return Ok(unspent_outputs(refs));
+            }
+            let lowest =
+                lowest.or_decode("BlockCypher: a page with more after it names no block")?;
+            if before.is_some_and(|before| lowest >= before) {
+                return Err(ApiError::decode(
+                    "BlockCypher: a page not below the block asked for",
+                ));
+            }
+            before = Some(lowest);
+        }
+        Err(ApiError::rejected(format!(
+            "BlockCypher lists more unspent outputs than the {} one read takes",
+            UNSPENT_PAGE * UNSPENT_PAGES
+        )))
     }
 
     /// A page of 50 transactions touching `address`, newest first.
@@ -280,6 +304,31 @@ impl BlockcypherClient {
     }
 }
 
+/// The `limit` an unspent page asks with, BlockCypher's maximum: a page
+/// holds at least this many references unless none follow it. And the most
+/// pages one read takes.
+const UNSPENT_PAGE: usize = 2000;
+const UNSPENT_PAGES: usize = 5;
+
+/// The outputs among `refs` still unspent.
+fn unspent_outputs(refs: Vec<BlockcypherTxref>) -> Vec<Utxo> {
+    refs.into_iter()
+        .filter(|r| r.tx_output_n >= 0 && !r.spent && r.value >= 0)
+        .map(|r| {
+            let block_height = (r.block_height > 0).then_some(r.block_height as u64);
+            Utxo {
+                txid: r.tx_hash,
+                vout: r.tx_output_n as u32,
+                value: r.value as u64,
+                status: UtxoStatus {
+                    confirmed: block_height.is_some(),
+                    block_height,
+                },
+            }
+        })
+        .collect()
+}
+
 /// One entry per transaction, netting its refs.
 ///
 /// BlockCypher lists a ref per input the address funded (`tx_input_n` ≥ 0)
@@ -343,6 +392,95 @@ fn blockcypher_time(s: Option<&str>) -> Option<u64> {
     crate::api::time::parse_iso8601_timestamp(s?)
         .filter(|t| *t > 0.0)
         .map(|t| t as u64)
+}
+
+#[cfg(test)]
+mod unspent_tests {
+    use super::*;
+    use std::sync::{Arc, Mutex};
+    use wiremock::{Mock, MockServer, Request, ResponseTemplate, matchers::any};
+
+    /// A BlockCypher address holding three unspent outputs in each block
+    /// from `blocks` down to 1, and two in the mempool. It pages as the
+    /// documentation says: newest first, below `before`, at least `limit`
+    /// references (200 unless asked, 2,000 at most) and the rest of the
+    /// block at the bottom, with `hasMore` while any remain; the mempool's
+    /// on every page.
+    async fn address(blocks: i64, requests: Arc<Mutex<usize>>) -> MockServer {
+        let server = MockServer::start().await;
+        Mock::given(any())
+            .respond_with(move |request: &Request| {
+                *requests.lock().unwrap() += 1;
+                let query: std::collections::HashMap<String, String> =
+                    request.url.query_pairs().into_owned().collect();
+                assert_eq!(query["unspentOnly"], "true");
+                let limit: usize = query
+                    .get("limit")
+                    .map_or(200, |limit| limit.parse().unwrap())
+                    .min(2000);
+                let before: i64 = query
+                    .get("before")
+                    .map_or(blocks + 1, |before| before.parse().unwrap());
+                let mut txrefs = Vec::new();
+                let mut height = before - 1;
+                while height >= 1 && txrefs.len() < limit {
+                    for n in 0..3 {
+                        txrefs.push(serde_json::json!({"tx_hash": format!("{height:064x}"),
+                            "tx_output_n": n, "tx_input_n": -1, "value": 1000,
+                            "block_height": height, "spent": false}));
+                    }
+                    height -= 1;
+                }
+                let pending = |n: i64| {
+                    serde_json::json!({"tx_hash": format!("{:064x}", 1_000_000 + n),
+                    "tx_output_n": 0, "tx_input_n": -1, "value": 5, "block_height": -1})
+                };
+                ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                    "txrefs": txrefs,
+                    "unconfirmed_txrefs": [pending(1), pending(2)],
+                    "hasMore": height >= 1,
+                }))
+            })
+            .mount(&server)
+            .await;
+        server
+    }
+
+    /// An address's unspent outputs past one page are read to the end of
+    /// `hasMore`, each page below the block the last one reached, with the
+    /// mempool's outputs once.
+    #[tokio::test]
+    async fn every_page_of_an_addresss_unspent_outputs_is_read() {
+        let requests = Arc::new(Mutex::new(0));
+        let server = address(1_500, requests.clone()).await;
+        let outputs = BlockcypherClient::new(Arc::new(vec![server.uri()]))
+            .fetch_utxos("address")
+            .await
+            .unwrap();
+        assert_eq!(outputs.len(), 4_502);
+        let unique: std::collections::BTreeSet<_> = outputs
+            .iter()
+            .map(|output| (output.txid.clone(), output.vout))
+            .collect();
+        assert_eq!(unique.len(), 4_502);
+        assert_eq!(outputs.iter().filter(|o| !o.status.confirmed).count(), 2);
+        assert_eq!(*requests.lock().unwrap(), 3);
+    }
+
+    /// More unspent outputs than the pages one read takes are refused
+    /// rather than listed short.
+    #[tokio::test]
+    async fn unspent_outputs_past_the_page_bound_are_refused() {
+        let requests = Arc::new(Mutex::new(0));
+        let server = address(4_000, requests.clone()).await;
+        assert!(matches!(
+            BlockcypherClient::new(Arc::new(vec![server.uri()]))
+                .fetch_utxos("address")
+                .await,
+            Err(ApiError::Rejected(_))
+        ));
+        assert_eq!(*requests.lock().unwrap(), UNSPENT_PAGES);
+    }
 }
 
 #[cfg(test)]

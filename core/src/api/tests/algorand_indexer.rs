@@ -139,3 +139,19 @@ fn a_transaction_is_refused_without_its_network_or_amount() {
     assert!(history_entry(&unpriced, ADDRESS).is_err());
     assert!(history_entry(&json!({"tx-type": "pay"}), ADDRESS).is_err());
 }
+
+#[test]
+fn a_round_is_counted_only_from_an_available_settled_database() {
+    let health = json!({
+        "round": 68078087, "db-available": true, "is-migrating": false,
+        "message": "68078087", "version": "3.8.0",
+    });
+    assert_eq!(health_round(&health).unwrap(), 68_078_087);
+    for (field, value) in [("db-available", false), ("is-migrating", true)] {
+        let mut unsettled = health.clone();
+        unsettled[field] = json!(value);
+        assert!(health_round(&unsettled).is_err(), "{field}");
+        unsettled.as_object_mut().unwrap().remove(field);
+        assert!(health_round(&unsettled).is_err(), "{field}");
+    }
+}

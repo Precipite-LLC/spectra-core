@@ -268,6 +268,44 @@ fn an_ephemeral_address_is_checked_alone_when_its_time_comes() {
     }
 }
 
+/// A batch scans from the server's tree state only when its first block
+/// names that state's block as its parent: a tree state of another block
+/// would set the batch's note positions from a tree the blocks do not
+/// extend.
+#[test]
+fn a_batch_scans_from_the_tree_state_of_its_first_block_parent() {
+    // In the byte order blocks carry; a tree state writes it reversed.
+    let parent: [u8; 32] = std::array::from_fn(|index| index as u8);
+    let prior = crate::api::lightwalletd::TreeState {
+        network: "main".into(),
+        height: 99,
+        hash: hex::encode(parent.iter().rev().copied().collect::<Vec<u8>>()),
+        ..Default::default()
+    };
+    let child = CompactBlock {
+        height: 100,
+        hash: vec![6; 32],
+        prev_hash: parent.to_vec(),
+        ..Default::default()
+    };
+    let state = prior_state(&prior, std::slice::from_ref(&child)).unwrap();
+    assert_eq!(
+        (state.block_height(), state.block_hash()),
+        (BlockHeight::from_u32(99), BlockHash(parent))
+    );
+    let stranger = CompactBlock {
+        prev_hash: vec![7; 32],
+        ..child
+    };
+    let refusal = prior_state(&prior, &[stranger]).unwrap_err().to_string();
+    assert!(
+        refusal.contains(
+            "lightwalletd: block 100's parent is not the block of the tree state before it"
+        ),
+        "{refusal}"
+    );
+}
+
 /// With no lightwalletd server among the network's endpoints there is
 /// nothing to scan from: the sync is refused and the wallet stays unsynced.
 #[tokio::test]

@@ -14,8 +14,9 @@
 // decorated storage and checked against the hashers the metadata declares;
 // a sample stored value is encoded with the metadata's own type, and so are
 // the System.Events of a block holding the approval that completes a round.
-// That approval is also signed as an extrinsic of its own, with
-// `CheckMetadataHash` in mode 1 and @polkadot-api/merkleize-metadata's hash
+// That approval is also signed as an extrinsic of its own, mortal from a
+// block it names, with `CheckMetadataHash` in mode 1 and
+// @polkadot-api/merkleize-metadata's hash
 // of the same metadata (substrate-metadata-hashes.json, from
 // generate-substrate-metadata-hash-vectors.cjs, run first).
 const fs = require('node:fs');
@@ -38,7 +39,8 @@ const RECIPIENT = '0x' + 'dd'.repeat(32);
 const TIMEPOINT = { height: 123, index: 2 };
 const MAX_WEIGHT = { refTime: '1000000000', proofSize: '100000' };
 const DEPOSIT = '20000000000';
-// Block zero's hash, which the signed approval commits to.
+// Block zero's hash, which the signed approval commits to with its birth
+// block's.
 const RUNTIMES = [
   {
     name: 'polkadot-asset-hub', network: 'polkadot', metadata: 'core/tests/fixtures/asset-hub-polkadot-metadata.scale', value: '12345678900',
@@ -51,6 +53,9 @@ const RUNTIMES = [
 ];
 const HASHES = JSON.parse(fs.readFileSync('core/tests/fixtures/substrate-metadata-hashes.json', 'utf8'));
 const NONCE = 5;
+// The signed approval's era: its period, its birth block and a stand-in for
+// that block's hash.
+const BIRTH = { period: 512, number: 4000033, hash: '0x' + '6e'.repeat(32) };
 const FIXED_SIGNATURE = u8aConcat(new Uint8Array([1]), new Uint8Array(64).fill(0x42));
 
 const check = (condition, message) => { if (!condition) throw new Error(message); };
@@ -180,15 +185,18 @@ function runtime({ name, network, metadata: file, value, genesis }, signatories)
   const version = constant('System', 'Version');
   // P1's approval that completes the round, as the extrinsic it submits.
   const approval = call('Multisig', 'as_multi', 2, others(1), TIMEPOINT, inner, MAX_WEIGHT);
+  const era = registry.createType('ExtrinsicEra', { current: BIRTH.number, period: BIRTH.period });
+  check(era.asMortalEra.birth(BIRTH.number) === BIRTH.number, 'born at its block');
+  check(BIRTH.period <= constant('System', 'BlockHashCount').toNumber(), 'era within the block hashes kept');
   const payload = registry.createType('ExtrinsicPayload', {
     method: approval.toHex(),
-    era: '0x00',
+    era: era.toHex(),
     nonce: NONCE,
     tip: 0,
     specVersion: version.specVersion.toNumber(),
     transactionVersion: version.transactionVersion.toNumber(),
     genesisHash: genesis,
-    blockHash: genesis,
+    blockHash: BIRTH.hash,
     mode: 1,
     metadataHash: hashed.metadataHash,
     assetId: null,
@@ -261,6 +269,7 @@ function runtime({ name, network, metadata: file, value, genesis }, signatories)
       submitter: 1,
       nonce: NONCE,
       genesis_hash: genesis,
+      era: { period: BIRTH.period, birth: BIRTH.number, birth_hash: BIRTH.hash, encoded: era.toHex() },
       transaction_version: version.transactionVersion.toNumber(),
       metadata_hash: hashed.metadataHash,
       call: approval.toHex(),

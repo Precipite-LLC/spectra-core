@@ -39,9 +39,39 @@ const CHAIN_TIME_TOLERANCE_SECS: u64 = 60;
 /// round.
 const UNLANDED_MARGIN_ROUNDS: u64 = 20;
 
+/// The least time, in milliseconds, from one round's certificate to the
+/// next: go-algorand's period-0 filter timeout at its lowest, the 2.5
+/// seconds of `dynamicFilterTimeoutLowerBound` (since consensus v39 the
+/// dynamic timeout is held between it and `AgreementFilterTimeoutPeriod0`,
+/// 3 seconds since v38 and more before). A participant enters a round only
+/// on the previous round's certificate and soft-votes only when that timeout
+/// fires, so no round is certified sooner after the one before it.
+const MIN_ROUND_MILLIS: u64 = 2_500;
+
 /// This device's clock, in whole seconds since the Unix epoch.
 fn device_seconds() -> i64 {
     crate::wallet_db::now_secs()
+}
+
+/// The device time, in whole seconds, before which `prepared` cannot have
+/// expired, for a payment stored at `created_at`. Its first valid round was
+/// the node's last when it was built, dated within
+/// [`CHAIN_TIME_TOLERANCE_SECS`] of the device's clock just before
+/// `created_at`, and its last valid round comes no sooner than
+/// [`MIN_ROUND_MILLIS`] a round after that: 2,440 seconds after building for
+/// a window of 1,000 rounds. A server that states the window has passed
+/// before then is wrong, whatever else it states. The build's reads after
+/// the round's check put `created_at` a little later than the check, never
+/// earlier, so the time errs toward keeping a payment open.
+fn earliest_expiry(
+    created_at: f64,
+    prepared: &crate::send::algorand::PreparedAlgorandPayment,
+) -> i64 {
+    let window = prepared.last_valid.saturating_sub(prepared.first_valid);
+    let least = window.saturating_mul(MIN_ROUND_MILLIS) / 1_000;
+    (created_at as i64)
+        .saturating_sub(CHAIN_TIME_TOLERANCE_SECS as i64)
+        .saturating_add(i64::try_from(least).unwrap_or(i64::MAX))
 }
 
 /// Refuse a round whose block's `timestamp` is more than
@@ -330,14 +360,16 @@ impl WalletService {
     }
 
     /// Whether a signed payment that a status read did not find landed: once
-    /// a verified node is at or past its last valid round, an indexer that
-    /// has read [`UNLANDED_MARGIN_ROUNDS`] rounds past it, asked next, has it
-    /// or proves it was never committed. A node alone cannot: it looks
-    /// through only its last 1,000 rounds, which no longer reach back to the
-    /// first valid round of a 1,000-round window that has passed, and reads
-    /// a block it lacks as one without the transaction. Open while the node
-    /// is short of the last valid round, or while no indexer has read that
-    /// far.
+    /// this device's clock is past [`earliest_expiry`] and a verified node is
+    /// at or past its last valid round, an indexer that has read
+    /// [`UNLANDED_MARGIN_ROUNDS`] rounds past it, asked next, has it or
+    /// proves it was never committed. A node alone cannot: it looks through
+    /// only its last 1,000 rounds, which no longer reach back to the first
+    /// valid round of a 1,000-round window that has passed, and reads a
+    /// block it lacks as one without the transaction. Open while the clock
+    /// is short of that time, the node short of the last valid round, or no
+    /// indexer has read that far: a node and an indexer that both misstate
+    /// the chain cannot close a payment before the clock allows it.
     pub(in crate::service) async fn algorand_unlanded(
         &self,
         chain: Chain,
@@ -354,6 +386,9 @@ impl WalletService {
         else {
             return Ok(UnlandedSend::Open);
         };
+        if device_seconds() < earliest_expiry(stored.view.created_at, prepared) {
+            return Ok(UnlandedSend::Open);
+        }
         if !self.algorand_signature_expired(chain, stored).await? {
             return Ok(UnlandedSend::Open);
         }

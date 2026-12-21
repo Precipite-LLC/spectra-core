@@ -15,6 +15,9 @@ use crate::store::wallet_domain::{TransactionKind, TransactionStatus};
 pub enum TransactionFailure {
     /// The chain confirmed that execution failed.
     ExecutionFailed,
+    /// The transaction's validity window passed, and a read made after it
+    /// found that the network never included it.
+    Expired,
     /// A broadcast began and its outcome was not recorded.
     SubmissionOutcomeUnknown,
     /// A rebroadcast began and its outcome was not recorded.
@@ -35,6 +38,9 @@ impl TransactionFailure {
     pub fn english(&self) -> String {
         match self {
             Self::ExecutionFailed => "The transaction failed during on-chain execution.".into(),
+            Self::Expired => {
+                "The transaction's validity window passed without the network including it; nothing was sent.".into()
+            }
             Self::SubmissionOutcomeUnknown => {
                 "Submission outcome unknown; check network status before sending again.".into()
             }

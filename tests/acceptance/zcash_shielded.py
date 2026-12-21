@@ -21,8 +21,9 @@ transaction leaves there is shielded back once it has expired and the
 wallet's check of that address has come due.
 Spending the Sapling note needs the published Sapling parameters, which only
 download.z.cash serves: that is the one request beyond loopback, and it is
-refused. A restore height past the server's tip scans nothing. What a
-payment or a sync refuses before any network is read is tested in core."""
+refused. A restore height past the server's tip scans nothing; a created
+wallet's estimate past it starts the account 100 blocks below the tip. What
+a payment or a sync refuses before any network is read is tested in core."""
 
 import base64
 import sqlite3
@@ -392,13 +393,26 @@ class Shielded:
         self.wallet(self.spectra, restore_height=START + 10_000)
         self.refuses(self.spectra, 'past the chain', 'wallet', 'zcash-sync', 'Shielded')
 
+    def a_created_wallet_starts_below_the_servers_tip(self):
+        # More than the margin of chain above START, the fixture's first block.
+        self.chain.control('mine', 101)
+        self.spectra.run('wallet', 'new', '--chain', 'zcash', '--name', 'Shielded')
+        self.serve(self.spectra)
+        wallet = self.spectra.run('wallet', 'show', 'Shielded')['wallet']
+        status = self.sync(self.spectra)
+        # Estimated from today's clock, the height is past a chain that
+        # stops near START, as one estimated by a clock running ahead is.
+        assert wallet['restoreHeight'] > status['chainTipHeight'], (wallet, status)
+        assert status['ready'] and status['restoreHeight'] == status['chainTipHeight'] - 100, status
+
 
 if __name__ == '__main__':
     with scratch('zcash') as directory, Fixture(directory) as chain:
         # Each scenario reads the chain the ones before it left.
         for scenario in (Shielded.shielded_funds_move_and_are_recovered,
                          Shielded.a_tex_address_is_paid_through_a_one_time_address,
-                         Shielded.a_restore_height_past_the_servers_tip_scans_nothing):
+                         Shielded.a_restore_height_past_the_servers_tip_scans_nothing,
+                         Shielded.a_created_wallet_starts_below_the_servers_tip):
             with scratch('zcash-data') as data:
                 case = Shielded(chain, data)
                 scenario(case)

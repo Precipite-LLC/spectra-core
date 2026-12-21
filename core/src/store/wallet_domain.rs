@@ -565,6 +565,14 @@ pub struct WalletState {
     /// scan for shielded funds starts. `None` on every other chain, which
     /// reads balances from a provider instead of scanning.
     pub restore_height: Option<u64>,
+    /// `restore_height` is core's estimate for a wallet created here, from
+    /// the clock when it was created, rather than a height given at import
+    /// or a phrase's birthday. A Zcash wallet's first shielded sync holds
+    /// such an estimate below the tip it reads; any other height past the
+    /// tip is refused.
+    #[uniffi(default = false)]
+    #[serde(default)]
+    pub restore_height_estimated: bool,
     /// The deployment ids of the holdings the user hid, sorted: left out of
     /// the wallet's total and the portfolio, listed apart, still sendable.
     pub hidden_holdings: Vec<String>,
@@ -654,6 +662,7 @@ impl WalletState {
             derivation_flags: Default::default(),
             holdings: Vec::new(),
             restore_height: None,
+            restore_height_estimated: false,
             hidden_holdings: Vec::new(),
             icp_principal: None,
             near_account_key: None,
@@ -807,6 +816,7 @@ impl WalletState {
             holdings: Vec::new(),
             address: None,
             restore_height: None,
+            restore_height_estimated: false,
             hidden_holdings: Vec::new(),
             icp_principal: None,
             near_account_key: None,

@@ -7,8 +7,9 @@
 //! database of its own (`wallet_db::zcash`), filled from a lightwalletd
 //! server in bounded batches: each call advances the scan, never loses what
 //! a previous one stored, and can be cancelled between calls. The first
-//! batch needs the seed — the account is created from it, from the wallet's
-//! restore height — and none after it does; spending needs it again.
+//! batch needs the seed — the account is created from it, at the wallet's
+//! restore height, a created wallet's held below the tip — and none after
+//! it does; spending needs it again.
 
 use super::*;
 use crate::api::endpoint::EndpointApi;
@@ -50,7 +51,8 @@ pub struct ZcashShieldedStatus {
     pub wallet_id: String,
     /// The shielded account exists: a first sync, with the seed, made it.
     pub ready: bool,
-    /// The height the scan starts at: the wallet's restore height.
+    /// The height the scan starts at: the birthday the shielded account was
+    /// created at, and the wallet's restore height before it exists.
     pub restore_height: u64,
     /// Every block through this height is scanned.
     pub scanned_height: u64,
@@ -481,13 +483,51 @@ fn record_ephemeral_check(
     Ok(())
 }
 
-/// The status a database answers, offline.
+/// The height the database's account was created at, its first block
+/// scanned; `None` before its first sync made it.
+fn account_birthday(db: &ZcashDb) -> Result<Option<u64>, SpectraBridgeError> {
+    let Some(account) = db.get_account_ids().map_err(internal)?.into_iter().next() else {
+        return Ok(None);
+    };
+    Ok(Some(u64::from(
+        db.get_account_birthday(account).map_err(internal)?,
+    )))
+}
+
+/// The height a sync batch scans `wallet`'s account from, at `tip`: the
+/// birthday its account was created at (`stored`), or for an account still
+/// to be created, the wallet's restore height as `zcash_account_birthday`
+/// holds it to the tip — Sapling's activation where it has none. A tip
+/// below it is refused.
+fn batch_birthday(
+    wallet: &WalletState,
+    stored: Option<u64>,
+    tip: u32,
+) -> Result<u64, SpectraBridgeError> {
+    use crate::catalog::restore_heights::{default_restore_height, zcash_account_birthday};
+    let chain = wallet.chain_id;
+    let (height, estimated) = match stored {
+        Some(birthday) => (birthday, false),
+        None => (
+            wallet
+                .restore_height
+                .unwrap_or_else(|| default_restore_height(chain)),
+            wallet.restore_height_estimated,
+        ),
+    };
+    zcash_account_birthday(chain, height, estimated, u64::from(tip))
+}
+
+/// The status a database answers, offline: from the wallet's
+/// `restore_height` until its account exists, and from the birthday the
+/// account was created at after.
 fn status_of(
     db: &ZcashDb,
     network: &Network,
     wallet_id: &str,
     restore_height: u64,
 ) -> Result<ZcashShieldedStatus, SpectraBridgeError> {
+    let restore_height = account_birthday(db)?.unwrap_or(restore_height);
     let mut status = ZcashShieldedStatus {
         wallet_id: wallet_id.to_string(),
         ready: false,
@@ -765,9 +805,6 @@ impl WalletService {
     ) -> Result<ZcashShieldedStatus, SpectraBridgeError> {
         let (wallet, network, path) = self.zcash_shielded_wallet(wallet_id).await?;
         let chain = wallet.chain_id;
-        let restore_height = wallet
-            .restore_height
-            .unwrap_or_else(|| crate::catalog::restore_heights::default_restore_height(chain));
         let endpoints = self
             .api_endpoints(
                 chain,
@@ -787,27 +824,15 @@ impl WalletService {
         let client = LightwalletdClient::new(Arc::new(endpoints));
         let mut session = client.session_on(chain).await?;
         let tip = session.tip;
-        if u64::from(tip) < restore_height {
-            return Err(SpectraBridgeError::invalid(
-                "That restore height is past the chain's current height.",
-            ));
-        }
         let db_path = path.clone();
-        let exists = tokio::task::spawn_blocking(move || {
-            let db = open_zcash_db(&db_path, network)?;
-            Ok::<_, SpectraBridgeError>(!db.get_account_ids().map_err(internal)?.is_empty())
+        let stored = tokio::task::spawn_blocking(move || {
+            account_birthday(&open_zcash_db(&db_path, network)?)
         })
         .await??;
-        if !exists {
-            self.create_zcash_account(
-                &wallet,
-                password,
-                network,
-                &path,
-                &mut session,
-                restore_height,
-            )
-            .await?;
+        let birthday = batch_birthday(&wallet, stored, tip)?;
+        if stored.is_none() {
+            self.create_zcash_account(&wallet, password, network, &path, &mut session, birthday)
+                .await?;
         }
 
         // The tip, and the completed subtrees of each note commitment tree:
@@ -1092,7 +1117,7 @@ impl WalletService {
         let wallet_id = wallet_id.to_string();
         let status = tokio::task::spawn_blocking(move || {
             let db = open_zcash_db(&path, network)?;
-            status_of(&db, &network, &wallet_id, restore_height)
+            status_of(&db, &network, &wallet_id, birthday)
         })
         .await??;
         // A batch either moves the scan on or finishes it: callers repeat
@@ -1106,8 +1131,9 @@ impl WalletService {
         Ok(status)
     }
 
-    /// Create the wallet's shielded account as of its restore height: from
-    /// its seed, or view-only from the viewing key it is watched by.
+    /// Create the wallet's shielded account as of `birthday`
+    /// (`batch_birthday`): from its seed, or view-only from the viewing key
+    /// it is watched by.
     async fn create_zcash_account(
         &self,
         wallet: &WalletState,
@@ -1115,7 +1141,7 @@ impl WalletService {
         network: Network,
         path: &std::path::Path,
         session: &mut LightwalletdSession,
-        restore_height: u64,
+        birthday: u64,
     ) -> Result<(), SpectraBridgeError> {
         enum Source {
             Seed(Zeroizing<Vec<u8>>, zip32::AccountId),
@@ -1137,7 +1163,7 @@ impl WalletService {
                 ))
             }
         };
-        let height = u32::try_from(restore_height)
+        let height = u32::try_from(birthday)
             .map_err(|_| SpectraBridgeError::invalid("Invalid restore height"))?;
         let tree = session.tree_state(height.saturating_sub(1)).await?;
         let path = path.to_path_buf();

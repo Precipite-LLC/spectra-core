@@ -2,6 +2,34 @@
 
 What each read of the code for fund safety covered, found correct and found wrong, newest first. The per-area table is in [README.md](README.md); the rows as data are in [findings.json](findings.json).
 
+## Expiry reasons, a new wallet's birthday and batch answers, 2026-12-20
+
+Checked: 2026-12-20: the changes below were read against go-algorand's and
+librustzcash's sources; `make lint`, `make test` and `make test-cli` then
+ran.
+
+**Found correct.**
+
+- go-algorand's period-0 filter timeout is never under 2.5 seconds
+  (`dynamicFilterTimeoutLowerBound`, with `AgreementFilterTimeoutPeriod0`
+  at 3 seconds or more on every mainline version), a participant enters a
+  round on the previous round's certificate and soft-votes only when that
+  timeout fires, so 1,000 rounds take at least 2,500 seconds.
+- librustzcash takes a new wallet's birthday from the tree state 100 blocks
+  below the tip, and asks for transparent outputs from the account's
+  birthday where no address use is recorded (`utxo_query_height`).
+- An EVM batch's callers pair answers with calls by position, which
+  `call_batch_each` now gives them: exactly one answer per call, in request
+  order. The plain-coin lists a fee, a fee bump and a dApp draw on are
+  allowlists, so a list read in part leaves coins out and spends no
+  inscription.
+
+**Findings.** Four rows changed state or text (PRIV-8, ALH-F8, CORE-39,
+CORE-29), and two are new: PRIV-11 and BTC-11.
+
+**Not covered.** Whether UniSat's inscription read lists every inscription
+an output holds; a chain that stalls past an Algorand payment's window.
+
 ## Transaction ids, validity windows and complete reads, 2026-12-20
 
 Checked: 2026-12-20: the changes below were read against each network's
@@ -395,7 +423,7 @@ dependencies in `Cargo.lock`.
 | CORE-26 | Secret-bearing values are not wiped: `bip39` is built without `zeroize`, the import, funds-finder, copy and send request records derive `Debug` and `Clone` over a plain `String` phrase, key or password, and a decrypted seed is returned as a plain `String`. (`core/Cargo.toml`; `core/src/derivation/import.rs`; `core/src/derivation/funds_finder.rs`; `core/src/service/wallet_copy.rs`; `core/src/service/wallet_keys.rs`; `core/src/send/mod.rs`) | Open: "Clear secrets from memory" |
 | CORE-27 | The diagnostics sanitizer redacts extended private keys, runs of exactly 64 hex digits and twelve or more English BIP-39 words, and misses WIF, 128-digit keys, other languages' and Monero's words, Stellar seeds and Solana keypairs; no secret was found reaching diagnostics. (`core/src/diagnostics/sanitizer.rs`) | Open: "Redact more key forms in diagnostics" |
 | CORE-28 | The module comment says every SOCKS5 connection gets its own Tor circuit, while connections are made on one shared client with no isolation set, so balance reads for different wallets can share a circuit. (`core/src/api/tor.rs`) | Open: "Hold requests to the stored Tor setting before the store opens" |
-| CORE-29 | Transport gaps: a blocked HTTP client that fails to build falls back to a direct one under a comment that says it fails closed, no redirect policy is set, and an EVM batch response's ids are not matched to the requests; a user's endpoint may be `http://` on any host ("Refuse plain HTTP to a remote host"), an ENS answer is one endpoint's ("Read what decides a send from more than one endpoint"), and CoinGecko is sent the list of coins held ("Say what leaves the device for prices"). (`core/src/api/http.rs`; `core/src/api/evm_json_rpc.rs`; `core/src/service/endpoint_directory.rs`; `core/src/api/grpc.rs`; `core/src/api/price.rs`) | Open: "Close the HTTP client's gaps" |
+| CORE-29 | Transport gaps: a blocked HTTP client that fails to build falls back to a direct one under a comment that says it fails closed and no redirect policy is set; a user's endpoint may be `http://` on any host ("Refuse plain HTTP to a remote host"), an ENS answer is one endpoint's ("Read what decides a send from more than one endpoint"), and CoinGecko is sent the list of coins held ("Say what leaves the device for prices"). (`core/src/api/http.rs`; `core/src/api/evm_json_rpc.rs`; `core/src/service/endpoint_directory.rs`; `core/src/api/grpc.rs`; `core/src/api/price.rs`) | Open: "Close the HTTP client's gaps" |
 | CORE-30 | The wallet database runs in WAL mode with `synchronous = NORMAL`, so a committed record of a signed send about to be broadcast can roll back after a power loss when its bytes have already left. (`core/src/wallet_db/connection.rs`) | Open: "Make the signed stage durable before broadcast" |
 | CORE-31 | Scanned codes are read more loosely than their standards: BIP-21's `req-` parameters are not recognized, an address is taken from any scheme's or URL's path, `web+stellar:` reads `destination` whatever the operation, a repeated parameter's first value wins, and TON's `exp` and SEP-7's `network_passphrase` are ignored, so a code can fill in a payment its author did not ask for. (`core/src/send/scanned_payment.rs`; `docs/CHAIN-SUPPORT.md`) | Open: "Read scanned codes as their standards state" |
 | CORE-32 | `Cargo.lock` holds further versions with advisories (`h2`, `tokio`, `url`, `libsqlite3-sys`, `anyhow`, `event-listener`, `memmap2`, `rustix`, `crypto-bigint`) and three yanked ones (`spin` 0.9.8, `sha2` 0.11.2, `pin-project-lite` 0.2.17); whether core reaches the affected code was not analysed. (`Cargo.lock`) | Open: "Dependencies with advisories" |
@@ -417,7 +445,7 @@ dependencies in `Cargo.lock`.
 | CORE-TD11 | The lock file holds several generations of `rand`, `getrandom`, `secp256k1` and `sha2`. (`Cargo.lock`) | Open: "The send pipeline" |
 | CORE-TD12 | `is_lower_hex` accepted upper-case digits under a name that told its callers otherwise. (`core/src/validation/address.rs` `is_hex`) | Fixed |
 | CORE-38 | VeChainThor's BlockRef is the node's best block and a Zcash transaction's consensus branch follows the server's height, neither held to anything local, so a server stating a future block has a transaction signed that is refused now and valid later. (`core/src/send/vechain.rs`, `core/src/service/zcash_shielded.rs`). | Open: "Hold a server-stated "not before" outside Hedera and Algorand" |
-| CORE-39 | An Algorand or Hedera send closed for its expiry, and every other expired send, has no failure reason of its own: `TransactionFailure` has no variant for an expiry, and an expired XRP Ledger or Substrate send stays pending. (`core/src/service/pending_status.rs`, `core/src/store/persistence_models.rs`). | Open: "Close a send that expired without landing, outside Hedera and Algorand" |
+| CORE-39 | An Algorand or Hedera send closed for its expiry, and every other expired send, has no failure reason of its own: `TransactionFailure` has no variant for an expiry, and an expired XRP Ledger or Substrate send stays pending. (`core/src/service/pending_status.rs`, `core/src/store/persistence_models.rs`). `TransactionFailure::Expired` now names an Algorand or Hedera expiry. | Fixed in part; open: "Close a send that expired without landing, outside Hedera and Algorand" |
 
 **Not covered.**
 
@@ -933,6 +961,7 @@ and Babylon staking (`core/src/staking/babylon/`,
 | BTC-TD10 | `Network::Bitcoin` is written into Babylon's code in place of the chain's network (`core/src/staking/babylon/mod.rs`, `core/src/service/staking_babylon.rs`). | Open: "Bitcoin scripts, addresses and fees" |
 | BTC-9 | A quoted maximum was priced without the change output every built spend is priced with, so on Bitcoin, Decred, Kaspa, Qtum and Fractal Bitcoin a send of the maximum was refused as insufficient; the quote is now priced as the build (`core/src/service/send_stage/utxo.rs`). | Fixed |
 | BTC-10 | A rune send read the address's inscribed outputs without the list's completeness flag, so past the indexer's 500 an output holding both a rune and an inscription could be spent as a rune input; an address whose inscriptions are listed in part is now refused. (`core/src/service/send_stage/runes.rs`). | Fixed |
+| BTC-11 | A rune send checks that its rune coins carry no inscription once, at build, from the Ordinals indexer, and not again at signing, so an inscription the indexer lists late would go with the rune. (`core/src/service/send_stage/runes.rs`). | Open: "Guard the plain-coin list against a lagging Ordinals indexer" |
 
 **Not covered.**
 
@@ -1195,7 +1224,7 @@ derivation (`core/src/derivation/monero.rs`, `monero_words.rs`,
 | PRIV-5 | Only the first recipient passed the network's address rule, so a featured address, which `docs/CHAIN-SUPPORT.md` says is refused, was accepted as a further recipient; every recipient now passes the rule before a stage builds (`core/src/service/send_stage/mod.rs`). | Fixed |
 | PRIV-6 | A transaction lightwalletd returns is stored without checking that it hashes to the id asked for, at the height the server states, so a dishonest server can have a fabricated transaction stored as mined (`core/src/service/zcash_shielded.rs`); the module comment in `core/src/api/lightwalletd.rs` also says a connection checks the server's network, which runs only when an endpoint is admitted. | Fixed |
 | PRIV-7 | A `monero:` code's `tx_payment_id` was dropped without a word, so a deposit to a service that still attributes by payment id arrived unattributed; such a code is now refused (`core/src/send/scanned_payment.rs`). | Fixed |
-| PRIV-8 | A created Zcash wallet's birthday is extrapolated from a reference block, and one past the chain's tip is refused, not clamped, so with a clock more than a week ahead or a slow chain the shielded account cannot be created until the chain passes that height (`core/src/catalog/restore_heights.rs`, `core/src/service/zcash_shielded.rs`). | Open: "Clamp a new Zcash wallet's birthday to the tip" |
+| PRIV-8 | A created Zcash wallet's birthday is extrapolated from a reference block, and one past the chain's tip is refused, not clamped, so with a clock more than a week ahead or a slow chain the shielded account cannot be created until the chain passes that height (`core/src/catalog/restore_heights.rs`, `core/src/service/zcash_shielded.rs`). A created wallet's estimate is now held to 100 blocks below the tip its first sync reads. | Fixed |
 | PRIV-TD1, PRIV-TD3, PRIV-TD4, PRIV-TD7 | Monero code that repeats or hand-parses: largest-first selection in `core/src/service/monero_wallet.rs` and `core/src/send/monero_local.rs`; `transaction_keys` parsing `SignableTransaction` bytes by hand; `PrivatePlan` repeating prepared fields to compare them; base58 tables written twice and `is_mainnet: bool` in `core/src/derivation/monero.rs`. | Open: "Monero and Zcash" |
 | PRIV-TD2 | Two models of an input in use: the scan cache's `pool_spent` and the key images of stored signed sends (`core/src/send/monero_local.rs`, `core/src/service/monero_wallet.rs`), the root of PRIV-4. | Open: "Release what a signed send that will not be sent reserves" |
 | PRIV-TD5, PRIV-TD6 | The Zcash database is opened again, with its migration check, in each of about ten closures per sync batch, and history is read with raw SQL over zcash_client_sqlite's views with a hard-coded `EPHEMERAL_KEY_SCOPE` (`core/src/service/zcash_shielded.rs`). | Open: "Monero and Zcash" |
@@ -1204,6 +1233,7 @@ derivation (`core/src/derivation/monero.rs`, `monero_words.rs`,
 | PRIV-TD10 | Address validation of further recipients was left to each network's builder; the shared stage now validates every recipient (`core/src/service/send_stage/mod.rs`). | Fixed |
 | PRIV-9 | A lightwalletd tree state for another height moved an account's birthday or panicked the scanner, a block without its 32-byte hashes panicked librustzcash, and a range that was not one chain was scanned as a reorganization; each is now refused, with a batch whose first block is not the child of its tree state's block. (`core/src/api/lightwalletd.rs`, `core/src/service/zcash_shielded.rs`). | Fixed |
 | PRIV-10 | Signing compared the server's consensus branch with the build's for the block after the tip, while lightwalletd reports the tip block's, so signing was refused at the last block before an upgrade; the comparison is now at the tip. (`core/src/service/zcash_shielded.rs`). | Fixed |
+| PRIV-11 | A Zcash account's transparent outputs are asked for from its birthday, so one paid to a created wallet's transparent address before a first sync that came more than 100 blocks later, with a clock that was ahead, is never offered for shielding; the indexer still shows and spends it. (`core/src/service/zcash_shielded.rs`). | Open: "Find a created Zcash wallet's transparent outputs below its account birthday" |
 
 **Not covered.**
 
@@ -2208,7 +2238,7 @@ key import in `core/src/service/wallet_import.rs`.
 | ALH-TD3 | An accepted Algorand or Hedera transfer that never commits stays pending, since expiry is read only on a rebroadcast (`core/src/service/pending_status.rs`). | Fixed |
 | ALH-TD4 | The Algorand recipient minimum is the node's `min-balance` alone, with no floor from `registry::ALGORAND_MIN_BALANCE` (`require_receiver_minimum` in `core/src/service/send_stage/algorand.rs`). | Not a defect: `docs/CHAIN-SUPPORT.md` states the minimum as the node's figure |
 | ALH-TD5 | One Algorand history transaction without `genesis-hash` fails its whole page (`core/src/api/algorand_indexer.rs`), and `validate_algorand_address` does not trim as `decode_address` does (`core/src/validation/address.rs`). | Open: "Account networks" |
-| ALH-F8 | An Algorand payment is closed as failed once one node states a round at its last valid round and one indexer, 20 rounds past it, has no record of it, with no bound from the device's clock, so the two together can close a payment that can still land. (`core/src/service/send_stage/algorand.rs`, `core/src/service/pending_status.rs`). | Open: "Do not close a send's status on one endpoint's word" |
+| ALH-F8 | An Algorand payment is closed as failed once one node states a round at its last valid round and one indexer, 20 rounds past it, has no record of it, with no bound from the device's clock, so the two together can close a payment that can still land. (`core/src/service/send_stage/algorand.rs`, `core/src/service/pending_status.rs`). The closure now waits for the device's clock to pass the earliest the window can end, 2.5 seconds a round; past it a stalled chain leaves the two servers' word deciding. | Fixed in part; open: "Do not close a send's status on one endpoint's word" |
 
 **Not covered.**
 

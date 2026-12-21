@@ -570,10 +570,102 @@ async fn a_round_away_from_the_clock_does_not_date_a_payment() {
     wallet.sign(&built).await.unwrap();
 }
 
-/// An accepted payment that was never committed closes as failed, with no
-/// reason a node gave, once a node is at its last valid round and an
-/// indexer that has read 20 rounds past it has no such transaction. Not
-/// before either, and not when that indexer has it.
+/// Store `id`'s artifact as if it had been built `seconds` earlier than it
+/// says.
+async fn backdate(service: &crate::service::WalletService, id: &str, seconds: f64) {
+    let mut stored = service.load_send_artifact(id.into()).await.unwrap();
+    stored.view.created_at -= seconds;
+    stored.view.review_digest = stored.digest().unwrap();
+    stored.view.revision += 1;
+    service.save_send_artifact(&stored, &[]).await.unwrap();
+}
+
+/// How long after building, in seconds, a payment's 1,000-round window can
+/// first have passed: 1,000 rounds of 2.5 seconds after a first valid round
+/// dated at most a minute before the device's clock.
+const WINDOW_SECS: f64 = 2_500.0 - 60.0;
+
+/// The least time a window takes is counted from the rounds actually
+/// signed, a round of 2.5 seconds each, in whole seconds no later than it.
+#[test]
+fn a_window_lasts_at_least_its_rounds() {
+    let (_, sender) = mnemonic(2);
+    let payment = |first_valid: u64, last_valid: u64| {
+        crate::send::algorand::prepare_payment(
+            Chain::Algorand,
+            AlgorandPaymentTerms {
+                sender: &sender,
+                receiver: &sender,
+                amount: 1,
+                fee: 1_000,
+                first_valid,
+                last_valid,
+            },
+        )
+        .unwrap()
+    };
+    let built = 1_000_000.0;
+    assert_eq!(earliest_expiry(built, &payment(10, 1_010)), 1_002_440);
+    assert_eq!(earliest_expiry(built, &payment(10, 13)), 999_947);
+    assert_eq!(earliest_expiry(built, &payment(10, 10)), 999_940);
+}
+
+/// A node and an indexer that state a payment's window has passed, the
+/// indexer with no such transaction, do not close it while the device's
+/// clock says the window cannot yet have passed; once it can, they do.
+#[tokio::test]
+async fn servers_cannot_close_a_payment_before_its_window_can_have_passed() {
+    use crate::store::persistence_models::TransactionFailure;
+    use crate::store::wallet_domain::TransactionStatus as Status;
+    let (phrase, address) = mnemonic(2);
+    let (_, recipient) = mnemonic(3);
+    let ledger = Ledger::new(&address);
+    let server = node(ledger.clone()).await;
+    let wallet = Wallet::import(Chain::Algorand, &server.uri(), Secret::Phrase(&phrase)).await;
+    wallet.add_endpoint("algod", &server.uri()).await;
+    wallet.add_endpoint("algorand-indexer", &server.uri()).await;
+    let service = &wallet.service;
+    let built = wallet.build(wallet.request(&recipient, "1")).await.unwrap();
+    let signed = wallet.sign(&built).await.unwrap();
+    wallet.broadcast(&signed).await.unwrap();
+    let poll = || async {
+        for tracker in service.status_trackers.write().await.values_mut() {
+            tracker.next_check_at_unix = 0.0;
+        }
+        service
+            .poll_pending_transactions(Chain::Algorand)
+            .await
+            .unwrap()
+    };
+    let last_valid = 67_257_603 + 1_000;
+    ledger.round.store(last_valid, Ordering::SeqCst);
+    ledger
+        .indexer_round
+        .store(last_valid + 1_000, Ordering::SeqCst);
+
+    // Just built, and built half a minute short of the window: open.
+    assert!(poll().await.is_empty());
+    backdate(service, &built.id, WINDOW_SECS - 30.0).await;
+    assert!(poll().await.is_empty());
+    let record = service
+        .transaction(built.id.clone())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(record.status, Status::Pending);
+
+    // Built the whole window ago: closed, as expired.
+    backdate(service, &built.id, 30.0).await;
+    assert_eq!(poll().await.len(), 1);
+    let closed = service.transaction(built.id).await.unwrap().unwrap();
+    assert_eq!(closed.status, Status::Failed);
+    assert_eq!(closed.failure_reason, Some(TransactionFailure::Expired));
+}
+
+/// An accepted payment that was never committed closes as failed for its
+/// expiry, once the device's clock allows it, a node is at its last valid
+/// round and an indexer that has read 20 rounds past it has no such
+/// transaction. Not before either, and not when that indexer has it.
 #[tokio::test]
 async fn an_expired_payment_that_never_landed_closes_as_failed() {
     use crate::store::wallet_domain::TransactionStatus as Status;
@@ -593,6 +685,7 @@ async fn an_expired_payment_that_never_landed_closes_as_failed() {
             .unwrap();
         let signed = wallet.sign(&built).await.unwrap();
         wallet.broadcast(&signed).await.unwrap();
+        backdate(service, &built.id, WINDOW_SECS).await;
         ids.push(built.id);
     }
     let record = |id: &str| {
@@ -634,6 +727,9 @@ async fn an_expired_payment_that_never_landed_closes_as_failed() {
     assert_eq!(poll().await.len(), 2);
     let closed = record(&ids[0]).await;
     assert_eq!(closed.status, Status::Failed);
-    assert_eq!(closed.failure_reason, None);
+    assert_eq!(
+        closed.failure_reason,
+        Some(crate::store::persistence_models::TransactionFailure::Expired)
+    );
     assert_eq!(record(&ids[1]).await.status, Status::Confirmed);
 }

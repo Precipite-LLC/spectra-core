@@ -1664,6 +1664,126 @@ mod batch_limit_tests {
 }
 
 #[cfg(test)]
+mod batch_answer_tests {
+    use super::*;
+    use std::sync::{Arc, Mutex};
+    use wiremock::{Mock, MockServer, Request, ResponseTemplate};
+
+    /// A node that answers each batch with `answer(calls)`, and a client of
+    /// it alone.
+    async fn node(
+        answer: impl Fn(&[Value]) -> Value + Send + Sync + 'static,
+    ) -> (MockServer, EvmClient) {
+        let server = MockServer::start().await;
+        Mock::given(wiremock::matchers::method("POST"))
+            .respond_with(move |request: &Request| {
+                let calls: Vec<Value> = serde_json::from_slice(&request.body).unwrap();
+                ResponseTemplate::new(200).set_body_json(answer(&calls))
+            })
+            .mount(&server)
+            .await;
+        let client = EvmClient::new(Arc::new(vec![server.uri()]), 1);
+        (server, client)
+    }
+
+    /// Three calls, the nth asking about `n`.
+    fn calls() -> Vec<(&'static str, Value)> {
+        (1..=3).map(|n| ("eth_call", json!([n]))).collect()
+    }
+
+    /// JSON-RPC 2.0 lets a node answer a batch in any order: each answer is
+    /// its call's by id, and an error object is that call's alone.
+    #[tokio::test]
+    async fn answers_in_any_order_are_paired_with_their_calls_by_id() {
+        let (_server, client) = node(|calls| {
+            calls
+                .iter()
+                .rev()
+                .map(|call| match call["params"][0].as_u64() {
+                    Some(2) => json!({"jsonrpc": "2.0", "id": call["id"],
+                        "error": {"code": 3, "message": "execution reverted"}}),
+                    _ => json!({"jsonrpc": "2.0", "id": call["id"], "result": call["params"][0]}),
+                })
+                .collect()
+        })
+        .await;
+        let answers = client.call_batch_each(calls()).await.unwrap();
+        assert_eq!(answers.len(), 3);
+        assert_eq!(answers[0].as_ref().unwrap(), &json!(1));
+        assert!(
+            matches!(&answers[1], Err(ApiError::Rejected(error)) if error.contains("execution reverted")),
+            "{answers:?}"
+        );
+        assert_eq!(answers[2].as_ref().unwrap(), &json!(3));
+    }
+
+    /// A batch whose answers are not one for each call, by the ids asked,
+    /// is refused whole: a repeated, missing or foreign id would hand one
+    /// call another's answer, and an id that is not one of the numbers
+    /// asked (a string, null, none) names no call.
+    #[tokio::test]
+    async fn answers_that_are_not_one_for_each_call_are_refused() {
+        let ids: Arc<Mutex<Vec<Option<Value>>>> = Arc::default();
+        let (_server, client) = node({
+            let ids = ids.clone();
+            move |_| {
+                ids.lock()
+                    .unwrap()
+                    .iter()
+                    .map(|id| {
+                        let mut answer = json!({"jsonrpc": "2.0", "result": "0x01"});
+                        if let Some(id) = id {
+                            answer["id"] = id.clone();
+                        }
+                        answer
+                    })
+                    .collect()
+            }
+        })
+        .await;
+        let mismatch = "batch: answers do not match the requests";
+        for (case, answered, refusal) in [
+            ("repeated", vec![json!(1), json!(1), json!(3)], mismatch),
+            (
+                "missing, one past in its place",
+                vec![json!(1), json!(3), json!(4)],
+                mismatch,
+            ),
+            ("zero", vec![json!(0), json!(1), json!(2)], mismatch),
+            ("a string", vec![json!(1), json!(2), json!("3")], mismatch),
+            ("null", vec![json!(1), json!(2), Value::Null], mismatch),
+            (
+                "short",
+                vec![json!(1), json!(2)],
+                "batch: expected 3 responses, got 2",
+            ),
+            (
+                "long",
+                vec![json!(1), json!(2), json!(3), json!(4)],
+                "batch: expected 3 responses, got 4",
+            ),
+        ] {
+            *ids.lock().unwrap() = answered.into_iter().map(Some).collect();
+            let refused = client.call_batch_each(calls()).await;
+            assert!(
+                matches!(&refused, Err(ApiError::Decode(reason)) if reason == refusal),
+                "{case}: {refused:?}"
+            );
+        }
+        // An answer with no id at all.
+        *ids.lock().unwrap() = vec![Some(json!(1)), Some(json!(2)), None];
+        let refused = client.call_batch_each(calls()).await;
+        assert!(
+            matches!(&refused, Err(ApiError::Decode(reason)) if reason == mismatch),
+            "no id: {refused:?}"
+        );
+        // The same node answering every id once is read.
+        *ids.lock().unwrap() = [3, 1, 2].map(|id| Some(json!(id))).to_vec();
+        assert_eq!(client.call_batch_each(calls()).await.unwrap().len(), 3);
+    }
+}
+
+#[cfg(test)]
 mod ens_tests {
     use super::*;
     use wiremock::{Mock, MockServer, Request, ResponseTemplate};

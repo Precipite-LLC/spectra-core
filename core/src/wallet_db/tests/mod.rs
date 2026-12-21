@@ -349,6 +349,7 @@ fn wallet(id: &str, chain: crate::registry::Chain) -> WalletState {
         holdings: Vec::new(),
         address: Some(format!("addr-{id}")),
         restore_height: None,
+        restore_height_estimated: false,
         hidden_holdings: Vec::new(),
         icp_principal: None,
         near_account_key: None,

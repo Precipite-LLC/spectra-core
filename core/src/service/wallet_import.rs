@@ -182,6 +182,7 @@ impl WalletService {
                     })?;
                     if commit.restore_height.is_none() {
                         upgraded.restore_height = watched.restore_height;
+                        upgraded.restore_height_estimated = watched.restore_height_estimated;
                     }
                     Some(upgraded.id.clone())
                 });
@@ -696,8 +697,15 @@ pub(super) fn plan_import(
     } else {
         None
     };
+    // A created wallet's height is core's estimate from the clock, which a
+    // Zcash wallet's first sync holds below the tip; any other stands as it
+    // was given.
+    let estimated = restore_height.is_some() && commit.created && commit.restore_height.is_none();
     let mut wallets =
         crate::derivation::import::wallets_for_import(&commit, imported, restore_height);
+    for wallet in &mut wallets {
+        wallet.restore_height_estimated = estimated;
+    }
     if let Some(key) = &zcash_viewing_key {
         for wallet in &mut wallets {
             wallet.xpub = Some(key.xpub.clone());

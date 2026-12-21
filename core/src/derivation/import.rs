@@ -469,6 +469,8 @@ pub(crate) fn wallets_for_import(
                 include_in_portfolio_total: true,
                 signing: commit.signing(),
                 restore_height,
+                // The import marks a created wallet's estimate.
+                restore_height_estimated: false,
                 hidden_holdings: Vec::new(),
                 icp_principal: icp_principal.clone(),
                 // A named NEAR account's key is set where the import

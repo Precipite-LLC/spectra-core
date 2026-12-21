@@ -131,8 +131,9 @@ impl WalletService {
             // A list cut short may leave out an inscription on a rune
             // output, which would then be spent as a plain one.
             if !inscribed.complete {
-                return Err(SpectraBridgeError::failure(
-                    "The indexer listed only part of this address's inscriptions",
+                return Err(SpectraBridgeError::failed(
+                    "The Ordinals indexer lists more inscribed coins at %@ than it pages, so a coin there holding this rune may carry an inscription, which would go with it.",
+                    [source.address.as_str()],
                 ));
             }
             let inscribed: BTreeSet<_> = inscribed

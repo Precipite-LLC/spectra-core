@@ -462,9 +462,9 @@ impl WalletService {
         }
     }
 
-    /// Mark each of `records` failed, with no reason a node gave: a send
-    /// whose window passed without it landing. A record that changed since
-    /// it was read is left as it now is.
+    /// Mark each of `records` failed as expired: a send whose window passed
+    /// without it landing. A record that changed since it was read is left
+    /// as it now is.
     async fn close_unlanded(
         &self,
         chain: Chain,
@@ -491,7 +491,8 @@ impl WalletService {
                     }
                     let mut closed = row;
                     closed.status = TransactionStatus::Failed;
-                    closed.failure_reason = None;
+                    closed.failure_reason =
+                        Some(crate::store::persistence_models::TransactionFailure::Expired);
                     changes.push(TransactionStatusChange {
                         id: closed.id.clone(),
                         chain_id: closed.chain_id,
@@ -979,9 +980,9 @@ mod tests {
         }
     }
 
-    /// A send proved never to land closes as failed with no reason, its
-    /// uncertain submission settled; a record that changed after the poll
-    /// read it is left as it now is.
+    /// A send proved never to land closes as failed for its expiry, stored
+    /// as `{"kind": "expired"}`, its uncertain submission settled; a record
+    /// that changed after the poll read it is left as it now is.
     #[tokio::test]
     async fn closing_an_unlanded_send_leaves_a_record_that_changed() {
         use crate::store::persistence_models::TransactionFailure;
@@ -1023,7 +1024,11 @@ mod tests {
             .unwrap()
             .unwrap();
         assert_eq!(closed.status, TransactionStatus::Failed);
-        assert_eq!(closed.failure_reason, None);
+        assert_eq!(closed.failure_reason, Some(TransactionFailure::Expired));
+        assert_eq!(
+            serde_json::to_value(&closed.failure_reason).unwrap(),
+            json!({"kind": "expired"})
+        );
         let moved = service.transaction("moved".into()).await.unwrap().unwrap();
         assert_eq!(moved.status, TransactionStatus::Confirmed);
         assert!(service.status_trackers.read().await["uncertain"].polling_complete);

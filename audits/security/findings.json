@@ -394,7 +394,7 @@
   {
    "id": "CORE-29",
    "area": "Secrets, derivation, amounts and the send flow",
-   "finding": "Transport gaps: a blocked HTTP client that fails to build falls back to a direct one under a comment that says it fails closed, no redirect policy is set, and an EVM batch response's ids are not matched to the requests; a user's endpoint may be `http://` on any host (\"Refuse plain HTTP to a remote host\"), an ENS answer is one endpoint's (\"Read what decides a send from more than one endpoint\"), and CoinGecko is sent the list of coins held (\"Say what leaves the device for prices\").",
+   "finding": "Transport gaps: a blocked HTTP client that fails to build falls back to a direct one under a comment that says it fails closed and no redirect policy is set; a user's endpoint may be `http://` on any host (\"Refuse plain HTTP to a remote host\"), an ENS answer is one endpoint's (\"Read what decides a send from more than one endpoint\"), and CoinGecko is sent the list of coins held (\"Say what leaves the device for prices\").",
    "where": [
     "core/src/api/http.rs",
     "core/src/api/evm_json_rpc.rs",
@@ -405,7 +405,7 @@
    "severity": "privacy",
    "state": "open",
    "open_item": "Close the HTTP client's gaps",
-   "checked": "2026-12-12"
+   "checked": "2026-12-20"
   },
   {
    "id": "CORE-30",
@@ -680,13 +680,13 @@
   {
    "id": "CORE-39",
    "area": "Secrets, derivation, amounts and the send flow",
-   "finding": "An Algorand or Hedera send closed for its expiry, and every other expired send, has no failure reason of its own: `TransactionFailure` has no variant for an expiry, and an expired XRP Ledger or Substrate send stays pending.",
+   "finding": "An Algorand or Hedera send closed for its expiry, and every other expired send, has no failure reason of its own: `TransactionFailure` has no variant for an expiry, and an expired XRP Ledger or Substrate send stays pending. `TransactionFailure::Expired` now names an Algorand or Hedera expiry.",
    "where": [
     "core/src/service/pending_status.rs",
     "core/src/store/persistence_models.rs"
    ],
    "severity": "information",
-   "state": "open",
+   "state": "fixed-in-part",
    "open_item": "Close a send that expired without landing, outside Hedera and Algorand",
    "checked": "2026-12-20"
   },
@@ -1627,6 +1627,18 @@
    "checked": "2026-12-20"
   },
   {
+   "id": "BTC-11",
+   "area": "Bitcoin send path and Babylon staking",
+   "finding": "A rune send checks that its rune coins carry no inscription once, at build, from the Ordinals indexer, and not again at signing, so an inscription the indexer lists late would go with the rune.",
+   "where": [
+    "core/src/service/send_stage/runes.rs"
+   ],
+   "severity": "funds",
+   "state": "open",
+   "open_item": "Guard the plain-coin list against a lagging Ordinals indexer",
+   "checked": "2026-12-20"
+  },
+  {
    "id": "UTXO-1",
    "area": "UTXO networks other than Bitcoin",
    "finding": "Kaspa's fee was counted over a size of 62 bytes of overhead and 119 per input where rusty-kaspa's transaction_estimated_serialized_size gives 94 and 118, so a spend with fewer than 32 inputs paid less than the node's minimum and was refused on submission; the sizes are now rusty-kaspa's, and its test still asserts numbers entered by hand, not an SDK's mass.",
@@ -1857,15 +1869,15 @@
   {
    "id": "PRIV-8",
    "area": "Monero and Zcash shielded",
-   "finding": "A created Zcash wallet's birthday is extrapolated from a reference block, and one past the chain's tip is refused, not clamped, so with a clock more than a week ahead or a slow chain the shielded account cannot be created until the chain passes that height.",
+   "finding": "A created Zcash wallet's birthday is extrapolated from a reference block, and one past the chain's tip is refused, not clamped, so with a clock more than a week ahead or a slow chain the shielded account cannot be created until the chain passes that height. A created wallet's estimate is now held to 100 blocks below the tip its first sync reads.",
    "where": [
     "core/src/catalog/restore_heights.rs",
     "core/src/service/zcash_shielded.rs"
    ],
    "severity": "availability",
-   "state": "open",
-   "open_item": "Clamp a new Zcash wallet's birthday to the tip",
-   "checked": "2026-12-12"
+   "state": "fixed",
+   "open_item": "",
+   "checked": "2026-12-20"
   },
   {
    "id": "PRIV-TD1, PRIV-TD3, PRIV-TD4, PRIV-TD7",
@@ -1966,6 +1978,18 @@
    "severity": "availability",
    "state": "fixed",
    "open_item": "",
+   "checked": "2026-12-20"
+  },
+  {
+   "id": "PRIV-11",
+   "area": "Monero and Zcash shielded",
+   "finding": "A Zcash account's transparent outputs are asked for from its birthday, so one paid to a created wallet's transparent address before a first sync that came more than 100 blocks later, with a clock that was ahead, is never offered for shielding; the indexer still shows and spends it.",
+   "where": [
+    "core/src/service/zcash_shielded.rs"
+   ],
+   "severity": "information",
+   "state": "open",
+   "open_item": "Find a created Zcash wallet's transparent outputs below its account birthday",
    "checked": "2026-12-20"
   },
   {
@@ -3565,13 +3589,13 @@
   {
    "id": "ALH-F8",
    "area": "Algorand and Hedera",
-   "finding": "An Algorand payment is closed as failed once one node states a round at its last valid round and one indexer, 20 rounds past it, has no record of it, with no bound from the device's clock, so the two together can close a payment that can still land.",
+   "finding": "An Algorand payment is closed as failed once one node states a round at its last valid round and one indexer, 20 rounds past it, has no record of it, with no bound from the device's clock, so the two together can close a payment that can still land. The closure now waits for the device's clock to pass the earliest the window can end, 2.5 seconds a round; past it a stalled chain leaves the two servers' word deciding.",
    "where": [
     "core/src/service/send_stage/algorand.rs",
     "core/src/service/pending_status.rs"
    ],
    "severity": "funds",
-   "state": "open",
+   "state": "fixed-in-part",
    "open_item": "Do not close a send's status on one endpoint's word",
    "checked": "2026-12-20"
   },

@@ -798,7 +798,12 @@ viewing key has one, where its scan for shielded funds starts: typed, near now
 for a created wallet (a recent block of each network and librustzcash's target
 spacing, 75 seconds and 25 from NU7, less a week), or Sapling's activation, the
 first block a ZIP-32 key could receive at. A typed height below Sapling's activation is refused, and so
-is one past the lightwalletd server's tip at the first sync.
+is one past the lightwalletd server's tip at the first sync. A created
+wallet's estimate is held at the first sync to 100 blocks below that tip
+(librustzcash's margin for a new wallet), never below Sapling's activation, so
+a device clock ahead of the network does not keep its shielded account from
+being made; from then on the scan starts at, and the status reports, the
+birthday the account was made at.
 
 **Transparent sends.** Spend every address the scan found, and go through a
 Blockbook, the one indexer that names the consensus branch: the genesis, the
@@ -2237,9 +2242,11 @@ the node's last round, whose block the same node must date within 60 seconds
 of the device's clock, at build and again before signing, when a node more
 than one round short of the first valid round refuses it; the network's
 genesis id and hash, which the node must name beside that round, are bound
-in. A payment that never commits is closed as failed once a node is at its
-last valid round and an indexer that has read 20 rounds past it has no record
-of it. Refused before signing: a rekeyed
+in. A payment that never commits is closed as failed, as expired, once the
+device's clock is past the earliest its window can end (2.5 seconds a round,
+go-algorand's least period-0 filter timeout, from a minute before the payment
+was built: 2,440 seconds for 1,000 rounds), a node is at its last valid round,
+and an indexer that has read 20 rounds past it has no record of it. Refused before signing: a rekeyed
 sender, an amount and fee more than the balance above the account's minimum
 balance, and a recipient left below its own minimum balance as the node
 reports it (0.1 ALGO for an account that has opted into nothing). A scanned
@@ -2392,7 +2399,7 @@ rates; or the reviewed bound where that is higher; a bound above 1 HBAR, from
 the rate or the review, is refused. It is valid for 120 seconds from a start
 set at signing a second before the earlier of the device's clock and a
 verified mirror node's newest consensus time, refused when the two are more
-than 30 seconds apart; a transfer that never lands is closed as failed once
+than 30 seconds apart; a transfer that never lands is closed as failed, as expired, once
 the device's clock and a mirror node's newest consensus time are both 60
 seconds past its validity and that mirror node has no record of it. It is
 signed for three nodes of the address book and sent over gRPC

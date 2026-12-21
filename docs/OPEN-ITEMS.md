@@ -154,9 +154,7 @@ marks one the second pass could not settle from the code alone.
   Algorand.** An XRP Ledger payment past its `LastLedgerSequence`, a
   Substrate transaction past its last valid block and every other expired
   send stay Pending: `core/src/service/pending_status.rs` proves an expiry
-  without a landing on Hedera and Algorand alone. A send closed so is
-  shown as failed with no reason: `TransactionFailure` has no variant for
-  an expiry, and adding one changes the FFI and both apps.
+  without a landing on Hedera and Algorand alone.
 - [ ] **Do not mark a replaced send failed on a node's acceptance.** When a
   node accepts a Bitcoin replacement the original is marked failed at once
   (`core/src/service/send_stage/fee_bump.rs`); if the original confirms
@@ -286,8 +284,9 @@ marks one the second pass could not settle from the code alone.
   what leads a person to pay again. Hedera's status takes the first row for
   an id (`core/src/api/hedera_mirror.rs`). An Algorand
   payment is closed as failed on one node's round and one indexer's
-  absence, with no bound from the device's clock
-  (`core/src/service/send_stage/algorand.rs`).
+  absence once the device's clock allows its window to have passed; past
+  that bound, a chain that stalls or runs slow leaves those two servers'
+  word deciding (`core/src/service/send_stage/algorand.rs`).
 - [ ] **Read what decides a send from more than one endpoint.** An ENS
   name's address, a token's decimals, balances, the nonce and a Safe's
   state are the first endpoint's answer (`core/src/api/http.rs`,
@@ -317,7 +316,10 @@ marks one the second pass could not settle from the code alone.
   Reported: nothing checks that the indexer has seen an output's block
   before listing it as plain (`core/src/service/send_stage/utxo.rs`,
   `core/src/api/unisat_open_api.rs`), so an inscription or rune not yet
-  indexed could be spent as fee.
+  indexed could be spent as fee. A rune send's check that its rune coins
+  carry no inscription reads the same indexer and is not repeated at
+  signing (`core/src/service/send_stage/runes.rs`), unlike an inscription
+  send's.
 
 ### Transport and privacy
 
@@ -420,13 +422,13 @@ marks one the second pass could not settle from the code alone.
 - [ ] **Survive a Tezos protocol change.** Tezos's constants sit behind one
   protocol hash (`core/src/registry/tezos.rs`): the next protocol disables
   every Tezos send until a release, as 026 did.
-- [ ] **Clamp a new Zcash wallet's birthday to the tip.** A created
-  wallet's extrapolated birthday past the chain tip is refused
-  (`core/src/service/zcash_shielded.rs`,
-  `core/src/catalog/restore_heights.rs`), so with a clock a week ahead the
-  shielded account cannot be created. Nothing stored says
-  whether a wallet was created or restored: the fix needs that on
-  `WalletState`, an FFI change.
+- [ ] **Find a created Zcash wallet's transparent outputs below its account
+  birthday.** The first sync asks lightwalletd for transparent outputs from
+  the account birthday (`utxo_query_height`), so an output paid to the
+  wallet's transparent address between creation and a first sync that came
+  more than 100 blocks later, with a clock that was ahead, is never
+  shieldable; Blockbook still shows and spends it
+  (`core/src/service/zcash_shielded.rs`).
 - [ ] **Say which Aptos amount can be unlocked.** A partial unlock or
   withdrawal is refused unless the simulated event's amount matches
   exactly, the event matched by its suffix (`core/src/api/aptos_rest.rs`),

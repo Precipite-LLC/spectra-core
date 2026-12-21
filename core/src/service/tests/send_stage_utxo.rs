@@ -368,7 +368,7 @@ fn indexer_response(chain: Chain, ledger: &mut Ledger, request: &Request) -> Res
         }}));
     }
     if let ["ordinals", "v1", "indexer", rest @ ..] = parts.as_slice()
-        && let Some(body) = ordinals_answer(chain, ledger, rest)
+        && let Some(body) = ordinals_answer(chain, ledger, rest, request)
     {
         return ResponseTemplate::new(200).set_body_json(body);
     }
@@ -445,10 +445,16 @@ fn indexer_response(chain: Chain, ledger: &mut Ledger, request: &Request) -> Res
     }
 }
 
-/// The Ordinals indexer's answer to `parts` (after `/v1/indexer`), from
-/// the ledger: the outputs of an address that carry nothing, those holding
-/// inscriptions, where an inscription sits and the runes of an output.
-fn ordinals_answer(chain: Chain, ledger: &Ledger, parts: &[&str]) -> Option<Value> {
+/// The Ordinals indexer's answer to `parts` (after `/v1/indexer`) of
+/// `request`, from the ledger: the outputs of an address that carry
+/// nothing, those holding inscriptions, a page at a time, where an
+/// inscription sits and the runes of an output.
+fn ordinals_answer(
+    chain: Chain,
+    ledger: &Ledger,
+    parts: &[&str],
+    request: &Request,
+) -> Option<Value> {
     let held_by = |outpoint: &(String, u32)| {
         ledger.outputs.iter().find_map(|(address, outputs)| {
             outputs
@@ -499,7 +505,13 @@ fn ordinals_answer(chain: Chain, ledger: &Ledger, parts: &[&str]) -> Option<Valu
                 .filter(|(outpoint, _)| !inscriptions_of(outpoint).is_empty())
                 .map(|(outpoint, value)| output(&outpoint, address, value))
                 .collect();
-            answer(json!({"cursor": 0, "total": utxo.len(), "utxo": utxo}))
+            let asked = |name: &str| -> Option<usize> {
+                let (_, value) = request.url.query_pairs().find(|(key, _)| key == name)?;
+                value.parse().ok()
+            };
+            let (cursor, size) = (asked("cursor")?, asked("size")?);
+            let page: Vec<&Value> = utxo.iter().skip(cursor).take(size).collect();
+            answer(json!({"cursor": cursor, "total": utxo.len(), "utxo": page}))
         }
         ["inscription", "info", id] => {
             let (id, number, at) = ledger.inscriptions.iter().find(|(held, ..)| held == id)?;
@@ -3186,6 +3198,89 @@ async fn a_rune_is_sent_by_its_runestone_and_the_rest_comes_back() {
         .await
         .unwrap_err();
     assert!(refused.to_string().contains("sped up"), "{refused}");
+}
+
+/// A rune is not sent from an address whose inscribed coins the Ordinals
+/// indexer lists only in part: a coin holding the rune and an inscription
+/// the indexer lists past where it pages would be spent as a plain holder
+/// of the rune, its inscription going with it. Listed whole, the rune is
+/// sent from the coins that hold no inscription.
+#[tokio::test]
+async fn a_rune_is_not_sent_where_the_inscribed_coins_are_listed_in_part() {
+    let chain = Chain::BitcoinTestnet;
+    let account = Account::new(chain).await;
+    account.fund(&account.root, 1, 100_000);
+    let rune = "840000:3";
+    let outpoint = |n: u64| (format!("{n:064x}"), 0u32);
+    let (plain, inscribed) = (outpoint(0xa), outpoint(0xb));
+    // More inscribed coins than the indexer pages, the one holding the
+    // rune listed last.
+    let others: Vec<_> = (0..600).map(|n| outpoint(0x1000 + n)).collect();
+    {
+        let mut ledger = account.ledger.lock().unwrap();
+        let held = [&plain]
+            .into_iter()
+            .chain(&others)
+            .chain([&inscribed])
+            .map(|(txid, vout)| (txid.clone(), *vout, 546))
+            .collect();
+        ledger.outputs.insert(account.receive.0.clone(), held);
+        ledger.runes.insert(plain.clone(), vec![(rune.into(), 700)]);
+        ledger
+            .runes
+            .insert(inscribed.clone(), vec![(rune.into(), 10_000)]);
+        for (number, at) in others.iter().chain([&inscribed]).enumerate() {
+            ledger
+                .inscriptions
+                .push((format!("{}i0", at.0), number as i64, at.clone()));
+        }
+    }
+    let request = SendExecutionRequest {
+        contract_address: Some(rune.into()),
+        amount_str: "5".into(),
+        ..account.request(chain, 0)
+    };
+    let refused = account
+        .service
+        .build_send(request.clone())
+        .await
+        .unwrap_err();
+    let SpectraBridgeError::Failure { reason } = refused else {
+        panic!("{refused:?}")
+    };
+    assert_eq!(
+        (reason.template.as_str(), reason.args),
+        (
+            "The Ordinals indexer lists more inscribed coins at %@ than it pages, so a coin there holding this rune may carry an inscription, which would go with it.",
+            vec![account.receive.0.clone()]
+        )
+    );
+    assert!(account.service.list_sends().await.unwrap().is_empty());
+
+    // Listed whole: the inscribed coin is passed over, though it holds more.
+    {
+        let mut ledger = account.ledger.lock().unwrap();
+        let held = ledger.outputs.get_mut(&account.receive.0).unwrap();
+        held.retain(|(txid, vout, _)| !others.contains(&(txid.clone(), *vout)));
+        ledger.inscriptions.retain(|(_, _, at)| *at == inscribed);
+    }
+    let built = account.service.build_send(request).await.unwrap();
+    let PreparedPayload::AccountTransfer(prepared) = account
+        .service
+        .load_send_artifact(built.id)
+        .await
+        .unwrap()
+        .prepared
+    else {
+        panic!("not an account transfer")
+    };
+    let spent: Vec<_> = prepared
+        .inputs
+        .iter()
+        .map(|input| (input.utxo.txid.to_string(), input.utxo.vout))
+        .collect();
+    assert_eq!(spent[0], plain);
+    assert!(!spent.contains(&inscribed), "{spent:?}");
 }
 
 /// A dapp's call to the wallet, `{id, method, params}`, from one page.

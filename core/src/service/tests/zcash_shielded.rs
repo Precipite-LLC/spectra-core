@@ -121,6 +121,121 @@ async fn an_unsynced_wallet_holds_nothing_shielded() {
     );
 }
 
+/// A created wallet's restore height is core's estimate from the clock. With
+/// that clock 10 days ahead, the first sync creates the account 100 blocks
+/// below the tip it reads rather than refusing it, and from then on the
+/// account's birthday is where each batch scans from and what the status
+/// reports. A height given at import past the tip is still refused.
+#[tokio::test]
+async fn a_created_wallet_starts_its_account_below_the_tip_its_first_sync_reads() {
+    let (service, _database) = service().await;
+    let created = imported(&service, Chain::Zcash, WalletSetupMethod::CreatePhrase).await;
+    assert!(created.restore_height_estimated);
+    let estimate = created.restore_height.unwrap();
+    let tip = u32::try_from(estimate).unwrap() - 10 * 86_400 / 25;
+    let birthday = batch_birthday(&created, None, tip).unwrap();
+    assert_eq!(birthday, u64::from(tip) - 100);
+
+    // The account the first sync creates there.
+    let path = zcash_db_path(&service.bound_database().await.unwrap(), &created.id).unwrap();
+    open_zcash_db(&path, Network::MainNetwork)
+        .unwrap()
+        .import_account_hd(
+            "Spectra",
+            &secrecy::SecretVec::new(vec![7; 32]),
+            zip32::AccountId::ZERO,
+            &AccountBirthday::from_parts(
+                ChainState::empty(
+                    BlockHeight::from_u32(u32::try_from(birthday).unwrap() - 1),
+                    BlockHash([0; 32]),
+                ),
+                None,
+            ),
+            None,
+        )
+        .unwrap();
+    let status = service
+        .zcash_shielded_status(created.id.clone())
+        .await
+        .unwrap();
+    assert!(status.ready);
+    assert_eq!(
+        (status.restore_height, status.scanned_height),
+        (birthday, birthday - 1)
+    );
+    // The stored estimate is still past the tip; the next batch scans on.
+    assert_eq!(
+        batch_birthday(&created, Some(birthday), tip).unwrap(),
+        birthday
+    );
+
+    let (restoring, _restoring_database) = crate::derivation::setup::tests::service().await;
+    let mut restore = fixture(Chain::Zcash, WalletSetupMethod::ImportPhrase);
+    restore.restore_height = Some(estimate);
+    let restored = restoring.import_wallets(restore).await.unwrap().wallets[0].clone();
+    assert!(!restored.restore_height_estimated);
+    assert_eq!(
+        batch_birthday(&restored, None, tip)
+            .unwrap_err()
+            .to_string(),
+        "That restore height is past the chain's current height."
+    );
+}
+
+/// Whether a wallet's restore height is core's estimate is stored with the
+/// wallet: it reads back after reopening, and a wallet stored before the
+/// store recorded it reads as one whose height was given.
+#[tokio::test]
+async fn a_created_wallets_estimate_is_stored_with_it() {
+    let (service, database) = service().await;
+    let created = imported(&service, Chain::Zcash, WalletSetupMethod::CreatePhrase).await;
+    let restored = imported(&service, Chain::Zcash, WalletSetupMethod::ImportPhrase).await;
+    drop(service);
+    let reopen = || async {
+        let reopened = WalletService::new(vec![]).unwrap();
+        let state = reopened.opened(database.string()).await.unwrap();
+        state
+            .wallets
+            .iter()
+            .map(|wallet| {
+                (
+                    wallet.id.clone(),
+                    (wallet.restore_height, wallet.restore_height_estimated),
+                )
+            })
+            .collect::<HashMap<_, _>>()
+    };
+    let stored = reopen().await;
+    assert_eq!(
+        stored[&created.id],
+        (created.restore_height, true),
+        "{stored:?}"
+    );
+    assert_eq!(stored[&restored.id], (Some(419_200), false));
+
+    // The created wallet's row as a store without the field wrote it.
+    let conn = rusqlite::Connection::open(database.string()).unwrap();
+    let payload: String = conn
+        .query_row(
+            "SELECT payload FROM wallets WHERE id = ?1",
+            [&created.id],
+            |row| row.get(0),
+        )
+        .unwrap();
+    let mut row: serde_json::Value = serde_json::from_str(&payload).unwrap();
+    assert_eq!(row["restoreHeightEstimated"], true);
+    row.as_object_mut()
+        .unwrap()
+        .remove("restoreHeightEstimated");
+    conn.execute(
+        "UPDATE wallets SET payload = ?1 WHERE id = ?2",
+        rusqlite::params![row.to_string(), created.id],
+    )
+    .unwrap();
+    drop(conn);
+    assert_eq!(reopen().await[&created.id], (created.restore_height, false));
+}
+
 /// The address a synced account shows is the reference implementation's for
 /// its seed and account: Orchard and Sapling receivers, no transparent one.
 #[test]

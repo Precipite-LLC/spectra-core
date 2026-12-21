@@ -170,6 +170,7 @@ mod tests {
                 amount: "1".into(),
             }],
             restore_height: None,
+            restore_height_estimated: false,
             hidden_holdings: Vec::new(),
             icp_principal: None,
             near_account_key: None,

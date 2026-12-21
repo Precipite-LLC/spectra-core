@@ -465,8 +465,8 @@ async fn a_mirror_node_ahead_of_the_clock_does_not_date_a_transfer() {
     );
 }
 
-/// An accepted transfer that never reached consensus closes as failed, with
-/// no reason a node gave, once its validity is a minute behind the device's
+/// An accepted transfer that never reached consensus closes as failed for
+/// its expiry, once its validity is a minute behind the device's
 /// clock and a mirror node's newest time, and that mirror node, asked after,
 /// has no such transaction. Not before, and not when that read finds it.
 #[tokio::test]
@@ -532,7 +532,10 @@ async fn an_expired_transfer_that_never_landed_closes_as_failed() {
     assert_eq!(changes.len(), 2);
     let closed = record(&ids[0]).await;
     assert_eq!(closed.status, Status::Failed);
-    assert_eq!(closed.failure_reason, None);
+    assert_eq!(
+        closed.failure_reason,
+        Some(crate::store::persistence_models::TransactionFailure::Expired)
+    );
     assert_eq!(record(&ids[1]).await.status, Status::Confirmed);
     assert!(poll().await.is_empty());
 }

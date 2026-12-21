@@ -155,8 +155,8 @@ pub(crate) fn estimated_tip(chain: Chain, now: u64) -> u64 {
 /// that starts in the future misses every output received before it, which
 /// is the whole of a restored wallet's history. A Zcash network's blocks
 /// keep no steady pace, so its first sync checks the height against the tip
-/// it reads instead; here a Zcash height below Sapling's activation is
-/// refused, as no shielded key could receive there.
+/// it reads instead (`zcash_account_birthday`); here a Zcash height below
+/// Sapling's activation is refused, as no shielded key could receive there.
 pub(crate) fn check_restore_height(chain: Chain, height: u64) -> Result<(), SpectraBridgeError> {
     if chain.mainnet_counterpart() == Chain::Zcash {
         if height < default_restore_height(chain) {
@@ -186,6 +186,38 @@ fn now() -> u64 {
 /// start further back. `None` on a network that does not scan.
 pub(crate) fn new_wallet_restore_height(chain: Chain) -> Option<u64> {
     takes_restore_height(chain).then(|| height_at_or_before(chain, now()))
+}
+
+/// Blocks below the tip a new Zcash account's birthday stays: librustzcash's
+/// margin for a new wallet, below which a reorg cannot move a transaction
+/// that pays it.
+const ZCASH_REORG_MARGIN: u64 = 100;
+
+/// The height a Zcash wallet's shielded account is created at, given the tip
+/// a server reads then: its restore height, or for an `estimated` one (a
+/// created wallet's, from a clock that may run ahead of the network) the
+/// lower of that and the tip less the reorg margin, never below Sapling's
+/// activation. A height given at import past the tip is refused: a scan from
+/// there would miss the history it was given to find.
+pub(crate) fn zcash_account_birthday(
+    chain: Chain,
+    restore_height: u64,
+    estimated: bool,
+    tip: u64,
+) -> Result<u64, SpectraBridgeError> {
+    let height = if estimated {
+        restore_height
+            .min(tip.saturating_sub(ZCASH_REORG_MARGIN))
+            .max(default_restore_height(chain))
+    } else {
+        restore_height
+    };
+    if height > tip {
+        return Err(SpectraBridgeError::invalid(
+            "That restore height is past the chain's current height.",
+        ));
+    }
+    Ok(height)
 }
 
 #[cfg(test)]
@@ -253,6 +285,43 @@ mod tests {
         assert!(check_restore_height(Chain::ZcashTestnet, 280_000).is_ok());
         assert_eq!(default_restore_height(Chain::Monero), 0);
         assert!(takes_restore_height(Chain::ZcashTestnet) && !takes_restore_height(Chain::Bitcoin));
+    }
+
+    /// A created wallet's Zcash account starts no later than 100 blocks below
+    /// the tip its first sync reads, however far ahead the clock that
+    /// estimated its height ran, and never before Sapling; a height given at
+    /// import past the tip is refused.
+    #[test]
+    fn a_created_zcash_wallet_starts_below_the_tip_and_a_given_height_past_it_is_refused() {
+        let birthday = |chain, height, estimated, tip| {
+            zcash_account_birthday(chain, height, estimated, tip).map_err(|error| error.to_string())
+        };
+        let tip = 3_700_000;
+        // Estimated with a clock 10 days ahead: 10 days of 25-second blocks
+        // past the tip.
+        let ahead = tip + 10 * 86_400 / 25;
+        assert_eq!(birthday(Chain::Zcash, ahead, true, tip), Ok(tip - 100));
+        // An estimate the network has passed stands.
+        assert_eq!(
+            birthday(Chain::Zcash, tip - 30_000, true, tip),
+            Ok(tip - 30_000)
+        );
+        let past = Err("That restore height is past the chain's current height.".to_string());
+        assert_eq!(birthday(Chain::Zcash, ahead, false, tip), past);
+        assert_eq!(birthday(Chain::Zcash, tip + 1, false, tip), past);
+        assert_eq!(birthday(Chain::Zcash, tip, false, tip), Ok(tip));
+        assert_eq!(
+            birthday(Chain::ZcashTestnet, 4_800_000, true, 4_700_000),
+            Ok(4_699_900)
+        );
+        // A tip within the margin of Sapling's activation starts there; a
+        // tip below it has no block an account could start at.
+        assert_eq!(birthday(Chain::Zcash, 419_200, true, 419_250), Ok(419_200));
+        assert_eq!(birthday(Chain::Zcash, 419_200, true, 419_000), past);
+        assert_eq!(
+            birthday(Chain::ZcashTestnet, 280_000, true, 280_050),
+            Ok(280_000)
+        );
     }
 
     #[test]

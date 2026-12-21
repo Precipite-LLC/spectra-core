@@ -1,5 +1,57 @@
 # Changelog
 
+## Beta 293: Name expired sends; start new Zcash accounts below the tip
+
+- **A send closed for its expiry says so** (`TransactionFailure::Expired`
+  in `store/persistence_models.rs`, `service/pending_status.rs`)
+  - An Algorand or Hedera transfer that expired unlanded is stored failed
+    as `{"kind": "expired"}` (before: with no reason, shown as a broadcast
+    the network did not confirm).
+  - The exported `TransactionFailure` has a new variant; both apps'
+    bindings are rebuilt.
+- **An Algorand payment is not closed before its window can have passed**
+  (`earliest_expiry` in `service/send_stage/algorand.rs`): the device's
+  clock must be past 2.5 seconds a round from a minute before the payment
+  was built, 2,440 seconds for 1,000 rounds, before a node and an indexer
+  are asked (before: their word alone).
+- **A created Zcash wallet's shielded account starts below the tip**
+  (`catalog/restore_heights.rs`, `service/zcash_shielded.rs`,
+  `service/wallet_import.rs`, `WalletState.restore_height_estimated`)
+  - A created wallet's estimated height is held at its first sync to 100
+    blocks below the server's tip, never below Sapling's activation
+    (before: an estimate past the tip, from a clock ahead, was refused and
+    no account was made). A height given at import past the tip is still
+    refused.
+  - Once the account exists, a sync scans from, and the status reports,
+    the birthday it was made at.
+  - The exported `WalletState` has a new defaulted field; a stored wallet
+    without it loads as not estimated.
+- **A rune send's refusal for inscriptions listed in part is a translated
+  sentence naming the address** (`service/send_stage/runes.rs`).
+- **Strings**: two sentences added (`strings/RuntimeStrings.*.json`,
+  2,496 → 2,498 keys).
+
+Measured:
+- 2026-12-20: `make lint`, `make test` and `make test-cli` pass.
+
+Tests: 8 new
+- Expiry 2: a payment closed on a node's and an indexer's word before the
+  clock allows it, a window bound that ignores the rounds signed.
+- Zcash 3: a created wallet refused or started above the tip, a given
+  height clamped, the marker lost on reload.
+- Ordinals 1: a rune coin whose inscription the indexer lists past where
+  it pages, spent with the rune.
+- EVM batch 2: answers paired by position, an answer set that is not one
+  per call accepted.
+
+Docs: `CHAIN-SUPPORT.md` (Zcash restore height, Algorand, Hedera);
+`OPEN-ITEMS.md` (one item replaced, three amended); `tests/README.md`
+(`zcash_shielded.py`); `audits/security` (4 rows changed, 2 new).
+
+Total: 21 .rs files changed (0 new), +663 −64 lines; data: three string
+tables, one acceptance file; dependencies unchanged; `cargo test` passing
+2135 → 2143.
+
 ## Beta 292: Compute transaction ids locally; expire Substrate sends
 
 - **A send on the XRP Ledger, Stellar, Decred and Kaspa is known by the id

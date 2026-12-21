@@ -37,6 +37,7 @@ fn test_wallet(id: &str, chain: crate::registry::Chain) -> WalletState {
         holdings: Vec::new(),
         address: Some("bc1qexample".to_string()),
         restore_height: None,
+        restore_height_estimated: false,
         hidden_holdings: Vec::new(),
         icp_principal: None,
         near_account_key: None,

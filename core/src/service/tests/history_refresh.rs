@@ -18,6 +18,7 @@ fn wallet(id: &str, chain: Chain, address: Option<&str>) -> WalletState {
         holdings: Vec::new(),
         address: address.map(str::to_string),
         restore_height: None,
+        restore_height_estimated: false,
         hidden_holdings: Vec::new(),
         icp_principal: None,
         near_account_key: None,

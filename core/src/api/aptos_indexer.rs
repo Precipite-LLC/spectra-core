@@ -12,6 +12,13 @@ use futures::{StreamExt, stream};
 use serde_json::{Value, json};
 use std::{collections::BTreeMap, sync::Arc};
 
+/// Rows a paged indexer query asks for at once; and the most rows, and
+/// requests, one list read takes before it is refused rather than answered
+/// short.
+const PAGE: usize = 1000;
+const LIST_ROWS: usize = 10_000;
+const LIST_REQUESTS: usize = 100;
+
 pub struct AptosIndexerClient {
     endpoints: Arc<Vec<String>>,
     client: Arc<HttpClient>,
@@ -24,28 +31,86 @@ impl AptosIndexerClient {
         }
     }
     async fn query(&self, query: &str, variables: Value) -> Result<Value, ApiError> {
+        let variables = &variables;
+        race(&self.endpoints, |base| async move {
+            self.query_at(&base, query, variables).await
+        })
+        .await
+    }
+    /// `query` asked of the indexer at `base` alone.
+    async fn query_at(
+        &self,
+        base: &str,
+        query: &str,
+        variables: &Value,
+    ) -> Result<Value, ApiError> {
         let body = json!({"query":query,"variables":variables});
-        race(&self.endpoints, |base| {
-            let body = &body;
-            async move {
-                let response: Value = self
-                    .client
-                    .post_json(&base, body, RetryProfile::ChainRead)
-                    .await?;
-                if response
-                    .get("errors")
-                    .is_some_and(|errors| errors.as_array().is_none_or(|errors| !errors.is_empty()))
-                {
-                    return Err(ApiError::Rejected(format!(
-                        "Aptos indexer: {}",
-                        response["errors"]
-                    )));
+        let response: Value = self
+            .client
+            .post_json(base, &body, RetryProfile::ChainRead)
+            .await?;
+        if response
+            .get("errors")
+            .is_some_and(|errors| errors.as_array().is_none_or(|errors| !errors.is_empty()))
+        {
+            return Err(ApiError::Rejected(format!(
+                "Aptos indexer: {}",
+                response["errors"]
+            )));
+        }
+        Ok(response
+            .get("data")
+            .or_decode("indexer: missing data")?
+            .clone())
+    }
+    /// Every row of the list `field` that `query` answers, read from one
+    /// indexer a page at a time to the first empty page. `query` takes
+    /// `$after`, the `key` of the last row read, and `$limit`, [`PAGE`],
+    /// and orders by `key` ascending, so each page starts after the one before
+    /// it. The indexer documents no row limit and may answer fewer rows
+    /// than asked with more after them, so a short page does not end the
+    /// list. A list of more than [`LIST_ROWS`] rows, or one not ended in
+    /// [`LIST_REQUESTS`] requests, is refused rather than answered short.
+    async fn read_all(
+        &self,
+        query: &str,
+        variables: Value,
+        field: &str,
+        key: &str,
+        what: &str,
+    ) -> Result<Vec<Value>, ApiError> {
+        let variables = &variables;
+        race(&self.endpoints, |base| async move {
+            let mut rows = Vec::new();
+            let mut after = String::new();
+            for _ in 0..LIST_REQUESTS {
+                let mut variables = variables.clone();
+                variables["after"] = json!(after);
+                variables["limit"] = json!(PAGE);
+                let data = self.query_at(&base, query, &variables).await?;
+                let page = data[field]
+                    .as_array()
+                    .or_decode("Aptos indexer: missing list")?;
+                if page.is_empty() {
+                    return Ok(rows);
                 }
-                Ok(response
-                    .get("data")
-                    .or_decode("indexer: missing data")?
-                    .clone())
+                for row in page {
+                    let next = row[key]
+                        .as_str()
+                        .or_decode("Aptos indexer: missing cursor")?;
+                    if next <= after.as_str() {
+                        return Err(ApiError::decode("Aptos indexer: a page did not advance"));
+                    }
+                    after = next.to_string();
+                }
+                rows.extend(page.iter().cloned());
+                if rows.len() > LIST_ROWS {
+                    break;
+                }
             }
+            Err(ApiError::rejected(format!(
+                "The Aptos indexer lists more {what} than the {LIST_ROWS} one read takes"
+            )))
         })
         .await
     }
@@ -77,90 +142,68 @@ impl AptosIndexerClient {
         owner: &str,
     ) -> Result<Vec<String>, ApiError> {
         let owner = padded_address(owner)?;
-        let mut after = String::new();
-        let mut pools = Vec::new();
-        for _ in 0..100 {
-            let data=self.query("query Stakes($owner:String!,$after:String!){current_delegator_balances(where:{delegator_address:{_eq:$owner},shares:{_gt:0},pool_address:{_gt:$after}},distinct_on:[pool_address],order_by:{pool_address:asc},limit:1000){pool_address}}",json!({"owner":owner,"after":after})).await?;
-            let rows = data["current_delegator_balances"]
-                .as_array()
-                .or_decode("Aptos staking: missing indexed pool rows")?;
-            for row in rows {
-                let pool = padded_address(
-                    row["pool_address"]
-                        .as_str()
-                        .or_decode("Aptos staking: missing pool address")?,
-                )?;
-                if pool <= after {
-                    return Err(ApiError::decode(
-                        "Aptos staking: pool pagination did not advance",
-                    ));
-                }
-                after = pool.clone();
-                pools.push(pool);
-            }
-            if rows.len() < 1000 {
-                return Ok(pools);
-            }
-        }
-        Err(ApiError::decode(
-            "Aptos staking discovery exceeds pagination limit",
-        ))
+        self.read_all(
+            "query Stakes($owner:String!,$after:String!,$limit:Int!){current_delegator_balances(where:{delegator_address:{_eq:$owner},shares:{_gt:0},pool_address:{_gt:$after}},distinct_on:[pool_address],order_by:{pool_address:asc},limit:$limit){pool_address}}",
+            json!({"owner": owner}),
+            "current_delegator_balances",
+            "pool_address",
+            "delegation pools",
+        )
+        .await?
+        .iter()
+        .map(|row| {
+            padded_address(
+                row["pool_address"]
+                    .as_str()
+                    .or_decode("Aptos staking: missing pool address")?,
+            )
+        })
+        .collect()
     }
     pub async fn fetch_holdings(&self, address: &str) -> Result<Vec<HeldToken>, ApiError> {
         let address = padded_address(address)?;
-        let mut after = String::new();
         let mut holdings = BTreeMap::<String, (u128, u8)>::new();
-        for _ in 0..10 {
-            let data=self.query("query Holdings($owner:String!,$after:String!){current_fungible_asset_balances(where:{owner_address:{_eq:$owner},storage_id:{_gt:$after}},order_by:{storage_id:asc},limit:1000){storage_id asset_type amount metadata{decimals}}}",json!({"owner":address,"after":after})).await?;
-            let rows = data["current_fungible_asset_balances"]
-                .as_array()
-                .or_decode("indexer: missing holdings")?;
-            for row in rows {
-                let asset = asset_identifier(
-                    row["asset_type"]
-                        .as_str()
-                        .or_decode("holding: missing asset type")?,
-                )?;
-                if native_asset(&asset) {
-                    continue;
-                }
-                let amount = units(&row["amount"])?;
-                let decimals = precision(row)?;
-                let holding = holdings.entry(asset).or_insert((0, decimals));
-                if holding.1 != decimals {
-                    return Err(ApiError::Decode(
-                        "inconsistent Aptos token precision".into(),
-                    ));
-                }
-                holding.0 = holding
-                    .0
-                    .checked_add(amount)
-                    .or_decode("Aptos holdings overflow")?;
+        let rows = self
+            .read_all(
+                "query Holdings($owner:String!,$after:String!,$limit:Int!){current_fungible_asset_balances(where:{owner_address:{_eq:$owner},storage_id:{_gt:$after}},order_by:{storage_id:asc},limit:$limit){storage_id asset_type amount metadata{decimals}}}",
+                json!({"owner": address}),
+                "current_fungible_asset_balances",
+                "storage_id",
+                "storage objects",
+            )
+            .await?;
+        for row in &rows {
+            let asset = asset_identifier(
+                row["asset_type"]
+                    .as_str()
+                    .or_decode("holding: missing asset type")?,
+            )?;
+            if native_asset(&asset) {
+                continue;
             }
-            if rows.len() < 1000 {
-                return Ok(holdings
-                    .into_iter()
-                    .filter(|(_, (amount, _))| *amount > 0)
-                    .map(|(contract, (balance_raw, decimals))| HeldToken {
-                        standard: None,
-                        contract,
-                        balance_raw,
-                        decimals: Some(decimals),
-                    })
-                    .collect());
+            let amount = units(&row["amount"])?;
+            let decimals = precision(row)?;
+            let holding = holdings.entry(asset).or_insert((0, decimals));
+            if holding.1 != decimals {
+                return Err(ApiError::Decode(
+                    "inconsistent Aptos token precision".into(),
+                ));
             }
-            let next = rows
-                .last()
-                .and_then(|row| row["storage_id"].as_str())
-                .or_decode("holding: missing storage cursor")?;
-            if next <= after.as_str() {
-                return Err(ApiError::Decode("indexer repeated storage cursor".into()));
-            }
-            after = next.into();
+            holding.0 = holding
+                .0
+                .checked_add(amount)
+                .or_decode("Aptos holdings overflow")?;
         }
-        Err(ApiError::Rejected(
-            "Aptos discovery exceeds 10000 storage objects; use a narrower indexed source".into(),
-        ))
+        Ok(holdings
+            .into_iter()
+            .filter(|(_, (amount, _))| *amount > 0)
+            .map(|(contract, (balance_raw, decimals))| HeldToken {
+                standard: None,
+                contract,
+                balance_raw,
+                decimals: Some(decimals),
+            })
+            .collect())
     }
     pub async fn fetch_history_page(
         &self,
@@ -399,34 +442,53 @@ mod tests {
             Some(padded_address("0xbeef").unwrap().as_str())
         );
     }
-    /// Holdings of a thousand storage objects to a page, the first all APT
-    /// (no token), the second the token at `decimals`.
-    async fn holdings(decimals: u64) -> Result<Vec<HeldToken>, ApiError> {
+    /// An indexer holding `rows` (in `storage_id` order), which answers a
+    /// page as Hasura does: the rows after `$after`, at most `$limit` and
+    /// never more than `max_rows`.
+    async fn indexer(rows: Vec<Value>, max_rows: usize) -> wiremock::MockServer {
         use wiremock::{Mock, MockServer, Request, ResponseTemplate, matchers::any};
         let server = MockServer::start().await;
         Mock::given(any())
             .respond_with(move |request: &Request| {
                 let body: Value = serde_json::from_slice(&request.body).unwrap();
-                let rows: Vec<Value> = match body["variables"]["after"].as_str().unwrap() {
-                    "" => (0..1000)
-                        .map(|n| {
-                            json!({"storage_id": format!("{n:04}"),
-                            "asset_type": "0x1::aptos_coin::AptosCoin", "amount": "1"})
-                        })
-                        .collect(),
-                    "0999" => vec![json!({"storage_id": "1000",
-                        "asset_type": format!("0x{}", "44".repeat(32)), "amount": "2500000",
-                        "metadata": {"decimals": decimals}})],
-                    other => panic!("unexpected cursor {other}"),
-                };
+                let after = body["variables"]["after"].as_str().unwrap();
+                let limit = body["variables"]["limit"].as_u64().unwrap() as usize;
+                let page: Vec<Value> = rows
+                    .iter()
+                    .filter(|row| row["storage_id"].as_str().unwrap() > after)
+                    .take(limit.min(max_rows))
+                    .cloned()
+                    .collect();
                 ResponseTemplate::new(200)
-                    .set_body_json(json!({"data": {"current_fungible_asset_balances": rows}}))
+                    .set_body_json(json!({"data": {"current_fungible_asset_balances": page}}))
             })
             .mount(&server)
             .await;
+        server
+    }
+
+    /// `count` storage objects of APT, then the token at `decimals`.
+    fn storage(count: usize, decimals: u64) -> Vec<Value> {
+        let mut rows: Vec<Value> = (0..count)
+            .map(|n| {
+                json!({"storage_id": format!("{n:05}"),
+                    "asset_type": "0x1::aptos_coin::AptosCoin", "amount": "1"})
+            })
+            .collect();
+        rows.push(json!({"storage_id": format!("{count:05}"),
+            "asset_type": format!("0x{}", "44".repeat(32)), "amount": "2500000",
+            "metadata": {"decimals": decimals}}));
+        rows
+    }
+
+    async fn holdings_from(server: &wiremock::MockServer) -> Result<Vec<HeldToken>, ApiError> {
         AptosIndexerClient::new(Arc::new(vec![server.uri()]))
             .fetch_holdings(&format!("0x{}", "11".repeat(32)))
             .await
+    }
+
+    async fn holdings(decimals: u64) -> Result<Vec<HeldToken>, ApiError> {
+        holdings_from(&indexer(storage(1000, decimals), 1000).await).await
     }
 
     /// A full page is followed from its last storage object to the next;
@@ -440,6 +502,30 @@ mod tests {
                 .collect::<Vec<_>>(),
             [(format!("0x{}", "44".repeat(32)), 2_500_000, Some(6))]
         );
+    }
+
+    /// An indexer answering fewer rows than asked, with more after them, is
+    /// read on to its empty page: the token past its short pages is held.
+    #[tokio::test]
+    async fn holdings_are_read_past_a_page_shorter_than_asked() {
+        let server = indexer(storage(1000, 6), 100).await;
+        let held = holdings_from(&server).await.unwrap();
+        assert_eq!(held.len(), 1);
+        assert_eq!(held[0].balance_raw, 2_500_000);
+        assert_eq!(server.received_requests().await.unwrap().len(), 12);
+    }
+
+    /// Holdings past the storage objects one read takes are refused rather
+    /// than listed short.
+    #[tokio::test]
+    async fn holdings_past_the_read_bound_are_refused() {
+        let server = indexer(storage(LIST_ROWS, 6), 1000).await;
+        assert!(matches!(
+            holdings_from(&server).await,
+            Err(ApiError::Rejected(_))
+        ));
+        let server = indexer(storage(LIST_ROWS - 1, 6), 1000).await;
+        assert_eq!(holdings_from(&server).await.unwrap().len(), 1);
     }
 
     #[tokio::test]

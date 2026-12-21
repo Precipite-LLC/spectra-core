@@ -32,18 +32,21 @@ marks one the second pass could not settle from the code alone.
   small payment.
 - [ ] **Bound the fees a ceiling still misses.** An EVM fee history is one
   endpoint's answer, held only by the tip and base-fee ceilings
-  (`core/src/api/evm_json_rpc.rs`). A fee bump raises the fees
-  `eth_getTransactionByHash` reports and signs them as custom fees, which no
-  ceiling holds (`core/src/service/owned_send.rs`). The tip ceilings of the
-  networks not re-sampled on 2026-12-16 still rest on one block's samples, not
-  the four-block median the tip now is: the median would tighten Mantle, Sei,
+  (`core/src/api/evm_json_rpc.rs`). The tip ceilings of the networks not
+  re-sampled on 2026-12-16 still rest on one block's samples, not the
+  four-block median the tip now is: the median would tighten Mantle, Sei,
   Celo, Cronos EVM, Berachain, Arc, Polygon Amoy, BNB testnet, Cronos EVM
   Testnet and 0G Galileo and raise Polygon PoS and Monad
   (`audits/networks/evm-tips.json`). Avalanche, Flare and peaq serve little
-  fee history, so their ceilings rest on thin data. An Aptos MultiKey transfer
-  is signed for a fixed 10,000 gas units, unsimulated, at a gas unit price
-  with no ceiling (`core/src/service/multisig/aptos.rs`), and Aptos staking's
-  gas unit price has none either (`core/src/service/staking_protocols.rs`).
+  fee history, so their ceilings rest on thin data. What an Aptos
+  delegation-pool call uses was not measured: one using more than 13,333
+  units is signed at the 20,000 ceiling without its half again of headroom
+  (`core/src/service/staking_protocols.rs`).
+- [ ] **Check a replaced send's nonce when it was signed elsewhere.** A
+  replacement of a send this wallet did not sign takes its nonce and fees
+  from `eth_getTransactionByHash`, unchecked against the hash or the sender
+  (`fetch_submitted_transaction` in `core/src/api/evm_json_rpc.rs`): a node
+  naming another nonce turns a speed-up into a second send.
 - [ ] **Review and bound the fee of a Safe execution.** Executing a Safe
   transaction signs the executing owner's own transaction in the same call,
   at a fee the session's review shows as zero
@@ -65,11 +68,10 @@ marks one the second pass could not settle from the code alone.
   call can need more energy than was reserved; an endpoint that serves
   `estimateenergy` would bound a call that forwards or reads its remaining
   energy, and neither built-in endpoint does.
-- [ ] **Price a changeless spend without its change output.** `select`
-  (`core/src/service/send_stage/utxo.rs`) prices every spend with a change
-  output, so a spend whose change does not stand, a maximum among them, pays
-  that output's weight too (31 vB for P2WPKH, 43 for P2TR); changing it also
-  changes fee bumps and CPFP (`core/src/service/send_stage/fee_bump.rs`).
+- [ ] **Price a changeless Litecoin spend without its change output.**
+  `prepare_litecoin` (`core/src/service/send_stage/litecoin.rs`) prices
+  every spend with a change output, so a spend whose change does not stand
+  pays that output's weight too.
 - [ ] **State the fee a Sui transfer is charged.** A Sui quote and review
   state the transfer's gas budget, 0.01 SUI, as its fee
   (`Chain::static_fee_units` in `core/src/registry/send.rs`); the transfer is
@@ -150,11 +152,24 @@ marks one the second pass could not settle from the code alone.
   has sent again. An Algorand node that states a future round and a header
   for it dated now is not caught: a header is not checked against its
   block's certificate.
-- [ ] **Close a send that expired without landing, outside Hedera and
-  Algorand.** An XRP Ledger payment past its `LastLedgerSequence`, a
-  Substrate transaction past its last valid block and every other expired
-  send stay Pending: `core/src/service/pending_status.rs` proves an expiry
-  without a landing on Hedera and Algorand alone.
+- [ ] **Close an expired send on the remaining networks.** Hedera,
+  Algorand, the XRP Ledger, Stellar and Substrate close a send no status
+  read finds once its window is proved over
+  (`core/src/service/pending_status.rs`); every other expiring send stays
+  Pending. What would prove each: Aptos, the ledger's time past the
+  expiration and the account's sequence number not past the transaction's;
+  Cosmos, a height past the timeout height and the account's sequence at
+  the transaction's; Tezos, a final head past the branch's last level and
+  the source's counter below the operation's; NEAR, the block hash invalid
+  at a final block and the access key's nonce below the transaction's;
+  TON, a masterchain block dated past `valid_until` and the wallet's seqno
+  at the transfer's; Cardano, a tip past the TTL by a rollback-safe depth
+  and every input unspent; Solana, the blockhash invalid and no signature
+  status, both at `finalized`; Zcash transparent, a tip past the expiry
+  height and the inputs unspent. Tron, VeChain, ICP and shielded Zcash
+  have no account counter to read, so theirs rests on a complete history.
+  An XRP Ledger multisig submission keeps no history record and is not
+  polled (`core/src/service/multisig/xrp.rs`).
 - [ ] **Do not mark a replaced send failed on a node's acceptance.** When a
   node accepts a Bitcoin replacement the original is marked failed at once
   (`core/src/service/send_stage/fee_bump.rs`); if the original confirms
@@ -179,22 +194,24 @@ marks one the second pass could not settle from the code alone.
   wallet's key, or a Plutus script that checks it among the required
   signers, is signed for with no debit shown, since core cannot tell whose
   funds it holds.
-- [ ] **Check a Tron multisig token transfer's contract.** A
-  `TriggerSmartContract` session read from another signer may name any
-  contract (`core/src/send/tron_multisig.rs`); its review shows the address
-  as the asset and the raw amount, with no check against the token list and
-  no decimals (`core/src/service/multisig/tron.rs`), so a contract that is
-  no token reads as a token transfer. The review's fee leaves out bandwidth.
-- [ ] **Read a Cardano multisig recipient's address type and network.** An
-  imported transaction's output address is shown by its header's network
-  bits alone (`address` in `core/src/send/cardano_multisig.rs`). Reported,
-  not reproduced: a Byron output is co-signed and shown as a test-network
-  address.
-- [ ] **Say why ADA beside a native asset is not spendable from a Cardano
-  multisig account.** A session draws only on outputs that hold ADA alone
-  (`core/src/service/multisig/cardano.rs`), so an amount the account's
-  balance covers is refused as insufficient funds when the rest sits in an
-  output with a token.
+- [ ] **Show a Tron multisig token transfer's symbol and decimals.** A
+  session paying a TRC-10 or TRC-20 token is checked against the wallet's
+  token list (`core/src/service/multisig/tron.rs`) but its review shows the
+  contract or asset ID and the raw amount: `MultisigOutput` has no field
+  for a symbol or decimals, an FFI field and a row in both apps. A Cardano
+  session's native-asset rows read the same way, and `MultisigInput` names
+  no asset (`core/src/service/multisig/cardano.rs`).
+- [ ] **List the other multisig sessions when one cannot be reviewed.**
+  `multisig_sessions` (`core/src/service/multisig/mod.rs`) fails the whole
+  list on one session whose review fails, as a stored Tron session with a
+  lifetime past a day or a Cardano one paying a Byron output now does.
+- [ ] **Read a Byron address.** `decode_cardano_addr_bytes`
+  (`core/src/derivation/cardano.rs`) reads text that is not bech32 as
+  base58check, but a Byron address is plain base58 with a CRC32 inside its
+  CBOR, so none decodes; a multisig session refuses a Byron output for it
+  (`core/src/send/cardano_multisig.rs`). A pointer address is taken without
+  the ledger's check of its variable-length integers
+  (`core/src/validation/address.rs`).
 - [ ] **Decode what a Safe transaction calls.** A session read from another
   owner shows a call to another contract as its address, native value and
   call data in hex (`core/src/service/multisig/safe.rs`), so an ERC-20
@@ -216,12 +233,6 @@ marks one the second pass could not settle from the code alone.
   endpoint that does not answer `Metadata_metadata_at_version`, stops them
   too; the built-in endpoints other than each network's first were not
   checked for it.
-- [ ] **Count a Cardano script's key once across branches.** The
-  threshold counts branch by branch (`min_signers`, `fewest_within` in
-  `core/src/derivation/cardano_script.rs`), so a key two branches name
-  counts twice and the threshold shown is too high; `min_signers`, the
-  account's, ignores time bounds; and a session's signed count includes a
-  key whose branch its validity leaves out.
 - [ ] **Key a stored send's review digest.** A transfer's payload is held
   to its view (`validate_transfer` in `core/src/send/stages.rs`), but the
   digest is unkeyed: a row whose view, request and payload are rewritten
@@ -296,19 +307,23 @@ marks one the second pass could not settle from the code alone.
   daemon (`core/data/endpoints.toml`), read without checking proof of work:
   it can show payments that do not exist, choose decoys and withhold
   transactions, and when it is down there is no Monero.
-- [ ] **Read every list to its end.** Fractal's spendable set stops at
-  500 outputs with nothing said (`fetch_utxos` in
-  `core/src/api/unisat_open_api.rs`), and a Bitcoin or Fractal send leaves
-  out plain outputs past the indexer's 500
-  (`core/src/service/send_stage/utxo.rs`). Babylon's delegations are one
-  page with `next_key` unread (`core/src/api/cosmos_rest/babylon.rs`), and
-  an XRP Ledger `account_objects` marker is not followed
-  (`core/src/api/xrpl_json_rpc.rs`). A Koios list is taken as ended on a
-  page under 1,000 rows, which an endpoint with a lower row cap would cut
-  short (`core/src/api/koios.rs`). Reported, not checked: the caps of
-  WhatsOnChain's unspent read, Blockscout's `tokenlist`, the Aptos indexer
-  and TronGrid's TRC-20 holdings. A tracked token missing from a holdings
-  list reads as a balance of 0 (`core/src/service/network_tokens.rs`).
+- [ ] **Read every list to its end.** A Bitcoin or Fractal send leaves
+  out plain outputs past the Ordinals indexer's 500
+  (`core/src/service/send_stage/utxo.rs`): the list is an allowlist, so
+  the send spends less than the address holds, with nothing said. TON's
+  jetton list is taken as ended on a page under its size, and a row that
+  does not parse is dropped (`core/src/api/toncenter_v3.rs`). Koios's
+  lookups by key (`/utxo_info`, `/asset_info`) are not paged, so a row cap
+  below the keys asked for reads as absent, and its 1 kB request body
+  limit fails a wallet of many addresses (`core/src/api/koios.rs`).
+  Routescan's order across pages is not documented
+  (`core/src/api/blockscout.rs`). An XRP Ledger `account_lines` read pages
+  at `validated` without holding one ledger
+  (`core/src/api/xrpl_json_rpc.rs`).
+- [ ] **Name every kind of object that blocks closing an XRP Ledger
+  account.** The refusal names trust lines, escrows, payment channels and
+  checks; the ledger's set is wider (NFT pages, AMM and MPT entries among
+  them) (`core/src/service/wallet_closing.rs`).
 - [ ] **List approvals beyond ERC-20 `approve`.** The approvals list
   covers ERC-20 `approve` alone, not Permit2 or `setApprovalForAll`
   (`core/src/service/wallet_approvals.rs`).
@@ -731,9 +746,7 @@ keep. None changes what a transaction pays today.
   7,200-slot lifetime in three constants; `/epoch_params` fetched twice
   (`core/src/api/koios.rs`); address-shape rules in four places;
   `total_collateral` parsed and unused (`core/src/send/cardano_dapp.rs`);
-  Koios's number-or-string fields parsed per call site; a native script's
-  key hashes decoded from hex on every evaluation
-  (`core/src/derivation/cardano_script.rs`).
+  Koios's number-or-string fields parsed per call site.
 - [ ] **Account networks.** XRP Ledger and Stellar single-key and multisig
   builders kept apart; TON's relaxed internal message built in
   `send/ton.rs` and `send/ton_multisig.rs`, and `derive_ton_seed`

@@ -101,8 +101,11 @@ async fn trc10_and_trc20_refresh_as_distinct_assets_and_survive_reopen() {
             .await;
     }
     Mock::given(method("GET"))
-        .and(path(format!("/v1/accounts/{owner}")))
-        .respond_with(ResponseTemplate::new(200).set_body_json(json!({"data": [{"trc20": []}]})))
+        .and(path(format!("/v1/accounts/{owner}/trc20/balance")))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_body_json(json!({"data": [], "success": true, "meta": {"page_size": 0}})),
+        )
         .expect(1)
         .mount(&server)
         .await;

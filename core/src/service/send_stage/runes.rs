@@ -123,8 +123,11 @@ impl WalletService {
         let id = rune.to_string();
         let mut holding = Vec::new();
         for source in self.account_utxo_send_sources(wallet_id, chain).await? {
-            let outputs = ordinals.fetch_rune_outputs(&source.address, &rune).await?;
-            if outputs.items.is_empty() {
+            let outputs = ordinals
+                .fetch_rune_outputs(&source.address, &rune)
+                .await?
+                .whole()?;
+            if outputs.is_empty() {
                 continue;
             }
             let inscribed = ordinals.fetch_inscribed_outputs(&source.address).await?;
@@ -141,7 +144,7 @@ impl WalletService {
                 .into_iter()
                 .map(|output| (output.txid, output.vout))
                 .collect();
-            for output in outputs.items {
+            for output in outputs {
                 let held = output
                     .runes
                     .iter()

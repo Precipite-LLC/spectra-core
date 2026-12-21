@@ -1,5 +1,142 @@
 # Changelog
 
+## Beta 294: Close expired sends; check multisig reviews; bound fees
+
+- **An expired XRP Ledger, Stellar or Substrate send is closed as expired**
+  (`service/pending_status.rs`, `xrp_unlanded`, `stellar_unlanded`,
+  `substrate_unlanded` in `service/send_stage/`, `fetch_expiry` in
+  `api/xrpl_json_rpc.rs` and `api/horizon.rs`, `finalized_nonce_at` in
+  `api/substrate_json_rpc/`)
+  - An XRP Ledger send no status read finds closes once the device's clock
+    allows its 20 ledgers to have passed (1.95 seconds each) and a verified
+    node's validated ledger past its last holds the sender's sequence at the
+    transaction's (before: Pending for good).
+  - A Stellar send closes once its time bounds ended a minute before the
+    device's clock and Horizon's last ledger, and the account's sequence is
+    short of the transaction's.
+  - A Substrate send closes once every finalized block of its era is read
+    and the sender's nonce at the last is not past the transaction's.
+  - A sequence or nonce another transaction took leaves the send Pending.
+- **Closing an XRP Ledger account counts every page of deletion blockers**
+  (`deletion_blockers` in `api/xrpl_json_rpc.rs`): `account_objects` is
+  read by its marker at one validated ledger (before: one page, which could
+  be empty with blockers behind it).
+- **A Tron multisig token session pays a token the wallet tracks**
+  (`service/multisig/tron.rs`, `send/tron_multisig.rs`)
+  - A TRC-10 or TRC-20 session is refused unless the wallet's token list
+    names its asset or contract, when built or read in, before each
+    signature and before the broadcast.
+  - A transaction read in is refused when its expiration is not within a
+    day after its timestamp.
+  - What `send::tron` would not write, read in, is refused as not an
+    ordinary transfer (before: with the encoder's own sentences).
+- **A Cardano script's threshold counts each key once, as the ledger
+  evaluates it** (`derivation/cardano_script.rs`,
+  `service/multisig/cardano.rs`)
+  - A session's threshold is the exact fewest distinct keys within its
+    validity (before: summed branch by branch).
+  - The account's threshold is the fewest keys in the slot most favourable
+    to the script (before: time bounds ignored).
+  - A key whose `sig` cannot hold within the validity weighs 0 and is not
+    counted as signed.
+  - A script of more than 16 keys or 64 parts, or one no keys satisfy in
+    any slot, is refused.
+- **A Cardano multisig output is read by its address type and the account's
+  network** (`address`, `payable` in `send/cardano_multisig.rs`): a Byron
+  output, another network's, and a reward or malformed address are refused
+  (before: written by the header's network bit alone).
+- **A Cardano multisig session spends outputs holding native assets and
+  returns every one to the script** (`create_cardano`, `review`, `decode`,
+  `returns_assets`)
+  - Building draws on every output, ADA alone first (before: ADA beside a
+    token was insufficient funds).
+  - A transaction read in that pays an asset out, mints, burns or drops one
+    is refused.
+  - A review lists each asset as an output row of its own.
+- **An Aptos MultiKey transfer is signed for measured gas within the
+  ceilings** (`service/multisig/aptos.rs`, `send/aptos_multikey.rs`,
+  `send/aptos.rs`)
+  - Gas is half again what a simulation used, at most 20,000 units, at a
+    gas unit price of at most 10,000 octas, and the transfer is simulated
+    again before each signature and the submission (before: a fixed 10,000
+    units, unsimulated, at any price).
+  - A session read in above either ceiling is refused.
+  - `Chain::aptos_max_gas_amount` is removed.
+- **Aptos staking is signed for measured gas within the ceilings**
+  (`service/staking_protocols.rs`, `simulate_staking` in
+  `api/aptos_rest.rs`): the same measure and ceilings as a transfer
+  (before: the node's own estimate and price).
+- **An EVM replacement reads the send it replaces from its signed bytes and
+  is held to the fee ceilings** (`replacement_draft`,
+  `signed_evm_transaction`, `replacement_fees` in `service/owned_send.rs`)
+  - A send signed here gives its nonce and fees from the stored bytes,
+    checked against its hash (before: a node's report).
+  - A replacement whose tip, legacy gas price or max fee passes the
+    network's ceilings is refused.
+- **A UTXO spend is priced over the transaction it builds** (`select`,
+  `most_sendable` in `service/send_stage/utxo.rs`)
+  - A spend whose change does not stand has no change output and pays the
+    fee of the transaction without one (before: priced with it).
+  - A quoted maximum is what the largest coins leave after that fee, and a
+    coin worth less than it adds to the fee is left out.
+  - Coins that pay the fee without change but not with it now build
+    (before: another coin, or insufficient funds).
+- **A Bitcoin replacement's coins are chosen by what it must pay**
+  (`FeePolicy::Replacement`, `bitcoin_replacement` in
+  `service/send_stage/fee_bump.rs`): the rate and the BIP-125 floor are
+  both priced over each shape's size, and the rate a refusal names is the
+  least at which one builds.
+- **Lists are read to their end or refused** (`api/unisat_open_api.rs`,
+  `api/cosmos_rest/`, `api/koios.rs`, `api/whatsonchain.rs`,
+  `api/aptos_indexer.rs`, `api/trongrid_v1.rs`)
+  - Fractal's spendable set and a rune send refuse an address the indexer
+    lists only in part (before: the first 500 outputs).
+  - Babylon's active set and finality providers follow `next_key`.
+  - A Koios list ends on an empty page, and a balance is one paged list.
+  - WhatsOnChain's unspent outputs are read from its paged route, leaving
+    out those spent in the mempool (before: capped at 1,000).
+  - The Aptos indexer's lists end on an empty page; TRC-20 holdings are
+    read from `trc20/balance` page by page.
+- **A listed token whose balance cannot be read keeps its balance**
+  (`service/network_tokens.rs`, `TokenList` in `api/blockscout.rs`; before:
+  it read as 0).
+- **Strings**: nine sentences added and one removed
+  (`strings/RuntimeStrings.*.json`, 2,498 → 2,506 keys).
+
+Measured:
+- 2026-12-21: `make lint`, `make test` and `make test-cli` pass.
+- 2026-12-21: read-only probes of the indexers' paging, recorded in
+  [audits/security/notes.md](../audits/security/notes.md).
+
+Tests: 51 new
+- Expiry 5: a send closed without the whole proof on the XRP Ledger,
+  Stellar or Substrate; a found transaction closed as expired.
+- XRP Ledger 1: deletion blockers behind an empty first page.
+- Tron multisig 4: a transaction that is not one ordinary transfer of a
+  tracked token read in, signed or broadcast.
+- Cardano multisig 12: a shared key counted twice, a threshold blind to
+  time, an unbounded or unsatisfiable script, an asset paid out, dropped,
+  minted or burned, an address read by its network bit alone.
+- Aptos 6: gas unmeasured or past its ceilings on a MultiKey transfer or a
+  staking action; a simulation body that is not the SDK's.
+- EVM replacement 4: a node's word for a send signed here; a replacement
+  past the ceilings.
+- UTXO 6: a change output paid for and not built; a maximum the build does
+  not sign to the unit; a priced size that is not the signed one.
+- Lists 13: a list cut short by a lower server cap or a short page; a
+  list past its bound answered short.
+
+Docs: `CHAIN-SUPPORT.md` (UTXO fees and fee bumps, inscriptions, Babylon,
+BSV, EVM replacements and tokens, Tron tokens and multisig, XRP Ledger and
+Stellar expiry, Cardano Koios and multisig, Aptos fees, multisig and
+staking, Substrate transfers); `OPEN-ITEMS.md` (8 items replaced or
+removed, 5 added); `tests/README.md` (two suites, four generators);
+`audits/security` (12 rows changed, 5 new).
+
+Total: 58 .rs files changed (0 new), +5,497 −1,124 lines; data: three
+string tables, four fixtures, four vector generators, nine acceptance
+files; dependencies unchanged; `cargo test` passing 2143 → 2192.
+
 ## Beta 293: Name expired sends; start new Zcash accounts below the tip
 
 - **A send closed for its expiry says so** (`TransactionFailure::Expired`

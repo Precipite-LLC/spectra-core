@@ -93,7 +93,7 @@
   {
    "id": "CORE-7",
    "area": "Secrets, derivation, amounts and the send flow",
-   "finding": "A fee a server stated had no ceiling: the XRP Ledger's was a fresh read at build bounded only by the supply while the review kept the quote's, Stellar's was truncated to 32 bits, and UTXO fee rates had no upper bound; those now have ceilings and state the built fee, an EVM fee still has none, and only an EVM build is refused above its reviewed fee (\"Refuse a built fee above the reviewed one outside EVM\"); Algorand, VeChainThor, Hedera, Cardano and a Babylon registration's gas now have ceilings too; a suggested EVM tip or gas price now has a per-network ceiling; a UTXO fee from any source and an XRP signer-list session's whole fee are now held to their ceilings; an EVM base fee and an Aptos gas unit price now have ceilings, and a fee bump's fees, read from the replaced transaction, still have none.",
+   "finding": "A fee a server stated had no ceiling: the XRP Ledger's was a fresh read at build bounded only by the supply while the review kept the quote's, Stellar's was truncated to 32 bits, and UTXO fee rates had no upper bound; those now have ceilings and state the built fee, an EVM fee still has none, and only an EVM build is refused above its reviewed fee (\"Refuse a built fee above the reviewed one outside EVM\"); Algorand, VeChainThor, Hedera, Cardano and a Babylon registration's gas now have ceilings too; a suggested EVM tip or gas price now has a per-network ceiling; a UTXO fee from any source and an XRP signer-list session's whole fee are now held to their ceilings; an EVM base fee and an Aptos gas unit price now have ceilings, and a fee bump's fees, read from the replaced transaction, still have none. An EVM replacement's fees and an Aptos MultiKey or staking transaction's gas are now held to ceilings.",
    "where": [
     "core/src/service/send_stage/xrp.rs",
     "core/src/api/xrpl_json_rpc.rs",
@@ -106,7 +106,7 @@
    "severity": "funds",
    "state": "fixed-in-part",
    "open_item": "Bound the fees a ceiling still misses",
-   "checked": "2026-12-16"
+   "checked": "2026-12-21"
   },
   {
    "id": "CORE-8",
@@ -680,15 +680,15 @@
   {
    "id": "CORE-39",
    "area": "Secrets, derivation, amounts and the send flow",
-   "finding": "An Algorand or Hedera send closed for its expiry, and every other expired send, has no failure reason of its own: `TransactionFailure` has no variant for an expiry, and an expired XRP Ledger or Substrate send stays pending. `TransactionFailure::Expired` now names an Algorand or Hedera expiry.",
+   "finding": "An Algorand or Hedera send closed for its expiry, and every other expired send, has no failure reason of its own: `TransactionFailure` has no variant for an expiry, and an expired XRP Ledger or Substrate send stays pending. `TransactionFailure::Expired` now names an Algorand or Hedera expiry. An expired XRP Ledger, Stellar or Substrate send is now closed as expired on its account's unused sequence or nonce.",
    "where": [
     "core/src/service/pending_status.rs",
     "core/src/store/persistence_models.rs"
    ],
    "severity": "information",
    "state": "fixed-in-part",
-   "open_item": "Close a send that expired without landing, outside Hedera and Algorand",
-   "checked": "2026-12-20"
+   "open_item": "Close an expired send on the remaining networks",
+   "checked": "2026-12-21"
   },
   {
    "id": "SEND-1",
@@ -1398,7 +1398,7 @@
   {
    "id": "NET-11",
    "area": "Network trust and dependencies",
-   "finding": "List reads that end short with nothing said: Fractal's spendable set and a Bitcoin send's plain outputs past the Ordinals indexer's 500, Babylon's delegations past one page, an XRP Ledger `account_objects` marker; a tracked token missing from a holdings list reads as a balance of 0.",
+   "finding": "List reads that end short with nothing said: Fractal's spendable set and a Bitcoin send's plain outputs past the Ordinals indexer's 500, Babylon's delegations past one page, an XRP Ledger `account_objects` marker; a tracked token missing from a holdings list reads as a balance of 0. Fractal's set, Babylon's lists, the `account_objects` marker, Koios's lists, WhatsOnChain's unspent outputs (capped at 1,000 unsaid), the Aptos indexer and TronGrid's TRC-20 holdings are now read to their end or refused, and a token whose listed balance cannot be read keeps its balance.",
    "where": [
     "core/src/api/unisat_open_api.rs",
     "core/src/service/send_stage/utxo.rs",
@@ -1407,9 +1407,9 @@
     "core/src/service/network_tokens.rs"
    ],
    "severity": "information",
-   "state": "open",
+   "state": "fixed-in-part",
    "open_item": "Read every list to its end",
-   "checked": "2026-12-20"
+   "checked": "2026-12-21"
   },
   {
    "id": "BTC-1",
@@ -1775,6 +1775,19 @@
    "state": "open",
    "open_item": "Bitcoin scripts, addresses and fees",
    "checked": "2026-12-12"
+  },
+  {
+   "id": "UTXO-10",
+   "area": "UTXO networks other than Bitcoin",
+   "finding": "A spend whose change did not stand paid for a change output it did not have, and a quoted maximum spent every coin at that price; a spend is now priced over the transaction built. Litecoin's own stage still prices with change.",
+   "where": [
+    "core/src/service/send_stage/utxo.rs",
+    "core/src/service/send_stage/litecoin.rs"
+   ],
+   "severity": "funds",
+   "state": "fixed-in-part",
+   "open_item": "Price a changeless Litecoin spend without its change output",
+   "checked": "2026-12-21"
   },
   {
    "id": "PRIV-1",
@@ -2196,14 +2209,14 @@
   {
    "id": "EVM-7",
    "area": "EVM networks, Safe multisig and ENS",
-   "finding": "A fee bump raises the fees `eth_getTransactionByHash` reports for the replaced transaction and signs them as custom fees, which no ceiling holds.",
+   "finding": "A fee bump raises the fees `eth_getTransactionByHash` reports for the replaced transaction and signs them as custom fees, which no ceiling holds. A replacement of a send signed here now reads its nonce and fees from the stored signed bytes, and every replacement's fees are held to the tip and base-fee ceilings.",
    "where": [
     "core/src/service/owned_send.rs"
    ],
    "severity": "funds",
-   "state": "open",
-   "open_item": "Bound the fees a ceiling still misses",
-   "checked": "2026-12-16"
+   "state": "fixed",
+   "open_item": "",
+   "checked": "2026-12-21"
   },
   {
    "id": "EVM-8",
@@ -2216,6 +2229,18 @@
    "state": "fixed",
    "open_item": "",
    "checked": "2026-12-20"
+  },
+  {
+   "id": "EVM-9",
+   "area": "EVM networks, Safe multisig and ENS",
+   "finding": "A replacement of a send signed elsewhere takes its nonce from `eth_getTransactionByHash`, unchecked against the hash or the sender, so a node naming another nonce turns a speed-up into a second send.",
+   "where": [
+    "core/src/api/evm_json_rpc.rs"
+   ],
+   "severity": "funds",
+   "state": "open",
+   "open_item": "Check a replaced send's nonce when it was signed elsewhere",
+   "checked": "2026-12-21"
   },
   {
    "id": "ACCT-1",
@@ -2460,7 +2485,7 @@
   {
    "id": "ACCT-12",
    "area": "Solana, Sui, Aptos and NEAR",
-   "finding": "An Aptos transfer was signed unsimulated for a fixed 10,000 gas units at a gas unit price with no ceiling, so one that aborts or runs out of gas was charged; a single-key transfer is now simulated, signed for half again its gas and refused above a price ceiling, and a MultiKey transfer and staking's gas unit price are not.",
+   "finding": "An Aptos transfer was signed unsimulated for a fixed 10,000 gas units at a gas unit price with no ceiling, so one that aborts or runs out of gas was charged; a single-key transfer is now simulated, signed for half again its gas and refused above a price ceiling, and a MultiKey transfer and staking's gas unit price are not. A MultiKey transfer and a staking action are now measured, signed within 20,000 units and priced within 10,000 octas a unit; what a delegation-pool call uses was not measured.",
    "where": [
     "core/src/service/send_stage/aptos.rs",
     "core/src/service/multisig/aptos.rs",
@@ -2469,7 +2494,7 @@
    "severity": "funds",
    "state": "fixed-in-part",
    "open_item": "Bound the fees a ceiling still misses",
-   "checked": "2026-12-16"
+   "checked": "2026-12-21"
   },
   {
    "id": "ACCT-13",
@@ -2631,15 +2656,15 @@
   {
    "id": "MISC-18",
    "area": "Tron, XRP Ledger and Stellar",
-   "finding": "A Tron multisig `TriggerSmartContract` session read from another signer may name any contract; its review shows the address as the asset and the raw amount, unchecked against the token list, so a contract that is no token reads as a token transfer.",
+   "finding": "A Tron multisig `TriggerSmartContract` session read from another signer may name any contract; its review shows the address as the asset and the raw amount, unchecked against the token list, so a contract that is no token reads as a token transfer. A token session is now refused unless the wallet's token list names its contract or asset, when read, before each signature and before the broadcast; the review still shows the raw amount.",
    "where": [
     "core/src/send/tron_multisig.rs",
     "core/src/service/multisig/tron.rs"
    ],
    "severity": "funds",
-   "state": "open",
-   "open_item": "Check a Tron multisig token transfer's contract",
-   "checked": "2026-12-12"
+   "state": "fixed-in-part",
+   "open_item": "Show a Tron multisig token transfer's symbol and decimals",
+   "checked": "2026-12-21"
   },
   {
    "id": "MISC-TD1",
@@ -2769,6 +2794,43 @@
    "checked": "2026-12-16"
   },
   {
+   "id": "MISC-23",
+   "area": "Tron, XRP Ledger and Stellar",
+   "finding": "Closing an XRP Ledger account counted its deletion blockers from one `account_objects` page, which rippled fills before it filters, so an account with blockers read as having none and an `AccountDelete` the ledger fails was signed; every page is now counted at one validated ledger.",
+   "where": [
+    "core/src/api/xrpl_json_rpc.rs"
+   ],
+   "severity": "funds",
+   "state": "fixed",
+   "open_item": "",
+   "checked": "2026-12-21"
+  },
+  {
+   "id": "MISC-24",
+   "area": "Tron, XRP Ledger and Stellar",
+   "finding": "The refusal to close an XRP Ledger account names four kinds of blocking object where the ledger's set is wider, and an `account_lines` read pages without holding one ledger.",
+   "where": [
+    "core/src/service/wallet_closing.rs",
+    "core/src/api/xrpl_json_rpc.rs"
+   ],
+   "severity": "information",
+   "state": "open",
+   "open_item": "Name every kind of object that blocks closing an XRP Ledger account",
+   "checked": "2026-12-21"
+  },
+  {
+   "id": "MISC-25",
+   "area": "Tron, XRP Ledger and Stellar",
+   "finding": "The multisig session list fails whole when one stored session's review fails.",
+   "where": [
+    "core/src/service/multisig/mod.rs"
+   ],
+   "severity": "availability",
+   "state": "open",
+   "open_item": "List the other multisig sessions when one cannot be reviewed",
+   "checked": "2026-12-21"
+  },
+  {
    "id": "CTIS-1",
    "area": "Cardano, TON, Internet Computer and Starknet",
    "finding": "A CIP-30 review counted a collateral input's ADA alone, so a page could name a wallet output that holds tokens as collateral, return them to its own address and take them by submitting the transaction as failed; this is refused now for every collateral input the wallet signs for.",
@@ -2838,14 +2900,14 @@
   {
    "id": "CTIS-6",
    "area": "Cardano, TON, Internet Computer and Starknet",
-   "finding": "Koios's /address_utxos and /account_addresses are read as one page, so past 1,000 rows token balances and the spendable set are cut short without notice. `/address_utxos` and `/asset_utxos` are now read page by page and refused past 10,000 rows; `/account_addresses` answers one row per stake address and was never cut short. A page under 1,000 rows is still taken as the last.",
+   "finding": "Koios's /address_utxos and /account_addresses are read as one page, so past 1,000 rows token balances and the spendable set are cut short without notice. `/address_utxos` and `/asset_utxos` are now read page by page and refused past 10,000 rows; `/account_addresses` answers one row per stake address and was never cut short. A page under 1,000 rows is still taken as the last. Every Koios list now ends only on an empty page; its lookups by key are not paged.",
    "where": [
     "core/src/api/koios.rs"
    ],
    "severity": "information",
    "state": "fixed-in-part",
    "open_item": "Read every list to its end",
-   "checked": "2026-12-20"
+   "checked": "2026-12-21"
   },
   {
    "id": "CTIS-7",
@@ -2901,7 +2963,7 @@
   {
    "id": "CTIS-9c",
    "area": "Cardano, TON, Internet Computer and Starknet",
-   "finding": "A Cardano multisig import co-signed a transaction that pays native assets, where the documentation says a session spends ADA alone; a transaction that moves one is now refused when read, reviewed, witnessed and submitted, and a session built here spends outputs of ADA alone.",
+   "finding": "A Cardano multisig import co-signed a transaction that pays native assets, where the documentation says a session spends ADA alone; a transaction that moves one is now refused when read, reviewed, witnessed and submitted, and a session built here spends outputs of ADA alone. A session may now spend an output holding native assets, returning every one to the script; paying one out, minting or burning is refused.",
    "where": [
     "core/src/send/cardano_multisig.rs",
     "core/src/service/multisig/cardano.rs",
@@ -2909,45 +2971,45 @@
    ],
    "severity": "information",
    "state": "fixed",
-   "open_item": null,
-   "checked": "2026-12-12"
+   "open_item": "",
+   "checked": "2026-12-21"
   },
   {
    "id": "CTIS-10",
    "area": "Cardano, TON, Internet Computer and Starknet",
-   "finding": "A Cardano multisig import shows an output's address by its header's network bits alone, without reading its type or the wallet's network; reported from reading and not reproduced: a Byron output is co-signed and shown as a test-network address.",
+   "finding": "A Cardano multisig import shows an output's address by its header's network bits alone, without reading its type or the wallet's network; reported from reading and not reproduced: a Byron output is co-signed and shown as a test-network address. An output is now read by its type and the account's network; a Byron output is refused, since core does not decode one.",
    "where": [
     "core/src/send/cardano_multisig.rs"
    ],
    "severity": "information",
-   "state": "open",
-   "open_item": "Read a Cardano multisig recipient's address type and network",
-   "checked": "2026-12-12"
+   "state": "fixed-in-part",
+   "open_item": "Read a Byron address",
+   "checked": "2026-12-21"
   },
   {
    "id": "CTIS-11",
    "area": "Cardano, TON, Internet Computer and Starknet",
-   "finding": "A Cardano multisig session draws only on outputs of ADA alone, so an amount the account's balance covers is refused as insufficient funds when the rest sits in an output with a native asset.",
+   "finding": "A Cardano multisig session draws only on outputs of ADA alone, so an amount the account's balance covers is refused as insufficient funds when the rest sits in an output with a native asset. A session now spends outputs holding native assets and returns every asset to the script.",
    "where": [
     "core/src/service/multisig/cardano.rs"
    ],
    "severity": "availability",
-   "state": "open",
-   "open_item": "Say why ADA beside a native asset is not spendable from a Cardano multisig account",
-   "checked": "2026-12-12"
+   "state": "fixed",
+   "open_item": "",
+   "checked": "2026-12-21"
   },
   {
    "id": "CTIS-12",
    "area": "Cardano, TON, Internet Computer and Starknet",
-   "finding": "A Cardano script's threshold counts a key once per branch that names it and the account's ignores time bounds, so the threshold shown can be too high, and a session's signed count includes a key whose branch its validity leaves out.",
+   "finding": "A Cardano script's threshold counts a key once per branch that names it and the account's ignores time bounds, so the threshold shown can be too high, and a session's signed count includes a key whose branch its validity leaves out. Thresholds are now the exact fewest distinct keys under the ledger's evaluation, and a key that cannot count weighs nothing.",
    "where": [
     "core/src/derivation/cardano_script.rs",
     "core/src/service/multisig/cardano.rs"
    ],
    "severity": "information",
-   "state": "open",
-   "open_item": "Count a Cardano script's key once across branches",
-   "checked": "2026-12-12"
+   "state": "fixed",
+   "open_item": "",
+   "checked": "2026-12-21"
   },
   {
    "id": "CTIS-TD1, CTIS-TD4, CTIS-TD6",
@@ -2989,14 +3051,14 @@
   {
    "id": "CTIS-TD10",
    "area": "Cardano, TON, Internet Computer and Starknet",
-   "finding": "satisfied decodes each key hash from hex on every evaluation of a native script.",
+   "finding": "satisfied decodes each key hash from hex on every evaluation of a native script. Key hashes are now decoded once per query.",
    "where": [
     "core/src/derivation/cardano_script.rs"
    ],
    "severity": "debt",
-   "state": "open",
-   "open_item": "Cardano",
-   "checked": "2026-12-12"
+   "state": "fixed",
+   "open_item": "",
+   "checked": "2026-12-21"
   },
   {
    "id": "CTIS-13",

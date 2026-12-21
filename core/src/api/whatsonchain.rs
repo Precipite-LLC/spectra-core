@@ -2,7 +2,10 @@
 //! `/v1/bsv/main` (or `/v1/bsv/test`); the paths below it:
 //!
 //! - `GET /address/{addr}/balance` → `{confirmed, unconfirmed}`
-//! - `GET /address/{addr}/unspent`  → `[{tx_hash, tx_pos, value, height}]`
+//! - `GET /address/{addr}/unspent/all` → `{result: [{tx_hash, tx_pos, value,
+//!   height, isSpentInMempoolTx}], nextPageToken, error}`, a page at a time
+//!   (`?token=` the last page's `nextPageToken`). The unpaged
+//!   `/address/{addr}/unspent` stops at 1,000 outputs without saying so.
 //! - `POST /tx/raw`                 → body `{"txhex": "..."}` returning a txid string
 //!
 //! `api::utxo` decides which adapter serves a request.
@@ -31,7 +34,25 @@ pub(crate) struct WocUtxo {
     pub(crate) value: u64,
     #[serde(default)]
     pub(crate) height: i64,
+    /// Whether a transaction in the mempool already spends it.
+    #[serde(default, rename = "isSpentInMempoolTx")]
+    pub(crate) spent_in_mempool: bool,
 }
+
+/// A page of `/address/{addr}/unspent/all`.
+#[derive(Debug, Deserialize)]
+struct WocUnspentPage {
+    #[serde(default)]
+    result: Vec<WocUtxo>,
+    #[serde(default, rename = "nextPageToken")]
+    next_page_token: Option<String>,
+    #[serde(default)]
+    error: String,
+}
+
+/// The most pages of unspent outputs one read takes, a thousand outputs
+/// each; an address with more is refused rather than listed short.
+const UNSPENT_PAGES: usize = 10;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub(crate) struct WocHistoryItem {
@@ -145,21 +166,60 @@ impl WhatsonchainClient {
         })
     }
 
-    /// Unspent outputs, the mempool's included.
+    /// Every unspent output, the mempool's included and those a mempool
+    /// transaction already spends left out, read page by page from one
+    /// node to the page that names no next one.
     pub async fn fetch_utxos(&self, address: &str) -> Result<Vec<Utxo>, ApiError> {
-        let utxos: Vec<WocUtxo> = self.get(&format!("/address/{address}/unspent")).await?;
-        Ok(utxos
-            .into_iter()
-            .map(|u| Utxo {
-                txid: u.tx_hash,
-                vout: u.tx_pos,
-                value: u.value,
-                status: UtxoStatus {
-                    confirmed: u.height > 0,
-                    block_height: (u.height > 0).then_some(u.height as u64),
-                },
-            })
-            .collect())
+        race(&self.endpoints, |base| async move {
+            let base = base.trim_end_matches('/');
+            let mut utxos = Vec::new();
+            let mut seen = std::collections::HashSet::new();
+            let mut token: Option<String> = None;
+            for _ in 0..UNSPENT_PAGES {
+                let continuation = token
+                    .as_deref()
+                    .map(|token| format!("?token={}", crate::api::history_page::query_value(token)))
+                    .unwrap_or_default();
+                let page: WocUnspentPage = self
+                    .client
+                    .get_json(
+                        &format!("{base}/address/{address}/unspent/all{continuation}"),
+                        RetryProfile::ChainRead,
+                    )
+                    .await?;
+                if !page.error.is_empty() {
+                    return Err(ApiError::rejected(page.error));
+                }
+                for utxo in page.result {
+                    if !seen.insert((utxo.tx_hash.clone(), utxo.tx_pos)) {
+                        return Err(ApiError::decode("WhatsOnChain: an output listed twice"));
+                    }
+                    if !utxo.spent_in_mempool {
+                        utxos.push(Utxo {
+                            txid: utxo.tx_hash,
+                            vout: utxo.tx_pos,
+                            value: utxo.value,
+                            status: UtxoStatus {
+                                confirmed: utxo.height > 0,
+                                block_height: (utxo.height > 0).then_some(utxo.height as u64),
+                            },
+                        });
+                    }
+                }
+                match page.next_page_token.filter(|next| !next.is_empty()) {
+                    None => return Ok(utxos),
+                    Some(next) if token.as_ref() == Some(&next) => {
+                        return Err(ApiError::decode("WhatsOnChain: a page repeated its token"));
+                    }
+                    Some(next) => token = Some(next),
+                }
+            }
+            Err(ApiError::rejected(format!(
+                "WhatsOnChain lists more unspent outputs than the {} one read takes",
+                UNSPENT_PAGES * 1000
+            )))
+        })
+        .await
     }
 
     /// A page of transactions for `address` via WhatsOnChain.
@@ -466,5 +526,91 @@ mod history_tests {
             serde_json::json!([out(0, 90_000_000_000.0, ME), out(1, 90_000_000_000.0, ME)]),
         )];
         assert!(bsv_history_from_details(details, ME).is_err());
+    }
+}
+
+#[cfg(test)]
+mod unspent_tests {
+    use super::*;
+    use wiremock::{Mock, MockServer, Request, ResponseTemplate, matchers::path};
+
+    const ADDRESS: &str = "holder";
+
+    /// WhatsOnChain holding `count` unspent outputs, answering
+    /// `/unspent/all` as it pages: at most `per_page` a page, each naming
+    /// the next by `nextPageToken` until the last. Output 3 is spent by a
+    /// mempool transaction; output 4 is in the mempool itself. `endless`
+    /// names the same next page past the last.
+    async fn woc(count: usize, per_page: usize, endless: bool) -> MockServer {
+        let server = MockServer::start().await;
+        Mock::given(path(format!("/address/{ADDRESS}/unspent/all")))
+            .respond_with(move |request: &Request| {
+                let start: usize = request
+                    .url
+                    .query_pairs()
+                    .find(|(key, _)| key == "token")
+                    .map_or(0, |(_, token)| {
+                        token.strip_prefix("next/").unwrap().parse().unwrap()
+                    });
+                let end = (start + per_page).min(count);
+                let result: Vec<_> = (start..end)
+                    .map(|n| {
+                        serde_json::json!({"height": if n == 4 { 0 } else { 800_000 },
+                            "tx_pos": n % 2, "tx_hash": format!("{:064x}", n / 2),
+                            "value": n + 1, "isSpentInMempoolTx": n == 3,
+                            "status": if n == 4 { "unconfirmed" } else { "confirmed" }})
+                    })
+                    .collect();
+                let mut page =
+                    serde_json::json!({"address": ADDRESS, "script": "", "result": result, "error": ""});
+                if end < count || endless {
+                    page["nextPageToken"] = format!("next/{end}").into();
+                }
+                ResponseTemplate::new(200).set_body_json(page)
+            })
+            .mount(&server)
+            .await;
+        server
+    }
+
+    fn client(server: &MockServer) -> WhatsonchainClient {
+        WhatsonchainClient::new(std::sync::Arc::new(vec![server.uri()]))
+    }
+
+    /// An address's outputs past the 1,000 a page holds, or past a page
+    /// shorter than that, are read to the page naming no next one; an
+    /// output a mempool transaction spends is not spendable.
+    #[tokio::test]
+    async fn every_page_of_unspent_outputs_is_read() {
+        for per_page in [1000, 300] {
+            let server = woc(2_500, per_page, false).await;
+            let utxos = client(&server).fetch_utxos(ADDRESS).await.unwrap();
+            assert_eq!(utxos.len(), 2_499, "{per_page}");
+            assert!(utxos.iter().all(|utxo| utxo.value != 4));
+            let pending = utxos.iter().find(|utxo| utxo.value == 5).unwrap();
+            assert!(!pending.status.confirmed);
+            assert_eq!(utxos.last().unwrap().value, 2_500);
+        }
+    }
+
+    /// More outputs than one read takes are refused rather than listed
+    /// short, and so is a page naming the page just read as the next.
+    #[tokio::test]
+    async fn unspent_outputs_past_the_bound_are_refused() {
+        let server = woc(UNSPENT_PAGES * 1000 + 1, 1000, false).await;
+        assert!(matches!(
+            client(&server).fetch_utxos(ADDRESS).await,
+            Err(ApiError::Rejected(_))
+        ));
+        let server = woc(UNSPENT_PAGES * 1000, 1000, false).await;
+        assert_eq!(
+            client(&server).fetch_utxos(ADDRESS).await.unwrap().len(),
+            UNSPENT_PAGES * 1000 - 1
+        );
+        let server = woc(10, 1000, true).await;
+        assert!(matches!(
+            client(&server).fetch_utxos(ADDRESS).await,
+            Err(ApiError::Decode(_))
+        ));
     }
 }

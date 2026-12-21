@@ -218,6 +218,306 @@
       ]
     }
   ],
+  "sizes": [
+    {
+      "name": "p2pkh-changeless",
+      "inputs": [
+        {
+          "txid": "bbc91fbcaf5694380a5ee7a306ad810827c214e183b48d0cfe66085290cebdc0",
+          "vout": 0,
+          "value": 100000,
+          "script": "76a914dd7a890a00d44cf1597bac635c12ae32fe8431a588ac",
+          "key": "79ea0e69c3d35ff147112f0b162ab3d1eef7a71a59cda9ff23b328faf4c400e5"
+        },
+        {
+          "txid": "dd6d97954f96b39c0355c037943774e4be6dd58f8f7657bb4437fce24c430c0c",
+          "vout": 1,
+          "value": 110000,
+          "script": "76a914c473b9449e098a82be75d4d100107aaa816576de88ac",
+          "key": "96ebb5782aeaa9709080151a28a70e68f71aedf2494fb0a30685b7df259831d2"
+        }
+      ],
+      "outputs": [
+        {
+          "script": "76a91441eb3b960d4a20821d0c41f9f1c2811fdea26f4388ac",
+          "value": 209000
+        }
+      ],
+      "raw": "0200000002c0bdce90520866fe0c8db483e114c2270881ad06a3e75e0a389456afbc1fc9bb000000006a47304402202ef82e05a703e39d3ec711e7aa3fdee87f48a1e90bd2183d01da781233e18ba3022076dde633aeb85f7702a73924cde9e1b7326fc440639674e1a94d2276e914734c012102a435fa37822701a7f2f6ce5dfc5ce3f4e2673f2a28d988f1ec171d6856722527fdffffff0c0c434ce2fc3744bb57768f8fd56dbee474379437c055039cb3964f95976ddd010000006a47304402202a0e53e6b0d3975401ea182ac434133c2e7e2175e4ac8900f1f0ad1c900da572022013250c93cf2488c9853cc7da3c4932768aa2f74a3cf611d3a8e568d18953ab76012102a401d3f01668f074d3d9a2c160182c454d78148b40770ee3ca215259f1ef8798fdffffff0168300300000000001976a91441eb3b960d4a20821d0c41f9f1c2811fdea26f4388ac00000000",
+      "vsize": 338,
+      "weight": 1352
+    },
+    {
+      "name": "p2pkh-change",
+      "inputs": [
+        {
+          "txid": "bbc91fbcaf5694380a5ee7a306ad810827c214e183b48d0cfe66085290cebdc0",
+          "vout": 0,
+          "value": 100000,
+          "script": "76a914dd7a890a00d44cf1597bac635c12ae32fe8431a588ac",
+          "key": "79ea0e69c3d35ff147112f0b162ab3d1eef7a71a59cda9ff23b328faf4c400e5"
+        },
+        {
+          "txid": "dd6d97954f96b39c0355c037943774e4be6dd58f8f7657bb4437fce24c430c0c",
+          "vout": 1,
+          "value": 110000,
+          "script": "76a914c473b9449e098a82be75d4d100107aaa816576de88ac",
+          "key": "96ebb5782aeaa9709080151a28a70e68f71aedf2494fb0a30685b7df259831d2"
+        }
+      ],
+      "outputs": [
+        {
+          "script": "76a91441eb3b960d4a20821d0c41f9f1c2811fdea26f4388ac",
+          "value": 150000
+        },
+        {
+          "script": "76a914dd7a890a00d44cf1597bac635c12ae32fe8431a588ac",
+          "value": 59000
+        }
+      ],
+      "raw": "0200000002c0bdce90520866fe0c8db483e114c2270881ad06a3e75e0a389456afbc1fc9bb000000006a47304402207c39b3226f7d0a137ba1720a780a7941e72388a2580318d681dacd648ffeff7a02201a78eb9fa0af48149fc60081f8566dbeb8a26c44058e434c038fb198c835e641012102a435fa37822701a7f2f6ce5dfc5ce3f4e2673f2a28d988f1ec171d6856722527fdffffff0c0c434ce2fc3744bb57768f8fd56dbee474379437c055039cb3964f95976ddd010000006a47304402203e43690d150e8a8dbbaa2510ec4e636053a13ffbe9bc26ec5d0c35a8b0c203010220273f27c2393df59c8bb8f5cca2c01104a6beb5d35f9db8fc691695da541038f8012102a401d3f01668f074d3d9a2c160182c454d78148b40770ee3ca215259f1ef8798fdffffff02f0490200000000001976a91441eb3b960d4a20821d0c41f9f1c2811fdea26f4388ac78e60000000000001976a914dd7a890a00d44cf1597bac635c12ae32fe8431a588ac00000000",
+      "vsize": 372,
+      "weight": 1488
+    },
+    {
+      "name": "p2sh-p2wpkh-changeless",
+      "inputs": [
+        {
+          "txid": "bbc91fbcaf5694380a5ee7a306ad810827c214e183b48d0cfe66085290cebdc0",
+          "vout": 0,
+          "value": 100000,
+          "script": "a91478ac7be0898d42a469e8a5d002fe105099ad3d1b87",
+          "key": "79ea0e69c3d35ff147112f0b162ab3d1eef7a71a59cda9ff23b328faf4c400e5"
+        },
+        {
+          "txid": "dd6d97954f96b39c0355c037943774e4be6dd58f8f7657bb4437fce24c430c0c",
+          "vout": 1,
+          "value": 110000,
+          "script": "a9148cca143397d445debc4eea10a3d16f406c61cfb687",
+          "key": "96ebb5782aeaa9709080151a28a70e68f71aedf2494fb0a30685b7df259831d2"
+        }
+      ],
+      "outputs": [
+        {
+          "script": "a91448ddb3e473ed137912ee57d657b588d292c7223a87",
+          "value": 209000
+        }
+      ],
+      "raw": "02000000000102c0bdce90520866fe0c8db483e114c2270881ad06a3e75e0a389456afbc1fc9bb0000000017160014dd7a890a00d44cf1597bac635c12ae32fe8431a5fdffffff0c0c434ce2fc3744bb57768f8fd56dbee474379437c055039cb3964f95976ddd0100000017160014c473b9449e098a82be75d4d100107aaa816576defdffffff01683003000000000017a91448ddb3e473ed137912ee57d657b588d292c7223a8702483045022100fff4e0499a2117b05d1cec4fef1e0eb2695ac2a15b8db35e1e55ddcafe81d45d022044a79c50de0b9f00f030c2d5392ac815dbc3d2b58a62672fa7f77c1866aa57fe012102a435fa37822701a7f2f6ce5dfc5ce3f4e2673f2a28d988f1ec171d685672252702483045022100e271593d34df7c126dfba0ff8929ca7a2b55a0455aac7fdb7604655ffe09101802206cec1e282a19df6f5eacb8ccef4b4f2b3de7ab8a848002e84a730df119da2f12012102a401d3f01668f074d3d9a2c160182c454d78148b40770ee3ca215259f1ef879800000000",
+      "vsize": 225,
+      "weight": 898
+    },
+    {
+      "name": "p2sh-p2wpkh-change",
+      "inputs": [
+        {
+          "txid": "bbc91fbcaf5694380a5ee7a306ad810827c214e183b48d0cfe66085290cebdc0",
+          "vout": 0,
+          "value": 100000,
+          "script": "a91478ac7be0898d42a469e8a5d002fe105099ad3d1b87",
+          "key": "79ea0e69c3d35ff147112f0b162ab3d1eef7a71a59cda9ff23b328faf4c400e5"
+        },
+        {
+          "txid": "dd6d97954f96b39c0355c037943774e4be6dd58f8f7657bb4437fce24c430c0c",
+          "vout": 1,
+          "value": 110000,
+          "script": "a9148cca143397d445debc4eea10a3d16f406c61cfb687",
+          "key": "96ebb5782aeaa9709080151a28a70e68f71aedf2494fb0a30685b7df259831d2"
+        }
+      ],
+      "outputs": [
+        {
+          "script": "a91448ddb3e473ed137912ee57d657b588d292c7223a87",
+          "value": 150000
+        },
+        {
+          "script": "a91478ac7be0898d42a469e8a5d002fe105099ad3d1b87",
+          "value": 59000
+        }
+      ],
+      "raw": "02000000000102c0bdce90520866fe0c8db483e114c2270881ad06a3e75e0a389456afbc1fc9bb0000000017160014dd7a890a00d44cf1597bac635c12ae32fe8431a5fdffffff0c0c434ce2fc3744bb57768f8fd56dbee474379437c055039cb3964f95976ddd0100000017160014c473b9449e098a82be75d4d100107aaa816576defdffffff02f04902000000000017a91448ddb3e473ed137912ee57d657b588d292c7223a8778e600000000000017a91478ac7be0898d42a469e8a5d002fe105099ad3d1b8702473044022059f19d21e6c70a03986aff93f65f22b38b24086b46f7efa621a7e1ecd5673143022069887b96da7c67222169df026ecd93826a71340f07eb99073c685418fd686f64012102a435fa37822701a7f2f6ce5dfc5ce3f4e2673f2a28d988f1ec171d68567225270248304502210093e024f1677af3ebca94031ed8c535182654f0bb48de924a4521a5cc04d68a8402207956a322382d4ee9862d5f6846119d83f38b60a44fc80406a05e1768bd9fda1b012102a401d3f01668f074d3d9a2c160182c454d78148b40770ee3ca215259f1ef879800000000",
+      "vsize": 257,
+      "weight": 1025
+    },
+    {
+      "name": "p2wpkh-changeless",
+      "inputs": [
+        {
+          "txid": "bbc91fbcaf5694380a5ee7a306ad810827c214e183b48d0cfe66085290cebdc0",
+          "vout": 0,
+          "value": 100000,
+          "script": "0014dd7a890a00d44cf1597bac635c12ae32fe8431a5",
+          "key": "79ea0e69c3d35ff147112f0b162ab3d1eef7a71a59cda9ff23b328faf4c400e5"
+        },
+        {
+          "txid": "dd6d97954f96b39c0355c037943774e4be6dd58f8f7657bb4437fce24c430c0c",
+          "vout": 1,
+          "value": 110000,
+          "script": "0014c473b9449e098a82be75d4d100107aaa816576de",
+          "key": "96ebb5782aeaa9709080151a28a70e68f71aedf2494fb0a30685b7df259831d2"
+        }
+      ],
+      "outputs": [
+        {
+          "script": "001441eb3b960d4a20821d0c41f9f1c2811fdea26f43",
+          "value": 209000
+        }
+      ],
+      "raw": "02000000000102c0bdce90520866fe0c8db483e114c2270881ad06a3e75e0a389456afbc1fc9bb0000000000fdffffff0c0c434ce2fc3744bb57768f8fd56dbee474379437c055039cb3964f95976ddd0100000000fdffffff01683003000000000016001441eb3b960d4a20821d0c41f9f1c2811fdea26f430247304402204f87973574c6c8e18dc8aeeec023789f7f94a147ceab804f035178b7454405c702204edd3d9fb6a2160a04b928e4ed0af52f28b4c3ed0d8d79d0650be6c2a73d36ae012102a435fa37822701a7f2f6ce5dfc5ce3f4e2673f2a28d988f1ec171d685672252702483045022100c9805391088b381ff747920541663342662780108db4e33cd8b29122e08832470220095fbd6fff2069b740123f31d520d3366c7849b58ddd9a200fe7af9e29d90d2d012102a401d3f01668f074d3d9a2c160182c454d78148b40770ee3ca215259f1ef879800000000",
+      "vsize": 178,
+      "weight": 709
+    },
+    {
+      "name": "p2wpkh-change",
+      "inputs": [
+        {
+          "txid": "bbc91fbcaf5694380a5ee7a306ad810827c214e183b48d0cfe66085290cebdc0",
+          "vout": 0,
+          "value": 100000,
+          "script": "0014dd7a890a00d44cf1597bac635c12ae32fe8431a5",
+          "key": "79ea0e69c3d35ff147112f0b162ab3d1eef7a71a59cda9ff23b328faf4c400e5"
+        },
+        {
+          "txid": "dd6d97954f96b39c0355c037943774e4be6dd58f8f7657bb4437fce24c430c0c",
+          "vout": 1,
+          "value": 110000,
+          "script": "0014c473b9449e098a82be75d4d100107aaa816576de",
+          "key": "96ebb5782aeaa9709080151a28a70e68f71aedf2494fb0a30685b7df259831d2"
+        }
+      ],
+      "outputs": [
+        {
+          "script": "001441eb3b960d4a20821d0c41f9f1c2811fdea26f43",
+          "value": 150000
+        },
+        {
+          "script": "0014dd7a890a00d44cf1597bac635c12ae32fe8431a5",
+          "value": 59000
+        }
+      ],
+      "raw": "02000000000102c0bdce90520866fe0c8db483e114c2270881ad06a3e75e0a389456afbc1fc9bb0000000000fdffffff0c0c434ce2fc3744bb57768f8fd56dbee474379437c055039cb3964f95976ddd0100000000fdffffff02f04902000000000016001441eb3b960d4a20821d0c41f9f1c2811fdea26f4378e6000000000000160014dd7a890a00d44cf1597bac635c12ae32fe8431a50247304402205ad98e3530a45f1f860b82ccb9dba4d24f2b73361a0e3d068b4d806c50b77ced02201c75ec97eeec825193043b6d75869bf991f2304c2c957e96d0923e821de98983012102a435fa37822701a7f2f6ce5dfc5ce3f4e2673f2a28d988f1ec171d68567225270247304402201d6a701cd2ba5cf7acb0295c0c46cdca4346cfcb0a80a8a59dc4e33c3133aa9402205a42dd2a13c462dcca3994732c68e4055ebd1df0575a74696ccca57f48826575012102a401d3f01668f074d3d9a2c160182c454d78148b40770ee3ca215259f1ef879800000000",
+      "vsize": 208,
+      "weight": 832
+    },
+    {
+      "name": "p2tr-changeless",
+      "inputs": [
+        {
+          "txid": "bbc91fbcaf5694380a5ee7a306ad810827c214e183b48d0cfe66085290cebdc0",
+          "vout": 0,
+          "value": 100000,
+          "script": "51205545c191f1fe45289a79c24336b0002444f6ce43065815b38bbc2b813b05ae58",
+          "key": "79ea0e69c3d35ff147112f0b162ab3d1eef7a71a59cda9ff23b328faf4c400e5"
+        },
+        {
+          "txid": "dd6d97954f96b39c0355c037943774e4be6dd58f8f7657bb4437fce24c430c0c",
+          "vout": 1,
+          "value": 110000,
+          "script": "51207a4b100ff3b303cc6e0bee2c9089dbde1de20bcd0e8456a61fa549dd421b0626",
+          "key": "96ebb5782aeaa9709080151a28a70e68f71aedf2494fb0a30685b7df259831d2"
+        }
+      ],
+      "outputs": [
+        {
+          "script": "51202e28543115f6f032a3cc433b4608793b70017cc3849b947de315fddfcd163708",
+          "value": 209000
+        }
+      ],
+      "vsize": 169,
+      "weight": 674
+    },
+    {
+      "name": "p2tr-change",
+      "inputs": [
+        {
+          "txid": "bbc91fbcaf5694380a5ee7a306ad810827c214e183b48d0cfe66085290cebdc0",
+          "vout": 0,
+          "value": 100000,
+          "script": "51205545c191f1fe45289a79c24336b0002444f6ce43065815b38bbc2b813b05ae58",
+          "key": "79ea0e69c3d35ff147112f0b162ab3d1eef7a71a59cda9ff23b328faf4c400e5"
+        },
+        {
+          "txid": "dd6d97954f96b39c0355c037943774e4be6dd58f8f7657bb4437fce24c430c0c",
+          "vout": 1,
+          "value": 110000,
+          "script": "51207a4b100ff3b303cc6e0bee2c9089dbde1de20bcd0e8456a61fa549dd421b0626",
+          "key": "96ebb5782aeaa9709080151a28a70e68f71aedf2494fb0a30685b7df259831d2"
+        }
+      ],
+      "outputs": [
+        {
+          "script": "51202e28543115f6f032a3cc433b4608793b70017cc3849b947de315fddfcd163708",
+          "value": 150000
+        },
+        {
+          "script": "51205545c191f1fe45289a79c24336b0002444f6ce43065815b38bbc2b813b05ae58",
+          "value": 59000
+        }
+      ],
+      "vsize": 212,
+      "weight": 846
+    },
+    {
+      "name": "p2pkh-p2wpkh-changeless",
+      "inputs": [
+        {
+          "txid": "bbc91fbcaf5694380a5ee7a306ad810827c214e183b48d0cfe66085290cebdc0",
+          "vout": 0,
+          "value": 100000,
+          "script": "76a914dd7a890a00d44cf1597bac635c12ae32fe8431a588ac",
+          "key": "79ea0e69c3d35ff147112f0b162ab3d1eef7a71a59cda9ff23b328faf4c400e5"
+        },
+        {
+          "txid": "dd6d97954f96b39c0355c037943774e4be6dd58f8f7657bb4437fce24c430c0c",
+          "vout": 1,
+          "value": 110000,
+          "script": "0014c473b9449e098a82be75d4d100107aaa816576de",
+          "key": "96ebb5782aeaa9709080151a28a70e68f71aedf2494fb0a30685b7df259831d2"
+        }
+      ],
+      "outputs": [
+        {
+          "script": "76a91441eb3b960d4a20821d0c41f9f1c2811fdea26f4388ac",
+          "value": 209000
+        }
+      ],
+      "raw": "02000000000102c0bdce90520866fe0c8db483e114c2270881ad06a3e75e0a389456afbc1fc9bb000000006a47304402202ef82e05a703e39d3ec711e7aa3fdee87f48a1e90bd2183d01da781233e18ba3022076dde633aeb85f7702a73924cde9e1b7326fc440639674e1a94d2276e914734c012102a435fa37822701a7f2f6ce5dfc5ce3f4e2673f2a28d988f1ec171d6856722527fdffffff0c0c434ce2fc3744bb57768f8fd56dbee474379437c055039cb3964f95976ddd0100000000fdffffff0168300300000000001976a91441eb3b960d4a20821d0c41f9f1c2811fdea26f4388ac000247304402206ad12d56cf0617283cc60ef43f68eafada992cb2ebdce42f2a4d864a713a4a35022020a847cac7d422f0b96242694404a0d03d1c724875333b8e536b493fddb5dfef012102a401d3f01668f074d3d9a2c160182c454d78148b40770ee3ca215259f1ef879800000000",
+      "vsize": 260,
+      "weight": 1038
+    },
+    {
+      "name": "p2pkh-p2wpkh-change",
+      "inputs": [
+        {
+          "txid": "bbc91fbcaf5694380a5ee7a306ad810827c214e183b48d0cfe66085290cebdc0",
+          "vout": 0,
+          "value": 100000,
+          "script": "76a914dd7a890a00d44cf1597bac635c12ae32fe8431a588ac",
+          "key": "79ea0e69c3d35ff147112f0b162ab3d1eef7a71a59cda9ff23b328faf4c400e5"
+        },
+        {
+          "txid": "dd6d97954f96b39c0355c037943774e4be6dd58f8f7657bb4437fce24c430c0c",
+          "vout": 1,
+          "value": 110000,
+          "script": "0014c473b9449e098a82be75d4d100107aaa816576de",
+          "key": "96ebb5782aeaa9709080151a28a70e68f71aedf2494fb0a30685b7df259831d2"
+        }
+      ],
+      "outputs": [
+        {
+          "script": "76a91441eb3b960d4a20821d0c41f9f1c2811fdea26f4388ac",
+          "value": 150000
+        },
+        {
+          "script": "76a914dd7a890a00d44cf1597bac635c12ae32fe8431a588ac",
+          "value": 59000
+        }
+      ],
+      "raw": "02000000000102c0bdce90520866fe0c8db483e114c2270881ad06a3e75e0a389456afbc1fc9bb000000006a47304402207c39b3226f7d0a137ba1720a780a7941e72388a2580318d681dacd648ffeff7a02201a78eb9fa0af48149fc60081f8566dbeb8a26c44058e434c038fb198c835e641012102a435fa37822701a7f2f6ce5dfc5ce3f4e2673f2a28d988f1ec171d6856722527fdffffff0c0c434ce2fc3744bb57768f8fd56dbee474379437c055039cb3964f95976ddd0100000000fdffffff02f0490200000000001976a91441eb3b960d4a20821d0c41f9f1c2811fdea26f4388ac78e60000000000001976a914dd7a890a00d44cf1597bac635c12ae32fe8431a588ac0002473044022055e7cacd2e6ef136fda6ff48b60a8bea33406e18110e3c400eff133d9fbb5db90220718cf324f8b6564bc1d32a1821767ec5076cae3190cc0a1d2c80e64b521875ce012102a401d3f01668f074d3d9a2c160182c454d78148b40770ee3ca215259f1ef879800000000",
+      "vsize": 294,
+      "weight": 1174
+    }
+  ],
   "legacy": [
     {
       "name": "legacy",

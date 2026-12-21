@@ -6,9 +6,10 @@
 //!
 //! Its spendable outputs are the "available" ones: UniSat leaves out every
 //! output carrying an inscription, a rune or another asset, which a plain
-//! transfer would hand to the recipient or the fee. It lists at most the
-//! 500 largest of them; past that an address's other outputs are not
-//! listed, and so not spent.
+//! transfer would hand to the recipient or the fee. It pages them largest
+//! first and no further than the 500th, while its `total` counts them all:
+//! an address with more is listed in part ([`Listed::complete`]), and a read
+//! that must hold every output ([`Listed::whole`]) is refused.
 use std::sync::Arc;
 
 use futures::{StreamExt, TryStreamExt};
@@ -24,7 +25,8 @@ use crate::registry::Chain;
 const HISTORY_PAGE: usize = 20;
 /// Outputs, inputs or unspent outputs asked for at once.
 const LIST_PAGE: usize = 64;
-/// The furthest into a list of unspent outputs the API pages.
+/// The furthest into a list the API pages: past its 500th item a page of
+/// `available-utxo-data` is empty while `total` counts more.
 const LIST_WINDOW: usize = 500;
 
 #[derive(Debug, Deserialize)]
@@ -314,12 +316,29 @@ pub(crate) struct InscribedOutput {
     pub inscriptions: Vec<OutputInscription>,
 }
 
-/// What a list of an address's outputs held, and whether the indexer
-/// listed every one: it pages no further than [`LIST_WINDOW`].
+/// What a list of an address's outputs or tokens held, and whether the
+/// indexer listed every one: it pages no further than [`LIST_WINDOW`].
+///
+/// `items` alone may be read only as an allowlist, where an item left out
+/// is one not used (an output not spent, a coin not signed); a read whose
+/// answer is the whole list (a balance, a spendable set) takes
+/// [`Self::whole`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct Listed<T> {
     pub items: Vec<T>,
     pub complete: bool,
+}
+
+impl<T> Listed<T> {
+    /// Every item, or a refusal when the indexer listed only part.
+    pub(crate) fn whole(self) -> Result<Vec<T>, ApiError> {
+        if !self.complete {
+            return Err(ApiError::rejected(format!(
+                "UniSat lists more than the {LIST_WINDOW} items it pages"
+            )));
+        }
+        Ok(self.items)
+    }
 }
 
 #[derive(Debug, Deserialize)]
@@ -441,7 +460,8 @@ impl UnisatOpenApiClient {
 
     /// The outputs of `address` that hold `rune`, each with every rune it
     /// holds and paying the address's own script, as far as the indexer
-    /// pages.
+    /// pages: the candidates a rune send chooses from, which with
+    /// [`Listed::whole`] are all of them.
     pub(crate) async fn fetch_rune_outputs(
         &self,
         address: &str,
@@ -667,13 +687,15 @@ impl UnisatOpenApiClient {
         }
     }
 
-    /// The outputs a plain transfer can spend, each paying the address's own
-    /// script and carrying no inscription.
+    /// Every output a plain transfer can spend, each paying the address's
+    /// own script and carrying no inscription: Fractal's unspent outputs, its
+    /// balance's coins and a send's inputs. An address with more than the
+    /// indexer pages is refused rather than listed short.
     pub(crate) async fn fetch_utxos(&self, address: &str) -> Result<Vec<Utxo>, ApiError> {
         Ok(self
             .outputs(address, "available-utxo-data")
             .await?
-            .items
+            .whole()?
             .into_iter()
             .filter(|utxo| utxo.inscriptions.is_empty())
             .map(|utxo| {
@@ -692,7 +714,9 @@ impl UnisatOpenApiClient {
     }
 
     /// The outputs of `address` that carry nothing but the coin, as far as
-    /// the indexer lists them: no inscription, rune or other asset.
+    /// the indexer lists them: no inscription, rune or other asset. Read as
+    /// an allowlist of what may be spent; a send's whole spendable set takes
+    /// [`Listed::whole`].
     pub(crate) async fn fetch_plain_outpoints(
         &self,
         address: &str,

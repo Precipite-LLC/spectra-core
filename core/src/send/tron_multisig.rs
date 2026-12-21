@@ -11,8 +11,13 @@
 //! A transaction read from elsewhere is decoded from its `raw_data` bytes
 //! and encoded again as `send::tron` writes it: one that does not come out
 //! byte for byte the same carries something no review here shows, and is
-//! refused. The JSON a node reads is the one written from those bytes, never
-//! the JSON that came with them.
+//! refused: a second contract, a memo, TRX or a TRC-10 token sent with a
+//! contract call, call data other than `transfer(address,uint256)` as
+//! TronWeb encodes it (the recipient's word without its 0x41 prefix). So
+//! is one that expires more than a day after its timestamp, or not after
+//! it.
+//! The JSON a node reads is the one written from those bytes, never the
+//! JSON that came with them.
 
 use secp256k1::{Message, Secp256k1, SecretKey};
 use sha2::{Digest, Sha256};
@@ -26,7 +31,8 @@ pub(crate) const TRANSFER_CONTRACT: u64 = 1;
 pub(crate) const TRANSFER_ASSET_CONTRACT: u64 = 2;
 pub(crate) const TRIGGER_SMART_CONTRACT: u64 = 31;
 /// The longest a Tron transaction may wait between its timestamp and its
-/// expiration: java-tron refuses one that expires more than a day later.
+/// expiration: java-tron takes none that expires more than a day after its
+/// head block (`MAXIMUM_TIME_UNTIL_EXPIRATION` in `Manager.validateCommon`).
 pub(crate) const MAX_LIFETIME_MS: u64 = 24 * 60 * 60 * 1000;
 /// What a transaction pays, decoded from its contract.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -140,7 +146,8 @@ fn address_field(bytes: &[u8]) -> Result<[u8; 21], SendError> {
 }
 
 /// `raw` as a transfer, refused unless encoding the decoded fields again
-/// gives `raw` byte for byte.
+/// gives `raw` byte for byte and it expires within [`MAX_LIFETIME_MS`] of
+/// its timestamp.
 pub(crate) fn decode(raw: &[u8]) -> Result<DecodedTronTransaction, SendError> {
     let mut reader = Reader { bytes: raw };
     let (mut ref_bytes, mut ref_hash, mut expiration, mut timestamp) = (None, None, None, None);
@@ -241,18 +248,29 @@ pub(crate) fn decode(raw: &[u8]) -> Result<DecodedTronTransaction, SendError> {
         }
         _ => return Err(unread()),
     };
+    let (expiration, timestamp) = (
+        expiration.ok_or_else(unread)?,
+        timestamp.ok_or_else(unread)?,
+    );
+    if expiration <= timestamp || expiration - timestamp > MAX_LIFETIME_MS {
+        return Err(SendError::invalid(
+            "A Tron transaction expires within a day of being built.",
+        ));
+    }
     let decoded = DecodedTronTransaction {
         owner,
         payment,
         reference: RawReference {
             ref_bytes: ref_bytes.ok_or_else(unread)?,
             ref_hash: ref_hash.ok_or_else(unread)?,
-            expiration: expiration.ok_or_else(unread)?,
-            timestamp: timestamp.ok_or_else(unread)?,
+            expiration,
+            timestamp,
             permission_id: u8::try_from(permission_id).map_err(|_| unread())?,
         },
     };
-    if decoded.prepared()?.0.raw != raw {
+    // Fields `send::tron` refuses to write (nothing sent, an asset ID not
+    // in its canonical form, a TRC-10 transfer to its sender) are not one.
+    if decoded.prepared().map_err(|_| unread())?.0.raw != raw {
         return Err(unread());
     }
     Ok(decoded)

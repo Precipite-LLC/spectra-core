@@ -3,7 +3,7 @@
 //! that pays the amount and the gas, the simulation run again before
 //! signing, and the quote whose maximum builds.
 use super::*;
-use crate::send::aptos::DecodedAptosTransaction;
+use crate::send::aptos::{DecodedAptosTransaction, PreparedAptosTransfer};
 use crate::send::stages::{SendArtifact, SendStage};
 use crate::service::send_stage_support::{Secret, Wallet, refusal};
 use serde_json::{Value, json};
@@ -435,18 +435,4 @@ async fn the_quoted_apt_maximum_builds() {
         ("0.02", "0")
     );
     assert!(simulations(&ledger).is_empty());
-}
-
-/// Half again the gas used, as the Aptos CLI signs, up to the ceiling.
-#[test]
-fn signed_gas_is_half_again_the_gas_used_up_to_the_ceiling() {
-    for (used, gas) in [
-        (107, 160),
-        (5_458, 8_187),
-        (13_333, 19_999),
-        (13_334, 20_000),
-        (u64::MAX, 20_000),
-    ] {
-        assert_eq!(signed_gas(used), gas, "{used}");
-    }
 }

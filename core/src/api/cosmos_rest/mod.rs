@@ -27,6 +27,11 @@ pub(crate) struct CosmosAccount {
 /// How many transactions one history request asks for, per direction.
 const HISTORY_PAGE_SIZE: u32 = 50;
 
+/// The most items, and pages, one paged list read takes; a list with more
+/// is refused rather than answered short.
+const LIST_ITEMS: usize = 10_000;
+const LIST_PAGES: usize = 100;
+
 pub struct CosmosClient {
     endpoints: Arc<Vec<String>>,
     client: Arc<HttpClient>,
@@ -71,6 +76,66 @@ impl CosmosClient {
             let url = format!("{}{}", base.trim_end_matches('/'), path);
             let body = Arc::clone(&body);
             async move { client.post_json(&url, &*body, profile).await }
+        })
+        .await
+    }
+
+    /// Every item under `field` of the paged list at `path` (whose query
+    /// sets `pagination.limit`), from the first node to answer it whole:
+    /// each page asks for the one after `pagination.next_key`, base64 as the
+    /// node writes it, until a page names none. A page holds at most the
+    /// limit and may hold fewer with more after it, so only an empty or
+    /// absent `next_key` ends the list. A list of more than [`LIST_ITEMS`]
+    /// items or [`LIST_PAGES`] pages is refused.
+    async fn get_all(&self, path: &str, field: &str) -> Result<Vec<Value>, ApiError> {
+        let too_long = || {
+            ApiError::rejected(format!(
+                "The node lists more {field} than the {LIST_ITEMS} one read takes"
+            ))
+        };
+        race(&self.endpoints, |base| async move {
+            let base = base.trim_end_matches('/');
+            let mut items = Vec::new();
+            let mut key: Option<String> = None;
+            for _ in 0..LIST_PAGES {
+                let continuation = key
+                    .as_deref()
+                    .map(|key| {
+                        format!(
+                            "&pagination.key={}",
+                            crate::api::history_page::query_value(key)
+                        )
+                    })
+                    .unwrap_or_default();
+                let page: Value = self
+                    .client
+                    .get_json(
+                        &format!("{base}{path}{continuation}"),
+                        RetryProfile::GatewayRead,
+                    )
+                    .await?;
+                items.extend(
+                    page[field]
+                        .as_array()
+                        .or_decode(&format!("Cosmos list: missing {field}"))?
+                        .iter()
+                        .cloned(),
+                );
+                if items.len() > LIST_ITEMS {
+                    return Err(too_long());
+                }
+                let next = page["pagination"]["next_key"]
+                    .as_str()
+                    .filter(|next| !next.is_empty());
+                match next {
+                    None => return Ok(items),
+                    Some(next) if key.as_deref() == Some(next) => {
+                        return Err(ApiError::decode("Cosmos list: a page repeated its key"));
+                    }
+                    Some(next) => key = Some(next.to_string()),
+                }
+            }
+            Err(too_long())
         })
         .await
     }

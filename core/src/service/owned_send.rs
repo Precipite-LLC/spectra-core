@@ -873,7 +873,7 @@ impl WalletService {
                     })?
                     .into()
             } else {
-                pending.to_address
+                pending.to_address.clone()
             };
             // Stored amount precision is retained; eight-decimal formatting lost value.
             let amount = if cancel {
@@ -881,10 +881,14 @@ impl WalletService {
             } else {
                 pending.amount.to_string()
             };
-            let submitted = this
-                .fetch_evm_submitted_transaction(pending.chain_id, pending.transaction_hash)
-                .await?;
-            let nonce = i64::try_from(submitted.nonce)
+            let replaced = match this.signed_evm_transaction(&pending).await? {
+                Some(signed) => signed,
+                None => {
+                    this.fetch_evm_submitted_transaction(chain, pending.transaction_hash.clone())
+                        .await?
+                }
+            };
+            let nonce = i64::try_from(replaced.nonce)
                 .map_err(|_| SpectraBridgeError::failure("nonce exceeds supported range"))?;
             let preview = this
                 .preview_owned_evm_send(
@@ -901,12 +905,12 @@ impl WalletService {
                     "Unable to estimate replacement fees",
                 ));
             };
-            let bump = crate::send::flow::evm_replacement_fee_bump(
+            let bump = replacement_fees(
+                chain,
                 &terms.max_fee_per_gas_gwei,
                 &terms.max_priority_fee_per_gas_gwei,
-                &submitted.fees,
-            )
-            .ok_or_else(|| SpectraBridgeError::failure("Unable to estimate replacement fees"))?;
+                &replaced.fees,
+            )?;
             Ok(OwnedReplacementDraft {
                 wallet_id: wallet.id.clone(),
                 holding_key: holding.deployment_id(),
@@ -919,6 +923,162 @@ impl WalletService {
         })
         .await
     }
+}
+
+impl WalletService {
+    /// The nonce and fees `pending` was signed with, read from the signed
+    /// bytes stored with it when this wallet signed it: what a node reports
+    /// for its hash is not trusted where they are known here. `None` for a
+    /// send signed elsewhere, whose record names no stored send of this
+    /// transaction.
+    async fn signed_evm_transaction(
+        &self,
+        pending: &crate::service::history_derived::ReplaceableSend,
+    ) -> Result<Option<crate::api::evm_json_rpc::SubmittedEvmTransaction>, SpectraBridgeError> {
+        let database = self.bound_database().await?;
+        let id = pending.transaction_id.clone();
+        let stored = tokio::task::spawn_blocking(move || {
+            if !crate::wallet_db::send_exists(&database, &id)? {
+                return Ok(None);
+            }
+            crate::wallet_db::send_load(&database, &id).map(Some)
+        })
+        .await??;
+        let Some(stored) = stored else {
+            return Ok(None);
+        };
+        let hash = &pending.transaction_hash;
+        if stored.view.chain_id != pending.chain_id
+            || !matches!(
+                stored.prepared,
+                crate::send::stages::PreparedPayload::Evm(_)
+            )
+            || !stored
+                .view
+                .transaction_hash
+                .as_deref()
+                .is_some_and(|stored| stored.eq_ignore_ascii_case(hash))
+        {
+            return Ok(None);
+        }
+        let mismatch = || {
+            SpectraBridgeError::failure("The stored transaction is not the one its record names")
+        };
+        let raw = stored
+            .submission
+            .as_ref()
+            .ok_or_else(mismatch)?
+            .payload
+            .raw_hex()?;
+        let raw = hex::decode(raw.strip_prefix("0x").unwrap_or(raw))?;
+        let digest = format!("0x{}", hex::encode(crate::derivation::evm::keccak256(&raw)));
+        if !digest.eq_ignore_ascii_case(hash) {
+            return Err(mismatch());
+        }
+        let (chain_id, signed) = signed_evm_terms(&raw).ok_or_else(mismatch)?;
+        if chain_id != pending.chain_id.evm_chain_id()? {
+            return Err(mismatch());
+        }
+        Ok(Some(signed))
+    }
+}
+
+/// The chain id, nonce and fees of `raw`, a signed EVM transaction as
+/// `send::evm` writes one: an EIP-1559 transaction (`0x02 ‖ rlp([chainId,
+/// nonce, maxPriorityFeePerGas, maxFeePerGas, …])`) offers its two fees, a
+/// legacy one (`rlp([nonce, gasPrice, gas, to, value, data, v, r, s])`) its
+/// gas price as both, its chain id in EIP-155's `v` (chain id × 2 + 35 or
+/// 36). `None` for anything else.
+fn signed_evm_terms(
+    raw: &[u8],
+) -> Option<(u64, crate::api::evm_json_rpc::SubmittedEvmTransaction)> {
+    use crate::api::evm_json_rpc::{EvmFeeEstimate, SubmittedEvmTransaction};
+    use alloy_rlp::{Decodable, Header};
+    let (typed, mut list) = match raw.split_first()? {
+        (2, rest) => (true, rest),
+        (first, _) if *first >= 0xc0 => (false, raw),
+        _ => return None,
+    };
+    let fields = &mut Header::decode_bytes(&mut list, true).ok()?;
+    if !list.is_empty() {
+        return None;
+    }
+    let signed = |nonce, max_fee_per_gas_wei, priority_fee_wei| SubmittedEvmTransaction {
+        nonce,
+        fees: EvmFeeEstimate {
+            priority_fee_wei,
+            max_fee_per_gas_wei,
+        },
+    };
+    if typed {
+        let chain_id = u64::decode(fields).ok()?;
+        let nonce = u64::decode(fields).ok()?;
+        let priority = u128::decode(fields).ok()?;
+        let max = u128::decode(fields).ok()?;
+        return Some((chain_id, signed(nonce, max, priority)));
+    }
+    let nonce = u64::decode(fields).ok()?;
+    let price = u128::decode(fields).ok()?;
+    // The gas limit, recipient, value and data.
+    for _ in 0..4 {
+        Header::decode_bytes(fields, false).ok()?;
+    }
+    let chain_id = u64::decode(fields).ok()?.checked_sub(35)? / 2;
+    Some((chain_id, signed(nonce, price, price)))
+}
+
+/// A replacement's fees: each the pending transaction's raised as
+/// [`crate::send::flow::evm_replacement_fee_bump`] raises it, above the 10%
+/// a node's pool requires of a replacement (go-ethereum's `PriceBump`), or
+/// the network's suggestion where that is more; then held to the ceilings
+/// that suggestion is. The tip, or a legacy network's one gas price, is held
+/// to the network's tip ceiling, and the max fee to twice its base-fee
+/// ceiling and the tip ceiling, the most a suggested max fee can be. A
+/// replacement above them is refused rather than drafted.
+fn replacement_fees(
+    chain: Chain,
+    suggested_max_fee_gwei: &str,
+    suggested_priority_fee_gwei: &str,
+    pending: &crate::api::evm_json_rpc::EvmFeeEstimate,
+) -> Result<crate::send::flow::EvmReplacementFeeBump, SpectraBridgeError> {
+    let unable = || SpectraBridgeError::failure("Unable to estimate replacement fees");
+    let bump = crate::send::flow::evm_replacement_fee_bump(
+        suggested_max_fee_gwei,
+        suggested_priority_fee_gwei,
+        pending,
+    )
+    .ok_or_else(unable)?;
+    let wei = |gwei: &str| crate::amount::decimal::to_units(gwei, 9).ok_or_else(unable);
+    let gwei = |wei: u128| crate::amount::decimal::from_units(wei, 9);
+    let (max_fee, priority_fee) = (wei(&bump.max_fee_gwei)?, wei(&bump.priority_fee_gwei)?);
+    let tip_ceiling = chain.evm_max_priority_fee_wei();
+    if chain.evm_legacy_transactions() {
+        let price = max_fee.max(priority_fee);
+        if price > tip_ceiling {
+            return Err(SpectraBridgeError::refused(
+                "The replacement's gas price is %@ gwei, above the %@ gwei Spectra pays at most.",
+                [gwei(price), gwei(tip_ceiling)],
+            ));
+        }
+        return Ok(bump);
+    }
+    if priority_fee > tip_ceiling {
+        return Err(SpectraBridgeError::refused(
+            "The replacement's priority fee is %@ gwei a gas, above the %@ gwei Spectra tips at most.",
+            [gwei(priority_fee), gwei(tip_ceiling)],
+        ));
+    }
+    let max_ceiling = chain
+        .evm_max_base_fee_wei()
+        .saturating_mul(2)
+        .saturating_add(tip_ceiling);
+    if max_fee > max_ceiling {
+        return Err(SpectraBridgeError::refused(
+            "The replacement's max fee is %@ gwei a gas, above the %@ gwei Spectra pays at most.",
+            [gwei(max_fee), gwei(max_ceiling)],
+        ));
+    }
+    Ok(bump)
 }
 
 impl WalletService {

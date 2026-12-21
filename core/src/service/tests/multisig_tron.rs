@@ -760,6 +760,158 @@ async fn a_trc10_transfer_read_in_is_held_to_the_token_and_trx_it_needs() {
     );
 }
 
+impl Wallets {
+    /// Track the fixture's contract no token list names as a TRC-20 token,
+    /// or forget it.
+    async fn track_untracked_contract(&self, tracked: bool) {
+        use crate::store::state::StateCommand;
+        let contract = fixture()["untracked_contract"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        let command = if tracked {
+            StateCommand::AddCustomToken {
+                standard: Some(crate::registry::TokenStandard::Trc20),
+                chain_id: Chain::Tron,
+                symbol: "TEST".into(),
+                name: "Test".into(),
+                contract,
+                coingecko_id: String::new(),
+                coinpaprika_id: String::new(),
+                decimals: Some(6),
+            }
+        } else {
+            StateCommand::RemoveCustomToken {
+                chain_id: Chain::Tron,
+                contract,
+            }
+        };
+        self.service.apply_state_command(command).await.unwrap();
+    }
+}
+
+/// What TronWeb writes beyond one ordinary transfer is refused when read in,
+/// before the network is asked anything, and nothing of it is kept: TronWeb's
+/// own default `fee_limit`, 150 TRX, is above an ordinary token transfer's,
+/// and a transfer on a contract or TRC-10 asset no token list names is
+/// refused, saying so, until the wallet tracks it.
+#[tokio::test]
+async fn a_transaction_read_in_is_one_ordinary_transfer_of_a_tracked_token() {
+    let (server, _) = node().await;
+    let wallets = wallets(&server).await;
+    let fixture = fixture();
+    let read = server.received_requests().await.unwrap().len();
+    let unread = "The transaction is not a TRX, TRC-10 or TRC-20 transfer as Spectra writes one.";
+    let lifetime = "A Tron transaction expires within a day of being built.";
+    let vector = |name: &str| {
+        fixture["malformed"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|vector| vector["name"] == name)
+            .unwrap()["raw_data_hex"]
+            .as_str()
+            .unwrap()
+            .to_string()
+    };
+    for malformed in fixture["malformed"].as_array().unwrap() {
+        if malformed["refused_by"] != "decode" {
+            continue;
+        }
+        let name = malformed["name"].as_str().unwrap();
+        let expected = if name.contains("lifetime") || name.contains("expires") {
+            lifetime
+        } else {
+            unread
+        };
+        let refused = wallets.import(malformed["raw_data_hex"].as_str().unwrap());
+        assert_eq!(refused.await.unwrap_err(), expected, "{name}");
+    }
+    assert_eq!(server.received_requests().await.unwrap().len(), read);
+    assert_eq!(
+        wallets
+            .import(&vector("tronweb_default_fee_limit"))
+            .await
+            .unwrap_err(),
+        "The transaction lets its contract burn up to 150 TRX for energy, more than the 100 TRX a token transfer may burn."
+    );
+    let untracked = vector("untracked_contract");
+    assert_eq!(
+        wallets.import(&untracked).await.unwrap_err(),
+        format!(
+            "{} on {} is not a token this wallet tracks",
+            fixture["untracked_contract"].as_str().unwrap(),
+            Chain::Tron.chain_display_name()
+        )
+    );
+    // So is a TRC-10 token whose asset ID the list lacks.
+    let (trc10, _) = crate::send::tron::encode_with_json(
+        fixture["account"].as_str().unwrap(),
+        crate::send::tron::Transfer::Trc10 {
+            asset_id: "1000001",
+            to: fixture["recipient"].as_str().unwrap(),
+            amount: 5,
+        },
+        &fresh_reference(2),
+    )
+    .unwrap();
+    assert_eq!(
+        wallets.import(&hex::encode(&trc10.raw)).await.unwrap_err(),
+        format!(
+            "1000001 on {} is not a token this wallet tracks",
+            Chain::Tron.chain_display_name()
+        )
+    );
+    let sessions = wallets.service.multisig_sessions(wallets.account.clone());
+    assert!(sessions.await.unwrap().is_empty());
+    wallets.track_untracked_contract(true).await;
+    let session = wallets.import(&untracked).await.unwrap();
+    assert_eq!(
+        session.outputs[0].asset.as_deref(),
+        fixture["untracked_contract"].as_str()
+    );
+}
+
+/// A token the wallet stops tracking after a session was read in stops the
+/// session: no key signs it and it is not broadcast until the token is
+/// tracked again.
+#[tokio::test]
+async fn a_token_no_longer_tracked_stops_signing_and_broadcasting() {
+    let (server, node) = node().await;
+    let wallets = wallets(&server).await;
+    let fixture = fixture();
+    let contract = fixture["untracked_contract"].as_str().unwrap();
+    let (prepared, _) = crate::send::tron::encode_with_json(
+        fixture["account"].as_str().unwrap(),
+        crate::send::tron::Transfer::Token {
+            contract,
+            to: fixture["recipient"].as_str().unwrap(),
+            amount: 1_234_567,
+            fee_limit: crate::send::tron::TRC20_FEE_LIMIT_SUN,
+        },
+        &fresh_reference(2),
+    )
+    .unwrap();
+    wallets.track_untracked_contract(true).await;
+    let session = wallets.import(&hex::encode(&prepared.raw)).await.unwrap();
+    wallets.sign(&session, 0).await.unwrap();
+    wallets.track_untracked_contract(false).await;
+    let untracked = format!(
+        "{contract} on {} is not a token this wallet tracks",
+        Chain::Tron.chain_display_name()
+    );
+    assert_eq!(wallets.sign(&session, 1).await.unwrap_err(), untracked);
+    assert_eq!(wallets.signed_weight(&session).await, 1);
+    wallets.track_untracked_contract(true).await;
+    assert!(wallets.sign(&session, 1).await.unwrap().complete);
+    wallets.track_untracked_contract(false).await;
+    assert_eq!(wallets.submit(&session).await.unwrap_err(), untracked);
+    assert!(node.lock().unwrap().broadcasts.is_empty());
+    wallets.track_untracked_contract(true).await;
+    wallets.submit(&session).await.unwrap();
+    assert_eq!(node.lock().unwrap().broadcasts.len(), 1);
+}
+
 /// Past its deadline a transaction is neither signed nor broadcast: TronWeb's
 /// transaction expired in 2025, and read in now it is refused both.
 #[tokio::test]

@@ -189,23 +189,84 @@ pub(crate) fn signed_transaction(
     ordered.sort_by_key(|signature| signature.member);
     let mut out = transfer.raw()?;
     out.push(4); // TransactionAuthenticator::SingleSender
-    out.push(3); // AccountAuthenticator::MultiKey
+    out.extend(account_authenticator(
+        policy,
+        ordered.iter().map(|signature| {
+            let scheme = match policy.keys[signature.member] {
+                AptosKey::Ed25519(_) => 0,
+                AptosKey::Secp256k1(_) => 1,
+            };
+            (signature.member, scheme, signature.signature)
+        }),
+    ));
+    Ok(out)
+}
+
+/// An `AccountAuthenticator::MultiKey`: the MultiKey, then each signature in
+/// member order as an `AnySignature` (its scheme, then its 64 bytes), then
+/// the bitmap of who signed (member 0 the highest bit of the first of four
+/// bytes).
+fn account_authenticator(
+    policy: &AptosMultiKey,
+    signatures: impl ExactSizeIterator<Item = (usize, u8, [u8; 64])>,
+) -> Vec<u8> {
+    let mut out = vec![3]; // AccountAuthenticator::MultiKey
     out.extend(policy.bcs());
-    out.push(ordered.len() as u8);
-    for signature in &ordered {
-        out.push(match policy.keys[signature.member] {
-            AptosKey::Ed25519(_) => 0,
-            AptosKey::Secp256k1(_) => 1,
-        });
-        out.push(64);
-        out.extend(signature.signature);
-    }
+    super::bcs::uleb(signatures.len(), &mut out);
     let mut bitmap = [0u8; 4];
-    for member in &members {
+    for (member, scheme, signature) in signatures {
+        out.extend([scheme, 64]);
+        out.extend(signature);
         bitmap[member / 8] |= 0x80 >> (member % 8);
     }
     out.push(4);
     out.extend(bitmap);
+    out
+}
+
+/// The account authenticator a simulation carries, as the Aptos TS SDK
+/// writes it (`getAuthenticatorForSimulation`): every member signing, each
+/// with an all-zero Ed25519 signature, whatever its key's scheme. A node
+/// refuses to simulate a transaction whose signature verifies and executes
+/// one without verifying it, but checks the MultiKey's authentication key
+/// against the account's; and every member's signature makes the
+/// transaction as long as it can be signed, which its gas is charged by.
+fn simulation_authenticator(policy: &AptosMultiKey) -> Vec<u8> {
+    account_authenticator(
+        policy,
+        (0..policy.keys.len()).map(|member| (member, 0, [0; 64])),
+    )
+}
+
+/// `transfer` as a simulation takes it signed by the account, paying its
+/// own gas: a `SingleSender` authenticator (4) holding the simulation's
+/// MultiKey authenticator.
+pub(crate) fn simulation(
+    policy: &AptosMultiKey,
+    transfer: &AptosTransfer,
+) -> Result<Vec<u8>, SendError> {
+    let mut out = transfer.raw()?;
+    out.push(4);
+    out.extend(simulation_authenticator(policy));
+    Ok(out)
+}
+
+/// `transfer` as a simulation takes it with its gas paid by nobody: a
+/// `FeePayer` authenticator (3) with the account's simulation authenticator,
+/// no secondary signers, and fee payer `0x0` holding no account
+/// authenticator (4). A node skips the gas payment of a simulation whose fee
+/// payer is `0x0`, so what the account holds does not limit the gas it
+/// measures.
+pub(crate) fn sponsored_simulation(
+    policy: &AptosMultiKey,
+    transfer: &AptosTransfer,
+) -> Result<Vec<u8>, SendError> {
+    let mut out = transfer.raw()?;
+    out.push(3);
+    out.extend(simulation_authenticator(policy));
+    out.extend([0, 0]);
+    out.extend([0; 32]);
+    out.push(4);
     Ok(out)
 }
 

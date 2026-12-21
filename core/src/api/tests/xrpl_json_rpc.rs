@@ -120,6 +120,67 @@ async fn an_nftoken_sequence_outside_the_ledgers_range_is_refused() {
     }
 }
 
+/// A node lists the blockers among each page of directory entries, so a
+/// page that lists none can have more after its marker: every page is read,
+/// each after the first at the validated ledger the first was, and a node
+/// whose pages never end is an error rather than a short count.
+#[tokio::test]
+async fn every_page_of_deletion_blockers_is_counted() {
+    use std::sync::Mutex;
+    use wiremock::{Request, matchers::any};
+    const SOURCE: &str = "rHb9CJAWyB4rj91VRWn96DkukG4bwdtyTh";
+    const DESTINATION: &str = "rhub8VRN55s94qWKDv6jmDy1pUykJzF3wq";
+    for endless in [false, true] {
+        let asked = Arc::new(Mutex::new(Vec::new()));
+        let pages = asked.clone();
+        let server = MockServer::start().await;
+        Mock::given(any())
+            .respond_with(move |request: &Request| {
+                let body: Value = request.body_json().unwrap();
+                let params = &body["params"][0];
+                let result = match body["method"].as_str().unwrap() {
+                    "server_state" => json!({"state": {"validated_ledger": {
+                        "seq": 100_000, "reserve_base": 1_000_000, "reserve_inc": 200_000
+                    }}}),
+                    "account_info" => json!({"account_data": {
+                        "Balance": "50000000", "Sequence": 5, "OwnerCount": 3, "Flags": 0}}),
+                    "account_objects" => {
+                        assert_eq!(params["deletion_blockers_only"], true);
+                        pages.lock().unwrap().push(params.clone());
+                        let line = json!({"LedgerEntryType": "RippleState"});
+                        match params["marker"].as_str() {
+                            None => json!({"account_objects": [], "marker": "a,1",
+                                "ledger_index": 99_999, "validated": true}),
+                            Some("a,1") => json!({"account_objects": [line.clone()],
+                                "marker": "a,2", "ledger_index": 99_999}),
+                            Some(_) if endless => json!({"account_objects": [],
+                                "marker": "a,3", "ledger_index": 99_999}),
+                            Some(_) => json!({"account_objects": [line.clone(), line],
+                                "ledger_index": 99_999}),
+                        }
+                    }
+                    other => panic!("unexpected XRPL call {other}"),
+                };
+                ResponseTemplate::new(200).set_body_json(json!({"result": result}))
+            })
+            .mount(&server)
+            .await;
+        let state = XrplClient::new(Arc::new(vec![server.uri()]))
+            .fetch_deletion_state(SOURCE, DESTINATION)
+            .await;
+        let asked = asked.lock().unwrap();
+        if endless {
+            assert!(matches!(state, Err(ApiError::Decode(_))));
+            assert_eq!(asked.len(), 100);
+            continue;
+        }
+        assert_eq!(state.unwrap().source.unwrap().blockers, 3);
+        assert_eq!(asked.len(), 3);
+        assert_eq!(asked[0]["ledger_index"], "validated");
+        assert!(asked[1..].iter().all(|page| page["ledger_index"] == 99_999));
+    }
+}
+
 /// An account root carrying the Sponsor amendment's fields (XLS-68), whose
 /// reserve core does not count, is refused rather than read as an
 /// unsponsored account's reserve.

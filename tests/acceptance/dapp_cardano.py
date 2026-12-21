@@ -33,7 +33,7 @@ class Node(Handler):
             refs = request['_utxo_refs']
             return self.reply([row for row in VECTORS['outputs'] if f"{row['tx_hash']}#{row['tx_index']}" in refs])
         assert path.endswith('/address_utxos'), self.path
-        self.reply([row for row in WALLET_ROWS if row['address'] in request['_addresses']])
+        self.koios_list([row for row in WALLET_ROWS if row['address'] in request['_addresses']])
 
 
 def call(method, *params):

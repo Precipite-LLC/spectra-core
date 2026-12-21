@@ -788,11 +788,10 @@ mod tests {
             .mount(&server)
             .await;
         Mock::given(method("GET"))
-            .and(path("/v1/accounts/test"))
-            .respond_with(
-                ResponseTemplate::new(200)
-                    .set_body_json(serde_json::json!({"data":[{"trc20":[]}]})),
-            )
+            .and(path("/v1/accounts/test/trc20/balance"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(
+                serde_json::json!({"data":[],"success":true,"meta":{"page_size":0}}),
+            ))
             .expect(1)
             .mount(&server)
             .await;

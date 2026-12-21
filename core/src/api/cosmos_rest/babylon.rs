@@ -270,49 +270,32 @@ impl CosmosClient {
         small(&response["header"], "height")
     }
 
-    /// Every finality provider Babylon knows, page by page.
+    /// Every finality provider Babylon knows, read to the end of the list.
     pub(crate) async fn fetch_finality_providers(&self) -> Result<Vec<FinalityProvider>, ApiError> {
-        let mut providers = Vec::new();
-        let mut key: Option<String> = None;
-        loop {
-            let mut path =
-                "/babylon/btcstaking/v1/finality_providers?pagination.limit=500".to_string();
-            if let Some(key) = &key {
-                path.push_str("&pagination.key=");
-                path.push_str(&crate::api::history_page::query_value(key));
-            }
-            let response = self.get(&path).await?;
-            for provider in response["finality_providers"]
-                .as_array()
-                .or_decode("Babylon: missing finality providers")?
-            {
-                providers.push(finality_provider(provider)?);
-            }
-            match response["pagination"]["next_key"].as_str() {
-                Some(next) if !next.is_empty() && providers.len() < 10_000 => {
-                    key = Some(next.to_string());
-                }
-                _ => return Ok(providers),
-            }
-        }
+        self.get_all(
+            "/babylon/btcstaking/v1/finality_providers?pagination.limit=500",
+            "finality_providers",
+        )
+        .await?
+        .iter()
+        .map(finality_provider)
+        .collect()
     }
 
-    /// The finality providers with voting power at Babylon height `height`.
+    /// The finality providers with voting power at Babylon height `height`,
+    /// read to the end of the list.
     pub(crate) async fn fetch_active_finality_providers(
         &self,
         height: u64,
     ) -> Result<Vec<ActiveFinalityProvider>, ApiError> {
-        let response = self
-            .get(&format!(
-                "/babylon/finality/v1/finality_providers/{height}?pagination.limit=1000"
-            ))
-            .await?;
-        response["finality_providers"]
-            .as_array()
-            .or_decode("Babylon: missing active finality providers")?
-            .iter()
-            .map(active_finality_provider)
-            .collect()
+        self.get_all(
+            &format!("/babylon/finality/v1/finality_providers/{height}?pagination.limit=1000"),
+            "finality_providers",
+        )
+        .await?
+        .iter()
+        .map(active_finality_provider)
+        .collect()
     }
 
     /// The finality provider whose Bitcoin key is `key`; `None` for one

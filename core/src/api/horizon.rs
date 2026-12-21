@@ -499,6 +499,16 @@ pub(crate) fn account_signers(
     })
 }
 
+/// What a Horizon node proved of a signed transaction past its time bounds
+/// ([`HorizonClient::fetch_expiry`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum StellarExpiry {
+    /// No ledger holds it, and none can.
+    Expired,
+    /// A ledger holds it, with this outcome.
+    Landed(crate::api::transaction_status::TransactionStatus),
+}
+
 // ── Client
 
 pub struct HorizonClient {
@@ -580,6 +590,66 @@ impl HorizonClient {
             succeeded,
             block: Some(ledger),
         })
+    }
+
+    /// What one Horizon node proves of transaction `hash`, sent from
+    /// `account` at `sequence`, that a status read did not find, once a
+    /// ledger it has read closed at or after `closes` (Unix seconds), past
+    /// the transaction's `maxTime`: stellar-core applies a transaction only
+    /// in a ledger whose close time is at most its `maxTime`. The first node
+    /// that proves either outcome answers; a node that cannot is an error:
+    /// - the last ledger it has read closed before `closes`;
+    /// - the account is not on the network, or its sequence has reached
+    ///   `sequence` with no such transaction found: another transaction
+    ///   took that sequence, and which one is not known.
+    ///
+    /// A transaction that was applied leaves its account's sequence at its
+    /// own or later, so an account short of it proves the transaction never
+    /// was, however little history the node keeps.
+    pub(crate) async fn fetch_expiry(
+        &self,
+        account: &str,
+        hash: &str,
+        sequence: u64,
+        closes: u64,
+    ) -> Result<StellarExpiry, ApiError> {
+        use crate::api::transaction_status::TransactionStatus;
+        crate::api::http::race(&self.endpoints, |endpoint| async move {
+            let node = Self::new(std::sync::Arc::new(vec![endpoint]));
+            let root: serde_json::Value = node.get("/").await?;
+            let latest = root
+                .get("history_latest_ledger_closed_at")
+                .and_then(serde_json::Value::as_str)
+                .and_then(crate::api::time::parse_iso8601_timestamp)
+                .or_decode("Horizon: missing latest ledger close time")?;
+            if latest < closes as f64 {
+                return Err(ApiError::rejected(
+                    "Horizon has not read a ledger closed past the transaction's time bounds",
+                ));
+            }
+            match node.fetch_transaction_status(hash).await? {
+                TransactionStatus::Pending => {}
+                status => return Ok(StellarExpiry::Landed(status)),
+            }
+            let state: serde_json::Value = match node.get(&format!("/accounts/{account}")).await {
+                Err(ApiError::Status { status: 404, .. }) => {
+                    return Err(ApiError::rejected("Stellar account is not on the network"));
+                }
+                read => read?,
+            };
+            let current = state
+                .get("sequence")
+                .and_then(serde_json::Value::as_str)
+                .and_then(|sequence| sequence.parse::<u64>().ok())
+                .or_decode("Horizon account: missing sequence")?;
+            if current >= sequence {
+                return Err(ApiError::rejected(
+                    "Stellar account's sequence reached the transaction's without it",
+                ));
+            }
+            Ok(StellarExpiry::Expired)
+        })
+        .await
     }
 
     pub async fn fetch_balance(&self, address: &str) -> Result<StellarBalance, ApiError> {

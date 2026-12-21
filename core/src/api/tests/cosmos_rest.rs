@@ -580,3 +580,103 @@ async fn a_refusal_naming_no_lowest_block_fails_the_page() {
             .all(|request| !request.url.as_str().contains("tx.height")),
     );
 }
+
+/// A Babylon node serving the active set at height 7 a page at a time, as
+/// `query.Paginate` does: a page holds at most `per_page` store entries,
+/// those without voting power left out, and names the next page's key
+/// (base64, with `+`, `/` and `=` in it) until the last. `pages` keys past
+/// the first are served; `None` serves pages without end.
+async fn babylon_active_set(per_page: usize, pages: Option<usize>) -> wiremock::MockServer {
+    use wiremock::{Mock, MockServer, Request, ResponseTemplate, matchers::path};
+    let server = MockServer::start().await;
+    Mock::given(path("/babylon/finality/v1/finality_providers/7"))
+        .respond_with(move |request: &Request| {
+            let key = request
+                .url
+                .query_pairs()
+                .find(|(name, _)| name == "pagination.key")
+                .map(|(_, key)| key.into_owned());
+            // Keys are "k+/<n>=": the page after the first is 1.
+            let page: usize = key.map_or(0, |key| {
+                key.trim_start_matches("k+/")
+                    .trim_end_matches('=')
+                    .parse()
+                    .expect("a key this node wrote")
+            });
+            // Every third entry has no voting power and is not listed, so
+            // the second page of a run holds fewer than a page's entries.
+            let providers: Vec<Value> = (page * per_page..(page + 1) * per_page)
+                .filter(|entry| entry % 3 != 1 || page != 1)
+                .map(|entry| {
+                    json!({"btc_pk_hex": format!("{entry:064x}"), "voting_power": "1000",
+                        "jailed": false})
+                })
+                .collect();
+            let next = match pages {
+                Some(pages) if page >= pages => Value::Null,
+                _ => json!(format!("k+/{}=", page + 1)),
+            };
+            ResponseTemplate::new(200).set_body_json(json!({
+                "finality_providers": providers,
+                "pagination": {"next_key": next, "total": "0"},
+            }))
+        })
+        .mount(&server)
+        .await;
+    server
+}
+
+/// The active set is read past its first page, by `next_key` alone: a page
+/// holding fewer providers than the limit, as one whose entries have no
+/// voting power does, is not its end.
+#[tokio::test]
+async fn babylons_active_set_is_read_to_its_last_key() {
+    let server = babylon_active_set(4, Some(2)).await;
+    let client = CosmosClient::new(Arc::new(vec![server.uri()]));
+    let active = client.fetch_active_finality_providers(7).await.unwrap();
+    // Pages 0 and 2 whole, page 1 without its entry 4 (4 % 3 == 1) and 7.
+    assert_eq!(active.len(), 4 + 2 + 4);
+    assert_eq!(active.last().unwrap().btc_key[31], 11);
+    let keys: Vec<Option<String>> = server
+        .received_requests()
+        .await
+        .unwrap()
+        .iter()
+        .map(|request| {
+            request
+                .url
+                .query_pairs()
+                .find(|(name, _)| name == "pagination.key")
+                .map(|(_, key)| key.into_owned())
+        })
+        .collect();
+    assert_eq!(keys, [None, Some("k+/1=".into()), Some("k+/2=".into())]);
+}
+
+/// A list longer than one read takes is refused rather than answered
+/// short, and so is a node naming the key it was just asked for.
+#[tokio::test]
+async fn a_babylon_list_past_its_bound_is_refused() {
+    let server = babylon_active_set(500, None).await;
+    let client = CosmosClient::new(Arc::new(vec![server.uri()]));
+    assert!(matches!(
+        client.fetch_active_finality_providers(7).await,
+        Err(ApiError::Rejected(_))
+    ));
+
+    use wiremock::{Mock, MockServer, ResponseTemplate, matchers::any};
+    let repeating = MockServer::start().await;
+    Mock::given(any())
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "finality_providers": [],
+            "pagination": {"next_key": "AA=="},
+        })))
+        .mount(&repeating)
+        .await;
+    let client = CosmosClient::new(Arc::new(vec![repeating.uri()]));
+    assert!(matches!(
+        client.fetch_finality_providers().await,
+        Err(ApiError::Decode(_))
+    ));
+    assert_eq!(repeating.received_requests().await.unwrap().len(), 2);
+}

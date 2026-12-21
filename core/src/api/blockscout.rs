@@ -344,14 +344,16 @@ impl BlockscoutClient {
     ///
     /// The two explorers spell this differently. Blockscout answers
     /// `tokenlist` with the whole list at once; Routescan does not serve that
-    /// action and pages `addresstokenbalance` instead. A list cut short would
-    /// read every token past the cut as a zero balance, so a holder with more
-    /// pages than this will read is refused rather than truncated.
+    /// action and pages `addresstokenbalance` instead, answering as many rows
+    /// as `offset` asks up to its window of 10,000 (`page` × `offset`). A list
+    /// cut short would read every token past the cut as a zero balance, so a
+    /// holder with more pages than this will read is refused rather than
+    /// truncated.
     pub async fn fetch_token_holdings(
         &self,
         address: &str,
         base: &str,
-    ) -> Result<Vec<crate::api::HeldToken>, ApiError> {
+    ) -> Result<TokenList, ApiError> {
         const PAGE_SIZE: usize = 1000;
         const MAX_PAGES: usize = 10;
         let address = address.to_lowercase();
@@ -362,7 +364,7 @@ impl BlockscoutClient {
             );
             return parse_token_list(self.client.get_json(&url, RetryProfile::ChainRead).await?);
         }
-        let mut held = Vec::new();
+        let mut list = TokenList::default();
         for page in 1..=MAX_PAGES {
             let url = explorer_query_url(
                 base,
@@ -375,10 +377,12 @@ impl BlockscoutClient {
             // not the balances left once an NFT's or an unreadable row is
             // dropped.
             let sent = response["result"].as_array().map_or(0, Vec::len);
-            held.extend(parse_token_list(response)?);
+            let rows = parse_token_list(response)?;
+            list.held.extend(rows.held);
+            list.unread.extend(rows.unread);
             let last = sent < PAGE_SIZE;
             if last {
-                return Ok(held);
+                return Ok(list);
             }
         }
         Err(ApiError::Rejected(format!(
@@ -677,11 +681,22 @@ fn parse_nft_inventory(page: &Value) -> Result<(Vec<EvmNftHolding>, bool), ApiEr
     Ok((holdings, whole))
 }
 
+/// What an explorer lists an address holding: each ERC-20 balance, and the
+/// ERC-20 contracts it names with a balance that does not parse (not a
+/// number, or past `u128`). Those are neither held nor empty: a reader
+/// leaves such a token's balance as it was.
+#[derive(Debug, Default)]
+pub struct TokenList {
+    pub held: Vec<crate::api::HeldToken>,
+    /// Lowercase contract addresses.
+    pub unread: Vec<String>,
+}
+
 /// The fungible holdings in a `tokenlist` (Blockscout) or
 /// `addresstokenbalance` (Routescan) answer. NFTs are not balances; a row
 /// whose balance does not parse is somebody's spam, not a reason to drop the
-/// whole list.
-fn parse_token_list(response: Value) -> Result<Vec<crate::api::HeldToken>, ApiError> {
+/// whole list, and is named among the unread.
+fn parse_token_list(response: Value) -> Result<TokenList, ApiError> {
     let status = response
         .get("status")
         .and_then(Value::as_str)
@@ -699,23 +714,32 @@ fn parse_token_list(response: Value) -> Result<Vec<crate::api::HeldToken>, ApiEr
             .find_map(|name| row.get(*name).and_then(Value::as_str))
             .map(str::to_owned)
     };
-    Ok(etherscan_result_rows(&status, &message, result)?
+    let mut list = TokenList::default();
+    for row in etherscan_result_rows(&status, &message, result)?
         .iter()
         .filter(|row| field(row, &["type"]).is_none_or(|kind| kind == "ERC-20"))
-        .filter_map(|row| {
-            let contract = field(row, &["contractAddress", "TokenAddress"])?.to_lowercase();
-            let balance_raw = field(row, &["balance", "TokenQuantity"])?.parse().ok()?;
-            let decimals = field(row, &["decimals", "TokenDivisor"])
-                .and_then(|d| d.parse::<u128>().ok())
-                .and_then(|d| crate::api::checked_token_decimals(d).ok());
-            Some(crate::api::HeldToken {
-                standard: None,
-                contract,
-                balance_raw,
-                decimals,
-            })
-        })
-        .collect())
+    {
+        let Some(contract) = field(row, &["contractAddress", "TokenAddress"]) else {
+            continue;
+        };
+        let contract = contract.to_lowercase();
+        let Some(balance_raw) =
+            field(row, &["balance", "TokenQuantity"]).and_then(|balance| balance.parse().ok())
+        else {
+            list.unread.push(contract);
+            continue;
+        };
+        let decimals = field(row, &["decimals", "TokenDivisor"])
+            .and_then(|d| d.parse::<u128>().ok())
+            .and_then(|d| crate::api::checked_token_decimals(d).ok());
+        list.held.push(crate::api::HeldToken {
+            standard: None,
+            contract,
+            balance_raw,
+            decimals,
+        });
+    }
+    Ok(list)
 }
 
 #[cfg(test)]
@@ -735,6 +759,11 @@ mod a_token_list_reads_both_dialects {
              "decimals":"18","name":"Spam","symbol":"SPAM","type":"ERC-20"}
         ]}))
         .expect("a list");
+        assert_eq!(
+            blockscout.unread,
+            ["0x1111111111111111111111111111111111111111"]
+        );
+        let blockscout = blockscout.held;
         assert_eq!(blockscout.len(), 1);
         assert_eq!(
             blockscout[0].contract,
@@ -747,7 +776,8 @@ mod a_token_list_reads_both_dialects {
             {"TokenAddress":"0x9702230A8Ea53601f5cD2dc00fDBc13d4dF4A8c7","TokenName":"TetherToken",
              "TokenSymbol":"USDt","TokenQuantity":"2002129","TokenDivisor":"6"}
         ]}))
-        .expect("a list");
+        .expect("a list")
+        .held;
         assert_eq!(routescan.len(), 1);
         assert_eq!(routescan[0].balance_raw, 2_002_129);
         assert_eq!(routescan[0].decimals, Some(6));
@@ -759,6 +789,7 @@ mod a_token_list_reads_both_dialects {
         assert!(
             parse_token_list(json!({"status":"0","message":"No tokens found","result":[]}))
                 .expect("empty is data")
+                .held
                 .is_empty()
         );
         assert!(
@@ -1196,7 +1227,8 @@ mod routescan_holdings {
         let held = BlockscoutClient::new()
             .fetch_token_holdings("0xabc", &format!("{}/etherscan", server.uri()))
             .await
-            .unwrap();
+            .unwrap()
+            .held;
         assert_eq!(held.len(), 1000);
         assert!(
             held.iter()

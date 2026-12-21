@@ -3,7 +3,7 @@
 //! is delegated, and is signed only as it stood at the review.
 use super::*;
 use crate::send::stages::SendArtifact;
-use crate::service::send_stage_support::{Secret, Wallet, node, refusal};
+use crate::service::send_stage_support::{Secret, Wallet, node_at, refusal};
 use serde_json::{Value, json};
 use std::sync::Mutex;
 
@@ -53,17 +53,20 @@ impl Staking {
         let live = account.clone();
         let stake_address = vectors["stake_address"].as_str().unwrap().to_string();
         let sender = vectors["sender"].as_str().unwrap().to_string();
-        let server = node(move |path, body| {
+        let server = node_at(move |url, body| {
             let chain = live.lock().unwrap().clone();
-            Some(match path {
+            Some(match url.path() {
                 "/epoch_params" => json!([{"epoch_no": 660, "min_fee_a": 44, "min_fee_b": 155381,
                     "coins_per_utxo_size": "4310", "max_tx_size": 16384, "max_val_size": 5000,
                     "key_deposit": DEPOSIT.to_string()}]),
                 "/genesis" => json!([{"networkmagic": "764824073", "networkid": "Mainnet"}]),
                 "/tip" => json!([{"abs_slot": 0}]),
                 "/account_addresses" => json!([]),
-                "/address_utxos" => json!([{"address": sender, "tx_hash": "11".repeat(32),
-                    "tx_index": 0, "value": HELD.to_string(), "is_spent": false, "asset_list": []}]),
+                "/address_utxos" => crate::api::koios::listed(
+                    url,
+                    json!([{"address": sender, "tx_hash": "11".repeat(32),
+                        "tx_index": 0, "value": HELD.to_string(), "is_spent": false, "asset_list": []}]),
+                ),
                 "/account_info" => {
                     assert_eq!(body["_stake_addresses"], json!([stake_address]));
                     if !chain.registered {

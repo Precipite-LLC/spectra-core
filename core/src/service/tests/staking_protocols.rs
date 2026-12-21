@@ -36,6 +36,8 @@ struct Node {
     simulation_unavailable: bool,
     /// Aptos reports an amount other than the one asked for.
     adjusted: bool,
+    /// The gas units an Aptos simulation reports it used.
+    gas_used: u64,
     /// NEAR's protocol charges twice for a function call's execution.
     fee_schedule_doubled: bool,
 }
@@ -201,9 +203,15 @@ fn aptos(node: &Node, request: &Request, body: &Value) -> Value {
             }
         }
         ("POST", "/transactions/simulate") => {
+            assert_eq!(request.url.query(), None, "no estimate replaces its terms");
             let simulated = crate::send::aptos::decode(&request.body);
-            let (_, signature) = simulated.authenticator.as_ref().unwrap();
-            assert_eq!(signature, &[0; 64], "a simulation carries no signature");
+            match simulated.fee_payer {
+                Some(payer) => assert_eq!(payer, [0; 32], "nobody pays a measuring simulation"),
+                None => {
+                    let (_, signature) = simulated.authenticator.as_ref().unwrap();
+                    assert_eq!(signature, &[0; 64], "a simulation carries no signature");
+                }
+            }
             let (event, field) = match simulated.function.rsplit("::").next().unwrap() {
                 "add_stake" => ("AddStake", "amount_added"),
                 "unlock" => ("UnlockStake", "amount_unlocked"),
@@ -211,14 +219,10 @@ fn aptos(node: &Node, request: &Request, body: &Value) -> Value {
             };
             let asked = u64::from_le_bytes(simulated.arguments[1].clone().try_into().unwrap());
             let moved = asked + u64::from(node.adjusted);
-            let estimate = request
-                .url
-                .query()
-                .is_some_and(|q| q.contains("estimate_max"));
             json!([{"success": node.simulation,
                 "vm_status": if node.simulation { "Executed" } else { "ABORT" },
-                "gas_used": "10000",
-                "max_gas_amount": if estimate { json!("200000") } else { json!(simulated.max_gas.to_string()) },
+                "gas_used": node.gas_used.to_string(),
+                "max_gas_amount": simulated.max_gas.to_string(),
                 "events": [{"type": format!("0x1::delegation_pool::{event}"),
                     "data": {field: moved.to_string()}}]}])
         }
@@ -313,6 +317,7 @@ impl Staking {
             surplus: 0,
             simulation_unavailable: false,
             adjusted: false,
+            gas_used: 10_000,
             fee_schedule_doubled: false,
         }));
         let server = MockServer::start().await;
@@ -688,6 +693,59 @@ async fn an_aptos_delegation_that_would_move_another_amount_is_refused() {
             "Aptos delegation would adjust the reviewed amount",
         )
         .await;
+}
+
+/// An Aptos stake, unlock or withdrawal is signed for the gas a simulation
+/// with nobody paying measures, half as much again and at most 20,000
+/// units, at the node's gas unit price; a price above 10,000 octas is
+/// refused, and so is an answer saying more gas was used than the
+/// simulation carried, and nothing is stored.
+#[tokio::test]
+async fn an_aptos_staking_action_is_signed_for_its_measured_gas_within_the_ceilings() {
+    for (action, amount) in [
+        (StakingAction::Stake, "20"),
+        (StakingAction::Unstake, "10"),
+        (StakingAction::Withdraw, "10"),
+    ] {
+        for (used, signed) in [(10_000, 15_000), (19_000, 20_000)] {
+            let staking = Staking::new(Chain::Aptos).await;
+            staking.set(|node| {
+                node.unlocked = true;
+                node.gas_used = used;
+            });
+            let built = staking.build(action, amount).await.unwrap();
+            let message = hex::decode(&built.signing_payload_hex).unwrap();
+            let terms = crate::send::aptos::decode(&message[32..]);
+            assert_eq!(
+                (terms.max_gas, terms.gas_price),
+                (signed, 100),
+                "{action:?}"
+            );
+        }
+        let staking = Staking::new(Chain::Aptos).await;
+        staking.set(|node| {
+            node.unlocked = true;
+            node.gas_used = 20_001;
+        });
+        staking
+            .refused(
+                action,
+                amount,
+                "Aptos simulation: more gas used than the transaction carries",
+            )
+            .await;
+        staking.set(|node| {
+            node.gas_used = 10_000;
+            node.gas_price = 10_001;
+        });
+        staking
+            .refused(
+                action,
+                amount,
+                "Aptos asks a gas unit price of 10001 octas, above the 10000 octas Spectra pays at most.",
+            )
+            .await;
+    }
 }
 
 /// Signing reads the network again and refuses a reviewed stake whose fee

@@ -1,9 +1,9 @@
 //! A Cardano native script watched at its address (`cardano-multisig.json`,
 //! CSL's 2-of-3): the transfer a session builds from its outputs, the
 //! wallets that may witness it, the outputs and slot read again before a
-//! witness and a submission, and the native assets no session moves; and
-//! scripts of its cosigners' keys with time bounds, which a session meets
-//! branch by branch.
+//! witness and a submission, and the native assets every session returns to
+//! the script; and scripts of its cosigners' keys with time bounds, whose
+//! thresholds count each key once within a session's validity.
 
 use super::*;
 use crate::secrets::backends::InMemorySecretStore;
@@ -88,7 +88,10 @@ async fn koios_at(address: String) -> (MockServer, Arc<Mutex<Koios>>) {
                     } else {
                         json!([])
                     };
-                    let utxos = if live.unspent {
+                    // A page after the first, which asks for the outputs
+                    // after the last one read, holds none.
+                    let later_page = request.url.query_pairs().any(|(name, _)| name == "or");
+                    let utxos = if live.unspent && !later_page {
                         vec![
                             json!({"address": address, "tx_hash": "aa".repeat(32), "tx_index": 0,
                             "value": INPUT.to_string(), "is_spent": false, "asset_list": assets}),
@@ -330,11 +333,75 @@ async fn only_a_phrase_holding_one_of_the_scripts_keys_witnesses() {
     assert_eq!(signed(&by_cosigner), [key_hash(0)]);
 }
 
-/// A session moves ADA alone: the script's output holding a token is not
-/// spent, a transaction that spends it or pays the token is not imported,
-/// and a stored one that pays it is neither reviewed nor witnessed.
+/// A session spends the script's output holding a token and returns the
+/// token to the script in its change, shown as an output of its own beside
+/// the change's ADA; the change holds what the ledger asks an output with
+/// the token to.
 #[tokio::test]
-async fn a_session_never_moves_a_native_asset() {
+async fn a_session_returns_every_native_asset_to_the_script() {
+    let (server, live) = koios().await;
+    live.lock().unwrap().token = true;
+    let (service, _database) = wallets(server.uri()).await;
+    let created = create(&service).await;
+    let [input] = created.inputs.as_slice() else {
+        panic!("{created:?}");
+    };
+    assert_eq!(input.value, INPUT.to_string());
+    let rows: Vec<_> = created
+        .outputs
+        .iter()
+        .map(|output| {
+            (
+                output.address.clone(),
+                output.value.clone(),
+                output.is_change,
+                output.asset.clone(),
+            )
+        })
+        .collect();
+    let fee: u64 = created.fee.parse().unwrap();
+    let change = INPUT - 2_000_000 - fee;
+    assert_eq!(
+        rows,
+        [
+            (recipient(), "2000000".into(), false, None),
+            (script_address(), change.to_string(), true, None),
+            (
+                script_address(),
+                "5".into(),
+                true,
+                Some(format!("{POLICY}.746f6b656e"))
+            ),
+        ]
+    );
+    let params = crate::api::koios::CardanoProtocolParams {
+        fee_per_byte: 44,
+        fee_fixed: 155_381,
+        coins_per_utxo_byte: 4_310,
+        max_tx_size: 16_384,
+        max_value_size: 5_000,
+    };
+    let token = crate::send::cardano::CardanoAssetAmount {
+        asset: format!("{POLICY}.746f6b656e"),
+        quantity: 5,
+    };
+    assert!(
+        change >= crate::send::cardano::minimum_ada(&script_address(), &[token], &params).unwrap()
+    );
+    sign(&service, &created, "cosigner0").await.unwrap();
+    assert!(
+        sign(&service, &created, "cosigner2")
+            .await
+            .unwrap()
+            .complete
+    );
+}
+
+/// A transaction that pays the token out, or leaves it out of the change,
+/// is not imported; a stored one that pays it out is neither reviewed nor
+/// witnessed.
+#[tokio::test]
+async fn a_transaction_paying_out_or_dropping_a_native_asset_is_refused() {
     let (server, live) = koios().await;
     let (service, _database) = wallets(server.uri()).await;
     let fixture = fixture();
@@ -358,35 +425,26 @@ async fn a_session_never_moves_a_native_asset() {
         asset: format!("{POLICY}.746f6b656e"),
         quantity: 5,
     };
-    let mut paying = cardano::decode(&raw, &s1)
+    let mut paying = cardano::decode(&raw, &s1, Chain::Cardano)
         .unwrap()
-        .prepared(&s1, &[input], &raw)
+        .prepared(&s1, Chain::Cardano, &[input], &raw)
         .unwrap();
     paying.inputs[0].assets = vec![token.clone()];
     paying.outputs[0].assets = vec![token];
     live.lock().unwrap().token = true;
-    let refusal = service
-        .create_multisig(
-            "vault".into(),
-            MultisigSpend {
-                to_address: recipient(),
-                amount: "2".into(),
-                fee_rate: None,
-                expires_in_secs: None,
-                memo: None,
-            },
-        )
-        .await
-        .unwrap_err()
-        .to_string();
-    assert!(refusal.contains("Insufficient funds"), "{refusal}");
-    for transaction in [&raw, &paying.encode_signed(&[]).unwrap()] {
+    for (transaction, expected) in [
+        (&raw, "does not return every input's value"),
+        (
+            &paying.encode_signed(&[]).unwrap(),
+            "pays out native assets",
+        ),
+    ] {
         let refusal = service
             .import_multisig("vault".into(), hex::encode(transaction))
             .await
             .unwrap_err()
             .to_string();
-        assert!(refusal.contains("moves native assets"), "{refusal}");
+        assert!(refusal.contains(expected), "{refusal}");
     }
     assert!(
         service
@@ -424,13 +482,58 @@ async fn a_session_never_moves_a_native_asset() {
             .unwrap_err(),
     ] {
         let refusal = refusal.to_string();
-        assert!(refusal.contains("moves native assets"), "{refusal}");
+        assert!(refusal.contains("pays out native assets"), "{refusal}");
     }
+}
+
+/// `all[any[sig 0, sig 1], any[sig 0, sig 2]]`: cosigner 0's one signature
+/// satisfies both branches, so the account and a session ask for one.
+#[tokio::test]
+async fn a_key_two_branches_name_is_asked_for_once() {
+    let policy = json!({"type": "all", "scripts": [
+        {"type": "any", "scripts": [key(0), key(1)]},
+        {"type": "any", "scripts": [key(0), key(2)]},
+    ]});
+    let (service, _database, _server, _) = account_of(&policy).await;
+    let account = service.multisig_account("vault".into()).await.unwrap();
+    assert_eq!(account.permissions[0].threshold, 1);
+    let created = create(&service).await;
+    assert_eq!(created.threshold, 1);
+    let by_shared = sign(&service, &created, "cosigner0").await.unwrap();
+    assert_eq!(by_shared.signed_weight, 1);
+    assert!(by_shared.complete);
+}
+
+/// `any[all[sig 1, after 200, before 100], all[sig 0, sig 2]]`: the first
+/// branch holds in no slot, so the account asks for two signatures and
+/// cosigner 1's key counts for nothing in it.
+#[tokio::test]
+async fn the_accounts_threshold_reads_the_scripts_bounds() {
+    let policy = json!({"type": "any", "scripts": [
+        {"type": "all", "scripts": [
+            key(1), {"type": "after", "slot": 200}, {"type": "before", "slot": 100},
+        ]},
+        {"type": "all", "scripts": [key(0), key(2)]},
+    ]});
+    let (service, _database, _server, _) = account_of(&policy).await;
+    let account = service.multisig_account("vault".into()).await.unwrap();
+    let permission = &account.permissions[0];
+    assert_eq!(permission.threshold, 2);
+    let weights: Vec<(String, u64)> = permission
+        .signers
+        .iter()
+        .map(|signer| (signer.signer.clone(), signer.weight))
+        .collect();
+    assert_eq!(
+        weights,
+        [(key_hash(1), 0), (key_hash(0), 1), (key_hash(2), 1)]
+    );
 }
 
 /// `any[all[sig 0, before 900], sig 2]` in slot 1,000: cosigner 0's branch
 /// has expired and cosigner 2's has no bound, so the account is not locked
-/// and a session waits for cosigner 2 alone, as long as an ordinary send.
+/// and a session waits for cosigner 2 alone, as long as an ordinary send;
+/// cosigner 0's signature counts for nothing toward it.
 #[tokio::test]
 async fn an_expired_branch_leaves_the_others_to_spend() {
     let policy = json!({"type": "any", "scripts": [
@@ -447,8 +550,11 @@ async fn an_expired_branch_leaves_the_others_to_spend() {
     );
     let by_expired = sign(&service, &created, "cosigner0").await.unwrap();
     assert!(!by_expired.complete);
+    assert_eq!(by_expired.signed_weight, 0);
+    assert_eq!(by_expired.inputs[0].signatures, 0);
     let by_open = sign(&service, &created, "cosigner2").await.unwrap();
     assert!(by_open.complete);
+    assert_eq!(by_open.signed_weight, 1);
 }
 
 /// `atLeast 2 of [sig 0, sig 2, after 5,000]`: before slot 5,000 a session

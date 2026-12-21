@@ -7,15 +7,17 @@
 //! same carries something no review here shows, and is refused. What its
 //! inputs hold is not in it: the caller reads them from the network.
 //!
-//! A transaction spends ADA alone: one that would move a native asset, from
-//! an input, to an output or by minting, is refused, since no review here
-//! shows one.
+//! A transaction pays ADA alone: every native asset its inputs hold comes
+//! back to the script's address, and one that mints or burns an asset, or
+//! pays one anywhere else, is refused.
 
 use ciborium::value::Value;
 
 use crate::derivation::cardano_script::NativeScript;
+use crate::registry::Chain;
+use crate::registry::cardano_asset::CardanoAssetId;
 use crate::send::cardano::{
-    CardanoInput, CardanoOutput, CardanoScriptSpend, PreparedCardanoTransaction,
+    CardanoAssetAmount, CardanoInput, CardanoOutput, CardanoScriptSpend, PreparedCardanoTransaction,
 };
 use crate::send::error::SendError;
 
@@ -39,8 +41,10 @@ fn unread() -> SendError {
     SendError::invalid("The transaction is not a script spend as Spectra writes one.")
 }
 
-fn moves_assets() -> SendError {
-    SendError::invalid("The transaction moves native assets; a multisig session spends ADA alone.")
+fn pays_assets() -> SendError {
+    SendError::invalid(
+        "The transaction mints, burns or pays out native assets; a multisig session pays ADA alone.",
+    )
 }
 
 fn uint(value: &Value) -> Result<u64, SendError> {
@@ -71,41 +75,112 @@ fn set(value: &Value) -> Result<&[Value], SendError> {
     }
 }
 
-fn address(bytes: &[u8]) -> Result<String, SendError> {
+/// An output's address as a person pastes it: bech32 under `chain`'s
+/// network's prefix, taken only where the rule a recipient is held to
+/// (`validation::address`) takes it, a Shelley payment address (CIP-19
+/// types 0 to 7) of that network whose length fits its type. A Byron
+/// address, whose CBOR starts with the array header 0x82, is refused as one,
+/// as a send's recipient is; a Shelley header naming the other network as
+/// another network's; anything else, a reward address included, as unread.
+fn address(bytes: &[u8], chain: Chain) -> Result<String, SendError> {
     let header = *bytes.first().ok_or_else(unread)?;
-    let hrp = if header & 0x0f == 1 {
-        "addr"
-    } else {
-        "addr_test"
-    };
-    bech32::encode::<bech32::Bech32>(bech32::Hrp::parse(hrp).map_err(SendError::invalid)?, bytes)
-        .map_err(SendError::invalid)
+    if header == 0x82 {
+        return Err(SendError::invalid(
+            "The transaction pays a Byron address; a multisig session pays Shelley addresses alone.",
+        ));
+    }
+    let mainnet = !chain.is_testnet();
+    if header >> 4 <= 7 && header & 0x0f == u8::from(!mainnet) {
+        return Err(SendError::invalid(
+            "This transaction is for another network.",
+        ));
+    }
+    let hrp = bech32::Hrp::parse(if mainnet { "addr" } else { "addr_test" })
+        .map_err(SendError::invalid)?;
+    let text = bech32::encode::<bech32::Bech32>(hrp, bytes).map_err(|_| unread())?;
+    if !crate::send::flow::is_valid_send_address(chain, text.clone()) {
+        return Err(unread());
+    }
+    Ok(text)
 }
 
-fn output(value: &Value) -> Result<CardanoOutput, SendError> {
+/// Refused unless each output pays an address `address` takes, written as
+/// it writes it.
+pub(crate) fn payable(
+    prepared: &PreparedCardanoTransaction,
+    chain: Chain,
+) -> Result<(), SendError> {
+    for output in &prepared.outputs {
+        let bytes = crate::derivation::cardano::decode_cardano_addr_bytes(&output.address)
+            .map_err(|_| unread())?;
+        if address(&bytes, chain)? != output.address {
+            return Err(unread());
+        }
+    }
+    Ok(())
+}
+
+/// A multi-asset value's assets, `{policy: {name: quantity}}`, each
+/// quantity above zero, in the order `send::cardano` keeps them.
+fn assets(policies: &[(Value, Value)]) -> Result<Vec<CardanoAssetAmount>, SendError> {
+    let mut assets = Vec::new();
+    for (policy, names) in policies {
+        let policy: [u8; 28] = bytes(policy)?.try_into().map_err(|_| unread())?;
+        let Value::Map(names) = names else {
+            return Err(unread());
+        };
+        if names.is_empty() {
+            return Err(unread());
+        }
+        for (name, quantity) in names {
+            let name = bytes(name)?;
+            let quantity = uint(quantity)?;
+            if name.len() > 32 || quantity == 0 {
+                return Err(unread());
+            }
+            assets.push(CardanoAssetAmount {
+                asset: CardanoAssetId {
+                    policy,
+                    name: name.to_vec(),
+                }
+                .identifier(),
+                quantity,
+            });
+        }
+    }
+    assets.sort_by(|a, b| a.asset.cmp(&b.asset));
+    Ok(assets)
+}
+
+fn output(value: &Value, chain: Chain) -> Result<CardanoOutput, SendError> {
     let [address_bytes, amount] = array(value)? else {
         return Err(unread());
     };
-    let lovelace = match amount {
+    let (lovelace, assets) = match amount {
         // `[coin, multiasset]`: a value carrying native assets.
-        Value::Array(parts) => {
-            return Err(match parts.as_slice() {
-                [_, Value::Map(policies)] if !policies.is_empty() => moves_assets(),
-                _ => unread(),
-            });
-        }
-        amount => uint(amount)?,
+        Value::Array(parts) => match parts.as_slice() {
+            [coin, Value::Map(policies)] if !policies.is_empty() => {
+                (uint(coin)?, assets(policies)?)
+            }
+            _ => return Err(unread()),
+        },
+        amount => (uint(amount)?, Vec::new()),
     };
     Ok(CardanoOutput {
-        address: address(bytes(address_bytes)?)?,
+        address: address(bytes(address_bytes)?, chain)?,
         lovelace,
-        assets: Vec::new(),
+        assets,
     })
 }
 
-/// `raw` as a transaction of `script`'s, its body and its vkey witnesses;
-/// refused unless the witness set carries exactly that script.
-pub(crate) fn decode(raw: &[u8], script: &NativeScript) -> Result<DecodedTransaction, SendError> {
+/// `raw` as a transaction of `script`'s on `chain`, its body and its vkey
+/// witnesses; refused unless the witness set carries exactly that script and
+/// each output pays a Shelley address of `chain`'s network.
+pub(crate) fn decode(
+    raw: &[u8],
+    script: &NativeScript,
+    chain: Chain,
+) -> Result<DecodedTransaction, SendError> {
     let value: Value = ciborium::de::from_reader(raw).map_err(|_| unread())?;
     let [
         Value::Map(body),
@@ -143,7 +218,7 @@ pub(crate) fn decode(raw: &[u8], script: &NativeScript) -> Result<DecodedTransac
                 outputs = Some(
                     array(value)?
                         .iter()
-                        .map(output)
+                        .map(|value| output(value, chain))
                         .collect::<Result<Vec<_>, _>>()?,
                 )
             }
@@ -154,7 +229,7 @@ pub(crate) fn decode(raw: &[u8], script: &NativeScript) -> Result<DecodedTransac
             7 => {}
             8 => start = Some(uint(value)?),
             // Mint, which a negative quantity makes a burn.
-            9 => return Err(moves_assets()),
+            9 => return Err(pays_assets()),
             _ => return Err(unread()),
         }
     }
@@ -223,15 +298,21 @@ fn message(auxiliary: &Value) -> Result<Vec<String>, SendError> {
         .collect()
 }
 
-/// Refused when the transaction moves a native asset: an input holds one or
-/// an output carries one.
-pub(crate) fn ada_alone(prepared: &PreparedCardanoTransaction) -> Result<(), SendError> {
-    let inputs = prepared.inputs.iter().map(|input| &input.assets);
-    let outputs = prepared.outputs.iter().map(|output| &output.assets);
-    if inputs.chain(outputs).any(|assets| !assets.is_empty()) {
-        return Err(moves_assets());
+/// Refused unless every native asset the inputs hold comes back to `own`,
+/// the script's address: an output elsewhere carries none, and the outputs
+/// and fee carry exactly what the inputs hold, in ADA and in every asset.
+pub(crate) fn returns_assets(
+    prepared: &PreparedCardanoTransaction,
+    own: &str,
+) -> Result<(), SendError> {
+    if prepared
+        .outputs
+        .iter()
+        .any(|output| !output.assets.is_empty() && output.address != own)
+    {
+        return Err(pays_assets());
     }
-    Ok(())
+    prepared.conserves()
 }
 
 /// The script spend a transaction of `script` takes: the script, every key
@@ -247,10 +328,12 @@ pub(crate) fn spend(script: &NativeScript, validity_start: Option<u64>) -> Carda
 impl DecodedTransaction {
     /// The prepared transaction this decodes to, given what its inputs hold
     /// (`held`, read from the network); refused unless it encodes back to
-    /// `raw` byte for byte, and when an input holds a native asset.
+    /// `raw` byte for byte and returns every native asset its inputs hold
+    /// to the script's address on `chain`.
     pub(crate) fn prepared(
         &self,
         script: &NativeScript,
+        chain: Chain,
         held: &[CardanoInput],
         raw: &[u8],
     ) -> Result<PreparedCardanoTransaction, SendError> {
@@ -277,11 +360,10 @@ impl DecodedTransaction {
             message: self.message.clone(),
             staking: None,
         };
-        ada_alone(&prepared)?;
         if prepared.encode_signed(&self.witnesses)? != raw {
             return Err(unread());
         }
-        prepared.conserves()?;
+        returns_assets(&prepared, &script.address(chain)?)?;
         Ok(prepared)
     }
 }

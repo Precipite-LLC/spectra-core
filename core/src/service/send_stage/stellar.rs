@@ -8,6 +8,12 @@ use crate::send::payment_memo::PaymentMemo;
 use crate::send::preview_types::SendPreview;
 use base64::{Engine, engine::general_purpose::STANDARD};
 
+/// How many seconds past a transaction's `maxTime` both this device's clock
+/// and the last ledger a Horizon node has read must be before its word that
+/// the transaction never landed closes the send: Horizon answers from
+/// replicas, which can lag the one that stated the ledger.
+const UNLANDED_MARGIN_SECS: u64 = 60;
+
 /// Refuse a payment of `amount_stroops` lumens with `fee_stroops` that
 /// stellar-core would fail or reject: one to an account that is not on the
 /// network (`PAYMENT_NO_DESTINATION`, which charges the fee), and one the
@@ -397,6 +403,55 @@ impl WalletService {
             SignedPayload::Base64(STANDARD.encode(signed.envelope)),
             Some(hex::encode(signed.hash)),
         ))
+    }
+
+    /// Whether a signed transaction that a status read did not find landed:
+    /// once its `maxTime` is [`UNLANDED_MARGIN_SECS`] behind this device's
+    /// clock, a verified Horizon node that has read a ledger closed that far
+    /// past it has the transaction, or holds the account short of the
+    /// transaction's sequence ([`HorizonClient::fetch_expiry`]). Open until
+    /// then, for a node that cannot say, and where another transaction took
+    /// the sequence or the account is gone.
+    pub(in crate::service) async fn stellar_unlanded(
+        &self,
+        chain: Chain,
+        stored: &StoredSend,
+    ) -> Result<crate::service::pending_status::UnlandedSend, SpectraBridgeError> {
+        use crate::api::horizon::StellarExpiry;
+        use crate::service::pending_status::UnlandedSend;
+        let sequence = match &stored.prepared {
+            PreparedPayload::Stellar { sequence, .. }
+            | PreparedPayload::StellarAccountMerge { sequence, .. } => *sequence,
+            PreparedPayload::StellarAssetPayment(prepared) => prepared.sequence,
+            PreparedPayload::StellarChangeTrust(prepared) => prepared.sequence,
+            _ => return Ok(UnlandedSend::Open),
+        };
+        let Some(crate::send::payload::PreparedSubmission {
+            payload: SignedPayload::Base64(envelope),
+            transaction_hash: Some(hash),
+            ..
+        }) = &stored.submission
+        else {
+            return Ok(UnlandedSend::Open);
+        };
+        let envelope = STANDARD
+            .decode(envelope)
+            .map_err(|_| SpectraBridgeError::failure("Malformed signed transaction"))?;
+        let closes =
+            crate::send::stellar::max_time(&envelope)?.saturating_add(UNLANDED_MARGIN_SECS);
+        if crate::store::now_unix() < closes as f64 {
+            return Ok(UnlandedSend::Open);
+        }
+        let expiry = HorizonClient::new(
+            self.endpoints_for(chain, &[EndpointCapability::Verification])
+                .await?,
+        )
+        .fetch_expiry(&stored.view.sender, hash, sequence, closes)
+        .await?;
+        Ok(match expiry {
+            StellarExpiry::Expired => UnlandedSend::Expired,
+            StellarExpiry::Landed(status) => UnlandedSend::Landed(status),
+        })
     }
 
     /// Whether a signed Stellar transaction's time bounds have passed.

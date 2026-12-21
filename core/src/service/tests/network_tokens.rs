@@ -1,6 +1,6 @@
 //! Token holdings read off one listing of what an address holds.
 use super::*;
-use crate::service::send_stage_support::{Secret, Wallet, node};
+use crate::service::send_stage_support::{Secret, Wallet, node_at};
 use serde_json::{Value, json};
 
 /// A Cardano wallet's native assets are what its outputs at its own base
@@ -22,32 +22,33 @@ async fn a_cardano_wallet_holds_its_base_address_assets_and_its_smart_wallets_re
     let datum = vectors["registry_nodes"][0]["datum"].clone();
     let addresses = Arc::new(std::sync::Mutex::new(Vec::<Value>::new()));
     let asked = addresses.clone();
-    let server = node(move |path, body| {
+    let server = node_at(move |url, body| {
         if let Some(listed) = body.get("_addresses") {
             asked.lock().unwrap().push(listed.clone());
         }
         let asset = |policy: &str, name: &str, quantity: &str| json!({"policy_id": policy, "asset_name": name, "quantity": quantity});
         let native = "a".repeat(56);
-        Some(match path {
+        let listed = |rows| crate::api::koios::listed(url, rows);
+        Some(match url.path() {
             // A smart wallet's header names a script and a key: `addr1z…`.
             "/address_utxos" if body["_addresses"][0].as_str().unwrap().starts_with("addr1z") => {
-                json!([{"address": body["_addresses"][0], "tx_hash": "33".repeat(32), "tx_index": 0, "value": "1500000",
+                listed(json!([{"address": body["_addresses"][0], "tx_hash": "33".repeat(32), "tx_index": 0, "value": "1500000",
                     "is_spent": false, "asset_list": [asset(policy, "5257", "995"),
-                        asset(&"b".repeat(56), "", "7")]}])
+                        asset(&"b".repeat(56), "", "7")]}]))
             }
             "/account_addresses" => json!([]),
-            "/address_utxos" => json!([
+            "/address_utxos" => listed(json!([
                 {"address": body["_addresses"][0], "tx_hash": "11".repeat(32), "tx_index": 0,
                     "value": "2000000", "is_spent": false, "asset_list": [asset(&native, "01", "1")]},
                 {"address": body["_addresses"][0], "tx_hash": "22".repeat(32), "tx_index": 1,
                     "value": "1500000", "is_spent": false, "asset_list": [asset(&native, "01", "2")]},
                 {"address": body["_addresses"][0], "tx_hash": "00".repeat(32), "tx_index": 0,
                     "value": "1170000", "is_spent": false, "asset_list": []},
-            ]),
-            "/asset_utxos" => json!([{"tx_hash": "44".repeat(32), "tx_index": 2,
+            ])),
+            "/asset_utxos" => listed(json!([{"tx_hash": "44".repeat(32), "tx_index": 2,
                 "address": registry, "value": "2030010",
                 "asset_list": [asset(&hex::encode(deployment.registry), policy, "1")],
-                "inline_datum": {"bytes": datum}}]),
+                "inline_datum": {"bytes": datum}}])),
             "/asset_info" => json!([]),
             other => panic!("unexpected Koios request {other}"),
         })
@@ -194,7 +195,8 @@ mod a_listing_answers_for_every_known_token {
                         balance_raw: 1,
                         decimals: Some(0),
                     },
-                ],
+                ]
+                .into(),
                 &[descriptor(usdc), descriptor(usdt)],
             )
             .await;
@@ -205,6 +207,42 @@ mod a_listing_answers_for_every_known_token {
             "the listing's decimals, not the caller's"
         );
         assert_eq!(rows[1].balance_raw, "0");
+    }
+
+    /// A token the listing names with a balance it does not give in a form
+    /// core reads is neither held nor empty: it is left out, its balance
+    /// unchanged, while the others are read.
+    #[tokio::test]
+    async fn a_listed_token_without_a_readable_balance_is_left_unchanged() {
+        let service = WalletService::new(Vec::new()).expect("service");
+        let usdc = "0xA0b86991c6218b36c1d19D4a2e9Eb0cE3606eB48";
+        let usdt = "0xdAC17F958D2ee523a2206206994597C13D831ec7";
+        let descriptor = |contract: &str| TokenDescriptor {
+            standard: None,
+            contract: contract.into(),
+            symbol: "TKN".into(),
+            decimals: 6,
+            name: None,
+        };
+        let rows = service
+            .balances_from_holdings(
+                Chain::Ethereum,
+                super::Holdings {
+                    held: Vec::new(),
+                    unread: vec![usdt.to_lowercase()],
+                },
+                &[descriptor(usdc), descriptor(usdt)],
+            )
+            .await;
+        assert_eq!(
+            rows.iter()
+                .map(|row| (
+                    row.contract_address.to_lowercase(),
+                    row.balance_raw.as_str()
+                ))
+                .collect::<Vec<_>>(),
+            [(usdc.to_lowercase(), "0")]
+        );
     }
 
     /// An indexer lists Arc's USDC ERC-20 face beside the coin it is: the
@@ -590,7 +628,7 @@ mod decimals_come_from_the_chain {
         }
         assert!(
             service
-                .balances_from_holdings(Chain::Tron, Vec::new(), &[token])
+                .balances_from_holdings(Chain::Tron, Vec::new().into(), &[token])
                 .await
                 .is_empty()
         );

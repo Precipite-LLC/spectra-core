@@ -3,7 +3,7 @@
 //! its own network.
 use super::*;
 use crate::send::stages::SendStage;
-use crate::service::send_stage_support::{Secret, Wallet, node, refusal};
+use crate::service::send_stage_support::{Secret, Wallet, node_at, refusal};
 use serde_json::{Value, json};
 use std::sync::Mutex;
 use wiremock::{
@@ -30,23 +30,26 @@ const MAINNET: &str = "764824073";
 const SUBMITTED: &str = "/submittx";
 
 async fn koios(live: Arc<Mutex<Koios>>) -> wiremock::MockServer {
-    let server = node(move |path, body| {
+    let server = node_at(move |url, body| {
         let live = live.lock().unwrap();
         let asset = json!({"policy_id": "a".repeat(56), "asset_name": "01", "quantity": "1"});
-        Some(match path {
+        Some(match url.path() {
             "/epoch_params" => json!([{"epoch_no": 660, "min_fee_a": 44, "min_fee_b": 155381,
                 "coins_per_utxo_size": "4310", "max_tx_size": 16384, "max_val_size": 5000}]),
             "/genesis" => json!([{"networkmagic": live.magic, "networkid": "Mainnet"}]),
             "/tip" => json!([{"abs_slot": live.tip}]),
             // The account has used no address but the wallet's own.
             "/account_addresses" => json!([]),
-            "/address_utxos" => json!([
-                {"address": body["_addresses"][0], "tx_hash": "11".repeat(32), "tx_index": 0,
-                    "value": "2000000", "is_spent": false, "asset_list": [asset]},
-                {"address": body["_addresses"][0], "tx_hash": "00".repeat(32), "tx_index": 0,
-                    "value": "1170000", "is_spent": false,
-                    "asset_list": if live.changed { json!([asset]) } else { json!([]) }},
-            ]),
+            "/address_utxos" => crate::api::koios::listed(
+                url,
+                json!([
+                    {"address": body["_addresses"][0], "tx_hash": "11".repeat(32), "tx_index": 0,
+                        "value": "2000000", "is_spent": false, "asset_list": [asset]},
+                    {"address": body["_addresses"][0], "tx_hash": "00".repeat(32), "tx_index": 0,
+                        "value": "1170000", "is_spent": false,
+                        "asset_list": if live.changed { json!([asset]) } else { json!([]) }},
+                ]),
+            ),
             other => panic!("unexpected Koios request {other}"),
         })
     })
@@ -239,8 +242,8 @@ async fn a_cardano_wallet_spends_from_its_accounts_other_addresses() {
         json!([{
         "stake_address": stake, "addresses": [own, change, franken]}]),
     );
-    let server = node(move |path, body| {
-        Some(match path {
+    let server = node_at(move |url, body| {
+        Some(match url.path() {
             "/epoch_params" => json!([{"epoch_no": 660, "min_fee_a": 44, "min_fee_b": 155381,
                 "coins_per_utxo_size": "4310", "max_tx_size": 16384, "max_val_size": 5000}]),
             "/genesis" => json!([{"networkmagic": MAINNET, "networkid": "Mainnet"}]),
@@ -248,12 +251,15 @@ async fn a_cardano_wallet_spends_from_its_accounts_other_addresses() {
             "/account_addresses" => used.clone(),
             "/address_utxos" => {
                 listed.lock().unwrap().push(body["_addresses"].clone());
-                json!([
-                    {"address": own_row, "tx_hash": "11".repeat(32), "tx_index": 0,
-                        "value": "1170000", "is_spent": false, "asset_list": []},
-                    {"address": change_row, "tx_hash": "22".repeat(32), "tx_index": 1,
-                        "value": "3000000", "is_spent": false, "asset_list": []},
-                ])
+                crate::api::koios::listed(
+                    url,
+                    json!([
+                        {"address": own_row, "tx_hash": "11".repeat(32), "tx_index": 0,
+                            "value": "1170000", "is_spent": false, "asset_list": []},
+                        {"address": change_row, "tx_hash": "22".repeat(32), "tx_index": 1,
+                            "value": "3000000", "is_spent": false, "asset_list": []},
+                    ]),
+                )
             }
             other => panic!("unexpected Koios request {other}"),
         })

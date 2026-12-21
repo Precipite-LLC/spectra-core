@@ -152,6 +152,13 @@ pub(in crate::service) enum FeePolicy {
         parent_fee: u64,
         floor: u64,
     },
+    /// A Bitcoin replacement (BIP-125): the rate (an exact sat/vB decimal)
+    /// over its virtual size, and never less than what the transactions it
+    /// evicts ask of that size ([`super::fee_bump::replacement_minimum_fee`]).
+    Replacement {
+        rate: String,
+        evicted: super::fee_bump::Evicted,
+    },
 }
 
 /// The highest rate a spend pays, in the network's smallest unit per virtual
@@ -174,7 +181,7 @@ impl FeePolicy {
     fn size(&self, shape: &Shape<'_>) -> Result<u64, SpectraBridgeError> {
         let count = |n: usize| u64::try_from(n).map_err(SpectraBridgeError::invalid);
         let (overhead, per_input, per_output) = match self {
-            Self::Rate(_) | Self::Package { .. } => {
+            Self::Rate(_) | Self::Package { .. } | Self::Replacement { .. } => {
                 return Ok(crate::send::bitcoin::estimate_vsize(
                     shape.inputs.iter().copied(),
                     shape.outputs.iter().copied(),
@@ -221,6 +228,8 @@ impl FeePolicy {
             )?
             .saturating_sub(*parent_fee)
             .max(size.checked_mul(*floor).ok_or_else(overflow)?),
+            Self::Replacement { rate, evicted } => super::litecoin::fee_for_vsize(rate, size)?
+                .max(super::fee_bump::replacement_minimum_fee(evicted, size)),
             Self::PerKilobyte(per_kilobyte) => size
                 .div_ceil(1_000)
                 .checked_mul(*per_kilobyte)
@@ -297,14 +306,29 @@ pub(in crate::service) struct Selection {
     pub(in crate::service) change: u64,
 }
 
+/// The order a spend takes candidates in: the largest first, then by
+/// outpoint.
+fn largest_first(candidates: &mut [UtxoPreparedInput]) {
+    candidates.sort_by(|a, b| {
+        b.utxo
+            .value
+            .cmp(&a.utxo.value)
+            .then_with(|| (a.utxo.txid, a.utxo.vout).cmp(&(b.utxo.txid, b.utxo.vout)))
+    });
+}
+
 /// Spend every `forced` input (the coins the user chose, a replaced
 /// transaction's inputs), then the largest candidates until they pay
-/// `payments` (each output's script and value, in order) and the fee their
-/// spend takes with a change output. Change too small to stand joins the
-/// fee; a spend that pays nobody needs change that stands. `fixed_fee` is a
-/// reviewed fee the spend must pay instead, which must not be below the
-/// policy's. Either is refused above [`MAX_FEE_RATE`] over the size it is
-/// priced at, a change output's included.
+/// `payments` (each output's script and value, in order) and the fee of the
+/// transaction built, priced over that transaction's own size. It returns
+/// change in an output of its own when what the change output's fee leaves
+/// stands, at least `dust`; otherwise it has no change output, and what is
+/// left after its own fee joins that fee: less than `dust` and the change
+/// output's fee together. A spend that pays nobody needs change that
+/// stands. `fixed_fee` is a reviewed fee the spend pays instead, refused
+/// below the policy's for the transaction built; less than `dust` left
+/// beside it joins it. Either is refused above [`MAX_FEE_RATE`] over the
+/// size of the transaction built.
 pub(in crate::service) fn select(
     forced: Vec<UtxoPreparedInput>,
     mut candidates: Vec<UtxoPreparedInput>,
@@ -318,14 +342,11 @@ pub(in crate::service) fn select(
         .iter()
         .try_fold(0u64, |sum, (_, value)| sum.checked_add(*value))
         .ok_or_else(|| SpectraBridgeError::invalid("payment total overflow"))?;
-    candidates.sort_by(|a, b| {
-        b.utxo
-            .value
-            .cmp(&a.utxo.value)
-            .then_with(|| (a.utxo.txid, a.utxo.vout).cmp(&(b.utxo.txid, b.utxo.vout)))
-    });
+    let changed = || SpectraBridgeError::invalid("Network fee changed; build and review again");
+    largest_first(&mut candidates);
     let required = forced.len();
     let mut candidates: Vec<_> = forced.into_iter().chain(candidates).collect();
+    let paid: Vec<usize> = payments.iter().map(|(script, _)| script.len()).collect();
     let mut total = 0u64;
     let mut over_mass = false;
     for count in 1..=candidates.len() {
@@ -335,40 +356,44 @@ pub(in crate::service) fn select(
         if count < required {
             continue;
         }
-        let shape = Shape {
-            inputs: candidates[..count]
-                .iter()
-                .map(|input| input.utxo.script_pubkey.as_slice())
-                .collect(),
-            outputs: payments
-                .iter()
-                .map(|(script, _)| script.len())
-                .chain([change_script.len()])
-                .collect(),
+        let inputs: Vec<&[u8]> = candidates[..count]
+            .iter()
+            .map(|input| input.utxo.script_pubkey.as_slice())
+            .collect();
+        let bare = Shape {
+            inputs: inputs.clone(),
+            outputs: paid.clone(),
         };
-        let minimum = policy.fee(&shape)?;
-        let priced = match fixed_fee {
-            Some(fee) if fee < minimum => {
-                return Err(SpectraBridgeError::invalid(
-                    "Network fee changed; build and review again",
-                ));
-            }
-            Some(fee) => fee,
-            None => minimum,
+        let with_change = Shape {
+            inputs,
+            outputs: paid.iter().copied().chain([change_script.len()]).collect(),
         };
-        let Some(change) = amount
-            .checked_add(priced)
-            .and_then(|needed| total.checked_sub(needed))
-        else {
-            continue;
-        };
-        if payments.is_empty() && change < dust {
-            continue;
+        let bare_fee = policy.fee(&bare)?;
+        let change_fee = policy.fee(&with_change)?;
+        // More inputs only raise either fee.
+        if fixed_fee.is_some_and(|fee| fee < bare_fee) {
+            return Err(changed());
         }
-        let (fee, change) = if change < dust {
-            (priced + change, 0)
-        } else {
-            (priced, change)
+        let Some(left) = total.checked_sub(amount) else {
+            continue;
+        };
+        let change = left
+            .checked_sub(fixed_fee.unwrap_or(change_fee))
+            .filter(|change| *change >= dust);
+        let (shape, priced, fee, change) = match change {
+            Some(_) if fixed_fee.is_some_and(|fee| fee < change_fee) => return Err(changed()),
+            Some(change) => {
+                let priced = fixed_fee.unwrap_or(change_fee);
+                (with_change, priced, priced, change)
+            }
+            None if payments.is_empty() => continue,
+            None => {
+                let priced = fixed_fee.unwrap_or(bare_fee);
+                if left < priced {
+                    continue;
+                }
+                (bare, priced, left, 0)
+            }
         };
         let values: Vec<u64> = candidates[..count]
             .iter()
@@ -386,7 +411,7 @@ pub(in crate::service) fn select(
         }
         // The ceiling every UTXO network's rate is held to, whichever of
         // the rate, a reviewed fee or a parent's package set this one, over
-        // the size it was priced at; change too small to stand that joins
+        // the size of the transaction built; what is left over that joins
         // it is not counted, as on Litecoin.
         if priced > MAX_FEE_RATE.saturating_mul(policy.size(&shape)?) {
             return Err(SpectraBridgeError::invalid("Invalid fee rate"));
@@ -405,6 +430,56 @@ pub(in crate::service) fn select(
     } else {
         crate::send::error::SendError::insufficient_funds().into()
     })
+}
+
+/// The most a send from `candidates` pays its recipient, the first of
+/// `payments`, beside the rest: the largest amount the largest coins, as
+/// many as pay most, leave after the fee of a transaction of them without
+/// change. [`select`] spends those coins for that amount, the first ones
+/// that pay it, with nothing left over, and one unit more is not paid. A
+/// coin worth less than what it adds to the fee is left out.
+fn most_sendable(
+    mut candidates: Vec<UtxoPreparedInput>,
+    payments: &[(Vec<u8>, u64)],
+    policy: &FeePolicy,
+) -> Result<u64, SpectraBridgeError> {
+    largest_first(&mut candidates);
+    let paid: Vec<usize> = payments.iter().map(|(script, _)| script.len()).collect();
+    let others = payments
+        .iter()
+        .skip(1)
+        .try_fold(0u64, |sum, (_, value)| sum.checked_add(*value))
+        .ok_or_else(|| SpectraBridgeError::invalid("payment total overflow"))?;
+    let mut most = 0u64;
+    let mut total = 0u64;
+    for count in 1..=candidates.len() {
+        total = total
+            .checked_add(candidates[count - 1].utxo.value)
+            .ok_or_else(|| SpectraBridgeError::invalid("input total overflow"))?;
+        let spent = &candidates[..count];
+        let fee = policy.fee(&Shape {
+            inputs: spent
+                .iter()
+                .map(|input| input.utxo.script_pubkey.as_slice())
+                .collect(),
+            outputs: paid.clone(),
+        })?;
+        let Some(amount) = total
+            .checked_sub(fee)
+            .and_then(|left| left.checked_sub(others))
+            .filter(|amount| *amount > most)
+        else {
+            continue;
+        };
+        let values: Vec<u64> = spent.iter().map(|input| input.utxo.value).collect();
+        let outputs: Vec<u64> = std::iter::once(amount)
+            .chain(payments.iter().skip(1).map(|(_, value)| *value))
+            .collect();
+        if policy.admits(&values, &outputs) {
+            most = amount;
+        }
+    }
+    Ok(most)
 }
 
 impl WalletService {
@@ -796,10 +871,11 @@ impl WalletService {
 
     /// What a send of `amount` from the wallet's account would spend and
     /// cost, and the most it can send: the outputs it would select, their
-    /// fee, whether change stands, and the size it is sized at. The fee and
-    /// the maximum are priced as [`select`] prices the build: with the
-    /// output `memo` adds ([`memo_output`]) and with a change output, which
-    /// a spend pays for whether or not its change stands.
+    /// fee, whether change stands, and the size it is sized at. Each is
+    /// priced as [`select`] prices the build, with the output `memo` adds
+    /// ([`memo_output`]). The maximum is the most that the largest coins,
+    /// as many as pay the most, leave after the fee of a transaction
+    /// without change: what the build of that amount spends and pays.
     pub(in crate::service) async fn preview_account_send(
         &self,
         chain: Chain,
@@ -835,27 +911,14 @@ impl WalletService {
             .chain(memo_output(chain, memo).map(|script| (script, 0)))
             .collect();
         let paid: Vec<usize> = payments.iter().map(|(script, _)| script.len()).collect();
-        let all_inputs = || {
-            inputs
+        let all = Shape {
+            inputs: inputs
                 .iter()
                 .map(|input| input.utxo.script_pubkey.as_slice())
-                .collect()
-        };
-        let all = Shape {
-            inputs: all_inputs(),
+                .collect(),
             outputs: paid.clone(),
         };
-        // Everything spent, priced with the change output the build prices
-        // every spend with.
-        let all_priced = Shape {
-            inputs: all_inputs(),
-            outputs: paid.iter().copied().chain([change_script.len()]).collect(),
-        };
-        let max_sendable = if inputs.is_empty() {
-            0
-        } else {
-            total.saturating_sub(policy.fee(&all_priced)?)
-        };
+        let max_sendable = most_sendable(inputs.clone(), &payments, &policy)?;
         let selection = (amount > 0)
             .then(|| {
                 select(
@@ -893,14 +956,12 @@ impl WalletService {
                 )
             }
             // Nothing selected yet, or not enough to send the amount: the
-            // fee of spending everything, which the affordability check
-            // then refuses rather than this preview guessing.
-            None if !inputs.is_empty() => (
-                inputs.len(),
-                policy.fee(&all_priced)?,
-                false,
-                policy.size(&all)?,
-            ),
+            // fee of spending everything without change, which the
+            // affordability check then refuses rather than this preview
+            // guessing.
+            None if !inputs.is_empty() => {
+                (inputs.len(), policy.fee(&all)?, false, policy.size(&all)?)
+            }
             None => (0, 0, false, 0),
         };
         let (rate, fee_basis) = match &policy {

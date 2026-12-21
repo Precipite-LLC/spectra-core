@@ -19,6 +19,14 @@ struct Ledger {
     destination_exists: bool,
     /// What a submission is answered with, or no answer (404).
     submit: Option<Value>,
+    /// The sender's sequence number, or no account (404).
+    sequence: Option<&'static str>,
+    /// When the last ledger Horizon has read closed.
+    closed_at: &'static str,
+    /// What a read of a transaction finds, once `unfound_reads` more reads
+    /// have found nothing.
+    found: Option<Value>,
+    unfound_reads: usize,
 }
 
 fn vectors() -> Value {
@@ -38,29 +46,38 @@ fn destination() -> String {
 async fn horizon(ledger: Arc<Mutex<Ledger>>) -> wiremock::MockServer {
     let destination = format!("/accounts/{}", destination());
     node(move |path, _| {
-        let ledger = ledger.lock().unwrap();
-        let account = |balance: &str, selling: &str, subentries: u32| {
+        let mut ledger = ledger.lock().unwrap();
+        let account = |balance: &str, selling: &str, subentries: u32, sequence: &str| {
             json!({"balances": [{"balance": balance, "asset_type": "native",
                     "buying_liabilities": "0.0000000", "selling_liabilities": selling}],
-                "sequence": "123456789100", "subentry_count": subentries,
+                "sequence": sequence, "subentry_count": subentries,
                 "num_sponsoring": 0, "num_sponsored": 0, "data": {}})
         };
         Some(match path {
-            "/" => json!({"network_passphrase": "Test SDF Network ; September 2015"}),
+            "/" => json!({"network_passphrase": "Test SDF Network ; September 2015",
+                "history_latest_ledger_closed_at": ledger.closed_at}),
             "/ledgers" => json!({"_embedded": {"records":
                 [{"sequence": 1_000, "base_reserve_in_stroops": 5_000_000}]}}),
             "/fee_stats" => json!({"fee_charged": {"mode": "100"}}),
             "/transactions" => return ledger.submit.clone(),
+            path if path.starts_with("/transactions/") => {
+                if ledger.unfound_reads > 0 {
+                    ledger.unfound_reads -= 1;
+                    return None;
+                }
+                return ledger.found.clone();
+            }
             path if path == destination => {
                 if !ledger.destination_exists {
                     return None;
                 }
-                account("50.0000000", "0.0000000", 0)
+                account("50.0000000", "0.0000000", 0, "123456789100")
             }
             path if path.starts_with("/accounts/") => account(
                 ledger.balance,
                 ledger.selling_liabilities,
                 ledger.subentries,
+                ledger.sequence?,
             ),
             other => panic!("unexpected Horizon request {other}"),
         })
@@ -89,6 +106,10 @@ fn funded(destination_exists: bool) -> Ledger {
         subentries: 1,
         destination_exists,
         submit: None,
+        sequence: Some("123456789100"),
+        closed_at: "2000-01-01T00:00:00Z",
+        found: None,
+        unfound_reads: 0,
     }
 }
 
@@ -256,4 +277,141 @@ async fn a_signed_payment_is_known_by_the_hash_it_signs() {
     );
     assert_eq!(sent.transaction_hash, Some(id.clone()));
     assert_eq!(recorded().await, Some(id));
+}
+
+/// Sign send `id`'s payment again with time bounds that ended `seconds`
+/// ago, as if it had been signed then, and record it so.
+async fn signed_before(wallet: &Wallet, id: &str, seconds: u64) {
+    use crate::send::payload::SignedPayload;
+    use base64::Engine;
+    let service = &wallet.service;
+    let mut stored = service.load_send_artifact(id.to_string()).await.unwrap();
+    let PreparedPayload::Stellar {
+        sequence,
+        fee_stroops,
+        amount_stroops,
+    } = stored.prepared
+    else {
+        panic!("not a payment of lumens");
+    };
+    let (key, public) =
+        stellar_signing_key(vectors()["stellar"]["seed"].as_str().unwrap()).unwrap();
+    let signed = crate::send::stellar::build_signed_payment_xdr(
+        &stored.view.sender,
+        &stored.view.recipient,
+        None,
+        None,
+        amount_stroops,
+        fee_stroops,
+        sequence,
+        crate::store::now_unix() as u64 - seconds,
+        b"Test SDF Network ; September 2015",
+        &key,
+        &public,
+    )
+    .unwrap();
+    let payload =
+        SignedPayload::Base64(base64::engine::general_purpose::STANDARD.encode(signed.envelope));
+    let hash = hex::encode(signed.hash);
+    let submission = stored.submission.as_mut().unwrap();
+    submission.payload = payload.clone();
+    submission.transaction_hash = Some(hash.clone());
+    stored.view.signed_payload = Some(payload.to_string());
+    stored.view.transaction_hash = Some(hash.clone());
+    stored.signed_digest = stored.submission_digest().unwrap();
+    stored.view.revision += 1;
+    service.save_send_artifact(&stored, &[]).await.unwrap();
+    let mut history = service.transaction(id.to_string()).await.unwrap().unwrap();
+    history.transaction_hash = Some(hash);
+    service.upsert_history_records(vec![history]).await.unwrap();
+}
+
+/// A payment no status read finds closes as failed for its expiry once its
+/// time bounds ended a minute before this device's clock and the last
+/// ledger a Horizon node has read, and that node still holds the sender's
+/// account short of the payment's sequence. Not before, not while the
+/// account is gone or its sequence has reached the payment's, and not when
+/// the node, asked after, finds the payment: then it takes its outcome.
+#[tokio::test]
+async fn a_payment_closes_as_expired_only_on_the_whole_proof() {
+    use crate::store::persistence_models::TransactionFailure;
+    use crate::store::wallet_domain::TransactionStatus as Status;
+    for found in [None, Some(true), Some(false)] {
+        let (wallet, _server, ledger) = sender(funded(true)).await;
+        let built = wallet
+            .build(wallet.request(&destination(), "2"))
+            .await
+            .unwrap();
+        let signed = wallet.sign(&built).await.unwrap();
+        wallet.broadcast(&signed).await.unwrap();
+        let service = &wallet.service;
+        let poll = || async {
+            for tracker in service.status_trackers.write().await.values_mut() {
+                tracker.next_check_at_unix = 0.0;
+            }
+            service
+                .poll_pending_transactions(Chain::StellarTestnet)
+                .await
+                .unwrap()
+        };
+        let record = || async {
+            service
+                .transaction(built.id.clone())
+                .await
+                .unwrap()
+                .unwrap()
+        };
+        ledger.lock().unwrap().closed_at = "2100-01-01T00:00:00Z";
+
+        // Its time bounds have not ended: open, whatever Horizon says.
+        assert!(poll().await.is_empty());
+        assert_eq!(record().await.status, Status::Pending);
+
+        // Ended less than a minute ago.
+        signed_before(&wallet, &built.id, 50).await;
+        assert!(poll().await.is_empty());
+
+        signed_before(&wallet, &built.id, 600).await;
+        let gaps: [fn(&mut Ledger); 3] = [
+            |ledger| ledger.closed_at = "2000-01-01T00:00:00Z",
+            |ledger| ledger.sequence = None,
+            |ledger| ledger.sequence = Some("123456789101"),
+        ];
+        for gap in gaps {
+            let mut open = funded(true);
+            open.closed_at = "2100-01-01T00:00:00Z";
+            gap(&mut open);
+            *ledger.lock().unwrap() = open;
+            assert!(poll().await.is_empty());
+            assert_eq!(record().await.status, Status::Pending);
+        }
+
+        let mut whole = funded(true);
+        whole.closed_at = "2100-01-01T00:00:00Z";
+        if let Some(successful) = found {
+            whole.found = Some(json!({"hash": record().await.transaction_hash,
+                "ledger": 1_010, "successful": successful}));
+            // The status read finds nothing; the read after the window does.
+            whole.unfound_reads = 1;
+        }
+        *ledger.lock().unwrap() = whole;
+        assert_eq!(poll().await.len(), 1);
+        let closed = record().await;
+        match found {
+            None => {
+                assert_eq!(closed.status, Status::Failed);
+                assert_eq!(closed.failure_reason, Some(TransactionFailure::Expired));
+            }
+            Some(successful) => {
+                let status = if successful {
+                    Status::Confirmed
+                } else {
+                    Status::Failed
+                };
+                assert_eq!(closed.status, status);
+                assert_ne!(closed.failure_reason, Some(TransactionFailure::Expired));
+                assert_eq!(closed.receipt_block_number, Some(1_010));
+            }
+        }
+    }
 }

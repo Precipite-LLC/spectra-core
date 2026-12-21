@@ -7,6 +7,25 @@ use crate::send::payload::SignedPayload;
 use crate::send::payment_memo::PaymentMemo;
 use crate::send::preview_types::SendPreview;
 
+/// The least time, in milliseconds, from one ledger's acceptance to the
+/// next's: rippled's `ledgerMinConsensus`. A server closes a ledger only
+/// after accepting the one before it, and its consensus round on the closed
+/// ledger does not end until the round has lasted this long
+/// (`phaseEstablish`, `checkConsensus`).
+const MIN_LEDGER_MILLIS: u32 = 1_950;
+
+/// The device time before which a transaction signed while ledger `first`
+/// was open, for a send stored at `created_at`, cannot have passed its last
+/// ledger `last`: one round of [`MIN_LEDGER_MILLIS`] for each ledger after
+/// `first` through `last`, from `created_at`, which is before the signing.
+/// A server that states the last ledger validated sooner is wrong, whatever
+/// else it states. A node that read `first` behind the network leaves the
+/// transaction less time than this counts, so the time errs toward keeping
+/// a send open.
+fn earliest_expiry(created_at: f64, first: u32, last: u32) -> f64 {
+    created_at + f64::from(last.saturating_sub(first)) * f64::from(MIN_LEDGER_MILLIS) / 1_000.0
+}
+
 /// Refuse a payment of `amount_drops` XRP to a `destination` that is not on
 /// the network unless it delivers the base reserve, which creates the
 /// account (`tecNO_DST_INSUF_XRP` otherwise, which charges the fee).
@@ -369,6 +388,52 @@ impl WalletService {
         // answer naming another is not taken.
         let id = crate::send::xrp::transaction_id(&blob)?;
         Ok((SignedPayload::Hex(blob), Some(id)))
+    }
+
+    /// Whether a signed transaction that a status read did not find landed:
+    /// once this device's clock is past [`earliest_expiry`], a verified
+    /// node whose validated ledger is at or past the transaction's last
+    /// ledger has it, or holds the account's sequence there at the
+    /// transaction's, unused ([`XrplClient::fetch_expiry`]). Open until
+    /// then, for a node that cannot prove either, and where the sequence
+    /// was used without the transaction found.
+    pub(in crate::service) async fn xrp_unlanded(
+        &self,
+        chain: Chain,
+        stored: &StoredSend,
+    ) -> Result<crate::service::pending_status::UnlandedSend, SpectraBridgeError> {
+        use crate::api::xrpl_json_rpc::XrpExpiry;
+        use crate::service::pending_status::UnlandedSend;
+        let sequence = match &stored.prepared {
+            PreparedPayload::Xrp { sequence, .. }
+            | PreparedPayload::XrpAccountDelete { sequence, .. } => *sequence,
+            PreparedPayload::XrpIssuedPayment(prepared) => prepared.sequence,
+            PreparedPayload::XrpTrustSet(prepared) => prepared.sequence,
+            _ => return Ok(UnlandedSend::Open),
+        };
+        let Some(submission) = &stored.submission else {
+            return Ok(UnlandedSend::Open);
+        };
+        let Some(id) = submission.transaction_hash.as_deref() else {
+            return Ok(UnlandedSend::Open);
+        };
+        let last = crate::send::xrp::last_ledger_sequence(submission.payload.raw_hex()?)?;
+        // The ledger that was open when it was signed, which its last
+        // ledger is counted from.
+        let first = last.saturating_sub(crate::send::xrp::LAST_LEDGER_OFFSET);
+        if crate::store::now_unix() < earliest_expiry(stored.view.created_at, first, last) {
+            return Ok(UnlandedSend::Open);
+        }
+        let expiry = XrplClient::new(
+            self.endpoints_for(chain, &[EndpointCapability::Verification])
+                .await?,
+        )
+        .fetch_expiry(&stored.view.sender, id, sequence, last)
+        .await?;
+        Ok(match expiry {
+            XrpExpiry::Expired => UnlandedSend::Expired,
+            XrpExpiry::Landed(status) => UnlandedSend::Landed(status),
+        })
     }
 
     /// Whether a signed XRP Ledger transaction can no longer be included:

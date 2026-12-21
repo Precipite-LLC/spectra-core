@@ -39,10 +39,10 @@ class Node(Handler):
             return self.reply([dict(stake_address=ACCOUNT['stake_address'], addresses=[OWN, FRANKEN, OTHER])])
         self.state['asked'].append(request['_addresses'])
         if path.endswith('/address_info'):
-            return self.reply([dict(address=a, balance=HELD[a][1]) for a in request['_addresses']])
+            return self.koios_list([dict(address=a, balance=HELD[a][1]) for a in request['_addresses']])
         assert path.endswith('/address_utxos') and request['_extended'] is True, self.path
-        self.reply([dict(address=a, tx_hash=HELD[a][0], tx_index=0, value=HELD[a][1], is_spent=False,
-                         asset_list=[]) for a in request['_addresses']])
+        self.koios_list([dict(address=a, tx_hash=HELD[a][0], tx_index=0, value=HELD[a][1], is_spent=False,
+                              asset_list=[]) for a in request['_addresses']])
 
 
 if __name__ == '__main__':

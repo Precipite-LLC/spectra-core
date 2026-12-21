@@ -131,6 +131,48 @@ impl WalletService {
         .await?;
         Ok(finalized >= prepared.last_valid_block())
     }
+
+    /// Whether a signed transaction that the finality scan did not find
+    /// landed: once the scan's cursor (`substrate_verified_through`) has
+    /// covered every finalized block that can hold it, from the one after
+    /// its birth block through its last valid block, each read from a node
+    /// whose genesis was verified, it is in none of them, and no later
+    /// block can hold it. A verified node's record of the sender at that
+    /// last block must agree: a nonce past the transaction's, or no record,
+    /// means a transaction it was not found as took its nonce, and which
+    /// one is not known. Open until the cursor reaches the last valid block,
+    /// and while no node can read that record.
+    pub(in crate::service) async fn substrate_unlanded(
+        &self,
+        chain: Chain,
+        stored: &StoredSend,
+    ) -> Result<crate::service::pending_status::UnlandedSend, SpectraBridgeError> {
+        use crate::service::pending_status::UnlandedSend;
+        let PreparedPayload::Substrate(prepared) = &stored.prepared else {
+            return Ok(UnlandedSend::Open);
+        };
+        let last = prepared.last_valid_block();
+        if stored
+            .substrate_verified_through
+            .unwrap_or(prepared.finalized_number)
+            < last
+        {
+            return Ok(UnlandedSend::Open);
+        }
+        let endpoints = self
+            .endpoints_for(chain, &[EndpointCapability::Verification])
+            .await?;
+        let nonce = crate::api::http::race(&endpoints, |endpoint| async move {
+            SubstrateClient::new(Arc::new(vec![endpoint]))
+                .finalized_nonce_at(chain, &prepared.sender, last)
+                .await
+        })
+        .await?;
+        Ok(match nonce {
+            Some(nonce) if nonce <= prepared.nonce => UnlandedSend::Expired,
+            _ => UnlandedSend::Open,
+        })
+    }
 }
 
 #[cfg(test)]

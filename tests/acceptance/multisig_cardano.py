@@ -3,8 +3,9 @@
 directories, against a loopback Koios.
 
 The 2-of-3 script of core/tests/fixtures/cardano-multisig.json (CSL's) is
-watched in both directories. A transfer is built from the script's output
-in one; the wallet holding cosigner 0's phrase witnesses it there with its
+watched in both directories. A transfer is built in one from the script's
+output, which holds a token, its change returning the token to the script;
+the wallet holding cosigner 0's phrase witnesses it there with its
 CIP-1854 key, the one holding cosigner 2's witnesses the copy the other
 directory imports, the copies join, and the transaction is submitted once,
 under the session's transaction id. The rules each step is held to are
@@ -20,6 +21,7 @@ SCRIPT = FIXTURE['scripts']['s1']
 ADDRESS = SCRIPT['addresses']['cardano']['address']
 RECIPIENT = FIXTURE['recipient']['address']
 COSIGNERS = FIXTURE['cosigners']
+TOKEN = dict(policy_id='ab' * 28, asset_name='746f6b656e', quantity='5')
 PARAMS = [dict(epoch_no=660, min_fee_a=44, min_fee_b=155381, coins_per_utxo_size='4310', max_tx_size=16384,
                max_val_size=5000)]
 
@@ -66,8 +68,8 @@ class Koios(Handler):
             return self.reply(transaction_id(body), 202)
         request = json.loads(body)
         assert self.path.split('?')[0].endswith('/address_utxos') and request['_addresses'] == [ADDRESS], request
-        self.reply([dict(address=ADDRESS, tx_hash='aa' * 32, tx_index=0, value='10000000', is_spent=False,
-                         asset_list=[])])
+        self.koios_list([dict(address=ADDRESS, tx_hash='aa' * 32, tx_index=0, value='10000000', is_spent=False,
+                              asset_list=[TOKEN])])
 
 
 if __name__ == '__main__':
@@ -85,6 +87,9 @@ if __name__ == '__main__':
                        env={'SPECTRA_SEED': cosigner['phrase']})
 
         created = a.run('multisig', 'create', 'Vault', '--to', RECIPIENT, '--amount', '2')['session']
+        assert [(o['address'], o['isChange'], o['asset']) for o in created['outputs']] == [
+            (RECIPIENT, False, None), (ADDRESS, True, None),
+            (ADDRESS, True, f"{TOKEN['policy_id']}.{TOKEN['asset_name']}")], created
         by_c0 = a.sign(created, 'Cosigner0')
         at_b = b.run('multisig', 'import', 'Vault', '--data', by_c0['data'])['session']
         assert at_b['reviewDigest'] == created['reviewDigest'], at_b
@@ -96,5 +101,5 @@ if __name__ == '__main__':
         sent = a.run('multisig', 'submit', created['id'], '--yes')['session']
         [transaction] = node.state['submitted']
         assert sent['submittedTxid'] == transaction_id(transaction) == created['transactionId'], sent
-    print('PASS cardano multisig: a native-script spend witnessed by two CIP-1854 keys in two data directories, '
-          'joined and submitted once under its session\'s transaction id')
+    print('PASS cardano multisig: a native-script spend returning a token to the script, witnessed by two '
+          'CIP-1854 keys in two data directories, joined and submitted once under its session\'s transaction id')

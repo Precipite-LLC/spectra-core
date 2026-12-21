@@ -156,6 +156,79 @@ async fn outputs_are_paged_to_the_end() {
     );
 }
 
+/// An indexer serving `total` available outputs as UniSat does: a page
+/// holds at most `cap` of those asked for, and none past the 500th.
+async fn paging_indexer(total: usize, cap: usize) -> (MockServer, UnisatOpenApiClient) {
+    let (server, client) = unisat().await;
+    let template = answer("utxo")["data"]["utxo"][0].clone();
+    Mock::given(method("GET"))
+        .and(path(format!(
+            "/v1/indexer/address/{HOLDER_OF_OUTPUTS}/available-utxo-data"
+        )))
+        .respond_with(move |request: &wiremock::Request| {
+            let query = |name: &str| -> usize {
+                request
+                    .url
+                    .query_pairs()
+                    .find(|(key, _)| key == name)
+                    .map(|(_, value)| value.parse().unwrap())
+                    .unwrap()
+            };
+            let (cursor, size) = (query("cursor"), query("size"));
+            let end = (cursor + size.min(cap)).min(total).min(500);
+            let utxo: Vec<_> = (cursor..end.max(cursor))
+                .map(|vout| {
+                    let mut utxo = template.clone();
+                    utxo["vout"] = vout.into();
+                    utxo
+                })
+                .collect();
+            ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "code": 0, "msg": "ok",
+                "data": {"cursor": cursor, "total": total, "utxo": utxo},
+            }))
+        })
+        .mount(&server)
+        .await;
+    (server, client)
+}
+
+/// An indexer that answers fewer outputs a page than asked is paged on
+/// from what it answered, to the end of the list.
+#[tokio::test]
+async fn a_page_shorter_than_asked_does_not_end_the_list() {
+    let (_server, client) = paging_indexer(150, 10).await;
+    let utxos = client.fetch_utxos(HOLDER_OF_OUTPUTS).await.unwrap();
+    assert_eq!(
+        utxos.iter().map(|utxo| utxo.vout).collect::<Vec<_>>(),
+        (0..150).collect::<Vec<u32>>()
+    );
+}
+
+/// Past the 500 outputs the indexer pages, the spendable set is refused
+/// rather than read as the 500; an allowlist of plain outputs still lists
+/// them, saying it is not the whole list.
+#[tokio::test]
+async fn outputs_past_the_indexers_window_are_refused_as_a_spendable_set() {
+    let (_server, client) = paging_indexer(501, 64).await;
+    assert!(matches!(
+        client.fetch_utxos(HOLDER_OF_OUTPUTS).await,
+        Err(ApiError::Rejected(_))
+    ));
+    let plain = client
+        .fetch_plain_outpoints(HOLDER_OF_OUTPUTS)
+        .await
+        .unwrap();
+    assert_eq!((plain.items.len(), plain.complete), (500, false));
+    assert!(plain.whole().is_err());
+
+    let (_server, client) = paging_indexer(500, 64).await;
+    assert_eq!(
+        client.fetch_utxos(HOLDER_OF_OUTPUTS).await.unwrap().len(),
+        500
+    );
+}
+
 /// Each history row is the address's net change, read from the
 /// transaction's inputs and outputs, and the transaction's fee.
 #[tokio::test]

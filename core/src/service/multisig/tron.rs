@@ -13,7 +13,10 @@
 //! data, checked against the permission, and the summed weights checked
 //! before broadcast. The permission is read again before every signature
 //! and the broadcast, and a session whose permission changed is refused.
-//! A token transfer's `fee_limit` is at most an ordinary token transfer's.
+//! A token transfer's `fee_limit` is at most an ordinary token transfer's,
+//! and the token it pays one the wallet's token list names, when the
+//! session is built or read in and before every signature and the
+//! broadcast.
 //!
 //! What the transaction costs is read from the network when the session is
 //! built or read in, before every signature and before the broadcast
@@ -193,6 +196,31 @@ pub(super) fn review(
     })
 }
 
+/// Refuse a token `payment` pays unless the wallet's token list, the
+/// catalog's or the user's, names it on `chain` under the protocol it is
+/// paid by. A review names a token by its contract or asset ID alone, so a
+/// contract the list lacks would read as a token transfer whatever it does
+/// with the call.
+fn tracked(
+    state: &crate::store::state::ResidentState,
+    chain: Chain,
+    payment: &TronPayment,
+) -> Result<(), SpectraBridgeError> {
+    use crate::registry::TokenStandard;
+    let (identifier, standard) = match payment {
+        TronPayment::Trx { .. } => return Ok(()),
+        TronPayment::Trc10 { asset_id, .. } => (asset_id.clone(), TokenStandard::Trc10),
+        TronPayment::Trc20 { contract, .. } => (tron::base58(contract), TokenStandard::Trc20),
+    };
+    match crate::store::token_preferences::tracked_token(state, chain, &identifier) {
+        Some(entry) if entry.token.token_standard == Some(standard) => Ok(()),
+        _ => Err(SpectraBridgeError::refused(
+            "%@ on %@ is not a token this wallet tracks",
+            [identifier.as_str(), chain.chain_display_name()],
+        )),
+    }
+}
+
 fn now_ms() -> u64 {
     (crate::store::now_unix() * 1000.0) as u64
 }
@@ -209,6 +237,25 @@ fn within_review(fee: u64, session: &TronSession) -> Result<(), SpectraBridgeErr
 }
 
 impl WalletService {
+    /// `session` as its review shows it ([`review`]), refused unless a token
+    /// it pays is one the wallet tracks ([`tracked`]): what every session
+    /// passes when it is built or read in, and again before each signature
+    /// and the broadcast.
+    async fn tron_checked(
+        &self,
+        wallet: &WalletState,
+        session: &TronSession,
+    ) -> Result<SessionReview, SpectraBridgeError> {
+        let reviewed = review(wallet, session)?;
+        let decoded = tron::decode(&hex::decode(&session.raw)?)?;
+        tracked(
+            &*self.wallet_state.read().await,
+            wallet.chain_id,
+            &decoded.payment,
+        )?;
+        Ok(reviewed)
+    }
+
     async fn tron_policy(
         &self,
         chain: Chain,
@@ -527,26 +574,29 @@ impl WalletService {
             permission.id,
             lifetime_secs * 1000,
         )?;
-        let fee_sun = self
+        let mut session = TronSession {
+            permission,
+            fee_sun: 0,
+            raw: hex::encode(&prepared.raw),
+            signatures: Vec::new(),
+        };
+        self.tron_checked(wallet, &session).await?;
+        session.fee_sun = self
             .tron_fee(
                 wallet,
                 &prepared.raw,
                 policy.multi_sign_fee_sun,
-                permission.keys.len(),
+                session.permission.keys.len(),
             )
             .await?;
-        Ok(SessionBody::Tron(TronSession {
-            permission,
-            fee_sun,
-            raw: hex::encode(&prepared.raw),
-            signatures: Vec::new(),
-        }))
+        Ok(SessionBody::Tron(session))
     }
 
     /// A transaction another signer wrote, as TronWeb holds one: refused
     /// unless it spends this account under one of its permissions as they
-    /// are now, each signature that permission's, and the account pays for
-    /// it now ([`Self::tron_fee`]). A copy of a transaction an open session
+    /// are now, each signature that permission's, a token it pays one the
+    /// wallet tracks ([`Self::tron_checked`]), and the account pays for it
+    /// now ([`Self::tron_fee`]). A copy of a transaction an open session
     /// holds joins it, unless it now costs more than that session's review
     /// states.
     pub(super) async fn import_tron(
@@ -596,7 +646,7 @@ impl WalletService {
             raw: hex::encode(&raw),
             signatures,
         };
-        review(wallet, &incoming)?;
+        self.tron_checked(wallet, &incoming).await?;
         incoming.fee_sun = self
             .tron_fee(
                 wallet,
@@ -652,9 +702,10 @@ impl WalletService {
     }
 
     /// Sign the session as `signer_wallet_id`, one of its permission's keys,
-    /// before its deadline, with its permission unchanged, and with the
-    /// account paying for it now as it would with every key's signature, at
-    /// no more than its review states.
+    /// before its deadline, with its permission unchanged, a token it pays
+    /// still one the wallet tracks, and with the account paying for it now
+    /// as it would with every key's signature, at no more than its review
+    /// states.
     pub(super) async fn sign_tron(
         &self,
         wallet: &WalletState,
@@ -674,6 +725,7 @@ impl WalletService {
                 [signer.name.as_str(), wallet.chain_id.chain_display_name()],
             ));
         }
+        self.tron_checked(wallet, session).await?;
         let policy = self.tron_unchanged(wallet, session).await?;
         let raw = hex::decode(&session.raw)?;
         let fee = self
@@ -714,15 +766,16 @@ impl WalletService {
 
     /// Broadcast the session's transaction once its signers' weights meet
     /// the permission's threshold, its deadline not passed, its permission
-    /// unchanged, and the account paying for it now with the signatures it
-    /// carries, at no more than its review states. The transaction id.
+    /// unchanged, a token it pays still one the wallet tracks, and the
+    /// account paying for it now with the signatures it carries, at no more
+    /// than its review states. The transaction id.
     pub(super) async fn broadcast_tron(
         &self,
         wallet: &WalletState,
         session: &TronSession,
     ) -> Result<String, SpectraBridgeError> {
+        let reviewed = self.tron_checked(wallet, session).await?;
         let policy = self.tron_unchanged(wallet, session).await?;
-        let reviewed = review(wallet, session)?;
         if !reviewed.complete {
             return Err(SpectraBridgeError::invalid(
                 "The signers' weights do not yet meet the permission's threshold.",

@@ -92,6 +92,16 @@ pub(crate) struct XrpPaymentState {
     pub destination_exists: bool,
 }
 
+/// What a node proved of a signed transaction past its last ledger
+/// ([`XrplClient::fetch_expiry`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum XrpExpiry {
+    /// No validated ledger holds it, and none can.
+    Expired,
+    /// A validated ledger holds it, with this outcome.
+    Landed(crate::api::transaction_status::TransactionStatus),
+}
+
 /// `lsfRequireDestTag`: payments to the account need a destination tag.
 pub(crate) const LSF_REQUIRE_DEST_TAG: u32 = 0x0002_0000;
 
@@ -430,6 +440,97 @@ impl XrplClient {
         .await
     }
 
+    /// What one node's validated ledger proves of transaction `id`, sent
+    /// from `account` at `sequence` with `LastLedgerSequence` `last`, that a
+    /// status read did not find. The first node that proves either outcome
+    /// answers; a node that cannot is an error.
+    ///
+    /// - `account_info` must answer for a validated ledger at or past
+    ///   `last`, which no later ledger follows with the transaction.
+    /// - `tx` finding it in a validated ledger gives its outcome there;
+    ///   found in none, it is not proved either way.
+    /// - Not found, the account's sequence in that validated ledger decides:
+    ///   applying the transaction, even as a failure, would have moved it
+    ///   past `sequence`, so a sequence still at `sequence` proves it never
+    ///   was, whatever history the node keeps. A sequence past it (another
+    ///   transaction took it, or this one landed in a ledger the node lacks)
+    ///   or any other, and an account the ledger does not hold, prove
+    ///   nothing.
+    ///
+    /// Both facts the expiry rests on come from the one `account_info`
+    /// answer, so a transaction landing between the two reads cannot make
+    /// it: it would have to land at or before that ledger, which its
+    /// sequence there would show.
+    pub(crate) async fn fetch_expiry(
+        &self,
+        account: &str,
+        id: &str,
+        sequence: u32,
+        last: u32,
+    ) -> Result<XrpExpiry, ApiError> {
+        use crate::api::http::{RetryProfile, race};
+        if id.len() != 64 || !id.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return Err(ApiError::invalid("Invalid XRP transaction hash"));
+        }
+        race(&self.endpoints, |endpoint| async move {
+            let node = Self::new(std::sync::Arc::new(vec![endpoint.clone()]));
+            let info = node
+                .call(
+                    "account_info",
+                    json!({"account": account, "ledger_index": "validated"}),
+                )
+                .await?;
+            if info.get("validated").and_then(Value::as_bool) != Some(true) {
+                return Err(ApiError::decode("account_info: not a validated ledger"));
+            }
+            if info
+                .pointer("/account_data/Account")
+                .and_then(Value::as_str)
+                .is_some_and(|named| named != account)
+            {
+                return Err(ApiError::decode("account_info names another account"));
+            }
+            let validated = info
+                .get("ledger_index")
+                .and_then(Value::as_u64)
+                .or_decode("account_info: missing ledger index")?;
+            let account_sequence = info
+                .pointer("/account_data/Sequence")
+                .and_then(Value::as_u64)
+                .or_decode("account_info: missing Sequence")?;
+            if validated < u64::from(last) {
+                return Err(ApiError::rejected(
+                    "XRP node has not validated the transaction's last ledger",
+                ));
+            }
+            let body = json!({"method": "tx", "params": [{"transaction": id, "binary": false}]});
+            let response: Value = node
+                .client
+                .post_json(&endpoint, &body, RetryProfile::ChainRead)
+                .await?;
+            let result = response.get("result").or_decode("tx: missing result")?;
+            let not_found = result.get("status").and_then(Value::as_str) == Some("error")
+                && result.get("error").and_then(Value::as_str) == Some("txnNotFound");
+            if !not_found {
+                return match xrp_transaction_status(response, id)? {
+                    status @ crate::api::transaction_status::TransactionStatus::Confirmed {
+                        ..
+                    } => Ok(XrpExpiry::Landed(status)),
+                    crate::api::transaction_status::TransactionStatus::Pending => Err(
+                        ApiError::rejected("XRP transaction is not in a validated ledger yet"),
+                    ),
+                };
+            }
+            if account_sequence != u64::from(sequence) {
+                return Err(ApiError::rejected(
+                    "XRP account's sequence is not the transaction's",
+                ));
+            }
+            Ok(XrpExpiry::Expired)
+        })
+        .await
+    }
+
     pub async fn fetch_balance(&self, address: &str) -> Result<XrpBalance, ApiError> {
         let result = self
             .call(
@@ -593,21 +694,7 @@ impl XrplClient {
                 None => None,
                 Some(root) => {
                     let field = |name: &str| root.get(name).and_then(Value::as_u64);
-                    let blockers = node
-                        .call(
-                            "account_objects",
-                            json!({
-                                "account": address,
-                                "ledger_index": "validated",
-                                "deletion_blockers_only": true,
-                                "limit": 10,
-                            }),
-                        )
-                        .await?
-                        .get("account_objects")
-                        .and_then(Value::as_array)
-                        .or_decode("account_objects: missing list")?
-                        .len();
+                    let blockers = node.deletion_blockers(address).await?;
                     Some(XrpDeletableAccount {
                         balance_drops: balance_of(&root)?,
                         sequence: field("Sequence")
@@ -629,7 +716,7 @@ impl XrplClient {
                                 }
                             })
                             .transpose()?,
-                        blockers: blockers as u64,
+                        blockers,
                     })
                 }
             };
@@ -779,6 +866,49 @@ impl XrplClient {
             }
         }
         Err(ApiError::decode("account_lines: pages never end"))
+    }
+
+    /// How many objects in `address`'s owner directory block deleting it,
+    /// counted over every page of `account_objects` with
+    /// `deletion_blockers_only`, the pages after the first read at the
+    /// validated ledger the first was. A node pages before it filters: a
+    /// page looks through `limit` directory entries and lists the blockers
+    /// among them, so a page that lists none can have more after its
+    /// marker.
+    async fn deletion_blockers(&self, address: &str) -> Result<u64, ApiError> {
+        let mut blockers = 0u64;
+        let mut ledger: Option<u64> = None;
+        let mut marker: Option<Value> = None;
+        // Four hundred entries a page, the most a node gives. A directory
+        // longer than a hundred pages is an error rather than a short
+        // count, as is a node that never stops.
+        for _ in 0..100 {
+            let mut params = json!({"account": address, "deletion_blockers_only": true,
+                "limit": 400, "ledger_index": ledger.map_or(json!("validated"), |index| json!(index))});
+            if let Some(marker) = marker.take() {
+                params["marker"] = marker;
+            }
+            let page = self.call("account_objects", params).await?;
+            blockers += page
+                .get("account_objects")
+                .and_then(Value::as_array)
+                .or_decode("account_objects: missing list")?
+                .len() as u64;
+            match page.get("marker").filter(|marker| !marker.is_null()) {
+                None => return Ok(blockers),
+                Some(next) => {
+                    if ledger.is_none() {
+                        ledger = Some(
+                            page.get("ledger_index")
+                                .and_then(Value::as_u64)
+                                .or_decode("account_objects: missing ledger index")?,
+                        );
+                    }
+                    marker = Some(next.clone());
+                }
+            }
+        }
+        Err(ApiError::decode("account_objects: pages never end"))
     }
 
     /// What paying `issue` from `holder`, or trusting it, depends on: the

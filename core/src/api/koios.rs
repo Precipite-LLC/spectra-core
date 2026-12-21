@@ -496,19 +496,69 @@ impl KoiosClient {
     }
 
     /// Every row of the GET list `query`, which names its `order`, read
-    /// from one node a page of [`PAGE`] at a time and refused past
-    /// [`PAGES`] pages rather than answered short.
+    /// from one node a page at a time, each page from the rows already
+    /// read, to the first empty page (see [`PAGE`]). A list of more than
+    /// [`LIST_ROWS`] rows, or one not ended in [`LIST_REQUESTS`] requests,
+    /// is refused rather than answered short.
     async fn get_all(&self, query: &str, what: &str) -> Result<Vec<serde_json::Value>, ApiError> {
         self.on_one_node(|node| async move {
             let mut rows = Vec::new();
-            for page in 0..PAGES {
+            for _ in 0..LIST_REQUESTS {
                 let answer: Vec<serde_json::Value> = node
-                    .get(&format!("{query}&limit={PAGE}&offset={}", page * PAGE))
+                    .get(&format!("{query}&limit={PAGE}&offset={}", rows.len()))
                     .await?;
-                let full = answer.len() >= PAGE;
-                rows.extend(answer);
-                if !full {
+                if answer.is_empty() {
                     return Ok(rows);
+                }
+                rows.extend(answer);
+                if rows.len() > LIST_ROWS {
+                    break;
+                }
+            }
+            Err(longer_than_read(what))
+        })
+        .await
+    }
+
+    /// Every row the POST list `path` answers `body` with, read from one
+    /// node a page at a time in the order `order` names, to the first empty
+    /// page (see [`PAGE`]). Each page after the first asks for the rows
+    /// after the last one read, by the filter `after` writes for its `key`,
+    /// so a row added or spent between pages moves no other out of reach.
+    /// A list of more than [`LIST_ROWS`] rows, or one not ended in
+    /// [`LIST_REQUESTS`] requests, is refused rather than answered short.
+    async fn post_all<K: Ord>(
+        &self,
+        path: &str,
+        order: &str,
+        body: &serde_json::Value,
+        key: fn(&serde_json::Value) -> Result<K, ApiError>,
+        after: fn(&K) -> String,
+        what: &str,
+    ) -> Result<Vec<serde_json::Value>, ApiError> {
+        self.on_one_node(|node| async move {
+            let mut rows = Vec::new();
+            let mut last: Option<K> = None;
+            for _ in 0..LIST_REQUESTS {
+                let from = last.as_ref().map(after).unwrap_or_default();
+                let answer: Vec<serde_json::Value> = node
+                    .post(&format!("{path}?order={order}&limit={PAGE}{from}"), body)
+                    .await?;
+                if answer.is_empty() {
+                    return Ok(rows);
+                }
+                // The next page starts after this one's last row, which
+                // holds only while the rows come in the order asked.
+                for row in &answer {
+                    let row_key = key(row)?;
+                    if last.as_ref().is_some_and(|last| row_key <= *last) {
+                        return Err(ApiError::decode(format!("Koios: {what} out of order")));
+                    }
+                    last = Some(row_key);
+                }
+                rows.extend(answer);
+                if rows.len() > LIST_ROWS {
+                    break;
                 }
             }
             Err(longer_than_read(what))
@@ -517,53 +567,22 @@ impl KoiosClient {
     }
 
     /// Every output a Koios UTXO list (`/address_utxos`, `/asset_utxos`)
-    /// answers `body` with, read from one node in pages of [`PAGE`] ordered
-    /// by `tx_hash` and `tx_index`. Each page after the first asks for the
-    /// outputs after the last one read, so an output spent between pages
-    /// moves no other out of reach. A list past [`PAGES`] pages is refused
-    /// rather than answered short.
+    /// answers `body` with, ordered by `tx_hash` and `tx_index`.
     async fn post_outputs(
         &self,
         path: &str,
         body: &serde_json::Value,
     ) -> Result<Vec<serde_json::Value>, ApiError> {
-        self.on_one_node(|node| async move {
-            let mut rows = Vec::new();
-            let mut after: Option<(String, u64)> = None;
-            for _ in 0..PAGES {
-                let from = after
-                    .as_ref()
-                    .map(|(hash, index)| {
-                        format!(
-                            "&or=(tx_hash.gt.{hash},and(tx_hash.eq.{hash},tx_index.gt.{index}))"
-                        )
-                    })
-                    .unwrap_or_default();
-                let answer: Vec<serde_json::Value> = node
-                    .post(
-                        &format!("{path}?order=tx_hash.asc,tx_index.asc&limit={PAGE}{from}"),
-                        body,
-                    )
-                    .await?;
-                let full = answer.len() >= PAGE;
-                // The next page starts after this one's last output, which
-                // holds only while the outputs come in the order asked.
-                if full || after.is_some() {
-                    for row in &answer {
-                        let key = output_key(row)?;
-                        if after.as_ref().is_some_and(|after| key <= *after) {
-                            return Err(ApiError::decode("Koios: outputs out of order"));
-                        }
-                        after = Some(key);
-                    }
-                }
-                rows.extend(answer);
-                if !full {
-                    return Ok(rows);
-                }
-            }
-            Err(longer_than_read("outputs"))
-        })
+        self.post_all(
+            path,
+            "tx_hash.asc,tx_index.asc",
+            body,
+            output_key,
+            |(hash, index)| {
+                format!("&or=(tx_hash.gt.{hash},and(tx_hash.eq.{hash},tx_index.gt.{index}))")
+            },
+            "outputs",
+        )
         .await
     }
 }
@@ -586,13 +605,20 @@ fn output_key(row: &serde_json::Value) -> Result<(String, u64), ApiError> {
     Ok((hash.to_string(), index))
 }
 
-/// A list longer than [`PAGES`] pages of [`PAGE`]: refused, since a list
-/// read short would show less than there is.
+/// A list longer than one read takes: refused, since a list read short
+/// would show less than there is.
 fn longer_than_read(what: &str) -> ApiError {
     ApiError::rejected(format!(
-        "Koios lists more {what} than the {} one read takes",
-        PAGE * PAGES
+        "Koios lists more {what} than the {LIST_ROWS} one read takes"
     ))
+}
+
+/// An `address_info` row's address, the order it is paged in.
+fn address_key(row: &serde_json::Value) -> Result<String, ApiError> {
+    row["address"]
+        .as_str()
+        .map(str::to_string)
+        .or_decode("Koios: invalid address")
 }
 
 impl KoiosClient {
@@ -611,24 +637,36 @@ impl KoiosClient {
     }
 
     /// The ADA `addresses` hold together. An address Koios does not list
-    /// holds none. Koios answers one row per address, so the addresses are
-    /// asked a page's worth at a time.
+    /// holds none. Koios answers one row per address, read to the end of
+    /// the list in address order.
     pub async fn fetch_balance(&self, addresses: &[String]) -> Result<CardanoBalance, ApiError> {
         let mut lovelace = 0u64;
-        for chunk in addresses.chunks(PAGE) {
-            let resp: Vec<KoiosAddressInfo> = self
-                .post("/address_info", &serde_json::json!({ "_addresses": chunk }))
-                .await?;
-            for row in resp {
-                let balance: u64 = row
-                    .balance
-                    .parse()
-                    .ok()
-                    .or_decode("Koios address balance")?;
-                lovelace = lovelace
-                    .checked_add(balance)
-                    .or_decode("Koios address balance overflow")?;
+        if addresses.is_empty() {
+            return Ok(CardanoBalance { lovelace });
+        }
+        let rows = self
+            .post_all(
+                "/address_info",
+                "address.asc",
+                &serde_json::json!({ "_addresses": addresses }),
+                address_key,
+                |address| format!("&address=gt.{address}"),
+                "addresses",
+            )
+            .await?;
+        for row in rows {
+            if !addresses.contains(&address_key(&row)?) {
+                return Err(ApiError::decode("Koios: an address not asked for"));
             }
+            let row: KoiosAddressInfo = serde_json::from_value(row)?;
+            let balance: u64 = row
+                .balance
+                .parse()
+                .ok()
+                .or_decode("Koios address balance")?;
+            lovelace = lovelace
+                .checked_add(balance)
+                .or_decode("Koios address balance overflow")?;
         }
         Ok(CardanoBalance { lovelace })
     }
@@ -1182,11 +1220,14 @@ impl KoiosClient {
     }
 }
 
-/// Rows a Koios list returns at most per request, its PostgREST `max-rows`,
-/// so a page this long may have more after it; and the most pages a list
-/// read takes before it is refused rather than answered short.
+/// Rows a Koios list asks for per request: the public instances' PostgREST
+/// `max-rows`. An instance set lower answers fewer with more after them, so
+/// a list ends only on an empty page, one request more than its rows need.
 const PAGE: usize = 1000;
-const PAGES: usize = 10;
+/// The most rows, and requests, one list read takes before it is refused
+/// rather than answered short.
+const LIST_ROWS: usize = 10_000;
+const LIST_REQUESTS: usize = 100;
 
 /// A registered stake pool, as Koios lists it.
 #[derive(Debug, Clone, PartialEq)]
@@ -1362,6 +1403,55 @@ impl KoiosClient {
         })
         .await
     }
+}
+
+/// A test node's answer to the Koios list request `url` when it holds `rows`
+/// (a JSON array), paged as PostgREST pages it: in the order the request asks
+/// (`tx_hash` and `tx_index`, or `address`), after its keyset filter (`or=`,
+/// `address=gt.`) or `offset`, and at most its `limit`. A request after the
+/// last row is answered with an empty page; an answer that is not a list is
+/// given as it is.
+#[cfg(test)]
+pub(crate) fn listed(url: &reqwest::Url, rows: serde_json::Value) -> serde_json::Value {
+    let query: std::collections::HashMap<String, String> = url.query_pairs().into_owned().collect();
+    let Some(mut rows) = rows.as_array().cloned() else {
+        return rows;
+    };
+    let order = query.get("order").map_or("", String::as_str);
+    let address = |row: &serde_json::Value| row["address"].as_str().unwrap_or_default().to_string();
+    if order.starts_with("tx_hash") {
+        rows.sort_by_key(|row| output_key(row).expect("a test output's key"));
+    } else if order.starts_with("address") {
+        rows.sort_by_key(address);
+    }
+    if let Some(filter) = query.get("or") {
+        let hash = filter["(tx_hash.gt.".len()..]
+            .split(',')
+            .next()
+            .unwrap()
+            .to_string();
+        let index: u64 = filter
+            .rsplit("tx_index.gt.")
+            .next()
+            .unwrap()
+            .trim_end_matches(')')
+            .parse()
+            .unwrap();
+        rows.retain(|row| output_key(row).unwrap() > (hash.clone(), index));
+    }
+    if let Some(after) = query
+        .get("address")
+        .and_then(|filter| filter.strip_prefix("gt."))
+    {
+        rows.retain(|row| address(row).as_str() > after);
+    }
+    let offset = query
+        .get("offset")
+        .map_or(0, |offset| offset.parse().unwrap());
+    let limit = query
+        .get("limit")
+        .map_or(usize::MAX, |limit| limit.parse().unwrap());
+    rows.into_iter().skip(offset).take(limit).collect()
 }
 
 #[cfg(test)]
@@ -1603,12 +1693,12 @@ mod cip113_tests {
         Mock::given(method("POST"))
             .and(path("/address_utxos"))
             .and(body_json(serde_json::json!({"_addresses": [SMART], "_extended": true})))
-            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!([
-                {"address": SMART, "tx_hash": "a", "tx_index": 0, "value": "1500000", "is_spent": false, "asset_list": [
+            .respond_with(|request: &wiremock::Request| ResponseTemplate::new(200).set_body_json(listed(&request.url, serde_json::json!([
+                {"address": SMART, "tx_hash": "aa".repeat(32), "tx_index": 0, "value": "1500000", "is_spent": false, "asset_list": [
                     {"policy_id": POLICY, "asset_name": "5257", "quantity": "995"},
                     {"policy_id": "ab".repeat(28), "asset_name": "", "quantity": "7"}
                 ]}
-            ])))
+            ]))))
             .mount(&server)
             .await;
         Mock::given(method("POST"))
@@ -1617,13 +1707,12 @@ mod cip113_tests {
                 [hex::encode(deployment().registry), POLICY],
                 [hex::encode(deployment().registry), "ab".repeat(28)]
             ], "_extended": true})))
-            .respond_with(
-                ResponseTemplate::new(200).set_body_json(serde_json::json!([node_row(
-                    &registry,
-                    POLICY,
-                    &datum()
-                )])),
-            )
+            .respond_with(move |request: &wiremock::Request| {
+                ResponseTemplate::new(200).set_body_json(listed(
+                    &request.url,
+                    serde_json::json!([node_row(&registry, POLICY, &datum())]),
+                ))
+            })
             .mount(&server)
             .await;
         let held = client
@@ -1665,11 +1754,11 @@ mod keyless_submission_tests {
         Mock::given(method("POST"))
             .and(path("/address_utxos"))
             .and(wiremock::matchers::body_json(serde_json::json!({"_addresses":["mixed"],"_extended":true})))
-            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!([
-                {"address":"mixed","tx_hash":"tokens","tx_index":0,"value":"10000000","is_spent":false,"asset_list":[{"policy_id":"ab".repeat(28),"asset_name":"cafe","quantity":"2"}]},
-                {"address":"mixed","tx_hash":"ada","tx_index":1,"value":"5000000","is_spent":false,"asset_list":[]},
-                {"address":"mixed","tx_hash":"spent","tx_index":0,"value":"1000000","is_spent":true,"asset_list":[]}
-            ])))
+            .respond_with(|request: &wiremock::Request| ResponseTemplate::new(200).set_body_json(listed(&request.url, serde_json::json!([
+                {"address":"mixed","tx_hash":"11".repeat(32),"tx_index":0,"value":"10000000","is_spent":false,"asset_list":[{"policy_id":"ab".repeat(28),"asset_name":"cafe","quantity":"2"}]},
+                {"address":"mixed","tx_hash":"22".repeat(32),"tx_index":1,"value":"5000000","is_spent":false,"asset_list":[]},
+                {"address":"mixed","tx_hash":"33".repeat(32),"tx_index":0,"value":"1000000","is_spent":true,"asset_list":[]}
+            ]))))
             .mount(&server).await;
         let mixed = client.fetch_utxos(&["mixed".into()]).await.unwrap();
         assert_eq!(mixed.len(), 2, "a spent output is not one to spend");
@@ -1680,9 +1769,14 @@ mod keyless_submission_tests {
             .and(wiremock::matchers::body_json(
                 serde_json::json!({"_addresses":["incomplete"],"_extended":true}),
             ))
-            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!([
-                {"tx_hash":"unknown-assets","tx_index":0,"value":"10000000","is_spent":false}
-            ])))
+            .respond_with(|request: &wiremock::Request| {
+                ResponseTemplate::new(200).set_body_json(listed(
+                    &request.url,
+                    serde_json::json!([
+                        {"tx_hash":"44".repeat(32),"tx_index":0,"value":"10000000","is_spent":false}
+                    ]),
+                ))
+            })
             .mount(&server)
             .await;
         assert!(client.fetch_utxos(&["incomplete".into()]).await.is_err());
@@ -1758,10 +1852,12 @@ mod paging_tests {
 
     /// A Koios node holding `outputs` (in key order), which answers a UTXO
     /// list as PostgREST does: in the order asked, after the keyset filter,
-    /// at most `limit` and never more than 1,000 rows. `spend_after_first`
-    /// takes one output out of the set once the first page is answered.
+    /// at most `limit` and never more than its `max_rows`.
+    /// `spend_after_first` takes one output out of the set once the first
+    /// page is answered.
     async fn utxo_node(
         outputs: Vec<serde_json::Value>,
+        max_rows: usize,
         spend_after_first: Option<usize>,
         requests: Arc<Mutex<Vec<String>>>,
     ) -> MockServer {
@@ -1787,7 +1883,7 @@ mod paging_tests {
                 });
                 let page: Vec<_> = outputs[start.unwrap_or(0)..]
                     .iter()
-                    .take(limit.min(1000))
+                    .take(limit.min(max_rows))
                     .cloned()
                     .collect();
                 if start.is_none()
@@ -1811,12 +1907,13 @@ mod paging_tests {
 
     /// A wallet's unspent outputs past Koios's 1,000-row page are all read,
     /// each page from the last output before it, so an output spent while
-    /// the pages are read takes no other with it.
+    /// the pages are read takes no other with it; the list ends on the
+    /// empty page after its last output.
     #[tokio::test]
     async fn every_page_of_a_wallets_outputs_is_read() {
         for spent in [None, Some(5)] {
             let requests = Arc::new(Mutex::new(Vec::new()));
-            let server = utxo_node(outputs(2_500), spent, requests.clone()).await;
+            let server = utxo_node(outputs(2_500), 1000, spent, requests.clone()).await;
             let read = KoiosClient::new(Arc::new(vec![server.uri()]))
                 .fetch_utxos(&[OWNER.into()])
                 .await
@@ -1827,74 +1924,158 @@ mod paging_tests {
                 .map(|utxo| (utxo.tx_hash.clone(), utxo.tx_index))
                 .collect();
             assert_eq!(keys.len(), 2_500);
-            assert_eq!(requests.lock().unwrap().len(), 3);
+            assert_eq!(requests.lock().unwrap().len(), 4);
         }
     }
 
-    /// A list longer than the pages one read takes is refused rather than
-    /// answered short, and so is a full page out of the order asked.
+    /// A node whose `max-rows` is below the 1,000 rows asked answers short
+    /// pages with more after them: the list is read on to its empty page,
+    /// not ended at the first short one.
+    #[tokio::test]
+    async fn a_node_with_a_lower_row_cap_is_read_to_the_end() {
+        let requests = Arc::new(Mutex::new(Vec::new()));
+        let server = utxo_node(outputs(2_500), 300, None, requests.clone()).await;
+        let read = KoiosClient::new(Arc::new(vec![server.uri()]))
+            .fetch_utxos(&[OWNER.into()])
+            .await
+            .unwrap();
+        assert_eq!(read.len(), 2_500);
+        assert_eq!(requests.lock().unwrap().len(), 10);
+    }
+
+    /// A list longer than the rows one read takes is refused rather than
+    /// answered short, and so is a page out of the order asked.
     #[tokio::test]
     async fn a_list_past_the_page_bound_or_out_of_order_is_refused() {
         let requests = Arc::new(Mutex::new(Vec::new()));
-        let server = utxo_node(outputs(PAGE * PAGES + 1), None, requests.clone()).await;
+        let server = utxo_node(outputs(LIST_ROWS + 1), 1000, None, requests.clone()).await;
         let client = KoiosClient::new(Arc::new(vec![server.uri()]));
         assert!(matches!(
             client.fetch_utxos(&[OWNER.into()]).await,
             Err(ApiError::Rejected(_))
         ));
-        assert_eq!(requests.lock().unwrap().len(), PAGES);
-        // A list whose last page the bound reaches is read whole.
-        let server = utxo_node(outputs(PAGE * PAGES - 1), None, requests.clone()).await;
+        assert_eq!(requests.lock().unwrap().len(), LIST_ROWS / 1000 + 1);
+        // A list as long as the bound is read whole.
+        let server = utxo_node(outputs(LIST_ROWS), 1000, None, requests.clone()).await;
         let client = KoiosClient::new(Arc::new(vec![server.uri()]));
         assert_eq!(
             client.fetch_utxos(&[OWNER.into()]).await.unwrap().len(),
-            PAGE * PAGES - 1
+            LIST_ROWS
         );
-
-        let mut shuffled = outputs(1_500);
-        shuffled.swap(10, 20);
-        let server = MockServer::start().await;
-        Mock::given(any())
-            .respond_with(move |request: &Request| {
-                ResponseTemplate::new(200).set_body_json(match after(request) {
-                    None => shuffled[..PAGE].to_vec(),
-                    Some(_) => shuffled[PAGE..].to_vec(),
-                })
-            })
-            .mount(&server)
-            .await;
+        // A node whose pages are too small to end the list in the requests
+        // one read takes is refused too.
+        let server = utxo_node(outputs(2_500), 20, None, requests.clone()).await;
         let client = KoiosClient::new(Arc::new(vec![server.uri()]));
         assert!(matches!(
             client.fetch_utxos(&[OWNER.into()]).await,
-            Err(ApiError::Decode(_))
+            Err(ApiError::Rejected(_))
         ));
+
+        for first_page in [true, false] {
+            let mut shuffled = outputs(1_500);
+            shuffled.swap(if first_page { 10 } else { 1_010 }, 1_020);
+            let server = MockServer::start().await;
+            Mock::given(any())
+                .respond_with(move |request: &Request| {
+                    ResponseTemplate::new(200).set_body_json(match after(request) {
+                        None => shuffled[..PAGE].to_vec(),
+                        Some(_) => shuffled[PAGE..].to_vec(),
+                    })
+                })
+                .mount(&server)
+                .await;
+            let client = KoiosClient::new(Arc::new(vec![server.uri()]));
+            assert!(matches!(
+                client.fetch_utxos(&[OWNER.into()]).await,
+                Err(ApiError::Decode(_))
+            ));
+        }
     }
 
-    /// Koios answers `address_info` a row per address, at most 1,000 rows:
-    /// a wallet with more addresses is asked about them a page at a time.
-    #[tokio::test]
-    async fn a_balance_counts_every_address() {
+    /// A node answering `address_info` as PostgREST does: a row for each
+    /// address asked that it knows, in address order, after the keyset
+    /// filter, at most `max_rows` of them.
+    async fn address_node(max_rows: usize) -> MockServer {
         let server = MockServer::start().await;
         Mock::given(any())
-            .respond_with(|request: &Request| {
+            .respond_with(move |request: &Request| {
+                let query = request.url.query().unwrap_or_default().to_string();
+                assert!(query.contains("order=address.asc"), "{query}");
+                let after = request
+                    .url
+                    .query_pairs()
+                    .find(|(name, _)| name == "address")
+                    .map(|(_, filter)| filter.strip_prefix("gt.").unwrap().to_string());
                 let body: serde_json::Value = request.body_json().unwrap();
-                let rows: Vec<_> = body["_addresses"]
+                let mut addresses: Vec<&str> = body["_addresses"]
                     .as_array()
                     .unwrap()
                     .iter()
-                    .take(1000)
+                    .map(|address| address.as_str().unwrap())
+                    .collect();
+                addresses.sort();
+                let rows: Vec<_> = addresses
+                    .into_iter()
+                    .filter(|address| after.as_deref().is_none_or(|after| *address > after))
+                    .take(max_rows)
                     .map(|address| serde_json::json!({"address": address, "balance": "1"}))
                     .collect();
                 ResponseTemplate::new(200).set_body_json(rows)
             })
             .mount(&server)
             .await;
-        let addresses: Vec<String> = (0..1_500).map(|n| format!("addr_test{n}")).collect();
-        let balance = KoiosClient::new(Arc::new(vec![server.uri()]))
-            .fetch_balance(&addresses)
+        server
+    }
+
+    /// Koios answers `address_info` a row per address, at most its
+    /// `max-rows`: a wallet with more addresses than a page holds is read
+    /// to the end of the list, whatever the node's cap.
+    #[tokio::test]
+    async fn a_balance_counts_every_address() {
+        let addresses: Vec<String> = (0..1_500).map(|n| format!("addr_test{n:04}")).collect();
+        for max_rows in [1000, 100] {
+            let server = address_node(max_rows).await;
+            let balance = KoiosClient::new(Arc::new(vec![server.uri()]))
+                .fetch_balance(&addresses)
+                .await
+                .unwrap();
+            assert_eq!(balance.lovelace, 1_500, "{max_rows}");
+        }
+    }
+
+    /// The stake pools are read past a page shorter than the 1,000 rows
+    /// asked, as a node with a lower `max-rows` answers.
+    #[tokio::test]
+    async fn every_pool_is_read_past_a_short_page() {
+        let server = MockServer::start().await;
+        Mock::given(any())
+            .respond_with(|request: &Request| {
+                let query = |name: &str| -> usize {
+                    request
+                        .url
+                        .query_pairs()
+                        .find(|(key, _)| key == name)
+                        .map(|(_, value)| value.parse().unwrap())
+                        .unwrap()
+                };
+                let (offset, limit) = (query("offset"), query("limit"));
+                let rows: Vec<_> = (offset..1_200.min(offset + limit.min(250)))
+                    .map(|n| {
+                        serde_json::json!({"pool_id_bech32": format!("pool1{n:06}"),
+                            "margin": 0.01, "fixed_cost": "340000000",
+                            "active_stake": "1", "retiring_epoch": null})
+                    })
+                    .collect();
+                ResponseTemplate::new(200).set_body_json(rows)
+            })
+            .mount(&server)
+            .await;
+        let pools = KoiosClient::new(Arc::new(vec![server.uri()]))
+            .fetch_pools()
             .await
             .unwrap();
-        assert_eq!(balance.lovelace, 1_500);
+        assert_eq!(pools.len(), 1_200);
+        assert_eq!(pools.last().unwrap().id, "pool1001199");
     }
 
     /// The DRep list is read to its end, and refused past the pages one

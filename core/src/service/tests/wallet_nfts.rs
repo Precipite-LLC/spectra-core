@@ -507,7 +507,7 @@ mod transfers {
 /// that is not an NFT is not sent as one.
 #[tokio::test]
 async fn a_cardano_wallet_lists_its_nfts_apart_from_its_tokens_and_sends_one() {
-    use crate::service::send_stage_support::{Secret, Wallet, node, refusal};
+    use crate::service::send_stage_support::{Secret, Wallet, node_at, refusal};
     const SPACEBUDZ: &str = "d5e6bf0500378d4f0da4e8dde6becec7621cd8cbf5cbb9b87013d4cc";
     const SPACEBUD: &str = "537061636542756430";
     const HANDLES: &str = "f0ff48bbb7bbe9d59a40f1ce90e9e9d0ff5002ec48f232b49ca0fb9a";
@@ -531,8 +531,8 @@ async fn a_cardano_wallet_lists_its_nfts_apart_from_its_tokens_and_sends_one() {
         _ => json!({"policy_id": policy, "asset_name": name, "total_supply": "1000000",
             "minting_tx_metadata": null, "token_registry_metadata": null, "cip68_metadata": null}),
     };
-    let server = node(move |path, body| {
-        Some(match path {
+    let server = node_at(move |url, body| {
+        Some(match url.path() {
             "/epoch_params" => json!([{"epoch_no": 660, "min_fee_a": 44, "min_fee_b": 155381,
                 "coins_per_utxo_size": "4310", "max_tx_size": 16384, "max_val_size": 5000}]),
             "/genesis" => json!([{"networkmagic": "764824073", "networkid": "Mainnet"}]),
@@ -549,10 +549,11 @@ async fn a_cardano_wallet_lists_its_nfts_apart_from_its_tokens_and_sends_one() {
                 json!([])
             }
             "/asset_utxos" => json!([]),
-            "/address_utxos" => {
+            "/address_utxos" => crate::api::koios::listed(
+                url,
                 json!([{"address": body["_addresses"][0], "tx_hash": "11".repeat(32),
-                "tx_index": 0, "value": "5000000", "is_spent": false, "asset_list": held}])
-            }
+                "tx_index": 0, "value": "5000000", "is_spent": false, "asset_list": held}]),
+            ),
             "/asset_info" => json!(
                 body["_asset_list"]
                     .as_array()

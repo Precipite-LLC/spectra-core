@@ -15,6 +15,30 @@
 // signed transactions compare byte for byte. @noble/hashes recomputes every
 // key hash, script hash (blake2b-224 over 0x00 || script CBOR) and body hash
 // as a check on CSL's.
+//
+// `evaluation` holds native scripts, each built by CSL into its CBOR and
+// hash, with sets of signing keys and validity intervals. CSL evaluates no
+// native script (`NativeScript.get_required_signers` lists the keys a script
+// names), so whether each holds is taken from cardano-ledger: the key-only
+// cases are the multi-signature cases of its Shelley test suite
+// (eras/shelley/test-suite/test/Test/Cardano/Ledger/Shelley/RulesTests.hs and
+// MultiSigExamples.hs, the Alice/Bob/Carl/Daria scripts as k0-k3), each
+// recorded with the outcome that test asserts; the rest are judged by
+// `evalTimelock` below, transcribed from cardano-ledger's
+// eras/allegra/impl/src/Cardano/Ledger/Allegra/Scripts.hs, which also checks
+// the test-suite outcomes. `fewest` is the smallest set of distinct keys
+// whose signatures satisfy the script within the interval, found by trying
+// every set.
+//
+// `addresses` holds every CIP-19 Shelley address type (0-7), the reward
+// types (14, 15) and Icarus Byron addresses, on mainnet and Preprod (Byron
+// protocol magic 764824073, which CSL writes as no magic attribute, and 1),
+// each as CSL encodes it, its header, CSL's network id and, for Byron, its
+// protocol magic.
+//
+// `asset_spend` is a spend from the 2-of-3 address whose input holds native
+// assets of two policies, the change returning every one to the script,
+// with CSL's minimum ADA for that change.
 const fs = require('node:fs');
 const bip39 = require('bip39');
 const { blake2b } = require('@noble/hashes/blake2b');
@@ -187,6 +211,232 @@ const encoding = {
   native_scripts_tag_258: tagged(onlyScripts.to_bytes(), 2),
 };
 
+// ── Evaluation
+
+// cardano-ledger's evalTimelock (Allegra Scripts.hs): a set of witnessing
+// key hashes and a validity interval [start, end), each end open when null.
+// `lteNegInfty`: an open start fails RequireTimeStart; `ltePosInfty`: an open
+// end fails RequireTimeExpire; RequireMOf stops once m parts hold, and holds
+// for m <= 0.
+function evalTimelock(keys, [start, end], script) {
+  const go = (s) => evalTimelock(keys, [start, end], s);
+  switch (script.type) {
+    case 'after': return start !== null && script.slot <= start;
+    case 'before': return end !== null && end <= script.slot;
+    case 'sig': return keys.has(script.keyHash);
+    case 'all': return script.scripts.every(go);
+    case 'any': return script.scripts.some(go);
+    case 'atLeast': {
+      let n = script.required;
+      for (const s of script.scripts) {
+        if (n <= 0) break;
+        if (go(s)) n -= 1;
+      }
+      return n <= 0;
+    }
+    default: throw new Error(`unknown script type ${script.type}`);
+  }
+}
+
+const named = (script, found = []) => {
+  if (script.type === 'sig' && !found.includes(script.keyHash)) found.push(script.keyHash);
+  for (const inner of script.scripts || []) named(inner, found);
+  return found;
+};
+
+// The fewest distinct keys whose signatures satisfy the script within the
+// interval, every set tried; null when none does.
+function fewest(script, interval) {
+  const keys = named(script);
+  let best = null;
+  for (let mask = 0; mask < 1 << keys.length; mask += 1) {
+    const set = new Set(keys.filter((_, i) => mask & (1 << i)));
+    if (evalTimelock(set, interval, script) && (best === null || set.size < best)) best = set.size;
+  }
+  return best;
+}
+
+// Four key hashes standing for the ledger test suite's Alice, Bob, Carl and
+// Daria: the cosigners' and a fourth from a fixed public key.
+const K = [...cosigners.map((c) => c.key_hash), blake224(Buffer.alloc(32, 7))];
+const k = (i) => ({ type: 'sig', keyHash: K[i] });
+const all = (...scripts) => ({ type: 'all', scripts });
+const any = (...scripts) => ({ type: 'any', scripts });
+const atLeast = (required, ...scripts) => ({ type: 'atLeast', required, scripts });
+const after = (slot) => ({ type: 'after', slot });
+const before = (slot) => ({ type: 'before', slot });
+const OPEN = [null, null];
+
+// [name, source, script, [[signers, interval, ledger outcome or undefined]]]
+const LEDGER = 'cardano-ledger Shelley RulesTests.hs';
+const EVALUATIONS = [
+  ['alice_only', `${LEDGER} testAliceSignsAlone, testAliceDoesntSign, testEverybodySigns`, k(0), [
+    [[0], OPEN, true], [[1, 2, 3], OPEN, false], [[0, 1, 2, 3], OPEN, true]]],
+  ['alice_or_bob', `${LEDGER} testAliceOrBob, testAliceOrBob'`, any(k(0), k(1)), [
+    [[0], OPEN, true], [[1], OPEN, true]]],
+  ['alice_and_bob', `${LEDGER} testAliceAndBob, testAliceAndBob', testAliceAndBob''`, all(k(0), k(1)), [
+    [[0, 1], OPEN, true], [[0], OPEN, false], [[1], OPEN, false]]],
+  ['alice_and_bob_or_carl', `${LEDGER} testAliceAndBobOrCarl, testAliceAndBobOrCarl'`,
+    atLeast(1, all(k(0), k(1)), k(2)), [[[0, 1], OPEN, true], [[2], OPEN, true]]],
+  ['alice_and_bob_or_carl_and_daria', `${LEDGER} testAliceAndBobOrCarlAndDaria, testAliceAndBobOrCarlAndDaria'`,
+    any(all(k(0), k(1)), all(k(2), k(3))), [[[0, 1], OPEN, true], [[2, 3], OPEN, true]]],
+  ['alice_and_bob_or_carl_or_daria', `${LEDGER} testAliceAndBobOrCarlOrDaria, ', ''`,
+    atLeast(1, all(k(0), k(1)), any(k(2), k(3))), [[[0, 1], OPEN, true], [[2], OPEN, true], [[3], OPEN, true]]],
+  // One signature satisfies every sig naming its key.
+  ['shared_key', 'evalTimelock', all(any(k(0), k(1)), any(k(0), k(2))), [
+    [[0], OPEN], [[1], OPEN], [[1, 2], OPEN]]],
+  ['pairs_of_three', 'evalTimelock', atLeast(2, all(k(0), k(1)), all(k(0), k(2)), all(k(1), k(2))), [
+    [[0, 1], OPEN], [[0, 1, 2], OPEN]]],
+  ['nested_at_least', 'evalTimelock',
+    atLeast(2, atLeast(2, k(0), k(1), k(2)), atLeast(1, k(2), k(3)), all(k(0), k(3))), [
+      [[0, 2], OPEN], [[0, 1, 3], OPEN], [[2, 3], OPEN], [[0, 3], OPEN]]],
+  ['at_least_none', 'evalTimelock', any(atLeast(0, k(0)), k(1)), [[[], OPEN]]],
+  ['any_of_none', 'evalTimelock', all(k(0), any()), [[[0], OPEN]]],
+  // Time bounds against closed and open intervals.
+  ['expired_branch', 'evalTimelock', any(all(k(0), before(100)), k(1)), [
+    [[0], [null, 100]], [[0], [null, 101]], [[0], [50, null]], [[0], OPEN], [[1], OPEN]]],
+  ['start_lowers_threshold', 'evalTimelock', atLeast(2, k(0), k(1), after(50)), [
+    [[0], [50, 60]], [[0], [49, 60]], [[0], [null, 60]], [[0], [50, null]], [[0, 1], OPEN]]],
+  ['shared_key_across_bounds', 'evalTimelock', any(all(k(0), before(100)), all(k(0), k(1), after(200))), [
+    [[0], [10, 100]], [[0], [10, 300]], [[0, 1], [200, 300]], [[0, 1], [199, 300]]]],
+  ['nested_bounds', 'evalTimelock',
+    atLeast(2, any(k(0), all(k(1), before(100))), all(k(0), after(50)), atLeast(1, k(1), k(2))), [
+      [[0], [50, 100]], [[1], [50, 100]], [[0, 2], [null, 100]], [[1], [10, 90]], [[0], [60, null]]]],
+  ['contradiction', 'evalTimelock', all(k(0), after(100), before(50)), [[[0], [100, 50]], [[0], OPEN]]],
+];
+
+const evaluation = EVALUATIONS.map(([name, source, json, cases]) => {
+  const native = construct(json);
+  return {
+    name,
+    source,
+    json,
+    cbor: hex(native.to_bytes()),
+    hash: native.hash().to_hex(),
+    cases: cases.map(([signers, interval, ledger]) => {
+      const holds = evalTimelock(new Set(signers.map((i) => K[i])), interval, json);
+      if (ledger !== undefined) check(holds === ledger, `${name}: ${signers} against the ledger's test`);
+      return { signers: signers.map((i) => `k${i}`), start: interval[0], end: interval[1], holds, fewest: fewest(json, interval) };
+    }),
+  };
+});
+
+// ── Addresses
+
+const credential = {
+  key: C.Credential.from_keyhash(C.Ed25519KeyHash.from_hex(cosigners[0].key_hash)),
+  stake_key: C.Credential.from_keyhash(C.Ed25519KeyHash.from_hex(cosigners[1].key_hash)),
+  script: C.Credential.from_scripthash(scripts.s1.native.hash()),
+  stake_script: C.Credential.from_scripthash(scripts.s3.native.hash()),
+};
+// CIP-19's own pointer.
+const pointer = C.Pointer.new_pointer(C.BigNum.from_str('2498243'), C.BigNum.from_str('27'), C.BigNum.from_str('3'));
+const byronKey = C.Bip32PrivateKey.from_bip39_entropy(Buffer.from(bip39.mnemonicToEntropy(PHRASES[0]), 'hex'), Buffer.alloc(0))
+  .derive(harden(44)).derive(harden(1815)).derive(harden(0)).derive(0).derive(0).to_public();
+const MAGIC = { cardano: 764824073, 'cardano-preprod': 1 };
+const addresses = NETWORKS.flatMap(([chain, network]) => {
+  const shelley = [
+    ['base_key_key', C.BaseAddress.new(network, credential.key, credential.stake_key)],
+    ['base_script_key', C.BaseAddress.new(network, credential.script, credential.stake_key)],
+    ['base_key_script', C.BaseAddress.new(network, credential.key, credential.stake_script)],
+    ['base_script_script', C.BaseAddress.new(network, credential.script, credential.stake_script)],
+    ['pointer_key', C.PointerAddress.new(network, credential.key, pointer)],
+    ['pointer_script', C.PointerAddress.new(network, credential.script, pointer)],
+    ['enterprise_key', C.EnterpriseAddress.new(network, credential.key)],
+    ['enterprise_script', C.EnterpriseAddress.new(network, credential.script)],
+    ['reward_key', C.RewardAddress.new(network, credential.key)],
+    ['reward_script', C.RewardAddress.new(network, credential.script)],
+  ].map(([kind, address]) => {
+    const bytes = address.to_address().to_bytes();
+    const text = address.to_address().to_bech32();
+    check(hex(C.Address.from_bech32(text).to_bytes()) === hex(bytes), `${kind}: bech32 round trip`);
+    return { chain, kind, header: bytes[0] >> 4, network_id: address.to_address().network_id(), text, bytes: hex(bytes) };
+  });
+  const byron = C.ByronAddress.icarus_from_key(byronKey, MAGIC[chain]);
+  const text = byron.to_base58();
+  check(hex(C.ByronAddress.from_base58(text).to_bytes()) === hex(byron.to_bytes()), 'byron: base58 round trip');
+  check(byron.byron_protocol_magic() === MAGIC[chain], 'byron: protocol magic');
+  return [...shelley, {
+    chain,
+    kind: 'byron',
+    header: byron.to_bytes()[0] >> 4,
+    network_id: byron.network_id(),
+    protocol_magic: byron.byron_protocol_magic(),
+    text,
+    bytes: hex(byron.to_bytes()),
+  }];
+});
+
+// ── A spend returning native assets in change
+
+const POLICIES = ['ab'.repeat(28), '0c'.repeat(28)];
+// Names of differing lengths, so that their canonical order (shorter
+// first) is not their bytes' order; an empty name too.
+const HELD = [[POLICIES[0], '746f6b656e', '5'], [POLICIES[0], '', '7'], [POLICIES[0], '61', '1000000'],
+  [POLICIES[1], '6e667431', '1']];
+const multiasset = (held) => {
+  const value = C.MultiAsset.new();
+  for (const [policy, name, quantity] of held) {
+    const policyHash = C.ScriptHash.from_hex(policy);
+    const assets = value.get(policyHash) || C.Assets.new();
+    assets.insert(C.AssetName.new(Buffer.from(name, 'hex')), C.BigNum.from_str(quantity));
+    value.insert(policyHash, assets);
+  }
+  return value;
+};
+function assetSpend() {
+  const s1 = scripts.s1;
+  const own = s1.addresses.cardano.address;
+  const input = { tx_hash: 'cc'.repeat(32), tx_index: 2, lovelace: '10000000' };
+  const inputs = C.TransactionInputs.new();
+  inputs.add(C.TransactionInput.new(C.TransactionHash.from_hex(input.tx_hash), input.tx_index));
+  const fee = '200000';
+  const outputs = C.TransactionOutputs.new();
+  outputs.add(C.TransactionOutput.new(C.Address.from_bech32(RECIPIENT), C.Value.new(C.BigNum.from_str('2000000'))));
+  const changeValue = C.Value.new(C.BigNum.from_str('7800000'));
+  changeValue.set_multiasset(multiasset(HELD));
+  const change = C.TransactionOutput.new(C.Address.from_bech32(own), changeValue);
+  outputs.add(change);
+  const body = C.TransactionBody.new_tx_body(inputs, outputs, C.BigNum.from_str(fee));
+  body.set_ttl(C.BigNum.from_str('50000000'));
+  const bodyBytes = body.to_bytes();
+  const txHash = C.FixedTransaction.new_from_body_bytes(bodyBytes).transaction_hash();
+  check(txHash.to_hex() === blake256(bodyBytes), 'asset spend: body hash');
+  const vkeys = C.Vkeywitnesses.new();
+  for (const index of [0, 2]) vkeys.add(C.make_vkey_witness(txHash, cosigners[index].signer));
+  const nativeScripts = C.NativeScripts.new();
+  nativeScripts.add(s1.native);
+  const witnessSet = C.TransactionWitnessSet.new();
+  witnessSet.set_vkeys(vkeys);
+  witnessSet.set_native_scripts(nativeScripts);
+  const transaction = C.Transaction.new(body, witnessSet, undefined);
+  const minimum = C.min_ada_for_output(
+    C.TransactionOutput.new(C.Address.from_bech32(own), (() => {
+      const value = C.Value.new(C.BigNum.from_str('0'));
+      value.set_multiasset(multiasset(HELD));
+      return value;
+    })()),
+    C.DataCost.new_coins_per_byte(C.BigNum.from_str('4310')),
+  ).to_str();
+  return {
+    script: 's1',
+    inputs: [{ ...input, assets: HELD.map(([policy, name, quantity]) => ({ policy, name, quantity })) }],
+    outputs: [
+      { address: RECIPIENT, lovelace: '2000000', assets: [] },
+      { address: own, lovelace: '7800000', assets: HELD.map(([policy, name, quantity]) => ({ policy, name, quantity })) },
+    ],
+    fee,
+    ttl: 50000000,
+    coins_per_utxo_byte: '4310',
+    change_minimum_ada: minimum,
+    body: hex(bodyBytes),
+    hash: txHash.to_hex(),
+    signers: ['k0', 'k2'],
+    witness_set: hex(witnessSet.to_bytes()),
+    transaction: hex(transaction.to_bytes()),
+  };
+}
+
 fs.writeFileSync('core/tests/fixtures/cardano-multisig.json', JSON.stringify({
   provenance: '@emurgo/cardano-serialization-lib-nodejs 17.0.0, bip39 3.1.0, @noble/hashes 1.8.0 (tests/vectors/generate-cardano-multisig-vectors.cjs)',
   encoding,
@@ -194,4 +444,7 @@ fs.writeFileSync('core/tests/fixtures/cardano-multisig.json', JSON.stringify({
   scripts: Object.fromEntries(Object.entries(scripts).map(([name, { native, ...rest }]) => [name, rest])),
   recipient: { address: RECIPIENT, bytes: hex(C.Address.from_bech32(RECIPIENT).to_bytes()) },
   transactions,
+  evaluation: { keys: Object.fromEntries(K.map((key, i) => [`k${i}`, key])), scripts: evaluation },
+  addresses,
+  asset_spend: assetSpend(),
 }, null, 2) + '\n');

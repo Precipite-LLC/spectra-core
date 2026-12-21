@@ -32,7 +32,7 @@ const MAX_REPLACEMENT_CANDIDATES: usize = 100;
 /// What a replacement evicts: the replaced transaction first, then every
 /// unconfirmed transaction spending it, directly or through another.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(super) struct Evicted(Vec<EvictedTransaction>);
+pub(in crate::service) struct Evicted(Vec<EvictedTransaction>);
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct EvictedTransaction {
@@ -337,7 +337,9 @@ impl WalletService {
                 "The transaction is confirmed; there is nothing to replace",
             ));
         }
-        let policy = self.account_fee_policy(chain, Some(fee_rate)).await?;
+        let FeePolicy::Rate(rate) = self.account_fee_policy(chain, Some(fee_rate)).await? else {
+            return Err(SpectraBridgeError::invalid("Invalid fee rate"));
+        };
         let evicted = self.evicted_by_replacing(&original).await?;
         let sender = original.view.sender.clone();
         let change_script = crate::send::account_utxo::source_script(chain, &sender)?;
@@ -360,6 +362,12 @@ impl WalletService {
                 candidates,
             )
         };
+        // The coins are chosen as paying both the rate and what the
+        // replacement evicts, over the size of the transaction each builds.
+        let policy = FeePolicy::Replacement {
+            rate: rate.clone(),
+            evicted: evicted.clone(),
+        };
         let selection = select(
             replaced.inputs.clone(),
             candidates,
@@ -369,8 +377,9 @@ impl WalletService {
             change_dust(chain)?,
             None,
         )?;
+        let has_change = selection.change > 0;
         let mut outputs = payments;
-        if selection.change > 0 {
+        if has_change {
             outputs.push((change_script, selection.change));
         }
         // A speed-up pays the same silent payments, whose keys its own
@@ -388,9 +397,14 @@ impl WalletService {
             silent_payments,
         };
         prepared.validate()?;
+        // One with change pays the rate over its size, which must pay what
+        // it evicts asks: below the least whole rate that does, the rate
+        // stated, the same coins build the same transaction. One without
+        // change pays everything its coins leave beside the payments, which
+        // pays both.
         let vsize = estimated_vsize(&prepared)?;
         let minimum = replacement_minimum_fee(&evicted, vsize);
-        if prepared.fee < minimum {
+        if has_change && super::litecoin::fee_for_vsize(&rate, vsize)? < minimum {
             return Err(SpectraBridgeError::refused(
                 "A replacement must pay at least %@ sat/vB.",
                 [minimum.div_ceil(vsize).to_string()],

@@ -55,10 +55,10 @@ class Node(Handler):
         assert path.endswith('/address_utxos'), self.path
         # The wallet's address holds the NFTs and the token; its CIP-113
         # smart wallet holds nothing.
-        self.reply([dict(address=SENDER, tx_hash='11' * 32, tx_index=0, value='5000000', is_spent=False,
-                         asset_list=[asset(SPACEBUDZ, SPACEBUD, '1'), asset(HANDLES, HANDLE, '1'),
-                                     asset(TOKEN, '01', '1000')])]
-                   if request['_addresses'] == [SENDER] else [])
+        self.koios_list([dict(address=SENDER, tx_hash='11' * 32, tx_index=0, value='5000000', is_spent=False,
+                              asset_list=[asset(SPACEBUDZ, SPACEBUD, '1'), asset(HANDLES, HANDLE, '1'),
+                                          asset(TOKEN, '01', '1000')])]
+                        if request['_addresses'] == [SENDER] else [])
 
 
 if __name__ == '__main__':

@@ -122,16 +122,6 @@ impl Chain {
         }
     }
 
-    /// Gas units a MultiKey account's transfer is signed for, and the
-    /// maximum a staking action's first simulation carries. A single-key
-    /// transfer is signed for the gas its simulation measures instead.
-    pub fn aptos_max_gas_amount(self) -> Result<u64, RegistryError> {
-        match self.mainnet_counterpart() {
-            Self::Aptos => Ok(10_000),
-            _ => Err(self.not_in("Aptos")),
-        }
-    }
-
     /// Seconds from signing until an Aptos transaction it builds expires.
     pub(crate) fn aptos_transaction_lifetime_secs(self) -> Result<u64, RegistryError> {
         match self.mainnet_counterpart() {

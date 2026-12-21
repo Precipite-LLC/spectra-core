@@ -88,6 +88,24 @@ fn holding_key(chain: Chain, contract: &str) -> Option<String> {
     crate::catalog::tokens::normalize_token_identifier(Some(contract.to_string()), chain)
 }
 
+/// One listing of what an address holds, read whole: each holding, and the
+/// tokens it names with a balance core cannot read (an explorer's row that
+/// does not parse, an XRP line too large to count). Those are neither held
+/// nor empty, so their balances are left as they were.
+pub(crate) struct Holdings {
+    held: Vec<crate::api::HeldToken>,
+    unread: Vec<String>,
+}
+
+impl From<Vec<crate::api::HeldToken>> for Holdings {
+    fn from(held: Vec<crate::api::HeldToken>) -> Self {
+        Self {
+            held,
+            unread: Vec::new(),
+        }
+    }
+}
+
 impl WalletService {
     /// The URLs of an indexer `api` that lists holdings on `chain`.
     pub(super) async fn listing_endpoints(
@@ -108,8 +126,9 @@ impl WalletService {
         self.api_endpoints(chain, api, required).await
     }
 
-    /// Every token `address` holds on `chain`, from one listing, or `None`
-    /// when no configured service can list it.
+    /// Every token `address` holds on `chain`, from one listing read to its
+    /// end, or `None` when no configured service can list it. A listing
+    /// that cannot be read whole is an error, never a shorter list.
     ///
     /// A token contract only answers about a holder you name, so a list needs
     /// a node that indexes by owner (Solana, Sui) or an indexer (TronGrid,
@@ -118,13 +137,17 @@ impl WalletService {
         &self,
         chain: Chain,
         address: &str,
-    ) -> Result<Option<Vec<crate::api::HeldToken>>, SpectraBridgeError> {
+    ) -> Result<Option<Holdings>, SpectraBridgeError> {
         if !chain.lists_held_tokens() {
             return Ok(None);
         }
         if chain.carries_ordinals() {
-            return self.ordinals_held_tokens(chain, address).await;
+            return Ok(self
+                .ordinals_held_tokens(chain, address)
+                .await?
+                .map(Holdings::from));
         }
+        let mut unread = Vec::new();
         let discovery = [crate::api::endpoint::EndpointCapability::TokenDiscovery];
         // Choose the service by family; every read keeps the concrete
         // network's endpoints and identity.
@@ -234,19 +257,25 @@ impl WalletService {
                 let places = crate::registry::TokenStandard::TrustLineToken
                     .fixed_decimals()
                     .expect("issued currencies are kept at fixed places");
-                crate::api::xrpl_json_rpc::XrplClient::new(endpoints)
+                let mut held = Vec::new();
+                for line in crate::api::xrpl_json_rpc::XrplClient::new(endpoints)
                     .fetch_trust_lines(address, None)
                     .await?
-                    .into_iter()
-                    .filter_map(|line| {
-                        Some(crate::api::HeldToken {
+                {
+                    let contract = line.issue.identifier();
+                    match line.balance.to_units(places) {
+                        Some(balance_raw) => held.push(crate::api::HeldToken {
                             standard: None,
-                            contract: line.issue.identifier(),
-                            balance_raw: line.balance.to_units(places)?,
+                            contract,
+                            balance_raw,
                             decimals: Some(places as u8),
-                        })
-                    })
-                    .collect()
+                        }),
+                        // Owed, not held; or held past what core counts.
+                        None if line.balance.negative => {}
+                        None => unread.push(contract),
+                    }
+                }
+                held
             }
             // Every unspent output names the assets it holds; their sum over
             // the wallet's addresses is what it holds, at the decimals its
@@ -323,18 +352,17 @@ impl WalletService {
                     return Ok(None);
                 }
                 let client = crate::api::blockscout::BlockscoutClient::new();
-                without_native_coin_face(
-                    chain,
-                    crate::api::http::race(&explorers, |base| {
-                        let client = &client;
-                        async move { client.fetch_token_holdings(address, &base).await }
-                    })
-                    .await?,
-                )
+                let list = crate::api::http::race(&explorers, |base| {
+                    let client = &client;
+                    async move { client.fetch_token_holdings(address, &base).await }
+                })
+                .await?;
+                unread = list.unread;
+                without_native_coin_face(chain, list.held)
             }
             _ => return Ok(None),
         };
-        Ok(Some(held))
+        Ok(Some(Holdings { held, unread }))
     }
 
     /// A token's decimals as its contract states them: the one reader of
@@ -463,14 +491,15 @@ impl WalletService {
 
     /// Balances of `tokens` read off one listing of what the address holds.
     ///
-    /// A listing is the whole of what the address holds, so a token missing
-    /// from it holds none: that zero is the listing's answer, not a guess.
-    /// A token the listing names without decimals reads them from its
-    /// contract, and one whose decimals cannot be read is left out.
+    /// A listing is the whole of what the address holds (one that cannot be
+    /// read whole is an error before this), so a token missing from it holds
+    /// none: that zero is the listing's answer, not a guess. A token it names
+    /// without a readable balance is left out, as is one it names without
+    /// decimals whose contract cannot give them.
     async fn balances_from_holdings(
         &self,
         chain: Chain,
-        held: Vec<crate::api::HeldToken>,
+        holdings: Holdings,
         tokens: &[TokenDescriptor],
     ) -> Vec<TokenBalanceResult> {
         let mut tokens = tokens.to_vec();
@@ -478,10 +507,24 @@ impl WalletService {
             tracing::warn!(%error, "unsupported token listing read; balances unchanged");
             return Vec::new();
         }
-        let held: HashMap<String, crate::api::HeldToken> = held
+        let unread: std::collections::HashSet<String> = holdings
+            .unread
+            .iter()
+            .filter_map(|contract| holding_key(chain, contract))
+            .collect();
+        let held: HashMap<String, crate::api::HeldToken> = holdings
+            .held
             .into_iter()
             .filter_map(|holding| Some((holding_key(chain, &holding.contract)?, holding)))
             .collect();
+        tokens.retain(|token| {
+            let listed_unread =
+                holding_key(chain, &token.contract).is_some_and(|key| unread.contains(&key));
+            if listed_unread {
+                tracing::warn!(contract = %token.contract, "listed balance unreadable; leaving it unchanged");
+            }
+            !listed_unread
+        });
         let reads = tokens.iter().map(|token| {
             // A holding of another protocol under the same identifier is not
             // this token's.
@@ -583,7 +626,7 @@ impl WalletService {
                     .filter(|t| !t.is_native())
                     .filter_map(|t| Some((holding_key(chain, &t.contract)?, t)))
                     .collect();
-            let rows = held.into_iter().map(|b| {
+            let rows = held.held.into_iter().map(|b| {
                 let entry = holding_key(chain, &b.contract).and_then(|key| known.get(&key));
                 async move {
                     // The chain's own count wins over the catalog's, and where
@@ -647,7 +690,9 @@ impl WalletService {
                     "No Ordinals indexer is enabled for this network, so Spectra cannot read its runes or BRC-20 tokens",
                 )
             })?;
-            return Ok(self.balances_from_holdings(chain, held, &tokens).await);
+            return Ok(self
+                .balances_from_holdings(chain, held.into(), &tokens)
+                .await);
         }
         let endpoints = self
             .endpoints_for(

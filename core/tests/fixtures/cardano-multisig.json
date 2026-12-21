@@ -230,5 +230,1266 @@
         }
       ]
     }
-  ]
+  ],
+  "evaluation": {
+    "keys": {
+      "k0": "32000809732f4d5b9a53e2eec996e7c79a24963068ffbf3565318e9a",
+      "k1": "234571f745cd06331beeac0b68204f01eecbb63de7fc9fa5c612170f",
+      "k2": "24dc754a68e0dbb7b05810da1fa2350a7fe8b82f9900e65b3cd925cc",
+      "k3": "b2f0d8ac92376bc6789e07d0d6b168a889bcdfc2bfad60e11838ce4f"
+    },
+    "scripts": [
+      {
+        "name": "alice_only",
+        "source": "cardano-ledger Shelley RulesTests.hs testAliceSignsAlone, testAliceDoesntSign, testEverybodySigns",
+        "json": {
+          "type": "sig",
+          "keyHash": "32000809732f4d5b9a53e2eec996e7c79a24963068ffbf3565318e9a"
+        },
+        "cbor": "8200581c32000809732f4d5b9a53e2eec996e7c79a24963068ffbf3565318e9a",
+        "hash": "da3beb124a5adacda1b291014e31bb09cca9abb5c5d3e9d86f08aece",
+        "cases": [
+          {
+            "signers": [
+              "k0"
+            ],
+            "start": null,
+            "end": null,
+            "holds": true,
+            "fewest": 1
+          },
+          {
+            "signers": [
+              "k1",
+              "k2",
+              "k3"
+            ],
+            "start": null,
+            "end": null,
+            "holds": false,
+            "fewest": 1
+          },
+          {
+            "signers": [
+              "k0",
+              "k1",
+              "k2",
+              "k3"
+            ],
+            "start": null,
+            "end": null,
+            "holds": true,
+            "fewest": 1
+          }
+        ]
+      },
+      {
+        "name": "alice_or_bob",
+        "source": "cardano-ledger Shelley RulesTests.hs testAliceOrBob, testAliceOrBob'",
+        "json": {
+          "type": "any",
+          "scripts": [
+            {
+              "type": "sig",
+              "keyHash": "32000809732f4d5b9a53e2eec996e7c79a24963068ffbf3565318e9a"
+            },
+            {
+              "type": "sig",
+              "keyHash": "234571f745cd06331beeac0b68204f01eecbb63de7fc9fa5c612170f"
+            }
+          ]
+        },
+        "cbor": "8202828200581c32000809732f4d5b9a53e2eec996e7c79a24963068ffbf3565318e9a8200581c234571f745cd06331beeac0b68204f01eecbb63de7fc9fa5c612170f",
+        "hash": "faccc3ab5f1896d86b22537bd9b7685f5514e31e843acfeab67f5b92",
+        "cases": [
+          {
+            "signers": [
+              "k0"
+            ],
+            "start": null,
+            "end": null,
+            "holds": true,
+            "fewest": 1
+          },
+          {
+            "signers": [
+              "k1"
+            ],
+            "start": null,
+            "end": null,
+            "holds": true,
+            "fewest": 1
+          }
+        ]
+      },
+      {
+        "name": "alice_and_bob",
+        "source": "cardano-ledger Shelley RulesTests.hs testAliceAndBob, testAliceAndBob', testAliceAndBob''",
+        "json": {
+          "type": "all",
+          "scripts": [
+            {
+              "type": "sig",
+              "keyHash": "32000809732f4d5b9a53e2eec996e7c79a24963068ffbf3565318e9a"
+            },
+            {
+              "type": "sig",
+              "keyHash": "234571f745cd06331beeac0b68204f01eecbb63de7fc9fa5c612170f"
+            }
+          ]
+        },
+        "cbor": "8201828200581c32000809732f4d5b9a53e2eec996e7c79a24963068ffbf3565318e9a8200581c234571f745cd06331beeac0b68204f01eecbb63de7fc9fa5c612170f",
+        "hash": "6a01365353c4ca6f343ea08bc1b58f0579186908e74459bcff464222",
+        "cases": [
+          {
+            "signers": [
+              "k0",
+              "k1"
+            ],
+            "start": null,
+            "end": null,
+            "holds": true,
+            "fewest": 2
+          },
+          {
+            "signers": [
+              "k0"
+            ],
+            "start": null,
+            "end": null,
+            "holds": false,
+            "fewest": 2
+          },
+          {
+            "signers": [
+              "k1"
+            ],
+            "start": null,
+            "end": null,
+            "holds": false,
+            "fewest": 2
+          }
+        ]
+      },
+      {
+        "name": "alice_and_bob_or_carl",
+        "source": "cardano-ledger Shelley RulesTests.hs testAliceAndBobOrCarl, testAliceAndBobOrCarl'",
+        "json": {
+          "type": "atLeast",
+          "required": 1,
+          "scripts": [
+            {
+              "type": "all",
+              "scripts": [
+                {
+                  "type": "sig",
+                  "keyHash": "32000809732f4d5b9a53e2eec996e7c79a24963068ffbf3565318e9a"
+                },
+                {
+                  "type": "sig",
+                  "keyHash": "234571f745cd06331beeac0b68204f01eecbb63de7fc9fa5c612170f"
+                }
+              ]
+            },
+            {
+              "type": "sig",
+              "keyHash": "24dc754a68e0dbb7b05810da1fa2350a7fe8b82f9900e65b3cd925cc"
+            }
+          ]
+        },
+        "cbor": "830301828201828200581c32000809732f4d5b9a53e2eec996e7c79a24963068ffbf3565318e9a8200581c234571f745cd06331beeac0b68204f01eecbb63de7fc9fa5c612170f8200581c24dc754a68e0dbb7b05810da1fa2350a7fe8b82f9900e65b3cd925cc",
+        "hash": "c07c1e0d6d2a400cf065f41dee712a02505886b822020f54c3f876cc",
+        "cases": [
+          {
+            "signers": [
+              "k0",
+              "k1"
+            ],
+            "start": null,
+            "end": null,
+            "holds": true,
+            "fewest": 1
+          },
+          {
+            "signers": [
+              "k2"
+            ],
+            "start": null,
+            "end": null,
+            "holds": true,
+            "fewest": 1
+          }
+        ]
+      },
+      {
+        "name": "alice_and_bob_or_carl_and_daria",
+        "source": "cardano-ledger Shelley RulesTests.hs testAliceAndBobOrCarlAndDaria, testAliceAndBobOrCarlAndDaria'",
+        "json": {
+          "type": "any",
+          "scripts": [
+            {
+              "type": "all",
+              "scripts": [
+                {
+                  "type": "sig",
+                  "keyHash": "32000809732f4d5b9a53e2eec996e7c79a24963068ffbf3565318e9a"
+                },
+                {
+                  "type": "sig",
+                  "keyHash": "234571f745cd06331beeac0b68204f01eecbb63de7fc9fa5c612170f"
+                }
+              ]
+            },
+            {
+              "type": "all",
+              "scripts": [
+                {
+                  "type": "sig",
+                  "keyHash": "24dc754a68e0dbb7b05810da1fa2350a7fe8b82f9900e65b3cd925cc"
+                },
+                {
+                  "type": "sig",
+                  "keyHash": "b2f0d8ac92376bc6789e07d0d6b168a889bcdfc2bfad60e11838ce4f"
+                }
+              ]
+            }
+          ]
+        },
+        "cbor": "8202828201828200581c32000809732f4d5b9a53e2eec996e7c79a24963068ffbf3565318e9a8200581c234571f745cd06331beeac0b68204f01eecbb63de7fc9fa5c612170f8201828200581c24dc754a68e0dbb7b05810da1fa2350a7fe8b82f9900e65b3cd925cc8200581cb2f0d8ac92376bc6789e07d0d6b168a889bcdfc2bfad60e11838ce4f",
+        "hash": "32dba9d7bc1b1314b116d1cce227ede7681b3ca95b69a1124cffd570",
+        "cases": [
+          {
+            "signers": [
+              "k0",
+              "k1"
+            ],
+            "start": null,
+            "end": null,
+            "holds": true,
+            "fewest": 2
+          },
+          {
+            "signers": [
+              "k2",
+              "k3"
+            ],
+            "start": null,
+            "end": null,
+            "holds": true,
+            "fewest": 2
+          }
+        ]
+      },
+      {
+        "name": "alice_and_bob_or_carl_or_daria",
+        "source": "cardano-ledger Shelley RulesTests.hs testAliceAndBobOrCarlOrDaria, ', ''",
+        "json": {
+          "type": "atLeast",
+          "required": 1,
+          "scripts": [
+            {
+              "type": "all",
+              "scripts": [
+                {
+                  "type": "sig",
+                  "keyHash": "32000809732f4d5b9a53e2eec996e7c79a24963068ffbf3565318e9a"
+                },
+                {
+                  "type": "sig",
+                  "keyHash": "234571f745cd06331beeac0b68204f01eecbb63de7fc9fa5c612170f"
+                }
+              ]
+            },
+            {
+              "type": "any",
+              "scripts": [
+                {
+                  "type": "sig",
+                  "keyHash": "24dc754a68e0dbb7b05810da1fa2350a7fe8b82f9900e65b3cd925cc"
+                },
+                {
+                  "type": "sig",
+                  "keyHash": "b2f0d8ac92376bc6789e07d0d6b168a889bcdfc2bfad60e11838ce4f"
+                }
+              ]
+            }
+          ]
+        },
+        "cbor": "830301828201828200581c32000809732f4d5b9a53e2eec996e7c79a24963068ffbf3565318e9a8200581c234571f745cd06331beeac0b68204f01eecbb63de7fc9fa5c612170f8202828200581c24dc754a68e0dbb7b05810da1fa2350a7fe8b82f9900e65b3cd925cc8200581cb2f0d8ac92376bc6789e07d0d6b168a889bcdfc2bfad60e11838ce4f",
+        "hash": "0ecb0747eada55366e8cff87ad842787284f4f01a7bf4c0b3fe1327e",
+        "cases": [
+          {
+            "signers": [
+              "k0",
+              "k1"
+            ],
+            "start": null,
+            "end": null,
+            "holds": true,
+            "fewest": 1
+          },
+          {
+            "signers": [
+              "k2"
+            ],
+            "start": null,
+            "end": null,
+            "holds": true,
+            "fewest": 1
+          },
+          {
+            "signers": [
+              "k3"
+            ],
+            "start": null,
+            "end": null,
+            "holds": true,
+            "fewest": 1
+          }
+        ]
+      },
+      {
+        "name": "shared_key",
+        "source": "evalTimelock",
+        "json": {
+          "type": "all",
+          "scripts": [
+            {
+              "type": "any",
+              "scripts": [
+                {
+                  "type": "sig",
+                  "keyHash": "32000809732f4d5b9a53e2eec996e7c79a24963068ffbf3565318e9a"
+                },
+                {
+                  "type": "sig",
+                  "keyHash": "234571f745cd06331beeac0b68204f01eecbb63de7fc9fa5c612170f"
+                }
+              ]
+            },
+            {
+              "type": "any",
+              "scripts": [
+                {
+                  "type": "sig",
+                  "keyHash": "32000809732f4d5b9a53e2eec996e7c79a24963068ffbf3565318e9a"
+                },
+                {
+                  "type": "sig",
+                  "keyHash": "24dc754a68e0dbb7b05810da1fa2350a7fe8b82f9900e65b3cd925cc"
+                }
+              ]
+            }
+          ]
+        },
+        "cbor": "8201828202828200581c32000809732f4d5b9a53e2eec996e7c79a24963068ffbf3565318e9a8200581c234571f745cd06331beeac0b68204f01eecbb63de7fc9fa5c612170f8202828200581c32000809732f4d5b9a53e2eec996e7c79a24963068ffbf3565318e9a8200581c24dc754a68e0dbb7b05810da1fa2350a7fe8b82f9900e65b3cd925cc",
+        "hash": "9e0beea31d801e7899399aee3d794ffcfca3eb28634c78deb6c06c4b",
+        "cases": [
+          {
+            "signers": [
+              "k0"
+            ],
+            "start": null,
+            "end": null,
+            "holds": true,
+            "fewest": 1
+          },
+          {
+            "signers": [
+              "k1"
+            ],
+            "start": null,
+            "end": null,
+            "holds": false,
+            "fewest": 1
+          },
+          {
+            "signers": [
+              "k1",
+              "k2"
+            ],
+            "start": null,
+            "end": null,
+            "holds": true,
+            "fewest": 1
+          }
+        ]
+      },
+      {
+        "name": "pairs_of_three",
+        "source": "evalTimelock",
+        "json": {
+          "type": "atLeast",
+          "required": 2,
+          "scripts": [
+            {
+              "type": "all",
+              "scripts": [
+                {
+                  "type": "sig",
+                  "keyHash": "32000809732f4d5b9a53e2eec996e7c79a24963068ffbf3565318e9a"
+                },
+                {
+                  "type": "sig",
+                  "keyHash": "234571f745cd06331beeac0b68204f01eecbb63de7fc9fa5c612170f"
+                }
+              ]
+            },
+            {
+              "type": "all",
+              "scripts": [
+                {
+                  "type": "sig",
+                  "keyHash": "32000809732f4d5b9a53e2eec996e7c79a24963068ffbf3565318e9a"
+                },
+                {
+                  "type": "sig",
+                  "keyHash": "24dc754a68e0dbb7b05810da1fa2350a7fe8b82f9900e65b3cd925cc"
+                }
+              ]
+            },
+            {
+              "type": "all",
+              "scripts": [
+                {
+                  "type": "sig",
+                  "keyHash": "234571f745cd06331beeac0b68204f01eecbb63de7fc9fa5c612170f"
+                },
+                {
+                  "type": "sig",
+                  "keyHash": "24dc754a68e0dbb7b05810da1fa2350a7fe8b82f9900e65b3cd925cc"
+                }
+              ]
+            }
+          ]
+        },
+        "cbor": "830302838201828200581c32000809732f4d5b9a53e2eec996e7c79a24963068ffbf3565318e9a8200581c234571f745cd06331beeac0b68204f01eecbb63de7fc9fa5c612170f8201828200581c32000809732f4d5b9a53e2eec996e7c79a24963068ffbf3565318e9a8200581c24dc754a68e0dbb7b05810da1fa2350a7fe8b82f9900e65b3cd925cc8201828200581c234571f745cd06331beeac0b68204f01eecbb63de7fc9fa5c612170f8200581c24dc754a68e0dbb7b05810da1fa2350a7fe8b82f9900e65b3cd925cc",
+        "hash": "14ed12ad45a7f93e1df1e5d727a51b003088e38f2ecc93189be68742",
+        "cases": [
+          {
+            "signers": [
+              "k0",
+              "k1"
+            ],
+            "start": null,
+            "end": null,
+            "holds": false,
+            "fewest": 3
+          },
+          {
+            "signers": [
+              "k0",
+              "k1",
+              "k2"
+            ],
+            "start": null,
+            "end": null,
+            "holds": true,
+            "fewest": 3
+          }
+        ]
+      },
+      {
+        "name": "nested_at_least",
+        "source": "evalTimelock",
+        "json": {
+          "type": "atLeast",
+          "required": 2,
+          "scripts": [
+            {
+              "type": "atLeast",
+              "required": 2,
+              "scripts": [
+                {
+                  "type": "sig",
+                  "keyHash": "32000809732f4d5b9a53e2eec996e7c79a24963068ffbf3565318e9a"
+                },
+                {
+                  "type": "sig",
+                  "keyHash": "234571f745cd06331beeac0b68204f01eecbb63de7fc9fa5c612170f"
+                },
+                {
+                  "type": "sig",
+                  "keyHash": "24dc754a68e0dbb7b05810da1fa2350a7fe8b82f9900e65b3cd925cc"
+                }
+              ]
+            },
+            {
+              "type": "atLeast",
+              "required": 1,
+              "scripts": [
+                {
+                  "type": "sig",
+                  "keyHash": "24dc754a68e0dbb7b05810da1fa2350a7fe8b82f9900e65b3cd925cc"
+                },
+                {
+                  "type": "sig",
+                  "keyHash": "b2f0d8ac92376bc6789e07d0d6b168a889bcdfc2bfad60e11838ce4f"
+                }
+              ]
+            },
+            {
+              "type": "all",
+              "scripts": [
+                {
+                  "type": "sig",
+                  "keyHash": "32000809732f4d5b9a53e2eec996e7c79a24963068ffbf3565318e9a"
+                },
+                {
+                  "type": "sig",
+                  "keyHash": "b2f0d8ac92376bc6789e07d0d6b168a889bcdfc2bfad60e11838ce4f"
+                }
+              ]
+            }
+          ]
+        },
+        "cbor": "83030283830302838200581c32000809732f4d5b9a53e2eec996e7c79a24963068ffbf3565318e9a8200581c234571f745cd06331beeac0b68204f01eecbb63de7fc9fa5c612170f8200581c24dc754a68e0dbb7b05810da1fa2350a7fe8b82f9900e65b3cd925cc830301828200581c24dc754a68e0dbb7b05810da1fa2350a7fe8b82f9900e65b3cd925cc8200581cb2f0d8ac92376bc6789e07d0d6b168a889bcdfc2bfad60e11838ce4f8201828200581c32000809732f4d5b9a53e2eec996e7c79a24963068ffbf3565318e9a8200581cb2f0d8ac92376bc6789e07d0d6b168a889bcdfc2bfad60e11838ce4f",
+        "hash": "dfd074f2315c26bb4b7dfa00f228187220b94e96ad8d0470e8271686",
+        "cases": [
+          {
+            "signers": [
+              "k0",
+              "k2"
+            ],
+            "start": null,
+            "end": null,
+            "holds": true,
+            "fewest": 2
+          },
+          {
+            "signers": [
+              "k0",
+              "k1",
+              "k3"
+            ],
+            "start": null,
+            "end": null,
+            "holds": true,
+            "fewest": 2
+          },
+          {
+            "signers": [
+              "k2",
+              "k3"
+            ],
+            "start": null,
+            "end": null,
+            "holds": false,
+            "fewest": 2
+          },
+          {
+            "signers": [
+              "k0",
+              "k3"
+            ],
+            "start": null,
+            "end": null,
+            "holds": true,
+            "fewest": 2
+          }
+        ]
+      },
+      {
+        "name": "at_least_none",
+        "source": "evalTimelock",
+        "json": {
+          "type": "any",
+          "scripts": [
+            {
+              "type": "atLeast",
+              "required": 0,
+              "scripts": [
+                {
+                  "type": "sig",
+                  "keyHash": "32000809732f4d5b9a53e2eec996e7c79a24963068ffbf3565318e9a"
+                }
+              ]
+            },
+            {
+              "type": "sig",
+              "keyHash": "234571f745cd06331beeac0b68204f01eecbb63de7fc9fa5c612170f"
+            }
+          ]
+        },
+        "cbor": "820282830300818200581c32000809732f4d5b9a53e2eec996e7c79a24963068ffbf3565318e9a8200581c234571f745cd06331beeac0b68204f01eecbb63de7fc9fa5c612170f",
+        "hash": "16263cff7b5c9baf5d2f74f618eafeb77bed9aaeeae0ff273d6ec49b",
+        "cases": [
+          {
+            "signers": [],
+            "start": null,
+            "end": null,
+            "holds": true,
+            "fewest": 0
+          }
+        ]
+      },
+      {
+        "name": "any_of_none",
+        "source": "evalTimelock",
+        "json": {
+          "type": "all",
+          "scripts": [
+            {
+              "type": "sig",
+              "keyHash": "32000809732f4d5b9a53e2eec996e7c79a24963068ffbf3565318e9a"
+            },
+            {
+              "type": "any",
+              "scripts": []
+            }
+          ]
+        },
+        "cbor": "8201828200581c32000809732f4d5b9a53e2eec996e7c79a24963068ffbf3565318e9a820280",
+        "hash": "b931694e9d7a1db1b897cc906427f3201253564b99663fa6d61daac6",
+        "cases": [
+          {
+            "signers": [
+              "k0"
+            ],
+            "start": null,
+            "end": null,
+            "holds": false,
+            "fewest": null
+          }
+        ]
+      },
+      {
+        "name": "expired_branch",
+        "source": "evalTimelock",
+        "json": {
+          "type": "any",
+          "scripts": [
+            {
+              "type": "all",
+              "scripts": [
+                {
+                  "type": "sig",
+                  "keyHash": "32000809732f4d5b9a53e2eec996e7c79a24963068ffbf3565318e9a"
+                },
+                {
+                  "type": "before",
+                  "slot": 100
+                }
+              ]
+            },
+            {
+              "type": "sig",
+              "keyHash": "234571f745cd06331beeac0b68204f01eecbb63de7fc9fa5c612170f"
+            }
+          ]
+        },
+        "cbor": "8202828201828200581c32000809732f4d5b9a53e2eec996e7c79a24963068ffbf3565318e9a820518648200581c234571f745cd06331beeac0b68204f01eecbb63de7fc9fa5c612170f",
+        "hash": "9954b2daaa18012dd6b54f187ba23ca7d0d234c5e42689c14f4496d2",
+        "cases": [
+          {
+            "signers": [
+              "k0"
+            ],
+            "start": null,
+            "end": 100,
+            "holds": true,
+            "fewest": 1
+          },
+          {
+            "signers": [
+              "k0"
+            ],
+            "start": null,
+            "end": 101,
+            "holds": false,
+            "fewest": 1
+          },
+          {
+            "signers": [
+              "k0"
+            ],
+            "start": 50,
+            "end": null,
+            "holds": false,
+            "fewest": 1
+          },
+          {
+            "signers": [
+              "k0"
+            ],
+            "start": null,
+            "end": null,
+            "holds": false,
+            "fewest": 1
+          },
+          {
+            "signers": [
+              "k1"
+            ],
+            "start": null,
+            "end": null,
+            "holds": true,
+            "fewest": 1
+          }
+        ]
+      },
+      {
+        "name": "start_lowers_threshold",
+        "source": "evalTimelock",
+        "json": {
+          "type": "atLeast",
+          "required": 2,
+          "scripts": [
+            {
+              "type": "sig",
+              "keyHash": "32000809732f4d5b9a53e2eec996e7c79a24963068ffbf3565318e9a"
+            },
+            {
+              "type": "sig",
+              "keyHash": "234571f745cd06331beeac0b68204f01eecbb63de7fc9fa5c612170f"
+            },
+            {
+              "type": "after",
+              "slot": 50
+            }
+          ]
+        },
+        "cbor": "830302838200581c32000809732f4d5b9a53e2eec996e7c79a24963068ffbf3565318e9a8200581c234571f745cd06331beeac0b68204f01eecbb63de7fc9fa5c612170f82041832",
+        "hash": "441804cfe40d1d62b7cfaead15f49e5f16032550fe1c92cb83925c8d",
+        "cases": [
+          {
+            "signers": [
+              "k0"
+            ],
+            "start": 50,
+            "end": 60,
+            "holds": true,
+            "fewest": 1
+          },
+          {
+            "signers": [
+              "k0"
+            ],
+            "start": 49,
+            "end": 60,
+            "holds": false,
+            "fewest": 2
+          },
+          {
+            "signers": [
+              "k0"
+            ],
+            "start": null,
+            "end": 60,
+            "holds": false,
+            "fewest": 2
+          },
+          {
+            "signers": [
+              "k0"
+            ],
+            "start": 50,
+            "end": null,
+            "holds": true,
+            "fewest": 1
+          },
+          {
+            "signers": [
+              "k0",
+              "k1"
+            ],
+            "start": null,
+            "end": null,
+            "holds": true,
+            "fewest": 2
+          }
+        ]
+      },
+      {
+        "name": "shared_key_across_bounds",
+        "source": "evalTimelock",
+        "json": {
+          "type": "any",
+          "scripts": [
+            {
+              "type": "all",
+              "scripts": [
+                {
+                  "type": "sig",
+                  "keyHash": "32000809732f4d5b9a53e2eec996e7c79a24963068ffbf3565318e9a"
+                },
+                {
+                  "type": "before",
+                  "slot": 100
+                }
+              ]
+            },
+            {
+              "type": "all",
+              "scripts": [
+                {
+                  "type": "sig",
+                  "keyHash": "32000809732f4d5b9a53e2eec996e7c79a24963068ffbf3565318e9a"
+                },
+                {
+                  "type": "sig",
+                  "keyHash": "234571f745cd06331beeac0b68204f01eecbb63de7fc9fa5c612170f"
+                },
+                {
+                  "type": "after",
+                  "slot": 200
+                }
+              ]
+            }
+          ]
+        },
+        "cbor": "8202828201828200581c32000809732f4d5b9a53e2eec996e7c79a24963068ffbf3565318e9a820518648201838200581c32000809732f4d5b9a53e2eec996e7c79a24963068ffbf3565318e9a8200581c234571f745cd06331beeac0b68204f01eecbb63de7fc9fa5c612170f820418c8",
+        "hash": "b71fa4fbf110f031763bb09c1a40d5e29da9066a3e6b96807821da6b",
+        "cases": [
+          {
+            "signers": [
+              "k0"
+            ],
+            "start": 10,
+            "end": 100,
+            "holds": true,
+            "fewest": 1
+          },
+          {
+            "signers": [
+              "k0"
+            ],
+            "start": 10,
+            "end": 300,
+            "holds": false,
+            "fewest": null
+          },
+          {
+            "signers": [
+              "k0",
+              "k1"
+            ],
+            "start": 200,
+            "end": 300,
+            "holds": true,
+            "fewest": 2
+          },
+          {
+            "signers": [
+              "k0",
+              "k1"
+            ],
+            "start": 199,
+            "end": 300,
+            "holds": false,
+            "fewest": null
+          }
+        ]
+      },
+      {
+        "name": "nested_bounds",
+        "source": "evalTimelock",
+        "json": {
+          "type": "atLeast",
+          "required": 2,
+          "scripts": [
+            {
+              "type": "any",
+              "scripts": [
+                {
+                  "type": "sig",
+                  "keyHash": "32000809732f4d5b9a53e2eec996e7c79a24963068ffbf3565318e9a"
+                },
+                {
+                  "type": "all",
+                  "scripts": [
+                    {
+                      "type": "sig",
+                      "keyHash": "234571f745cd06331beeac0b68204f01eecbb63de7fc9fa5c612170f"
+                    },
+                    {
+                      "type": "before",
+                      "slot": 100
+                    }
+                  ]
+                }
+              ]
+            },
+            {
+              "type": "all",
+              "scripts": [
+                {
+                  "type": "sig",
+                  "keyHash": "32000809732f4d5b9a53e2eec996e7c79a24963068ffbf3565318e9a"
+                },
+                {
+                  "type": "after",
+                  "slot": 50
+                }
+              ]
+            },
+            {
+              "type": "atLeast",
+              "required": 1,
+              "scripts": [
+                {
+                  "type": "sig",
+                  "keyHash": "234571f745cd06331beeac0b68204f01eecbb63de7fc9fa5c612170f"
+                },
+                {
+                  "type": "sig",
+                  "keyHash": "24dc754a68e0dbb7b05810da1fa2350a7fe8b82f9900e65b3cd925cc"
+                }
+              ]
+            }
+          ]
+        },
+        "cbor": "830302838202828200581c32000809732f4d5b9a53e2eec996e7c79a24963068ffbf3565318e9a8201828200581c234571f745cd06331beeac0b68204f01eecbb63de7fc9fa5c612170f820518648201828200581c32000809732f4d5b9a53e2eec996e7c79a24963068ffbf3565318e9a82041832830301828200581c234571f745cd06331beeac0b68204f01eecbb63de7fc9fa5c612170f8200581c24dc754a68e0dbb7b05810da1fa2350a7fe8b82f9900e65b3cd925cc",
+        "hash": "8bcc8266bdfbafa2b1619023e3656213ff48bba61230ea1911af0da4",
+        "cases": [
+          {
+            "signers": [
+              "k0"
+            ],
+            "start": 50,
+            "end": 100,
+            "holds": true,
+            "fewest": 1
+          },
+          {
+            "signers": [
+              "k1"
+            ],
+            "start": 50,
+            "end": 100,
+            "holds": true,
+            "fewest": 1
+          },
+          {
+            "signers": [
+              "k0",
+              "k2"
+            ],
+            "start": null,
+            "end": 100,
+            "holds": true,
+            "fewest": 1
+          },
+          {
+            "signers": [
+              "k1"
+            ],
+            "start": 10,
+            "end": 90,
+            "holds": true,
+            "fewest": 1
+          },
+          {
+            "signers": [
+              "k0"
+            ],
+            "start": 60,
+            "end": null,
+            "holds": true,
+            "fewest": 1
+          }
+        ]
+      },
+      {
+        "name": "contradiction",
+        "source": "evalTimelock",
+        "json": {
+          "type": "all",
+          "scripts": [
+            {
+              "type": "sig",
+              "keyHash": "32000809732f4d5b9a53e2eec996e7c79a24963068ffbf3565318e9a"
+            },
+            {
+              "type": "after",
+              "slot": 100
+            },
+            {
+              "type": "before",
+              "slot": 50
+            }
+          ]
+        },
+        "cbor": "8201838200581c32000809732f4d5b9a53e2eec996e7c79a24963068ffbf3565318e9a8204186482051832",
+        "hash": "5fcaf508d6826b5b9919aec0b86eba520f68abe0e7bab148ab211c57",
+        "cases": [
+          {
+            "signers": [
+              "k0"
+            ],
+            "start": 100,
+            "end": 50,
+            "holds": true,
+            "fewest": 1
+          },
+          {
+            "signers": [
+              "k0"
+            ],
+            "start": null,
+            "end": null,
+            "holds": false,
+            "fewest": null
+          }
+        ]
+      }
+    ]
+  },
+  "addresses": [
+    {
+      "chain": "cardano",
+      "kind": "base_key_key",
+      "header": 0,
+      "network_id": 1,
+      "text": "addr1qyeqqzqfwvh56ku6203wajvkulre5fykxp50l0e4v5ccax3rg4clw3wdqce3hm4vpd5zqncpam9mv008lj06t3sjzu8sjedh95",
+      "bytes": "0132000809732f4d5b9a53e2eec996e7c79a24963068ffbf3565318e9a234571f745cd06331beeac0b68204f01eecbb63de7fc9fa5c612170f"
+    },
+    {
+      "chain": "cardano",
+      "kind": "base_script_key",
+      "header": 1,
+      "network_id": 1,
+      "text": "addr1zy8fprlgdzctwmplttwulf5utpzzn2u6l3etucp2sx7j4gerg4clw3wdqce3hm4vpd5zqncpam9mv008lj06t3sjzu8ss5hf8y",
+      "bytes": "110e908fe868b0b76c3f5addcfa69c584429ab9afc72be602a81bd2aa3234571f745cd06331beeac0b68204f01eecbb63de7fc9fa5c612170f"
+    },
+    {
+      "chain": "cardano",
+      "kind": "base_key_script",
+      "header": 2,
+      "network_id": 1,
+      "text": "addr1yyeqqzqfwvh56ku6203wajvkulre5fykxp50l0e4v5ccax5y9e94aunqjhdh68dywnw7ce3dwdjkf4c73naw3747shhsmjte04",
+      "bytes": "2132000809732f4d5b9a53e2eec996e7c79a24963068ffbf3565318e9a842e4b5ef26095db7d1da474ddec662d736564d71e8cfae8fabe85ef"
+    },
+    {
+      "chain": "cardano",
+      "kind": "base_script_script",
+      "header": 3,
+      "network_id": 1,
+      "text": "addr1xy8fprlgdzctwmplttwulf5utpzzn2u6l3etucp2sx7j4guy9e94aunqjhdh68dywnw7ce3dwdjkf4c73naw3747shhsel38d9",
+      "bytes": "310e908fe868b0b76c3f5addcfa69c584429ab9afc72be602a81bd2aa3842e4b5ef26095db7d1da474ddec662d736564d71e8cfae8fabe85ef"
+    },
+    {
+      "chain": "cardano",
+      "kind": "pointer_key",
+      "header": 4,
+      "network_id": 1,
+      "text": "addr1gyeqqzqfwvh56ku6203wajvkulre5fykxp50l0e4v5ccax5pnz75xxcr5n4642",
+      "bytes": "4132000809732f4d5b9a53e2eec996e7c79a24963068ffbf3565318e9a8198bd431b03"
+    },
+    {
+      "chain": "cardano",
+      "kind": "pointer_script",
+      "header": 5,
+      "network_id": 1,
+      "text": "addr12y8fprlgdzctwmplttwulf5utpzzn2u6l3etucp2sx7j4gupnz75xxcrphv07c",
+      "bytes": "510e908fe868b0b76c3f5addcfa69c584429ab9afc72be602a81bd2aa38198bd431b03"
+    },
+    {
+      "chain": "cardano",
+      "kind": "enterprise_key",
+      "header": 6,
+      "network_id": 1,
+      "text": "addr1vyeqqzqfwvh56ku6203wajvkulre5fykxp50l0e4v5ccaxsxqsknz",
+      "bytes": "6132000809732f4d5b9a53e2eec996e7c79a24963068ffbf3565318e9a"
+    },
+    {
+      "chain": "cardano",
+      "kind": "enterprise_script",
+      "header": 7,
+      "network_id": 1,
+      "text": "addr1wy8fprlgdzctwmplttwulf5utpzzn2u6l3etucp2sx7j4gca4f2d4",
+      "bytes": "710e908fe868b0b76c3f5addcfa69c584429ab9afc72be602a81bd2aa3"
+    },
+    {
+      "chain": "cardano",
+      "kind": "reward_key",
+      "header": 14,
+      "network_id": 1,
+      "text": "stake1uyeqqzqfwvh56ku6203wajvkulre5fykxp50l0e4v5ccaxs62ss0s",
+      "bytes": "e132000809732f4d5b9a53e2eec996e7c79a24963068ffbf3565318e9a"
+    },
+    {
+      "chain": "cardano",
+      "kind": "reward_script",
+      "header": 15,
+      "network_id": 1,
+      "text": "stake17y8fprlgdzctwmplttwulf5utpzzn2u6l3etucp2sx7j4gcplfv38",
+      "bytes": "f10e908fe868b0b76c3f5addcfa69c584429ab9afc72be602a81bd2aa3"
+    },
+    {
+      "chain": "cardano",
+      "kind": "byron",
+      "header": 8,
+      "network_id": 1,
+      "protocol_magic": 764824073,
+      "text": "Ae2tdPwUPEZKcVUy5JAhPjdXa6PuWMnHDgjWdK4ZyGK33L8YWjBv2saUwaa",
+      "bytes": "82d818582183581ce48f4355e84102190e65fe93f3e202ad569ec839572cc3f65ae20d81a0001a515af47b"
+    },
+    {
+      "chain": "cardano-preprod",
+      "kind": "base_key_key",
+      "header": 0,
+      "network_id": 0,
+      "text": "addr_test1qqeqqzqfwvh56ku6203wajvkulre5fykxp50l0e4v5ccax3rg4clw3wdqce3hm4vpd5zqncpam9mv008lj06t3sjzu8s30shft",
+      "bytes": "0032000809732f4d5b9a53e2eec996e7c79a24963068ffbf3565318e9a234571f745cd06331beeac0b68204f01eecbb63de7fc9fa5c612170f"
+    },
+    {
+      "chain": "cardano-preprod",
+      "kind": "base_script_key",
+      "header": 1,
+      "network_id": 0,
+      "text": "addr_test1zq8fprlgdzctwmplttwulf5utpzzn2u6l3etucp2sx7j4gerg4clw3wdqce3hm4vpd5zqncpam9mv008lj06t3sjzu8snz2ftm",
+      "bytes": "100e908fe868b0b76c3f5addcfa69c584429ab9afc72be602a81bd2aa3234571f745cd06331beeac0b68204f01eecbb63de7fc9fa5c612170f"
+    },
+    {
+      "chain": "cardano-preprod",
+      "kind": "base_key_script",
+      "header": 2,
+      "network_id": 0,
+      "text": "addr_test1yqeqqzqfwvh56ku6203wajvkulre5fykxp50l0e4v5ccax5y9e94aunqjhdh68dywnw7ce3dwdjkf4c73naw3747shhscyker2",
+      "bytes": "2032000809732f4d5b9a53e2eec996e7c79a24963068ffbf3565318e9a842e4b5ef26095db7d1da474ddec662d736564d71e8cfae8fabe85ef"
+    },
+    {
+      "chain": "cardano-preprod",
+      "kind": "base_script_script",
+      "header": 3,
+      "network_id": 0,
+      "text": "addr_test1xq8fprlgdzctwmplttwulf5utpzzn2u6l3etucp2sx7j4guy9e94aunqjhdh68dywnw7ce3dwdjkf4c73naw3747shhs6fv8p6",
+      "bytes": "300e908fe868b0b76c3f5addcfa69c584429ab9afc72be602a81bd2aa3842e4b5ef26095db7d1da474ddec662d736564d71e8cfae8fabe85ef"
+    },
+    {
+      "chain": "cardano-preprod",
+      "kind": "pointer_key",
+      "header": 4,
+      "network_id": 0,
+      "text": "addr_test1gqeqqzqfwvh56ku6203wajvkulre5fykxp50l0e4v5ccax5pnz75xxcrmagnec",
+      "bytes": "4032000809732f4d5b9a53e2eec996e7c79a24963068ffbf3565318e9a8198bd431b03"
+    },
+    {
+      "chain": "cardano-preprod",
+      "kind": "pointer_script",
+      "header": 5,
+      "network_id": 0,
+      "text": "addr_test12q8fprlgdzctwmplttwulf5utpzzn2u6l3etucp2sx7j4gupnz75xxcrwe3xj2",
+      "bytes": "500e908fe868b0b76c3f5addcfa69c584429ab9afc72be602a81bd2aa38198bd431b03"
+    },
+    {
+      "chain": "cardano-preprod",
+      "kind": "enterprise_key",
+      "header": 6,
+      "network_id": 0,
+      "text": "addr_test1vqeqqzqfwvh56ku6203wajvkulre5fykxp50l0e4v5ccaxsagy2u8",
+      "bytes": "6032000809732f4d5b9a53e2eec996e7c79a24963068ffbf3565318e9a"
+    },
+    {
+      "chain": "cardano-preprod",
+      "kind": "enterprise_script",
+      "header": 7,
+      "network_id": 0,
+      "text": "addr_test1wq8fprlgdzctwmplttwulf5utpzzn2u6l3etucp2sx7j4gcxaakzs",
+      "bytes": "700e908fe868b0b76c3f5addcfa69c584429ab9afc72be602a81bd2aa3"
+    },
+    {
+      "chain": "cardano-preprod",
+      "kind": "reward_key",
+      "header": 14,
+      "network_id": 0,
+      "text": "stake_test1uqeqqzqfwvh56ku6203wajvkulre5fykxp50l0e4v5ccaxsaq6jtd",
+      "bytes": "e032000809732f4d5b9a53e2eec996e7c79a24963068ffbf3565318e9a"
+    },
+    {
+      "chain": "cardano-preprod",
+      "kind": "reward_script",
+      "header": 15,
+      "network_id": 0,
+      "text": "stake_test17q8fprlgdzctwmplttwulf5utpzzn2u6l3etucp2sx7j4gcx4rw46",
+      "bytes": "f00e908fe868b0b76c3f5addcfa69c584429ab9afc72be602a81bd2aa3"
+    },
+    {
+      "chain": "cardano-preprod",
+      "kind": "byron",
+      "header": 8,
+      "network_id": 0,
+      "protocol_magic": 1,
+      "text": "FHnt4NL7yPYBmmHUX5URkTbcvce1idt6BLb34NncTNqz6yMVfKgQ3YYTbCspFQE",
+      "bytes": "82d818582483581cc68775b3a9b73b04521b1112716dbe7923499a250d4d789edfc263dda1024101001a89588013"
+    }
+  ],
+  "asset_spend": {
+    "script": "s1",
+    "inputs": [
+      {
+        "tx_hash": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+        "tx_index": 2,
+        "lovelace": "10000000",
+        "assets": [
+          {
+            "policy": "abababababababababababababababababababababababababababab",
+            "name": "746f6b656e",
+            "quantity": "5"
+          },
+          {
+            "policy": "abababababababababababababababababababababababababababab",
+            "name": "",
+            "quantity": "7"
+          },
+          {
+            "policy": "abababababababababababababababababababababababababababab",
+            "name": "61",
+            "quantity": "1000000"
+          },
+          {
+            "policy": "0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c",
+            "name": "6e667431",
+            "quantity": "1"
+          }
+        ]
+      }
+    ],
+    "outputs": [
+      {
+        "address": "addr1qx2fxv2umyhttkxyxp8x0dlpdt3k6cwng5pxj3jhsydzer3n0d3vllmyqwsx5wktcd8cc3sq835lu7drv2xwl2wywfgse35a3x",
+        "lovelace": "2000000",
+        "assets": []
+      },
+      {
+        "address": "addr1wy8fprlgdzctwmplttwulf5utpzzn2u6l3etucp2sx7j4gca4f2d4",
+        "lovelace": "7800000",
+        "assets": [
+          {
+            "policy": "abababababababababababababababababababababababababababab",
+            "name": "746f6b656e",
+            "quantity": "5"
+          },
+          {
+            "policy": "abababababababababababababababababababababababababababab",
+            "name": "",
+            "quantity": "7"
+          },
+          {
+            "policy": "abababababababababababababababababababababababababababab",
+            "name": "61",
+            "quantity": "1000000"
+          },
+          {
+            "policy": "0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c",
+            "name": "6e667431",
+            "quantity": "1"
+          }
+        ]
+      }
+    ],
+    "fee": "200000",
+    "ttl": 50000000,
+    "coins_per_utxo_byte": "4310",
+    "change_minimum_ada": "1219730",
+    "body": "a400d9010281825820cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc020182825839019493315cd92eb5d8c4304e67b7e16ae36d61d34502694657811a2c8e337b62cfff6403a06a3acbc34f8c46003c69fe79a3628cefa9c472511a001e848082581d710e908fe868b0b76c3f5addcfa69c584429ab9afc72be602a81bd2aa3821a007704c0a2581c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0ca1446e66743101581cababababababababababababababababababababababababababababa3400741611a000f424045746f6b656e05021a00030d40031a02faf080",
+    "hash": "d07e963f863de76d2ad5f643b724b18e324096f98497cde11ac5c9e1fd6dc742",
+    "signers": [
+      "k0",
+      "k2"
+    ],
+    "witness_set": "a200d9010282825820b06934aae5f7b50aa50a77df8fbc9e4260de18bfa993c4a990679cbda9e27e6e58405baf3717d1635c6676135a24688d311b65e0ec8b2c40e0ccde1bb39dc7a015ab79e364c49d78cac15c7708f79f0148ba9c96f9f85c6b3285eb979dd98b463709825820a38d593479a517caae1b7eb2b0886bca90bc55445d92c5eb77d907054bd7814f584045b5761421e53a2f4c0ca5d536f46e34171d89f583ad59c127810446ac190587743759b2fd7e759818f7b8b60af130b21a2fca522a74620d25bf3c7a2eb4340001d9010281830302838200581c32000809732f4d5b9a53e2eec996e7c79a24963068ffbf3565318e9a8200581c234571f745cd06331beeac0b68204f01eecbb63de7fc9fa5c612170f8200581c24dc754a68e0dbb7b05810da1fa2350a7fe8b82f9900e65b3cd925cc",
+    "transaction": "84a400d9010281825820cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc020182825839019493315cd92eb5d8c4304e67b7e16ae36d61d34502694657811a2c8e337b62cfff6403a06a3acbc34f8c46003c69fe79a3628cefa9c472511a001e848082581d710e908fe868b0b76c3f5addcfa69c584429ab9afc72be602a81bd2aa3821a007704c0a2581c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0ca1446e66743101581cababababababababababababababababababababababababababababa3400741611a000f424045746f6b656e05021a00030d40031a02faf080a200d9010282825820b06934aae5f7b50aa50a77df8fbc9e4260de18bfa993c4a990679cbda9e27e6e58405baf3717d1635c6676135a24688d311b65e0ec8b2c40e0ccde1bb39dc7a015ab79e364c49d78cac15c7708f79f0148ba9c96f9f85c6b3285eb979dd98b463709825820a38d593479a517caae1b7eb2b0886bca90bc55445d92c5eb77d907054bd7814f584045b5761421e53a2f4c0ca5d536f46e34171d89f583ad59c127810446ac190587743759b2fd7e759818f7b8b60af130b21a2fca522a74620d25bf3c7a2eb4340001d9010281830302838200581c32000809732f4d5b9a53e2eec996e7c79a24963068ffbf3565318e9a8200581c234571f745cd06331beeac0b68204f01eecbb63de7fc9fa5c612170f8200581c24dc754a68e0dbb7b05810da1fa2350a7fe8b82f9900e65b3cd925ccf5f6"
+  }
 }

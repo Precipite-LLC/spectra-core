@@ -93,7 +93,10 @@ mod tests {
         Mock::given(any())
             .respond_with(move |request: &Request| {
                 let body = serde_json::from_slice(&request.body).unwrap_or(Value::Null);
-                ResponseTemplate::new(200).set_body_json(answer(request.url.path(), &body))
+                ResponseTemplate::new(200).set_body_json(crate::api::koios::listed(
+                    &request.url,
+                    answer(request.url.path(), &body),
+                ))
             })
             .mount(&server)
             .await;

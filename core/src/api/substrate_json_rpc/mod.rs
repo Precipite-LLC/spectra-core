@@ -328,6 +328,55 @@ impl SubstrateClient {
         Ok(self.finalized_head().await?.1)
     }
 
+    /// The nonce `account` holds after finalized block `number` on `chain`'s
+    /// network: how many transactions it has sent by then. `None` where the
+    /// block holds no record of the account. An error where this node has
+    /// not finalized `number`, whose hash it could still replace.
+    pub async fn finalized_nonce_at(
+        &self,
+        chain: Chain,
+        account: &[u8; 32],
+        number: u64,
+    ) -> Result<Option<u32>, ApiError> {
+        self.verify_substrate_genesis(chain).await?;
+        if self.finalized_head().await?.1 < number {
+            return Err(ApiError::rejected(
+                "Substrate node has not finalized the block asked about",
+            ));
+        }
+        let hash = decode_hash(&self.rpc_call("chain_getBlockHash", json!([number])).await?)?;
+        if self.header_number(&hash).await? != number {
+            return Err(ApiError::decode(
+                "Finalized block number does not match request",
+            ));
+        }
+        match self
+            .rpc_call(
+                "state_getStorage",
+                json!([system_account_key(account), hash]),
+            )
+            .await?
+        {
+            Value::Null => Ok(None),
+            Value::String(record) => {
+                let bytes = decode_hex(&record)?;
+                decode_account_info(
+                    &bytes,
+                    chain
+                        .substrate_balance_bytes()
+                        .or_decode("Unsupported Substrate balance layout")?,
+                )?;
+                Ok(Some(u32::from_le_bytes(
+                    bytes
+                        .get(..4)
+                        .and_then(|nonce| nonce.try_into().ok())
+                        .or_decode("Invalid System.Account storage")?,
+                )))
+            }
+            _ => Err(ApiError::Decode("Invalid System.Account storage".into())),
+        }
+    }
+
     /// Scan a bounded contiguous range of finalized blocks. The returned
     /// cursor is safe to persist; an error never skips unverified blocks.
     pub async fn finalized_outcome(

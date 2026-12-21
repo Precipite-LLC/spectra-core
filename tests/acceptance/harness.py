@@ -380,6 +380,17 @@ class Handler(http.server.BaseHTTPRequestHandler):
             return None
         return urllib.parse.parse_qs(raw.decode(), strict_parsing=True)['tx'][0]
 
+    def koios_list(self, rows):
+        """Answer a Koios list as PostgREST pages it: in the order its query
+        asks, by `tx_hash` and `tx_index` or by `address`, with nothing after
+        the first page, which every list here fits in."""
+        query = urllib.parse.parse_qs(urllib.parse.urlsplit(self.path).query)
+        if 'or' in query or 'address' in query:
+            return self.reply([])
+        if query.get('order', [''])[0].startswith('address'):
+            return self.reply(sorted(rows, key=lambda row: row['address']))
+        self.reply(sorted(rows, key=lambda row: (row['tx_hash'], row['tx_index'])))
+
     def reply(self, payload, code=200):
         self.reply_bytes(json.dumps(payload).encode(), code, 'application/json')
 

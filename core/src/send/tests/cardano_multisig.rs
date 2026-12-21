@@ -1,6 +1,8 @@
 //! Cardano native-script spends against the Cardano Serialization
 //! Library's (`cardano-multisig.json`, from
-//! tests/vectors/generate-cardano-multisig-vectors.cjs).
+//! tests/vectors/generate-cardano-multisig-vectors.cjs): scripts, spends,
+//! every address type an output may name, and a spend returning native
+//! assets in change.
 
 use super::*;
 use crate::registry::Chain;
@@ -158,15 +160,17 @@ fn spends_sign_and_assemble_as_csl_does() {
             );
             let raw = prepared.encode_signed(&witnesses).unwrap();
             assert_eq!(hex::encode(&raw), signed["transaction"].as_str().unwrap());
-            let decoded = decode(&raw, &script).unwrap();
+            let decoded = decode(&raw, &script, Chain::Cardano).unwrap();
             assert_eq!(decoded.witnesses, witnesses);
             assert_eq!(
-                decoded.prepared(&script, &prepared.inputs, &raw).unwrap(),
+                decoded
+                    .prepared(&script, Chain::Cardano, &prepared.inputs, &raw)
+                    .unwrap(),
                 prepared
             );
             let keys = signed_keys(&prepared, &script, &witnesses).unwrap();
             assert_eq!(
-                script.satisfied(&keys, None, prepared.ttl),
+                script.satisfied(&keys, None, Some(prepared.ttl)),
                 witnesses.len() >= 2,
                 "{:?}",
                 signed["signers"]
@@ -184,9 +188,9 @@ fn foreign_spends_and_witnesses_are_refused() {
     let vector = &fixture["transactions"][0];
     let s1 = script(&fixture, "s1");
     let raw = hex::decode(vector["signed"][0]["transaction"].as_str().unwrap()).unwrap();
-    assert!(decode(&raw, &script(&fixture, "s3")).is_err());
-    let decoded = decode(&raw, &s1).unwrap();
-    assert!(decoded.prepared(&s1, &[], &raw).is_err());
+    assert!(decode(&raw, &script(&fixture, "s3"), Chain::Cardano).is_err());
+    let decoded = decode(&raw, &s1, Chain::Cardano).unwrap();
+    assert!(decoded.prepared(&s1, Chain::Cardano, &[], &raw).is_err());
     let held = vec![CardanoInput {
         address: s1.address(Chain::CardanoPreprod).unwrap(),
         path: None,
@@ -195,7 +199,7 @@ fn foreign_spends_and_witnesses_are_refused() {
         lovelace: 10_000_000,
         assets: Vec::new(),
     }];
-    let prepared = decoded.prepared(&s1, &held, &raw).unwrap();
+    let prepared = decoded.prepared(&s1, Chain::Cardano, &held, &raw).unwrap();
     let mut other = prepared.clone();
     other.fee += 1;
     assert!(signed_keys(&other, &s1, &decoded.witnesses).is_err());
@@ -203,62 +207,175 @@ fn foreign_spends_and_witnesses_are_refused() {
     assert!(signed_keys(&prepared, &s1, &twice).is_err());
     let mut tampered = raw.clone();
     *tampered.last_mut().unwrap() = 0xf5;
-    assert!(decode(&tampered, &s1).is_err());
+    assert!(decode(&tampered, &s1, Chain::Cardano).is_err());
     let s2 = script(&fixture, "s2");
     let both = s2.key_hashes();
-    assert!(s2.satisfied(&both, None, 90_000_000));
-    assert!(!s2.satisfied(&both, None, 90_000_001));
+    assert!(s2.satisfied(&both, None, Some(90_000_000)));
+    assert!(!s2.satisfied(&both, None, Some(90_000_001)));
 }
 
-/// Refused, each as moving native assets: an output carrying a token, an
-/// input holding one though the outputs carry none, a mint and a burn; and
-/// a stored transaction that holds one.
+fn amounts(assets: &serde_json::Value) -> Vec<CardanoAssetAmount> {
+    let mut amounts: Vec<CardanoAssetAmount> = assets
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|asset| CardanoAssetAmount {
+            asset: CardanoAssetId {
+                policy: hex::decode(asset["policy"].as_str().unwrap())
+                    .unwrap()
+                    .try_into()
+                    .unwrap(),
+                name: hex::decode(asset["name"].as_str().unwrap()).unwrap(),
+            }
+            .identifier(),
+            quantity: number(&asset["quantity"]),
+        })
+        .collect();
+    amounts.sort_by(|a, b| a.asset.cmp(&b.asset));
+    amounts
+}
+
+/// CSL's spend of an input holding native assets, with its signed
+/// transaction, and what it holds.
+fn asset_spend(fixture: &serde_json::Value) -> (PreparedCardanoTransaction, Vec<u8>) {
+    let vector = &fixture["asset_spend"];
+    let s1 = script(fixture, "s1");
+    let prepared = PreparedCardanoTransaction {
+        inputs: vector["inputs"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|input| CardanoInput {
+                address: s1.address(Chain::Cardano).unwrap(),
+                path: None,
+                tx_hash: input["tx_hash"].as_str().unwrap().into(),
+                tx_index: input["tx_index"].as_u64().unwrap() as u32,
+                lovelace: number(&input["lovelace"]),
+                assets: amounts(&input["assets"]),
+            })
+            .collect(),
+        outputs: vector["outputs"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|output| CardanoOutput {
+                address: output["address"].as_str().unwrap().into(),
+                lovelace: number(&output["lovelace"]),
+                assets: amounts(&output["assets"]),
+            })
+            .collect(),
+        fee: number(&vector["fee"]),
+        ttl: number(&vector["ttl"]),
+        script: Some(spend(&s1, None)),
+        message: Vec::new(),
+        staking: None,
+    };
+    let raw = hex::decode(vector["transaction"].as_str().unwrap()).unwrap();
+    (prepared, raw)
+}
+
+/// CSL's spend of an input holding native assets of two policies is
+/// written, signed and read back here byte for byte, its change returning
+/// every asset to the script with at least the minimum ADA CSL finds for
+/// it.
 #[test]
-fn a_spend_that_moves_native_assets_is_refused() {
+fn a_spend_returns_every_native_asset_to_the_script() {
+    let fixture = fixture();
+    let vector = &fixture["asset_spend"];
+    let s1 = script(&fixture, "s1");
+    let (prepared, raw) = asset_spend(&fixture);
+    assert_eq!(hex::encode(prepared.body().unwrap()), vector["body"]);
+    assert_eq!(
+        hex::encode(prepared.transaction_hash().unwrap()),
+        vector["hash"]
+    );
+    let hash = prepared.transaction_hash().unwrap();
+    let witnesses: Vec<Witness> = [0, 2]
+        .iter()
+        .map(|index| {
+            let (private, public, _) = crate::derivation::cardano::cosigner_keys(
+                fixture["cosigners"][*index]["phrase"].as_str().unwrap(),
+                "",
+                1,
+            )
+            .unwrap()
+            .remove(0);
+            (
+                public,
+                crate::derivation::ed25519_extended::sign(&private, &public, &hash).unwrap(),
+            )
+        })
+        .collect();
+    assert_eq!(
+        hex::encode(prepared.witness_set(&witnesses).unwrap()),
+        vector["witness_set"]
+    );
+    assert_eq!(prepared.encode_signed(&witnesses).unwrap(), raw);
+    let decoded = decode(&raw, &s1, Chain::Cardano).unwrap();
+    assert_eq!(
+        decoded
+            .prepared(&s1, Chain::Cardano, &prepared.inputs, &raw)
+            .unwrap(),
+        prepared
+    );
+    returns_assets(&prepared, &s1.address(Chain::Cardano).unwrap()).unwrap();
+    let change = &prepared.outputs[1];
+    let params = crate::api::koios::CardanoProtocolParams {
+        fee_per_byte: 44,
+        fee_fixed: 155_381,
+        coins_per_utxo_byte: number(&vector["coins_per_utxo_byte"]),
+        max_tx_size: 16_384,
+        max_value_size: 5_000,
+    };
+    assert_eq!(
+        crate::send::cardano::minimum_ada(&change.address, &change.assets, &params).unwrap(),
+        number(&vector["change_minimum_ada"])
+    );
+}
+
+/// Refused, as paying out native assets: CSL's asset spend with its assets
+/// paid to the recipient; as not returning every input's value, the spend
+/// with one asset left out of the change, which the fee cannot carry.
+#[test]
+fn a_spend_that_pays_out_or_drops_a_native_asset_is_refused() {
     let fixture = fixture();
     let s1 = script(&fixture, "s1");
-    let raw = hex::decode(
-        fixture["transactions"][0]["signed"][0]["transaction"]
-            .as_str()
-            .unwrap(),
-    )
-    .unwrap();
-    let token = crate::send::cardano::CardanoAssetAmount {
-        asset: format!("{}.746f6b656e", "ab".repeat(28)),
-        quantity: 5,
+    let own = s1.address(Chain::Cardano).unwrap();
+    let (prepared, _) = asset_spend(&fixture);
+    let read = |prepared: &PreparedCardanoTransaction| {
+        let raw = prepared.encode_signed(&[]).unwrap();
+        decode(&raw, &s1, Chain::Cardano)
+            .and_then(|decoded| decoded.prepared(&s1, Chain::Cardano, &prepared.inputs, &raw))
+            .map_err(|error| error.to_string())
     };
-    let held = |assets: Vec<_>| {
-        vec![CardanoInput {
-            address: s1.address(Chain::Cardano).unwrap(),
-            path: None,
-            tx_hash: "aa".repeat(32),
-            tx_index: 0,
-            lovelace: 10_000_000,
-            assets,
-        }]
-    };
-    let refused = |error: SendError| {
-        let error = error.to_string();
-        assert!(error.contains("moves native assets"), "{error}");
-    };
-    let plain = decode(&raw, &s1)
-        .unwrap()
-        .prepared(&s1, &held(Vec::new()), &raw)
-        .unwrap();
-    // CSL's spend, its change carrying the token its input holds.
-    let mut carrying = plain.clone();
-    carrying.inputs = held(vec![token.clone()]);
-    carrying.outputs[1].assets = vec![token.clone()];
-    refused(decode(&carrying.encode_signed(&[]).unwrap(), &s1).unwrap_err());
-    refused(ada_alone(&carrying).unwrap_err());
-    // CSL's spend as written, its input holding the token.
-    refused(
-        decode(&raw, &s1)
-            .unwrap()
-            .prepared(&s1, &held(vec![token]), &raw)
-            .unwrap_err(),
-    );
-    // CSL's spend with a mint, then a burn, of five of the token.
+    let mut paid = prepared.clone();
+    paid.outputs[0].assets = std::mem::take(&mut paid.outputs[1].assets);
+    for error in [
+        read(&paid).unwrap_err(),
+        returns_assets(&paid, &own).unwrap_err().to_string(),
+    ] {
+        assert!(error.contains("pays out native assets"), "{error}");
+    }
+    let mut dropped = prepared.clone();
+    dropped.outputs[1].assets.pop();
+    for error in [
+        read(&dropped).unwrap_err(),
+        returns_assets(&dropped, &own).unwrap_err().to_string(),
+    ] {
+        assert!(
+            error.contains("does not return every input's value"),
+            "{error}"
+        );
+    }
+}
+
+/// CSL's asset spend with a mint or a burn beside is refused as minting or
+/// burning native assets.
+#[test]
+fn a_spend_that_mints_or_burns_is_refused() {
+    let fixture = fixture();
+    let s1 = script(&fixture, "s1");
+    let (_, raw) = asset_spend(&fixture);
     for quantity in [5i64, -5] {
         let mut value: Value = ciborium::de::from_reader(raw.as_slice()).unwrap();
         let Value::Array(parts) = &mut value else {
@@ -279,8 +396,131 @@ fn a_spend_that_moves_native_assets_is_refused() {
         ));
         let mut minting = Vec::new();
         ciborium::ser::into_writer(&value, &mut minting).unwrap();
-        refused(decode(&minting, &s1).unwrap_err());
+        let error = decode(&minting, &s1, Chain::Cardano)
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("mints, burns or pays out"), "{error}");
     }
+}
+
+/// CSL's spend with its payment's address replaced by `address`.
+fn paying(raw: &[u8], address: Vec<u8>) -> Vec<u8> {
+    let mut value: Value = ciborium::de::from_reader(raw).unwrap();
+    let Value::Array(parts) = &mut value else {
+        panic!("{value:?}")
+    };
+    let Value::Map(body) = &mut parts[0] else {
+        panic!("{parts:?}")
+    };
+    let (_, Value::Array(outputs)) = body
+        .iter_mut()
+        .find(|(key, _)| *key == Value::Integer(1.into()))
+        .unwrap()
+    else {
+        panic!("no outputs")
+    };
+    let Value::Array(payment) = &mut outputs[0] else {
+        panic!("{outputs:?}")
+    };
+    payment[0] = Value::Bytes(address);
+    let mut raw = Vec::new();
+    ciborium::ser::into_writer(&value, &mut raw).unwrap();
+    raw
+}
+
+/// Each output address CSL writes is read by its header: a Shelley payment
+/// address (types 0 to 7) of the account's network as CSL's bech32; of the
+/// other network as another network's; a Byron address as one, on either
+/// network; a reward address, a header with bits CIP-19 leaves unused and a
+/// payment address cut short as unread. A stored output is held to the same.
+#[test]
+fn output_addresses_are_read_by_type_and_network() {
+    let fixture = fixture();
+    let s1 = script(&fixture, "s1");
+    let raw = hex::decode(
+        fixture["transactions"][0]["signed"][0]["transaction"]
+            .as_str()
+            .unwrap(),
+    )
+    .unwrap();
+    let byron =
+        "The transaction pays a Byron address; a multisig session pays Shelley addresses alone.";
+    let other = "This transaction is for another network.";
+    let unread = "The transaction is not a script spend as Spectra writes one.";
+    for vector in fixture["addresses"].as_array().unwrap() {
+        let bytes = hex::decode(vector["bytes"].as_str().unwrap()).unwrap();
+        let (kind, header) = (
+            vector["kind"].as_str().unwrap(),
+            vector["header"].as_u64().unwrap(),
+        );
+        for (chain, id) in [
+            (Chain::Cardano, "cardano"),
+            (Chain::CardanoPreprod, "cardano-preprod"),
+        ] {
+            let context = format!("{kind} of {} on {id}", vector["chain"]);
+            let read = address(&bytes, chain).map_err(|error| error.to_string());
+            let read = read.as_ref().map(String::as_str).map_err(String::as_str);
+            match (header, vector["chain"] == id) {
+                (0..=7, true) => {
+                    assert_eq!(read, Ok(vector["text"].as_str().unwrap()), "{context}");
+                    // CSL's spend returns its change on mainnet.
+                    if chain == Chain::Cardano {
+                        let decoded = decode(&paying(&raw, bytes.clone()), &s1, chain).unwrap();
+                        assert_eq!(decoded.outputs[0].address, vector["text"], "{context}");
+                    }
+                }
+                (0..=7, false) => assert_eq!(read, Err(other), "{context}"),
+                (8, _) => assert_eq!(read, Err(byron), "{context}"),
+                _ => assert_eq!(read, Err(unread), "{context}"),
+            }
+            if header == 8 {
+                let refusal = decode(&paying(&raw, bytes.clone()), &s1, chain).unwrap_err();
+                assert_eq!(refusal.to_string(), byron, "{context}");
+            }
+        }
+    }
+    let base = hex::decode(fixture["recipient"]["bytes"].as_str().unwrap()).unwrap();
+    let mut unused_bits = base.clone();
+    unused_bits[0] |= 0x02;
+    for malformed in [base[..56].to_vec(), unused_bits, Vec::new()] {
+        assert_eq!(
+            address(&malformed, Chain::Cardano).unwrap_err().to_string(),
+            unread
+        );
+    }
+    let mut stored = decode(&raw, &s1, Chain::Cardano)
+        .unwrap()
+        .prepared(
+            &s1,
+            Chain::Cardano,
+            &[CardanoInput {
+                address: s1.address(Chain::Cardano).unwrap(),
+                path: None,
+                tx_hash: "aa".repeat(32),
+                tx_index: 0,
+                lovelace: 10_000_000,
+                assets: Vec::new(),
+            }],
+            &raw,
+        )
+        .unwrap();
+    payable(&stored, Chain::Cardano).unwrap();
+    assert_eq!(
+        payable(&stored, Chain::CardanoPreprod)
+            .unwrap_err()
+            .to_string(),
+        other
+    );
+    stored.outputs[0].address = fixture["addresses"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|vector| vector["kind"] == "byron" && vector["chain"] == "cardano")
+        .unwrap()["text"]
+        .as_str()
+        .unwrap()
+        .into();
+    assert!(payable(&stored, Chain::Cardano).is_err());
 }
 
 /// A script spend's CIP-20 message reads back from a cosigner's copy as
@@ -303,16 +543,16 @@ fn a_spend_carries_its_message_between_cosigners() {
         lovelace: 10_000_000,
         assets: Vec::new(),
     }];
-    let mut prepared = decode(&raw, &s1)
+    let mut prepared = decode(&raw, &s1, Chain::Cardano)
         .unwrap()
-        .prepared(&s1, &held, &raw)
+        .prepared(&s1, Chain::Cardano, &held, &raw)
         .unwrap();
     prepared.message = crate::send::cardano::message_lines("Payroll, December");
     let raw = prepared.encode_signed(&[]).unwrap();
     assert_eq!(
-        decode(&raw, &s1)
+        decode(&raw, &s1, Chain::Cardano)
             .unwrap()
-            .prepared(&s1, &held, &raw)
+            .prepared(&s1, Chain::Cardano, &held, &raw)
             .unwrap(),
         prepared
     );
@@ -323,7 +563,7 @@ fn a_spend_carries_its_message_between_cosigners() {
         .unwrap();
     let mut other = raw.clone();
     other[label + 2] = 0xa3;
-    assert!(decode(&other, &s1).is_err());
+    assert!(decode(&other, &s1, Chain::Cardano).is_err());
     prepared.message = vec!["x".repeat(65)];
-    assert!(decode(&prepared.encode_signed(&[]).unwrap(), &s1).is_err());
+    assert!(decode(&prepared.encode_signed(&[]).unwrap(), &s1, Chain::Cardano).is_err());
 }

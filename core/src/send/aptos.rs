@@ -2,9 +2,86 @@
 //! submission are `api::aptos_rest`.
 
 use super::bcs;
+use crate::api::aptos_rest::{AptosClient, AptosSimulation};
+use crate::error::SpectraBridgeError;
 use crate::send::error::SendError;
 use crate::send::keys::Ed25519Seed;
 use sha3::{Digest, Sha3_256};
+
+/// The most gas a transaction is signed for, in gas units, and the maximum
+/// its measuring simulation carries: one that needs more runs out of gas
+/// there and is refused. At the network's minimum price of 100 octas a
+/// unit, a transfer to an address holding none of the asset uses about
+/// 5,500, nearly all of it the storage fee for the recipient's new store,
+/// and a sender's first transaction about 5,000 more for its account;
+/// storage fees are set in octas, so they take fewer units at a higher
+/// price.
+pub(crate) const MAX_GAS: u64 = 20_000;
+
+/// The most a gas unit may cost, in octas: a hundred times the network's
+/// minimum (`min_price_per_gas_unit`, 100), which its estimate answers
+/// while blocks are not full. One node's estimate above it is refused
+/// rather than signed, and so is a transaction carrying more.
+pub(crate) const MAX_GAS_UNIT_PRICE: u64 = 10_000;
+
+/// The node's gas unit price, refused when zero or above
+/// [`MAX_GAS_UNIT_PRICE`].
+pub(crate) async fn gas_unit_price(client: &AptosClient) -> Result<u64, SpectraBridgeError> {
+    let price = client.fetch_gas_price().await?;
+    if price == 0 {
+        return Err(SpectraBridgeError::invalid("Invalid fee"));
+    }
+    if price > MAX_GAS_UNIT_PRICE {
+        return Err(SpectraBridgeError::failed(
+            "Aptos asks a gas unit price of %@ octas, above the %@ octas Spectra pays at most.",
+            [price, MAX_GAS_UNIT_PRICE],
+        ));
+    }
+    Ok(price)
+}
+
+/// The gas a transaction whose simulation used `used` is signed for: half
+/// as much again, as the Aptos CLI signs (`adjust_gas_headroom`), since the
+/// state it reads and writes can change before it lands, and never more
+/// than [`MAX_GAS`].
+pub(crate) fn signed_gas(used: u64) -> u64 {
+    (used.saturating_mul(3) / 2).min(MAX_GAS)
+}
+
+/// The gas `simulation` used, refused with the node's reason when it did
+/// not execute.
+pub(crate) fn executed(simulation: AptosSimulation) -> Result<u64, SpectraBridgeError> {
+    if !simulation.success {
+        return Err(SpectraBridgeError::failed(
+            "The node's simulation of this transfer failed: %@",
+            [simulation.vm_status],
+        ));
+    }
+    Ok(simulation.gas_used)
+}
+
+/// The gas a transaction is signed for, from `sponsored`, its simulation
+/// carrying [`MAX_GAS`] whose gas nobody pays: what the sender holds does
+/// not limit what is measured, and a transaction the sender cannot pay for
+/// is refused for its funds after.
+pub(crate) async fn measured_gas(
+    client: &AptosClient,
+    sponsored: &[u8],
+) -> Result<u64, SpectraBridgeError> {
+    Ok(signed_gas(executed(
+        client.simulate(sponsored, MAX_GAS).await?,
+    )?))
+}
+
+/// Refuse a transaction unless `body`, its simulation carrying `max_gas`
+/// and paying its own gas, executes.
+pub(crate) async fn require_simulated(
+    client: &AptosClient,
+    body: &[u8],
+    max_gas: u64,
+) -> Result<(), SpectraBridgeError> {
+    executed(client.simulate(body, max_gas).await?).map(|_| ())
+}
 
 /// A transaction built and ready to sign: its signing message (the
 /// RawTransaction prefix hash and its BCS) and the terms that message holds
@@ -374,6 +451,25 @@ pub(crate) fn decode(bytes: &[u8]) -> DecodedAptosTransaction {
         expiration,
         authenticator,
         fee_payer,
+    }
+}
+
+#[cfg(test)]
+mod gas_tests {
+    use super::signed_gas;
+
+    /// Half again the gas used, as the Aptos CLI signs, up to the ceiling.
+    #[test]
+    fn signed_gas_is_half_again_the_gas_used_up_to_the_ceiling() {
+        for (used, gas) in [
+            (107, 160),
+            (5_458, 8_187),
+            (13_333, 19_999),
+            (13_334, 20_000),
+            (u64::MAX, 20_000),
+        ] {
+            assert_eq!(signed_gas(used), gas, "{used}");
+        }
     }
 }
 

@@ -141,6 +141,64 @@ fn taproot_account_spends_sign_bitcoinjs_sighashes() {
     assert!(estimate >= signed.vsize() as u64);
 }
 
+/// The size a spend is priced at is the virtual size of the spend as
+/// signed, by bitcoinjs-lib, with each ECDSA signature at its longest, 72
+/// bytes with its hash type: for each script type an account spends, a
+/// P2PKH input beside a P2WPKH one, and each with and without change. A
+/// Taproot spend's is exact.
+#[test]
+fn a_priced_size_is_the_signed_size_with_signatures_at_their_longest() {
+    let fixtures = fixtures();
+    let vectors = fixtures["sizes"].as_array().unwrap();
+    assert_eq!(vectors.len(), 10);
+    for vector in vectors {
+        let name = vector["name"].as_str().unwrap();
+        let (utxos, keys, outputs) = spend(vector);
+        let raw = sign(&utxos, &keys, &outputs).unwrap();
+        if let Some(expected) = vector["raw"].as_str() {
+            assert_eq!(hex::encode(&raw), expected, "{name}");
+        }
+        let tx: Transaction = bitcoin::consensus::deserialize(&raw).unwrap();
+        assert_eq!(
+            (tx.vsize() as u64, tx.weight().to_wu()),
+            (
+                vector["vsize"].as_u64().unwrap(),
+                vector["weight"].as_u64().unwrap()
+            ),
+            "{name}"
+        );
+        // What each signature falls short of 72 bytes weighs: four units a
+        // byte in a signature script, one in a witness.
+        let short: u64 = tx
+            .input
+            .iter()
+            .map(|input| match input.witness.len() {
+                0 => match input.script_sig.instructions().next() {
+                    Some(Ok(bitcoin::script::Instruction::PushBytes(signature))) => {
+                        (72 - signature.len() as u64) * 4
+                    }
+                    _ => panic!("{name}: no signature"),
+                },
+                2 => 72 - input.witness[0].len() as u64,
+                _ => 0,
+            })
+            .sum();
+        let estimate = estimate_vsize(
+            utxos.iter().map(|utxo| utxo.script_pubkey.as_slice()),
+            outputs.iter().map(|output| output.0.len()),
+        )
+        .unwrap();
+        assert_eq!(
+            estimate,
+            (tx.weight().to_wu() + short).div_ceil(4),
+            "{name}"
+        );
+        if name.starts_with("p2tr") {
+            assert_eq!(estimate, tx.vsize() as u64, "{name}");
+        }
+    }
+}
+
 /// A key that does not own its input's script, an outpoint twice, and a
 /// script no key spends are refused before anything is signed.
 #[test]

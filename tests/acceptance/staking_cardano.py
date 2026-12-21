@@ -38,8 +38,8 @@ class Node(Handler):
             return self.reply([])
         if path.endswith('/address_utxos'):
             assert request['_addresses'] == [SENDER], request
-            return self.reply([dict(address=SENDER, tx_hash=s['utxo'], tx_index=0, value='10000000',
-                                    is_spent=False, asset_list=[])])
+            return self.koios_list([dict(address=SENDER, tx_hash=s['utxo'], tx_index=0, value='10000000',
+                                         is_spent=False, asset_list=[])])
         if path.endswith('/account_info'):
             assert request['_stake_addresses'] == [STAKE], request
             account = s['account']

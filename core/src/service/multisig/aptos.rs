@@ -1,16 +1,21 @@
 //! An Aptos MultiKey account's sessions: an APT transfer from the account
 //! with its members' signatures gathered as data, verified against their
 //! keys, and assembled into one MultiKey authenticator once the required
-//! number have signed. The account's authentication key, its sequence and
-//! the transfer's expiration are read again before a signature and before
-//! submission: an account whose key was rotated away from the policy, a
-//! sequence another transaction used, or a passed expiration is refused.
+//! number have signed. A transfer is signed for the gas a node's simulation
+//! of it measures, at a gas unit price, each held to the ceilings a
+//! single-key transfer is (`send::aptos`), and so is one read from another
+//! member. The account's authentication key, its sequence and the
+//! transfer's expiration are read again, and the transfer simulated, before
+//! a signature and before submission: an account whose key was rotated away
+//! from the policy, a sequence another transaction used, a passed
+//! expiration or a transfer that would not execute is refused.
 use super::*;
 use super::{
     MultisigAccount, MultisigOutput, MultisigPermission, MultisigScheme, MultisigSigner,
     MultisigSpend, SessionBody, SessionReview, StoredSession,
 };
 use crate::derivation::aptos_multikey::{AptosKey, AptosMultiKey};
+use crate::send::aptos as single;
 use crate::send::aptos_multikey::{self as aptos, AptosTransfer, MemberSignature};
 use crate::store::state::WalletState;
 
@@ -82,6 +87,21 @@ fn read(
     if transfer.chain_id != wallet.chain_id.aptos_chain_id()? {
         return Err(SpectraBridgeError::invalid(
             "This transaction is for another network.",
+        ));
+    }
+    // Every member signs the gas terms with the rest, and the account pays
+    // up to their product: one built elsewhere is held to the ceilings a
+    // transfer built here is.
+    if transfer.max_gas > single::MAX_GAS {
+        return Err(SpectraBridgeError::refused(
+            "This transaction pays for up to %@ gas units, above the %@ Spectra signs for at most.",
+            [transfer.max_gas, single::MAX_GAS],
+        ));
+    }
+    if transfer.gas_price > single::MAX_GAS_UNIT_PRICE {
+        return Err(SpectraBridgeError::refused(
+            "This transaction pays %@ octas a gas unit, above the %@ octas Spectra pays at most.",
+            [transfer.gas_price, single::MAX_GAS_UNIT_PRICE],
         ));
     }
     let signatures = session
@@ -199,7 +219,8 @@ impl WalletService {
     }
 
     /// The account now, refused unless its key is the policy's, its
-    /// sequence the transfer's and the expiration not passed.
+    /// sequence the transfer's, the expiration not passed and a node's
+    /// simulation of the transfer, paying its own gas, executes.
     async fn aptos_unchanged(
         &self,
         wallet: &WalletState,
@@ -217,11 +238,19 @@ impl WalletService {
                 "The account's sequence moved on: another transaction used this one's. Build it again.",
             ));
         }
-        Ok(())
+        single::require_simulated(
+            &client,
+            &aptos::simulation(policy, transfer)?,
+            transfer.max_gas,
+        )
+        .await
     }
 
     /// An APT transfer from the account at its next sequence, expiring
-    /// `spend.expires_in_secs` from now.
+    /// `spend.expires_in_secs` from now: its gas measured by simulating it
+    /// with no account paying, half as much again signed for at the node's
+    /// gas unit price, the amount and that budget held to what the account
+    /// has, and the transfer as it is signed simulated again.
     pub(super) async fn create_aptos(
         &self,
         wallet: &WalletState,
@@ -245,8 +274,34 @@ impl WalletService {
         let policy = policy(wallet)?;
         let client = self.aptos_verified_client(chain).await?;
         let sequence = self.aptos_sequence(&client, &policy).await?;
-        let max_gas = chain.aptos_max_gas_amount()?;
-        let gas_price = client.fetch_gas_price().await?;
+        let gas_price = single::gas_unit_price(&client).await?;
+        let lifetime = spend
+            .expires_in_secs
+            .unwrap_or(DEFAULT_LIFETIME_SECS)
+            .max(1);
+        let (sender, recipient) = (
+            aptos::account_address(&policy.authentication_key())?,
+            aptos::account_address(to)?,
+        );
+        let (expiration, chain_id) = (
+            crate::store::now_unix() as u64 + lifetime,
+            chain.aptos_chain_id()?,
+        );
+        let transfer = |max_gas| AptosTransfer {
+            sender,
+            sequence,
+            recipient,
+            amount: octas,
+            max_gas,
+            gas_price,
+            expiration,
+            chain_id,
+        };
+        let max_gas = single::measured_gas(
+            &client,
+            &aptos::sponsored_simulation(&policy, &transfer(single::MAX_GAS))?,
+        )
+        .await?;
         let balance = client
             .fetch_balance(&policy.authentication_key())
             .await?
@@ -254,20 +309,9 @@ impl WalletService {
         if u128::from(balance) < u128::from(octas) + u128::from(max_gas) * u128::from(gas_price) {
             return Err(crate::send::error::SendError::insufficient_funds().into());
         }
-        let lifetime = spend
-            .expires_in_secs
-            .unwrap_or(DEFAULT_LIFETIME_SECS)
-            .max(1);
-        let transfer = AptosTransfer {
-            sender: aptos::account_address(&policy.authentication_key())?,
-            sequence,
-            recipient: aptos::account_address(to)?,
-            amount: octas,
-            max_gas,
-            gas_price,
-            expiration: crate::store::now_unix() as u64 + lifetime,
-            chain_id: chain.aptos_chain_id()?,
-        };
+        let transfer = transfer(max_gas);
+        single::require_simulated(&client, &aptos::simulation(&policy, &transfer)?, max_gas)
+            .await?;
         Ok(SessionBody::Aptos(AptosSession {
             transaction: format!("0x{}", hex::encode(transfer.raw()?)),
             signatures: Vec::new(),

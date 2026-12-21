@@ -1,6 +1,6 @@
-//! A Cardano native-script account's sessions: a transfer of ADA alone from
-//! the script's address carrying the script, signed by its cosigners'
-//! CIP-1854 keys.
+//! A Cardano native-script account's sessions: a transfer of ADA from the
+//! script's address carrying the script, its change returning every native
+//! asset the outputs it spends hold, signed by its cosigners' CIP-1854 keys.
 //! Each cosigner signs from a Cardano wallet of its own holding a phrase:
 //! the key at `m/1854'/1815'/0'/0/index` the script names. The transaction
 //! travels as its CBOR with the witnesses gathered, which any Cardano
@@ -58,21 +58,28 @@ fn witnesses(session: &CardanoSession) -> Result<Vec<Witness>, SpectraBridgeErro
         .collect()
 }
 
-fn members(script: &NativeScript, signed: &[[u8; 28]]) -> Vec<MultisigSigner> {
+/// Each key the script names, signed where `signed` holds it; a key whose
+/// signature counts for nothing (not among `counting`) weighs nothing.
+fn members(
+    script: &NativeScript,
+    signed: &[[u8; 28]],
+    counting: &[[u8; 28]],
+) -> Vec<MultisigSigner> {
     script
         .key_hashes()
         .iter()
         .map(|hash| MultisigSigner {
             signer: hex::encode(hash),
-            weight: 1,
+            weight: u64::from(counting.contains(hash)),
             signed: signed.contains(hash),
             wallet_id: None,
         })
         .collect()
 }
 
-/// The session's script, transaction and verified signers; refused when the
-/// transaction moves a native asset.
+/// The session's script, transaction and verified signers; refused when an
+/// output pays another network's or no Shelley address, or the transaction
+/// pays out a native asset or does not return every one it spends.
 fn read(
     wallet: &WalletState,
     session: &CardanoSession,
@@ -88,7 +95,8 @@ fn read(
             "This transaction spends another script's outputs.",
         ));
     }
-    cardano::ada_alone(transaction)?;
+    cardano::payable(transaction, wallet.chain_id)?;
+    cardano::returns_assets(transaction, &script.address(wallet.chain_id)?)?;
     let witnesses = witnesses(session)?;
     let signed = cardano::signed_keys(transaction, &script, &witnesses)?;
     Ok((script, witnesses, signed))
@@ -100,61 +108,74 @@ pub(super) fn review(
 ) -> Result<SessionReview, SpectraBridgeError> {
     let (script, witnesses, signed) = read(wallet, session)?;
     let transaction = &session.transaction;
+    let own = script.address(wallet.chain_id)?;
     let start = transaction
         .script
         .as_ref()
         .and_then(|spend| spend.validity_start);
-    // The keys a session needs are those of the branches its validity
-    // leaves open; one no signatures can complete is refused.
+    // The fewest keys that satisfy the script within the transaction's
+    // validity, each counted once; one no keys can complete is refused.
     let threshold = script
-        .fewest_signers(start, transaction.ttl)
-        .ok_or_else(|| {
-            SpectraBridgeError::invalid(
-                "No signatures satisfy the script within this transaction's validity.",
-            )
-        })?;
+        .fewest_signers(start, Some(transaction.ttl))
+        .ok_or_else(no_signatures_satisfy)?;
+    // A key whose every branch the validity rules out counts for nothing.
+    let counting = script.counting_keys(start, Some(transaction.ttl));
+    let counted = signed.iter().filter(|key| counting.contains(key)).count();
     let hash = hex::encode(transaction.transaction_hash()?);
     Ok(SessionReview {
         transaction_id: hash.clone(),
         digest: hash,
         threshold,
-        signers: members(&script, &signed),
+        signers: members(&script, &signed, &counting),
         inputs: transaction
             .inputs
             .iter()
             .map(|input| super::MultisigInput {
                 outpoint: format!("{}#{}", input.tx_hash, input.tx_index),
-                address: script.address(wallet.chain_id).unwrap_or_default(),
+                address: own.clone(),
                 value: input.lovelace.to_string(),
-                signatures: signed.len() as u32,
+                signatures: counted as u32,
             })
             .collect(),
         outputs: transaction
             .outputs
             .iter()
-            .map(|output| {
-                let is_change = script
-                    .address(wallet.chain_id)
-                    .is_ok_and(|own| own == output.address);
-                MultisigOutput {
+            .flat_map(|output| {
+                let is_change = own == output.address;
+                // The ADA, then each native asset the output returns to the
+                // script, in its own units.
+                std::iter::once(MultisigOutput {
                     address: output.address.clone(),
                     value: output.lovelace.to_string(),
                     is_change,
                     data: None,
-                    // ADA alone: `read` refused any native asset.
                     asset: None,
                     // The transaction's message, shown on its payment.
                     memo: (!is_change).then(|| transaction.memo()).flatten(),
-                }
+                })
+                .chain(output.assets.iter().map(move |amount| MultisigOutput {
+                    address: output.address.clone(),
+                    value: amount.quantity.to_string(),
+                    is_change,
+                    data: None,
+                    asset: Some(amount.asset.clone()),
+                    memo: None,
+                }))
             })
             .collect(),
         fee: transaction.fee.to_string(),
         sequence: None,
         expires_at: None,
         expires_at_height: Some(transaction.ttl),
-        complete: script.satisfied(&signed, start, transaction.ttl),
+        complete: script.satisfied(&signed, start, Some(transaction.ttl)),
         data: hex::encode(transaction.encode_signed(&witnesses)?),
     })
+}
+
+fn no_signatures_satisfy() -> SpectraBridgeError {
+    SpectraBridgeError::invalid(
+        "No signatures satisfy the script within this transaction's validity.",
+    )
 }
 
 pub(super) fn account(wallet: &WalletState) -> Result<MultisigAccount, SpectraBridgeError> {
@@ -178,10 +199,17 @@ pub(super) fn account(wallet: &WalletState) -> Result<MultisigAccount, SpectraBr
         chain: wallet.chain_id,
         scheme: MultisigScheme::CardanoNativeScript,
         address: script.address(wallet.chain_id)?,
+        // The fewest keys that spend in the slot most favourable to the
+        // script: no spend in any slot takes fewer. A session's own
+        // threshold is the fewest within its transaction's validity.
         permissions: vec![MultisigPermission {
             name: "native script".into(),
-            threshold: script.min_signers(),
-            signers: members(&script, &[]),
+            threshold: script.min_signers().ok_or_else(|| {
+                SpectraBridgeError::invalid(
+                    "No keys satisfy this script in any slot: its funds can never be spent.",
+                )
+            })?,
+            signers: members(&script, &[], &script.keys_counting_in_some_slot()),
             covers: Vec::new(),
         }],
         warnings,
@@ -233,10 +261,11 @@ impl WalletService {
         Ok(())
     }
 
-    /// An ADA transfer from the script's outputs that hold ADA alone, valid
-    /// for at most `spend.expires_in_secs` slots and within the bounds of
-    /// every branch that can be satisfied now (`NativeScript::spend_validity`),
-    /// carrying `spend.memo` as its CIP-20 message.
+    /// An ADA transfer from the script's outputs, its change returning every
+    /// native asset they hold, valid for at most `spend.expires_in_secs`
+    /// slots and within the bounds of every branch that can be satisfied now
+    /// (`NativeScript::spend_validity`), carrying `spend.memo` as its CIP-20
+    /// message.
     pub(super) async fn create_cardano(
         &self,
         wallet: &WalletState,
@@ -281,14 +310,9 @@ impl WalletService {
                 ),
             });
         };
-        // An output holding a native asset stays where it is: a session
-        // moves none.
-        let utxos: Vec<_> = self
-            .cardano_inputs(chain, &address)
-            .await?
-            .into_iter()
-            .filter(|utxo| utxo.assets.is_empty())
-            .collect();
+        // Outputs of ADA alone first, then those holding native assets, whose
+        // every asset the change returns to the script.
+        let utxos = self.cardano_inputs(chain, &address).await?;
         let transaction = PreparedCardanoTransaction::plan(
             &utxos,
             &client.fetch_protocol_params().await?,
@@ -309,9 +333,10 @@ impl WalletService {
     }
 
     /// A transaction another cosigner wrote, its CBOR hex: refused unless it
-    /// spends this script's unspent outputs, moves ADA alone and carries the
-    /// script, each witness a cosigner's. A copy of a transaction an open
-    /// session holds joins it.
+    /// spends this script's unspent outputs, pays Shelley addresses of this
+    /// network ADA alone, returns every native asset it spends to the script
+    /// and carries the script, each witness a cosigner's. A copy of a
+    /// transaction an open session holds joins it.
     pub(super) async fn import_cardano(
         &self,
         wallet: &WalletState,
@@ -322,9 +347,9 @@ impl WalletService {
         let script = script(wallet)?;
         let raw = hex::decode(data.trim())
             .map_err(|_| SpectraBridgeError::invalid("Not a Cardano transaction."))?;
-        let decoded = cardano::decode(&raw, &script)?;
+        let decoded = cardano::decode(&raw, &script, chain)?;
         let held = self.cardano_inputs(chain, &script.address(chain)?).await?;
-        let transaction = decoded.prepared(&script, &held, &raw)?;
+        let transaction = decoded.prepared(&script, chain, &held, &raw)?;
         cardano::signed_keys(&transaction, &script, &decoded.witnesses)?;
         let incoming = CardanoSession {
             transaction,

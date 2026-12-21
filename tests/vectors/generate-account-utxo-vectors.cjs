@@ -15,7 +15,8 @@
 // auxiliary randomness, so a Taproot vector gives its unsigned transaction and
 // its sighashes, which a signature must verify against. kaspa-wasm gives
 // Kaspa's per-input sighashes the same way, and the transaction's id, which
-// leaves the signature scripts out.
+// leaves the signature scripts out. Per script type, a spend with and
+// without change gives the virtual size and weight a fee is priced over.
 const crypto = require('node:crypto');
 const fs = require('node:fs');
 const bitcoin = require('bitcoinjs-lib');
@@ -112,6 +113,56 @@ for (const [name, script] of [['p2pkh', p2pkh], ['p2wpkh', p2wpkh], ['p2sh-p2wpk
   const values = inputs.map((input) => BigInt(input.value));
   const sighashes = inputs.map((_, index) => hex(tx.hashForWitnessV1(index, scripts, values, bitcoin.Transaction.SIGHASH_DEFAULT)));
   bitcoinVectors.push(vector('p2tr', inputs, outputs, { version: 2, sequence: 0xfffffffd, unsigned: tx.toHex(), sighashes }));
+}
+
+// The size a spend is priced at: per script type an account spends, and
+// with a P2PKH input beside a P2WPKH one, two inputs on keys 0 and 1 paying
+// key 2 alone, then again with change to key 0, each signed by bitcoinjs-lib
+// with its virtual size and weight. A Taproot input's Schnorr signature is
+// 64 bytes whatever its auxiliary randomness, so its sizes are exact too.
+const sizeVectors = [];
+for (const [name, scripts] of [
+  ['p2pkh', [p2pkh, p2pkh]],
+  ['p2sh-p2wpkh', [nested, nested]],
+  ['p2wpkh', [p2wpkh, p2wpkh]],
+  ['p2tr', [p2tr, p2tr]],
+  ['p2pkh-p2wpkh', [p2pkh, p2wpkh]],
+]) {
+  for (const change of [false, true]) {
+    const inputs = [0, 1].map((owner, index) => ({
+      txid: txid(10 + index), vout: index, value: 100_000 + 10_000 * index, owner,
+      script: hex(scripts[index](keys[owner])),
+    }));
+    const outputs = change
+      ? [{ script: hex(scripts[0](keys[2])), value: 150_000 }, { script: hex(scripts[0](keys[0])), value: 59_000 }]
+      : [{ script: hex(scripts[0](keys[2])), value: 209_000 }];
+    const tx = new bitcoin.Transaction();
+    tx.version = 2;
+    for (const input of inputs) tx.addInput(Buffer.from(input.txid, 'hex').reverse(), input.vout, 0xfffffffd);
+    for (const output of outputs) tx.addOutput(Buffer.from(output.script, 'hex'), BigInt(output.value));
+    const prevScripts = inputs.map((input) => Buffer.from(input.script, 'hex'));
+    const values = inputs.map((input) => BigInt(input.value));
+    inputs.forEach((input, index) => {
+      const pair = keys[input.owner];
+      const script = prevScripts[index];
+      if (script.length === 25 && script[0] === 0x76) {
+        const digest = tx.hashForSignature(index, script, 0x01);
+        tx.setInputScript(index, bitcoin.script.compile([signature(pair, digest, 0x01), pair.publicKey]));
+      } else if (script.length === 34 && script[0] === 0x51) {
+        const digest = tx.hashForWitnessV1(index, prevScripts, values, bitcoin.Transaction.SIGHASH_DEFAULT);
+        const tweaked = pair.tweak(bitcoin.crypto.taggedHash('TapTweak', internal(pair)));
+        tx.setWitness(index, [Buffer.from(tweaked.signSchnorr(digest))]);
+      } else {
+        const digest = tx.hashForWitnessV0(index, p2pkh(pair), BigInt(input.value), 0x01);
+        tx.setWitness(index, [signature(pair, digest, 0x01), Buffer.from(pair.publicKey)]);
+        if (script[0] === 0xa9) tx.setInputScript(index, bitcoin.script.compile([p2wpkh(pair)]));
+      }
+    });
+    const taproot = name === 'p2tr';
+    sizeVectors.push(vector(`${name}-${change ? 'change' : 'changeless'}`, inputs, outputs, {
+      ...(taproot ? {} : { raw: tx.toHex() }), vsize: tx.virtualSize(), weight: tx.weight(),
+    }));
+  }
 }
 
 // Version 1 P2PKH spends: legacy SIGHASH_ALL, or BIP143 with SIGHASH_FORKID
@@ -222,6 +273,7 @@ const kaspaTxid = kaspaTx.finalize().toString();
 fs.writeFileSync('core/tests/fixtures/account-utxo-transactions.json', JSON.stringify({
   provenance: 'bitcoinjs-lib 7.0.2, ecpair 3.0.1, tiny-secp256k1 2.2.4, kaspa-wasm 0.13.0, ecash-lib 4.12.0 (tests/vectors/generate-account-utxo-vectors.cjs)',
   bitcoin: bitcoinVectors,
+  sizes: sizeVectors,
   legacy: legacyVectors,
   networks: networkVectors,
   kaspa: vector('kaspa', kaspaInputs, kaspaOutputs, { sighashes: kaspaSighashes, txid: kaspaTxid }),

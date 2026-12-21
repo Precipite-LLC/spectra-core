@@ -178,7 +178,9 @@ fn no_fee_passes_the_ceiling_rate() {
         refused.to_string().contains("Invalid fee rate"),
         "{refused}"
     );
-    // At the ceiling rate, 500 of change joins the fee.
+    // At the ceiling rate, 500 left after a change output's fee builds no
+    // change output: the transaction without one is priced at the ceiling,
+    // and the 500 and the change output's fee join it uncounted.
     let rate = FeePolicy::Rate(MAX_FEE_RATE.to_string());
     let size = rate
         .size(&Shape {
@@ -188,6 +190,103 @@ fn no_fee_passes_the_ceiling_rate() {
         .unwrap();
     let folded = pick(&rate, 10_000_000 - size * MAX_FEE_RATE - 500, None).unwrap();
     assert_eq!((folded.fee, folded.change), (size * MAX_FEE_RATE + 500, 0));
+}
+
+const P2WPKH: [u8; 22] = {
+    let mut script = [7u8; 22];
+    script[0] = 0x00;
+    script[1] = 0x14;
+    script
+};
+
+const P2TR: [u8; 34] = {
+    let mut script = [7u8; 34];
+    script[0] = 0x51;
+    script[1] = 0x20;
+    script
+};
+
+/// A spend whose change does not stand is priced as the transaction built,
+/// without a change output: it does not pay a P2WPKH change output's 31 vB
+/// or a Taproot one's 43. What is left after its fee joins that fee, up to
+/// one short of the dust threshold and the change output's fee together;
+/// from there it is change.
+#[test]
+fn a_changeless_spend_pays_for_no_change_output() {
+    let policy = FeePolicy::Rate("10".into());
+    for (script, change_vsize) in [(P2WPKH.as_slice(), 31), (P2TR.as_slice(), 43)] {
+        let size = |outputs: usize| {
+            policy
+                .size(&Shape {
+                    inputs: vec![script],
+                    outputs: vec![script.len(); outputs],
+                })
+                .unwrap()
+        };
+        assert_eq!(size(2) - size(1), change_vsize);
+        let (bare, with_change) = (10 * size(1), 10 * size(2));
+        // A spend of one 100,000 coin leaving `left` for the fee and change.
+        let pick = |left: u64| {
+            select(
+                Vec::new(),
+                vec![input(1, 100_000, script)],
+                &[(script.to_vec(), 100_000 - left)],
+                &policy,
+                script,
+                546,
+                None,
+            )
+            .map(|selection| (selection.fee, selection.change))
+        };
+        assert_eq!(pick(bare).unwrap(), (bare, 0));
+        assert!(pick(bare - 1).is_err());
+        assert_eq!(pick(with_change - 1).unwrap(), (with_change - 1, 0));
+        assert_eq!(pick(with_change + 545).unwrap(), (with_change + 545, 0));
+        assert_eq!(pick(with_change + 546).unwrap(), (with_change, 546));
+    }
+}
+
+/// A reviewed fee pays for the transaction built: one paying the
+/// transaction without change builds it, less than the dust threshold left
+/// beside it joining it; one short of that, or of the change output that
+/// what is left would need, is refused.
+#[test]
+fn a_reviewed_fee_pays_for_the_transaction_built() {
+    let policy = FeePolicy::Rate("10".into());
+    let size = |outputs: usize| {
+        policy
+            .size(&Shape {
+                inputs: vec![P2WPKH.as_slice()],
+                outputs: vec![22; outputs],
+            })
+            .unwrap()
+    };
+    let (bare, with_change) = (10 * size(1), 10 * size(2));
+    let pick = |left: u64, fee: u64| {
+        select(
+            Vec::new(),
+            vec![input(1, 100_000, &P2WPKH)],
+            &[(P2WPKH.to_vec(), 100_000 - left)],
+            &policy,
+            &P2WPKH,
+            546,
+            Some(fee),
+        )
+        .map(|selection| (selection.fee, selection.change))
+    };
+    assert_eq!(pick(bare, bare).unwrap(), (bare, 0));
+    assert_eq!(pick(bare + 545, bare).unwrap(), (bare + 545, 0));
+    assert_eq!(
+        pick(with_change + 546, with_change).unwrap(),
+        (with_change, 546)
+    );
+    for (left, fee) in [(bare, bare - 1), (bare + 546, bare)] {
+        let refused = pick(left, fee).err().unwrap().to_string();
+        assert!(
+            refused.contains("Network fee changed"),
+            "{left} {fee}: {refused}"
+        );
+    }
 }
 
 /// Each network's fee follows its size: Bitcoin's rate times the virtual
@@ -710,6 +809,17 @@ fn indexer_answer(chain: Chain, ledger: &mut Ledger, request: &Request) -> Value
                 }))
                 .collect::<Vec<_>>()
         ),
+        (EndpointApi::Whatsonchain, ["address", address, "unspent", "all"]) => json!({
+            "result": ledger
+                .held(chain, address)
+                .iter()
+                .map(|(txid, vout, value)| json!({
+                    "tx_hash": txid, "tx_pos": vout, "value": value, "height": 1,
+                    "isSpentInMempoolTx": false,
+                }))
+                .collect::<Vec<_>>(),
+            "nextPageToken": null,
+        }),
         (EndpointApi::Blockcypher, ["addrs", address]) if query.contains("unspentOnly") => {
             json!({"txrefs": ledger.held(chain, address).iter().map(|(txid, vout, value)| json!({
                 "tx_hash": txid, "tx_output_n": vout, "value": value,
@@ -764,6 +874,13 @@ struct Account {
 
 impl Account {
     async fn new(chain: Chain) -> Self {
+        let path = crate::derivation::path::default_path_from_catalog(chain).unwrap();
+        Self::on_path(chain, path).await
+    }
+
+    /// The account at `path`, whose purpose decides the script its
+    /// addresses pay.
+    async fn on_path(chain: Chain, path: String) -> Self {
         let ledger = Arc::new(Mutex::new(Ledger {
             height: 3_620_000,
             accepted_hash: "00".repeat(32),
@@ -788,7 +905,6 @@ impl Account {
         let secrets = Arc::new(InMemorySecretStore::new());
         store_seed_phrase(&*secrets, "w", SEED, &Default::default(), None).unwrap();
         service.set_secret_store(secrets);
-        let path = crate::derivation::path::default_path_from_catalog(chain).unwrap();
         let context = UtxoDerivation::new(chain, SEED, path.clone()).unwrap();
         let root = context.derive(0).unwrap().0;
         let mut wallet = WalletState::single_address(
@@ -2662,6 +2778,134 @@ async fn a_pending_bitcoin_send_is_sped_up_then_cancelled() {
     assert!(refused.to_string().contains("confirmed"), "{refused}");
 }
 
+/// The signed weight of the transaction the indexer serves as `hash`.
+fn served_weight(account: &Account, hash: &str) -> u64 {
+    let ledger = account.ledger.lock().unwrap();
+    bitcoin::consensus::encode::deserialize_hex::<bitcoin::Transaction>(
+        &ledger.transactions[hash].0,
+    )
+    .unwrap()
+    .weight()
+    .to_wu()
+}
+
+/// A send without change, whose coin left less than a change output's fee
+/// over its own and paid that as fee, is sped up by a replacement priced as
+/// built: its coin cannot pay more, so a confirmed coin joins it, with
+/// change, the rate over that transaction's size paying BIP-125's floor.
+#[tokio::test]
+async fn a_send_without_change_is_sped_up_with_another_coin() {
+    use super::super::fee_bump::{Evicted, replacement_minimum_fee};
+    let chain = Chain::BitcoinTestnet;
+    let account = Account::new(chain).await;
+    account.fund(&account.root, 1, 100_000);
+    let own = crate::send::account_utxo::source_script(chain, &account.root).unwrap();
+    // At 2 sat/vB one P2WPKH coin pays 220 without change and 282 with it:
+    // 281 left builds no change output and is the fee.
+    let mut request = account.request(chain, 100_000 - 281);
+    request.fee_rate_svb = Some("2".into());
+    let recipient =
+        crate::send::account_utxo::recipient_script(chain, &request.to_address).unwrap();
+    let built = account.service.build_send(request).await.unwrap();
+    let replaced = prepared_transfer(&account, &built.id).await;
+    assert_eq!(replaced.outputs, [(recipient.clone(), 99_719)]);
+    assert_eq!(replaced.fee, 281);
+    let original = sign_and_broadcast(&account, built).await;
+    let weight = served_weight(&account, original.transaction_hash.as_deref().unwrap());
+    account.fund(&account.receive.0, 2, 50_000);
+    let built = account
+        .service
+        .build_bitcoin_replacement(original.id.clone(), "5".into(), false)
+        .await
+        .unwrap();
+    let prepared = prepared_transfer(&account, &built.id).await;
+    assert_eq!(prepared.inputs.len(), 2);
+    let vsize =
+        crate::send::bitcoin::estimate_vsize([own.as_slice(); 2], [recipient.len(), own.len()])
+            .unwrap();
+    assert_eq!(prepared.fee, 5 * vsize);
+    assert_eq!(
+        prepared.outputs,
+        [(recipient, 99_719), (own, 150_000 - 99_719 - prepared.fee)]
+    );
+    assert!(prepared.fee >= replacement_minimum_fee(&Evicted::alone(281, weight), vsize));
+}
+
+/// A speed-up whose change the higher rate leaves below the dust threshold
+/// with its output's fee has no change output: its coin pays everything it
+/// left as fee, held to BIP-125's floor over the size without change. Where
+/// what it evicts asks more than that coin pays, another joins it, and the
+/// rate a refusal states is the least at which the two pay it.
+#[tokio::test]
+async fn a_speed_up_drops_change_its_rate_leaves_too_small() {
+    use super::super::fee_bump::{Evicted, replacement_minimum_fee};
+    let chain = Chain::BitcoinTestnet;
+    let account = Account::new(chain).await;
+    account.fund(&account.root, 1, 100_000);
+    let own = crate::send::account_utxo::source_script(chain, &account.root).unwrap();
+    // At 2 sat/vB, 900 left pays 282 for the transaction with change, and
+    // 618 is change.
+    let mut request = account.request(chain, 99_100);
+    request.fee_rate_svb = Some("2".into());
+    let recipient =
+        crate::send::account_utxo::recipient_script(chain, &request.to_address).unwrap();
+    let built = account.service.build_send(request).await.unwrap();
+    let replaced = prepared_transfer(&account, &built.id).await;
+    assert_eq!(
+        replaced.outputs,
+        [(recipient.clone(), 99_100), (own.clone(), 618)]
+    );
+    let original = sign_and_broadcast(&account, built).await;
+    let hash = original.transaction_hash.clone().unwrap();
+    let weight = served_weight(&account, &hash);
+    account.fund(&account.receive.0, 2, 50_000);
+    let build = |rate: u64| {
+        account
+            .service
+            .build_bitcoin_replacement(original.id.clone(), rate.to_string(), false)
+    };
+    // At 7 sat/vB a change output's fee, 987, is more than the 900 left,
+    // which pays the 770 of the transaction without one, and the rest.
+    let bare = crate::send::bitcoin::estimate_vsize([own.as_slice()], [recipient.len()]).unwrap();
+    let built = build(7).await.unwrap();
+    let prepared = prepared_transfer(&account, &built.id).await;
+    assert_eq!(prepared.inputs.len(), 1);
+    assert_eq!(prepared.outputs, [(recipient.clone(), 99_100)]);
+    assert_eq!(prepared.fee, 900);
+    assert!(7 * bare <= 900 && 900 < 7 * (bare + 31));
+    assert!(900 >= replacement_minimum_fee(&Evicted::alone(282, weight), bare));
+
+    // A transaction spending the replaced one, paying 2,000 over 440 units,
+    // asks more than the coin's 900 pays: both coins are spent, with
+    // change, and 12 sat/vB is the least rate whose fee over them pays
+    // what is evicted (the coin alone, without change, would ask 22).
+    account.ledger.lock().unwrap().spenders =
+        vec![(hex::encode([1; 32]), (hash, 0), 2_000, 440, false)];
+    let evicted = Evicted::alone(282, weight).with(2_000, 440, &[0]);
+    assert!(900 < replacement_minimum_fee(&evicted, bare));
+    let both =
+        crate::send::bitcoin::estimate_vsize([own.as_slice(); 2], [recipient.len(), own.len()])
+            .unwrap();
+    let rate = replacement_minimum_fee(&evicted, both).div_ceil(both);
+    assert_eq!(
+        (rate, replacement_minimum_fee(&evicted, bare).div_ceil(bare)),
+        (12, 22)
+    );
+    let refused = build(7).await.unwrap_err();
+    assert!(
+        refused
+            .to_string()
+            .contains(&format!("at least {rate} sat/vB")),
+        "{refused}"
+    );
+    assert!(build(rate - 1).await.is_err());
+    let built = build(rate).await.unwrap();
+    let prepared = prepared_transfer(&account, &built.id).await;
+    assert_eq!(prepared.inputs.len(), 2);
+    assert_eq!(prepared.fee, rate * both);
+    assert!(prepared.fee >= replacement_minimum_fee(&evicted, both));
+}
+
 /// A pending transaction paying the wallet is sped up by a child spending
 /// its output back to the wallet at a fee that brings the two to the rate
 /// asked, the parent's fee read from what its inputs spend. A parent that
@@ -3599,10 +3843,11 @@ async fn an_inscription_is_not_sent_where_its_postage_is_dust() {
     assert_eq!(terms.carried_native.as_deref(), Some("0.0000033"));
 }
 
-/// A quote's maximum is what the build sends: every coin, the rest paying
-/// the fee, with no change. The build prices a spend with its change output
-/// whether or not change stands, and so does the maximum; one unit more is
-/// refused.
+/// A quote's maximum is what the build sends: every coin, in a transaction
+/// without change whose fee is the network's for that transaction, each
+/// network's floor included, so nothing is left over. Its quote states that
+/// fee and no change, and a build at that reviewed fee, as a quote asks of
+/// a network without a fee rate, sends it too; one unit more is refused.
 #[tokio::test]
 async fn a_quoted_maximum_builds_on_every_account_network() {
     for (chain, scale) in account_networks() {
@@ -3611,15 +3856,141 @@ async fn a_quoted_maximum_builds_on_every_account_network() {
         account.fund(&account.receive.0, 2, 50_000 * scale);
         let decimals = u32::from(chain.native_decimals());
         let units = |raw: u64| crate::amount::decimal::from_units(u128::from(raw), decimals);
+        let raw = |amount: &str| {
+            crate::amount::decimal::to_units(amount, decimals)
+                .and_then(|units| u64::try_from(units).ok())
+                .unwrap()
+        };
+        let request = account.request(chain, 1);
+        let quote = |amount: u64| {
+            let service = account.service.clone();
+            let to = request.to_address.clone();
+            async move {
+                service
+                    .preview_account_send(chain, "w", &units(amount), &to, None)
+                    .await
+                    .unwrap()
+            }
+        };
+        let maximum = raw(&quote(1).await.max_sendable);
+        let recipient =
+            crate::send::account_utxo::recipient_script(chain, &request.to_address).unwrap();
+        let own = crate::send::account_utxo::source_script(chain, &account.root).unwrap();
+        let policy = account
+            .service
+            .account_fee_policy(chain, None)
+            .await
+            .unwrap();
+        let fee = policy
+            .fee(&Shape {
+                inputs: vec![own.as_slice(); 2],
+                outputs: vec![recipient.len()],
+            })
+            .unwrap();
+        assert_eq!(maximum, 150_000 * scale - fee, "{chain}");
+        let quoted = quote(maximum).await;
+        assert_eq!(raw(&quoted.estimated_network_fee), fee, "{chain}");
+        let crate::send::preview_types::SendFeeTerms::Utxo {
+            uses_change_output, ..
+        } = quoted.terms
+        else {
+            panic!("{chain}: not a UTXO quote")
+        };
+        assert!(!uses_change_output, "{chain}");
+        for fee_sat in [None, Some(fee)] {
+            let built = account
+                .service
+                .build_send(SendExecutionRequest {
+                    amount_str: units(maximum),
+                    fee_sat,
+                    ..request.clone()
+                })
+                .await
+                .unwrap_or_else(|error| panic!("{chain}: {error}"));
+            let prepared = prepared_transfer(&account, &built.id).await;
+            assert_eq!(prepared.inputs.len(), 2, "{chain}");
+            assert_eq!(prepared.outputs, [(recipient.clone(), maximum)], "{chain}");
+            assert_eq!(prepared.fee, fee, "{chain}");
+            let refused = account
+                .service
+                .build_send(SendExecutionRequest {
+                    amount_str: units(maximum + 1),
+                    fee_sat,
+                    ..request.clone()
+                })
+                .await
+                .unwrap_err();
+            assert!(
+                refused.to_string().contains("Insufficient"),
+                "{chain}: {refused}"
+            );
+        }
+    }
+}
+
+/// The virtual size of a signed Bitcoin transaction with each ECDSA
+/// signature at its longest, 72 bytes with its hash type: what a spend's
+/// size is estimated at.
+fn longest_vsize(raw: &str) -> u64 {
+    let tx: bitcoin::Transaction = bitcoin::consensus::encode::deserialize_hex(raw).unwrap();
+    let short: u64 = tx
+        .input
+        .iter()
+        .map(|input| match input.witness.len() {
+            0 => match input.script_sig.instructions().next() {
+                Some(Ok(bitcoin::script::Instruction::PushBytes(signature))) => {
+                    (72 - signature.len() as u64) * 4
+                }
+                _ => panic!("no signature"),
+            },
+            2 => 72 - input.witness[0].len() as u64,
+            _ => 0,
+        })
+        .sum();
+    (tx.weight().to_wu() + short).div_ceil(4)
+}
+
+/// On each script type a Bitcoin account spends, the quoted maximum is
+/// what the build signs, to the unit, a frozen coin left out of both: every
+/// other coin in a transaction without change, whose fee is the rate over
+/// its signed size, each ECDSA signature counted at its longest (a Taproot
+/// spend's exactly). One unit more is refused.
+#[tokio::test]
+async fn a_quoted_maximum_signs_to_the_unit_on_each_script_type() {
+    let chain = Chain::BitcoinTestnet;
+    for purpose in [44, 49, 84, 86] {
+        let account = Account::on_path(chain, format!("m/{purpose}'/1'/0'/0/0")).await;
+        account.fund(&account.root, 1, 100_000);
+        account.fund(&account.receive.0, 2, 50_000);
+        account.fund(&account.change.0, 3, 70_000);
+        let (txid, vout, _) = account
+            .ledger
+            .lock()
+            .unwrap()
+            .held(chain, &account.change.0)[0]
+            .clone();
+        account
+            .service
+            .set_coin_frozen("w".into(), txid, vout, true)
+            .await
+            .unwrap();
         let request = account.request(chain, 1);
         let quote = account
             .service
-            .preview_account_send(chain, "w", &units(1), &request.to_address, None)
+            .preview_account_send(chain, "w", "0.00000001", &request.to_address, None)
             .await
             .unwrap();
-        let maximum = crate::amount::decimal::to_units(&quote.max_sendable, decimals)
+        let crate::send::preview_types::SendFeeTerms::Utxo {
+            fee_rate_sat_vb: rate,
+            ..
+        } = quote.terms
+        else {
+            panic!("not a UTXO quote")
+        };
+        let maximum = crate::amount::decimal::to_units(&quote.max_sendable, 8)
             .and_then(|units| u64::try_from(units).ok())
             .unwrap();
+        let units = |sats: u64| crate::amount::decimal::from_units(u128::from(sats), 8);
         let built = account
             .service
             .build_send(SendExecutionRequest {
@@ -3627,26 +3998,24 @@ async fn a_quoted_maximum_builds_on_every_account_network() {
                 ..request.clone()
             })
             .await
-            .unwrap_or_else(|error| panic!("{chain}: {error}"));
-        let PreparedPayload::AccountTransfer(prepared) = account
+            .unwrap_or_else(|error| panic!("{purpose}: {error}"));
+        let prepared = prepared_transfer(&account, &built.id).await;
+        assert_eq!(prepared.inputs.len(), 2, "{purpose}");
+        assert_eq!(prepared.outputs.len(), 1, "{purpose}");
+        assert_eq!(prepared.fee, 150_000 - maximum, "{purpose}");
+        let signed = account
             .service
-            .load_send_artifact(built.id)
+            .sign_send(built.id, built.review_digest, None, None)
             .await
-            .unwrap()
-            .prepared
-        else {
-            panic!("{chain}: not an account transfer")
-        };
-        assert_eq!(prepared.inputs.len(), 2, "{chain}");
-        assert_eq!(
-            prepared.outputs,
-            [(
-                crate::send::account_utxo::recipient_script(chain, &request.to_address).unwrap(),
-                maximum
-            )],
-            "{chain}"
-        );
-        assert_eq!(prepared.fee, 150_000 * scale - maximum, "{chain}");
+            .unwrap();
+        let raw = signed.signed_payload.unwrap();
+        let tx: bitcoin::Transaction = bitcoin::consensus::encode::deserialize_hex(&raw).unwrap();
+        let vsize = longest_vsize(&raw);
+        assert_eq!(prepared.fee, rate * vsize, "{purpose}");
+        assert!(tx.vsize() as u64 <= vsize, "{purpose}");
+        if purpose == 86 {
+            assert_eq!(tx.vsize() as u64, vsize);
+        }
         let refused = account
             .service
             .build_send(SendExecutionRequest {
@@ -3657,7 +4026,7 @@ async fn a_quoted_maximum_builds_on_every_account_network() {
             .unwrap_err();
         assert!(
             refused.to_string().contains("Insufficient"),
-            "{chain}: {refused}"
+            "{purpose}: {refused}"
         );
     }
 }
@@ -3768,8 +4137,20 @@ async fn a_bitcoin_maximum_is_quoted_for_the_memo_it_carries() {
         ]
     );
     assert_eq!(prepared.fee, 150_000 - rent);
-    let refused = build(plain, rate.clone(), memo("rent")).await.unwrap_err();
-    assert!(refused.to_string().contains("Insufficient"), "{refused}");
+    // The rate over the transaction built, its memo's output and no change.
+    let vsize = crate::send::bitcoin::estimate_vsize(
+        prepared
+            .inputs
+            .iter()
+            .map(|input| input.utxo.script_pubkey.as_slice()),
+        prepared.outputs.iter().map(|(script, _)| script.len()),
+    )
+    .unwrap();
+    assert_eq!(prepared.fee, rate.parse::<u64>().unwrap() * vsize);
+    for over in [rent + 1, plain] {
+        let refused = build(over, rate.clone(), memo("rent")).await.unwrap_err();
+        assert!(refused.to_string().contains("Insufficient"), "{refused}");
+    }
 
     // 81 bytes, one more than an `OP_RETURN` memo carries: quoted as 80.
     let longest = "m".repeat(80);

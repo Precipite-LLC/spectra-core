@@ -451,21 +451,20 @@ impl AptosClient {
     }
 
     /// No usable signature is sent. The node executes this exact
-    /// transaction, a `delegation_pool::{function}` call, at its current ledger
-    /// state and reports the gas needed and resulting events.
+    /// transaction, a `delegation_pool::{function}` call carrying `max_gas`,
+    /// at its current ledger state with the gas terms it carries, and reports
+    /// the gas it used and the events it emitted. An answer that used more
+    /// than `max_gas` is not this transaction's.
     pub(crate) async fn simulate_staking(
         &self,
         simulation: &[u8],
         function: &str,
-        estimate: bool,
+        max_gas: u64,
         amount: u64,
-    ) -> Result<(u64, u64), ApiError> {
-        let path = if estimate {
-            "/transactions/simulate?estimate_max_gas_amount=true"
-        } else {
-            "/transactions/simulate"
-        };
-        let result = self.post_signed_bcs(path, simulation).await?;
+    ) -> Result<u64, ApiError> {
+        let result = self
+            .post_signed_bcs("/transactions/simulate", simulation)
+            .await?;
         let tx = result
             .as_array()
             .filter(|v| v.len() == 1)
@@ -477,14 +476,15 @@ impl AptosClient {
                 tx["vm_status"]
             )));
         }
-        let number = |key: &str| {
-            tx[key]
-                .as_str()
-                .and_then(|s| s.parse::<u64>().ok())
-                .or_decode("Aptos simulation: invalid gas")
-        };
-        let gas = number("gas_used")?;
-        let maximum = number("max_gas_amount")?;
+        let gas = tx["gas_used"]
+            .as_str()
+            .and_then(|s| s.parse::<u64>().ok())
+            .or_decode("Aptos simulation: invalid gas")?;
+        if gas > max_gas {
+            return Err(ApiError::decode(
+                "Aptos simulation: more gas used than the transaction carries",
+            ));
+        }
         let (event, field) = match function {
             "add_stake" => ("AddStake", "amount_added"),
             "unlock" => ("UnlockStake", "amount_unlocked"),
@@ -515,7 +515,7 @@ impl AptosClient {
                 "Aptos delegation would adjust the reviewed amount; select an exact supported amount",
             ));
         }
-        Ok((gas, maximum))
+        Ok(gas)
     }
 
     pub(crate) async fn fetch_delegation(

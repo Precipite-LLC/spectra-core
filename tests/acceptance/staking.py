@@ -19,7 +19,8 @@ from harness import (ABANDON, ARGS, POLKADOT_ASSET_HUB_VERSION, SUI_GENESIS, Jso
 def aptos_call(raw):
     """The entry function, arguments, max gas and Ed25519 signature of an
     Aptos SignedTransaction's BCS: an entry-function call without type
-    arguments, as delegation calls are."""
+    arguments, as delegation calls are. A transaction whose gas fee payer
+    `0x0` pays, signed by nobody, has no signature (None)."""
     at = 0
 
     def take(n):
@@ -47,7 +48,10 @@ def aptos_call(raw):
     arguments = [vector() for _ in range(uleb())]
     max_gas = int.from_bytes(take(8), 'little')
     take(8 + 8 + 1)
-    assert take(1) == b'\x00', 'an Ed25519 authenticator'
+    if take(1) == b'\x03':
+        assert raw[at:] == b'\x04\x00\x00' + bytes(32) + b'\x04', 'fee payer 0x0, nobody signing'
+        return function, arguments, max_gas, None
+    assert raw[at - 1] == 0, 'an Ed25519 authenticator'
     vector()
     return function, arguments, max_gas, vector()
 
@@ -186,10 +190,10 @@ class Node(JsonRpc):
             return self.reply(result)
         if path == '/transactions/simulate':
             function, arguments, max_gas, signature = aptos_call(body)
-            assert signature == bytes(64)
+            assert signature in (None, bytes(64)) and '?' not in self.path
             assert function == 'delegation_pool::add_stake'
             result = {'success': s['simulation'], 'vm_status': 'Executed' if s['simulation'] else 'ABORT', 'gas_used': '10000',
-                      'max_gas_amount': '200000' if 'estimate_max' in self.path else str(max_gas),
+                      'max_gas_amount': str(max_gas),
                       'events': [{'type': '0x1::delegation_pool::AddStake',
                                   'data': {'amount_added': str(int.from_bytes(arguments[1], 'little'))}}]}
             return self.reply([result])

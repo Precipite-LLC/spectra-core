@@ -233,44 +233,81 @@ impl TrongridClient {
         Ok(entries)
     }
 
-    /// Every TRC-20 the account holds, as contract and raw balance.
-    /// `/v1/accounts` reports no decimals or symbols.
+    /// Every TRC-20 the account holds, as contract and raw balance, from
+    /// `/{address}/trc20/balance` read page by page from one endpoint to
+    /// the page that names no next `fingerprint`. TronGrid reports no
+    /// decimals or symbols. An account holding more than one read takes is
+    /// refused rather than listed short, and a balance that does not parse
+    /// refuses the list rather than reading as none.
     pub async fn fetch_trc20_holdings(
         &self,
         address: &str,
     ) -> Result<Vec<(String, u128)>, ApiError> {
-        let resp: Value = race(&self.endpoints, |endpoint| async move {
-            self.client
-                .get_json(
-                    &format!("{}/{address}", endpoint.trim_end_matches('/')),
-                    RetryProfile::ChainRead,
-                )
-                .await
-        })
-        .await?;
-        let mut held: Vec<(String, u128)> = Vec::new();
-        for entry in resp
-            .pointer("/data/0/trc20")
-            .and_then(|v| v.as_array())
-            .map(|v| v.as_slice())
-            .unwrap_or_default()
-        {
-            let Some(map) = entry.as_object() else {
-                continue;
-            };
-            for (contract, balance) in map {
-                let Some(raw) = balance.as_str().and_then(|s| s.parse::<u128>().ok()) else {
-                    continue;
+        race(&self.endpoints, |endpoint| async move {
+            let first = format!(
+                "{}/{address}/trc20/balance?limit={TRC20_PAGE}",
+                endpoint.trim_end_matches('/')
+            );
+            let mut held: Vec<(String, u128)> = Vec::new();
+            let mut seen = std::collections::HashSet::new();
+            let mut fingerprint: Option<String> = None;
+            for _ in 0..TRC20_PAGES {
+                let url = match &fingerprint {
+                    Some(next) => format!(
+                        "{first}&fingerprint={}",
+                        crate::api::history_page::query_value(next)
+                    ),
+                    None => first.clone(),
                 };
-                if raw == 0 {
-                    continue;
+                let page: Value = self.client.get_json(&url, RetryProfile::ChainRead).await?;
+                for row in page["data"]
+                    .as_array()
+                    .or_decode("TronGrid TRC-20 balances: missing data")?
+                {
+                    let row = row
+                        .as_object()
+                        .or_decode("TronGrid TRC-20 balances: invalid row")?;
+                    for (contract, balance) in row {
+                        let raw = balance
+                            .as_str()
+                            .and_then(|balance| balance.parse::<u128>().ok())
+                            .or_decode("TronGrid TRC-20 balances: invalid balance")?;
+                        if !seen.insert(contract.clone()) {
+                            return Err(ApiError::decode(
+                                "TronGrid TRC-20 balances: a token listed twice",
+                            ));
+                        }
+                        if raw > 0 {
+                            held.push((contract.clone(), raw));
+                        }
+                    }
                 }
-                held.push((contract.clone(), raw));
+                match page["meta"]["fingerprint"]
+                    .as_str()
+                    .filter(|next| !next.is_empty())
+                {
+                    None => return Ok(held),
+                    Some(next) if fingerprint.as_deref() == Some(next) => {
+                        return Err(ApiError::decode(
+                            "TronGrid TRC-20 balances: a page repeated its fingerprint",
+                        ));
+                    }
+                    Some(next) => fingerprint = Some(next.to_string()),
+                }
             }
-        }
-        Ok(held)
+            Err(ApiError::rejected(format!(
+                "TronGrid lists more TRC-20 tokens than the {} one read takes",
+                TRC20_PAGE * TRC20_PAGES
+            )))
+        })
+        .await
     }
 }
+
+/// TRC-20 balances asked for at once, the most `/trc20/balance` pages; and
+/// the most pages one read takes before it is refused.
+const TRC20_PAGE: usize = 200;
+const TRC20_PAGES: usize = 50;
 
 fn data(response: &Value) -> Result<&Vec<Value>, ApiError> {
     response
@@ -578,5 +615,107 @@ mod history_tests {
             .await
             .is_err()
         );
+    }
+}
+
+#[cfg(test)]
+mod holdings_tests {
+    use super::*;
+    use wiremock::matchers::{method, path};
+    use wiremock::{Mock, MockServer, Request, ResponseTemplate};
+
+    const ME: &str = "TKHuVq1oKVruCGLvqVexFs6dawKv6fQgFs";
+
+    /// TronGrid holding `count` tokens, each of balance its number plus
+    /// one, answering `/trc20/balance` as it pages: at most `limit` and
+    /// `max_rows` a page, each page naming the next by `fingerprint` until
+    /// the last. `endless` names a next page past the last too.
+    async fn trongrid(count: usize, max_rows: usize, endless: bool) -> MockServer {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path(format!("/v1/accounts/{ME}/trc20/balance")))
+            .respond_with(move |request: &Request| {
+                let query = |name: &str| {
+                    request
+                        .url
+                        .query_pairs()
+                        .find(|(key, _)| key == name)
+                        .map(|(_, value)| value.into_owned())
+                };
+                let limit: usize = query("limit").unwrap().parse().unwrap();
+                let start: usize = query("fingerprint")
+                    .map_or(0, |at| at.strip_prefix("at+").unwrap().parse().unwrap());
+                let end = (start + limit.min(max_rows)).min(count);
+                let data: Vec<_> = (start..end)
+                    .map(|n| serde_json::json!({ format!("TOKEN{n:05}"): (n + 1).to_string() }))
+                    .collect();
+                let mut meta = serde_json::json!({"page_size": data.len()});
+                if end < count || endless {
+                    meta["fingerprint"] = format!("at+{end}").into();
+                }
+                ResponseTemplate::new(200)
+                    .set_body_json(serde_json::json!({"data": data, "success": true, "meta": meta}))
+            })
+            .mount(&server)
+            .await;
+        server
+    }
+
+    fn client(server: &MockServer) -> TrongridClient {
+        TrongridClient::new(std::sync::Arc::new(vec![format!(
+            "{}/v1/accounts",
+            server.uri()
+        )]))
+    }
+
+    /// Holdings past one page, and past pages shorter than the 200 asked,
+    /// are read to the page that names no next one.
+    #[tokio::test]
+    async fn trc20_holdings_are_read_to_the_last_page() {
+        for max_rows in [200, 50] {
+            let server = trongrid(450, max_rows, false).await;
+            let held = client(&server).fetch_trc20_holdings(ME).await.unwrap();
+            assert_eq!(held.len(), 450, "{max_rows}");
+            assert_eq!(held[449], ("TOKEN00449".to_string(), 450));
+        }
+    }
+
+    /// An account listing more tokens than one read takes is refused
+    /// rather than listed short, and so is a page naming itself as the next
+    /// or a balance that does not parse.
+    #[tokio::test]
+    async fn trc20_holdings_past_the_bound_or_unreadable_are_refused() {
+        let server = trongrid(TRC20_PAGE * TRC20_PAGES + 1, 200, false).await;
+        assert!(matches!(
+            client(&server).fetch_trc20_holdings(ME).await,
+            Err(ApiError::Rejected(_))
+        ));
+        let server = trongrid(TRC20_PAGE * TRC20_PAGES, 200, false).await;
+        assert_eq!(
+            client(&server)
+                .fetch_trc20_holdings(ME)
+                .await
+                .unwrap()
+                .len(),
+            TRC20_PAGE * TRC20_PAGES
+        );
+        let server = trongrid(10, 200, true).await;
+        assert!(matches!(
+            client(&server).fetch_trc20_holdings(ME).await,
+            Err(ApiError::Decode(_))
+        ));
+
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "data": [{"TOKEN00001": "12"}, {"TOKEN00002": "twelve"}],
+                "success": true, "meta": {"page_size": 2},
+            })))
+            .mount(&server)
+            .await;
+        assert!(matches!(
+            client(&server).fetch_trc20_holdings(ME).await,
+            Err(ApiError::Decode(_))
+        ));
     }
 }

@@ -1,8 +1,10 @@
-//! A native script's time bounds read branch by branch, against an
-//! evaluation of its JSON written here from cardano-ledger's
-//! `evalTimelock`: a spend valid from `start` (inclusive) until `ttl`
-//! (exclusive) meets `after s` when it has a start of at least `s`, and
-//! `before s` when it has an end of at most `s`.
+//! A native script's keys and time bounds, against an evaluation of its JSON
+//! written here from cardano-ledger's `evalTimelock`: a spend valid from
+//! `start` (inclusive) until `ttl` (exclusive) meets `after s` when it has a
+//! start of at least `s`, and `before s` when it has an end of at most `s`;
+//! a set of keys meets every `sig` naming one of them. And against the
+//! ledger's own cases and CSL's encoding (`cardano-multisig.json`'s
+//! `evaluation`, from tests/vectors/generate-cardano-multisig-vectors.cjs).
 
 use super::*;
 use serde_json::{Value, json};
@@ -64,10 +66,12 @@ fn evaluate(script: &Value, signed: &[String], start: Option<u64>, ttl: Option<u
     }
 }
 
-/// Every set of the keys `script` names.
+/// Every set of the keys `script` names, each key once.
 fn key_sets(script: &Value) -> Vec<Vec<String>> {
     fn named(script: &Value, keys: &mut Vec<String>) {
-        if let Some(key) = script["keyHash"].as_str() {
+        if let Some(key) = script["keyHash"].as_str()
+            && !keys.iter().any(|named| named == key)
+        {
             keys.push(key.to_string());
         }
         for inner in script["scripts"].as_array().into_iter().flatten() {
@@ -92,10 +96,36 @@ fn hashes(keys: &[String]) -> Vec<[u8; 28]> {
         .collect()
 }
 
+/// The keys a `sig` names whose every enclosing part `holds` for every key.
+fn live_keys(script: &Value, holds: &dyn Fn(&Value) -> bool, found: &mut Vec<[u8; 28]>) {
+    if !holds(script) {
+        return;
+    }
+    if let Some(key) = script["keyHash"].as_str() {
+        let key = hashes(&[key.to_string()])[0];
+        if !found.contains(&key) {
+            found.push(key);
+        }
+    }
+    for inner in script["scripts"].as_array().into_iter().flatten() {
+        live_keys(inner, holds, found);
+    }
+}
+
+/// The smallest set of keys that satisfies `script` for a spend valid from
+/// `start` until `ttl`, every set tried.
+fn fewest(script: &Value, start: Option<u64>, ttl: Option<u64>) -> Option<u64> {
+    key_sets(script)
+        .iter()
+        .filter(|signed| evaluate(script, signed, start, ttl))
+        .map(|signed| signed.len() as u64)
+        .min()
+}
+
 /// Checks `script` in every slot to `horizon`, which lies past every bound
-/// it names, so that whether it can be spent no longer changes there. Each
-/// key is named once, so the fewest signatures that satisfy it is the
-/// smallest set of keys that does.
+/// it names, so that whether it can be spent no longer changes there. Keys
+/// count once each: the fewest signatures that satisfy it is the smallest
+/// set of distinct keys that does.
 fn check(script: &Value, horizon: u64) {
     let parsed = parse(script);
     let sets = key_sets(script);
@@ -121,18 +151,24 @@ fn check(script: &Value, horizon: u64) {
                     assert!(holds, "{context} refuses {signed:?}");
                 }
                 assert_eq!(
-                    parsed.satisfied(&hashes(signed), start, ttl),
+                    parsed.satisfied(&hashes(signed), start, Some(ttl)),
                     holds,
                     "{context} {signed:?}"
                 );
             }
-            let fewest = sets
-                .iter()
-                .filter(|signed| evaluate(script, signed, start, Some(ttl)))
-                .map(|signed| signed.len() as u64)
-                .min();
+            let fewest = fewest(script, start, Some(ttl));
             assert!(fewest.is_some(), "{context}");
-            assert_eq!(parsed.fewest_signers(start, ttl), fewest, "{context}");
+            assert_eq!(parsed.fewest_signers(start, Some(ttl)), fewest, "{context}");
+            let mut live = Vec::new();
+            live_keys(
+                script,
+                &|part| evaluate(part, &every_key, start, Some(ttl)),
+                &mut live,
+            );
+            let mut counting = parsed.counting_keys(start, Some(ttl));
+            live.sort_unstable();
+            counting.sort_unstable();
+            assert_eq!(counting, live, "{context}");
         }
         assert_eq!(
             parsed.spendable_from(now),
@@ -149,6 +185,12 @@ fn check(script: &Value, horizon: u64) {
         _ => (None, Some(0)),
     };
     assert_eq!(parsed.validity(), validity, "{script}");
+    // The account's threshold: the fewest keys in the slot most favourable
+    // to the script.
+    let most_favourable = (0..=horizon)
+        .filter_map(|slot| fewest(script, Some(slot), Some(slot + 1)))
+        .min();
+    assert_eq!(parsed.min_signers(), most_favourable, "{script}");
 }
 
 /// In every slot, a spend's validity meets the bounds of each branch that
@@ -183,8 +225,36 @@ fn a_spend_meets_the_bounds_of_every_branch_it_can_satisfy() {
                 all(vec![sig('c'), after(80)]),
             ],
         ),
-        all(vec![sig('a'), after(100), before(50)]),
         sig('a'),
+        // A key two branches name, under bounds of its own in each.
+        all(vec![
+            any(vec![sig('a'), sig('b')]),
+            any(vec![sig('a'), sig('c')]),
+        ]),
+        at_least(
+            2,
+            vec![
+                all(vec![sig('a'), sig('b')]),
+                all(vec![sig('a'), sig('c')]),
+                all(vec![sig('b'), sig('c')]),
+            ],
+        ),
+        any(vec![
+            all(vec![sig('a'), before(100)]),
+            all(vec![sig('a'), sig('b'), after(200)]),
+        ]),
+        at_least(
+            2,
+            vec![
+                any(vec![sig('a'), all(vec![sig('b'), before(100)])]),
+                all(vec![sig('a'), after(50)]),
+                at_least(1, vec![sig('b'), sig('c')]),
+            ],
+        ),
+        any(vec![
+            all(vec![sig('a'), after(200), before(100)]),
+            all(vec![sig('a'), sig('b')]),
+        ]),
     ] {
         check(&script, 300);
     }
@@ -198,11 +268,14 @@ fn an_expired_branch_beside_an_open_one_leaves_the_account_spendable() {
     let [a, b] = [hashes(&[key('a')]), hashes(&[key('b')])];
     // Before 100 either key spends, until 100.
     assert_eq!(script.spend_validity(50, 7_250), Some((None, 100)));
-    assert!(script.satisfied(&a, None, 100) && script.satisfied(&b, None, 100));
+    assert!(script.satisfied(&a, None, Some(100)) && script.satisfied(&b, None, Some(100)));
     // From 100 on, B alone, for as long as asked.
     assert_eq!(script.spend_validity(150, 7_350), Some((None, 7_350)));
-    assert_eq!(script.fewest_signers(None, 7_350), Some(1));
-    assert!(script.satisfied(&b, None, 7_350) && !script.satisfied(&a, None, 7_350));
+    assert_eq!(script.fewest_signers(None, Some(7_350)), Some(1));
+    assert!(script.satisfied(&b, None, Some(7_350)) && !script.satisfied(&a, None, Some(7_350)));
+    // A's signature counts for nothing there.
+    assert_eq!(script.counting_keys(None, Some(7_350)), b);
+    assert_eq!(script.counting_keys(None, Some(100)), [a[0], b[0]].to_vec());
 }
 
 /// `atLeast 2 of [sig A, sig B, after 50]`: before slot 50 both keys spend.
@@ -211,9 +284,9 @@ fn a_start_not_yet_reached_asks_for_more_signatures_instead() {
     let script = parse(&at_least(2, vec![sig('a'), sig('b'), after(50)]));
     assert_eq!(script.validity(), (None, None));
     assert_eq!(script.spend_validity(10, 7_210), Some((None, 7_210)));
-    assert_eq!(script.fewest_signers(None, 7_210), Some(2));
+    assert_eq!(script.fewest_signers(None, Some(7_210)), Some(2));
     assert_eq!(script.spend_validity(60, 7_260), Some((Some(50), 7_260)));
-    assert_eq!(script.fewest_signers(Some(50), 7_260), Some(1));
+    assert_eq!(script.fewest_signers(Some(50), Some(7_260)), Some(1));
 }
 
 /// `all[sig C, any[all[sig A, before 100], all[sig B, after 50]]]`: each
@@ -245,10 +318,6 @@ fn a_script_whose_every_branch_has_expired_is_locked_for_good() {
     assert_eq!(script.spend_validity(150, 7_350), Some((None, 200)));
     assert_eq!(script.spend_validity(250, 7_450), None);
     assert_eq!(script.spendable_from(250), None);
-    // Nor can a script whose bounds contradict each other be spent at all.
-    let never = parse(&all(vec![sig('a'), after(100), before(50)]));
-    assert_eq!(never.validity(), (None, Some(0)));
-    assert_eq!(never.spendable_from(0), None);
 }
 
 /// A script that cannot be spent yet names the first slot it can be.
@@ -264,4 +333,131 @@ fn a_script_not_yet_spendable_names_its_first_slot() {
     let later = parse(&all(vec![sig('a'), after(50)]));
     assert_eq!(later.validity(), (Some(50), None));
     assert_eq!(later.spendable_from(10), Some(50));
+}
+
+/// A key named in two branches counts once: `all[any[A, B], any[A, C]]` is
+/// satisfied by A alone, and two of `all[A, B]`, `all[A, C]` and
+/// `all[B, C]` by three keys.
+#[test]
+fn a_key_two_branches_name_counts_once() {
+    let shared = parse(&all(vec![
+        any(vec![sig('a'), sig('b')]),
+        any(vec![sig('a'), sig('c')]),
+    ]));
+    assert_eq!(shared.fewest_signers(None, Some(100)), Some(1));
+    assert_eq!(shared.min_signers(), Some(1));
+    let pairs = parse(&at_least(
+        2,
+        vec![
+            all(vec![sig('a'), sig('b')]),
+            all(vec![sig('a'), sig('c')]),
+            all(vec![sig('b'), sig('c')]),
+        ],
+    ));
+    assert_eq!(pairs.fewest_signers(None, Some(100)), Some(3));
+    assert_eq!(pairs.min_signers(), Some(3));
+}
+
+/// The account's threshold reads the bounds: a branch no slot admits asks
+/// for nothing, and one open only before a slot counts as its slots do.
+#[test]
+fn the_accounts_threshold_is_the_fewest_in_its_most_favourable_slot() {
+    let impossible_branch = parse(&any(vec![
+        all(vec![sig('a'), after(200), before(100)]),
+        all(vec![sig('a'), sig('b')]),
+    ]));
+    assert_eq!(impossible_branch.min_signers(), Some(2));
+    let early = parse(&any(vec![
+        all(vec![sig('a'), before(100)]),
+        all(vec![sig('a'), sig('b'), sig('c')]),
+    ]));
+    assert_eq!(early.min_signers(), Some(1));
+    assert_eq!(early.fewest_signers(Some(150), Some(200)), Some(3));
+}
+
+/// Refused: a script past 16 keys or 64 parts, and one no keys satisfy in
+/// any slot; the largest accepted is evaluated in full.
+#[test]
+fn a_script_past_its_bounds_or_never_satisfied_is_refused() {
+    let key = |index: usize| json!({"type": "sig", "keyHash": format!("{index:056x}")});
+    let refusal = |script: Value| {
+        NativeScript::parse(&script.to_string())
+            .unwrap_err()
+            .to_string()
+    };
+    assert_eq!(
+        refusal(all((0..17).map(key).collect())),
+        "A Cardano multisig script names at most 16 keys in at most 64 parts."
+    );
+    let parts: Vec<Value> = (0..64).map(|index| key(index % 4)).collect();
+    assert!(refusal(any(parts)).contains("at most 64 parts"));
+    for never in [
+        all(vec![sig('a'), after(100), before(50)]),
+        all(vec![sig('a'), any(Vec::new())]),
+    ] {
+        assert_eq!(
+            refusal(never),
+            "No keys satisfy this script in any slot: its funds can never be spent."
+        );
+    }
+    let widest = parse(&all((0..16).map(key).collect()));
+    assert_eq!(widest.min_signers(), Some(16));
+    let half = parse(&at_least(8, (0..16).map(key).collect()));
+    assert_eq!(half.fewest_signers(None, None), Some(8));
+    // One of each two neighbours on a ring of sixteen keys: no seven keys
+    // do, as each covers two of the sixteen pairs.
+    let ring = parse(&all((0..16)
+        .map(|index| any(vec![key(index), key((index + 1) % 16)]))
+        .collect()));
+    assert_eq!(ring.min_signers(), Some(8));
+}
+
+fn fixture() -> Value {
+    serde_json::from_str(include_str!(
+        "../../../tests/fixtures/cardano-multisig.json"
+    ))
+    .unwrap()
+}
+
+/// Each evaluation case is the ledger's: the key-only scripts are the
+/// multi-signature cases of cardano-ledger's Shelley test suite, the rest
+/// judged by `evalTimelock` against open and closed intervals; each script's
+/// CBOR and hash are CSL's, and the fewest distinct keys within each
+/// interval is the smallest set that satisfies it. A script no keys satisfy
+/// in any slot is refused, though an interval that holds no slot satisfies
+/// it.
+#[test]
+fn evaluation_is_the_ledgers() {
+    let fixture = fixture();
+    let keys = &fixture["evaluation"]["keys"];
+    let number = |value: &Value| value.as_u64();
+    for vector in fixture["evaluation"]["scripts"].as_array().unwrap() {
+        let name = vector["name"].as_str().unwrap();
+        let script: NativeScript = serde_json::from_value(vector["json"].clone()).unwrap();
+        assert_eq!(hex::encode(script.cbor()), vector["cbor"], "{name}");
+        assert_eq!(hex::encode(script.hash()), vector["hash"], "{name}");
+        match NativeScript::parse(&vector["json"].to_string()) {
+            Ok(parsed) => assert_eq!(parsed, script, "{name}"),
+            Err(_) => assert_eq!(script.min_signers(), None, "{name}"),
+        }
+        for case in vector["cases"].as_array().unwrap() {
+            let signed: Vec<[u8; 28]> = case["signers"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|signer| hashes(&[keys[signer.as_str().unwrap()].as_str().unwrap().into()])[0])
+                .collect();
+            let (start, end) = (number(&case["start"]), number(&case["end"]));
+            assert_eq!(
+                script.satisfied(&signed, start, end),
+                case["holds"].as_bool().unwrap(),
+                "{name} {case}"
+            );
+            assert_eq!(
+                script.fewest_signers(start, end),
+                number(&case["fewest"]),
+                "{name} {case}"
+            );
+        }
+    }
 }

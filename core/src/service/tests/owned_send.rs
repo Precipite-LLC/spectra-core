@@ -18,9 +18,20 @@ const HOLDING: &str = "ethereum:native";
 /// An Ethereum node that answers every read an owned send makes. A pending
 /// transaction it is asked about has nonce 7.
 async fn node() -> MockServer {
+    // Offered 10 gwei and a 3 gwei tip, above what the network asks now.
+    node_reporting(json!({
+        "nonce": "0x7",
+        "maxFeePerGas": "0x2540be400",
+        "maxPriorityFeePerGas": "0xb2d05e00"
+    }))
+    .await
+}
+
+/// [`node`], answering `eth_getTransactionByHash` with `pending`.
+async fn node_reporting(pending: Value) -> MockServer {
     let server = MockServer::start().await;
     Mock::given(any())
-        .respond_with(|request: &Request| {
+        .respond_with(move |request: &Request| {
             let body: Value = request.body_json().unwrap();
             let answer = |call: &Value| {
                 let result = match call["method"].as_str().unwrap() {
@@ -32,13 +43,7 @@ async fn node() -> MockServer {
                     "eth_feeHistory" => {
                         json!({"baseFeePerGas":["0x3b9aca00"],"reward":[["0x77359400"]]})
                     }
-                    // Offered 10 gwei and a 3 gwei tip, above what the
-                    // network asks now.
-                    "eth_getTransactionByHash" => json!({
-                        "nonce": "0x7",
-                        "maxFeePerGas": "0x2540be400",
-                        "maxPriorityFeePerGas": "0xb2d05e00"
-                    }),
+                    "eth_getTransactionByHash" => pending.clone(),
                     other => panic!("unexpected RPC {other}"),
                 };
                 json!({"jsonrpc":"2.0","id":call["id"],"result":result})
@@ -292,6 +297,239 @@ async fn a_replacement_resends_the_exact_amount_and_a_cancellation_sends_nothing
         ),
         (SOURCE, "0", 7)
     );
+}
+
+/// A pending send this wallet signed is replaced from the bytes it signed:
+/// its nonce and fees are known here, so a node that reports others for its
+/// hash, however high, does not set the replacement's, for a speed-up or a
+/// cancellation. It signed at the network's 4 gwei and 2 gwei tip; the
+/// replacement raises both 20%.
+#[tokio::test]
+async fn a_send_signed_here_is_replaced_from_its_own_signed_bytes() {
+    const SIGNER: &str = "0x9858EfFD232B4033E47d90003D41EC34EcaEda94";
+    let server = node_reporting(json!({
+        "nonce": "0x9",
+        "maxFeePerGas": format!("0x{:x}", 10u128.pow(24)),
+        "maxPriorityFeePerGas": format!("0x{:x}", 10u128.pow(24))
+    }))
+    .await;
+    let (service, _database) = wallets(vec![server.uri()], &format!("0x{}", "44".repeat(20))).await;
+    let secrets = Arc::new(crate::secrets::backends::InMemorySecretStore::new());
+    service.set_secret_store(secrets.clone());
+    crate::secrets::wallet::store_seed_phrase(
+        &*secrets,
+        "signer",
+        "abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon about",
+        &Default::default(),
+        None,
+    )
+    .unwrap();
+    let mut signer = WalletState::single_address(
+        "signer",
+        "Signer",
+        Chain::Ethereum,
+        SIGNER,
+        Some("m/44'/60'/0'/0/0".into()),
+        false,
+    );
+    let mut ether = Chain::Ethereum.native_holding_template();
+    ether.amount = "10".into();
+    signer.holdings.push(ether);
+    service.upsert_wallet(signer).await.unwrap();
+    let built = service
+        .build_owned_send(super::super::send_review::SendReviewInput {
+            wallet_id: "signer".into(),
+            ..input(OTHER, "0.5")
+        })
+        .await
+        .unwrap();
+    let signed = service
+        .sign_send(built.id.clone(), built.review_digest.clone(), None, None)
+        .await
+        .unwrap();
+    let mut record = pending_send(
+        &signed.id,
+        OTHER,
+        "0.5",
+        signed.transaction_hash.as_deref().unwrap(),
+    );
+    record.wallet_id = Some("signer".into());
+    service.upsert_history_records(vec![record]).await.unwrap();
+    for cancel in [false, true] {
+        let draft = service
+            .replacement_draft(signed.id.clone(), cancel)
+            .await
+            .unwrap();
+        assert_eq!(
+            (
+                draft.nonce,
+                draft.max_fee_gwei.as_str(),
+                draft.priority_fee_gwei.as_str()
+            ),
+            (7, "4.8", "2.4"),
+            "cancel {cancel}"
+        );
+    }
+}
+
+/// A pending send signed elsewhere is replaced from the fees a node reports
+/// for it only within the ceilings the network's suggested fees are held
+/// to: a max fee whose raise passes twice the base-fee ceiling and the tip
+/// ceiling (200,500 gwei on Ethereum), or a tip whose raise passes the tip
+/// ceiling (500 gwei), is refused rather than drafted.
+#[tokio::test]
+async fn a_node_reported_fee_a_replacement_would_raise_past_its_ceiling_is_refused() {
+    for (max_fee_gwei, tip_gwei, refusal) in [
+        (
+            170_000u128,
+            3u128,
+            "The replacement's max fee is 204000 gwei a gas, above the 200500 gwei Spectra pays at most.",
+        ),
+        (
+            1_000,
+            450,
+            "The replacement's priority fee is 540 gwei a gas, above the 500 gwei Spectra tips at most.",
+        ),
+    ] {
+        let gwei = |value: u128| format!("0x{:x}", value * 1_000_000_000);
+        let server = node_reporting(json!({
+            "nonce": "0x7",
+            "maxFeePerGas": gwei(max_fee_gwei),
+            "maxPriorityFeePerGas": gwei(tip_gwei)
+        }))
+        .await;
+        let (service, _database) =
+            wallets(vec![server.uri()], &format!("0x{}", "44".repeat(20))).await;
+        service
+            .upsert_history_records(vec![pending_send(
+                "pending",
+                OTHER,
+                "1",
+                &format!("0x{}", "aa".repeat(32)),
+            )])
+            .await
+            .unwrap();
+        for cancel in [false, true] {
+            let error = service
+                .replacement_draft("pending".into(), cancel)
+                .await
+                .unwrap_err()
+                .to_string();
+            assert_eq!(error, refusal);
+        }
+    }
+}
+
+mod replacement_tests {
+    use super::super::{replacement_fees, signed_evm_terms};
+    use crate::api::evm_json_rpc::EvmFeeEstimate;
+    use crate::registry::Chain;
+
+    const GWEI: u128 = 1_000_000_000;
+
+    fn pending(max_fee_gwei: u128, tip_gwei: u128) -> EvmFeeEstimate {
+        EvmFeeEstimate {
+            max_fee_per_gas_wei: max_fee_gwei * GWEI,
+            priority_fee_wei: tip_gwei * GWEI,
+        }
+    }
+
+    /// The nonce, fees and network of each transaction ethers signed for
+    /// these fields are read back from its signed bytes: EIP-1559 transfers
+    /// at 4 gwei and a 2 gwei tip, and legacy ones at their one gas price,
+    /// whose network is in `v`. Bytes of another shape, or with anything
+    /// after the transaction, are not read.
+    #[test]
+    fn signed_bytes_give_back_the_nonce_and_fees_they_were_signed_with() {
+        let raw = |value: &serde_json::Value| {
+            hex::decode(value.as_str().unwrap().trim_start_matches("0x")).unwrap()
+        };
+        let nft: serde_json::Value = serde_json::from_str(include_str!(
+            "../../../tests/fixtures/nft-transfer-vectors.json"
+        ))
+        .unwrap();
+        let fees = |fees: EvmFeeEstimate| (fees.max_fee_per_gas_wei, fees.priority_fee_wei);
+        for case in [&nft["signed"]["erc721"], &nft["signed"]["erc1155"]] {
+            let (chain_id, signed) = signed_evm_terms(&raw(&case["raw"])).unwrap();
+            assert_eq!(chain_id, 1);
+            assert_eq!(signed.nonce, case["nonce"].as_u64().unwrap());
+            assert_eq!(fees(signed.fees), fees(pending(4, 2)));
+        }
+        let legacy: serde_json::Value = serde_json::from_str(include_str!(
+            "../../../tests/fixtures/evm-legacy-transactions.json"
+        ))
+        .unwrap();
+        for case in legacy["transactions"].as_array().unwrap() {
+            let (chain_id, signed) = signed_evm_terms(&raw(&case["raw"])).unwrap();
+            let price: u128 = case["gas_price"].as_str().unwrap().parse().unwrap();
+            assert_eq!(
+                chain_id,
+                case["chain_id"].as_u64().unwrap(),
+                "{}",
+                case["name"]
+            );
+            assert_eq!(signed.nonce, case["nonce"].as_u64().unwrap());
+            assert_eq!(fees(signed.fees), (price, price));
+        }
+        let signed = raw(&nft["signed"]["erc721"]["raw"]);
+        let mut trailing = signed.clone();
+        trailing.push(0);
+        for bytes in [&signed[1..], &trailing[..], &[1u8, 0xc0][..], &[][..]] {
+            assert!(signed_evm_terms(bytes).is_none(), "{}", hex::encode(bytes));
+        }
+    }
+
+    /// A replacement raises each fee 20%, or takes the network's where that
+    /// is more, and is held to the ceilings the network's are: the tip to
+    /// the tip ceiling, the max fee to twice the base-fee ceiling and the
+    /// tip ceiling, and a legacy network's one gas price to its tip ceiling.
+    /// A raise to exactly a ceiling is drafted.
+    #[test]
+    fn a_replacement_is_held_to_the_ceilings_a_suggested_fee_is() {
+        let drafted = |chain, suggested: (&str, &str), old| {
+            replacement_fees(chain, suggested.0, suggested.1, &old)
+                .map(|bump| (bump.max_fee_gwei, bump.priority_fee_gwei))
+                .map_err(|error| error.to_string())
+        };
+        assert_eq!(
+            drafted(Chain::Ethereum, ("4", "2"), pending(10, 3)),
+            Ok(("12".into(), "3.6".into()))
+        );
+        assert_eq!(
+            drafted(Chain::Ethereum, ("40", "20"), pending(10, 3)),
+            Ok(("40".into(), "20".into()))
+        );
+        // 200,500 gwei and 500 gwei are Ethereum's ceilings, 1.2 times
+        // 167,083.3… and 416.6… gwei.
+        assert_eq!(
+            drafted(
+                Chain::Ethereum,
+                ("4", "2"),
+                EvmFeeEstimate {
+                    max_fee_per_gas_wei: 200_500 * GWEI * 10 / 12,
+                    priority_fee_wei: 500 * GWEI * 10 / 12,
+                }
+            ),
+            Ok(("200500".into(), "500".into()))
+        );
+        assert_eq!(
+            drafted(Chain::Ethereum, ("4", "2"), pending(167_084, 3)),
+            Err("The replacement's max fee is 200500.8 gwei a gas, above the 200500 gwei Spectra pays at most.".into())
+        );
+        assert_eq!(
+            drafted(Chain::Ethereum, ("4", "2"), pending(1_000, 417)),
+            Err("The replacement's priority fee is 500.4 gwei a gas, above the 500 gwei Spectra tips at most.".into())
+        );
+        assert!(Chain::EthereumClassic.evm_legacy_transactions());
+        assert_eq!(
+            drafted(Chain::EthereumClassic, ("1", "1"), pending(400, 400)),
+            Ok(("480".into(), "480".into()))
+        );
+        assert_eq!(
+            drafted(Chain::EthereumClassic, ("1", "1"), pending(417, 417)),
+            Err("The replacement's gas price is 500.4 gwei, above the 500 gwei Spectra pays at most.".into())
+        );
+    }
 }
 
 mod shortcut_amount_tests {

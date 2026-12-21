@@ -2,90 +2,12 @@
 //! transactions, and a transfer's send preview.
 use super::protocols::{StagedAmount, protocol_u64};
 use super::*;
-use crate::api::aptos_rest::AptosSimulation;
-use crate::send::aptos::PreparedAptosTransfer;
+use crate::send::aptos::{MAX_GAS, gas_unit_price, measured_gas, require_simulated};
 use crate::send::payload::SignedPayload;
 use crate::send::preview_types::SendPreview;
 
 /// APT as `coin::transfer` names it.
 const APT: &str = "0x1::aptos_coin::AptosCoin";
-
-/// The most gas a transfer is signed for, in gas units. At the network's
-/// minimum price of 100 octas a unit, a transfer to an address holding none
-/// of the asset uses about 5,500, nearly all of it the storage fee for the
-/// recipient's new store, and a sender's first transaction about 5,000 more
-/// for its account; storage fees are set in octas, so they take fewer units
-/// at a higher price. A transfer's measuring simulation carries this
-/// maximum.
-const MAX_TRANSFER_GAS: u64 = 20_000;
-
-/// The most a gas unit may cost, in octas: a hundred times the network's
-/// minimum (`min_price_per_gas_unit`, 100), which its estimate answers
-/// while blocks are not full. One node's estimate above it is refused
-/// rather than signed.
-const MAX_GAS_UNIT_PRICE: u64 = 10_000;
-
-/// The node's gas unit price, refused when zero or above
-/// [`MAX_GAS_UNIT_PRICE`].
-async fn gas_unit_price(client: &AptosClient) -> Result<u64, SpectraBridgeError> {
-    let price = client.fetch_gas_price().await?;
-    if price == 0 {
-        return Err(SpectraBridgeError::invalid("Invalid fee"));
-    }
-    if price > MAX_GAS_UNIT_PRICE {
-        return Err(SpectraBridgeError::failed(
-            "Aptos asks a gas unit price of %@ octas, above the %@ octas Spectra pays at most.",
-            [price, MAX_GAS_UNIT_PRICE],
-        ));
-    }
-    Ok(price)
-}
-
-/// The gas a transfer whose simulation used `used` is signed for: half as
-/// much again, as the Aptos CLI signs (`adjust_gas_headroom`), since the
-/// state a transfer reads and writes can change before it lands, and never
-/// more than [`MAX_TRANSFER_GAS`].
-fn signed_gas(used: u64) -> u64 {
-    (used.saturating_mul(3) / 2).min(MAX_TRANSFER_GAS)
-}
-
-/// The gas `simulation` used, refused with the node's reason when it did
-/// not execute.
-fn executed(simulation: AptosSimulation) -> Result<u64, SpectraBridgeError> {
-    if !simulation.success {
-        return Err(SpectraBridgeError::failed(
-            "The node's simulation of this transfer failed: %@",
-            [simulation.vm_status],
-        ));
-    }
-    Ok(simulation.gas_used)
-}
-
-/// The gas `transfer` is signed for, from a simulation of it whose gas
-/// nobody pays: what the sender holds does not limit what is measured, and
-/// a transfer the sender cannot pay for is refused for its funds after.
-/// `transfer` carries [`MAX_TRANSFER_GAS`].
-async fn measured_gas(
-    client: &AptosClient,
-    transfer: &PreparedAptosTransfer,
-) -> Result<u64, SpectraBridgeError> {
-    let simulation = client
-        .simulate(&transfer.sponsored_simulation()?, transfer.max_gas)
-        .await?;
-    Ok(signed_gas(executed(simulation)?))
-}
-
-/// Refuse `transfer` unless a node's simulation of it as it is signed,
-/// paying its own gas, executes.
-async fn require_simulated(
-    client: &AptosClient,
-    transfer: &PreparedAptosTransfer,
-) -> Result<(), SpectraBridgeError> {
-    let simulation = client
-        .simulate(&transfer.unsigned_simulation()?, transfer.max_gas)
-        .await?;
-    executed(simulation).map(|_| ())
-}
 
 impl WalletService {
     /// Recheck a prepared Aptos transaction against the chain: its network,
@@ -159,7 +81,7 @@ impl WalletService {
                 "Insufficient APT for the reviewed gas budget",
             ));
         }
-        require_simulated(&client, prepared).await
+        require_simulated(&client, &prepared.unsigned_simulation()?, prepared.max_gas).await
     }
 
     /// Build a transfer for review: its gas measured by simulating it, half
@@ -209,7 +131,7 @@ impl WalletService {
                 token.unwrap_or(APT),
             )
         };
-        let gas = measured_gas(&client, &transfer(MAX_TRANSFER_GAS)?).await?;
+        let gas = measured_gas(&client, &transfer(MAX_GAS)?.sponsored_simulation()?).await?;
         let budget = u128::from(gas) * u128::from(price);
         let balance = AptosClient::new(
             self.endpoints_for(chain, &[EndpointCapability::Balance])
@@ -229,7 +151,7 @@ impl WalletService {
             ));
         }
         let prepared = transfer(gas)?;
-        require_simulated(&client, &prepared).await?;
+        require_simulated(&client, &prepared.unsigned_simulation()?, prepared.max_gas).await?;
         request.fee_amount = Some(crate::amount::decimal::from_units(
             budget,
             u32::from(chain.native_decimals()),
@@ -260,7 +182,7 @@ impl WalletService {
         .await?
         .octas;
         let gas = if balance == 0 {
-            MAX_TRANSFER_GAS
+            MAX_GAS
         } else {
             let client = AptosClient::new(
                 self.endpoints_for(chain, &[EndpointCapability::Verification])
@@ -273,12 +195,12 @@ impl WalletService {
                 balance,
                 client.fetch_account_info(address).await?.0,
                 price,
-                MAX_TRANSFER_GAS,
+                MAX_GAS,
                 crate::store::now_unix() as u64 + chain.aptos_transaction_lifetime_secs()?,
                 chain.aptos_chain_id()?,
                 APT,
             )?;
-            measured_gas(&client, &costliest).await?
+            measured_gas(&client, &costliest.sponsored_simulation()?).await?
         };
         let fee = u128::from(gas) * u128::from(price);
         let units = |value: u128| {

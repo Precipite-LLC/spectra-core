@@ -16,11 +16,17 @@ fn fixture() -> Value {
 }
 
 /// What the loopback node holds: the account's sequence and authentication
-/// key, and every request made, as `METHOD path`.
+/// key, its gas unit price, what a simulation of a transfer uses and
+/// whether it executes, every request made, as `METHOD path`, and every
+/// simulation asked for, as its BCS.
 struct Node {
     sequence: u64,
     key: String,
+    gas_price: u64,
+    gas_used: u64,
+    executes: bool,
     requests: Vec<String>,
+    simulations: Vec<Vec<u8>>,
 }
 
 async fn node() -> (MockServer, Arc<Mutex<Node>>) {
@@ -31,7 +37,11 @@ async fn node() -> (MockServer, Arc<Mutex<Node>>) {
             .as_str()
             .unwrap()
             .into(),
+        gas_price: 100,
+        gas_used: 1_000,
+        executes: true,
         requests: Vec::new(),
+        simulations: Vec::new(),
     }));
     let state = live.clone();
     let server = MockServer::start().await;
@@ -42,8 +52,15 @@ async fn node() -> (MockServer, Arc<Mutex<Node>>) {
             live.requests.push(format!("{} {path}", request.method));
             let body = match path.as_str() {
                 "/" => json!({"chain_id": 2, "ledger_version": "9"}),
-                "/estimate_gas_price" => json!({"gas_estimate": 100}),
+                "/estimate_gas_price" => json!({"gas_estimate": live.gas_price}),
                 "/view" => json!(["10000000000"]),
+                "/transactions/simulate" => {
+                    assert_eq!(request.url.query(), None, "no estimate replaces its terms");
+                    live.simulations.push(request.body.clone());
+                    json!([{"success": live.executes,
+                        "vm_status": if live.executes { "Executed successfully" } else { "Move abort" },
+                        "gas_used": live.gas_used.to_string()}])
+                }
                 path if path.starts_with("/accounts/") => json!({
                     "sequence_number": live.sequence.to_string(),
                     "authentication_key": live.key}),
@@ -54,6 +71,33 @@ async fn node() -> (MockServer, Arc<Mutex<Node>>) {
         .mount(&server)
         .await;
     (server, live)
+}
+
+/// The transfer a session holds.
+fn transfer_of(session: &MultisigSession) -> crate::send::aptos_multikey::AptosTransfer {
+    let data: Value = serde_json::from_str(&session.data).unwrap();
+    crate::send::aptos_multikey::decode(
+        &hex::decode(
+            data["transaction"]
+                .as_str()
+                .unwrap()
+                .trim_start_matches("0x"),
+        )
+        .unwrap(),
+    )
+    .unwrap()
+}
+
+/// The fixture's 2-of-3 policy, as a wallet holds it.
+fn multi_key_policy() -> String {
+    json!({"signaturesRequired": 2, "publicKeys": fixture()["keys"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|key| format!("{}-pub-0x{}", key["scheme"].as_str().unwrap(),
+            key["public_key"].as_str().unwrap()))
+        .collect::<Vec<_>>()})
+    .to_string()
 }
 
 /// The watched account and the wallets of its two Ed25519 members.
@@ -78,14 +122,7 @@ async fn wallets(endpoint: String) -> (Arc<WalletService>, crate::test_support::
         None,
         true,
     );
-    vault.multisig_policy = Some(
-        json!({"signaturesRequired": 2, "publicKeys": keys
-            .iter()
-            .map(|key| format!("{}-pub-0x{}", key["scheme"].as_str().unwrap(),
-                key["public_key"].as_str().unwrap()))
-            .collect::<Vec<_>>()})
-        .to_string(),
-    );
+    vault.multisig_policy = Some(multi_key_policy());
     service.upsert_wallet(vault).await.unwrap();
     for (id, key) in [("signer0", &keys[0]), ("signer1", &keys[1])] {
         let (phrase, path) = (
@@ -159,9 +196,6 @@ async fn a_session_takes_the_accounts_next_sequence_and_an_hour_to_expire() {
     assert_eq!(created.scheme, MultisigScheme::AptosMultiKey);
     assert_eq!(created.sequence.as_deref(), Some("5"));
     assert_eq!(created.threshold, 2);
-    // The network's gas price for the chain's gas limit.
-    let max_gas = CHAIN.aptos_max_gas_amount().unwrap();
-    assert_eq!(created.fee, (max_gas * 100).to_string());
     let now = crate::store::now_unix() as u64;
     let expires = created.expires_at.unwrap();
     assert!((now + 3_590..=now + 3_600).contains(&expires), "{expires}");
@@ -260,4 +294,189 @@ async fn a_session_for_another_network_is_refused() {
         .import_multisig("vault".into(), created.data.clone())
         .await
         .unwrap();
+}
+
+/// A session's transfer is signed for the gas a node's simulation of it
+/// measures, with no account paying, half as much again and at most 20,000
+/// units, at the node's gas unit price; the review states that budget. The
+/// measuring simulation carries the ceiling and the account's MultiKey with
+/// every member signing nothing, as a fee payer `0x0` transaction, and the
+/// transfer as it is signed is simulated again paying its own gas.
+#[tokio::test]
+async fn a_session_signs_the_gas_its_simulation_measures() {
+    let policy =
+        crate::derivation::aptos_multikey::AptosMultiKey::parse(&multi_key_policy()).unwrap();
+    for (used, signed) in [(1_000, 1_500), (15_000, 20_000)] {
+        let (server, live) = node().await;
+        live.lock().unwrap().gas_used = used;
+        let (service, _database) = wallets(server.uri()).await;
+        let created = service
+            .create_multisig("vault".into(), spend())
+            .await
+            .unwrap();
+        let transfer = transfer_of(&created);
+        assert_eq!((transfer.max_gas, transfer.gas_price), (signed, 100));
+        assert_eq!(created.fee, (signed * 100).to_string());
+        let measured = crate::send::aptos_multikey::AptosTransfer {
+            max_gas: 20_000,
+            ..transfer.clone()
+        };
+        assert_eq!(
+            live.lock().unwrap().simulations,
+            [
+                crate::send::aptos_multikey::sponsored_simulation(&policy, &measured).unwrap(),
+                crate::send::aptos_multikey::simulation(&policy, &transfer).unwrap(),
+            ]
+        );
+    }
+}
+
+/// A node's gas unit price above 10,000 octas, or of zero, is refused before
+/// a session is made; 10,000 is signed at.
+#[tokio::test]
+async fn a_session_is_refused_a_gas_unit_price_above_its_ceiling() {
+    let (server, live) = node().await;
+    let (service, _database) = wallets(server.uri()).await;
+    for (price, refusal) in [
+        (
+            10_001,
+            "Aptos asks a gas unit price of 10001 octas, above the 10000 octas Spectra pays at most.",
+        ),
+        (0, "Invalid fee"),
+    ] {
+        live.lock().unwrap().gas_price = price;
+        let error = service
+            .create_multisig("vault".into(), spend())
+            .await
+            .unwrap_err()
+            .to_string();
+        assert_eq!(error, refusal);
+    }
+    assert!(live.lock().unwrap().simulations.is_empty());
+    assert!(
+        service
+            .multisig_sessions("vault".into())
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    live.lock().unwrap().gas_price = 10_000;
+    let created = service
+        .create_multisig("vault".into(), spend())
+        .await
+        .unwrap();
+    assert_eq!(transfer_of(&created).gas_price, 10_000);
+    assert_eq!(created.fee, (1_500 * 10_000).to_string());
+}
+
+/// A transfer whose simulation does not execute is refused when it is
+/// made, before a member signs it and before it is submitted.
+#[tokio::test]
+async fn a_transfer_that_would_not_execute_is_neither_made_signed_nor_submitted() {
+    let (server, live) = node().await;
+    let (service, _database) = wallets(server.uri()).await;
+    live.lock().unwrap().executes = false;
+    let refusal = service
+        .create_multisig("vault".into(), spend())
+        .await
+        .unwrap_err()
+        .to_string();
+    assert_eq!(
+        refusal,
+        "The node's simulation of this transfer failed: Move abort"
+    );
+    live.lock().unwrap().executes = true;
+    let created = service
+        .create_multisig("vault".into(), spend())
+        .await
+        .unwrap();
+    live.lock().unwrap().executes = false;
+    let refusal = sign(&service, &created, "signer0")
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(
+        refusal.contains("simulation of this transfer failed"),
+        "{refusal}"
+    );
+    live.lock().unwrap().executes = true;
+    let by_p0 = sign(&service, &created, "signer0").await.unwrap();
+    assert!(sign(&service, &by_p0, "signer1").await.unwrap().complete);
+    live.lock().unwrap().executes = false;
+    let refusal = service
+        .submit_multisig(created.id.clone(), None, None)
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(
+        refusal.contains("simulation of this transfer failed"),
+        "{refusal}"
+    );
+    assert!(
+        !live
+            .lock()
+            .unwrap()
+            .requests
+            .iter()
+            .any(|request| request == "POST /transactions")
+    );
+}
+
+/// A session another member built is held to the gas ceilings a session
+/// built here is before this wallet takes it: every member signs the gas
+/// terms, and the account pays up to their product. More than 20,000 gas
+/// units, or more than 10,000 octas a unit, is refused and nothing stored;
+/// both ceilings exactly are taken, and the review states their product.
+#[tokio::test]
+async fn a_session_from_elsewhere_above_a_gas_ceiling_is_refused() {
+    let (server, _live) = node().await;
+    let (service, _database) = wallets(server.uri()).await;
+    let created = service
+        .create_multisig("vault".into(), spend())
+        .await
+        .unwrap();
+    service.discard_multisig(created.id.clone()).await.unwrap();
+    let elsewhere = |max_gas, gas_price| {
+        let transfer = crate::send::aptos_multikey::AptosTransfer {
+            max_gas,
+            gas_price,
+            ..transfer_of(&created)
+        };
+        json!({
+            "transaction": format!("0x{}", hex::encode(transfer.raw().unwrap())),
+            "signatures": [],
+        })
+        .to_string()
+    };
+    for (max_gas, gas_price, refusal) in [
+        (
+            20_001,
+            100,
+            "This transaction pays for up to 20001 gas units, above the 20000 Spectra signs for at most.",
+        ),
+        (
+            1_500,
+            10_001,
+            "This transaction pays 10001 octas a gas unit, above the 10000 octas Spectra pays at most.",
+        ),
+    ] {
+        let error = service
+            .import_multisig("vault".into(), elsewhere(max_gas, gas_price))
+            .await
+            .unwrap_err()
+            .to_string();
+        assert_eq!(error, refusal);
+    }
+    assert!(
+        service
+            .multisig_sessions("vault".into())
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    let imported = service
+        .import_multisig("vault".into(), elsewhere(20_000, 10_000))
+        .await
+        .unwrap();
+    assert_eq!(imported.fee, (20_000u64 * 10_000).to_string());
 }

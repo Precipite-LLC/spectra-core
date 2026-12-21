@@ -334,7 +334,17 @@ impl WalletService {
                                     evm_receipt_cost: None,
                                 });
                             }
+                            // Not found in any block the scan has covered:
+                            // once that is every block its era allows, it
+                            // may be proved never to land.
                             Ok(None) => {
+                                if let Ok(UnlandedSend::Expired) = this
+                                    .unlanded_send(chain, EndpointApi::SubstrateJsonRpc, record)
+                                    .await
+                                {
+                                    unlanded.push(record.clone());
+                                    continue;
+                                }
                                 this.record_status_poll(
                                     record.id.clone(),
                                     crate::service::StatusPollOutcome::Pending,
@@ -431,16 +441,24 @@ impl WalletService {
 
     /// What `record`'s signed send's validity window says of it, where the
     /// send carries one whose passing can be proved: an Algorand payment's
-    /// last valid round, a Hedera transfer's valid start and duration. Open
-    /// for every other send, and for a record whose artifact is gone or
-    /// names another transaction.
+    /// last valid round, a Hedera transfer's valid start and duration, an
+    /// XRP Ledger transaction's last ledger, a Stellar transaction's time
+    /// bounds, a Substrate transaction's era. Open for every other send, and
+    /// for a record whose artifact is gone or names another transaction.
     async fn unlanded_send(
         &self,
         chain: Chain,
         api: EndpointApi,
         record: &crate::store::persistence_models::TransactionRecord,
     ) -> Result<UnlandedSend, SpectraBridgeError> {
-        if !matches!(api, EndpointApi::Algod | EndpointApi::HederaMirror) {
+        if !matches!(
+            api,
+            EndpointApi::Algod
+                | EndpointApi::HederaMirror
+                | EndpointApi::XrplJsonRpc
+                | EndpointApi::Horizon
+                | EndpointApi::SubstrateJsonRpc
+        ) {
             return Ok(UnlandedSend::Open);
         }
         let stored = self.load_send_artifact(record.id.clone()).await?;
@@ -457,6 +475,21 @@ impl WalletService {
             }
             crate::send::stages::PreparedPayload::Hedera(_) => {
                 self.hedera_unlanded(chain, &stored).await
+            }
+            crate::send::stages::PreparedPayload::Xrp { .. }
+            | crate::send::stages::PreparedPayload::XrpIssuedPayment(_)
+            | crate::send::stages::PreparedPayload::XrpTrustSet(_)
+            | crate::send::stages::PreparedPayload::XrpAccountDelete { .. } => {
+                self.xrp_unlanded(chain, &stored).await
+            }
+            crate::send::stages::PreparedPayload::Stellar { .. }
+            | crate::send::stages::PreparedPayload::StellarAssetPayment(_)
+            | crate::send::stages::PreparedPayload::StellarChangeTrust(_)
+            | crate::send::stages::PreparedPayload::StellarAccountMerge { .. } => {
+                self.stellar_unlanded(chain, &stored).await
+            }
+            crate::send::stages::PreparedPayload::Substrate(_) => {
+                self.substrate_unlanded(chain, &stored).await
             }
             _ => Ok(UnlandedSend::Open),
         }

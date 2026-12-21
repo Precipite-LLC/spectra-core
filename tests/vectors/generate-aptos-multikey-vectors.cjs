@@ -15,7 +15,12 @@
 // and generateUserTransactionHash is sha3-256(sha3-256("APTOS::Transaction")
 // || 0x00 || SignedTransaction). The REST sample is the GET /accounts/{address}
 // body of an account created implicitly by a transfer, whose authentication
-// key is still its address.
+// key is still its address. The simulation bodies are what
+// generateSignedTransactionForSimulation, which simulateTransaction posts to
+// /transactions/simulate, writes for the MultiKey as signer: every member
+// signing with an all-zero Ed25519 signature under a full bitmap, as the
+// single sender, and as the sender of a fee-payer transaction whose fee payer
+// is 0x0 and carries no authenticator.
 const fs = require('node:fs');
 const apt = require('@aptos-labs/ts-sdk');
 const { sha3_256 } = require('@noble/hashes/sha3');
@@ -112,6 +117,17 @@ function main() {
     });
   }
 
+  const simulation = {
+    single_sender: hex(apt.generateSignedTransactionForSimulation({ transaction, signerPublicKey: multiKey })),
+    fee_payer: hex(apt.generateSignedTransactionForSimulation({
+      transaction: new apt.SimpleTransaction(raw, apt.AccountAddress.ZERO),
+      signerPublicKey: multiKey,
+    })),
+  };
+  for (const [name, body] of Object.entries(simulation)) {
+    if (!body.startsWith(hex(raw.bcsToBytes()))) throw new Error(`${name} simulation is not of the transaction`);
+  }
+
   fs.writeFileSync('core/tests/fixtures/aptos-multikey.json', JSON.stringify({
     provenance: '@aptos-labs/ts-sdk 5.1.1',
     keys: keys.map(({ record }) => record),
@@ -138,6 +154,7 @@ function main() {
     },
     signatures: keys.map(({ record }, index) => ({ scheme: record.scheme, signature: hex(signatures[index].toUint8Array()) })),
     signers,
+    simulation,
     rest_account: {
       path: `/v1/accounts/${sender.toStringLong()}`,
       body: { sequence_number: SEQUENCE.toString(), authentication_key: authenticationKey.toString() },

@@ -199,39 +199,40 @@ async fn prepare_aptos_staking(
     amount: u128,
     public: [u8; 32],
 ) -> Result<PreparedPayload, SpectraBridgeError> {
+    use crate::send::aptos::{self as aptos, MAX_GAS, gas_unit_price, signed_gas};
     let chain = request.chain_id;
     let amount = u64::try_from(amount).map_err(SpectraBridgeError::invalid)?;
     validate_aptos_position(&client, owner, target, request.action, amount).await?;
-    let price = client.fetch_gas_price().await?;
-    let limit = chain.aptos_max_gas_amount()?;
+    let price = gas_unit_price(&client).await?;
     let sequence = client.fetch_account_info(owner).await?.0;
     let expiry = crate::store::now_unix() as u64 + chain.aptos_transaction_lifetime_secs()?;
-    let initial = crate::send::aptos::prepare_delegation(
-        owner,
-        target,
-        amount,
-        sequence,
-        price,
-        limit,
-        expiry,
-        chain.aptos_chain_id()?,
-        request.action,
-    )?;
-    let function = crate::send::aptos::delegation_function(request.action)?;
-    let (used, maximum) = client
-        .simulate_staking(&initial.simulation(&public)?, function, true, amount)
+    let network = chain.aptos_chain_id()?;
+    let delegation = |gas| {
+        aptos::prepare_delegation(
+            owner,
+            target,
+            amount,
+            sequence,
+            price,
+            gas,
+            expiry,
+            network,
+            request.action,
+        )
+    };
+    let function = aptos::delegation_function(request.action)?;
+    // Measured with no account paying its gas, as a transfer's is, so what
+    // the owner holds does not limit it, and signed for half as much again
+    // within the ceiling a transfer is.
+    let used = client
+        .simulate_staking(
+            &delegation(MAX_GAS)?.sponsored_simulation()?,
+            function,
+            MAX_GAS,
+            amount,
+        )
         .await?;
-    // A fifth over the simulated gas, and a hundred units more, within the node's maximum.
-    let gas = used
-        .checked_mul(6)
-        .and_then(|v| v.checked_add(4))
-        .map(|v| v / 5)
-        .and_then(|v| v.checked_add(100))
-        .ok_or_else(|| SpectraBridgeError::invalid("Aptos simulated gas overflow"))?
-        .min(maximum);
-    let fee = price
-        .checked_mul(gas)
-        .ok_or_else(|| SpectraBridgeError::invalid("Aptos gas overflow"))?;
+    let gas = signed_gas(used);
     require_balance(
         u128::from(client.fetch_balance(owner).await?.octas),
         if request.action == StakingAction::Stake {
@@ -239,21 +240,11 @@ async fn prepare_aptos_staking(
         } else {
             0
         },
-        u128::from(fee),
+        u128::from(price) * u128::from(gas),
     )?;
-    let mut prepared = crate::send::aptos::prepare_delegation(
-        owner,
-        target,
-        amount,
-        sequence,
-        price,
-        gas,
-        expiry,
-        chain.aptos_chain_id()?,
-        request.action,
-    )?;
+    let mut prepared = delegation(gas)?;
     client
-        .simulate_staking(&prepared.simulation(&public)?, function, false, amount)
+        .simulate_staking(&prepared.simulation(&public)?, function, gas, amount)
         .await?;
     prepared.staking_public_key = Some(public);
     Ok(PreparedPayload::Aptos(prepared))
@@ -895,7 +886,7 @@ impl WalletService {
                                 })?,
                             )?,
                             crate::send::aptos::delegation_function(request.action)?,
-                            false,
+                            gas,
                             amount,
                         )
                         .await?;

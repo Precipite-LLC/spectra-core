@@ -41,6 +41,9 @@ class Node(Handler):
         path = urlsplit(self.path).path
         if path == '/view':
             return self.reply(['10000000000'])
+        if path == '/transactions/simulate':
+            assert not urlsplit(self.path).query, 'no estimate replaces its gas terms'
+            return self.reply([{'success': True, 'vm_status': 'Executed successfully', 'gas_used': '1000'}])
         assert path == '/transactions', path
         assert self.headers['Content-Type'] == 'application/x.aptos.signed_transaction+bcs'
         self.state['submitted'].append(body)
@@ -65,6 +68,8 @@ if __name__ == '__main__':
 
         created = a.run('multisig', 'create', 'Shared', '--to', APTOS['transaction']['recipient'],
                         '--amount', '0.01')['session']
+        # Half again the 1,000 gas units its simulation used, at 100 octas.
+        assert created['fee'] == '150000', created
         by_p0 = a.sign(created, 'Signer0')
         at_b = b.run('multisig', 'import', 'Shared', '--data', by_p0['data'])['session']
         assert at_b['reviewDigest'] == created['reviewDigest'], at_b

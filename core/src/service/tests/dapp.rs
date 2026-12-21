@@ -1,5 +1,5 @@
 use super::*;
-use crate::service::send_stage_support::{Secret, Wallet, node, refusal};
+use crate::service::send_stage_support::{Secret, Wallet, node_at, refusal};
 use std::sync::{Arc, Mutex};
 use wiremock::{Mock, ResponseTemplate, matchers::path};
 
@@ -26,26 +26,29 @@ async fn connected_wallet(spent: Arc<Mutex<bool>>) -> (Wallet, wiremock::MockSer
         text(&vectors["second"]),
         text(&vectors["reward"]),
     );
-    let server = node(move |path, body| {
+    let server = node_at(move |url, body| {
         let mut rows = rows.clone();
         rows[0]["is_spent"] = json!(*spent.lock().unwrap());
-        Some(match path {
+        Some(match url.path() {
             "/genesis" => json!([{"networkmagic": "764824073"}]),
             "/account_addresses" => {
                 json!([{"stake_address": reward, "addresses": [own, second]}])
             }
-            "/address_utxos" => json!(
-                rows.iter()
-                    .filter(|row| {
-                        row["address"] != json!(text(&vectors["script"]))
-                            && row["address"] != json!(text(&vectors["stranger"]))
-                            && body["_addresses"]
-                                .as_array()
-                                .unwrap()
-                                .contains(&row["address"])
-                            && row["is_spent"] == json!(false)
-                    })
-                    .collect::<Vec<_>>()
+            "/address_utxos" => crate::api::koios::listed(
+                url,
+                json!(
+                    rows.iter()
+                        .filter(|row| {
+                            row["address"] != json!(text(&vectors["script"]))
+                                && row["address"] != json!(text(&vectors["stranger"]))
+                                && body["_addresses"]
+                                    .as_array()
+                                    .unwrap()
+                                    .contains(&row["address"])
+                                && row["is_spent"] == json!(false)
+                        })
+                        .collect::<Vec<_>>()
+                ),
             ),
             "/utxo_info" => json!(
                 rows.iter()

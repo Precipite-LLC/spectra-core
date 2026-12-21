@@ -45,14 +45,19 @@ fn transactions_and_signatures_are_tronwebs() {
     for vector in fixture["transactions"].as_array().unwrap() {
         let raw_data = &vector["raw_data"];
         let lifetime = raw_data["expiration"].as_u64().unwrap() - block(&fixture).timestamp_ms;
-        let transfer = match raw_data["fee_limit"].as_u64() {
-            Some(fee_limit) => Transfer::Token {
+        let transfer = match raw_data["contract"][0]["type"].as_str().unwrap() {
+            "TriggerSmartContract" => Transfer::Token {
                 contract: token,
                 to: recipient,
                 amount: 1_234_567,
-                fee_limit,
+                fee_limit: raw_data["fee_limit"].as_u64().unwrap(),
             },
-            None => Transfer::Native {
+            "TransferAssetContract" => Transfer::Trc10 {
+                asset_id: "1002000",
+                to: recipient,
+                amount: 5,
+            },
+            _ => Transfer::Native {
                 to: recipient,
                 amount: 1_000_000,
             },
@@ -209,4 +214,107 @@ fn raw_data_spectra_does_not_write_is_refused() {
     truncated.pop();
     assert!(decode(&truncated).is_err());
     assert!(decode(&[]).is_err());
+}
+
+/// Each transaction decodes to what TronWeb reads it as: its owner,
+/// recipient, amount, token, fee limit, permission and times.
+#[test]
+fn transactions_decode_as_tronweb_reads_them() {
+    let fixture = fixture();
+    for vector in fixture["transactions"].as_array().unwrap() {
+        let tronweb = &vector["decoded"];
+        let decoded = decode(&hex::decode(vector["raw_data_hex"].as_str().unwrap()).unwrap())
+            .unwrap_or_else(|error| panic!("{}: {error}", vector["name"]));
+        assert_eq!(
+            decoded.owner_address(),
+            tronweb["owner"],
+            "{}",
+            vector["name"]
+        );
+        let reference = &decoded.reference;
+        assert_eq!(
+            reference.expiration,
+            tronweb["expiration"].as_u64().unwrap()
+        );
+        assert_eq!(reference.timestamp, tronweb["timestamp"].as_u64().unwrap());
+        assert_eq!(
+            u64::from(reference.permission_id),
+            tronweb["permission_id"].as_u64().unwrap()
+        );
+        let (to, amount, fee_limit) = match (&decoded.payment, tronweb["type"].as_str().unwrap()) {
+            (TronPayment::Trx { to, amount }, "TransferContract") => (to, amount.to_string(), 0),
+            (
+                TronPayment::Trc10 {
+                    asset_id,
+                    to,
+                    amount,
+                },
+                "TransferAssetContract",
+            ) => {
+                assert_eq!(asset_id, tronweb["asset_id"].as_str().unwrap());
+                (to, amount.to_string(), 0)
+            }
+            (
+                TronPayment::Trc20 {
+                    contract,
+                    to,
+                    amount,
+                    fee_limit,
+                },
+                "TriggerSmartContract",
+            ) => {
+                assert_eq!(base58(contract), tronweb["contract"].as_str().unwrap());
+                (to, amount.to_string(), *fee_limit)
+            }
+            (payment, kind) => panic!("{}: {payment:?} read as {kind}", vector["name"]),
+        };
+        assert_eq!(base58(to), tronweb["to"].as_str().unwrap());
+        assert_eq!(amount, tronweb["amount"].as_str().unwrap());
+        assert_eq!(fee_limit, tronweb["fee_limit"].as_u64().unwrap());
+    }
+}
+
+/// What TronWeb's protobuf writes beyond one transfer as an ordinary
+/// wallet writes it is refused from its bytes alone: other call data
+/// (approve, transferFrom, one word or byte more, an address word keeping
+/// its 0x41 prefix), TRX or a TRC-10 token sent with the call, a second
+/// contract, a memo, a provider, a fee limit on a TRX or TRC-10 transfer,
+/// nothing sent, an amount past 128 bits, a padded asset ID, a TRC-10
+/// transfer to its sender, and a lifetime past a day or none. What only
+/// the account and its token list refuse is read as the transfer it is.
+#[test]
+fn what_tronweb_writes_beyond_one_transfer_is_refused() {
+    let fixture = fixture();
+    let unread = "The transaction is not a TRX, TRC-10 or TRC-20 transfer as Spectra writes one.";
+    let lifetime = "A Tron transaction expires within a day of being built.";
+    let mut refused = 0;
+    for vector in fixture["malformed"].as_array().unwrap() {
+        let name = vector["name"].as_str().unwrap();
+        let raw = hex::decode(vector["raw_data_hex"].as_str().unwrap()).unwrap();
+        match vector["refused_by"].as_str().unwrap() {
+            "decode" => {
+                let expected = match name {
+                    "lifetime_past_a_day" | "expires_at_timestamp" => lifetime,
+                    _ => unread,
+                };
+                assert_eq!(
+                    decode(&raw).expect_err(name).to_string(),
+                    expected,
+                    "{name}"
+                );
+                refused += 1;
+            }
+            _ => {
+                let decoded = decode(&raw).unwrap_or_else(|error| panic!("{name}: {error}"));
+                let TronPayment::Trc20 { to, amount, .. } = decoded.payment else {
+                    panic!("{name}: a token transfer");
+                };
+                assert_eq!(
+                    (base58(&to).as_str(), amount),
+                    (fixture["recipient"].as_str().unwrap(), 1_234_567)
+                );
+            }
+        }
+    }
+    assert_eq!(refused, 24);
 }

@@ -126,6 +126,27 @@ fn signatures_verify_and_assemble_as_the_sdk_does() {
     }
 }
 
+/// What a node is asked to simulate is what the SDK's
+/// `generateSignedTransactionForSimulation` writes for the MultiKey: every
+/// member, the secp256k1 one included, signing with an all-zero Ed25519
+/// signature under a full bitmap, as the single sender and as the sender of
+/// a transaction whose fee payer is `0x0`.
+#[test]
+fn simulation_bodies_are_the_sdks() {
+    let fixture = fixture();
+    let policy = policy(&fixture);
+    let raw = hex::decode(fixture["transaction"]["raw"].as_str().unwrap()).unwrap();
+    let transfer = decode(&raw).unwrap();
+    assert_eq!(
+        hex::encode(simulation(&policy, &transfer).unwrap()),
+        fixture["simulation"]["single_sender"].as_str().unwrap()
+    );
+    assert_eq!(
+        hex::encode(sponsored_simulation(&policy, &transfer).unwrap()),
+        fixture["simulation"]["fee_payer"].as_str().unwrap()
+    );
+}
+
 /// Refused: a signature under another member's place or over another
 /// transfer, a member twice, fewer signatures than required, a transaction
 /// another payload would make.

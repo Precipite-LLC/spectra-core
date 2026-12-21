@@ -348,6 +348,18 @@ struct Native {
     best: u64,
     /// The finalized head's number, its hash `0x11` × 32.
     finalized: u64,
+    /// The nonce the sender's account record holds, at every block.
+    account_nonce: u32,
+}
+
+/// The hash the mock node gives block `number`: `0x33`, then the number.
+fn block_hash(number: u64) -> String {
+    format!("0x33{number:062x}")
+}
+
+/// The number of a block [`block_hash`] named, if it is one.
+fn block_number(hash: &Value) -> Option<u64> {
+    u64::from_str_radix(hash.as_str()?.strip_prefix("0x33")?, 16).ok()
 }
 
 async fn native_node(chain: Chain, live: Arc<Mutex<Native>>) -> wiremock::MockServer {
@@ -358,15 +370,24 @@ async fn native_node(chain: Chain, live: Arc<Mutex<Native>>) -> wiremock::MockSe
         let finalized = format!("0x{}", "11".repeat(32));
         let result = match body["method"].as_str().unwrap() {
             "chain_getBlockHash" if body["params"][0] == 0 => json!(live.genesis),
-            "chain_getBlockHash" => json!(format!("0x{}", "22".repeat(32))),
+            "chain_getBlockHash" => match body["params"][0].as_u64() {
+                Some(number) => json!(block_hash(number)),
+                None => json!(format!("0x{}", "22".repeat(32))),
+            },
             "chain_getFinalizedHead" => json!(finalized),
             "chain_getHeader" => {
                 let number = if body["params"][0] == finalized.as_str() {
                     live.finalized
                 } else {
-                    live.best
+                    block_number(&body["params"][0]).unwrap_or(live.best)
                 };
                 json!({"number": format!("{number:#x}")})
+            }
+            // Every block holds no extrinsic.
+            "chain_getBlock" => {
+                let number = block_number(&body["params"][0]).unwrap();
+                json!({"block": {"header": {"number": format!("{number:#x}"),
+                    "parentHash": block_hash(number - 1)}, "extrinsics": []}})
             }
             "state_getRuntimeVersion" => {
                 json!({"specName": name, "specVersion": live.spec, "transactionVersion": transaction_version})
@@ -378,14 +399,14 @@ async fn native_node(chain: Chain, live: Arc<Mutex<Native>>) -> wiremock::MockSe
             "payment_queryInfo" => json!({"partialFee": live.fee.to_string()}),
             "state_getStorage" => {
                 let key = body["params"][0].as_str().unwrap();
-                let free = if key.ends_with(&live.sender) {
-                    live.free
-                } else {
-                    live.others_free
-                };
-                // AccountInfo: four counters, then free, reserved, frozen
-                // and flags, each a u128.
-                let mut record = vec![0; 16];
+                let senders = key.ends_with(&live.sender);
+                let free = if senders { live.free } else { live.others_free };
+                // AccountInfo: four counters, the nonce first, then free,
+                // reserved, frozen and flags, each a u128.
+                let mut record = if senders { live.account_nonce } else { 0 }
+                    .to_le_bytes()
+                    .to_vec();
+                record.extend([0; 12]);
                 record.extend(free.to_le_bytes());
                 record.extend([0; 48]);
                 json!(format!("0x{}", hex::encode(record)))
@@ -438,6 +459,7 @@ async fn native_wallet(
         submitted: Vec::new(),
         best: 100,
         finalized: 100,
+        account_nonce: 0,
     }));
     let server = native_node(chain, live.clone()).await;
     let wallet = Wallet::import(chain, &server.uri(), Secret::Phrase(PHRASE)).await;
@@ -567,6 +589,81 @@ async fn kusama_and_astar_refuse_before_building_or_signing() {
         live.lock().unwrap().spec -= 1;
         assert_eq!(wallet.sign(&built).await.unwrap().stage, SendStage::Signed);
     }
+}
+
+/// A broadcast transfer that no finalized block holds closes as failed for
+/// its expiry once the status scan has read every block its era allows,
+/// whatever the finalized head says before then, and only while the
+/// sender's nonce at the last of them, read from a node that has finalized
+/// it, is not past the transfer's: past it, another transaction took the
+/// nonce and the transfer stays pending.
+#[tokio::test]
+async fn a_transfer_closes_as_expired_once_every_block_of_its_era_is_read() {
+    use crate::store::persistence_models::TransactionFailure;
+    use crate::store::wallet_domain::TransactionStatus as Status;
+    let (chain, coin, fee, _) = NATIVE[0];
+    let (wallet, _server, live) = native_wallet(chain, coin, fee).await;
+    let built = wallet
+        .build(wallet.request(&recipient_on(chain), "1"))
+        .await
+        .unwrap();
+    let signed = wallet.sign(&built).await.unwrap();
+    wallet.broadcast(&signed).await.unwrap();
+    let service = &wallet.service;
+    let poll = || async {
+        for tracker in service.status_trackers.write().await.values_mut() {
+            tracker.next_check_at_unix = 0.0;
+        }
+        service.poll_pending_transactions(chain).await.unwrap()
+    };
+    let status = || async {
+        service
+            .transaction(built.id.clone())
+            .await
+            .unwrap()
+            .unwrap()
+    };
+    // Built at finalized block 100, blocks 101 to 611 can hold it, and the
+    // network has finalized past them all; its nonce, 7, is unused.
+    {
+        let mut live = live.lock().unwrap();
+        (live.best, live.finalized) = (700, 700);
+        live.account_nonce = 7;
+    }
+
+    // A poll reads 64 blocks, so the first leaves block 611 unread, as do
+    // the six after it, which the stored cursor stands in for here.
+    assert!(poll().await.is_empty());
+    assert_eq!(status().await.status, Status::Pending);
+    let mut stored = service.load_send_artifact(built.id.clone()).await.unwrap();
+    assert_eq!(stored.substrate_verified_through, Some(164));
+    stored.substrate_verified_through = Some(547);
+    stored.view.revision += 1;
+    service.save_send_artifact(&stored, &[]).await.unwrap();
+
+    // The eighth reads it, while another transaction has taken the nonce.
+    live.lock().unwrap().account_nonce = 8;
+    assert!(poll().await.is_empty());
+    assert_eq!(status().await.status, Status::Pending);
+
+    // A node that has not finalized block 611 cannot say.
+    {
+        let mut live = live.lock().unwrap();
+        live.account_nonce = 7;
+        (live.best, live.finalized) = (610, 610);
+    }
+    assert!(poll().await.is_empty());
+    assert_eq!(status().await.status, Status::Pending);
+
+    {
+        let mut live = live.lock().unwrap();
+        (live.best, live.finalized) = (700, 700);
+    }
+    let changes = poll().await;
+    assert_eq!(changes.len(), 1);
+    let closed = status().await;
+    assert_eq!(closed.status, Status::Failed);
+    assert_eq!(closed.failure_reason, Some(TransactionFailure::Expired));
 }
 
 /// A signed transfer holds its nonce until the network finalizes the last

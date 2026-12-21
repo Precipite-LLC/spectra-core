@@ -40,23 +40,23 @@ class Node(Handler):
         if path.endswith('/account_addresses'):
             return self.reply([])
         if path.endswith('/address_info'):
-            return self.reply([dict(address=a, balance='2000000') for a in request['_addresses']])
+            return self.koios_list([dict(address=a, balance='2000000') for a in request['_addresses']])
         if path.endswith('/address_utxos'):
             [address] = request['_addresses']
             self.state['listed'].add(address)
             if address == SMART:
-                return self.reply([dict(address=SMART, tx_hash=RECEIVED, tx_index=0, value='1500000', is_spent=False,
-                                        asset_list=HELD)])
+                return self.koios_list([dict(address=SMART, tx_hash=RECEIVED, tx_index=0, value='1500000',
+                                             is_spent=False, asset_list=HELD)])
             assert address == OWNER, address
-            return self.reply([dict(address=OWNER, tx_hash='11' * 32, tx_index=0, value='2000000', is_spent=False,
-                                    asset_list=[])])
+            return self.koios_list([dict(address=OWNER, tx_hash='11' * 32, tx_index=0, value='2000000',
+                                         is_spent=False, asset_list=[])])
         if path.endswith('/asset_utxos'):
             assert request['_extended'] is True, request
             asked = {name for policy, name in request['_asset_list'] if policy == REGISTRY_POLICY}
             assert asked and asked <= {POLICY, UNLISTED}, request
-            return self.reply([dict(tx_hash='8e' * 32, tx_index=2, address=REGISTRY, value='2030010',
-                                    asset_list=[asset(REGISTRY_POLICY, POLICY, '1')],
-                                    inline_datum=dict(bytes=NODE['datum']))] if POLICY in asked else [])
+            return self.koios_list([dict(tx_hash='8e' * 32, tx_index=2, address=REGISTRY, value='2030010',
+                                         asset_list=[asset(REGISTRY_POLICY, POLICY, '1')],
+                                         inline_datum=dict(bytes=NODE['datum']))] if POLICY in asked else [])
         if path.endswith('/asset_info'):
             return self.reply([])
         if path.endswith('/address_txs'):

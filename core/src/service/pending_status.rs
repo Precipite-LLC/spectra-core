@@ -459,7 +459,10 @@ impl WalletService {
     /// expiration, a Cosmos transaction's timeout height, a Tezos batch's
     /// branch, a NEAR transaction's reference block, a TON message's
     /// `valid_until`, a Solana transaction's recent blockhash, a Cardano
-    /// transaction's `ttl`, a transparent Zcash transaction's expiry height.
+    /// transaction's `ttl`, a transparent Zcash transaction's expiry height,
+    /// a Tron transaction's expiration, a VeChainThor transaction's block
+    /// reference and expiration, an Internet Computer transfer's ingress
+    /// expiry.
     /// Open for every other send, and for a record whose artifact is gone or
     /// names another transaction.
     async fn unlanded_send(
@@ -482,6 +485,9 @@ impl WalletService {
                 | EndpointApi::ToncenterV3
                 | EndpointApi::SolanaJsonRpc
                 | EndpointApi::Koios
+                | EndpointApi::TronHttp
+                | EndpointApi::ThorRest
+                | EndpointApi::IcpRosetta
         ) && !(api == EndpointApi::Blockbook && chain.mainnet_counterpart() == Chain::Zcash)
         {
             return Ok(UnlandedSend::Open);
@@ -543,6 +549,13 @@ impl WalletService {
             crate::send::stages::PreparedPayload::AccountTransfer(_) => {
                 self.zcash_unlanded(chain, &stored).await
             }
+            crate::send::stages::PreparedPayload::Tron(_) => {
+                self.tron_unlanded(chain, &stored).await
+            }
+            crate::send::stages::PreparedPayload::Vechain(_) => {
+                self.vechain_unlanded(chain, &stored).await
+            }
+            crate::send::stages::PreparedPayload::Icp(_) => self.icp_unlanded(chain, &stored).await,
             _ => Ok(UnlandedSend::Open),
         }
     }

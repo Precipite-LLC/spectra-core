@@ -93,6 +93,7 @@ pub(super) fn review(
             data: None,
             asset: None,
             memo: None,
+            ..Default::default()
         }],
         fee: transfer.gas_budget.to_string(),
         sequence: None,

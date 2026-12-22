@@ -219,6 +219,12 @@ async fn submit_to(
     cert_hash: [u8; 48],
     transaction: Vec<u8>,
 ) -> Result<i32, ApiError> {
+    #[cfg(test)]
+    let channel = match test_node::plaintext(host, port) {
+        Some(endpoint) => crate::api::grpc::channel(&endpoint).await?,
+        None => crate::api::grpc::pinned_channel(host, port, cert_hash).await?,
+    };
+    #[cfg(not(test))]
     let channel = crate::api::grpc::pinned_channel(host, port, cert_hash).await?;
     let mut grpc = tonic::client::Grpc::new(channel);
     grpc.ready()
@@ -242,6 +248,32 @@ async fn submit_to(
 pub(crate) mod test_node {
     use super::*;
     use std::sync::Mutex;
+
+    /// The ports of the nodes running, which speak plaintext: only a test
+    /// build has any, and an address book cannot add one.
+    static PORTS: Mutex<Vec<u16>> = Mutex::new(Vec::new());
+
+    /// A running node's port, given back when its accept loop ends.
+    struct Port(u16);
+
+    impl Port {
+        fn new(port: u16) -> Self {
+            PORTS.lock().unwrap().push(port);
+            Self(port)
+        }
+    }
+
+    impl Drop for Port {
+        fn drop(&mut self) {
+            PORTS.lock().unwrap().retain(|port| *port != self.0);
+        }
+    }
+
+    /// The endpoint of the node running at `host:port`, if one is.
+    pub(super) fn plaintext(host: &str, port: u16) -> Option<String> {
+        (host == "127.0.0.1" && PORTS.lock().unwrap().contains(&port))
+            .then(|| format!("http://{host}:{port}"))
+    }
 
     type Answer = Arc<dyn Fn(&[u8]) -> i32 + Send + Sync>;
 
@@ -287,7 +319,11 @@ pub(crate) mod test_node {
             answer: Arc::new(answer),
             received: received.clone(),
         };
+        let running = Port::new(port);
         tokio::spawn(async move {
+            // Declared last, so the port is given back before it is free.
+            let listener = listener;
+            let _running = running;
             while let Ok((stream, _)) = listener.accept().await {
                 let node = node.clone();
                 tokio::spawn(async move {

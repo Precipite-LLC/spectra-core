@@ -2,6 +2,28 @@
 
 What each endpoint check found, newest first. The per-endpoint table is in [README.md](README.md).
 
+## Redirected explorers, receipts at depth and unconfirmed heights, 2026-12-22
+
+Checked: 2026-12-22, read-only and without credentials.
+
+- **Two explorers answered with a redirect.** `scroll.blockscout.com`
+  answers 301 to `scrollscan.com` and `pacific-explorer.manta.network` 307
+  to `manta-pacific.edge.calderaexplorer.xyz`. Core follows no redirect, so
+  each built-in row names the host redirected to. At the sample addresses
+  `scrollscan.com` answers `txlist` and `tokentx` with 50 rows each and
+  `tokenlist` with 10. The Manta Pacific host answers `txlist` with 50
+  rows and `tokentx` with none, and refuses `tokenlist` ("Unsupported
+  module/action"), `addresstokenbalance` and the `/api/v2` routes, the NFT
+  inventory among them: its row no longer claims token discovery. It also
+  refuses a `getLogs` over more than 100,000 blocks, which the approvals
+  list asks for.
+- **Receipts at depth.** Three Tron endpoints serve the receipt of a
+  transaction 100,000 solidified blocks back. Seven VeChainThor endpoints
+  answer a receipt at a named `head`. ICP Rosetta's network status names no
+  oldest block it keeps.
+- **UniSat's unconfirmed height.** UniSat gives an output no block holds
+  the height 4,194,303, above any block's.
+
 ## Index heights, raw transactions and the `finalized` tag, 2026-12-22
 
 Checked: 2026-12-22, read-only and without credentials.

@@ -229,7 +229,7 @@ async fn evm_passes_on_its_chain_id_and_another_networks_fails() {
     let server = MockServer::start().await;
     let record = record(Chain::Ethereum, EndpointApi::EvmJsonRpc, server.uri());
     Mock::given(body_partial_json(json!({"method":"eth_chainId"})))
-        .respond_with(ResponseTemplate::new(200).set_body_json(json!({"result":"0x1"})))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({"id":1,"result":"0x1"})))
         .expect(1)
         .mount(&server)
         .await;
@@ -241,7 +241,7 @@ async fn evm_passes_on_its_chain_id_and_another_networks_fails() {
     server.verify().await;
     server.reset().await;
     Mock::given(body_partial_json(json!({"method":"eth_chainId"})))
-        .respond_with(ResponseTemplate::new(200).set_body_json(json!({"result":"0x89"})))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({"id":1,"result":"0x89"})))
         .mount(&server)
         .await;
     let (checked, reachable, detail) = probe_record(Chain::Ethereum, &record).await;
@@ -266,7 +266,7 @@ async fn polkadot_health_refuses_a_relay_node_before_other_reads() {
         json!({"method":"chain_getBlockHash","params":[0]}),
     ))
     .respond_with(ResponseTemplate::new(200).set_body_json(
-        json!({"result":"0x91b171bb158e2d3848fa23a9f1c25182fb8e20313b2c1eb49219da7a70ce90c3"}),
+        json!({"id":1,"result":"0x91b171bb158e2d3848fa23a9f1c25182fb8e20313b2c1eb49219da7a70ce90c3"}),
     ))
     .expect(1)
     .mount(&server)

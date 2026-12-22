@@ -741,7 +741,7 @@ impl WalletService {
                         target,
                         amount,
                         rent,
-                        &prepared.blockhash,
+                        &prepared.recent_blockhash(),
                         prepared.account_seed.as_deref(),
                         request.action,
                     )?;

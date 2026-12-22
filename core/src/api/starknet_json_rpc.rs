@@ -106,16 +106,19 @@ pub(crate) struct FeeEstimate {
 }
 
 impl FeeEstimate {
-    /// Bounds `headroom_percent` above every amount and price the estimate
-    /// used.
-    pub(crate) fn bounds(&self, headroom_percent: u128) -> Option<ResourceBounds> {
+    /// Bounds `amount_percent` above every amount and `price_percent` above
+    /// every price the estimate used.
+    pub(crate) fn bounds(
+        &self,
+        amount_percent: u128,
+        price_percent: u128,
+    ) -> Option<ResourceBounds> {
         let bound = |(amount, price): (u64, u128)| -> Option<ResourceBound> {
             let amount = u128::from(amount);
             Some(ResourceBound {
-                max_amount: u64::try_from(amount.checked_add(amount * headroom_percent / 100)?)
+                max_amount: u64::try_from(amount.checked_add(amount * amount_percent / 100)?)
                     .ok()?,
-                max_price_per_unit: price
-                    .checked_add(price.checked_mul(headroom_percent)? / 100)?,
+                max_price_per_unit: price.checked_add(price.checked_mul(price_percent)? / 100)?,
             })
         };
         Some(ResourceBounds {

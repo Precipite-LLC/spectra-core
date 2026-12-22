@@ -45,6 +45,102 @@ struct Ledger {
     energy: u64,
     recipient_on_network: bool,
     transfer_energy: Option<u64>,
+    solid: Solid,
+}
+
+/// The first transaction of the block a send references, and of the newest
+/// solidified block.
+const REFERENCE_TRANSACTION: &str =
+    "b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1";
+const TIP_TRANSACTION: &str = "c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2";
+
+/// What the node's solidity API holds: how many blocks above the reference
+/// its newest is and when that was made, whether the reference is the block
+/// sends were built on, which transactions its receipts name, whether it
+/// holds the send itself, and the send's receipt once `unfound_reads`
+/// lookups have found none.
+#[derive(Clone)]
+struct Solid {
+    above: u64,
+    time: u64,
+    same_reference: bool,
+    tip_empty: bool,
+    indexed: Vec<&'static str>,
+    held: bool,
+    succeeded: Option<bool>,
+    unfound_reads: u32,
+}
+
+impl Default for Solid {
+    fn default() -> Self {
+        Self {
+            above: 200,
+            time: 0,
+            same_reference: true,
+            tip_empty: false,
+            indexed: vec![REFERENCE_TRANSACTION, TIP_TRANSACTION],
+            held: false,
+            succeeded: None,
+            unfound_reads: 0,
+        }
+    }
+}
+
+/// The solidity API's answer to `path`; `reference` is the block every send
+/// is built on.
+fn solidity(solid: &mut Solid, reference: &Value, path: &str, body: &Value) -> Value {
+    let number = reference["number"].as_u64().unwrap();
+    let tip = number + solid.above;
+    let block = |id: String, number: u64, transactions: Value| {
+        json!({"blockID": id, "transactions": transactions, "block_header":
+            {"raw_data": {"number": number, "timestamp": solid.time}}})
+    };
+    match path {
+        "getnowblock" => block(
+            format!("{tip:016x}{}", "aa".repeat(24)),
+            tip,
+            if solid.tip_empty {
+                json!([])
+            } else {
+                json!([{"txID": TIP_TRANSACTION}])
+            },
+        ),
+        "getblockbynum" => {
+            assert_eq!(body["num"], number);
+            block(
+                if solid.same_reference {
+                    reference["id"].as_str().unwrap().into()
+                } else {
+                    format!("{number:016x}{}", "aa".repeat(24))
+                },
+                number,
+                json!([{"txID": REFERENCE_TRANSACTION}]),
+            )
+        }
+        "gettransactioninfobyid" => {
+            let id = body["value"].as_str().unwrap();
+            if id == REFERENCE_TRANSACTION || id == TIP_TRANSACTION {
+                return if solid.indexed.contains(&id) {
+                    let at = if id == TIP_TRANSACTION { tip } else { number };
+                    json!({"id": id, "blockNumber": at})
+                } else {
+                    json!({})
+                };
+            }
+            match solid.succeeded {
+                Some(succeeded) if solid.unfound_reads == 0 => json!({"id": id,
+                    "blockNumber": number + 5,
+                    "result": if succeeded { "SUCESS" } else { "FAILED" }}),
+                _ => {
+                    solid.unfound_reads = solid.unfound_reads.saturating_sub(1);
+                    json!({})
+                }
+            }
+        }
+        "gettransactionbyid" if solid.held => json!({"txID": body["value"]}),
+        "gettransactionbyid" => json!({}),
+        other => panic!("unexpected Tron solidity request {other}"),
+    }
 }
 
 impl Default for Ledger {
@@ -59,6 +155,7 @@ impl Default for Ledger {
             energy: 0,
             recipient_on_network: true,
             transfer_energy: Some(64_285),
+            solid: Solid::default(),
         }
     }
 }
@@ -111,7 +208,10 @@ async fn tron(ledger: Arc<Mutex<Ledger>>) -> wiremock::MockServer {
     let owner = fixture["owner"].as_str().unwrap().to_string();
     let receiver = fixture["receiver"].as_str().unwrap().to_string();
     node_at(move |url, body| {
-        let ledger = ledger.lock().unwrap();
+        let mut ledger = ledger.lock().unwrap();
+        if let Some(path) = url.path().strip_prefix("/walletsolidity/") {
+            return Some(solidity(&mut ledger.solid, &fixture["block"], path, body));
+        }
         Some(match url.path() {
             "/wallet/getblockbynum" => {
                 json!({"blockID": Chain::Tron.tron_genesis_block_id().unwrap()})
@@ -829,4 +929,194 @@ async fn a_trc10_quote_prices_the_recipient_named() {
         refusal(unnamed),
         "Insufficient TRX for the TRC-10 bandwidth and account activation budget"
     );
+}
+
+/// Sign send `id` again as if it had been built a minute before an
+/// expiration `seconds` before this device's clock, and record it so.
+/// Returns the expiration, in milliseconds.
+async fn expired_before(wallet: &Wallet, id: &str, seconds: u64) -> u64 {
+    use crate::send::payload::SignedPayload;
+    use crate::send::tron::{Transfer, encode};
+    let service = &wallet.service;
+    let mut stored = service.load_send_artifact(id.to_string()).await.unwrap();
+    let PreparedPayload::Tron(prepared) = &stored.prepared else {
+        panic!("not a Tron transfer");
+    };
+    let mut reference = prepared.reference;
+    reference.expiration = (crate::store::now_unix() * 1000.0) as u64 - seconds * 1000;
+    reference.timestamp = reference.expiration - 60_000;
+    let to = stored.view.recipient.as_str();
+    let amount = crate::amount::input::parse_raw_amount(&stored.view.amount, 6).unwrap();
+    let transfer = Transfer::Native {
+        to,
+        amount: u64::try_from(amount).unwrap(),
+    };
+    let transfer = encode(&stored.view.sender, transfer, &reference).unwrap();
+    let key = hex::decode(fixture()["key"].as_str().unwrap()).unwrap();
+    let payload = SignedPayload::Hex(hex::encode(transfer.sign(&key).unwrap()));
+    let hash = transfer.txid();
+    stored.view.signing_payload_hex = hex::encode(&transfer.raw);
+    stored.prepared = PreparedPayload::Tron(transfer);
+    stored.view.review_digest = stored.digest().unwrap();
+    let submission = stored.submission.as_mut().unwrap();
+    submission.payload = payload.clone();
+    submission.transaction_hash = Some(hash.clone());
+    stored.view.signed_payload = Some(payload.to_string());
+    stored.view.transaction_hash = Some(hash.clone());
+    stored.signed_digest = stored.submission_digest().unwrap();
+    stored.view.revision += 1;
+    service.save_send_artifact(&stored, &[]).await.unwrap();
+    let mut history = service.transaction(id.to_string()).await.unwrap().unwrap();
+    history.transaction_hash = Some(hash);
+    service.upsert_history_records(vec![history]).await.unwrap();
+    reference.expiration
+}
+
+/// A send no status read finds closes as failed for its expiration once
+/// that is a minute behind this device's clock and behind the node's newest
+/// solidified block, and the node, whose indexes hold a transaction of the
+/// send's reference block and one of that newest block, holds the send in
+/// neither. Not before, not while any part of that is missing, and not when
+/// the node finds it: then it takes its outcome.
+#[tokio::test]
+async fn a_send_closes_as_expired_only_on_the_whole_proof() {
+    use crate::store::persistence_models::TransactionFailure;
+    use crate::store::wallet_domain::TransactionStatus as Status;
+    for found in [None, Some(true), Some(false)] {
+        let (wallet, _server, ledger) = wallet().await;
+        let built = wallet
+            .build(wallet.request(&receiver(), "1"))
+            .await
+            .unwrap();
+        let signed = wallet.sign(&built).await.unwrap();
+        wallet.broadcast(&signed).await.unwrap();
+        let service = &wallet.service;
+        let poll = || async {
+            for tracker in service.status_trackers.write().await.values_mut() {
+                tracker.next_check_at_unix = 0.0;
+            }
+            service
+                .poll_pending_transactions(Chain::Tron)
+                .await
+                .unwrap()
+        };
+        let record = || async {
+            service
+                .transaction(built.id.clone())
+                .await
+                .unwrap()
+                .unwrap()
+        };
+        if found.is_none() {
+            // Not a minute past on this device's clock, whatever the node says.
+            let expiration = expired_before(&wallet, &signed.id, 50).await;
+            ledger.lock().unwrap().solid.time = expiration + 600_000;
+            assert!(poll().await.is_empty());
+            assert_eq!(record().await.status, Status::Pending);
+        }
+        let expiration = expired_before(&wallet, &signed.id, 600).await;
+        let whole = Solid {
+            time: expiration + 60_000,
+            ..Solid::default()
+        };
+        if found.is_none() {
+            for (missing, solid) in [
+                (
+                    "a newest block past the expiration",
+                    Solid {
+                        time: expiration + 59_999,
+                        ..whole.clone()
+                    },
+                ),
+                (
+                    "the reference block",
+                    Solid {
+                        same_reference: false,
+                        ..whole.clone()
+                    },
+                ),
+                (
+                    "a receipt from before the send",
+                    Solid {
+                        indexed: vec![TIP_TRANSACTION],
+                        ..whole.clone()
+                    },
+                ),
+                (
+                    "a receipt of the newest block",
+                    Solid {
+                        indexed: vec![REFERENCE_TRANSACTION],
+                        ..whole.clone()
+                    },
+                ),
+                (
+                    "a transaction in the newest block",
+                    Solid {
+                        tip_empty: true,
+                        ..whole.clone()
+                    },
+                ),
+                (
+                    "the send's absence from the other index",
+                    Solid {
+                        held: true,
+                        ..whole.clone()
+                    },
+                ),
+            ] {
+                ledger.lock().unwrap().solid = solid;
+                assert!(poll().await.is_empty(), "without {missing}");
+                assert_eq!(record().await.status, Status::Pending, "{missing}");
+            }
+        }
+        ledger.lock().unwrap().solid = Solid {
+            // The status read finds nothing; the read after the window does.
+            succeeded: found,
+            unfound_reads: u32::from(found.is_some()),
+            ..whole
+        };
+        assert_eq!(poll().await.len(), 1);
+        let closed = record().await;
+        match found {
+            None => {
+                assert_eq!(closed.status, Status::Failed);
+                assert_eq!(closed.failure_reason, Some(TransactionFailure::Expired));
+            }
+            Some(succeeded) => {
+                assert_eq!(closed.status, Status::executed(succeeded));
+                assert_ne!(closed.failure_reason, Some(TransactionFailure::Expired));
+            }
+        }
+    }
+}
+
+/// The reference's two bytes are completed to the block nearest the send's
+/// time, across a change of the bytes above them and past missed slots.
+#[test]
+fn a_reference_is_completed_to_the_block_at_the_sends_time() {
+    let at = |reference: u64, tip: u64, slots: u64| {
+        reference_number(
+            &crate::send::tron::RawReference {
+                ref_bytes: reference.to_be_bytes()[6..].try_into().unwrap(),
+                ref_hash: [0; 8],
+                expiration: 1_800_000_060_000,
+                timestamp: 1_800_000_000_000,
+                permission_id: 0,
+            },
+            &SolidBlock {
+                number: tip,
+                id: [0; 32],
+                timestamp_ms: 1_800_000_000_000 + slots * 3_000,
+                first_transaction: None,
+            },
+        )
+    };
+    let reference = 0x054f_fff0;
+    for (built, missed) in [(40, 0), (100_000, 0), (1_000_000, 20_000), (0, 0)] {
+        assert_eq!(
+            at(reference, reference + built, built + missed),
+            Some(reference)
+        );
+    }
+    assert_eq!(at(0xffff, 3, 0), None);
 }

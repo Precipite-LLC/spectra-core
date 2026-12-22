@@ -90,6 +90,13 @@ async fn reopened_account_holding(
                 let coin = if chain.is_testnet() { "Peercoin Testnet" } else { "Peercoin" };
                 let network = if chain.is_testnet() { "testnet" } else { "livenet" };
                 json!({"blockbook":{"coin":coin,"decimals":chain.native_decimals()},"backend":{"chain":network,"blocks":900000}})
+            } else if chain.carries_cash_tokens() && path.contains("/utxo/") {
+                // Read for coins carrying a CashToken; these are left unlisted.
+                if chain.default_api() == Some(EndpointApi::BchRestV2) {
+                    json!({"utxos": []})
+                } else {
+                    json!([])
+                }
             } else {
                 let segments: Vec<&str> = path.split('/').collect();
                 let address = segments
@@ -256,6 +263,13 @@ mod balance_summaries {
                 .mount(&server)
                 .await;
         }
+        // Bitcoin Cash's coins are listed for those carrying a CashToken.
+        Mock::given(method("GET"))
+            .and(path(format!("/api/v2/utxo/{CASHADDR}")))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!([])))
+            .expect(3)
+            .mount(&server)
+            .await;
         // Satoshi's address, as Blockbook named it on 2026-11-26.
         for (chain, address) in [
             (Chain::Litecoin, "holder"),
@@ -277,12 +291,90 @@ mod balance_summaries {
         }
     }
 
+    /// A Bitcoin Cash balance leaves out what an output carrying a CashToken
+    /// holds, confirmed or pending, told apart by the script its transaction
+    /// pays; each transaction is read once, however often the balance is.
+    #[tokio::test]
+    async fn a_bitcoin_cash_balance_leaves_out_what_cash_token_outputs_hold() {
+        use bitcoin::hashes::Hash as _;
+        const CASHADDR: &str = "bitcoincash:qp3wjpa3tjlj042z2wv7hahsldgwhwy0rq9sywjpyy";
+        let chain = crate::registry::Chain::BitcoinCash;
+        let script = crate::send::account_utxo::source_script(chain, CASHADDR).unwrap();
+        let token = [&[0xef][..], &[0x11; 32], &[0x10, 0x01], &script].concat();
+        let tx = |serial: u8, outputs: [(&Vec<u8>, u64); 2]| bitcoin::Transaction {
+            version: bitcoin::transaction::Version::TWO,
+            lock_time: bitcoin::absolute::LockTime::ZERO,
+            input: vec![bitcoin::TxIn {
+                previous_output: bitcoin::OutPoint {
+                    txid: bitcoin::Txid::from_byte_array([serial; 32]),
+                    vout: 0,
+                },
+                ..Default::default()
+            }],
+            output: outputs
+                .map(|(script, value)| bitcoin::TxOut {
+                    value: bitcoin::Amount::from_sat(value),
+                    script_pubkey: bitcoin::ScriptBuf::from_bytes(script.clone()),
+                })
+                .to_vec(),
+        };
+        // An indexer that lists the token outputs counts them: 1,000 of the
+        // confirmed 301,000, and all of the pending 2,000.
+        let confirmed = tx(0xb1, [(&script, 300_000), (&token, 1_000)]);
+        let pending = tx(0xb2, [(&token, 1_500), (&token, 500)]);
+        let server = MockServer::start().await;
+        let serve = |route: String, body: serde_json::Value, times: u64| {
+            Mock::given(method("GET"))
+                .and(path(route))
+                .respond_with(ResponseTemplate::new(200).set_body_json(body))
+                .expect(times)
+                .mount(&server)
+        };
+        serve(
+            format!("/api/v2/address/{CASHADDR}"),
+            json!({"balance": "301000", "unconfirmedBalance": "2000"}),
+            2,
+        )
+        .await;
+        let mut listed = Vec::new();
+        for (tx, confirmations) in [(&confirmed, 10), (&pending, 0)] {
+            let txid = tx.compute_txid().to_string();
+            for (vout, output) in tx.output.iter().enumerate() {
+                listed.push(json!({
+                    "txid": txid, "vout": vout, "value": output.value.to_sat().to_string(),
+                    "confirmations": confirmations, "height": 91,
+                }));
+            }
+            serve(
+                format!("/api/v2/tx/{txid}"),
+                json!({"txid": txid, "hex": bitcoin::consensus::encode::serialize_hex(tx)}),
+                1,
+            )
+            .await;
+        }
+        serve(format!("/api/v2/utxo/{CASHADDR}"), json!(listed), 2).await;
+        let service = service(chain, &server);
+        for _ in 0..2 {
+            let balance = service
+                .utxo_client(chain, &[EndpointCapability::Balance])
+                .await
+                .unwrap()
+                .fetch_balance(CASHADDR)
+                .await
+                .unwrap();
+            assert_eq!(
+                (balance.confirmed_sats, balance.unconfirmed_sats),
+                (300_000, 0)
+            );
+        }
+    }
+
     #[tokio::test]
     async fn balance_summary_keeps_sub_micro_native_amounts() {
         let server = MockServer::start().await;
         Mock::given(method("POST"))
             .and(body_partial_json(json!({"method":"eth_getBalance"})))
-            .respond_with(ResponseTemplate::new(200).set_body_json(json!({"result":"0x1"})))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({"id":1,"result":"0x1"})))
             .mount(&server)
             .await;
         let balance = service(crate::registry::Chain::Ethereum, &server)

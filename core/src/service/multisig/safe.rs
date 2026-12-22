@@ -48,6 +48,131 @@ fn signers(policy: &SafePolicy, signed: &[EvmAddress]) -> Vec<MultisigSigner> {
         .collect()
 }
 
+/// `transferFrom(address,address,uint256)`.
+const SEL_TRANSFER_FROM: [u8; 4] = [0x23, 0xb8, 0x72, 0xdd];
+/// `increaseAllowance(address,uint256)`.
+const SEL_INCREASE_ALLOWANCE: [u8; 4] = [0x39, 0x50, 0x93, 0x51];
+/// `setApprovalForAll(address,bool)`.
+const SEL_SET_APPROVAL_FOR_ALL: [u8; 4] = [0xa2, 0x2c, 0xb4, 0x65];
+
+/// The least allowance taken as one without limit, 2⁹⁶ − 1, as in
+/// [`TokenApproval::unlimited`].
+fn unlimited_from() -> num_bigint::BigUint {
+    (num_bigint::BigUint::from(1u8) << 96u32) - 1u8
+}
+
+/// `data`'s selector and its `N` argument words, or `None` where it is any
+/// other length: what a contract makes of bytes missing or left over is its
+/// own to say.
+fn arguments<const N: usize>(data: &[u8]) -> Option<([u8; 4], [&[u8]; N])> {
+    let (selector, words) = data.split_first_chunk::<4>()?;
+    let words: Vec<&[u8]> = words.chunks(32).collect();
+    (data.len() == 4 + N * 32).then_some((*selector, words.try_into().ok()?))
+}
+
+/// The address an argument word holds, or `None` where its upper bytes are
+/// not zero.
+fn address_argument(word: &[u8]) -> Option<EvmAddress> {
+    let (padding, address) = word.split_at(12);
+    if padding.iter().any(|byte| *byte != 0) {
+        return None;
+    }
+    address.try_into().ok()
+}
+
+/// What the call `tx` makes of a token, read from its data alone: the
+/// tokens it moves or the allowance it gives, `None` where it is no such
+/// call. That the contract is a token is the wallet's token list's to say.
+fn token_call(safe: &EvmAddress, tx: &SafeTx) -> Option<MultisigOutput> {
+    use crate::api::evm_json_rpc::{SEL_APPROVE, SEL_TRANSFER};
+    use crate::error::LocalizableMessage;
+    let row = |to: EvmAddress, amount: &[u8]| MultisigOutput {
+        address: safe::address_text(&to),
+        value: num_bigint::BigUint::from_bytes_be(amount).to_string(),
+        data: Some(format!("0x{}", hex::encode(&tx.data))),
+        asset: Some(safe::address_text(&tx.to)),
+        ..Default::default()
+    };
+    if let Some((SEL_TRANSFER_FROM, [from, to, amount])) = arguments::<3>(&tx.data) {
+        let from = address_argument(from)?;
+        let mut output = row(address_argument(to)?, amount);
+        if from != *safe {
+            output.warnings.push(LocalizableMessage::new(
+                "The tokens are taken from %@, under an allowance it gave this Safe.",
+                [safe::address_text(&from)],
+            ));
+        }
+        return Some(output);
+    }
+    let (selector, [party, amount]) = arguments::<2>(&tx.data)?;
+    let mut output = row(address_argument(party)?, amount);
+    match selector {
+        SEL_TRANSFER => {}
+        SEL_APPROVE | SEL_INCREASE_ALLOWANCE => {
+            output.is_allowance = true;
+            output.unlimited = num_bigint::BigUint::from_bytes_be(amount) >= unlimited_from();
+            if output.unlimited {
+                output.warnings.push(LocalizableMessage::new(
+                    "%@ could take all this Safe holds of the token, now and later, without its owners signing again.",
+                    [output.address.as_str()],
+                ));
+            }
+            if selector == SEL_INCREASE_ALLOWANCE {
+                output.warnings.push(LocalizableMessage::new(
+                    "This adds to what %@ may already take.",
+                    [output.address.as_str()],
+                ));
+            }
+        }
+        _ => return None,
+    }
+    Some(output)
+}
+
+/// What `tx` does, as its signers see it: the coin it pays, and the token
+/// its data moves or lets another take. A call core does not decode is its
+/// contract, coin and data, with a warning.
+fn outputs(safe: &EvmAddress, tx: &SafeTx) -> Vec<MultisigOutput> {
+    use crate::error::LocalizableMessage;
+    let mut coin = MultisigOutput {
+        address: safe::address_text(&tx.to),
+        value: tx.value.to_string(),
+        ..Default::default()
+    };
+    if tx.data.is_empty() {
+        return vec![coin];
+    }
+    if let Some(token) = token_call(safe, tx) {
+        return if tx.value == num_bigint::BigUint::ZERO {
+            vec![token]
+        } else {
+            vec![coin, token]
+        };
+    }
+    coin.data = Some(format!("0x{}", hex::encode(&tx.data)));
+    coin.warnings.push(match operator_of_all(tx) {
+        Some(operator) => LocalizableMessage::new(
+            "%@ could take every item this Safe holds of the collection %@, now and later, without its owners signing again.",
+            [safe::address_text(&operator), coin.address.clone()],
+        ),
+        None => LocalizableMessage::new(
+            "Spectra does not decode this call to %@, which can move or give away what the Safe holds: sign only if you know what it does.",
+            [coin.address.as_str()],
+        ),
+    });
+    vec![coin]
+}
+
+/// Whom `tx` lets take a whole NFT collection (`setApprovalForAll` with
+/// `true`), if that is what it does.
+fn operator_of_all(tx: &SafeTx) -> Option<EvmAddress> {
+    let (SEL_SET_APPROVAL_FOR_ALL, [operator, approved]) = arguments::<2>(&tx.data)? else {
+        return None;
+    };
+    (num_bigint::BigUint::from_bytes_be(approved) == num_bigint::BigUint::from(1u8))
+        .then(|| address_argument(operator))?
+}
+
 pub(super) fn review(
     wallet: &WalletState,
     session: &SafeSession,
@@ -74,15 +199,7 @@ pub(super) fn review(
         threshold: session.policy.threshold,
         signers: signers(&session.policy, &signed),
         inputs: Vec::new(),
-        outputs: vec![MultisigOutput {
-            address: safe::address_text(&reviewed.tx.to),
-            value: reviewed.tx.value.to_string(),
-            is_change: false,
-            data: (!reviewed.tx.data.is_empty())
-                .then(|| format!("0x{}", hex::encode(&reviewed.tx.data))),
-            asset: None,
-            memo: None,
-        }],
+        outputs: outputs(&safe, &reviewed.tx),
         // The executing owner pays the gas, outside the Safe.
         fee: "0".into(),
         sequence: Some(reviewed.tx.nonce.to_string()),

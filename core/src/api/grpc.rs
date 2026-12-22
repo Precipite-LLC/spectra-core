@@ -4,10 +4,11 @@
 //! The Tor kill switch refuses before anything is dialled, and the
 //! loopback-only guard the acceptance suite sets refuses and journals any
 //! other host. An `https` endpoint is TLS by rustls against the web PKI
-//! roots, negotiating HTTP/2; an `http` one (a loopback fixture) is
-//! plaintext HTTP/2. A Hedera consensus node's certificate is self-signed:
-//! its channel is TLS pinned to the SHA-384 the network's address book gives
-//! the certificate in PEM (`pinned_channel`).
+//! roots, negotiating HTTP/2; an `http` one is plaintext HTTP/2, refused
+//! unless `api::http::allows_plain_http` takes its host. A Hedera consensus
+//! node's certificate is self-signed: its channel is TLS pinned to the
+//! SHA-384 the network's address book gives the certificate in PEM
+//! (`pinned_channel`), whatever host the book names.
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -50,6 +51,9 @@ fn target(endpoint: &str) -> Result<Target, ApiError> {
         .trim_start_matches('[')
         .trim_end_matches(']')
         .to_string();
+    if !tls && !crate::api::http::allows_plain_http(&host) {
+        return Err(ApiError::invalid(crate::api::http::PLAIN_HTTP_MESSAGE));
+    }
     let port = uri.port_u16().unwrap_or(if tls { 443 } else { 80 });
     Ok(Target {
         tls,
@@ -66,30 +70,22 @@ pub(crate) async fn channel(endpoint: &str) -> Result<tonic::transport::Channel,
 
 /// A channel to `host:port` over TLS whose certificate must hash, in PEM
 /// under SHA-384, to `cert_hash`: what a Hedera address book vouches for,
-/// where no certificate authority does. A loopback host (a test fixture) is
-/// plaintext.
+/// where no certificate authority does. The host is a server's word, so a
+/// loopback one is dialled as any other.
 pub(crate) async fn pinned_channel(
     host: &str,
     port: u16,
     cert_hash: [u8; 48],
 ) -> Result<tonic::transport::Channel, ApiError> {
-    let loopback = host == "localhost"
-        || host
-            .parse::<std::net::IpAddr>()
-            .is_ok_and(|address| address.is_loopback());
     let shown = if host.contains(':') {
         format!("[{host}]")
     } else {
         host.to_string()
     };
-    let endpoint = format!(
-        "{}://{shown}:{port}",
-        if loopback { "http" } else { "https" }
-    );
     open(
-        &endpoint,
+        &format!("https://{shown}:{port}"),
         Target {
-            tls: !loopback,
+            tls: true,
             host: host.to_string(),
             port,
             pin: Some(cert_hash),
@@ -137,6 +133,12 @@ async fn open(endpoint: &str, target: Target) -> Result<tonic::transport::Channe
 }
 
 async fn connect(target: &Target) -> Result<Box<dyn Io>, ApiError> {
+    // As `api::http` holds one back: only a proxy reaches an onion service.
+    if crate::api::http::is_onion(&target.host) && crate::api::http::current_proxy().is_none() {
+        return Err(ApiError::Transport(
+            "an onion service is reached only through Tor".into(),
+        ));
+    }
     let stream = crate::api::tcp::dial(&target.host, target.port).await?;
     if !target.tls {
         return Ok(Box::new(stream));
@@ -279,6 +281,43 @@ mod tests {
         assert_eq!(target("http://[::1]:9067").unwrap().host, "::1");
         for bad in ["zec.rocks:443", "ftp://zec.rocks", "https://"] {
             assert!(target(bad).is_err(), "{bad}");
+        }
+    }
+
+    /// Plaintext gRPC is for the hosts plain HTTP is for; a remote one is
+    /// refused before it is dialled.
+    #[tokio::test]
+    async fn plaintext_to_a_remote_host_is_refused() {
+        for endpoint in [
+            "http://127.0.0.1:9067",
+            "http://192.168.1.20:9067",
+            "http://expyuzz4wqqyqhjn.onion:9067",
+        ] {
+            assert!(!target(endpoint).unwrap().tls, "{endpoint}");
+        }
+        for endpoint in ["http://zec.rocks:443", "http://8.8.8.8:9067"] {
+            assert_eq!(
+                channel(endpoint).await.unwrap_err(),
+                ApiError::invalid(crate::api::http::PLAIN_HTTP_MESSAGE),
+                "{endpoint}"
+            );
+        }
+        for record in &crate::catalog::endpoints::catalog().records {
+            if record.api == crate::api::endpoint::EndpointApi::Lightwalletd {
+                assert!(target(&record.endpoint).unwrap().tls, "{}", record.endpoint);
+            }
+        }
+    }
+
+    /// An onion service is dialled through a proxy or not at all.
+    #[tokio::test]
+    async fn an_onion_service_is_not_dialled_directly() {
+        for endpoint in [
+            "http://expyuzz4wqqyqhjn.onion:9067",
+            "https://expyuzz4wqqyqhjn.onion",
+        ] {
+            let error = connect(&target(endpoint).unwrap()).await.err().unwrap();
+            assert!(error.to_string().contains("only through Tor"), "{error}");
         }
     }
 }

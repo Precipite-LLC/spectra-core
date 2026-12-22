@@ -8,7 +8,7 @@
 //! balance is the confirmed balance, a UTXO list includes the mempool's
 //! outputs, and history is newest first.
 
-use crate::api::error::ApiError;
+use crate::api::error::{ApiError, OrDecode};
 use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
@@ -316,9 +316,13 @@ impl UtxoClient {
         .await
     }
 
+    /// The confirmed balance and the mempool's net change to it. Where
+    /// outputs carry CashTokens, what those outputs hold is left out: no
+    /// send spends them. The same endpoint lists them.
     pub async fn fetch_balance(&self, address: &str) -> Result<UtxoBalance, ApiError> {
+        let chain = self.chain;
         self.race(|adapter| async move {
-            match adapter {
+            let balance = match &adapter {
                 Adapter::Esplora(c) => c.fetch_balance(address).await,
                 Adapter::Blockbook(c) => c.fetch_balance(address).await,
                 Adapter::Blockcypher(c) => c.fetch_balance(address).await,
@@ -326,6 +330,11 @@ impl UtxoClient {
                 Adapter::BchRest(c) => c.fetch_balance(address).await,
                 Adapter::Chronik(c) => c.fetch_balance(address).await,
                 Adapter::Unisat(c) => c.fetch_balance(address).await,
+            }?;
+            if chain.carries_cash_tokens() {
+                adapter.without_cash_tokens(chain, address, balance).await
+            } else {
+                Ok(balance)
             }
         })
         .await
@@ -729,6 +738,77 @@ impl Adapter {
         Ok(found)
     }
 
+    /// `balance` less what the listed outputs of `address` carrying a
+    /// CashToken hold. Which do is read from their transactions, each once:
+    /// it never changes.
+    async fn without_cash_tokens(
+        &self,
+        chain: Chain,
+        address: &str,
+        mut balance: UtxoBalance,
+    ) -> Result<UtxoBalance, ApiError> {
+        use futures::{StreamExt, TryStreamExt};
+        if balance.confirmed_sats == 0 && balance.unconfirmed_sats == 0 {
+            return Ok(balance);
+        }
+        let mut listed: std::collections::BTreeMap<Txid, Vec<Utxo>> = Default::default();
+        for utxo in self.fetch_utxos(address).await? {
+            let txid = utxo
+                .txid
+                .parse()
+                .map_err(|_| ApiError::decode("an invalid outpoint"))?;
+            listed.entry(txid).or_default().push(utxo);
+        }
+        let mut reads = futures::stream::iter(listed)
+            .map(|(txid, utxos)| async move {
+                let known = CASH_TOKEN_OUTPUTS.lock().get(&txid).cloned();
+                let carrying = match known {
+                    Some(carrying) => carrying,
+                    None => {
+                        let raw = self.fetch_raw_transaction(txid).await?;
+                        let carrying: Vec<u32> = decode_transaction(chain, &raw, txid)?
+                            .output
+                            .iter()
+                            .zip(0u32..)
+                            .filter(|(output, _)| {
+                                output.script_pubkey.as_bytes().first() == Some(&PREFIX_TOKEN)
+                            })
+                            .map(|(_, vout)| vout)
+                            .collect();
+                        let mut known = CASH_TOKEN_OUTPUTS.lock();
+                        if known.len() >= MAX_KNOWN_TRANSACTIONS {
+                            known.clear();
+                        }
+                        known.insert(txid, carrying.clone());
+                        carrying
+                    }
+                };
+                Ok::<_, ApiError>(
+                    utxos
+                        .into_iter()
+                        .filter(|utxo| carrying.contains(&utxo.vout))
+                        .collect::<Vec<_>>(),
+                )
+            })
+            .buffer_unordered(4);
+        while let Some(tokens) = reads.try_next().await? {
+            for token in tokens {
+                if token.status.confirmed {
+                    balance.confirmed_sats = balance
+                        .confirmed_sats
+                        .checked_sub(token.value)
+                        .or_decode("a balance less than an output it holds")?;
+                } else {
+                    balance.unconfirmed_sats = i64::try_from(token.value)
+                        .ok()
+                        .and_then(|value| balance.unconfirmed_sats.checked_sub(value))
+                        .or_decode("an unconfirmed balance overflow")?;
+                }
+            }
+        }
+        Ok(balance)
+    }
+
     /// [`UtxoClient::fetch_verified_outputs`] from this endpoint alone.
     async fn verified_outputs(
         &self,
@@ -805,6 +885,20 @@ impl Adapter {
         Ok(outputs)
     }
 }
+
+/// The first byte of the script field of a Bitcoin Cash output carrying a
+/// CashToken, before the token's category and amount and then the locking
+/// script (`PREFIX_TOKEN`, CHIP-2022-02).
+pub(crate) const PREFIX_TOKEN: u8 = 0xef;
+
+/// Which outputs of each transaction read so far carry a CashToken, so a
+/// refresh reads a coin's transaction only the first time it sees it.
+static CASH_TOKEN_OUTPUTS: std::sync::LazyLock<
+    parking_lot::Mutex<std::collections::HashMap<Txid, Vec<u32>>>,
+> = std::sync::LazyLock::new(Default::default);
+
+/// The most transactions [`CASH_TOKEN_OUTPUTS`] keeps before it starts over.
+const MAX_KNOWN_TRANSACTIONS: usize = 20_000;
 
 /// A coinbase, or a proof-of-stake coinstake: one whose first output is
 /// empty.

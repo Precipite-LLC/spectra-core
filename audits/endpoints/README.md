@@ -42,7 +42,7 @@ TON Center's get-methods and Koios's and BlockCypher's paging were checked on
 | Arc | `rpc.mainnet.arc.io` | evm-json-rpc | all claims pass; network verified (2026-11-26) | 2026-12-10 |
 | Arc | `rpc.drpc.mainnet.arc.io` | evm-json-rpc | all claims pass; network verified (2026-11-26) | 2026-12-10 |
 | Manta Pacific | `pacific-rpc.manta.network/http` | evm-json-rpc | all claims pass; network verified (2026-11-26) | 2026-12-10 |
-| Manta Pacific | `pacific-explorer.manta.network` | blockscout | all claims pass; network answered; its API cannot name its network (2026-11-26); NFT inventory answers (notes.md 2026-12-03) | 2026-12-10 |
+| Manta Pacific | `manta-pacific.edge.calderaexplorer.xyz` | blockscout | history and token history answer; no token list or NFT inventory, so the row claims no token discovery; `getLogs` over more than 100,000 blocks refused; the host the earlier name redirects to (notes.md 2026-12-22); its API cannot name its network (2026-11-26) | 2026-12-22 |
 | Metis Andromeda | `andromeda.metis.io` | evm-json-rpc | all claims pass; network verified (2026-11-26) | 2026-12-10 |
 | Metis Andromeda | `metis-rpc.publicnode.com` | evm-json-rpc | all claims pass; network verified (2026-11-26) | 2026-12-10 |
 | Metis Andromeda | `andromeda-explorer.metis.io` | blockscout | all claims pass; network answered; its API cannot name its network (2026-11-26); NFT inventory answers (notes.md 2026-12-03) | 2026-12-10 |
@@ -264,7 +264,7 @@ TON Center's get-methods and Koios's and BlockCypher's paging were checked on
 | X Layer | `rpc.xlayer.tech` | evm-json-rpc | all claims pass; network verified (2026-11-26) | 2026-12-10 |
 | Bittensor | `entrypoint-finney.opentensor.ai` | substrate-json-rpc | all claims pass; network verified (2026-11-26) | 2026-12-10 |
 | OP Mainnet | `explorer.optimism.io` | blockscout | all claims pass; network answered; its API cannot name its network (2026-11-26) | 2026-12-10 |
-| Scroll | `scroll.blockscout.com` | blockscout | all claims pass; network answered; its API cannot name its network (2026-11-26) | 2026-12-10 |
+| Scroll | `scrollscan.com` | blockscout | all claims pass; the host the earlier name redirects to (notes.md 2026-12-22); its API cannot name its network (2026-11-26) | 2026-12-22 |
 | Celo | `celo.blockscout.com` | blockscout | all claims pass; network answered; its API cannot name its network (2026-11-26) | 2026-12-10 |
 | ZKsync Era | `zksync.blockscout.com` | blockscout | all claims pass; network answered; its API cannot name its network (2026-11-26) | 2026-12-10 |
 | Unichain | `unichain.blockscout.com` | blockscout | all claims pass; network answered; its API cannot name its network (2026-11-26) | 2026-12-10 |

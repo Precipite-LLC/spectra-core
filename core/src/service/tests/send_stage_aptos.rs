@@ -38,6 +38,8 @@ struct Ledger {
     /// whose store it opens.
     used: u64,
     opening: u64,
+    /// Gas a transfer of a token adds to one of APT's.
+    token_gas: u64,
     /// Why every transaction fails, when one does.
     abort: Option<&'static str>,
     simulated: Vec<Vec<u8>>,
@@ -72,6 +74,7 @@ impl Default for Ledger {
             sequence: 7,
             used: 107,
             opening: 5_458,
+            token_gas: 0,
             abort: None,
             simulated: Vec::new(),
             submitted: Vec::new(),
@@ -103,11 +106,12 @@ fn simulate(ledger: &mut Ledger, body: &[u8]) -> Value {
         panic!("a transfer's recipient and amount")
     };
     let amount = u128::from(u64::from_le_bytes(amount[..].try_into().unwrap()));
+    let native = tx.type_arguments == [APT_TYPE];
     let used = if to[..] == [0x22; 32] {
         ledger.used
     } else {
         ledger.opening
-    };
+    } + if native { 0 } else { ledger.token_gas };
     let (max, price) = (tx.max_gas, tx.gas_price);
     let fee = |gas: u64| {
         if pays {
@@ -123,7 +127,6 @@ fn simulate(ledger: &mut Ledger, body: &[u8]) -> Value {
             u128::from(ledger.token)
         }
     };
-    let native = tx.type_arguments == [APT_TYPE];
     let (success, status, gas) = if pays && u128::from(ledger.apt) < fee(max) {
         (false, "INSUFFICIENT_BALANCE_FOR_TRANSACTION_FEE", 0)
     } else if let Some(reason) = ledger.abort {
@@ -477,6 +480,66 @@ async fn the_quoted_apt_maximum_builds() {
     assert!(simulations(&ledger).is_empty());
 }
 
+/// A token's quote is the fee the build prices: that of the token's own
+/// transfer to the recipient named, not of APT's, and with none named of
+/// one to an address whose store it opens. A build priced above it, by more
+/// gas or a higher gas unit price, is refused. An account holding none of
+/// the token is quoted the most any transfer is signed for.
+#[tokio::test]
+async fn a_token_build_priced_above_its_quote_is_refused() {
+    let ledger = Arc::new(Mutex::new(Ledger {
+        token_gas: 900,
+        ..Default::default()
+    }));
+    let (wallet, _server) = imported(&ledger).await;
+    let coin = format!("0x{}::coins::USD", "44".repeat(32));
+    let holding = wallet
+        .hold_token("Aptos Coin", &coin, 6, "223.456789")
+        .await;
+    let quote = |destination: String| {
+        let service = wallet.service.clone();
+        let (id, holding) = (wallet.id.clone(), holding.clone());
+        async move {
+            service
+                .preview_owned_send(id, holding, "123.4".into(), destination, None, None, None)
+                .await
+                .unwrap()
+                .unwrap()
+                .preview
+        }
+    };
+    let build = |fee: &str| {
+        let mut request = wallet.token_request(&recipient(), "123.4", &coin, 6);
+        request.fee_amount = Some(fee.into());
+        wallet.build(request)
+    };
+    let named = quote(recipient()).await;
+    // 1,007 units and half as much again, at 100 octas.
+    assert_eq!(named.estimated_network_fee, "0.00151");
+    assert_eq!(named.max_sendable, "223.456789");
+    // 6,358 units and half as much again.
+    assert_eq!(quote(String::new()).await.estimated_network_fee, "0.009537");
+    let built = build("0.00151").await.unwrap();
+    assert_eq!(prepared(&wallet, &built).await.max_gas, 1_510);
+
+    ledger.lock().unwrap().token_gas = 901;
+    assert_eq!(
+        refusal(build("0.00151").await),
+        "Network fee changed; build and review again"
+    );
+    ledger.lock().unwrap().token_gas = 900;
+    ledger.lock().unwrap().price = 150;
+    assert_eq!(
+        refusal(build("0.00151").await),
+        "Network fee changed; build and review again"
+    );
+    assert_eq!(wallet.service.list_sends().await.unwrap().len(), 1);
+
+    ledger.lock().unwrap().price = 100;
+    ledger.lock().unwrap().token = 0;
+    assert_eq!(quote(recipient()).await.estimated_network_fee, "0.02");
+}
+
 /// Sign send `id`'s transfer again with an expiration `seconds` before this
 /// device's clock, as if it had been built then, and record it so. Returns
 /// the expiration.
@@ -630,8 +693,7 @@ async fn a_transfer_closes_as_expired_only_on_the_whole_proof() {
 
 /// An APT transfer whose gas costs more than its quote is refused; the
 /// quote prices the costliest transfer, so one that opens the recipient's
-/// store is within it. A token's quote prices APT's transfer and bounds
-/// nothing.
+/// store is within it.
 #[tokio::test]
 async fn an_apt_transfer_dearer_than_its_quote_is_refused() {
     let ledger = Arc::new(Mutex::new(Ledger::default()));
@@ -641,7 +703,6 @@ async fn an_apt_transfer_dearer_than_its_quote_is_refused() {
         request.fee_amount = Some(quoted.clone());
         request
     };
-    let asset = format!("0x{}", "44".repeat(32));
     for to in [recipient(), fresh()] {
         assert!(
             wallet
@@ -657,10 +718,4 @@ async fn an_apt_transfer_dearer_than_its_quote_is_refused() {
             .await,
     );
     assert!(error.contains("Network fee changed"), "{error}");
-    assert!(
-        wallet
-            .build(reviewed(wallet.token_request(&fresh(), "1.5", &asset, 6)))
-            .await
-            .is_ok()
-    );
 }

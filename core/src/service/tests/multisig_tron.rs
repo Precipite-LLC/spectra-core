@@ -744,6 +744,11 @@ async fn a_trc10_transfer_read_in_is_held_to_the_token_and_trx_it_needs() {
     );
     node.lock().unwrap().account["assetV2"] = json!([{"key": "1002000", "value": 5}]);
     let session = wallets.import(&raw).await.unwrap();
+    // Shown in the token's own unit, under the catalog's symbol for it.
+    let output = &session.outputs[0];
+    assert_eq!((output.value.as_str(), output.decimals), ("5", Some(6)));
+    assert_eq!(output.amount.as_deref(), Some("0.000005"));
+    assert_eq!(output.symbol.as_deref(), Some("BTTOLD"));
     // Every bandwidth point at full price, though the account's free
     // bandwidth is unspent: the most it burns.
     let fee = MULTI_SIGN_FEE + bandwidth(&session, 2) * BANDWIDTH_PRICE;
@@ -866,9 +871,19 @@ async fn a_transaction_read_in_is_one_ordinary_transfer_of_a_tracked_token() {
     assert!(sessions.await.unwrap().is_empty());
     wallets.track_untracked_contract(true).await;
     let session = wallets.import(&untracked).await.unwrap();
+    let output = &session.outputs[0];
     assert_eq!(
-        session.outputs[0].asset.as_deref(),
+        output.asset.as_deref(),
         fixture["untracked_contract"].as_str()
+    );
+    // Its symbol and decimals are the list's.
+    assert_eq!(
+        (output.symbol.as_deref(), output.decimals),
+        (Some("TEST"), Some(6))
+    );
+    assert_eq!(
+        output.amount,
+        crate::amount::decimal::from_unit_digits(&output.value, 6)
     );
 }
 
@@ -900,7 +915,15 @@ async fn a_token_no_longer_tracked_stops_signing_and_broadcasting() {
         "{contract} on {} is not a token this wallet tracks",
         Chain::Tron.chain_display_name()
     );
-    assert_eq!(wallets.sign(&session, 1).await.unwrap_err(), untracked);
+    // What was reviewed named the token; reviewed again, it is refused.
+    assert_eq!(
+        wallets.sign(&session, 1).await.unwrap_err(),
+        "The session is not the one reviewed; review it again."
+    );
+    let unnamed = wallets.service.multisig_session(session.id.clone());
+    let unnamed = unnamed.await.unwrap();
+    assert_eq!(unnamed.outputs[0].symbol, None);
+    assert_eq!(wallets.sign(&unnamed, 1).await.unwrap_err(), untracked);
     assert_eq!(wallets.signed_weight(&session).await, 1);
     wallets.track_untracked_contract(true).await;
     assert!(wallets.sign(&session, 1).await.unwrap().complete);

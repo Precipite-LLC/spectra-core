@@ -362,12 +362,32 @@ pub(crate) struct SolanaTokenAccount {
     pub withheld: u128,
 }
 
+/// A recent blockhash and the window a transaction built on it can land in.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct SolanaBlockhash {
+    pub hash: String,
+    /// `lastValidBlockHeight`. Nothing built on the blockhash can land any
+    /// more once the finalized block height is past it.
+    pub last_valid_block_height: u64,
+    /// The slot of the bank that gave the blockhash: no earlier block can
+    /// hold a transaction built on it.
+    pub slot: u64,
+}
+
+/// A node's finalized block.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct SolanaFinalizedBlock {
+    pub slot: u64,
+    pub height: u64,
+}
+
 // Solana fetch paths: native balance, SPL balances, recent blockhash,
 // unified history, account existence.
 
 impl SolanaClient {
-    /// Whether a transaction built on `blockhash` can still land: the cluster
-    /// has not yet expired it at confirmed commitment.
+    /// Whether this node takes a transaction built on `blockhash` now, at
+    /// confirmed commitment. A `false` proves no expiry: a node that has not
+    /// reached the blockhash gives the same answer.
     pub(crate) async fn blockhash_is_valid(&self, blockhash: &str) -> Result<bool, ApiError> {
         let valid = self
             .call(
@@ -380,43 +400,31 @@ impl SolanaClient {
             .or_decode("isBlockhashValid: missing value")
     }
 
-    /// The slot of this node's finalized bank when that bank no longer takes
-    /// a transaction built on `blockhash`, `None` while it does. A bank
-    /// answers the same of a blockhash it has not reached yet.
-    pub(crate) async fn blockhash_invalid_at_finalized(
-        &self,
-        blockhash: &str,
-    ) -> Result<Option<u64>, ApiError> {
-        let answer = self
-            .call(
-                "isBlockhashValid",
-                json!([blockhash, {"commitment": "finalized"}]),
-            )
+    /// This node's finalized block: its slot and its height, read from one
+    /// bank.
+    pub(crate) async fn fetch_finalized_block(&self) -> Result<SolanaFinalizedBlock, ApiError> {
+        let info = self
+            .call("getEpochInfo", json!([{"commitment": "finalized"}]))
             .await?;
-        let valid = answer["value"]
-            .as_bool()
-            .or_decode("isBlockhashValid: missing value")?;
-        let slot = answer["context"]["slot"]
-            .as_u64()
-            .or_decode("isBlockhashValid: missing slot")?;
-        Ok((!valid).then_some(slot))
+        Ok(SolanaFinalizedBlock {
+            slot: info["absoluteSlot"]
+                .as_u64()
+                .or_decode("getEpochInfo: missing slot")?,
+            height: info["blockHeight"]
+                .as_u64()
+                .or_decode("getEpochInfo: missing block height")?,
+        })
     }
 
-    /// The lowest slot whose block, and so whose transactions, this node
-    /// still holds.
-    pub(crate) async fn fetch_first_available_block(&self) -> Result<u64, ApiError> {
-        self.call("getFirstAvailableBlock", json!([]))
+    /// The lowest slot this node's own ledger holds. `getFirstAvailableBlock`
+    /// counts the node's long-term storage too, and Agave's
+    /// `getSignatureStatuses` answers a failed read of that storage as a
+    /// signature that does not exist.
+    pub(crate) async fn fetch_minimum_ledger_slot(&self) -> Result<u64, ApiError> {
+        self.call("minimumLedgerSlot", json!([]))
             .await?
             .as_u64()
-            .or_decode("getFirstAvailableBlock: missing slot")
-    }
-
-    /// When the block at `slot` was produced, in unix seconds.
-    pub(crate) async fn fetch_block_time(&self, slot: u64) -> Result<i64, ApiError> {
-        self.call("getBlockTime", json!([slot]))
-            .await?
-            .as_i64()
-            .or_decode("getBlockTime: missing time")
+            .or_decode("minimumLedgerSlot: missing slot")
     }
 
     /// What the finalized history of a node that has it through `slot` says
@@ -605,16 +613,24 @@ impl SolanaClient {
         Ok(accounts)
     }
 
-    pub async fn fetch_recent_blockhash(&self) -> Result<String, ApiError> {
+    /// The latest confirmed blockhash, with what proves later that nothing
+    /// built on it can land.
+    pub(crate) async fn fetch_recent_blockhash(&self) -> Result<SolanaBlockhash, ApiError> {
         let result = self
             .call("getLatestBlockhash", json!([{"commitment": "confirmed"}]))
             .await?;
-        result
-            .get("value")
-            .and_then(|v| v.get("blockhash"))
-            .and_then(|v| v.as_str())
-            .map(|s| s.to_string())
-            .or_decode("getLatestBlockhash: missing blockhash")
+        Ok(SolanaBlockhash {
+            hash: result["value"]["blockhash"]
+                .as_str()
+                .or_decode("getLatestBlockhash: missing blockhash")?
+                .to_string(),
+            last_valid_block_height: result["value"]["lastValidBlockHeight"]
+                .as_u64()
+                .or_decode("getLatestBlockhash: missing last valid block height")?,
+            slot: result["context"]["slot"]
+                .as_u64()
+                .or_decode("getLatestBlockhash: missing slot")?,
+        })
     }
 
     /// Fetch up to `limit` recent transfers as unified entries covering both

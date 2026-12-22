@@ -254,6 +254,7 @@ pub(super) fn review(
             data: None,
             asset: None,
             memo: None,
+            ..Default::default()
         }],
         // The next approval's own, paid by its signatory.
         fee: session.cost.fee.to_string(),

@@ -125,6 +125,11 @@ impl ThorClient {
         block_from(&self.get("/blocks/best").await?)
     }
 
+    /// The newest block the node has finalized, which no other replaces.
+    pub(crate) async fn fetch_finalized_block(&self) -> Result<ThorBlock, ApiError> {
+        block_from(&self.get("/blocks/finalized").await?)
+    }
+
     /// The address's VET and VTHO.
     pub(crate) async fn fetch_account(&self, address: &str) -> Result<ThorAccount, ApiError> {
         account_from(&self.get(&format!("/accounts/{address}")).await?)
@@ -294,6 +299,26 @@ impl ThorClient {
         let id = transaction_id(id)?;
         receipt_status(
             &self.get(&format!("/transactions/{id}/receipt")).await?,
+            &id,
+        )
+    }
+
+    /// [`Self::fetch_transaction_status`] on the chain that ends at the block
+    /// `head`: pending where no block from genesis to it holds the
+    /// transaction. A node without that block refuses the read.
+    pub(crate) async fn fetch_transaction_status_at(
+        &self,
+        id: &str,
+        head: &[u8; 32],
+    ) -> Result<TransactionStatus, ApiError> {
+        let id = transaction_id(id)?;
+        receipt_status(
+            &self
+                .get(&format!(
+                    "/transactions/{id}/receipt?head=0x{}",
+                    hex::encode(head)
+                ))
+                .await?,
             &id,
         )
     }

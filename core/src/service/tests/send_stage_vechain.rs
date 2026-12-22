@@ -33,6 +33,12 @@ struct Ledger {
     /// The id the node answers a submission with.
     accepted: Option<String>,
     submitted: Vec<String>,
+    /// The newest finalized block's number.
+    finalized: u64,
+    /// Whether the node, asked on the chain up to that block, has it.
+    has_finalized: bool,
+    /// The send's receipt there: whether its clause ran.
+    receipt: Option<bool>,
 }
 
 impl Default for Ledger {
@@ -48,6 +54,9 @@ impl Default for Ledger {
             new_recipient_gas: 0,
             accepted: None,
             submitted: Vec::new(),
+            finalized: 0,
+            has_finalized: true,
+            receipt: None,
         }
     }
 }
@@ -117,6 +126,28 @@ async fn thor(ledger: Arc<Mutex<Ledger>>) -> wiremock::MockServer {
                     block["baseFeePerGas"] = json!(format!("0x{fee:x}"));
                 }
                 block
+            }
+            "/blocks/finalized" => {
+                let id = format!("0x{:08x}{}", ledger.finalized, "fa".repeat(28));
+                json!({"number": ledger.finalized, "id": id})
+            }
+            path if path.ends_with("/receipt") => {
+                // The status read, on the best chain, never finds the send.
+                let Some(head) = url.query() else {
+                    return Some(Value::Null);
+                };
+                assert_eq!(
+                    head,
+                    format!("head=0x{:08x}{}", ledger.finalized, "fa".repeat(28))
+                );
+                if !ledger.has_finalized {
+                    return None;
+                }
+                match ledger.receipt {
+                    None => Value::Null,
+                    Some(ran) => json!({"reverted": !ran, "meta":
+                        {"txID": path.split('/').nth(2).unwrap(), "blockNumber": ledger.best + 7}}),
+                }
             }
             "/fees/priority" => json!({"maxPriorityFeePerGas": format!("0x{:x}", ledger.tip)}),
             "/accounts/*" | "/accounts/%2A" => {
@@ -516,4 +547,66 @@ async fn a_quote_prices_vet_and_vtho_in_vtho() {
     assert!(!crate::amount::decimal::is_zero(
         &empty.estimated_network_fee
     ));
+}
+
+/// A transfer no status read finds closes as failed for its expiration once
+/// a node has finalized the last block that can include it and does not
+/// hold it on the chain up to that block. Not a block before, not when the
+/// node does not have that block, and not when it finds the transfer: then
+/// it takes its outcome.
+#[tokio::test]
+async fn a_transfer_closes_as_expired_only_on_the_whole_proof() {
+    use crate::store::persistence_models::TransactionFailure;
+    use crate::store::wallet_domain::TransactionStatus as Status;
+    for found in [None, Some(true), Some(false)] {
+        let ledger = Arc::new(Mutex::new(Ledger::default()));
+        let (wallet, _server) = imported(&ledger).await;
+        let built = wallet.build(wallet.request(RECIPIENT, "1")).await.unwrap();
+        sign_and_broadcast(&wallet, &ledger, &built).await;
+        let service = &wallet.service;
+        let poll = || async {
+            for tracker in service.status_trackers.write().await.values_mut() {
+                tracker.next_check_at_unix = 0.0;
+            }
+            service
+                .poll_pending_transactions(Chain::Vechain)
+                .await
+                .unwrap()
+        };
+        let record = || async {
+            service
+                .transaction(built.id.clone())
+                .await
+                .unwrap()
+                .unwrap()
+        };
+        // Built on block 26,498,961, for the 60 blocks after it.
+        let last = 26_498_961 + 60;
+        if found.is_none() {
+            for (finalized, has_finalized) in [(last - 1, true), (last, false)] {
+                {
+                    let mut ledger = ledger.lock().unwrap();
+                    (ledger.finalized, ledger.has_finalized) = (finalized, has_finalized);
+                }
+                assert!(poll().await.is_empty(), "{finalized} {has_finalized}");
+                assert_eq!(record().await.status, Status::Pending);
+            }
+        }
+        {
+            let mut ledger = ledger.lock().unwrap();
+            (ledger.finalized, ledger.has_finalized, ledger.receipt) = (last, true, found);
+        }
+        assert_eq!(poll().await.len(), 1);
+        let closed = record().await;
+        match found {
+            None => {
+                assert_eq!(closed.status, Status::Failed);
+                assert_eq!(closed.failure_reason, Some(TransactionFailure::Expired));
+            }
+            Some(ran) => {
+                assert_eq!(closed.status, Status::executed(ran));
+                assert_ne!(closed.failure_reason, Some(TransactionFailure::Expired));
+            }
+        }
+    }
 }

@@ -114,6 +114,26 @@ impl IcpClient {
         icp_transaction_status(&response, hash)
     }
 
+    /// When the newest ledger block Rosetta has verified was made, in Unix
+    /// milliseconds. Refused where Rosetta has dropped blocks, which it says
+    /// by naming the oldest it keeps: what it does not find proves nothing.
+    pub(crate) async fn fetch_whole_ledger_time(&self) -> Result<u64, ApiError> {
+        let status: Value = self
+            .rosetta_post(
+                "/network/status",
+                &json!({"network_identifier": network_identifier()}),
+            )
+            .await?;
+        if !status["oldest_block_identifier"].is_null() {
+            return Err(ApiError::rejected(
+                "ICP Rosetta does not hold the whole ledger",
+            ));
+        }
+        status["current_block_timestamp"]
+            .as_u64()
+            .or_decode("ICP network status: missing block timestamp")
+    }
+
     pub async fn fetch_balance(&self, account_address: &str) -> Result<IcpBalance, ApiError> {
         let resp: Value = self
             .rosetta_post(

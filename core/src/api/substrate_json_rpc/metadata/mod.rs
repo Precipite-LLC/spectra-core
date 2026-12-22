@@ -505,6 +505,49 @@ impl Metadata {
         Ok((balances.index, call.index, ed, extensions, block_hash_count))
     }
 
+    /// The runtime's own name and version, its `System::Version` constant:
+    /// `spec_name`, `spec_version` and `transaction_version` of
+    /// `sp_version::RuntimeVersion`, read by their field names and the
+    /// metadata's own types.
+    pub(super) fn runtime_version(&self) -> Result<(String, u32, u32), ApiError> {
+        let version = self
+            .pallet("System")?
+            .constants
+            .iter()
+            .find(|c| c.name == "Version")
+            .ok_or_else(unsupported)?;
+        let TypeDef::Composite(fields) = &self.ty(version.ty.id)?.type_def else {
+            return Err(unsupported());
+        };
+        let mut input = version.value.as_slice();
+        let (mut name, mut spec, mut transaction) = (None, None, None);
+        for field in &fields.fields {
+            let ty = field.ty.id;
+            let number = |input: &mut &[u8]| {
+                if !self.primitive(ty, TypeDefPrimitive::U32) {
+                    return Err(unsupported());
+                }
+                u32::decode(input).map_err(ApiError::decode)
+            };
+            match field.name.as_deref() {
+                Some("spec_name") if self.primitive(ty, TypeDefPrimitive::Str) => {
+                    name = Some(String::decode(&mut input).map_err(ApiError::decode)?);
+                }
+                Some("spec_version") => spec = Some(number(&mut input)?),
+                Some("transaction_version") => transaction = Some(number(&mut input)?),
+                _ => self.skip(ty, &mut input, 0)?,
+            }
+        }
+        if !input.is_empty() {
+            return Err(unsupported());
+        }
+        Ok((
+            name.ok_or_else(unsupported)?,
+            spec.ok_or_else(unsupported)?,
+            transaction.ok_or_else(unsupported)?,
+        ))
+    }
+
     /// Whether `id` is `sp_runtime::generic::Era` as its `TypeInfo` lays it
     /// out: `Immortal` at index 0, and `Mortal{n}` at every index `n` from
     /// 1 to 255 with one `u8`, so a mortal era's two bytes read as one of

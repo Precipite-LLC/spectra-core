@@ -25,6 +25,12 @@ struct Node {
     strk: AtomicU64,
     eth: AtomicU64,
     guardian: AtomicBool,
+    /// L2 gas a transfer of a token adds to a transfer of STRK's, and one
+    /// to an address other than `RECIPIENT`, whose balance it creates.
+    token_gas: AtomicU64,
+    new_balance_gas: AtomicU64,
+    /// The prices an estimate answers, in percent of [`estimate`]'s.
+    price_percent: AtomicU64,
     public_key: Mutex<String>,
     /// The hashes the node answers submissions with.
     hashes: Mutex<Vec<String>>,
@@ -41,6 +47,9 @@ impl Node {
             strk: AtomicU64::new(10_000_000_000_000_000_000),
             eth: AtomicU64::new(10_000_000_000_000_000),
             guardian: AtomicBool::new(false),
+            token_gas: AtomicU64::new(0),
+            new_balance_gas: AtomicU64::new(0),
+            price_percent: AtomicU64::new(100),
             public_key: Mutex::new(String::new()),
             hashes: Mutex::new(Vec::new()),
             submitted: Mutex::new(Vec::new()),
@@ -69,6 +78,31 @@ fn estimate() -> Value {
         "l1_data_gas_consumed": "0xc0", "l1_data_gas_price": "0xdb0b15d8e",
         "overall_fee": "0xa4c33f62e76a00", "unit": "FRI",
     })
+}
+
+/// [`estimate`] of `transaction`, at the prices and with the gas `state`
+/// adds.
+fn estimated(state: &Node, transaction: &Value) -> Value {
+    let mut estimate = estimate();
+    let number = |value: &Value| {
+        u128::from_str_radix(value.as_str().unwrap().trim_start_matches("0x"), 16).unwrap()
+    };
+    if transaction["type"] == "INVOKE" {
+        let mut gas = number(&estimate["l2_gas_consumed"]);
+        if transaction["calldata"][1] != rpc(STRK) {
+            gas += u128::from(state.token_gas.load(Ordering::SeqCst));
+        }
+        if transaction["calldata"][4] != rpc(RECIPIENT) {
+            gas += u128::from(state.new_balance_gas.load(Ordering::SeqCst));
+        }
+        estimate["l2_gas_consumed"] = json!(format!("{gas:#x}"));
+    }
+    for price in ["l1_gas_price", "l2_gas_price", "l1_data_gas_price"] {
+        let percent = u128::from(state.price_percent.load(Ordering::SeqCst));
+        let raised = number(&estimate[price]) * percent / 100;
+        estimate[price] = json!(format!("{raised:#x}"));
+    }
+    estimate
 }
 
 async fn mock(state: Arc<Node>) -> wiremock::MockServer {
@@ -132,7 +166,12 @@ async fn mock(state: Arc<Node>) -> wiremock::MockServer {
                         "0x0"
                     );
                 }
-                result(Value::Array(request.iter().map(|_| estimate()).collect()))
+                result(Value::Array(
+                    request
+                        .iter()
+                        .map(|transaction| estimated(&state, transaction))
+                        .collect(),
+                ))
             }
             "starknet_getTransactionStatus" => error(29, "Transaction hash not found"),
             "starknet_addDeployAccountTransaction" | "starknet_addInvokeTransaction" => {
@@ -368,4 +407,86 @@ async fn a_quote_prices_the_deployment_with_the_transfer() {
         crate::amount::decimal::to_units(&deployed.max_sendable, 18).unwrap(),
         10_000_000_000_000_000_000 - fee(&deployed)
     );
+}
+
+/// The composer's quote is the fee the build prices: of the token sent and
+/// to the recipient named, not of a smallest unit of STRK to a placeholder.
+/// With none named it is of a recipient whose balance the transfer creates.
+#[tokio::test]
+async fn the_composers_quote_is_the_fee_the_build_prices() {
+    let state = Node::new(true);
+    state.token_gas.store(900_000, Ordering::SeqCst);
+    state.new_balance_gas.store(400_000, Ordering::SeqCst);
+    let (_server, wallet) = imported(&state).await;
+    let fresh = "0x0591960a2eae4798de21771480cede3ce3c17cbeeda9b3b988cfadd2e8db16a5";
+    let holding = wallet.hold_token("ERC-20", ETH, 18, "0.01").await;
+    let quote = |destination: &str| {
+        let service = wallet.service.clone();
+        let (id, holding) = (wallet.id.clone(), holding.clone());
+        let destination = destination.to_string();
+        async move {
+            let preview = service
+                .preview_owned_send(id, holding, "0.004".into(), destination, None, None, None)
+                .await
+                .unwrap()
+                .unwrap()
+                .preview;
+            assert_eq!(preview.max_sendable, "0.01");
+            preview.estimated_network_fee
+        }
+    };
+    for to in [RECIPIENT, fresh] {
+        let fee = quote(to).await;
+        let mut request = wallet.token_request(to, "0.004", ETH, 18);
+        request.fee_amount = Some(fee.clone());
+        let built = wallet.build(request).await.unwrap();
+        let prepared = prepared(&wallet, &built.id).await;
+        assert_eq!(
+            crate::amount::decimal::from_units(prepared.max_fee().unwrap(), 18),
+            fee
+        );
+        assert_eq!(
+            prepared.resource_bounds.l2_gas.max_price_per_unit,
+            0x6bc235206 * 3 / 2
+        );
+    }
+    assert_eq!(quote("").await, quote(fresh).await);
+    assert_ne!(quote("").await, quote(RECIPIENT).await);
+}
+
+/// A transfer, and the deployment before it, never pays more than the fee
+/// reviewed: prices that rose are bounded with what the review leaves of
+/// the headroom above them, and past half of it the build is refused.
+#[tokio::test]
+async fn a_build_priced_above_its_review_is_refused() {
+    let state = Node::new(false);
+    let (_server, wallet) = imported(&state).await;
+    let reviewed = {
+        let built = wallet.build(wallet.request(RECIPIENT, "1")).await.unwrap();
+        prepared(&wallet, &built.id).await.max_fee().unwrap()
+    };
+    let build = |percent: u64| {
+        state.price_percent.store(percent, Ordering::SeqCst);
+        let mut request = wallet.request(RECIPIENT, "1");
+        request.fee_amount = Some(crate::amount::decimal::from_units(reviewed, 18));
+        wallet.build(request)
+    };
+    // 150% of the reviewed price is 136% of one a tenth higher.
+    let built = build(110).await.unwrap();
+    let prepared = prepared(&wallet, &built.id).await;
+    assert!(prepared.max_fee().unwrap() <= reviewed);
+    let price = 0x6bc235206u128 * 110 / 100;
+    for bounds in [
+        prepared.resource_bounds,
+        prepared.deployment.unwrap().resource_bounds,
+    ] {
+        assert_eq!(bounds.l2_gas.max_price_per_unit, price + price * 36 / 100);
+        assert_eq!(bounds.l2_gas.max_amount, 0x187540 * 3 / 2);
+    }
+    build(119).await.unwrap();
+    assert_eq!(
+        refusal(build(121).await),
+        "Network fee changed; build and review again"
+    );
+    assert_eq!(wallet.service.list_sends().await.unwrap().len(), 3);
 }

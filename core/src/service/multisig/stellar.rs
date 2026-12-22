@@ -156,6 +156,7 @@ pub(super) fn review(
             data: None,
             asset: None,
             memo: payment.memo.as_ref().map(OwnedMemo::text),
+            ..Default::default()
         }],
         fee: payment.fee.to_string(),
         sequence: Some(payment.sequence.to_string()),

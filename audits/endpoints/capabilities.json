@@ -936,16 +936,13 @@
    "id": "manta-pacific.history.blockscout",
    "chain": "manta-pacific",
    "api": "blockscout",
-   "endpoint": "https://pacific-explorer.manta.network",
+   "endpoint": "https://manta-pacific.edge.calderaexplorer.xyz",
    "claimed": [
     "history",
-    "token-history",
-    "token-discovery"
+    "token-history"
    ],
    "sample": {
     "address": "0x0809434d95ab31d21e9daa6d4cdbd0c1b99f8cf3",
-    "tx": "0x4211f9e8a9cfcd4fb05a5b9370551beb810cd6c48555d34a8a176c124b909460",
-    "block": 10263955,
     "token": {
      "id": "manta-network",
      "contract": "0x95cef13441be50d20ca4558cc0a27b601ac544e5",
@@ -958,15 +955,11 @@
    "capabilities": {
     "history": {
      "ok": true,
-     "detail": "50 rows, newest block 10263955; sample tx listed"
+     "detail": "50 rows (2026-12-22)"
     },
     "token-history": {
      "ok": true,
-     "detail": "0 fungible rows (0 NFT)"
-    },
-    "token-discovery": {
-     "ok": true,
-     "detail": "0 ERC-20 holdings of 0 rows; manta-network not listed (node balanceOf 0)"
+     "detail": "0 fungible rows (2026-12-22)"
     }
    },
    "passed": true
@@ -12034,7 +12027,7 @@
    "id": "scroll.history.keyless",
    "chain": "scroll",
    "api": "blockscout",
-   "endpoint": "https://scroll.blockscout.com",
+   "endpoint": "https://scrollscan.com",
    "claimed": [
     "history",
     "token-discovery",
@@ -12042,8 +12035,6 @@
    ],
    "sample": {
     "address": "0xaccb588d5eaac2eddc0c36970dce879d2af5c248",
-    "tx": "0x81224eca1af5be1fe79410b1808e0a4bcb48173b2fd8c027cd72c0f185705d6f",
-    "block": 36519112,
     "token": {
      "id": "weth",
      "contract": "0x5300000000000000000000000000000000000004",
@@ -12056,15 +12047,15 @@
    "capabilities": {
     "history": {
      "ok": true,
-     "detail": "50 rows, newest block 36519231; sample tx listed"
+     "detail": "50 rows (2026-12-22)"
     },
     "token-discovery": {
      "ok": true,
-     "detail": "10 ERC-20 holdings of 10 rows; weth listed (node balanceOf 328753066847484)"
+     "detail": "10 token rows (2026-12-22)"
     },
     "token-history": {
      "ok": true,
-     "detail": "50 fungible rows (0 NFT); sample transfer listed"
+     "detail": "50 fungible rows (2026-12-22)"
     }
    },
    "passed": true

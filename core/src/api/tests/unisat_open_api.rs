@@ -113,6 +113,91 @@ async fn plain_outputs_above_the_index_are_left_out() {
     );
 }
 
+/// An output is stated plain while it carries no inscription, one the list
+/// leaves out included, and no rune, in an indexed block; one an unconfirmed
+/// transaction spends is answered for as any other, and one a confirmed
+/// transaction spent has no answer. The shape is `/utxo/{txid}/{index}`'s on
+/// 2026-12-22.
+#[tokio::test]
+async fn an_output_is_plain_only_where_the_indexer_states_it() {
+    let (server, client) = unisat().await;
+    let data = |data| serde_json::json!({"code": 0, "msg": "ok", "data": data});
+    let rune = serde_json::json!({
+        "runeid": "840000:1", "spacedRune": "A•B", "amount": "5", "divisibility": 0, "symbol": "",
+    });
+    let listed = serde_json::json!({
+        "inscriptionId": format!("{}i0", "cc".repeat(32)), "inscriptionNumber": 1, "offset": 0,
+    });
+    for (vout, height, count, inscriptions, runes, plain) in [
+        (0, 100, serde_json::json!(0), vec![], vec![], true),
+        (1, 101, serde_json::json!(0), vec![], vec![], false),
+        (2, 4_194_303, serde_json::json!(0), vec![], vec![], false),
+        (3, 100, serde_json::json!(1), vec![listed], vec![], false),
+        (4, 100, serde_json::json!(16), vec![], vec![], false),
+        (5, 100, serde_json::json!(0), vec![], vec![rune], false),
+        (6, 100, serde_json::Value::Null, vec![], vec![], false),
+    ] {
+        let txid = "aa".repeat(32);
+        serve(
+            &server,
+            &format!("/utxo/{txid}/{vout}"),
+            data(serde_json::json!({
+                "txid": txid, "vout": vout, "satoshi": 546, "scriptPk": "0014",
+                "height": height, "isSpent": true, "inscriptionsCount": count,
+                "inscriptions": inscriptions,
+            })),
+        )
+        .await;
+        serve(
+            &server,
+            &format!("/runes/utxo/{txid}/{vout}/balance"),
+            data(runes.into()),
+        )
+        .await;
+        assert_eq!(
+            client
+                .is_indexed_plain_output(txid.parse().unwrap(), vout, 100)
+                .await
+                .unwrap(),
+            plain,
+            "{vout}"
+        );
+    }
+    let spent = "bb".repeat(32);
+    serve(
+        &server,
+        &format!("/utxo/{spent}/0"),
+        data(serde_json::Value::Null),
+    )
+    .await;
+    serve(
+        &server,
+        &format!("/runes/utxo/{spent}/0/balance"),
+        data(serde_json::json!([])),
+    )
+    .await;
+    assert!(
+        !client
+            .is_indexed_plain_output(spent.parse().unwrap(), 0, 100)
+            .await
+            .unwrap()
+    );
+}
+
+/// An output no block holds yet is given a height above any block's: it is
+/// not a confirmed one, so an inscription in it is not sent.
+#[test]
+fn an_output_no_block_holds_is_unconfirmed() {
+    for (height, confirmed) in [(0, false), (1, true), (900_000, true), (4_194_303, false)] {
+        let detail: UtxoDetail = serde_json::from_value(serde_json::json!({
+            "txid": "aa".repeat(32), "vout": 0, "satoshi": 546, "scriptPk": "0014",
+            "height": height, "isSpent": false, "inscriptionsCount": 0, "inscriptions": [],
+        }))
+        .unwrap();
+        assert_eq!(detail.read().unwrap().1.confirmed, confirmed, "{height}");
+    }
+}
+
 #[tokio::test]
 async fn balance_reads_the_confirmed_and_pending_amounts() {
     let (server, client) = unisat().await;

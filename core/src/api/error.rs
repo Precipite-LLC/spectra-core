@@ -8,24 +8,27 @@
 /// considered answer, `WrongNetwork` is an endpoint that named another
 /// network than the one it is configured for, and `NoEndpoint` and
 /// `InvalidInput` never left the device.
+///
+/// Each holds its text as it came, which an adapter may read; what is shown
+/// of it, a service's words included, goes through [`shown`].
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum ApiError {
     /// No answer: connection, TLS, proxy, timeout, the kill switch, or every
     /// retry spent on 429 and 5xx.
-    #[error("{0}")]
+    #[error("{}", shown(.0))]
     Transport(String),
     /// The service answered with a non-success status.
-    #[error("HTTP {status}: {body}")]
+    #[error("HTTP {status}: {}", quoted(body))]
     Status { status: u16, body: String },
     /// The answer did not have the shape this adapter expects.
-    #[error("{0}")]
+    #[error("{}", shown(.0))]
     Decode(String),
     /// The service understood the request and refused it: an RPC error
     /// object, a rejected broadcast, an unknown account.
-    #[error("{0}")]
+    #[error("{}", shown(.0))]
     Rejected(String),
     /// The endpoint answered its network check as another network.
-    #[error("{0}")]
+    #[error("{}", shown(.0))]
     WrongNetwork(String),
     /// Nothing to ask: no endpoint serves this request. Missing
     /// configuration, which adding an endpoint mends, and no provider's
@@ -33,8 +36,71 @@ pub enum ApiError {
     #[error("No endpoint serves this request. Add one for this network.")]
     NoEndpoint,
     /// The request cannot be formed from what the caller supplied.
-    #[error("{0}")]
+    #[error("{}", shown(.0))]
     InvalidInput(String),
+}
+
+/// The most characters of an error's text that are shown.
+const SHOWN_CHARS: usize = 600;
+
+/// The most characters of a service's refusal that are quoted.
+const QUOTED_CHARS: usize = 300;
+
+/// `text` on one line of at most [`SHOWN_CHARS`] characters.
+fn shown(text: &str) -> String {
+    one_line(text, SHOWN_CHARS)
+}
+
+/// A service's own words, in quotation marks so they do not read as the
+/// wallet's; a quotation mark in them is written as an apostrophe, so they
+/// cannot close it.
+fn quoted(body: &str) -> String {
+    let text = one_line(body, QUOTED_CHARS).replace('"', "'");
+    if text.is_empty() {
+        "no reason given".into()
+    } else {
+        format!("\"{text}\"")
+    }
+}
+
+/// `text` with each run of whitespace and control characters as one space,
+/// without the characters that are invisible or reorder what surrounds
+/// them, and cut with an ellipsis past `limit` characters.
+fn one_line(text: &str, limit: usize) -> String {
+    let mut line = String::new();
+    let mut length = 0;
+    let mut gap = false;
+    for c in text.chars() {
+        if c.is_whitespace() || c.is_control() {
+            gap = length > 0;
+            continue;
+        }
+        if matches!(
+            c,
+            '\u{ad}'
+                | '\u{61c}'
+                | '\u{180e}'
+                | '\u{200b}'..='\u{200f}'
+                | '\u{202a}'..='\u{202e}'
+                | '\u{2060}'..='\u{206f}'
+                | '\u{feff}'
+                | '\u{e0000}'..='\u{e007f}'
+        ) {
+            continue;
+        }
+        if length + usize::from(gap) >= limit {
+            line.push('…');
+            break;
+        }
+        if gap {
+            line.push(' ');
+            length += 1;
+            gap = false;
+        }
+        line.push(c);
+        length += 1;
+    }
+    line
 }
 
 impl ApiError {

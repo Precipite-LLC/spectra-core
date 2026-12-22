@@ -32,14 +32,40 @@ pub struct HttpClient {
 /// HTTP request's, and a TCP dial's (`api::tcp`).
 pub(crate) const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 
+/// The largest answer read whole, after decompression, where a caller names
+/// no limit of its own. The largest a built-in endpoint gave on 2026-12-22
+/// was 1.7 MB (CoinPaprika's tickers; Substrate metadata is 1.4 MB), and a
+/// page of 25 Bitcoin transactions, each at the standard weight limit, is
+/// 20 MB of witness hex.
+const MAX_ANSWER_BYTES: usize = 32 * 1024 * 1024;
+
+/// How much of a refusal's body is kept: a node's error object, not a page.
+const MAX_ERROR_BODY_BYTES: usize = 64 * 1024;
+
 fn build_reqwest_client(proxy_url: Option<&str>) -> Client {
-    // Note: `https_only` is intentionally *not* enforced at the client layer.
-    // URLs come from a curated provider catalog that is already HTTPS-only;
-    // enforcing at the transport layer also blocks wiremock / localhost tests.
+    or_blocked(try_build_client(proxy_url))
+}
+
+/// Fail closed: where the client meant for the requests cannot be built,
+/// theirs is the blocked one. Any other would be a direct client without the
+/// proxy, or without the rules below.
+fn or_blocked(built: reqwest::Result<Client>) -> Client {
+    built.unwrap_or_else(|_| BLOCKED_CLIENT.clone())
+}
+
+fn try_build_client(proxy_url: Option<&str>) -> reqwest::Result<Client> {
+    // `https_only` is not set: loopback nodes, a node on the user's own
+    // network and the catalog's Monero Stagenet daemons are plain HTTP. A
+    // user's endpoint is held to `allows_plain_http` where it is added.
     let mut builder = Client::builder()
         .connect_timeout(CONNECT_TIMEOUT)
         .timeout(Duration::from_secs(30))
         .gzip(true)
+        // A request, with the addresses or the signed transaction in it, goes
+        // to the endpoint it was made for or nowhere.
+        .redirect(reqwest::redirect::Policy::none())
+        // Only the proxy core was told to use: not one the process inherits.
+        .no_proxy()
         .user_agent(concat!("spectra-core/", env!("CARGO_PKG_VERSION")));
     // Under test, keep no idle connections.
     //
@@ -69,21 +95,15 @@ fn build_reqwest_client(proxy_url: Option<&str>) -> Client {
             (!is_loopback(url) && refuse_non_loopback(url.as_str())).then_some(DEAD_PROXY)
         }));
     }
-    if let Some(url) = proxy_url {
-        match reqwest::Proxy::all(url) {
-            Ok(proxy) => builder = builder.proxy(proxy),
-            // Fail closed: a proxy (e.g. Tor) was requested but is unusable.
-            // Returning a direct client here would silently de-anonymize the
-            // user over clearnet, so block all traffic instead.
-            Err(_) => return build_blocked_client(),
-        }
-    }
-    match builder.build() {
-        Ok(client) => client,
-        // Same fail-closed posture if the proxied client fails to build.
-        Err(_) if proxy_url.is_some() || LOOPBACK_JOURNAL.is_some() => build_blocked_client(),
-        Err(_) => Client::new(),
-    }
+    builder = match proxy_url {
+        Some(url) => builder.proxy(reqwest::Proxy::all(url)?),
+        // Only a proxy reaches an onion service. Asked directly, the name
+        // would go to a DNS resolver, whose answer is no onion service.
+        None => builder.proxy(reqwest::Proxy::custom(|url| {
+            url.host_str().is_some_and(is_onion).then_some(DEAD_PROXY)
+        })),
+    };
+    builder.build()
 }
 
 /// The blocked client, built once — the kill switch reaches for it per request.
@@ -100,11 +120,56 @@ const DEAD_PROXY: &str = "socks5h://127.0.0.1:1";
 /// A client that cannot reach the network: every request is routed to a dead
 /// loopback port. Used when a proxy was requested but could not be applied, so
 /// connectivity breaks loudly instead of leaking over a direct connection.
+///
+/// Panics where even this cannot be built, which sends nothing either.
 fn build_blocked_client() -> Client {
     Client::builder()
+        .no_proxy()
         .proxy(reqwest::Proxy::all(DEAD_PROXY).expect("static proxy url is valid"))
         .build()
-        .unwrap_or_else(|_| Client::new())
+        .expect("the blocked client is built from constants")
+}
+
+// ── Plain HTTP
+
+/// What a person reads when an endpoint is refused by [`allows_plain_http`].
+pub(crate) const PLAIN_HTTP_MESSAGE: &str = "Use https:// for a remote endpoint. Plain http:// is only for this device, a private network address or an .onion host.";
+
+/// Whether plain HTTP to `host` crosses no network a stranger can read or
+/// rewrite it on: this device; an address of a private network (RFC 1918,
+/// RFC 4193), where a person's own node is and no certificate authority
+/// issues a certificate for it; or an onion service, which Tor encrypts to
+/// the service itself. A name is none of these whatever it resolves to
+/// today, `.local` ones included.
+pub(crate) fn allows_plain_http(host: &str) -> bool {
+    use std::net::IpAddr;
+    is_loopback_host(host)
+        || is_onion(host)
+        || match bare_host(host).parse::<IpAddr>() {
+            Ok(IpAddr::V4(address)) => address.is_private(),
+            Ok(IpAddr::V6(address)) => address.is_unique_local(),
+            Err(_) => false,
+        }
+}
+
+/// Whether `host` names an onion service (RFC 7686).
+pub(crate) fn is_onion(host: &str) -> bool {
+    host.trim_end_matches('.')
+        .rsplit_once('.')
+        .is_some_and(|(_, last)| last.eq_ignore_ascii_case("onion"))
+}
+
+/// `host` without the brackets a URL puts around an IPv6 address.
+fn bare_host(host: &str) -> &str {
+    host.trim_start_matches('[').trim_end_matches(']')
+}
+
+fn is_loopback_host(host: &str) -> bool {
+    let host = bare_host(host);
+    host.eq_ignore_ascii_case("localhost")
+        || host
+            .parse::<std::net::IpAddr>()
+            .is_ok_and(|ip| ip.is_loopback())
 }
 
 // ── Loopback-only mode
@@ -127,14 +192,7 @@ static LOOPBACK_JOURNAL: LazyLock<Option<std::path::PathBuf>> = LazyLock::new(||
 });
 
 fn is_loopback(url: &reqwest::Url) -> bool {
-    let Some(host) = url.host_str() else {
-        return false;
-    };
-    let host = host.trim_start_matches('[').trim_end_matches(']');
-    host.eq_ignore_ascii_case("localhost")
-        || host
-            .parse::<std::net::IpAddr>()
-            .is_ok_and(|ip| ip.is_loopback())
+    url.host_str().is_some_and(is_loopback_host)
 }
 
 /// Whether this process may contact `url`: always, unless loopback-only
@@ -243,8 +301,8 @@ impl HttpClient {
     // ── Core request method
 
     /// Send one request, retrying transport failures, 429 and 5xx as `profile`
-    /// allows, and return the first success. Any other status is the
-    /// service's answer and is not retried.
+    /// allows, and return the first success. Any other status, a redirect
+    /// included, is the service's answer and is not retried.
     async fn send_with_retry(
         &self,
         build: impl Fn(&Client) -> reqwest::RequestBuilder,
@@ -280,10 +338,21 @@ impl HttpClient {
                         rate_limited = status == StatusCode::TOO_MANY_REQUESTS;
                         continue;
                     }
+                    if status.is_redirection() {
+                        let to = resp
+                            .headers()
+                            .get(reqwest::header::LOCATION)
+                            .map(|to| String::from_utf8_lossy(to.as_bytes()).into_owned())
+                            .unwrap_or_default();
+                        return Err(ApiError::Status {
+                            status: status.as_u16(),
+                            body: format!("redirect to {to}, not followed"),
+                        });
+                    }
                     if !status.is_success() {
                         return Err(ApiError::Status {
                             status: status.as_u16(),
-                            body: resp.text().await.unwrap_or_default(),
+                            body: error_body(resp).await,
                         });
                     }
                     return Ok(resp);
@@ -318,9 +387,7 @@ impl HttpClient {
                 profile,
             )
             .await?;
-        resp.json::<T>()
-            .await
-            .map_err(|e| ApiError::Decode(format!("json decode: {e}")))
+        read_json(resp).await
     }
 
     // ── Convenience wrappers
@@ -330,15 +397,7 @@ impl HttpClient {
         let response = self
             .send_with_retry(|client| client.get(url), RetryProfile::ChainRead)
             .await?;
-        if response
-            .content_length()
-            .is_some_and(|length| length > limit as u64)
-        {
-            return Err(ApiError::Decode(format!("{url}: larger than expected")));
-        }
-        read_limited(response, limit)
-            .await?
-            .ok_or_else(|| ApiError::Decode(format!("{url}: larger than expected")))
+        read_whole(response, limit).await
     }
 
     /// GET a JSON response.
@@ -361,11 +420,7 @@ impl HttpClient {
             .send_with_retry(|client| client.get(url), profile)
             .await?;
         let headers = response.headers().clone();
-        let body = response
-            .json()
-            .await
-            .map_err(|error| ApiError::Decode(format!("json decode: {error}")))?;
-        Ok((body, headers))
+        Ok((read_json(response).await?, headers))
     }
 
     /// GET a JSON response with custom headers.
@@ -417,11 +472,7 @@ impl HttpClient {
             )
             .await?;
         let status = resp.status().as_u16();
-        let bytes = resp
-            .bytes()
-            .await
-            .map_err(|e| ApiError::Transport(format_reqwest_error(&e)))?;
-        Ok((status, bytes.to_vec()))
+        Ok((status, read_whole(resp, MAX_ANSWER_BYTES).await?))
     }
 
     /// POST a text body (for broadcast endpoints that want a hex string).
@@ -538,6 +589,39 @@ pub(crate) async fn read_limited(
         bytes.extend_from_slice(&chunk);
     }
     Ok(Some(bytes))
+}
+
+/// A response's body, refused past `limit` bytes.
+async fn read_whole(response: reqwest::Response, limit: usize) -> Result<Vec<u8>, ApiError> {
+    let url = response.url().clone();
+    let too_large = || ApiError::Decode(format!("{url}: larger than expected"));
+    if response
+        .content_length()
+        .is_some_and(|length| length > limit as u64)
+    {
+        return Err(too_large());
+    }
+    read_limited(response, limit).await?.ok_or_else(too_large)
+}
+
+/// A JSON answer of at most [`MAX_ANSWER_BYTES`].
+async fn read_json<T: DeserializeOwned>(response: reqwest::Response) -> Result<T, ApiError> {
+    Ok(serde_json::from_slice(
+        &read_whole(response, MAX_ANSWER_BYTES).await?,
+    )?)
+}
+
+/// The start of a refusal's body, up to [`MAX_ERROR_BODY_BYTES`]; what was
+/// read of it where the connection fails, since the status is the answer.
+async fn error_body(mut response: reqwest::Response) -> String {
+    let mut bytes = Vec::new();
+    while bytes.len() < MAX_ERROR_BODY_BYTES
+        && let Ok(Some(chunk)) = response.chunk().await
+    {
+        let room = MAX_ERROR_BODY_BYTES - bytes.len();
+        bytes.extend_from_slice(&chunk[..chunk.len().min(room)]);
+    }
+    String::from_utf8_lossy(&bytes).into_owned()
 }
 
 fn format_reqwest_error(e: &reqwest::Error) -> String {
@@ -724,6 +808,238 @@ mod tests {
             }
         );
         assert!(!err.is_transient());
+    }
+
+    /// Whether `client` reaches a server on this device.
+    async fn reaches(client: Client) -> bool {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .respond_with(ResponseTemplate::new(200))
+            .mount(&server)
+            .await;
+        let answered = client.get(server.uri()).send().await.is_ok();
+        assert_eq!(
+            answered,
+            !server.received_requests().await.unwrap().is_empty()
+        );
+        answered
+    }
+
+    /// A client that cannot be built, with a proxy asked for or without, is
+    /// the blocked one, which reaches nothing, rather than a direct one.
+    #[tokio::test]
+    async fn a_client_that_fails_to_build_sends_nothing() {
+        let unbuildable = || Client::builder().user_agent("\n").build();
+        assert!(unbuildable().is_err());
+        assert!(!reaches(or_blocked(unbuildable())).await);
+        assert!(try_build_client(Some("not a proxy")).is_err());
+        assert!(!reaches(build_reqwest_client(Some("not a proxy"))).await);
+        assert!(reaches(build_reqwest_client(None)).await);
+    }
+
+    /// A redirect is the endpoint's answer: the host it names is not asked.
+    #[tokio::test]
+    async fn a_redirect_is_not_followed() {
+        let other = MockServer::start().await;
+        Mock::given(wiremock::matchers::any())
+            .respond_with(ResponseTemplate::new(200).set_body_string("{}"))
+            .mount(&other)
+            .await;
+        let server = MockServer::start().await;
+        Mock::given(wiremock::matchers::any())
+            .respond_with(
+                ResponseTemplate::new(307)
+                    .insert_header("Location", format!("{}/elsewhere", other.uri())),
+            )
+            .expect(2)
+            .mount(&server)
+            .await;
+        let client = HttpClient::shared();
+        for refused in [
+            client
+                .get_json::<serde_json::Value>(&server.uri(), RetryProfile::ChainRead)
+                .await
+                .unwrap_err(),
+            client
+                .post_text(&server.uri(), "signed".into(), RetryProfile::ChainWrite)
+                .await
+                .unwrap_err(),
+        ] {
+            assert_eq!(
+                refused,
+                ApiError::Status {
+                    status: 307,
+                    body: format!("redirect to {}/elsewhere, not followed", other.uri()),
+                }
+            );
+        }
+        assert!(other.received_requests().await.unwrap().is_empty());
+    }
+
+    /// A proxy in the environment does not carry the wallet's requests. The
+    /// environment is read as a client is built, so the test runs itself
+    /// again in a process that has one.
+    #[tokio::test]
+    async fn an_inherited_proxy_is_not_used() {
+        const CHILD: &str = "SPECTRA_TEST_INHERITED_PROXY";
+        if std::env::var_os(CHILD).is_some() {
+            assert!(reaches(build_reqwest_client(None)).await);
+            return;
+        }
+        let mut child = std::process::Command::new(std::env::current_exe().unwrap());
+        child
+            .args([
+                "--exact",
+                "api::http::tests::an_inherited_proxy_is_not_used",
+            ])
+            .env(CHILD, "1");
+        for name in ["http_proxy", "HTTP_PROXY", "all_proxy", "ALL_PROXY"] {
+            child.env(name, "http://127.0.0.1:1");
+        }
+        for name in ["no_proxy", "NO_PROXY", "REQUEST_METHOD"] {
+            child.env_remove(name);
+        }
+        let output = child.output().unwrap();
+        let said = String::from_utf8_lossy(&output.stdout);
+        assert!(
+            output.status.success() && said.contains("1 passed"),
+            "{said}"
+        );
+    }
+
+    /// A loopback server that sends `head` and then body without end, and how
+    /// many bytes of it were taken before the reader hung up.
+    async fn endless(head: &'static str) -> (String, tokio::task::JoinHandle<usize>) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let sent = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut request = [0u8; 4096];
+            let _ = stream.read(&mut request).await.unwrap();
+            stream.write_all(head.as_bytes()).await.unwrap();
+            let chunk = vec![b' '; 256 * 1024];
+            let mut sent = 0;
+            while sent < 4 * MAX_ANSWER_BYTES && stream.write_all(&chunk).await.is_ok() {
+                sent += chunk.len();
+            }
+            sent
+        });
+        (url, sent)
+    }
+
+    /// An answer past the limit is refused without the rest being read: one
+    /// that names its length before any of it, one that does not at the
+    /// limit. A refusal's body is cut instead, since its status is the answer.
+    #[tokio::test]
+    async fn a_body_is_read_only_to_its_limit() {
+        // What the sockets between the two hold beyond what was read.
+        const BUFFERED: usize = 8 * 1024 * 1024;
+        let client = HttpClient::shared();
+        let (url, sent) = endless("HTTP/1.1 200 OK\r\nConnection: close\r\n\r\n").await;
+        let refused = client
+            .get_json::<serde_json::Value>(&url, RetryProfile::ChainRead)
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(&refused, ApiError::Decode(message) if message.contains("larger than expected")),
+            "{refused}"
+        );
+        assert!(sent.await.unwrap() < MAX_ANSWER_BYTES + BUFFERED);
+
+        let (url, sent) = endless("HTTP/1.1 200 OK\r\nContent-Length: 99999999999\r\n\r\n").await;
+        let refused = client
+            .post_text(&url, String::new(), RetryProfile::ChainWrite)
+            .await
+            .unwrap_err();
+        assert!(matches!(refused, ApiError::Decode(_)), "{refused}");
+        assert!(sent.await.unwrap() < BUFFERED);
+
+        let (url, sent) = endless("HTTP/1.1 400 Bad Request\r\nConnection: close\r\n\r\n").await;
+        let refused = client
+            .get_json::<serde_json::Value>(&url, RetryProfile::ChainRead)
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(&refused, ApiError::Status { status: 400, body } if body.len() == MAX_ERROR_BODY_BYTES),
+        );
+        assert!(sent.await.unwrap() < MAX_ERROR_BODY_BYTES + BUFFERED);
+    }
+
+    /// The limit is on what a compressed answer opens to, not on what was
+    /// sent.
+    #[tokio::test]
+    async fn a_compressed_answer_is_limited_as_it_opens() {
+        // 1,000 spaces.
+        let body =
+            hex::decode("1f8b08000000000000ff53501805a360140c77000082e393cde8030000").unwrap();
+        assert!(body.len() < 100);
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .insert_header("Content-Encoding", "gzip")
+                    .set_body_bytes(body),
+            )
+            .mount(&server)
+            .await;
+        for (limit, whole) in [(1000, true), (999, false)] {
+            let response = HttpClient::shared()
+                .reqwest_client()
+                .get(server.uri())
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(read_whole(response, limit).await.is_ok(), whole, "{limit}");
+        }
+    }
+
+    #[test]
+    fn plain_http_is_for_this_device_a_private_network_and_onion_hosts() {
+        for host in [
+            "localhost",
+            "127.0.0.1",
+            "[::1]",
+            "::1",
+            "10.0.0.2",
+            "172.31.0.9",
+            "192.168.1.20",
+            "[fd12:3456::7]",
+            "expyuzz4wqqyqhjn.onion",
+            "node.EXAMPLE.Onion.",
+        ] {
+            assert!(allows_plain_http(host), "{host}");
+        }
+        for host in [
+            "node.example",
+            "8.8.8.8",
+            "172.32.0.1",
+            "192.169.0.1",
+            // Shared by an ISP's customers, and link-local.
+            "100.64.0.1",
+            "169.254.1.1",
+            "[2001:db8::1]",
+            "192.168.1.20.nip.io",
+            "node.local",
+            "onion",
+            "onion.example",
+            "localhost.example",
+        ] {
+            assert!(!allows_plain_http(host), "{host}");
+        }
+    }
+
+    /// Without a proxy an onion host is asked of no DNS resolver.
+    #[tokio::test]
+    async fn an_onion_host_is_not_resolved_without_a_proxy() {
+        let error = build_reqwest_client(None)
+            .get("http://expyuzz4wqqyqhjn.onion/")
+            .send()
+            .await
+            .unwrap_err();
+        let error = format_reqwest_error(&error);
+        assert!(!error.contains("dns"), "{error}");
+        assert!(error.contains("connect"), "{error}");
     }
 
     /// Every endpoint is asked at once: a slow or dead one listed first does

@@ -139,11 +139,7 @@ impl WalletService {
         };
         let gas = measured_gas(&client, &transfer(MAX_GAS)?.sponsored_simulation()?).await?;
         let budget = u128::from(gas) * u128::from(price);
-        // A token's quote prices a transfer of APT, which bounds nothing
-        // about the token's own.
-        if token.is_none() {
-            require_reviewed_fee(chain, request, budget)?;
-        }
+        require_reviewed_fee(chain, request, budget)?;
         let balance = AptosClient::new(
             self.endpoints_for(chain, &[EndpointCapability::Balance])
                 .await?,
@@ -170,15 +166,21 @@ impl WalletService {
         Ok(PreparedPayload::Aptos(prepared))
     }
 
-    /// An APT send's quote: the gas budget the costliest transfer is signed
-    /// for, at the node's gas unit price, and the balance less it as the
-    /// maximum. The costliest transfer moves the whole balance to an address
-    /// holding no APT, whose store it opens; an empty account's quote is
-    /// the most any transfer is signed for.
+    /// An Aptos send's quote: the gas budget the transfer is signed for, at
+    /// the node's gas unit price, and the APT balance less it as the maximum.
+    /// `token` is a coin or fungible asset and the amount of it sent, priced
+    /// as the build prices that transfer to `recipient`, up to what the
+    /// account holds: each token runs its own code. APT is priced at its
+    /// costliest transfer, which moves the whole balance. With no recipient
+    /// named, and for APT always, the recipient is an address holding none of
+    /// the asset, whose store the transfer opens. An account with none of
+    /// the asset is quoted the most any transfer is signed for.
     pub(in crate::service) async fn preview_aptos_send(
         &self,
         chain: Chain,
         address: &str,
+        recipient: Option<&str>,
+        token: Option<(&str, u128)>,
     ) -> Result<SendPreview, SpectraBridgeError> {
         let price = gas_unit_price(&AptosClient::new(
             self.endpoints_for(chain, &[EndpointCapability::Fee])
@@ -192,26 +194,36 @@ impl WalletService {
         .fetch_balance(address)
         .await?
         .octas;
-        let gas = if balance == 0 {
+        let client = AptosClient::new(
+            self.endpoints_for(chain, &[EndpointCapability::Verification])
+                .await?,
+        );
+        let amount = match token {
+            Some((contract, amount)) => {
+                let held = client.fetch_token_balance(address, contract).await?;
+                u64::try_from(amount).map_or(held, |amount| amount.min(held))
+            }
+            None => balance,
+        };
+        let gas = if amount == 0 {
             MAX_GAS
         } else {
-            let client = AptosClient::new(
-                self.endpoints_for(chain, &[EndpointCapability::Verification])
-                    .await?,
-            );
-            let recipient = format!("0x{}", hex::encode(rand::random::<[u8; 32]>()));
-            let costliest = crate::send::aptos::prepare_token_transfer(
+            let recipient = match recipient.filter(|_| token.is_some()) {
+                Some(recipient) => recipient.to_string(),
+                None => format!("0x{}", hex::encode(rand::random::<[u8; 32]>())),
+            };
+            let quoted = crate::send::aptos::prepare_token_transfer(
                 address,
                 &recipient,
-                balance,
+                amount,
                 client.fetch_account_info(address).await?.0,
                 price,
                 MAX_GAS,
                 crate::store::now_unix() as u64 + chain.aptos_transaction_lifetime_secs()?,
                 chain.aptos_chain_id()?,
-                APT,
+                token.map_or(APT, |(contract, _)| contract),
             )?;
-            measured_gas(&client, &costliest.sponsored_simulation()?).await?
+            measured_gas(&client, &quoted.sponsored_simulation()?).await?
         };
         let fee = u128::from(gas) * u128::from(price);
         let units = |value: u128| {

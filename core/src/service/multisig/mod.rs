@@ -21,6 +21,7 @@
 //! records, the storage and the dispatch.
 use super::*;
 use crate::store::state::WalletState;
+use crate::wallet_db::MultisigSessionRow;
 
 mod aptos;
 mod cardano;
@@ -132,36 +133,66 @@ pub struct MultisigSigner {
     pub wallet_id: Option<String>,
 }
 
-/// One coin a UTXO session spends.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, uniffi::Record)]
+/// One coin a UTXO session spends, or one native asset held with it.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, uniffi::Record)]
 #[serde(rename_all = "camelCase")]
 pub struct MultisigInput {
     /// `txid:vout`.
     pub outpoint: String,
     pub address: String,
-    /// In the network's smallest unit.
+    /// In the smallest unit of `asset`, or of the network's coin.
     pub value: String,
     /// How many signers' valid signatures it carries.
     pub signatures: u32,
+    /// The native asset this row counts, by its id; `None` for the coin's
+    /// own value. A coin holding assets has a row for each.
+    pub asset: Option<String>,
+    /// As in [`MultisigOutput`].
+    pub symbol: Option<String>,
+    /// As in [`MultisigOutput`].
+    pub decimals: Option<u32>,
+    /// As in [`MultisigOutput`].
+    pub amount: Option<String>,
 }
 
-/// What a session pays: a payment, change back to the account, or a call.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, uniffi::Record)]
+/// What a session pays: a payment, change back to the account, an allowance,
+/// or a call.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, uniffi::Record)]
 #[serde(rename_all = "camelCase")]
 pub struct MultisigOutput {
+    /// Who is paid; an allowance's spender; the contract of a call core does
+    /// not decode.
     pub address: String,
-    /// In the network's smallest unit.
+    /// In the smallest unit of `asset`, or of the network's coin.
     pub value: String,
     /// Change back to the account.
     pub is_change: bool,
-    /// Call data the transaction carries to `address`, hex; `None` for a
-    /// plain payment.
+    /// Call data the transaction carries, hex: to the token `asset` where
+    /// core decoded a token call, else to `address`. `None` for a plain
+    /// payment.
     pub data: Option<String>,
     /// The token paid, by its contract or id; `None` for the network's own
     /// coin.
     pub asset: Option<String>,
     /// The destination tag or memo the payment carries.
     pub memo: Option<String>,
+    /// The symbol of the network's coin, or of `asset` as the wallet's token
+    /// list gives it; `None` for one the list lacks, whose own word for its
+    /// symbol is never taken.
+    pub symbol: Option<String>,
+    /// The decimals `amount` is read with; `None` with `symbol`.
+    pub decimals: Option<u32>,
+    /// `value` as an exact decimal of the coin or token; `None` where its
+    /// decimals are not known, and `value` is all there is to show.
+    pub amount: Option<String>,
+    /// Nothing is paid: `address` may take up to `value` of `asset` from the
+    /// account later.
+    pub is_allowance: bool,
+    /// The allowance is effectively without limit, as in
+    /// [`TokenApproval::unlimited`].
+    pub unlimited: bool,
+    /// What a signer should know of this before signing.
+    pub warnings: Vec<crate::error::LocalizableMessage>,
 }
 
 /// A session as a signer reviews it; or, with a `problem`, one that cannot
@@ -191,14 +222,16 @@ pub struct MultisigSession {
     /// The transaction's id on its network: fixed before anyone signs,
     /// except on the XRP Ledger, where it covers the signatures gathered.
     pub transaction_id: String,
-    /// What a signature is given for. Signing names it, and a session that
-    /// no longer has it is refused.
+    /// What a signature is given for: the transaction, and what is shown of
+    /// its inputs and outputs. Signing names it, and a session that no longer
+    /// has it is refused.
     pub review_digest: String,
     pub threshold: u64,
     pub signers: Vec<MultisigSigner>,
     /// The summed weight of the signers who signed.
     pub signed_weight: u64,
-    /// The coins a UTXO session spends; empty on an account network.
+    /// The coins a UTXO session spends, and the native assets in them; empty
+    /// on an account network.
     pub inputs: Vec<MultisigInput>,
     pub outputs: Vec<MultisigOutput>,
     /// The fee the transaction pays, in the network's smallest unit; on a
@@ -336,11 +369,11 @@ impl StoredSession {
     }
 }
 
-/// What a stored session no longer read still names of itself.
+/// A stored session no longer read: its row's id, and what its payload still
+/// says.
 #[derive(Debug)]
 struct UnreadableSession {
-    id: Option<String>,
-    wallet_id: Option<String>,
+    id: String,
     created_at: Option<u64>,
     submitted_txid: Option<String>,
 }
@@ -352,19 +385,101 @@ fn unreadable() -> crate::error::LocalizableMessage {
     )
 }
 
-fn read_stored(payload: &str) -> Result<StoredSession, UnreadableSession> {
-    serde_json::from_str(payload).map_err(|error| {
-        let stored: serde_json::Value = serde_json::from_str(payload).unwrap_or_default();
-        let text = |field: &str| stored[field].as_str().map(str::to_string);
-        let named = UnreadableSession {
-            id: text("id"),
-            wallet_id: text("wallet_id"),
-            created_at: stored["created_at"].as_f64().map(|at| at as u64),
-            submitted_txid: text("submitted_txid"),
-        };
-        tracing::warn!(session = ?named.id, %error, "multisig session unreadable");
-        named
-    })
+fn read_stored(row: MultisigSessionRow) -> Result<StoredSession, UnreadableSession> {
+    match serde_json::from_str::<StoredSession>(&row.payload) {
+        Ok(stored) => Ok(StoredSession {
+            id: row.id,
+            wallet_id: row.wallet_id,
+            ..stored
+        }),
+        Err(error) => {
+            tracing::warn!(session = %row.id, %error, "multisig session unreadable");
+            let stored: serde_json::Value = serde_json::from_str(&row.payload).unwrap_or_default();
+            Err(UnreadableSession {
+                id: row.id,
+                created_at: stored["created_at"].as_f64().map(|at| at as u64),
+                submitted_txid: stored["submitted_txid"].as_str().map(str::to_string),
+            })
+        }
+    }
+}
+
+/// The symbol and decimals of `asset` on `chain`, the network's coin where
+/// there is none: a token's are its row's in the wallet's token list, and
+/// one the list lacks has none.
+fn asset_unit(
+    state: &crate::store::state::ResidentState,
+    chain: Chain,
+    asset: Option<&str>,
+) -> Option<(String, u32)> {
+    match asset {
+        None => Some((
+            chain.coin_symbol().to_string(),
+            u32::from(chain.native_decimals()),
+        )),
+        Some(asset) => crate::store::token_preferences::tracked_token(state, chain, asset)
+            .map(|entry| (entry.token.symbol.clone(), entry.token.decimals)),
+    }
+}
+
+/// Say each amount in its coin or token, and warn of a token paid that the
+/// wallet's list lacks.
+fn name_amounts(
+    state: &crate::store::state::ResidentState,
+    chain: Chain,
+    inputs: &mut [MultisigInput],
+    outputs: &mut [MultisigOutput],
+) {
+    let amount = crate::amount::decimal::from_unit_digits;
+    for input in inputs {
+        if let Some((symbol, decimals)) = asset_unit(state, chain, input.asset.as_deref()) {
+            input.amount = amount(&input.value, decimals);
+            input.symbol = Some(symbol);
+            input.decimals = Some(decimals);
+        }
+    }
+    for output in outputs {
+        match (
+            asset_unit(state, chain, output.asset.as_deref()),
+            &output.asset,
+        ) {
+            (Some((symbol, decimals)), _) => {
+                output.amount = amount(&output.value, decimals);
+                output.symbol = Some(symbol);
+                output.decimals = Some(decimals);
+            }
+            (None, Some(asset)) if !output.is_change => {
+                output.warnings.push(crate::error::LocalizableMessage::new(
+                    "%@ is not a token this wallet tracks: its amount is in its smallest unit, and what it is or does is not known here.",
+                    [asset],
+                ));
+            }
+            _ => {}
+        }
+    }
+}
+
+/// What a signature is given for: the scheme's own digest of the
+/// transaction, with everything shown of what it spends and pays. A token's
+/// symbol and decimals come from the wallet's list, which the transaction
+/// does not hold: a session whose list changed since is reviewed again. The
+/// signatures on an input are no part of it.
+fn shown_digest(
+    digest: &str,
+    inputs: &[MultisigInput],
+    outputs: &[MultisigOutput],
+) -> Result<String, SpectraBridgeError> {
+    use sha2::Digest as _;
+    let spent: Vec<MultisigInput> = inputs
+        .iter()
+        .map(|input| MultisigInput {
+            signatures: 0,
+            ..input.clone()
+        })
+        .collect();
+    Ok(hex::encode(sha2::Sha256::digest(serde_json::to_vec(&(
+        digest, spent, outputs,
+    ))?)))
 }
 
 /// A session of `wallet` that cannot be reviewed: what is known without a
@@ -443,7 +558,7 @@ impl WalletService {
         Ok((wallet, scheme))
     }
 
-    async fn multisig_payload(&self, id: &str) -> Result<String, SpectraBridgeError> {
+    async fn multisig_row(&self, id: &str) -> Result<MultisigSessionRow, SpectraBridgeError> {
         let db = self.bound_database().await?;
         let id = id.to_string();
         tokio::task::spawn_blocking(move || crate::wallet_db::multisig_session_load(&db, &id))
@@ -454,10 +569,8 @@ impl WalletService {
 
     /// The session, for an action on it: refused where it cannot be read.
     async fn multisig_load(&self, id: &str) -> Result<StoredSession, SpectraBridgeError> {
-        read_stored(&self.multisig_payload(id).await?).map_err(|_| {
-            SpectraBridgeError::InvalidInput {
-                reason: unreadable(),
-            }
+        read_stored(self.multisig_row(id).await?).map_err(|_| SpectraBridgeError::InvalidInput {
+            reason: unreadable(),
         })
     }
 
@@ -473,8 +586,8 @@ impl WalletService {
         Ok(())
     }
 
-    /// The wallet's sessions, oldest first, each as read, or as what one
-    /// that cannot be read names of itself.
+    /// The wallet's sessions, oldest first, each as read, or as what is known
+    /// of one that cannot be read.
     async fn multisig_stored_for_wallet(
         &self,
         wallet_id: &str,
@@ -486,8 +599,8 @@ impl WalletService {
         })
         .await
         .map_err(SpectraBridgeError::failure)??
-        .iter()
-        .map(|payload| read_stored(payload))
+        .into_iter()
+        .map(read_stored)
         .collect())
     }
 
@@ -521,22 +634,22 @@ impl WalletService {
         wallet: &WalletState,
         scheme: MultisigScheme,
         stored: Result<StoredSession, UnreadableSession>,
-    ) -> Option<MultisigSession> {
+    ) -> MultisigSession {
         let mut stored = match stored {
             Ok(stored) => stored,
             Err(named) => {
-                return Some(unreviewed(
+                return unreviewed(
                     wallet,
                     scheme,
-                    named.id?,
+                    named.id,
                     named.created_at,
                     named.submitted_txid,
                     unreadable(),
-                ));
+                );
             }
         };
         self.multisig_refreshed(wallet, &mut stored).await;
-        Some(match self.multisig_view(wallet, &stored).await {
+        match self.multisig_view(wallet, &stored).await {
             Ok(view) => view,
             Err(error) => {
                 tracing::warn!(session = %stored.id, %error, "multisig session cannot be reviewed");
@@ -557,7 +670,7 @@ impl WalletService {
                     problem,
                 )
             }
-        })
+        }
     }
 
     /// The open sessions of `wallet_id`: not yet submitted. One that cannot
@@ -583,7 +696,7 @@ impl WalletService {
         wallet: &WalletState,
         stored: &StoredSession,
     ) -> Result<MultisigSession, SpectraBridgeError> {
-        let (scheme, review) = match &stored.body {
+        let (scheme, mut review) = match &stored.body {
             SessionBody::Psbt { psbt } => (
                 MultisigScheme::SortedMulti,
                 self::psbt::review(wallet, psbt, self.tracked_places(wallet).await?)?,
@@ -628,6 +741,12 @@ impl WalletService {
                 self::ton::review(wallet, session)?,
             ),
         };
+        name_amounts(
+            &*self.wallet_state.read().await,
+            stored.chain,
+            &mut review.inputs,
+            &mut review.outputs,
+        );
         let mut signers = review.signers;
         self.name_signer_wallets(wallet, scheme, &mut signers).await;
         let open = stored.submitted_txid.is_none();
@@ -648,7 +767,7 @@ impl WalletService {
             notice,
             takes_signatures,
             transaction_id: review.transaction_id,
-            review_digest: review.digest,
+            review_digest: shown_digest(&review.digest, &review.inputs, &review.outputs)?,
             threshold: review.threshold,
             signed_weight: signed_weight(&signers),
             signers,
@@ -992,7 +1111,7 @@ impl WalletService {
             let (wallet, scheme) = this.multisig_wallet(&wallet_id).await?;
             let mut sessions = Vec::new();
             for stored in this.multisig_stored_for_wallet(&wallet_id).await? {
-                sessions.extend(this.multisig_shown(&wallet, scheme, stored).await);
+                sessions.push(this.multisig_shown(&wallet, scheme, stored).await);
             }
             Ok(sessions)
         })
@@ -1093,20 +1212,9 @@ impl WalletService {
     ) -> Result<MultisigSession, SpectraBridgeError> {
         let this = self.clone();
         crate::service::worker::run(async move {
-            let stored = read_stored(&this.multisig_payload(&session_id).await?);
-            let wallet_id = match &stored {
-                Ok(stored) => Some(stored.wallet_id.clone()),
-                Err(named) => named.wallet_id.clone(),
-            };
-            let refused = || SpectraBridgeError::InvalidInput {
-                reason: unreadable(),
-            };
-            let (wallet, scheme) = this
-                .multisig_wallet(&wallet_id.ok_or_else(refused)?)
-                .await?;
-            this.multisig_shown(&wallet, scheme, stored)
-                .await
-                .ok_or_else(refused)
+            let row = this.multisig_row(&session_id).await?;
+            let (wallet, scheme) = this.multisig_wallet(&row.wallet_id).await?;
+            Ok(this.multisig_shown(&wallet, scheme, read_stored(row)).await)
         })
         .await
     }

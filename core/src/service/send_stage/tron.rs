@@ -2,7 +2,29 @@
 //! transactions.
 use super::protocols::{StagedAmount, protocol_u64, require_reviewed_fee};
 use super::*;
+use crate::api::error::ApiError;
+use crate::api::tron_http::SolidBlock;
 use crate::send::payload::SignedPayload;
+
+/// How far past a transaction's expiration, in milliseconds, this device's
+/// clock and a node's newest solidified block must both be before the node's
+/// not finding it shows it never landed. The rule needs none; an endpoint
+/// answers from several nodes, one of which may be a little behind another.
+const UNLANDED_MARGIN_MS: u64 = 60_000;
+
+/// How long a block slot lasts, java-tron's `BLOCK_PRODUCED_INTERVAL`.
+const BLOCK_INTERVAL_MS: u64 = 3_000;
+
+/// The number of the block `reference` names. It holds only that number's
+/// last two bytes, so of the numbers ending in them this is the one nearest
+/// to where `tip` puts the transaction's time; the block's id then says
+/// whether it is the one.
+fn reference_number(reference: &crate::send::tron::RawReference, tip: &SolidBlock) -> Option<u64> {
+    let slots = tip.timestamp_ms.saturating_sub(reference.timestamp) / BLOCK_INTERVAL_MS;
+    let highest = tip.number.saturating_sub(slots).saturating_add(0x7fff);
+    let ending = u64::from(u16::from_be_bytes(reference.ref_bytes));
+    highest.checked_sub(highest.wrapping_sub(ending) & 0xffff)
+}
 
 impl WalletService {
     /// Recheck a prepared Tron transaction against the chain.
@@ -244,6 +266,85 @@ impl WalletService {
             PreparedPayload::Tron(p) => now * 1000.0 >= p.expiration() as f64,
             _ => false,
         })
+    }
+
+    /// Whether a signed transaction that a status read did not find landed.
+    /// A block takes a transaction only while its parent is dated before the
+    /// transaction's expiration (`validateCommon` of java-tron's `Manager`),
+    /// so a solidified block dated past it, which nothing replaces, has every
+    /// block that could hold it at or below it. Once that block is
+    /// [`UNLANDED_MARGIN_MS`] past the expiration, as this device's clock
+    /// is, the node that has it and finds the transaction in neither of its
+    /// indexes proves it never landed. Those indexes must first find a
+    /// transaction of the block the send references, which every block that
+    /// could hold it is above, and one of that newest block: a node that
+    /// keeps no receipts, dropped them or is still indexing finds neither.
+    /// The node finding the transaction gives its outcome. Open until then,
+    /// and while either block is empty.
+    pub(in crate::service) async fn tron_unlanded(
+        &self,
+        chain: Chain,
+        stored: &StoredSend,
+    ) -> Result<crate::service::pending_status::UnlandedSend, SpectraBridgeError> {
+        use crate::api::transaction_status::TransactionStatus;
+        use crate::service::pending_status::UnlandedSend;
+        let PreparedPayload::Tron(prepared) = &stored.prepared else {
+            return Ok(UnlandedSend::Open);
+        };
+        let Some(hash) = stored
+            .submission
+            .as_ref()
+            .and_then(|submission| submission.transaction_hash.as_deref())
+        else {
+            return Ok(UnlandedSend::Open);
+        };
+        let closes = prepared.expiration().saturating_add(UNLANDED_MARGIN_MS);
+        if crate::store::now_unix() * 1000.0 < closes as f64 {
+            return Ok(UnlandedSend::Open);
+        }
+        let endpoints = self
+            .endpoints_for(chain, &[EndpointCapability::Verification])
+            .await?;
+        Ok(crate::api::http::race(&endpoints, |endpoint| async move {
+            let node = TronHttpClient::new(Arc::new(vec![endpoint]));
+            let tip = node.fetch_solid_block(None).await?;
+            if tip.timestamp_ms < closes {
+                return Err(ApiError::rejected(
+                    "Tron node has not solidified the transaction's expiration",
+                ));
+            }
+            let reference = node
+                .fetch_solid_block(Some(
+                    reference_number(&prepared.reference, &tip).ok_or_else(|| {
+                        ApiError::rejected("Tron node's tip is below the transaction's reference")
+                    })?,
+                ))
+                .await?;
+            if reference.id[8..16] != prepared.reference.ref_hash {
+                return Err(ApiError::rejected(
+                    "Tron node's block is not the transaction's reference",
+                ));
+            }
+            for block in [&reference, &tip] {
+                let held = match &block.first_transaction {
+                    Some(first) => node.fetch_receipt_block(first).await?,
+                    None => None,
+                };
+                if held != Some(block.number) {
+                    return Err(ApiError::rejected(
+                        "Tron node does not index the blocks the transaction could be in",
+                    ));
+                }
+            }
+            match node.fetch_transaction_status(hash).await? {
+                TransactionStatus::Pending if node.holds_transaction(hash).await? => Err(
+                    ApiError::rejected("Tron node holds the transaction without its receipt"),
+                ),
+                TransactionStatus::Pending => Ok(UnlandedSend::Expired),
+                status => Ok(UnlandedSend::Landed(status)),
+            }
+        })
+        .await?)
     }
 
     async fn validate_trc10_funds(

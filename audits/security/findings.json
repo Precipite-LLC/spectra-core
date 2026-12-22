@@ -141,7 +141,7 @@
   {
    "id": "CORE-10",
    "area": "Secrets, derivation, amounts and the send flow",
-   "finding": "Monero's built-in mainnet daemon was a plain `http://` row, open to anyone on the path to read and rewrite fee estimates, decoys and the broadcast result; it is `https://` now, while Stagenet's rows are still `http://` (\"Read Monero Stagenet over HTTPS\") and nothing refuses plain HTTP to a remote host.",
+   "finding": "Monero's built-in mainnet daemon was a plain `http://` row, open to anyone on the path to read and rewrite fee estimates, decoys and the broadcast result; it is `https://` now, while Stagenet's rows are still `http://` (\"Read Monero Stagenet over HTTPS\") and nothing refuses plain HTTP to a remote host. Plain HTTP to a remote host is now refused for an endpoint a person adds.",
    "where": [
     "core/data/endpoints.toml",
     "core/src/api/http.rs",
@@ -150,8 +150,8 @@
    ],
    "severity": "privacy",
    "state": "fixed-in-part",
-   "open_item": "Refuse plain HTTP to a remote host",
-   "checked": "2026-12-12"
+   "open_item": "Read Monero Stagenet over HTTPS",
+   "checked": "2026-12-22"
   },
   {
    "id": "CORE-11",
@@ -314,15 +314,15 @@
   {
    "id": "CORE-23",
    "area": "Secrets, derivation, amounts and the send flow",
-   "finding": "An endpoint's response has no size limit, with gzip on, and an error body passes as written into the error the person sees, so an endpoint can exhaust memory or have its own text shown as the wallet's.",
+   "finding": "An endpoint's response has no size limit, with gzip on, and an error body passes as written into the error the person sees, so an endpoint can exhaust memory or have its own text shown as the wallet's. A response body is now read up to 32 MiB and an error body up to 64 KiB, and what is shown of one is a single bounded line in quotes; a Cosmos SDK simulation's refusal and a Chronik broadcast's are still shown as the node's bare words.",
    "where": [
     "core/src/api/http.rs",
     "core/src/api/error.rs"
    ],
    "severity": "availability",
-   "state": "open",
-   "open_item": "Close the HTTP client's gaps",
-   "checked": "2026-12-12"
+   "state": "fixed-in-part",
+   "open_item": "Compare a Starknet answer's `id` with its request's",
+   "checked": "2026-12-22"
   },
   {
    "id": "CORE-24",
@@ -394,7 +394,7 @@
   {
    "id": "CORE-29",
    "area": "Secrets, derivation, amounts and the send flow",
-   "finding": "Transport gaps: a blocked HTTP client that fails to build falls back to a direct one under a comment that says it fails closed and no redirect policy is set; a user's endpoint may be `http://` on any host (\"Refuse plain HTTP to a remote host\"), an ENS answer is one endpoint's (\"Read what decides a send from more than one endpoint\"), and CoinGecko is sent the list of coins held (\"Say what leaves the device for prices\").",
+   "finding": "Transport gaps: a blocked HTTP client that fails to build falls back to a direct one under a comment that says it fails closed and no redirect policy is set; a user's endpoint may be `http://` on any host, an ENS answer is one endpoint's (\"Read what decides a send from more than one endpoint\"), and CoinGecko is sent the list of coins held (\"Say what leaves the device for prices\"). The blocked client now fails closed, no redirect is followed and a user's plain-HTTP endpoint on a remote host is refused.",
    "where": [
     "core/src/api/http.rs",
     "core/src/api/evm_json_rpc.rs",
@@ -403,9 +403,9 @@
     "core/src/api/price.rs"
    ],
    "severity": "privacy",
-   "state": "open",
-   "open_item": "Close the HTTP client's gaps",
-   "checked": "2026-12-20"
+   "state": "fixed-in-part",
+   "open_item": "Read what decides a send from more than one endpoint",
+   "checked": "2026-12-22"
   },
   {
    "id": "CORE-30",
@@ -423,15 +423,15 @@
   {
    "id": "CORE-31",
    "area": "Secrets, derivation, amounts and the send flow",
-   "finding": "Scanned codes are read more loosely than their standards: BIP-21's `req-` parameters are not recognized, an address is taken from any scheme's or URL's path, `web+stellar:` reads `destination` whatever the operation, a repeated parameter's first value wins, and TON's `exp` and SEP-7's `network_passphrase` are ignored, so a code can fill in a payment its author did not ask for.",
+   "finding": "Scanned codes are read more loosely than their standards: BIP-21's `req-` parameters are not recognized, an address is taken from any scheme's or URL's path, `web+stellar:` reads `destination` whatever the operation, a repeated parameter's first value wins, and TON's `exp` and SEP-7's `network_passphrase` are ignored, so a code can fill in a payment its author did not ask for. Each of these is now read as its standard states or refused; a TON code's `exp` is checked at the scan and not at signing.",
    "where": [
     "core/src/send/scanned_payment.rs",
     "docs/CHAIN-SUPPORT.md"
    ],
    "severity": "information",
-   "state": "open",
-   "open_item": "Read scanned codes as their standards state",
-   "checked": "2026-12-12"
+   "state": "fixed-in-part",
+   "open_item": "Finish scanned payment codes",
+   "checked": "2026-12-22"
   },
   {
    "id": "CORE-32",
@@ -607,14 +607,14 @@
   {
    "id": "CORE-TD8",
    "area": "Secrets, derivation, amounts and the send flow",
-   "finding": "Scanned-code schemes are handled in one long match with a permissive default arm.",
+   "finding": "Scanned-code schemes are handled in one long match with a permissive default arm. The default arm is gone: each scheme has its dialect, and a network without a standard reads the address alone.",
    "where": [
     "core/src/send/scanned_payment.rs"
    ],
    "severity": "debt",
-   "state": "open",
-   "open_item": "The send pipeline",
-   "checked": "2026-12-12"
+   "state": "fixed",
+   "open_item": "",
+   "checked": "2026-12-22"
   },
   {
    "id": "CORE-TD9",
@@ -680,14 +680,14 @@
   {
    "id": "CORE-39",
    "area": "Secrets, derivation, amounts and the send flow",
-   "finding": "An Algorand or Hedera send closed for its expiry, and every other expired send, has no failure reason of its own: `TransactionFailure` has no variant for an expiry, and an expired XRP Ledger or Substrate send stays pending. `TransactionFailure::Expired` now names an Algorand or Hedera expiry. An expired XRP Ledger, Stellar or Substrate send is now closed as expired on its account's unused sequence or nonce. Aptos, the Cosmos SDK networks, Tezos and NEAR now close one too. TON, Solana, Cardano and transparent Zcash now close one too.",
+   "finding": "An Algorand or Hedera send closed for its expiry, and every other expired send, has no failure reason of its own: `TransactionFailure` has no variant for an expiry, and an expired XRP Ledger or Substrate send stays pending. `TransactionFailure::Expired` now names an Algorand or Hedera expiry. An expired XRP Ledger, Stellar or Substrate send is now closed as expired on its account's unused sequence or nonce. Aptos, the Cosmos SDK networks, Tezos and NEAR now close one too. TON, Solana, Cardano and transparent Zcash now close one too. Tron, VeChainThor and Internet Computer transfers now close one too; a shielded Zcash send does not.",
    "where": [
     "core/src/service/pending_status.rs",
     "core/src/store/persistence_models.rs"
    ],
    "severity": "information",
    "state": "fixed-in-part",
-   "open_item": "Close an expired send on the remaining networks",
+   "open_item": "Close an expired shielded Zcash send",
    "checked": "2026-12-22"
   },
   {
@@ -915,14 +915,14 @@
   {
    "id": "URI-1",
    "area": "Destination validation, payment codes and the FFI surface",
-   "finding": "An ARC-26 `algorand://` code's `amount`, which is microAlgos, was read as whole ALGO and prefilled a million times what was asked, with `asset` and `xnote` ignored (`PaymentCode::request` in `core/src/send/scanned_payment.rs`); the default arm still reads `amount` on networks where `docs/CHAIN-SUPPORT.md` says a code is the address alone.",
+   "finding": "An ARC-26 `algorand://` code's `amount`, which is microAlgos, was read as whole ALGO and prefilled a million times what was asked, with `asset` and `xnote` ignored (`PaymentCode::request` in `core/src/send/scanned_payment.rs`); the default arm still reads `amount` on networks where `docs/CHAIN-SUPPORT.md` says a code is the address alone. A network without a payment URI standard now reads the address alone, with the memo where its payments carry one.",
    "where": [
     "core/src/send/scanned_payment.rs"
    ],
    "severity": "funds",
-   "state": "fixed-in-part",
-   "open_item": "Read scanned codes as their standards state",
-   "checked": "2026-12-12"
+   "state": "fixed",
+   "open_item": "",
+   "checked": "2026-12-22"
   },
   {
    "id": "URI-2",
@@ -991,38 +991,38 @@
   {
    "id": "URI-4",
    "area": "Destination validation, payment codes and the FFI surface",
-   "finding": "A BIP-21 code with a `req-` parameter the wallet does not implement is read as a plain payment, where BIP-21 and BIP-321 state the whole code is invalid (`PaymentCode::request` in `core/src/send/scanned_payment.rs`).",
+   "finding": "A BIP-21 code with a `req-` parameter the wallet does not implement is read as a plain payment, where BIP-21 and BIP-321 state the whole code is invalid (`PaymentCode::request` in `core/src/send/scanned_payment.rs`). A code with any `req-` parameter is now refused.",
    "where": [
     "core/src/send/scanned_payment.rs"
    ],
    "severity": "information",
-   "state": "open",
-   "open_item": "Read scanned codes as their standards state",
-   "checked": "2026-12-12"
+   "state": "fixed",
+   "open_item": "",
+   "checked": "2026-12-22"
   },
   {
    "id": "URI-5",
    "area": "Destination validation, payment codes and the FFI surface",
-   "finding": "Any path segment of any URL or scheme that passes the address rule is taken as the recipient, so an explorer link yields a token contract, `https://example.com/pay?amount=5` on NEAR pays `example.com`, and `ethereum:…?value=1e18` on VeChainThor reads as 1 VET (`PaymentCode::candidates` and the scheme check in `PaymentCode::request`, `core/src/send/scanned_payment.rs`).",
+   "finding": "Any path segment of any URL or scheme that passes the address rule is taken as the recipient, so an explorer link yields a token contract, `https://example.com/pay?amount=5` on NEAR pays `example.com`, and `ethereum:…?value=1e18` on VeChainThor reads as 1 VET (`PaymentCode::candidates` and the scheme check in `PaymentCode::request`, `core/src/send/scanned_payment.rs`). A code is now read only in the scheme its network's standard defines, or as a bare address; another network's scheme and any other URL are refused.",
    "where": [
     "core/src/send/scanned_payment.rs"
    ],
    "severity": "funds",
-   "state": "open",
-   "open_item": "Read scanned codes as their standards state",
-   "checked": "2026-12-12"
+   "state": "fixed",
+   "open_item": "",
+   "checked": "2026-12-22"
   },
   {
    "id": "URI-6",
    "area": "Destination validation, payment codes and the FFI surface",
-   "finding": "Parameter handling departs from the standards: a repeated parameter's first value is taken, keys are case-sensitive, SEP-7's `network_passphrase` and a TON code's `exp` are ignored, a SEP-7 `memo` without `memo_type` is taken as text, and an `asset_code` without an issuer reads as XLM (`PaymentCode::param`, `memo` in `core/src/send/scanned_payment.rs`).",
+   "finding": "Parameter handling departs from the standards: a repeated parameter's first value is taken, keys are case-sensitive, SEP-7's `network_passphrase` and a TON code's `exp` are ignored, a SEP-7 `memo` without `memo_type` is taken as text, and an `asset_code` without an issuer reads as XLM (`PaymentCode::param`, `memo` in `core/src/send/scanned_payment.rs`). A repeated parameter now refuses the code, keys are read in any case, `network_passphrase` is held to the network, an expired `exp` is refused, a numeric `memo` without `memo_type` is refused and an `asset_code` needs its issuer; the expiry is checked at the scan alone.",
    "where": [
     "core/src/send/scanned_payment.rs"
    ],
    "severity": "information",
-   "state": "open",
-   "open_item": "Read scanned codes as their standards state",
-   "checked": "2026-12-12"
+   "state": "fixed-in-part",
+   "open_item": "Finish scanned payment codes",
+   "checked": "2026-12-22"
   },
   {
    "id": "DEST-6",
@@ -1104,14 +1104,14 @@
   {
    "id": "DEST-TD3",
    "area": "Destination validation, payment codes and the FFI surface",
-   "finding": "`core/src/send/scanned_payment.rs` mixes a loose candidate list with per-scheme arms, and its scheme check knows two families only, where one table of scheme, networks, grammar, amount unit and memo keys would do.",
+   "finding": "`core/src/send/scanned_payment.rs` mixes a loose candidate list with per-scheme arms, and its scheme check knows two families only, where one table of scheme, networks, grammar, amount unit and memo keys would do. Each code is now read by one dialect, chosen by its scheme and network (`Dialect` in `core/src/send/scanned_payment.rs`).",
    "where": [
     "core/src/send/scanned_payment.rs"
    ],
    "severity": "debt",
-   "state": "open",
-   "open_item": "The send pipeline",
-   "checked": "2026-12-12"
+   "state": "fixed",
+   "open_item": "",
+   "checked": "2026-12-22"
   },
   {
    "id": "DEST-TD4",
@@ -1166,14 +1166,14 @@
   {
    "id": "NET-A2",
    "area": "Network trust and dependencies",
-   "finding": "The HTTP client leaves reqwest's system and environment proxy handling on (`build_reqwest_client` in `core/src/api/http.rs`), so in direct mode a proxy the process inherits carries the wallet's requests.",
+   "finding": "The HTTP client leaves reqwest's system and environment proxy handling on (`build_reqwest_client` in `core/src/api/http.rs`), so in direct mode a proxy the process inherits carries the wallet's requests. The client now takes no proxy but the one core gives it.",
    "where": [
     "core/src/api/http.rs"
    ],
    "severity": "privacy",
-   "state": "open",
-   "open_item": "Close the HTTP client's gaps",
-   "checked": "2026-12-12"
+   "state": "fixed",
+   "open_item": "",
+   "checked": "2026-12-22"
   },
   {
    "id": "NET-B1",
@@ -1280,27 +1280,27 @@
   {
    "id": "NET-8",
    "area": "Network trust and dependencies",
-   "finding": "Two fallbacks build a direct client: `build_reqwest_client` when the builder fails with no proxy asked for, and `build_blocked_client` when the dead-proxy client fails to build, so the blocked client fails open where its comment says closed (`core/src/api/http.rs`).",
+   "finding": "Two fallbacks build a direct client: `build_reqwest_client` when the builder fails with no proxy asked for, and `build_blocked_client` when the dead-proxy client fails to build, so the blocked client fails open where its comment says closed (`core/src/api/http.rs`). Where the client meant for the requests cannot be built, nothing is sent.",
    "where": [
     "core/src/api/http.rs"
    ],
    "severity": "privacy",
-   "state": "open",
-   "open_item": "Close the HTTP client's gaps",
-   "checked": "2026-12-12"
+   "state": "fixed",
+   "open_item": "",
+   "checked": "2026-12-22"
   },
   {
    "id": "NET-9",
    "area": "Network trust and dependencies",
-   "finding": "A JSON-RPC response's `id` is never compared with the request's (`core/src/api/json_rpc.rs`), and an EVM batch's answers are sorted by id without checking that the ids are the ones asked (`core/src/api/evm_json_rpc.rs`), so a node can pair an answer with another call of the batch. An EVM batch's ids are now checked to be the ones asked.",
+   "finding": "A JSON-RPC response's `id` is never compared with the request's (`core/src/api/json_rpc.rs`), and an EVM batch's answers are sorted by id without checking that the ids are the ones asked (`core/src/api/evm_json_rpc.rs`), so a node can pair an answer with another call of the batch. An EVM batch's ids are now checked to be the ones asked. A single call's answer is now refused unless its `id` is the request's; Starknet's own requests are not checked.",
    "where": [
     "core/src/api/json_rpc.rs",
     "core/src/api/evm_json_rpc.rs"
    ],
    "severity": "information",
    "state": "fixed-in-part",
-   "open_item": "Close the HTTP client's gaps",
-   "checked": "2026-12-20"
+   "open_item": "Compare a Starknet answer's `id` with its request's",
+   "checked": "2026-12-22"
   },
   {
    "id": "NET-10",
@@ -1330,15 +1330,15 @@
   {
    "id": "NET-I2",
    "area": "Network trust and dependencies",
-   "finding": "A user's endpoint may be `http://` on any host (`CustomEndpoint::validated` in `core/src/service/endpoint_directory.rs`), and gRPC goes in the clear to any `http://` host, not a loopback fixture alone (`target` in `core/src/api/grpc.rs`).",
+   "finding": "A user's endpoint may be `http://` on any host (`CustomEndpoint::validated` in `core/src/service/endpoint_directory.rs`), and gRPC goes in the clear to any `http://` host, not a loopback fixture alone (`target` in `core/src/api/grpc.rs`). A user's endpoint and a gRPC target in plain HTTP are now refused unless the host is this device, a private network address or an onion service (`allows_plain_http` in `core/src/api/http.rs`).",
    "where": [
     "core/src/service/endpoint_directory.rs",
     "core/src/api/grpc.rs"
    ],
    "severity": "information",
-   "state": "open",
-   "open_item": "Refuse plain HTTP to a remote host",
-   "checked": "2026-12-12"
+   "state": "fixed",
+   "open_item": "",
+   "checked": "2026-12-22"
   },
   {
    "id": "NET-I3",
@@ -1670,13 +1670,25 @@
   {
    "id": "BTC-14",
    "area": "Bitcoin send path and Babylon staking",
-   "finding": "A child-pays-for-parent takes an unconfirmed output as plain from a list the Ordinals indexer may not have caught up with, so an inscription or rune it lists late could be spent as fee.",
+   "finding": "A child-pays-for-parent takes an unconfirmed output as plain from a list the Ordinals indexer may not have caught up with, so an inscription or rune it lists late could be spent as fee. A child-pays-for-parent is now refused unless its parent creates no asset (no inscription envelope in a witness, no runestone, no input without a witness or script) and each coin the parent spends is one the Ordinals indexer states plain in a block it has indexed; a witness an endpoint serves altered is not detected.",
    "where": [
     "core/src/service/send_stage/fee_bump.rs"
    ],
    "severity": "funds",
-   "state": "open",
-   "open_item": "Guard a child-pays-for-parent against a lagging Ordinals indexer",
+   "state": "fixed-in-part",
+   "open_item": "Read the inscription index's own height",
+   "checked": "2026-12-22"
+  },
+  {
+   "id": "BTC-15",
+   "area": "Bitcoin send path and Babylon staking",
+   "finding": "UniSat gives an output no block holds the height 4,194,303, which was read as a block's, so an unconfirmed output's detail, and an inscribed output's, read as confirmed. A height counts as a block's now only below it (`in_a_block` in `core/src/api/unisat_open_api.rs`).",
+   "where": [
+    "core/src/api/unisat_open_api.rs"
+   ],
+   "severity": "information",
+   "state": "fixed",
+   "open_item": "",
    "checked": "2026-12-22"
   },
   {
@@ -1861,15 +1873,15 @@
   {
    "id": "UTXO-13",
    "area": "UTXO networks other than Bitcoin",
-   "finding": "A Bitcoin Cash output carrying a CashToken that an indexer listed would be selected and signed without its token prefix, which a node refuses. A send and the coins page now read each output's script from its transaction and pass over one behind the prefix; the indexer's balance total still counts it.",
+   "finding": "A Bitcoin Cash output carrying a CashToken that an indexer listed would be selected and signed without its token prefix, which a node refuses. A send and the coins page now read each output's script from its transaction and pass over one behind the prefix; the indexer's balance total still counts it. The balance now leaves out an output behind the prefix too (`Adapter::without_cash_tokens` in `core/src/api/utxo.rs`).",
    "where": [
     "core/src/service/send_stage/utxo.rs",
     "core/src/service/wallet_coins.rs",
     "core/src/registry/utxo.rs"
    ],
    "severity": "availability",
-   "state": "fixed-in-part",
-   "open_item": "Leave a CashToken output out of the Bitcoin Cash balance",
+   "state": "fixed",
+   "open_item": "",
    "checked": "2026-12-22"
   },
   {
@@ -1887,7 +1899,7 @@
   {
    "id": "PRIV-2",
    "area": "Monero and Zcash shielded",
-   "finding": "Monero's one built-in mainnet daemon was an http:// row, giving any party on the path the daemon's powers over fees, decoys and the payments shown; the mainnet row is now https://, Stagenet's rows are still http://, and the single mainnet daemon and a user-added http:// host are recorded as \"More than one Monero mainnet daemon\" and \"Refuse plain HTTP to a remote host\".",
+   "finding": "Monero's one built-in mainnet daemon was an http:// row, giving any party on the path the daemon's powers over fees, decoys and the payments shown; the mainnet row is now https://, Stagenet's rows are still http://, and the single mainnet daemon is recorded as \"More than one Monero mainnet daemon\". A user-added `http://` host is now refused unless it is this device, a private network address or an onion service.",
    "where": [
     "core/data/endpoints.toml",
     "core/src/api/monero_daemon_rpc.rs",
@@ -1896,7 +1908,7 @@
    "severity": "privacy",
    "state": "fixed-in-part",
    "open_item": "Read Monero Stagenet over HTTPS",
-   "checked": "2026-12-12"
+   "checked": "2026-12-22"
   },
   {
    "id": "PRIV-3",
@@ -2207,14 +2219,14 @@
   {
    "id": "EVM-TD4",
    "area": "EVM networks, Safe multisig and ENS",
-   "finding": "A Safe transaction's call data was reviewed as hex alone, calls to the Safe itself (owner, module, guard and threshold changes) included; a call to the Safe that carries data is now refused, and a call to another contract is still shown as hex.",
+   "finding": "A Safe transaction's call data was reviewed as hex alone, calls to the Safe itself (owner, module, guard and threshold changes) included; a call to the Safe that carries data is now refused, and a call to another contract is still shown as hex. A call to another contract is now decoded where it is an ERC-20 `transfer`, `transferFrom`, `approve` or `increaseAllowance`, with its recipient, its amount and a warning for an allowance, and a `setApprovalForAll` is named with its operator; any other call is its contract, coin and data with a warning, a MultiSend batch and a Permit2 call included (`core/src/service/multisig/safe.rs`).",
    "where": [
     "core/src/send/safe.rs"
    ],
    "severity": "funds",
    "state": "fixed-in-part",
-   "open_item": "Decode what a Safe transaction calls",
-   "checked": "2026-12-12"
+   "open_item": "Decode a Safe batch",
+   "checked": "2026-12-22"
   },
   {
    "id": "EVM-TD5",
@@ -2649,13 +2661,25 @@
   {
    "id": "ACCT-15",
    "area": "Solana, Sui, Aptos and NEAR",
-   "finding": "`isBlockhashValid: false` is taken as a Solana blockhash's expiry though a node that has not reached the blockhash answers the same, so a reservation can be released and a rebroadcast refused early; the proof that a send never landed dates its build by the device's clock.",
+   "finding": "`isBlockhashValid: false` is taken as a Solana blockhash's expiry though a node that has not reached the blockhash answers the same, so a reservation can be released and a rebroadcast refused early; the proof that a send never landed dates its build by the device's clock. A transaction now keeps its blockhash's last valid block height and the slot it was read at: it expires once a verified node's finalized block height is past the first, and closes as never landed on that node's own ledger from the second, with no clock read.",
    "where": [
     "core/src/service/send_stage/solana.rs"
    ],
    "severity": "availability",
+   "state": "fixed",
+   "open_item": "",
+   "checked": "2026-12-22"
+  },
+  {
+   "id": "ACCT-16",
+   "area": "Solana, Sui, Aptos and NEAR",
+   "finding": "The proof that a Solana send never landed takes a node's `minimumLedgerSlot` as the start of an unbroken ledger, which a node restarted from a later snapshot does not hold, and a node whose transaction history trails its finalized block by more than the 150 blocks the proof waits answers a signature it holds as absent (`solana_unlanded`).",
+   "where": [
+    "core/src/service/send_stage/solana.rs"
+   ],
+   "severity": "information",
    "state": "open",
-   "open_item": "Prove a Solana blockhash expired by its block height",
+   "open_item": "Prove a Solana ledger has no gap",
    "checked": "2026-12-22"
   },
   {
@@ -2704,7 +2728,7 @@
   {
    "id": "MISC-5",
    "area": "Tron, XRP Ledger and Stellar",
-   "finding": "Outside EVM and Substrate a built fee is not bounded by the reviewed one, and the review stated the quote's fee; Stellar's base fee was read with no ceiling, defaulted when absent and cut to 32 bits. Stellar's fee now has a ceiling and each review states the built fee. The XRP Ledger, Stellar, Tron, Cardano, Algorand, Hedera, VeChainThor and Aptos (APT) now refuse a build priced above the review; Cosmos SDK, Filecoin, Starknet and Aptos token builds are not held to it.",
+   "finding": "Outside EVM and Substrate a built fee is not bounded by the reviewed one, and the review stated the quote's fee; Stellar's base fee was read with no ceiling, defaulted when absent and cut to 32 bits. Stellar's fee now has a ceiling and each review states the built fee. The XRP Ledger, Stellar, Tron, Cardano, Algorand, Hedera, VeChainThor and Aptos (APT) now refuse a build priced above the review; Cosmos SDK, Filecoin, Starknet and Aptos token builds are not held to it. Cosmos SDK, Filecoin, Starknet and Aptos token builds are now held to it; Tezos, TON, Solana, rune and Monero builds are not.",
    "where": [
     "core/src/service/send_stage/mod.rs",
     "core/src/api/horizon.rs",
@@ -2713,7 +2737,7 @@
    ],
    "severity": "information",
    "state": "fixed-in-part",
-   "open_item": "Refuse a built fee above the reviewed one where the quote is no bound",
+   "open_item": "Hold the remaining builds to their reviews",
    "checked": "2026-12-22"
   },
   {
@@ -2805,15 +2829,15 @@
   {
    "id": "MISC-18",
    "area": "Tron, XRP Ledger and Stellar",
-   "finding": "A Tron multisig `TriggerSmartContract` session read from another signer may name any contract; its review shows the address as the asset and the raw amount, unchecked against the token list, so a contract that is no token reads as a token transfer. A token session is now refused unless the wallet's token list names its contract or asset, when read, before each signature and before the broadcast; the review still shows the raw amount.",
+   "finding": "A Tron multisig `TriggerSmartContract` session read from another signer may name any contract; its review shows the address as the asset and the raw amount, unchecked against the token list, so a contract that is no token reads as a token transfer. A token session is now refused unless the wallet's token list names its contract or asset, when read, before each signature and before the broadcast; the review still shows the raw amount. The review now shows the token's symbol and the amount at its decimals.",
    "where": [
     "core/src/send/tron_multisig.rs",
     "core/src/service/multisig/tron.rs"
    ],
    "severity": "funds",
-   "state": "fixed-in-part",
-   "open_item": "Show a Tron multisig token transfer's symbol and decimals",
-   "checked": "2026-12-21"
+   "state": "fixed",
+   "open_item": "",
+   "checked": "2026-12-22"
   },
   {
    "id": "MISC-TD1",
@@ -2831,13 +2855,13 @@
   {
    "id": "MISC-TD2",
    "area": "Tron, XRP Ledger and Stellar",
-   "finding": "The check that a built fee has not passed the reviewed one is written per family, for EVM and Substrate alone. Eight more stages now share one check (`require_reviewed_fee` in `core/src/service/send_stage/protocols.rs`); the earlier ones keep their own.",
+   "finding": "The check that a built fee has not passed the reviewed one is written per family, for EVM and Substrate alone. Eight more stages now share one check (`require_reviewed_fee` in `core/src/service/send_stage/protocols.rs`); the earlier ones keep their own. Four more stages are now held to their reviews, Cosmos SDK through `fee_within_review` beside it.",
    "where": [
     "core/src/service/send_stage/mod.rs"
    ],
    "severity": "debt",
    "state": "open",
-   "open_item": "Refuse a built fee above the reviewed one where the quote is no bound",
+   "open_item": "Hold the remaining builds to their reviews",
    "checked": "2026-12-22"
   },
   {
@@ -2970,14 +2994,14 @@
   {
    "id": "MISC-25",
    "area": "Tron, XRP Ledger and Stellar",
-   "finding": "The multisig session list fails whole when one stored session's review fails. Such a session is now left out of the list, which no front end can then show or discard. A session that cannot be read or reviewed is now listed with why and can be discarded; one whose stored JSON names no id is still left out.",
+   "finding": "The multisig session list fails whole when one stored session's review fails. Such a session is now left out of the list, which no front end can then show or discard. A session that cannot be read or reviewed is now listed with why and can be discarded; one whose stored JSON names no id is still left out. The list now takes each session's id from its row, so one whose JSON names none is listed too.",
    "where": [
     "core/src/service/multisig/mod.rs",
     "core/src/wallet_db/multisig.rs"
    ],
    "severity": "availability",
-   "state": "fixed-in-part",
-   "open_item": "List a stored multisig session that names no id",
+   "state": "fixed",
+   "open_item": "",
    "checked": "2026-12-22"
   },
   {
@@ -3238,14 +3262,14 @@
   {
    "id": "SUBCOS-1",
    "area": "Substrate and Cosmos SDK networks",
-   "finding": "A Cosmos SDK transfer's fee was simulated gas at a fee-market price, both a node's answers without a ceiling, a fee above the reviewed one was signed and the review kept the quote's figure, so a wrong node could have the spendable balance paid as fee; a gas price and a transfer's gas now have ceilings and the review states the built fee, a built fee above the quote is still not refused, and a Babylon registration's simulated gas is under \"Bound the fees that have no ceiling\" (`prepare_cosmos`, `price_transfer` in `core/src/service/send_stage/cosmos.rs`; `core/src/service/staking_babylon.rs`).",
+   "finding": "A Cosmos SDK transfer's fee was simulated gas at a fee-market price, both a node's answers without a ceiling, a fee above the reviewed one was signed and the review kept the quote's figure, so a wrong node could have the spendable balance paid as fee; a gas price and a transfer's gas now have ceilings and the review states the built fee, a built fee above the quote is still not refused, and a Babylon registration's simulated gas is under \"Bound the fees that have no ceiling\" (`prepare_cosmos`, `price_transfer` in `core/src/service/send_stage/cosmos.rs`; `core/src/service/staking_babylon.rs`). A Cosmos SDK build now signs the lower of its priced fee and the reviewed one, and is refused where the review is below what the node takes; a Babylon registration's gas has its own ceiling.",
    "where": [
     "core/src/service/send_stage/cosmos.rs",
     "core/src/service/staking_babylon.rs"
    ],
    "severity": "funds",
-   "state": "fixed-in-part",
-   "open_item": "Refuse a built fee above the reviewed one where the quote is no bound",
+   "state": "fixed",
+   "open_item": "",
    "checked": "2026-12-22"
   },
   {
@@ -3361,14 +3385,14 @@
   {
    "id": "SUBCOS-11",
    "area": "Substrate and Cosmos SDK networks",
-   "finding": "The runtime name and version hashed with the metadata are the node's `state_getRuntimeVersion` answer, not compared with the metadata's `System.Version`, and every balance read depends on the V15 metadata call.",
+   "finding": "The runtime name and version hashed with the metadata are the node's `state_getRuntimeVersion` answer, not compared with the metadata's `System.Version`, and every balance read depends on the V15 metadata call. A runtime whose name or version differs from its metadata's `System.Version` is now refused; every balance read still depends on the V15 metadata call.",
    "where": [
     "core/src/api/substrate_json_rpc/mod.rs"
    ],
    "severity": "availability",
-   "state": "open",
-   "open_item": "Hold a Substrate runtime's version to its metadata",
-   "checked": "2026-12-12"
+   "state": "fixed-in-part",
+   "open_item": "Read a Substrate balance without V15 metadata",
+   "checked": "2026-12-22"
   },
   {
    "id": "SUBCOS-12",
@@ -3397,13 +3421,13 @@
   {
    "id": "SUBCOS-TD1",
    "area": "Substrate and Cosmos SDK networks",
-   "finding": "A fee that rises between review and build is refused on EVM and Substrate and taken as `fee.max(reviewed)` on Cosmos SDK networks (`prepare_cosmos` in `core/src/service/send_stage/cosmos.rs`).",
+   "finding": "A fee that rises between review and build is refused on EVM and Substrate and taken as `fee.max(reviewed)` on Cosmos SDK networks (`prepare_cosmos` in `core/src/service/send_stage/cosmos.rs`). A Cosmos SDK build now pays the lower of the two and is refused where the reviewed fee is below the least the node takes (`fee_within_review` in `core/src/service/send_stage/protocols.rs`).",
    "where": [
     "core/src/service/send_stage/cosmos.rs"
    ],
    "severity": "funds",
-   "state": "open",
-   "open_item": "Refuse a built fee above the reviewed one where the quote is no bound",
+   "state": "fixed",
+   "open_item": "",
    "checked": "2026-12-22"
   },
   {
@@ -3535,7 +3559,7 @@
   {
    "id": "TVF-F2",
    "area": "Tezos, VeChainThor and Filecoin",
-   "finding": "The fee a Tezos, VeChainThor or Filecoin transaction is built with was not compared with the reviewed fee and the review kept the quote's figure, so a node could raise a VeChainThor tip to the whole VTHO balance unseen; the review now states the built fee, a built fee above the quote is still not refused, and VeChainThor's tip is under \"Bound the fees that have no ceiling\" (`prepare_vechain`, `prepare_tezos`, `prepare_filecoin` in `core/src/service/send_stage/`). VeChainThor now refuses a build above the reviewed fee, which states the signed ceiling; Tezos and Filecoin builds are not held to theirs.",
+   "finding": "The fee a Tezos, VeChainThor or Filecoin transaction is built with was not compared with the reviewed fee and the review kept the quote's figure, so a node could raise a VeChainThor tip to the whole VTHO balance unseen; the review now states the built fee, a built fee above the quote is still not refused, and VeChainThor's tip is under \"Bound the fees that have no ceiling\" (`prepare_vechain`, `prepare_tezos`, `prepare_filecoin` in `core/src/service/send_stage/`). VeChainThor now refuses a build above the reviewed fee, which states the signed ceiling; Tezos and Filecoin builds are not held to theirs. A Filecoin build now lowers its fee cap by up to a quarter to stay within the reviewed fee and is refused past that; a Tezos build is not held to its review.",
    "where": [
     "core/src/service/send_stage/vechain.rs",
     "core/src/service/send_stage/tezos.rs",
@@ -3543,7 +3567,7 @@
    ],
    "severity": "funds",
    "state": "fixed-in-part",
-   "open_item": "Refuse a built fee above the reviewed one where the quote is no bound",
+   "open_item": "Hold the remaining builds to their reviews",
    "checked": "2026-12-22"
   },
   {
@@ -3767,14 +3791,14 @@
   {
    "id": "ALH-TD1",
    "area": "Algorand and Hedera",
-   "finding": "`pinned_channel` drops TLS and the certificate pin for a loopback host, a test affordance in the production path that an address-book entry naming a loopback address would reach (`core/src/api/grpc.rs`).",
+   "finding": "`pinned_channel` drops TLS and the certificate pin for a loopback host, a test affordance in the production path that an address-book entry naming a loopback address would reach (`core/src/api/grpc.rs`). `pinned_channel` now always uses TLS and the pin; the plaintext nodes tests run against are a list compiled into tests alone.",
    "where": [
     "core/src/api/grpc.rs"
    ],
    "severity": "debt",
-   "state": "open",
-   "open_item": "Refuse plain HTTP to a remote host",
-   "checked": "2026-12-12"
+   "state": "fixed",
+   "open_item": "",
+   "checked": "2026-12-22"
   },
   {
    "id": "ALH-TD2",

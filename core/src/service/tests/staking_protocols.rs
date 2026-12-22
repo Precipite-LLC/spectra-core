@@ -83,7 +83,8 @@ fn solana(node: &Node, method: &str, params: &Value) -> Value {
     match method {
         "getGenesisHash" => json!(Chain::Solana.solana_genesis_hash().unwrap()),
         "getLatestBlockhash" => {
-            json!({"value": {"blockhash": b58(0x33), "lastValidBlockHeight": 1000}})
+            json!({"context": {"slot": 1},
+                "value": {"blockhash": b58(0x33), "lastValidBlockHeight": 1000}})
         }
         "isBlockhashValid" => json!({"value": true}),
         "getEpochInfo" => json!({"epoch": 10}),
@@ -859,7 +860,11 @@ fn solana_staking_matches_official_sdk_messages_signatures_and_derived_account()
             } else {
                 0
             },
-            vector["blockhash"].as_str().unwrap(),
+            &crate::api::solana_json_rpc::SolanaBlockhash {
+                hash: vector["blockhash"].as_str().unwrap().into(),
+                last_valid_block_height: 150,
+                slot: 1,
+            },
             (action == StakingAction::Stake).then_some(seed),
             action,
         )

@@ -130,11 +130,25 @@ pub(super) fn review(
         inputs: transaction
             .inputs
             .iter()
-            .map(|input| super::MultisigInput {
-                outpoint: format!("{}#{}", input.tx_hash, input.tx_index),
-                address: own.clone(),
-                value: input.lovelace.to_string(),
-                signatures: counted as u32,
+            .flat_map(|input| {
+                // The ADA, then each native asset the output holds.
+                let row = super::MultisigInput {
+                    outpoint: format!("{}#{}", input.tx_hash, input.tx_index),
+                    address: own.clone(),
+                    value: input.lovelace.to_string(),
+                    signatures: counted as u32,
+                    ..Default::default()
+                };
+                let assets: Vec<_> = input
+                    .assets
+                    .iter()
+                    .map(|amount| super::MultisigInput {
+                        value: amount.quantity.to_string(),
+                        asset: Some(amount.asset.clone()),
+                        ..row.clone()
+                    })
+                    .collect();
+                std::iter::once(row).chain(assets)
             })
             .collect(),
         outputs: transaction
@@ -152,6 +166,7 @@ pub(super) fn review(
                     asset: None,
                     // The transaction's message, shown on its payment.
                     memo: (!is_change).then(|| transaction.memo()).flatten(),
+                    ..Default::default()
                 })
                 .chain(output.assets.iter().map(move |amount| MultisigOutput {
                     address: output.address.clone(),
@@ -160,6 +175,7 @@ pub(super) fn review(
                     data: None,
                     asset: Some(amount.asset.clone()),
                     memo: None,
+                    ..Default::default()
                 }))
             })
             .collect(),

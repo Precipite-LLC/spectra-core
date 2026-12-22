@@ -383,7 +383,8 @@ mod tests {
                             .collect::<Vec<_>>()})
                     }
                     "getLatestBlockhash" => {
-                        json!({"value": {"blockhash": address(0x77), "lastValidBlockHeight": 1000}})
+                        json!({"context": {"slot": 1},
+                            "value": {"blockhash": address(0x77), "lastValidBlockHeight": 1000}})
                     }
                     // One signature.
                     "getFeeForMessage" => json!({"value": 5_000}),

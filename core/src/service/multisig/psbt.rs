@@ -115,6 +115,7 @@ fn session_review(policy: &MultisigPolicy, review: psbt::Review, data: String) -
                 address: input.address.clone(),
                 value: input.value.to_string(),
                 signatures: input.signed_by.len() as u32,
+                ..Default::default()
             })
             .collect(),
         outputs: review
@@ -127,6 +128,7 @@ fn session_review(policy: &MultisigPolicy, review: psbt::Review, data: String) -
                 data: None,
                 asset: None,
                 memo: None,
+                ..Default::default()
             })
             .collect(),
         fee: review.fee.to_string(),

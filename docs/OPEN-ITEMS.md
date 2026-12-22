@@ -12,13 +12,10 @@ marks one the second pass could not settle from the code alone.
 
 ### Fees
 
-- [ ] **Refuse a built fee above the reviewed one where the quote is no
-  bound.** Cosmos SDK, Filecoin, Starknet and Aptos token quotes can be below
-  what the build pays (`core/src/service/send_stage/`): a whole-balance
-  simulation, a random premium, another transfer's simulation. Quote the
-  transfer itself, then call `require_reviewed_fee`
-  (`core/src/service/send_stage/protocols.rs`). Tezos, TON, Solana, rune and
-  Monero builds are not compared with their quotes. The one-call path
+- [ ] **Hold the remaining builds to their reviews.** Tezos, TON, Solana,
+  rune and Monero builds are not compared with their quotes
+  (`require_reviewed_fee` in `core/src/service/send_stage/protocols.rs`).
+  The one-call path
   (`execute_owned_send`, the CLI's `send broadcast`, in
   `core/src/service/send_review.rs`) signs without showing the built fee, and a
   review made without a quote states no network fee at all
@@ -147,21 +144,19 @@ marks one the second pass could not settle from the code alone.
   has sent again. An Algorand node that states a future round and a header
   for it dated now is not caught: a header is not checked against its
   block's certificate.
-- [ ] **Close an expired send on the remaining networks.** Tron, VeChain, ICP
-  and shielded Zcash sends that no status read finds stay Pending after their
-  window (`unlanded_send` in `core/src/service/pending_status.rs`). None has an
-  account counter to read, so a proof rests on a complete history. An XRP
-  Ledger multisig submission and an Aptos MultiKey one keep no history record
-  and are not polled (`core/src/service/multisig/`).
-- [ ] **Prove a Solana blockhash expired by its block height.**
-  `solana_signature_expired` (`core/src/service/send_stage/solana.rs`) takes
-  `isBlockhashValid: false` as expiry, which a node that has not reached the
-  blockhash answers too, so a reservation can be released and a rebroadcast
-  refused early. `solana_unlanded` dates the build by the device's clock: a
-  clock ten minutes slow with a node as far behind closes a send that can still
-  land. Store the `lastValidBlockHeight` a blockhash is read with
-  (`PreparedSolanaTransaction` in `core/src/send/solana.rs`) and compare it
-  with a finalized block height.
+- [ ] **Close an expired shielded Zcash send.** One that no status read
+  finds stays Pending after its window (`unlanded_send` in
+  `core/src/service/pending_status.rs`). A Tron send whose reference block
+  is empty or was orphaned stays Pending too (`tron_unlanded` in
+  `core/src/service/send_stage/tron.rs`). An XRP Ledger multisig submission
+  and an Aptos MultiKey one keep no history record and are not polled
+  (`core/src/service/multisig/`).
+- [ ] **Prove a Solana ledger has no gap.** `solana_unlanded`
+  (`core/src/service/send_stage/solana.rs`) takes a node's
+  `minimumLedgerSlot` as the start of an unbroken history. A node restarted
+  from a later snapshot can hold older slots and miss some after them, and
+  one whose transaction history trails its finalized block by more than 150
+  blocks answers a signed transaction it holds as one it does not.
 - [ ] **Make the signed stage durable before broadcast.** The wallet
   database runs in WAL mode with `synchronous = NORMAL`
   (`core/src/wallet_db/connection.rs`): a power loss just after a broadcast
@@ -181,33 +176,17 @@ marks one the second pass could not settle from the code alone.
   wallet's key, or a Plutus script that checks it among the required
   signers, is signed for with no debit shown, since core cannot tell whose
   funds it holds.
-- [ ] **Show a Tron multisig token transfer's symbol and decimals.** A
-  session paying a TRC-10 or TRC-20 token is checked against the wallet's
-  token list (`core/src/service/multisig/tron.rs`) but its review shows the
-  contract or asset ID and the raw amount: `MultisigOutput` has no field
-  for a symbol or decimals, an FFI field and a row in both apps. A Cardano
-  session's native-asset rows read the same way, and `MultisigInput` names
-  no asset (`core/src/service/multisig/cardano.rs`).
-- [ ] **List a stored multisig session that names no id.** A session whose
-  stored JSON no longer reads is listed by the `id` inside it (`read_stored` in
-  `core/src/service/multisig/mod.rs`); one without is left out. Select the
-  row's own id with its payload (`multisig_sessions_for_wallet` in
-  `core/src/wallet_db/multisig.rs`).
-- [ ] **Decode what a Safe transaction calls.** A session read from another
-  owner shows a call to another contract as its address, native value and
-  call data in hex (`core/src/service/multisig/safe.rs`), so an ERC-20
-  `approve` or `transfer` is "0 to the token contract" and a hex string,
-  with no recipient, amount or warning.
-- [ ] **Hold a Substrate runtime's version to its metadata.** The runtime
-  name and version that go into the metadata hash come from
-  `state_getRuntimeVersion` and are not compared with the metadata's own
-  `System.Version` (`pinned_runtime` in
-  `core/src/api/substrate_json_rpc/mod.rs`): a mismatch is refused by the
-  chain at submission, not by core at build. Balance reads go through the
-  same runtime read, so a runtime upgrade that drops V15 metadata, or an
-  endpoint that does not answer `Metadata_metadata_at_version`, stops them
-  too; the built-in endpoints other than each network's first were not
-  checked for it.
+- [ ] **Decode a Safe batch.** A MultiSend batch or a Permit2 call in a
+  Safe session read from another owner is shown as its contract, coin and
+  data in hex with a warning, not decoded
+  (`core/src/service/multisig/safe.rs`), where the allowance taken as
+  unlimited is written a second time beside
+  `core/src/service/wallet_approvals.rs`.
+- [ ] **Read a Substrate balance without V15 metadata.** Balance reads go
+  through `pinned_runtime` (`core/src/api/substrate_json_rpc/mod.rs`), so a
+  runtime upgrade that drops V15 metadata, or an endpoint that does not
+  answer `Metadata_metadata_at_version`, stops them; the built-in endpoints
+  other than each network's first were not checked for it.
 - [ ] **Key a stored send's review digest.** A transfer's payload is held
   to its view (`validate_transfer` in `core/src/send/stages.rs`), but the
   digest is unkeyed: a row whose view, request and payload are rewritten
@@ -222,17 +201,13 @@ marks one the second pass could not settle from the code alone.
 
 ### Recipients
 
-- [ ] **Read scanned codes as their standards state.** In
-  `core/src/send/scanned_payment.rs`: BIP-21's `req-` parameters are not
-  recognized; any URL's path segment that passes the address rule is taken
-  as the recipient (`https://example.com/pay?amount=5` on NEAR pays
-  `example.com`); `ethereum:…?value=1e18` on VeChainThor reads as 1 VET;
-  `web+stellar:` reads `destination` whatever the operation; a repeated
-  parameter's first value is taken and keys are case-sensitive; SEP-7's
-  `network_passphrase` and a TON code's `exp` are ignored, and an
-  `asset_code` without an issuer reads as XLM; `amount` is read on every
-  network, where [CHAIN-SUPPORT.md](CHAIN-SUPPORT.md) says a code elsewhere
-  is the address alone.
+- [ ] **Finish scanned payment codes.** `ScannedPayment` carries no expiry,
+  so a TON code's `exp` is checked at the scan and not at signing or in the
+  message's `valid_until`. A SEP-7 `signature` is not checked against the
+  origin's `stellar.toml`, and its origin is not shown. BIP-321's `bc`, `tb`
+  and `sp` instructions, and a bare silent payment address, are refused
+  though core can pay them, and a Bitcoin Cash code's CashToken parameters
+  are passed over (`core/src/send/scanned_payment.rs`).
 - [ ] **One address model.** The Bitcoin parser used for validation accepts
   `bcrt` and any witness version, and the build refuses them later
   (`core/src/derivation/bitcoin.rs`, `core/src/derivation/utxo_address.rs`);
@@ -275,8 +250,12 @@ marks one the second pass could not settle from the code alone.
   transaction used an EVM send's nonce needs one endpoint's answer where the
   others fail, at a block 64 below its latest where it refuses the `finalized`
   tag (`nonce_used_by_another` in `core/src/api/evm_json_rpc.rs`), and a send
-  closed so is read again only by a recheck or a history refresh. Run each on
-  two endpoints and close only where both say so.
+  closed so is read again only by a recheck or a history refresh. A proof
+  made of several requests (Tron, the Internet Computer, Solana, Hedera,
+  Cardano) holds only while one server answers them all: an endpoint that
+  balances over several, one of them further behind than the proof's margin,
+  can answer each from another. Run each on two endpoints and close only
+  where both say so.
 - [ ] **Read what decides a send from more than one endpoint.** An ENS
   name's address, a token's decimals, balances, the nonce and a Safe's
   state are the first endpoint's answer (`core/src/api/http.rs`,
@@ -305,13 +284,14 @@ marks one the second pass could not settle from the code alone.
 - [ ] **List approvals beyond ERC-20 `approve`.** The approvals list
   covers ERC-20 `approve` alone, not Permit2 or `setApprovalForAll`
   (`core/src/service/wallet_approvals.rs`).
-- [ ] **Guard a child-pays-for-parent against a lagging Ordinals indexer.**
-  `pending_plain_output` (`core/src/service/send_stage/fee_bump.rs`) takes an
-  unconfirmed output as plain from a list that may not have caught up with it.
-  The height coins are held to is the lower of UniSat's runes and BRC-20
-  heights (`fetch_indexed_height` in `core/src/api/unisat_open_api.rs`): no
-  endpoint found states the inscription index's own, and a stalled index holds
-  every newer coin back.
+- [ ] **Read the inscription index's own height.** The height coins are
+  held to is the lower of UniSat's runes and BRC-20 heights
+  (`fetch_indexed_height` in `core/src/api/unisat_open_api.rs`): no endpoint
+  in its docs states the inscription index's own, and a stalled index holds
+  every newer coin back. A child-pays-for-parent reads the coins its parent
+  spends by the same height, and a witness an endpoint serves altered, as
+  opposed to absent, is not detected: a txid does not commit to it
+  (`pending_plain_output` in `core/src/service/send_stage/fee_bump.rs`).
 
 ### Transport and privacy
 
@@ -320,19 +300,14 @@ marks one the second pass could not settle from the code alone.
   daemons asked on 2026-12-12 offers a certificate core's roots verify
   ([check](../audits/endpoints/notes.md#monero-stagenets-daemons-over-https-2026-12-12)).
   Change a row when a daemon does.
-- [ ] **Refuse plain HTTP to a remote host.** An endpoint a user adds may
-  be `http://` on any host (`core/src/service/endpoint_directory.rs`), a
-  mainnet Monero daemon included, and gRPC goes in the clear to any
-  `http://` host (`core/src/api/grpc.rs`), whose `pinned_channel` also drops
-  TLS and the certificate pin for a loopback host, which a Hedera
-  address-book entry naming one would reach.
-- [ ] **Close the HTTP client's gaps.** In `core/src/api/http.rs`: a
-  blocked client that fails to build falls back to a direct one, where the
-  comment says it fails closed; no redirect policy is set and proxies are
-  not turned off; a response body has no size limit, and an error body is
-  shown to the person as written (`core/src/api/error.rs`). A JSON-RPC
-  response's `id` is not compared with the request's
-  (`core/src/api/json_rpc.rs`).
+- [ ] **Compare a Starknet answer's `id` with its request's.**
+  `core/src/api/starknet_json_rpc.rs` builds its own requests, which the
+  check in `core/src/api/json_rpc.rs` does not cover. A Cosmos SDK
+  simulation's refusal and a Chronik broadcast's are shown as the node's
+  bare words, bounded but not marked as the node's
+  (`core/src/api/cosmos_rest/mod.rs`, `core/src/api/chronik.rs`). A refused
+  custom endpoint's reason is dropped where it is saved
+  (`core/src/store/settings.rs`), so the person reads the general sentence.
 - [ ] **Hold requests to the stored Tor setting before the store opens.**
   A request made before the store is open, or after it fails to open, does
   not go through Tor (`core/src/api/tor.rs`,
@@ -410,11 +385,6 @@ marks one the second pass could not settle from the code alone.
   held coins count in the balance though no plain send spends them; reading
   Bitcoin's from the Ordinals indexer would hang every balance on one
   rate-limited service.
-- [ ] **Leave a CashToken output out of the Bitcoin Cash balance.** A send and
-  the coins page read each output's script from its transaction and pass over
-  one behind a token prefix (`core/src/service/send_stage/utxo.rs`,
-  `core/src/service/wallet_coins.rs`); the balance is the indexer's total, so
-  an indexer that lists such an output counts its satoshis.
 - [ ] **Find a second EVM account.** EVM derives
   `m/44'/60'/{account}'/0/0` alone (`core/data/chains.toml`); an account at
   `m/44'/60'/0'/0/{index}`, as MetaMask numbers them, does not appear and
@@ -596,7 +566,10 @@ cosigners as data, as PSBTs do. What remains:
   Base, Polygon, Arbitrum Sepolia, Plasma, BNB, HyperEVM, Linea, Sei, Cronos,
   opBNB, Sonic, Berachain, X Layer, Monad, Kaia, XDC Network, Robinhood Chain,
   Kava EVM, Stable, Arc, Katana, peaq and 0G currently require a custom
-  Blockscout-compatible address indexer. Add only independently verified
+  Blockscout-compatible address indexer. Manta Pacific's explorer serves
+  history alone: no token list, no NFT inventory, and no log query over more
+  than 100,000 blocks, so token discovery and NFT listing there need a
+  configured indexer and the approvals list fails. Add only independently verified
   keyless sources for the concrete network, including the corresponding test
   networks where coverage is absent. Verify network identity, paginated
   native/token history, discovery and failure reporting; an ordinary RPC does
@@ -773,12 +746,9 @@ keep. None changes what a transaction pays today.
   produced; the history kind mapped from `WalletOperation` in one long
   match at broadcast; password protection known from two sources;
   `paid_addresses` reading all history on every preflight;
-  `scanned_payment.rs` as one long match with a loose default arm, and
   `payment_memo.rs` stating each rule twice; four generations of `rand` in
   the lock file.
-- [ ] **Comments the code does not keep.** `core/src/api/http.rs` ("catalog
-  already HTTPS-only", the blocked client failing closed),
-  `core/src/api/grpc.rs`, `core/src/api/network.rs`,
+- [ ] **Comments the code does not keep.** `core/src/api/network.rs`,
   `core/src/api/esplora.rs` (the fee fallback),
   `core/src/api/tor.rs` (stream isolation),
   `core/src/service/send_stage/protocols.rs`,

@@ -627,7 +627,7 @@ async fn token_2022_payment(
             "getEpochInfo" => json!({"epoch": 700, "slotIndex": 1_000, "slotsInEpoch": 432_000,
                 "absoluteSlot": 1}),
             "getLatestBlockhash" => {
-                json!({"value": {"blockhash": bs58::encode([5u8; 32]).into_string(),
+                json!({"context": {"slot": 1}, "value": {"blockhash": bs58::encode([5u8; 32]).into_string(),
                 "lastValidBlockHeight": 100}})
             }
             "simulateTransaction" => json!({"value": {"err": null, "logs": []}}),

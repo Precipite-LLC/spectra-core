@@ -343,10 +343,21 @@ async fn a_session_returns_every_native_asset_to_the_script() {
     live.lock().unwrap().token = true;
     let (service, _database) = wallets(server.uri()).await;
     let created = create(&service).await;
-    let [input] = created.inputs.as_slice() else {
+    // The output spent has a row for its ADA and one for the token in it.
+    let [ada, held] = created.inputs.as_slice() else {
         panic!("{created:?}");
     };
-    assert_eq!(input.value, INPUT.to_string());
+    assert_eq!((ada.value.clone(), &ada.asset), (INPUT.to_string(), &None));
+    assert_eq!(
+        (ada.amount.as_deref(), ada.symbol.as_deref()),
+        (Some("10"), Some("ADA"))
+    );
+    assert_eq!(held.outpoint, ada.outpoint);
+    assert_eq!(
+        (held.value.as_str(), held.asset.clone()),
+        ("5", Some(format!("{POLICY}.746f6b656e")))
+    );
+    assert_eq!((&held.amount, &held.symbol), (&None, &None));
     let rows: Vec<_> = created
         .outputs
         .iter()
@@ -388,6 +399,36 @@ async fn a_session_returns_every_native_asset_to_the_script() {
     assert!(
         change >= crate::send::cardano::minimum_ada(&script_address(), &[token], &params).unwrap()
     );
+    // Once the wallet tracks the token, both sides read in its unit.
+    service
+        .apply_state_command(crate::store::state::StateCommand::AddCustomToken {
+            standard: Some(crate::registry::TokenStandard::CardanoNativeToken),
+            chain_id: Chain::Cardano,
+            symbol: "TEST".into(),
+            name: "Test".into(),
+            contract: format!("{POLICY}.746f6b656e"),
+            coingecko_id: String::new(),
+            coinpaprika_id: String::new(),
+            decimals: Some(1),
+        })
+        .await
+        .unwrap();
+    let created = service.multisig_session(created.id).await.unwrap();
+    for (amount, symbol, decimals) in [
+        {
+            let held = &created.inputs[1];
+            (&held.amount, &held.symbol, held.decimals)
+        },
+        {
+            let returned = &created.outputs[2];
+            (&returned.amount, &returned.symbol, returned.decimals)
+        },
+    ] {
+        assert_eq!(
+            (amount.as_deref(), symbol.as_deref(), decimals),
+            (Some("0.5"), Some("TEST"), Some(1))
+        );
+    }
     sign(&service, &created, "cosigner0").await.unwrap();
     assert!(
         sign(&service, &created, "cosigner2")

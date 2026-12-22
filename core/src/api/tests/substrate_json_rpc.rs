@@ -52,6 +52,39 @@ pub(crate) fn metadata_result(chain: Chain) -> Value {
     ))
 }
 
+/// [`metadata_result`] of the same runtime naming itself `name` at version
+/// `spec` in its `System::Version`, `sp_version::RuntimeVersion`'s SCALE
+/// layout, as after a runtime upgrade.
+pub(crate) fn metadata_result_naming(chain: Chain, name: &str, spec: u32) -> Value {
+    type Version = (String, String, u32, u32, u32, Vec<([u8; 8], u32)>, u32, u8);
+    if (name, spec)
+        == (
+            runtime_version_fixture(chain).0,
+            runtime_version_fixture(chain).1,
+        )
+    {
+        return metadata_result(chain);
+    }
+    let mut prefixed =
+        frame_metadata::RuntimeMetadataPrefixed::decode(&mut &fixture(chain)[..]).unwrap();
+    let frame_metadata::RuntimeMetadata::V15(metadata) = &mut prefixed.1 else {
+        panic!("fixture is not V15");
+    };
+    let constant = metadata
+        .pallets
+        .iter_mut()
+        .find(|pallet| pallet.name == "System")
+        .and_then(|system| system.constants.iter_mut().find(|c| c.name == "Version"))
+        .unwrap();
+    let mut version = Version::decode(&mut constant.value.as_slice()).unwrap();
+    (version.0, version.3) = (name.into(), spec);
+    constant.value = version.encode();
+    json!(format!(
+        "0x{}",
+        hex::encode(Some(prefixed.encode()).encode())
+    ))
+}
+
 /// Whether a `state_call` asks for V15 metadata, as `metadata_at` does.
 pub(crate) fn asks_for_metadata(body: &Value) -> bool {
     body["method"] == "state_call"
@@ -102,6 +135,8 @@ struct State {
     best: u64,
     /// The finalized head's number, its hash `0x11` × 32.
     finalized: u64,
+    /// `state_getRuntimeVersion`'s answer.
+    version: Value,
 }
 
 /// The finalized head's hash in `node`.
@@ -115,6 +150,7 @@ async fn node(chain: Chain) -> (SubstrateClient, Arc<Mutex<State>>, MockServer) 
         free: 100_000_000_000,
         best: 100,
         finalized: 100,
+        version: runtime_version_result(chain),
     }));
     let server = MockServer::start().await;
     let copy = state.clone();
@@ -135,7 +171,7 @@ async fn node(chain: Chain) -> (SubstrateClient, Arc<Mutex<State>>, MockServer) 
                     json!({"number": format!("{number:#x}")})
                 }
                 "state_call" if asks_for_metadata(&body) => metadata_result(chain),
-                "state_getRuntimeVersion" => runtime_version_result(chain),
+                "state_getRuntimeVersion" => live.version.clone(),
                 "system_accountNextIndex" => json!(live.nonce),
                 "payment_queryInfo" => json!({"partialFee":live.fee.to_string()}),
                 "state_getStorage" => {
@@ -173,6 +209,51 @@ fn live_metadata_contracts_select_asset_hub_calls_and_deposits() {
                 .extensions
                 .contains(&PolkadotExtension::MetadataHash)
         );
+    }
+}
+
+/// Each runtime's metadata names the runtime it was read from in
+/// `System::Version`, and a node stating another name, spec version or
+/// transaction version than the metadata it serves is refused before
+/// anything is built or its hash computed.
+#[tokio::test]
+async fn a_runtime_version_its_metadata_does_not_name_is_refused() {
+    for chain in Chain::all().filter(|chain| chain.is_substrate()) {
+        let (name, spec, transaction) = runtime_version_fixture(chain);
+        assert_eq!(
+            metadata::Metadata::decode(fixture(chain))
+                .unwrap()
+                .runtime_version()
+                .unwrap(),
+            (name.to_string(), spec, transaction),
+            "{chain:?}"
+        );
+    }
+    let (client, live, _server) = node(Chain::Polkadot).await;
+    let sender = crate::derivation::primitives::encode_ss58(&[7; 32], 0);
+    for (field, value) in [
+        ("specName", json!("statemine")),
+        ("specVersion", json!(2_007_002)),
+        ("transactionVersion", json!(16)),
+    ] {
+        let stated = runtime_version_result(Chain::Polkadot);
+        live.lock().unwrap().version = stated.clone();
+        live.lock().unwrap().version[field] = value;
+        let error = crate::send::polkadot::prepare_transfer(
+            &client,
+            Chain::Polkadot,
+            &sender,
+            &sender,
+            10_000_000_000,
+        )
+        .await
+        .unwrap_err()
+        .to_string();
+        assert!(
+            error.contains("Substrate runtime version does not match its metadata"),
+            "{field}: {error}"
+        );
+        live.lock().unwrap().version = stated;
     }
 }
 

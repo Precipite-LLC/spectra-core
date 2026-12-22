@@ -138,7 +138,7 @@ class Node(Handler):
             program = params[1]['programId']
             return {'value': [row for row in state['token_accounts'] if row['program'] == program]}
         if method == 'getLatestBlockhash':
-            return {'value': {'blockhash': b58encode(bytes([5] * 32)), 'lastValidBlockHeight': 100}}
+            return {'context': {'slot': 1}, 'value': {'blockhash': b58encode(bytes([5] * 32)), 'lastValidBlockHeight': 100}}
         if method == 'getFeeForMessage':
             return {'value': 5000}
         if method == 'getBalance':
@@ -148,6 +148,8 @@ class Node(Handler):
             return 890880
         if method == 'isBlockhashValid':
             return {'value': True}
+        if method == 'getEpochInfo':
+            return {'absoluteSlot': 1, 'blockHeight': 1}
         if method == 'sendTransaction':
             self.state['submitted'].append(params[0])
             return b58encode(base64.b64decode(params[0])[1:65])

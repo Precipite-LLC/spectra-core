@@ -186,6 +186,7 @@ pub(super) fn review(
             data: None,
             asset,
             memo: None,
+            ..Default::default()
         }],
         fee: session.fee_sun.to_string(),
         sequence: None,
@@ -198,9 +199,9 @@ pub(super) fn review(
 
 /// Refuse a token `payment` pays unless the wallet's token list, the
 /// catalog's or the user's, names it on `chain` under the protocol it is
-/// paid by. A review names a token by its contract or asset ID alone, so a
-/// contract the list lacks would read as a token transfer whatever it does
-/// with the call.
+/// paid by. The list alone gives a review the token's symbol and decimals, and a
+/// contract it lacks would read as a token transfer whatever it does with
+/// the call.
 fn tracked(
     state: &crate::store::state::ResidentState,
     chain: Chain,

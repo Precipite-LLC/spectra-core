@@ -139,7 +139,7 @@ async fn serve(fixture: &Value, node: Node) -> (MockServer, Arc<Mutex<Vec<Value>
                 }
                 "getEpochInfo" => json!({"epoch": node.epoch.0, "slotIndex": node.epoch.1,
                                           "slotsInEpoch": node.epoch.2, "absoluteSlot": 1}),
-                "getLatestBlockhash" => json!({"value": {"blockhash": bs58::encode([5u8; 32]).into_string(),
+                "getLatestBlockhash" => json!({"context": {"slot": 1}, "value": {"blockhash": bs58::encode([5u8; 32]).into_string(),
                                                          "lastValidBlockHeight": 100}}),
                 "simulateTransaction" => json!({"value": {"err": node.simulation_error, "logs": []}}),
                 "getMinimumBalanceForRentExemption" => json!(rent(params[0].as_u64().unwrap())),

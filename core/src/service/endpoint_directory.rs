@@ -87,6 +87,7 @@ impl CustomEndpoint {
                 "This URL is already in the built-in directory",
             ));
         }
+        require_private_transport(&endpoint)?;
         Ok(Self {
             chain_id: chain,
             api,
@@ -109,6 +110,24 @@ impl CustomEndpoint {
             capabilities: self.capabilities.clone(),
         })
     }
+}
+
+/// Refuse plain HTTP to a remote host in an endpoint a user names. The
+/// catalog's own rows are not asked: a plain-HTTP one is there because its
+/// network has no other (Monero Stagenet's daemons).
+fn require_private_transport(endpoint: &str) -> Result<(), SpectraBridgeError> {
+    let in_the_clear = reqwest::Url::parse(endpoint).is_ok_and(|url| {
+        url.scheme() == "http"
+            && !url
+                .host_str()
+                .is_some_and(crate::api::http::allows_plain_http)
+    });
+    if in_the_clear {
+        return Err(SpectraBridgeError::invalid(
+            crate::api::http::PLAIN_HTTP_MESSAGE,
+        ));
+    }
+    Ok(())
 }
 
 #[uniffi::export(async_runtime = "tokio")]
@@ -200,7 +219,8 @@ impl WalletService {
     }
 
     /// Read and send on `chain` through `urls`, for this service's life. A
-    /// URL configured for one of the network's APIs is used as configured;
+    /// URL configured for one of the network's APIs is used as configured, a
+    /// built-in plain-HTTP one included;
     /// any other speaks the network's first API, declared for everything
     /// Spectra's adapter for it does there. Those of the network's own APIs
     /// replace every configured one of them.
@@ -216,18 +236,23 @@ impl WalletService {
         let named: Vec<EndpointRecord> = urls
             .into_iter()
             .map(|url| {
-                configured
+                if let Some(record) = configured
                     .iter()
                     .find(|record| same_url(&record.endpoint, &url))
-                    .cloned()
-                    .unwrap_or_else(|| EndpointRecord {
-                        id: format!("named:{url}"),
-                        api,
-                        chain_id: chain,
-                        capabilities: crate::api::endpoint::endpoint_capability_options(chain, api),
-                        endpoint: url,
-                    })
+                {
+                    return Ok(record.clone());
+                }
+                require_private_transport(&url)?;
+                Ok(EndpointRecord {
+                    id: format!("named:{url}"),
+                    api,
+                    chain_id: chain,
+                    capabilities: crate::api::endpoint::endpoint_capability_options(chain, api),
+                    endpoint: url,
+                })
             })
+            .collect::<Result<Vec<_>, SpectraBridgeError>>()?
+            .into_iter()
             .filter(|record| chain.endpoint_apis().contains(&record.api))
             .collect();
         if !named.is_empty() {
@@ -558,6 +583,9 @@ mod tests {
                             EndpointCapability::TokenHistory,
                         ],
                         EndpointApi::TrongridV1 => vec![EndpointCapability::TokenDiscovery],
+                        EndpointApi::MoneroDaemonRpc => {
+                            vec![EndpointCapability::Fee, EndpointCapability::Broadcast]
+                        }
                         _ => vec![EndpointCapability::Balance, EndpointCapability::Broadcast],
                     },
                     chain_id: chain,
@@ -946,6 +974,60 @@ mod tests {
             &["https://other.example/api", "https://node.example/api"]
         );
     }
+
+    /// Plain HTTP is taken for this device, a private network's address and
+    /// an onion host, and refused for any other host wherever a user names
+    /// an endpoint; the catalog's own plain-HTTP rows still serve.
+    #[tokio::test]
+    async fn plain_http_to_a_remote_host_is_refused() {
+        let chain = crate::registry::Chain::MoneroStagenet;
+        let api = EndpointApi::MoneroDaemonRpc;
+        let service = WalletService::new_catalog().unwrap();
+        for url in [
+            "http://node.example:38081",
+            "HTTP://8.8.8.8:38081",
+            "http://node.local:38081",
+        ] {
+            assert_eq!(
+                add(&service, chain, api, url).await.events,
+                vec![StateEvent::AppSettingRejected],
+                "{url}"
+            );
+            let refused = service
+                .use_only_endpoints(chain, vec![url.into()])
+                .await
+                .unwrap_err();
+            assert_eq!(refused.to_string(), crate::api::http::PLAIN_HTTP_MESSAGE);
+        }
+        for url in [
+            "http://127.0.0.1:38081",
+            "http://[::1]:38081",
+            "http://192.168.1.20:38081",
+            "http://expyuzz4wqqyqhjn.onion:38081",
+            "https://node.example:38081",
+        ] {
+            assert_eq!(
+                add(&service, chain, api, url).await.events,
+                vec![StateEvent::AppSettingChanged],
+                "{url}"
+            );
+        }
+        let built_in: Vec<String> = crate::catalog::endpoints::catalog()
+            .records
+            .iter()
+            .filter(|record| record.chain_id == chain && record.endpoint.starts_with("http://"))
+            .map(|record| record.endpoint.clone())
+            .collect();
+        assert!(!built_in.is_empty());
+        let configured = service.configured_urls(chain).await;
+        assert!(built_in.iter().all(|url| configured.contains(url)));
+        service
+            .use_only_endpoints(chain, built_in.clone())
+            .await
+            .unwrap();
+        assert_eq!(service.configured_urls(chain).await, built_in);
+    }
+
     #[tokio::test]
     async fn same_api_endpoints_keep_independent_capabilities_and_requests() {
         let service = WalletService::new_catalog().unwrap();

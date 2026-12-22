@@ -1730,6 +1730,8 @@ mod transfer_binding_tests {
             PreparedPayload::Solana(crate::send::solana::PreparedSolanaTransaction {
                 payer,
                 blockhash,
+                last_valid_block_height: 150,
+                blockhash_slot: 1,
                 message,
                 account_seed: None,
                 network_fee: None,

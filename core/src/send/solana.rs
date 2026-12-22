@@ -6,7 +6,7 @@ use crate::send::error::SendError;
 
 use crate::send::keys::Ed25519Seed;
 
-use crate::api::solana_json_rpc::{SolanaClient, TOKEN_PROGRAMS};
+use crate::api::solana_json_rpc::{SolanaBlockhash, SolanaClient, TOKEN_PROGRAMS};
 use crate::derivation::solana::decode_b58_32;
 
 // ── Transaction builder
@@ -151,6 +151,8 @@ fn compile_and_sign(
     PreparedSolanaTransaction {
         payer: *payer,
         blockhash: blockhash.into(),
+        last_valid_block_height: 0,
+        blockhash_slot: 0,
         message: compile_message(payer, account_metas, instructions, blockhash)?,
         account_seed: None,
         network_fee: None,
@@ -165,7 +167,7 @@ pub(crate) fn prepare_staking_data(
     target: &str,
     amount: u64,
     rent: u64,
-    blockhash: &str,
+    blockhash: &SolanaBlockhash,
     seed: Option<&str>,
     action: crate::staking::StakingAction,
 ) -> Result<PreparedSolanaTransaction, SendError> {
@@ -238,8 +240,10 @@ pub(crate) fn prepare_staking_data(
     };
     Ok(PreparedSolanaTransaction {
         payer,
-        blockhash: blockhash.into(),
-        message: compile_message(&payer, &metas, &instructions, blockhash)?,
+        blockhash: blockhash.hash.clone(),
+        last_valid_block_height: blockhash.last_valid_block_height,
+        blockhash_slot: blockhash.slot,
+        message: compile_message(&payer, &metas, &instructions, &blockhash.hash)?,
         account_seed: seed.map(str::to_string),
         network_fee: None,
         stake_rent: Some(rent),
@@ -268,6 +272,12 @@ pub(crate) fn stake_account_address(owner: &str, seed: &str) -> Result<String, S
 pub(crate) struct PreparedSolanaTransaction {
     pub payer: [u8; 32],
     pub blockhash: String,
+    /// The last block height the network takes the blockhash at, as
+    /// `getLatestBlockhash` gave it.
+    pub last_valid_block_height: u64,
+    /// The slot the blockhash was read at: no earlier block can hold this
+    /// transaction.
+    pub blockhash_slot: u64,
     pub message: Vec<u8>,
     pub account_seed: Option<String>,
     pub network_fee: Option<u64>,
@@ -276,6 +286,15 @@ pub(crate) struct PreparedSolanaTransaction {
     pub token: Option<super::solana_token::PreparedSolanaTokenTransfer>,
 }
 impl PreparedSolanaTransaction {
+    /// The blockhash the message names, as it was read.
+    pub fn recent_blockhash(&self) -> SolanaBlockhash {
+        SolanaBlockhash {
+            hash: self.blockhash.clone(),
+            last_valid_block_height: self.last_valid_block_height,
+            slot: self.blockhash_slot,
+        }
+    }
+
     pub fn sign(&self, key: &Ed25519Seed) -> Result<Vec<u8>, SendError> {
         key.require_public_key(&self.payer)?;
         let mut tx = vec![1];
@@ -308,7 +327,7 @@ pub(crate) async fn prepare_transfer(
     }
     let blockhash = client.fetch_recent_blockhash().await?;
     let message = match &token {
-        Some(token) => token.message(&payer, &recipient, &blockhash)?,
+        Some(token) => token.message(&payer, &recipient, &blockhash.hash)?,
         None => {
             let mut data = 2u32.to_le_bytes().to_vec();
             data.extend(amount.to_le_bytes());
@@ -316,7 +335,7 @@ pub(crate) async fn prepare_transfer(
                 &payer,
                 &[(payer, true), (recipient, true), ([0; 32], false)],
                 &[(2, vec![0, 1], data)],
-                &blockhash,
+                &blockhash.hash,
             )?
         }
     };
@@ -330,7 +349,9 @@ pub(crate) async fn prepare_transfer(
     }
     Ok(PreparedSolanaTransaction {
         payer,
-        blockhash,
+        blockhash: blockhash.hash,
+        last_valid_block_height: blockhash.last_valid_block_height,
+        blockhash_slot: blockhash.slot,
         message,
         account_seed: None,
         network_fee: None,
@@ -685,14 +706,16 @@ impl PreparedSolanaAccountClosure {
     pub(crate) fn prepare(
         owner: &str,
         accounts: Vec<(String, String)>,
-        blockhash: &str,
+        blockhash: &SolanaBlockhash,
         network_fee: u64,
     ) -> Result<Self, SendError> {
-        let message = close_accounts_message(owner, &accounts, blockhash)?;
+        let message = close_accounts_message(owner, &accounts, &blockhash.hash)?;
         Ok(Self {
             transaction: PreparedSolanaTransaction {
                 payer: decode_b58_32(owner)?,
-                blockhash: blockhash.into(),
+                blockhash: blockhash.hash.clone(),
+                last_valid_block_height: blockhash.last_valid_block_height,
+                blockhash_slot: blockhash.slot,
                 message,
                 account_seed: None,
                 network_fee: Some(network_fee),
@@ -808,13 +831,16 @@ mod token_transfer_data_tests {
             .map(|row| (text(&row["account"]), text(&row["program"])))
             .collect();
         let owner = text(&fixture["owner"]);
-        let prepared = PreparedSolanaAccountClosure::prepare(
-            &owner,
-            accounts.clone(),
-            &text(&fixture["blockhash"]),
-            5000,
-        )
-        .unwrap();
+        let blockhash = SolanaBlockhash {
+            hash: text(&fixture["blockhash"]),
+            last_valid_block_height: 150,
+            slot: 7,
+        };
+        let prepared =
+            PreparedSolanaAccountClosure::prepare(&owner, accounts.clone(), &blockhash, 5000)
+                .unwrap();
+        assert_eq!(prepared.transaction.last_valid_block_height, 150);
+        assert_eq!(prepared.transaction.blockhash_slot, 7);
         assert_eq!(
             hex::encode(&prepared.transaction.message),
             text(&fixture["message"])
@@ -826,7 +852,6 @@ mod token_transfer_data_tests {
             text(&fixture["signed"])
         );
         // Not a token program, the owner itself, or one account twice.
-        let blockhash = text(&fixture["blockhash"]);
         let system = "11111111111111111111111111111111".to_string();
         assert!(
             PreparedSolanaAccountClosure::prepare(

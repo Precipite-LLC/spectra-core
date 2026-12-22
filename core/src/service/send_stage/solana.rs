@@ -5,11 +5,13 @@ use super::*;
 use crate::send::payload::SignedPayload;
 use base64::{Engine, engine::general_purpose::STANDARD};
 
-/// How far apart, in seconds, a transaction's build and each time compared
-/// with it must be before the comparison is relied on: the build is dated by
-/// this device's clock, the blocks by the cluster's. A blockhash is taken
-/// for 150 blocks, about a minute, so waiting this long delays little.
-const UNLANDED_MARGIN_SECS: f64 = 600.0;
+/// How many blocks past a transaction's last valid height a node's finalized
+/// block must be before the node's not finding its signature shows it never
+/// landed. The rule needs one. Agave answers a signature above the root its
+/// transaction history is complete to as one it does not have, and that root
+/// trails the finalized block: by then the last block that could hold the
+/// transaction is this far below it, about a minute.
+const UNLANDED_MARGIN_BLOCKS: u64 = 150;
 
 impl WalletService {
     /// Recheck a prepared Solana transaction against the chain.
@@ -230,16 +232,13 @@ impl WalletService {
 
     /// Whether a signed transaction that a status read did not find landed.
     /// Every one core builds names a recent blockhash, never a durable
-    /// nonce, and a bank takes it only while that blockhash is among its
-    /// last 150. From [`UNLANDED_MARGIN_SECS`] after its build, one verified
-    /// node proves it never landed when its finalized bank refuses the
-    /// blockhash, that bank's block is dated that long after the build, and
-    /// the finalized history it holds, from a block dated that long before
-    /// the build through that bank's, has no such signature. The bank's date
-    /// is needed because a bank short of the blockhash refuses it as well;
-    /// the first block's, because a node that has dropped the blocks of that
-    /// time finds nothing in them. The history holding the signature gives
-    /// its outcome. Open until then, and while no node has all of it.
+    /// nonce, so one verified node proves it never landed when its finalized
+    /// block is [`UNLANDED_MARGIN_BLOCKS`] [past the blockhash](past_last_valid)
+    /// and the history its own ledger holds, from the slot the blockhash was
+    /// read at through that block, has no such signature. The ledger's start is read after the
+    /// signature: it only moves up, so what it covers then it covered at the
+    /// lookup. The history holding the signature gives its outcome. Open
+    /// until then, and while no node has all of it.
     pub(in crate::service) async fn solana_unlanded(
         &self,
         chain: Chain,
@@ -258,48 +257,40 @@ impl WalletService {
         else {
             return Ok(UnlandedSend::Open);
         };
-        let built = stored.view.created_at;
-        if crate::store::now_unix() < built + UNLANDED_MARGIN_SECS {
-            return Ok(UnlandedSend::Open);
-        }
         let endpoints = self
             .endpoints_for(chain, &[EndpointCapability::Verification])
             .await?;
         Ok(crate::api::http::race(&endpoints, |endpoint| async move {
             let node = SolanaClient::new(Arc::new(vec![endpoint]));
-            let Some(finalized) = node
-                .blockhash_invalid_at_finalized(&transaction.blockhash)
-                .await?
-            else {
+            let finalized = node.fetch_finalized_block().await?;
+            if finalized.height
+                <= transaction
+                    .last_valid_block_height
+                    .saturating_add(UNLANDED_MARGIN_BLOCKS)
+            {
                 return Err(ApiError::rejected(
-                    "Solana node still takes the transaction's blockhash",
-                ));
-            };
-            if (node.fetch_block_time(finalized).await? as f64) < built + UNLANDED_MARGIN_SECS {
-                return Err(ApiError::rejected(
-                    "Solana node's finalized block is not past the transaction's window",
+                    "Solana node's finalized block is not past the transaction's last valid height",
                 ));
             }
-            let first = node.fetch_first_available_block().await?;
-            if node.fetch_block_time(first).await? as f64 > built - UNLANDED_MARGIN_SECS {
+            match node
+                .fetch_finalized_status_through(signature, finalized.slot)
+                .await?
+            {
+                TransactionStatus::Pending => {}
+                status => return Ok(UnlandedSend::Landed(status)),
+            }
+            if node.fetch_minimum_ledger_slot().await? > transaction.blockhash_slot {
                 return Err(ApiError::rejected(
                     "Solana node no longer holds the transaction's window",
                 ));
             }
-            Ok(
-                match node
-                    .fetch_finalized_status_through(signature, finalized)
-                    .await?
-                {
-                    TransactionStatus::Pending => UnlandedSend::Expired,
-                    status => UnlandedSend::Landed(status),
-                },
-            )
+            Ok(UnlandedSend::Expired)
         })
         .await?)
     }
 
-    /// Whether a signed Solana transaction can no longer land.
+    /// Whether a signed Solana transaction can no longer land: some verified
+    /// node's finalized block is past its blockhash.
     pub(super) async fn solana_signature_expired(
         &self,
         chain: Chain,
@@ -308,13 +299,26 @@ impl WalletService {
         let Some(transaction) = solana_transaction(&stored.prepared) else {
             return Ok(false);
         };
-        Ok(!SolanaClient::new(
+        let finalized = SolanaClient::new(
             self.endpoints_for(chain, &[EndpointCapability::Verification])
                 .await?,
         )
-        .blockhash_is_valid(&transaction.blockhash)
-        .await?)
+        .fetch_finalized_block()
+        .await?;
+        Ok(past_last_valid(transaction, finalized))
     }
+}
+
+/// Whether no block after `finalized` can take `transaction`. Agave gives a
+/// blockhash of height H the last valid height H + 150, and a block takes it
+/// while its parent is at most 150 blocks above H, so the last block that can
+/// is one above the last valid height. A finalized block at that height is
+/// itself the last chance, and is part of the history read through it.
+fn past_last_valid(
+    transaction: &crate::send::solana::PreparedSolanaTransaction,
+    finalized: crate::api::solana_json_rpc::SolanaFinalizedBlock,
+) -> bool {
+    finalized.height > transaction.last_valid_block_height
 }
 
 #[cfg(test)]

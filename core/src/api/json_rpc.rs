@@ -39,13 +39,24 @@ pub(crate) async fn call(
             let response: Value = client
                 .post_json(&url, &*body, RetryProfile::ChainRead)
                 .await?;
-            decode(api, response)
+            decode(api, body.get("id"), response)
         }
     })
     .await
 }
 
-fn decode(api: EndpointApi, response: Value) -> Result<Value, ApiError> {
+/// The result in `response`, which must carry the id the request asked under
+/// (`None` for the XRP Ledger's dialect, which has none). An error object
+/// may carry null instead, where the node could not read the request's.
+fn decode(api: EndpointApi, asked: Option<&Value>, response: Value) -> Result<Value, ApiError> {
+    let answered = response.get("id").unwrap_or(&Value::Null);
+    let refused = response.get("error").is_some_and(|error| !error.is_null());
+    if asked.is_some_and(|asked| answered != asked) && !(refused && answered.is_null()) {
+        return Err(ApiError::Decode(format!(
+            "{}: the answer is to another request",
+            api.as_str()
+        )));
+    }
     if let Some(error) = response.get("error").filter(|error| !error.is_null()) {
         return Err(ApiError::Rejected(format!(
             "{} rpc error: {error}",
@@ -125,7 +136,11 @@ mod tests {
                 .and(body_json(&request))
                 .respond_with(
                     ResponseTemplate::new(200)
-                        .set_body_json(json!({"result":{"value":42},"error":null})),
+                        .set_body_json(
+                            json!({"id":request["id"],"result":{"value":42},"error":null}),
+                        )
+                        // Both are asked at once: the failing one is heard first.
+                        .set_delay(std::time::Duration::from_millis(200)),
                 )
                 .expect(1)
                 .mount(&good)
@@ -147,15 +162,40 @@ mod tests {
 
     #[test]
     fn malformed_and_xrpl_error_responses_are_not_successes() {
-        assert!(decode(EndpointApi::EvmJsonRpc, json!({})).is_err());
+        assert!(decode(EndpointApi::EvmJsonRpc, None, json!({})).is_err());
         assert!(
             decode(
                 EndpointApi::XrplJsonRpc,
+                None,
                 json!({"result":{"status":"error","error_message":"refused"}})
             )
             .unwrap_err()
             .to_string()
             .contains("refused")
         );
+    }
+
+    /// An answer under another id is another call's, whatever it says.
+    #[test]
+    fn an_answer_to_another_request_is_refused() {
+        let api = EndpointApi::EvmJsonRpc;
+        let asked = json!(1);
+        let read = |response| decode(api, Some(&asked), response);
+        assert_eq!(read(json!({"id":1,"result":"0x1"})).unwrap(), json!("0x1"));
+        for other in [
+            json!({"id":2,"result":"0x1"}),
+            json!({"id":"1","result":"0x1"}),
+            json!({"id":null,"result":"0x1"}),
+            json!({"result":"0x1"}),
+            json!({"id":2,"error":{"code":-1}}),
+        ] {
+            assert!(matches!(read(other), Err(ApiError::Decode(_))));
+        }
+        for refused in [
+            json!({"id":1,"error":{"code":-1}}),
+            json!({"id":null,"error":{"code":-1}}),
+        ] {
+            assert!(matches!(read(refused), Err(ApiError::Rejected(_))));
+        }
     }
 }

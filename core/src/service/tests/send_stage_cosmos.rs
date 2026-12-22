@@ -29,6 +29,9 @@ struct Chain_ {
     /// which the transfer creates.
     gas_per_byte: AtomicU64,
     new_account_gas: AtomicU64,
+    /// Gas a simulation adds for a transfer that leaves the sender a
+    /// balance to write, which one of all it holds deletes.
+    balance_write_gas: AtomicU64,
 }
 
 impl Chain_ {
@@ -44,6 +47,7 @@ impl Chain_ {
             gas_used: AtomicU64::new(70_000),
             gas_per_byte: AtomicU64::new(0),
             new_account_gas: AtomicU64::new(0),
+            balance_write_gas: AtomicU64::new(0),
         })
     }
 }
@@ -78,12 +82,19 @@ async fn mock(state: Arc<Chain_>) -> wiremock::MockServer {
                     crate::send::cosmos::proto::MsgSend::decode(tx_body.messages[0].value.as_slice())
                         .unwrap();
                 let created = send.to_address != SENDER && send.to_address != RECIPIENT;
+                let emptied =
+                    send.amount[0].amount == state.spendable.load(Ordering::SeqCst).to_string();
                 let used = state.gas_used.load(Ordering::SeqCst)
                     + raw.len() as u64 * state.gas_per_byte.load(Ordering::SeqCst)
                     + if created {
                         state.new_account_gas.load(Ordering::SeqCst)
                     } else {
                         0
+                    }
+                    + if emptied {
+                        0
+                    } else {
+                        state.balance_write_gas.load(Ordering::SeqCst)
                     };
                 json!({"gas_info": {"gas_wanted": "0", "gas_used": used.to_string()}})
             }
@@ -249,7 +260,7 @@ async fn a_quote_simulates_within_the_sends_timeout() {
     let wallet = Wallet::import(Chain::CosmosHub, &server.uri(), Secret::Phrase(PHRASE)).await;
     let preview = wallet
         .service
-        .preview_cosmos_send(Chain::CosmosHub, SENDER, Some(RECIPIENT), None)
+        .preview_cosmos_send(Chain::CosmosHub, SENDER, Some((RECIPIENT, 1_500_000)), None)
         .await
         .unwrap();
     assert_eq!(preview.estimated_network_fee, "0.001176");
@@ -270,7 +281,7 @@ async fn the_quoted_maximum_builds() {
     let wallet = Wallet::import(Chain::CosmosHub, &server.uri(), Secret::Phrase(PHRASE)).await;
     let named = wallet
         .service
-        .preview_cosmos_send(Chain::CosmosHub, SENDER, Some(RECIPIENT), None)
+        .preview_cosmos_send(Chain::CosmosHub, SENDER, Some((RECIPIENT, 1_500_000)), None)
         .await
         .unwrap();
     let unnamed = wallet
@@ -389,7 +400,7 @@ async fn the_composers_quote_is_priced_on_the_memo_entered() {
     let none = quote(None).await;
     let longest = wallet
         .service
-        .preview_cosmos_send(Chain::CosmosHub, SENDER, Some(RECIPIENT), None)
+        .preview_cosmos_send(Chain::CosmosHub, SENDER, Some((RECIPIENT, 1_500_000)), None)
         .await
         .unwrap();
     let fee = units(&short.estimated_network_fee);
@@ -437,9 +448,74 @@ async fn the_composers_quote_is_priced_on_the_memo_entered() {
     assert_eq!(prepared.amount + prepared.fee, 5_000_000);
 }
 
+/// The quote is the fee the build prices: of the amount entered, which
+/// leaves a balance to write, not of the whole balance, which deletes it
+/// for less gas. The maximum it offers builds at the fee it left for it.
+#[tokio::test]
+async fn a_quote_is_the_fee_the_build_prices() {
+    let state = Chain_::new();
+    state.gas_per_byte.store(10, Ordering::SeqCst);
+    state.balance_write_gas.store(2_000, Ordering::SeqCst);
+    let server = mock(state.clone()).await;
+    let wallet = Wallet::import(Chain::CosmosHub, &server.uri(), Secret::Phrase(PHRASE)).await;
+    let quote = |amount: u128| {
+        wallet.service.preview_cosmos_send(
+            Chain::CosmosHub,
+            SENDER,
+            Some((RECIPIENT, amount)),
+            Some(""),
+        )
+    };
+    let small = quote(1).await.unwrap();
+    let whole = quote(5_000_000).await.unwrap();
+    for (amount, fee) in [
+        ("0.000001", &small.estimated_network_fee),
+        // A longer amount than the one quoted takes more gas.
+        (small.max_sendable.as_str(), &whole.estimated_network_fee),
+    ] {
+        let mut request = wallet.request(RECIPIENT, amount);
+        request.fee_amount = Some(fee.clone());
+        let built = wallet.build(request).await.unwrap();
+        let stored = wallet.service.load_send_artifact(built.id).await.unwrap();
+        assert_eq!(stored.request.fee_amount.as_ref(), Some(fee), "{amount}");
+    }
+    assert_eq!(small.max_sendable, whole.max_sendable);
+    assert_ne!(small.estimated_network_fee, whole.estimated_network_fee);
+}
+
+/// A transfer never pays more than the fee reviewed: a market price that
+/// rose within the fifth added to it is paid from that fifth, one past it
+/// is refused, and one that fell is what the transfer pays.
+#[tokio::test]
+async fn a_build_priced_above_its_review_is_refused() {
+    let state = Chain_::new();
+    let server = mock(state.clone()).await;
+    let wallet = Wallet::import(Chain::CosmosHub, &server.uri(), Secret::Phrase(PHRASE)).await;
+    let build = |price: u64| {
+        state.market_price_micro.store(price, Ordering::SeqCst);
+        let mut request = wallet.request(RECIPIENT, "1.5");
+        // 98,000 gas at the market's 0.02 uatom and a fifth more.
+        request.fee_amount = Some("0.002352".into());
+        wallet.build(request)
+    };
+    for (price, fee) in [(20_000, 2_352), (24_000, 2_352), (15_000, 1_764)] {
+        let built = build(price).await.unwrap();
+        let PreparedPayload::Cosmos(prepared) = wallet.service.prepared_payload(&built).await
+        else {
+            panic!("not a Cosmos transfer");
+        };
+        assert_eq!(prepared.fee, fee, "{price}");
+    }
+    assert_eq!(
+        refusal(build(24_001).await),
+        "Network fee changed; build and review again"
+    );
+    assert_eq!(wallet.service.list_sends().await.unwrap().len(), 3);
+}
+
 /// A Cosmos SDK chain charges the whole fee: a fee market price or a
-/// simulated gas far above the network's own, and a reviewed fee past what
-/// both allow, are refused and nothing is built.
+/// simulated gas far above the network's own is refused and nothing is
+/// built, and a reviewed fee above what both ask is not paid.
 #[tokio::test]
 async fn a_fee_far_above_the_networks_own_is_refused() {
     let state = Chain_::new();
@@ -467,10 +543,11 @@ async fn a_fee_far_above_the_networks_own_is_refused() {
     assert!(error.contains("500001 gas"), "{error}");
     state.gas_used.store(70_000, Ordering::SeqCst);
 
-    // 98,000 gas at a hundred times the floor is 0.098 ATOM.
-    build(Some("0.098")).await.unwrap();
-    let error = refusal(build(Some("0.098001")).await);
-    assert!(error.contains("above the most Spectra pays"), "{error}");
+    let built = build(Some("0.5")).await.unwrap();
+    let PreparedPayload::Cosmos(prepared) = wallet.service.prepared_payload(&built).await else {
+        panic!("not a Cosmos transfer");
+    };
+    assert_eq!(prepared.fee, 1_176);
     assert_eq!(wallet.service.list_sends().await.unwrap().len(), 3);
 }
 

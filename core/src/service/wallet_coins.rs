@@ -18,13 +18,9 @@
 //! reserved receive address found used is moved past.
 
 use super::*;
+use crate::api::utxo::PREFIX_TOKEN;
 
 pub use crate::wallet_db::AddressBranch;
-
-/// The first byte of the script field of a Bitcoin Cash output carrying a
-/// CashToken, before the token's category and amount and then the locking
-/// script (`PREFIX_TOKEN`, CHIP-2022-02).
-const PREFIX_TOKEN: u8 = 0xef;
 
 /// One address the wallet owns.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, uniffi::Record)]

@@ -535,10 +535,14 @@ impl WalletService {
                     .await;
             }
             Chain::Tezos => return self.preview_tezos_send(chain, &address, None).await,
-            Chain::Starknet => return self.preview_starknet_send(chain, &address).await,
+            Chain::Starknet => {
+                return self
+                    .preview_starknet_send(chain, &address, None, None, 1)
+                    .await;
+            }
             Chain::Hedera => return self.preview_hedera_send(chain, &address).await,
             Chain::Solana => return self.preview_solana_send(chain, &address).await,
-            Chain::Aptos => return self.preview_aptos_send(chain, &address).await,
+            Chain::Aptos => return self.preview_aptos_send(chain, &address, None, None).await,
             _ if chain.is_substrate() => {
                 let endpoints = self
                     .endpoints_for(

@@ -65,7 +65,11 @@ async fn asset_hub(live: Arc<Mutex<Runtime>>) -> wiremock::MockServer {
                 json!({"specName": live.name, "specVersion": live.spec, "transactionVersion": 15})
             }
             "state_call" if crate::api::substrate_json_rpc::tests::asks_for_metadata(body) => {
-                crate::api::substrate_json_rpc::tests::metadata_result(Chain::Polkadot)
+                crate::api::substrate_json_rpc::tests::metadata_result_naming(
+                    Chain::Polkadot,
+                    live.name,
+                    live.spec,
+                )
             }
             "system_accountNextIndex" => json!(live.nonce),
             "payment_queryInfo" => json!({"partialFee": live.fee.to_string()}),
@@ -393,7 +397,9 @@ async fn native_node(chain: Chain, live: Arc<Mutex<Native>>) -> wiremock::MockSe
                 json!({"specName": name, "specVersion": live.spec, "transactionVersion": transaction_version})
             }
             "state_call" if crate::api::substrate_json_rpc::tests::asks_for_metadata(body) => {
-                crate::api::substrate_json_rpc::tests::metadata_result(chain)
+                crate::api::substrate_json_rpc::tests::metadata_result_naming(
+                    chain, name, live.spec,
+                )
             }
             "system_accountNextIndex" => json!(live.nonce),
             "payment_queryInfo" => json!({"partialFee": live.fee.to_string()}),

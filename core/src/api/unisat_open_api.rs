@@ -115,6 +115,16 @@ impl OutputInscription {
     }
 }
 
+/// The height UniSat gives an output no block holds yet, above any block's
+/// (seen in its answers on 2026-12-22).
+const UNCONFIRMED_HEIGHT: u64 = 4_194_303;
+
+/// Whether `height` is a block's: not the 0 of an answer that names none,
+/// nor [`UNCONFIRMED_HEIGHT`].
+fn in_a_block(height: u64) -> bool {
+    (1..UNCONFIRMED_HEIGHT).contains(&height)
+}
+
 /// One output as the indexer knows it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct OutputDetail {
@@ -136,6 +146,9 @@ struct UtxoDetail {
     height: u64,
     #[serde(default)]
     is_spent: bool,
+    /// How many inscriptions it carries, those `inscriptions` leaves out
+    /// (spent BRC-20 mints and transfers) among them.
+    inscriptions_count: Option<u64>,
     #[serde(default)]
     inscriptions: Vec<ListedInscription>,
 }
@@ -152,7 +165,7 @@ impl UtxoDetail {
                 script_pubkey: hex::decode(&self.script_pk)
                     .ok()
                     .or_decode("UniSat script")?,
-                confirmed: self.height > 0,
+                confirmed: in_a_block(self.height),
                 spent: self.is_spent,
                 inscriptions: self
                     .inscriptions
@@ -625,6 +638,35 @@ impl UnisatOpenApiClient {
             .collect()
     }
 
+    /// Whether the indexer states that the output `vout` of `txid` carries
+    /// no inscription and no rune, in a block at or below `indexed`, a
+    /// [`Self::fetch_indexed_height`] read before. An output an unconfirmed
+    /// transaction spends is still answered for, with what it carries; one a
+    /// confirmed transaction has spent is not, and is not stated plain. An
+    /// unconfirmed output has a height above any block's.
+    pub(crate) async fn is_indexed_plain_output(
+        &self,
+        txid: Txid,
+        vout: u32,
+        indexed: u64,
+    ) -> Result<bool, ApiError> {
+        let path = format!("/utxo/{txid}/{vout}");
+        let (detail, runes) = futures::try_join!(
+            self.get_maybe::<UtxoDetail>(&path),
+            self.fetch_output_runes(txid, vout),
+        )?;
+        let Some(detail) = detail else {
+            return Ok(false);
+        };
+        if detail.txid.parse::<Txid>().ok() != Some(txid) || detail.vout != vout {
+            return Err(ApiError::decode("UniSat answered another output"));
+        }
+        Ok((1..=indexed).contains(&detail.height)
+            && detail.inscriptions_count == Some(0)
+            && detail.inscriptions.is_empty()
+            && runes.is_empty())
+    }
+
     /// `address` as the indexer is asked for it: one of the network's own.
     fn address<'a>(&self, address: &'a str) -> Result<&'a str, ApiError> {
         crate::derivation::utxo_address::parse_utxo_address(self.chain, address)
@@ -752,7 +794,9 @@ impl UnisatOpenApiClient {
     /// an allowlist of what may be spent; a send's whole spendable set takes
     /// [`Listed::whole`]. It holds outputs whose block the indexer has not
     /// read for assets yet; a spend of confirmed coins takes
-    /// [`Self::fetch_indexed_plain_outpoints`].
+    /// [`Self::fetch_indexed_plain_outpoints`], and one of an unconfirmed
+    /// coin also asks [`Self::is_indexed_plain_output`] of what its
+    /// transaction spends.
     pub(crate) async fn fetch_plain_outpoints(
         &self,
         address: &str,
@@ -813,7 +857,7 @@ impl UnisatOpenApiClient {
                         txid: utxo.txid.parse::<Txid>().ok().or_decode("UniSat txid")?,
                         vout: utxo.vout,
                         value: utxo.satoshi,
-                        confirmed: utxo.confirmations > 0 || utxo.height > 0,
+                        confirmed: utxo.confirmations > 0 || in_a_block(utxo.height),
                         inscriptions: utxo
                             .inscriptions
                             .into_iter()

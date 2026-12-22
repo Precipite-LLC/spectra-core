@@ -465,6 +465,33 @@ impl WalletService {
                     self.preview_asset_hub_asset_send(chain, &address, &token.contract)
                         .await?
                 }
+                Chain::Aptos => {
+                    let sent =
+                        crate::amount::input::parse_raw_amount(&amount, u32::from(real_decimals))?;
+                    priced_for(&destination, |named| {
+                        self.preview_aptos_send(
+                            chain,
+                            &address,
+                            named,
+                            Some((&token.contract, sent)),
+                        )
+                    })
+                    .await?
+                }
+                Chain::Starknet => {
+                    let sent =
+                        crate::amount::input::parse_raw_amount(&amount, u32::from(real_decimals))?;
+                    priced_for(&destination, |named| {
+                        self.preview_starknet_send(
+                            chain,
+                            &address,
+                            named,
+                            Some(&token.contract),
+                            sent,
+                        )
+                    })
+                    .await?
+                }
                 // The token's output carries the minimum ADA its size
                 // needs, which leaves the sender with it.
                 Chain::Cardano => {
@@ -624,15 +651,25 @@ impl WalletService {
             // A recipient the quote cannot price is quoted at the most any
             // message may pay, saying so.
             Chain::Filecoin => {
-                self.preview_filecoin_send(chain, &address, Some(&destination))
+                let sent = crate::amount::input::parse_raw_amount(&amount, decimals)?;
+                let transfer = (!destination.is_empty()).then_some((destination.as_str(), sent));
+                self.preview_filecoin_send(chain, &address, transfer)
                     .await?
+            }
+            Chain::Starknet => {
+                let sent = crate::amount::input::parse_raw_amount(&amount, decimals)?;
+                priced_for(&destination, |named| {
+                    self.preview_starknet_send(chain, &address, named, None, sent)
+                })
+                .await?
             }
             // The memo entered, none being the empty text; one the build
             // refuses is priced as the longest.
             _ if chain.is_cosmos() => {
                 let memo = crate::send::payment_memo::PaymentMemo::text(memo.as_ref(), chain).ok();
+                let sent = crate::amount::input::parse_raw_amount(&amount, decimals)?;
                 priced_for(&destination, |named| {
-                    self.preview_cosmos_send(chain, &address, named, memo)
+                    self.preview_cosmos_send(chain, &address, named.map(|to| (to, sent)), memo)
                 })
                 .await?
             }

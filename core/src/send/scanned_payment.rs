@@ -3,13 +3,18 @@
 //! ask for an amount, written so this reader reads it back unchanged.
 //!
 //! A QR code is rarely a bare address. Wallets encode BIP-21 and its
-//! descendants — `bitcoin:bc1q…?amount=0.1`, EIP-681's `ethereum:0x…@1`,
-//! Solana Pay, SEP-7's `web+stellar:pay?destination=…`, `ton://transfer/EQ…`
-//! — and a scanner that keeps only the address makes the payer retype the
-//! amount and, worse, an exchange's deposit tag. What the code names is read
-//! against the network and the asset being sent, and refused when it asks
-//! for something else: a token's code is not a payment in the network's
-//! coin, and a code pinned to another EVM chain is not a payment on this one.
+//! descendants (`bitcoin:bc1q…?amount=0.1`), EIP-681's `ethereum:0x…@1`,
+//! Solana Pay, SEP-7's `web+stellar:pay?destination=…`,
+//! `ton://transfer/EQ…`, and a scanner that keeps only the address makes the
+//! payer retype the amount and, worse, an exchange's deposit tag.
+//!
+//! A code is a bare address of the network, or a URI in a scheme that names
+//! the network, read by that scheme's own standard: where the address is,
+//! what unit the amount counts, which parameters the payment cannot do
+//! without. Everything else is refused, a web link that happens to contain an
+//! address included. What the code names is held to the network and the asset
+//! being sent: a token's code is not a payment in the network's coin, and a
+//! code pinned to another network is not a payment on this one.
 
 use crate::error::SpectraBridgeError;
 use crate::registry::{Chain, PaymentMemoKind, PaymentUriFormat};
@@ -51,15 +56,16 @@ pub fn read_scanned_payment(
     if let Some(scanned) = zip321(chain, &code)? {
         return Ok(scanned);
     }
+    let dialect = code.dialect(chain)?;
     // A parameter that does not decode may be the tag or memo the payee
     // credits the payment by; paying without it is not what the code asks.
-    if code.unreadable {
-        return Err(SpectraBridgeError::invalid(
-            "The scanned code has a parameter Spectra cannot read.",
-        ));
+    // So may what follows a `#` left unescaped in one, except in an
+    // `algorand:` code, whose fragment lists the ARCs it follows (ARC-90).
+    if code.unreadable || (code.fragment && dialect != Dialect::Algorand) {
+        return Err(unreadable_parameter());
     }
-    let request = code.request(chain)?;
-    let address = recipient(chain, &request)?;
+    let address = code.recipient(chain, dialect)?;
+    let request = code.asked(chain, dialect, unix_now())?;
     let selected = crate::catalog::tokens::normalize_token_identifier(token_contract, chain);
     let amount = match (&request.token, &selected) {
         (Some(asked), Some(selected))
@@ -69,11 +75,7 @@ pub fn read_scanned_payment(
         {
             request.amount
         }
-        (Some(_), _) => {
-            return Err(SpectraBridgeError::invalid(
-                "The scanned code asks to be paid in another asset than the one selected.",
-            ));
-        }
+        (Some(_), _) => return Err(another_asset()),
         // The amount is in the network's coin; it says nothing of a token.
         (None, Some(_)) => None,
         (None, None) => request.amount,
@@ -88,15 +90,16 @@ pub fn read_scanned_payment(
 
 /// The address alone in a scanned code, for a field that takes an address
 /// rather than a payment — a contact, an NFT's or a pool's recipient. The
-/// code's amount, memo and asset are not this field's to apply, so they are
-/// neither read nor refused; its network still must be `chain`.
+/// code's amount, memo, asset and expiry are not this field's to apply, so
+/// they are neither read nor refused; its scheme and network still must be
+/// `chain`'s.
 #[uniffi::export]
 pub fn read_scanned_address(chain: Chain, payload: String) -> Result<String, SpectraBridgeError> {
     let code = PaymentCode::parse(&payload);
     if let Some(scanned) = zip321(chain, &code)? {
         return Ok(scanned.address);
     }
-    recipient(chain, &code.request(chain)?)
+    code.recipient(chain, code.dialect(chain)?)
 }
 
 /// A ZIP-321 code read as librustzcash reads it, every payment on `chain`'s
@@ -104,10 +107,17 @@ pub fn read_scanned_address(chain: Chain, payload: String) -> Result<String, Spe
 /// its scheme. A memo that is not text, and a further payment without an
 /// amount, are refused rather than dropped.
 fn zip321(chain: Chain, code: &PaymentCode) -> Result<Option<ScannedPayment>, SpectraBridgeError> {
-    if chain.payment_uri_format() != Some(PaymentUriFormat::Zip321)
-        || code.scheme.as_deref() != Some("zcash")
-    {
+    if chain.payment_uri_format() != Some(PaymentUriFormat::Zip321) {
         return Ok(None);
+    }
+    match code.scheme.as_deref() {
+        Some("zcash") => {}
+        // ZIP-321's parameters belong to its scheme: an address followed by
+        // a `memo` or an `address.1` asks for more than the address.
+        None if !code.params.is_empty() || code.unreadable => {
+            return Err(unreadable_code(chain));
+        }
+        _ => return Ok(None),
     }
     // The scheme is case-insensitive; the parser reads it in lower case.
     let uri = format!("zcash:{}", &code.whole["zcash:".len()..]);
@@ -182,31 +192,6 @@ fn zip321(chain: Chain, code: &PaymentCode) -> Result<Option<ScannedPayment>, Sp
     }))
 }
 
-/// The first candidate `chain` accepts, in the form the store keeps, once the
-/// code's pinned network — if it names one — is `chain`.
-fn recipient(chain: Chain, request: &PaymentRequest) -> Result<String, SpectraBridgeError> {
-    let address = request
-        .recipients
-        .iter()
-        .map(|candidate| normalize_address(chain, candidate))
-        .find(|normalized| is_valid(chain, normalized))
-        .ok_or_else(|| {
-            SpectraBridgeError::refused(
-                "The scanned code holds no %@ address.",
-                [chain.chain_display_name()],
-            )
-        })?;
-    if let Some(pinned) = request.evm_chain_id
-        && chain.evm_chain_id().ok() != Some(pinned)
-    {
-        return Err(SpectraBridgeError::refused(
-            "The scanned code asks for a payment on another network than %@.",
-            [chain.chain_display_name()],
-        ));
-    }
-    Ok(address)
-}
-
 /// Whether a receiving wallet on `chain` can ask for an amount in a code
 /// other wallets read: the networks with a payment URI format.
 #[uniffi::export]
@@ -269,8 +254,9 @@ pub fn payment_request_uri(
     let head = match format {
         PaymentUriFormat::Bip21(scheme) => {
             params.extend(whole.map(|whole| ("amount", whole)));
-            // A CashAddr address carries its scheme already.
-            if address.starts_with(&format!("{scheme}:")) {
+            // A CashAddr address carries its network's prefix already,
+            // `bchtest:` on the test network, and is not prefixed twice.
+            if address.contains(':') {
                 address.clone()
             } else {
                 format!("{scheme}:{address}")
@@ -291,6 +277,13 @@ pub fn payment_request_uri(
         }
         PaymentUriFormat::Sep7 => {
             params.push(("destination", address.clone()));
+            // SEP-7: a code that names no network is for the public one.
+            if chain.is_testnet() {
+                let passphrase = chain
+                    .stellar_network_passphrase()
+                    .map_err(SpectraBridgeError::failure)?;
+                params.push(("network_passphrase", passphrase.to_string()));
+            }
             params.extend(whole.map(|whole| ("amount", whole)));
             "web+stellar:pay".to_string()
         }
@@ -400,41 +393,154 @@ fn is_valid(chain: Chain, address: &str) -> bool {
     validate_address(chain, address).is_valid
 }
 
+fn unix_now() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |elapsed| elapsed.as_secs())
+}
+
+fn unreadable_parameter() -> SpectraBridgeError {
+    SpectraBridgeError::invalid("The scanned code has a parameter Spectra cannot read.")
+}
+
+fn unreadable_code(chain: Chain) -> SpectraBridgeError {
+    SpectraBridgeError::refused(
+        "The scanned code is not a %@ payment Spectra can read.",
+        [chain.chain_display_name()],
+    )
+}
+
+fn unreadable_amount() -> SpectraBridgeError {
+    SpectraBridgeError::invalid("The scanned code's amount is not a number Spectra can read.")
+}
+
+fn another_network(chain: Chain) -> SpectraBridgeError {
+    SpectraBridgeError::refused(
+        "The scanned code asks for a payment on another network than %@.",
+        [chain.chain_display_name()],
+    )
+}
+
+fn another_asset() -> SpectraBridgeError {
+    SpectraBridgeError::invalid(
+        "The scanned code asks to be paid in another asset than the one selected.",
+    )
+}
+
 /// A payload split into its parts, without yet judging any of them.
 struct PaymentCode {
     /// The payload, trimmed.
     whole: String,
+    /// Everything before the query: a bare address, or a URI's scheme and
+    /// path.
+    head: String,
     /// Lowercased, when the payload has one.
     scheme: Option<String>,
     /// What follows the scheme, up to the query: an address, or EIP-681's
     /// `address@chain/function`, or SEP-7's operation.
     target: String,
-    /// The query's parameters, percent-decoded, in order.
+    /// The query's parameters, percent-decoded, in order, their keys in
+    /// lower case. BIP-321's keys are read in any case, an all-uppercase QR
+    /// code being the denser one, and no other standard here defines two keys
+    /// that differ by case alone: a `DT` or an `XNOTE` is not passed over.
     params: Vec<(String, String)>,
     /// A parameter's name or value is not valid percent-encoding, so what
     /// it asked for is unknown.
     unreadable: bool,
+    /// The payload has a `#` with something after it.
+    fragment: bool,
 }
 
-/// What a code asks for once its scheme has been read.
-struct PaymentRequest {
-    /// The substrings that could be the recipient, most literal first.
-    recipients: Vec<String>,
+/// The rules a code is read by: the standard of its scheme.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Dialect {
+    /// An address with no scheme. No standard gives the unit of an amount
+    /// after one, except on the XRP Ledger (XLS-2: `r…?amount=…&dt=…`, in
+    /// XRP).
+    Bare,
+    /// BIP-321, BIP-21 before it, and the networks that follow them.
+    Bip21,
+    Eip681,
+    SolanaPay,
+    Xrpl,
+    Sep7,
+    Monero,
+    Ton,
+    /// ARC-26, and ARC-90 which replaced it.
+    Algorand,
+    /// CIP-13: BIP-21's grammar, the amount in ada.
+    Cardano,
+    /// A network without a payment URI standard, its own name for a scheme:
+    /// the address alone, with the memo where its payments carry one.
+    Named,
+}
+
+impl Dialect {
+    /// The standard `chain`'s own scheme is read by.
+    fn of(chain: Chain) -> Self {
+        match chain.payment_uri_format() {
+            Some(PaymentUriFormat::Bip21(_)) => Self::Bip21,
+            Some(PaymentUriFormat::Eip681) => Self::Eip681,
+            Some(PaymentUriFormat::SolanaPay) => Self::SolanaPay,
+            Some(PaymentUriFormat::Xrpl) => Self::Xrpl,
+            Some(PaymentUriFormat::Sep7) => Self::Sep7,
+            Some(PaymentUriFormat::MoneroUri) => Self::Monero,
+            Some(PaymentUriFormat::TonTransfer) => Self::Ton,
+            // `zip321` has read a Zcash code before this is asked.
+            Some(PaymentUriFormat::Zip321) => Self::Named,
+            None => match chain.mainnet_counterpart() {
+                Chain::Algorand => Self::Algorand,
+                Chain::Cardano => Self::Cardano,
+                _ => Self::Named,
+            },
+        }
+    }
+}
+
+/// Whether a code in `scheme` is a payment on `chain`: the scheme its
+/// standard defines or, on a network without one, the network's own id or
+/// address prefix.
+fn speaks(chain: Chain, scheme: &str) -> bool {
+    match chain.payment_uri_format() {
+        Some(PaymentUriFormat::Bip21(own)) => scheme == own,
+        Some(PaymentUriFormat::Zip321) => scheme == "zcash",
+        Some(PaymentUriFormat::Eip681) => scheme == "ethereum",
+        Some(PaymentUriFormat::SolanaPay) => scheme == "solana",
+        Some(PaymentUriFormat::Xrpl) => scheme == "ripple",
+        Some(PaymentUriFormat::Sep7) => scheme == "web+stellar",
+        Some(PaymentUriFormat::MoneroUri) => scheme == "monero",
+        Some(PaymentUriFormat::TonTransfer) => scheme == "ton",
+        None => {
+            let mainnet = chain.mainnet_counterpart();
+            scheme == mainnet.str_id()
+                || (mainnet == Chain::Cardano && scheme == "web+cardano")
+                || chain.cosmos().is_some_and(|network| scheme == network.hrp)
+        }
+    }
+}
+
+/// What a code asks to be paid.
+#[derive(Default)]
+struct Asked {
     /// The token the code asks to be paid in, as the code spells it.
     token: Option<String>,
-    /// EIP-155 chain id an EIP-681 code is pinned to.
-    evm_chain_id: Option<u64>,
     /// The amount, already a whole-unit decimal.
     amount: Option<String>,
+}
+
+/// An EIP-681 target: `[pay-]<address>[@<chain id>][/<function>]`.
+struct Eip681Target<'a> {
+    address: &'a str,
+    chain_id: Option<u64>,
+    /// Whether the code calls the token at `address` to `transfer`.
+    transfer: bool,
 }
 
 impl PaymentCode {
     fn parse(payload: &str) -> Self {
         let whole = payload.trim().to_string();
-        let (head, query) = match whole.split_once('?') {
-            Some((head, query)) => (head, query.split('#').next().unwrap_or(query)),
-            None => (whole.split('#').next().unwrap_or(&whole), ""),
-        };
+        let (uri, fragment) = whole.split_once('#').unwrap_or((&whole, ""));
+        let (head, query) = uri.split_once('?').unwrap_or((uri, ""));
         let (scheme, target) = match head.split_once(':') {
             // `scheme:` is letters, digits, `+`, `-` and `.`; anything else
             // before a colon is not a scheme (a TON raw address `0:abc…`).
@@ -451,222 +557,466 @@ impl PaymentCode {
             }
             _ => (None, head),
         };
+        // A parameter may be its name alone: BIP-21's `req-` ones too.
         let decoded: Vec<Option<(String, String)>> = query
             .split('&')
-            .filter_map(|pair| pair.split_once('='))
-            .map(|(key, value)| Some((percent_decoded(key)?, percent_decoded(value)?)))
+            .filter(|pair| !pair.is_empty())
+            .map(|pair| pair.split_once('=').unwrap_or((pair, "")))
+            .map(|(key, value)| {
+                Some((
+                    percent_decoded(key)?.to_ascii_lowercase(),
+                    percent_decoded(value)?,
+                ))
+            })
             .collect();
         let unreadable = decoded.iter().any(Option::is_none);
         let params = decoded.into_iter().flatten().collect();
-        let target = target.to_string();
+        let (head, target) = (head.to_string(), target.to_string());
+        let fragment = !fragment.is_empty();
         Self {
             whole,
+            head,
             scheme,
             target,
             params,
             unreadable,
+            fragment,
         }
     }
 
-    /// The first parameter of any of `names`.
-    fn param(&self, names: &[&str]) -> Option<&str> {
-        self.params
+    /// The value of the one parameter any of `names` spells, as written;
+    /// absent when it is empty. Two of them are refused: a code that names two
+    /// amounts, recipients or tags does not say which it asks for.
+    fn param_verbatim(&self, names: &[&str]) -> Result<Option<&str>, SpectraBridgeError> {
+        let mut found = self
+            .params
             .iter()
-            .find(|(key, _)| names.contains(&key.as_str()))
-            .map(|(_, value)| value.trim())
-            .filter(|value| !value.is_empty())
+            .filter(|(key, _)| names.contains(&key.as_str()));
+        let first = found.next();
+        if let Some((key, _)) = found.next() {
+            return Err(SpectraBridgeError::refused(
+                "The scanned code names %@ more than once.",
+                [key],
+            ));
+        }
+        Ok(first
+            .map(|(_, value)| value.as_str())
+            .filter(|value| !value.trim().is_empty()))
     }
 
-    fn request(&self, chain: Chain) -> Result<PaymentRequest, SpectraBridgeError> {
-        // A code in another network's payment scheme asks for that network's
-        // coin, even where its address is spelled as this network's:
-        // `bitcoin:` scanned for Fractal Bitcoin, `dogecoin:D…` for DigiByte.
-        if let Some(scheme) = self.scheme.as_deref() {
-            let speaks = |network: Chain| match network.payment_uri_format() {
-                Some(PaymentUriFormat::Bip21(own)) => own == scheme,
-                Some(PaymentUriFormat::Zip321) => scheme == "zcash",
-                _ => false,
-            };
-            if !speaks(chain) && Chain::all().any(speaks) {
-                return Err(SpectraBridgeError::refused(
-                    "The scanned code asks for a payment on another network than %@.",
-                    [chain.chain_display_name()],
-                ));
-            }
+    /// [`Self::param_verbatim`] without the spaces around it.
+    fn param(&self, names: &[&str]) -> Result<Option<&str>, SpectraBridgeError> {
+        Ok(self.param_verbatim(names)?.map(str::trim))
+    }
+
+    /// The text of a memo parameter, exactly as the code writes it. A `+` is
+    /// itself in percent-encoding (RFC 3986) and a space in a form's: a memo
+    /// with one left unescaped is refused rather than sent as the wrong text.
+    fn memo_text(&self, name: &str) -> Result<Option<&str>, SpectraBridgeError> {
+        let text = self.param_verbatim(&[name])?;
+        let raw_plus = self
+            .query_values(name)
+            .any(|raw| raw.contains('+') && text.is_some());
+        if raw_plus {
+            return Err(unreadable_parameter());
         }
-        match self.scheme.as_deref() {
-            Some("ethereum") => self.eip681(chain),
-            Some("web+stellar") => Ok(PaymentRequest {
-                recipients: self
-                    .param(&["destination"])
-                    .map(str::to_string)
-                    .into_iter()
-                    .collect(),
-                token: self
-                    .param(&["asset_code"])
-                    .zip(self.param(&["asset_issuer"]))
-                    .map(|(code, issuer)| format!("{code}:{issuer}")),
-                evm_chain_id: None,
-                amount: self.whole_units(&["amount"])?,
-            }),
-            // TON's `amount` is in nanotons. With a `jetton` it is in that
-            // jetton's own smallest units, whose places the code does not
-            // say, so it is not read: scaled as nanotons, a 6-place
-            // jetton's amount would be a thousandth of what was asked.
-            Some("ton") => {
-                let token = self.param(&["jetton"]).map(str::to_string);
-                Ok(PaymentRequest {
-                    recipients: self.candidates(),
-                    amount: match token {
-                        Some(_) => None,
-                        None => self.base_units(&["amount"], chain)?,
-                    },
-                    token,
-                    evm_chain_id: None,
-                })
-            }
-            // ARC-26: `amount` is in microAlgos. A code naming an `asset`
-            // asks for an Algorand Standard Asset, which Spectra does not
-            // send.
-            Some("algorand") => {
-                if self.param(&["asset"]).is_some() {
-                    return Err(SpectraBridgeError::invalid(
-                        "The scanned code asks to be paid in another asset than the one selected.",
-                    ));
+        Ok(text)
+    }
+
+    /// The values of `name` before they are percent-decoded.
+    fn query_values<'a>(&'a self, name: &'a str) -> impl Iterator<Item = &'a str> {
+        let uri = self.whole.split('#').next().unwrap_or_default();
+        let query = uri.split_once('?').map_or("", |(_, query)| query);
+        query
+            .split('&')
+            .filter_map(|pair| pair.split_once('='))
+            .filter(move |(key, _)| {
+                percent_decoded(key).is_some_and(|key| key.eq_ignore_ascii_case(name))
+            })
+            .map(|(_, value)| value)
+    }
+
+    /// The standard the code is read by on `chain`. A code in another
+    /// network's scheme asks for that network's coin, even where its address
+    /// is spelled as this network's: `bitcoin:` scanned for Fractal Bitcoin,
+    /// `ethereum:` for VeChainThor. Any other scheme is no payment.
+    fn dialect(&self, chain: Chain) -> Result<Dialect, SpectraBridgeError> {
+        // BIP-21: a code with a `req-` parameter the wallet does not
+        // implement is invalid as a whole. Spectra implements none of them,
+        // and no standard here gives such a name another meaning.
+        if self.params.iter().any(|(key, _)| key.starts_with("req-")) {
+            return Err(unreadable_parameter());
+        }
+        let Some(scheme) = self.scheme.as_deref() else {
+            return Ok(Dialect::Bare);
+        };
+        if speaks(chain, scheme) || self.head_address(chain).is_some() {
+            return Ok(Dialect::of(chain));
+        }
+        if Chain::all().any(|network| speaks(network, scheme)) {
+            return Err(another_network(chain));
+        }
+        Err(unreadable_code(chain))
+    }
+
+    /// Everything before the query, where that is an address on `chain`: a
+    /// bare one, or a CashAddr or Kaspa address behind its own prefix.
+    fn head_address(&self, chain: Chain) -> Option<String> {
+        let address = normalize_address(chain, &self.head);
+        is_valid(chain, &address).then_some(address)
+    }
+
+    /// Whom the code pays, in the form the store keeps, once the network the
+    /// code names, if it names one, is `chain`.
+    fn recipient(&self, chain: Chain, dialect: Dialect) -> Result<String, SpectraBridgeError> {
+        let written = match dialect {
+            Dialect::Bare => Some(self.head.as_str()),
+            Dialect::Eip681 => {
+                let target = self.eip681_target()?;
+                if target
+                    .chain_id
+                    .is_some_and(|id| chain.evm_chain_id().ok() != Some(id))
+                {
+                    return Err(another_network(chain));
                 }
-                Ok(PaymentRequest {
-                    recipients: self.candidates(),
-                    token: None,
-                    evm_chain_id: None,
-                    amount: self.base_units(&["amount"], chain)?,
-                })
+                // A token `transfer` is addressed to the token's contract
+                // and pays its `address` parameter: the contract as the
+                // recipient would send the funds to the token itself.
+                if target.transfer {
+                    self.addressing_param("address")?
+                } else {
+                    Some(target.address)
+                }
             }
-            _ => Ok(PaymentRequest {
-                recipients: self.candidates(),
-                // Solana Pay names an SPL token by its mint.
-                token: self.param(&["spl-token"]).map(str::to_string),
-                evm_chain_id: None,
-                // Monero's `tx_amount`; BIP-21's and the rest's `amount`.
-                amount: self.whole_units(&["amount", "tx_amount"])?,
-            }),
-        }
+            Dialect::Sep7 => {
+                // `pay` alone asks for a payment. `tx` is a transaction to
+                // sign, and further operations are SEP-7's to define.
+                if self.target != "pay" {
+                    return Err(unreadable_code(chain));
+                }
+                // Absent, the public network. A passphrase holds no `+`, so
+                // one there is a form's space.
+                let named = self.addressing_param("network_passphrase")?;
+                let named = named.map(|passphrase| passphrase.replace('+', " "));
+                let named = match &named {
+                    Some(passphrase) => passphrase,
+                    None => Chain::Stellar
+                        .stellar_network_passphrase()
+                        .map_err(SpectraBridgeError::failure)?,
+                };
+                if chain.stellar_network_passphrase().ok() != Some(named) {
+                    return Err(another_network(chain));
+                }
+                self.addressing_param("destination")?
+            }
+            Dialect::Ton => match self.target.strip_prefix("transfer/") {
+                Some(address) => Some(address),
+                None => return Err(unreadable_code(chain)),
+            },
+            Dialect::Algorand => Some(self.algorand_address(chain)?),
+            _ => match self.head_address(chain) {
+                Some(address) => return Ok(address),
+                // CashAddr: an address is not prefixed twice.
+                None if self.target.contains(':') => return Err(unreadable_code(chain)),
+                None => Some(self.target.as_str()),
+            },
+        };
+        written
+            .map(|written| normalize_address(chain, written))
+            .filter(|address| is_valid(chain, address))
+            .ok_or_else(|| {
+                SpectraBridgeError::refused(
+                    "The scanned code holds no %@ address.",
+                    [chain.chain_display_name()],
+                )
+            })
     }
 
-    /// EIP-681: `ethereum:[pay-]<address>[@<chain id>][/<function>]?…`. A
-    /// plain payment's `value` is in wei. A token `transfer` is addressed to
-    /// the token's contract, and pays the `address` parameter — reading the
-    /// contract as the recipient would send the funds to the token itself.
-    fn eip681(&self, chain: Chain) -> Result<PaymentRequest, SpectraBridgeError> {
+    /// A parameter that says whom the code pays or on which network. One that
+    /// does not decode may be it, so nothing is read from the code then.
+    fn addressing_param(&self, name: &str) -> Result<Option<&str>, SpectraBridgeError> {
+        if self.unreadable {
+            return Err(unreadable_parameter());
+        }
+        self.param(&[name])
+    }
+
+    fn eip681_target(&self) -> Result<Eip681Target<'_>, SpectraBridgeError> {
         let target = self.target.strip_prefix("pay-").unwrap_or(&self.target);
         let (contract_and_chain, function) = match target.split_once('/') {
-            Some((head, function)) => (head, Some(function.trim_end_matches('/'))),
-            None => (target, None),
+            Some((head, function)) => (head, function.trim_end_matches('/')),
+            None => (target, ""),
         };
-        let (contract, evm_chain_id) = match contract_and_chain.split_once('@') {
-            Some((address, id)) => (
-                address,
-                Some(id.trim().parse::<u64>().map_err(|_| {
-                    SpectraBridgeError::invalid(
-                        "The scanned code names a network Spectra cannot read.",
-                    )
-                })?),
-            ),
+        let (address, chain_id) = match contract_and_chain.split_once('@') {
+            Some((address, id)) => {
+                let id = Some(id)
+                    .filter(|id| id.bytes().all(|byte| byte.is_ascii_digit()))
+                    .and_then(|id| id.parse::<u64>().ok())
+                    .ok_or_else(|| {
+                        SpectraBridgeError::invalid(
+                            "The scanned code names a network Spectra cannot read.",
+                        )
+                    })?;
+                (address, Some(id))
+            }
             None => (contract_and_chain, None),
         };
-        match function {
-            None | Some("") => Ok(PaymentRequest {
-                recipients: vec![contract.to_string()],
-                token: None,
-                evm_chain_id,
-                amount: self.base_units(&["value"], chain)?,
-            }),
-            Some("transfer") => Ok(PaymentRequest {
-                recipients: self
-                    .param(&["address"])
-                    .map(str::to_string)
-                    .into_iter()
-                    .collect(),
-                token: Some(contract.to_string()),
-                evm_chain_id,
-                // `uint256` counts the token's base units, whose decimals
-                // the code does not carry.
-                amount: None,
-            }),
-            Some(_) => Err(SpectraBridgeError::invalid(
-                "The scanned code asks for a contract call, not a payment.",
-            )),
-        }
-    }
-
-    /// The substrings of the payload that could be an address, most literal
-    /// first.
-    ///
-    /// Deliberately a candidate list rather than one grammar per scheme: the
-    /// payload comes from a camera and the schemes differ per chain, so
-    /// refusing what does not parse as one grammar refuses more real codes
-    /// than it prevents. Every candidate is validated against the chain
-    /// before it is used, which is what makes a loose split safe.
-    fn candidates(&self) -> Vec<String> {
-        fn push(candidates: &mut Vec<String>, value: &str) {
-            let value = value.trim();
-            if !value.is_empty() && !candidates.iter().any(|c| c == value) {
-                candidates.push(value.to_string());
+        let transfer = match function {
+            "" => false,
+            "transfer" => true,
+            _ => {
+                return Err(SpectraBridgeError::invalid(
+                    "The scanned code asks for a contract call, not a payment.",
+                ));
             }
-        }
-        let mut candidates = Vec::new();
-        if self.whole.is_empty() {
-            return candidates;
-        }
-        push(&mut candidates, &self.whole);
-        push(&mut candidates, &self.target);
-        // `ton://transfer/EQ…` puts the address in a path segment.
-        for segment in self.target.split('/') {
-            push(&mut candidates, segment);
-        }
-        candidates
+        };
+        Ok(Eip681Target {
+            address,
+            chain_id,
+            transfer,
+        })
     }
 
-    /// A whole-unit decimal amount: BIP-21's `amount=0.1`.
-    fn whole_units(&self, names: &[&str]) -> Result<Option<String>, SpectraBridgeError> {
-        let Some(text) = self.param(names) else {
+    /// The address of an `algorand:` code whose network is `chain`. ARC-90
+    /// names the network before the address, `gh:` with its genesis hash or
+    /// `net:` with an alias, and MainNet by naming none; ARC-26's extensions
+    /// named it in the query. A key registration or an application call is no
+    /// payment.
+    fn algorand_address(&self, chain: Chain) -> Result<&str, SpectraBridgeError> {
+        if self.addressing_param("type")?.is_some() {
+            return Err(unreadable_code(chain));
+        }
+        let network = chain
+            .algorand_network()
+            .map_err(SpectraBridgeError::failure)?;
+        let hash = |text: &str| {
+            use base64::Engine;
+            base64::engine::general_purpose::URL_SAFE_NO_PAD
+                .decode(text.trim_end_matches('='))
+                .is_ok_and(|hash| hash == network.genesis_hash)
+        };
+        let alias = |text: &str| text == "testnet" && chain == Chain::AlgorandTestnet;
+        let (authority, address) = match self.target.split_once('/') {
+            Some((authority, address)) => (Some(authority), address),
+            None => (None, self.target.as_str()),
+        };
+        let mut named = Vec::new();
+        if let Some(authority) = authority {
+            named.push(match authority.split_once(':') {
+                Some(("gh", text)) => hash(text),
+                Some(("net", text)) => alias(text),
+                // `app/<id>` and `asset/<id>` are queries.
+                _ => return Err(unreadable_code(chain)),
+            });
+        }
+        named.extend(self.addressing_param("gh")?.map(hash));
+        named.extend(self.addressing_param("net")?.map(alias));
+        if named.is_empty() {
+            named.push(chain == Chain::Algorand);
+        }
+        if named.contains(&false) {
+            return Err(another_network(chain));
+        }
+        Ok(address)
+    }
+
+    /// The asset and amount the code asks for, each scheme's amount in the
+    /// unit its standard gives. An amount no standard gives a unit for is not
+    /// read, and the payer enters it. A code asking for what a payment here
+    /// cannot carry is refused.
+    fn asked(&self, chain: Chain, dialect: Dialect, now: u64) -> Result<Asked, SpectraBridgeError> {
+        let coin = |amount| Asked {
+            token: None,
+            amount,
+        };
+        Ok(match dialect {
+            Dialect::Bare => {
+                let asked = self.asked(chain, Dialect::of(chain), now)?;
+                Asked {
+                    amount: asked.amount.filter(|_| Dialect::of(chain) == Dialect::Xrpl),
+                    ..asked
+                }
+            }
+            Dialect::Named => Asked::default(),
+            Dialect::Bip21 => {
+                // BIP-321: none of these may appear twice.
+                for name in ["label", "message", "pop"] {
+                    self.param(&[name])?;
+                }
+                // eCash's additions to BIP-21: a token, an `OP_RETURN`
+                // output the payee finds the payment by, further outputs.
+                if self.param(&["token_id"])?.is_some() {
+                    return Err(another_asset());
+                }
+                if self.has(&["op_return_raw", "empp_raw"]) {
+                    return Err(message_body());
+                }
+                if self.has(&["addr"]) {
+                    return Err(unreadable_code(chain));
+                }
+                coin(self.whole_units("amount", Some(chain))?)
+            }
+            Dialect::Cardano => coin(self.whole_units("amount", Some(chain))?),
+            Dialect::Monero => coin(self.whole_units("tx_amount", Some(chain))?),
+            Dialect::Xrpl => {
+                let currency = self.param(&["currency"])?;
+                if currency.is_some_and(|code| code != "XRP") || self.has(&["issuer"]) {
+                    return Err(another_asset());
+                }
+                coin(self.whole_units("amount", Some(chain))?)
+            }
+            Dialect::SolanaPay => {
+                let token = self.param(&["spl-token"])?.map(str::to_string);
+                // A token's places are its mint's to state, and are checked
+                // where the amount is typed.
+                let places = token.is_none().then_some(chain);
+                Asked {
+                    amount: self.whole_units("amount", places)?,
+                    token,
+                }
+            }
+            Dialect::Eip681 => {
+                let target = self.eip681_target()?;
+                if target.transfer {
+                    // `uint256` counts the token's base units, whose
+                    // decimals the code does not carry.
+                    self.param(&["uint256"])?;
+                    Asked {
+                        token: Some(target.address.to_string()),
+                        amount: None,
+                    }
+                } else {
+                    // In wei, written `2.014e18` for a large value.
+                    coin(self.base_units("value", chain, integer_with_exponent)?)
+                }
+            }
+            Dialect::Sep7 => {
+                // The signed transaction goes to the payee's service, not to
+                // the network, and the payee waits for it there.
+                if self.has(&["callback"]) {
+                    return Err(SpectraBridgeError::invalid(
+                        "The scanned code asks for the signed payment to be handed to a web service, which Spectra does not do.",
+                    ));
+                }
+                // SEP-7: a code naming its origin without a signature is
+                // not a valid request.
+                if self.has(&["origin_domain"]) && !self.has(&["signature"]) {
+                    return Err(unreadable_code(chain));
+                }
+                let token = match (self.param(&["asset_code"])?, self.param(&["asset_issuer"])?) {
+                    (None | Some("XLM"), None) => None,
+                    (Some(code), Some(issuer)) => Some(format!("{code}:{issuer}")),
+                    _ => {
+                        return Err(SpectraBridgeError::invalid(
+                            "The scanned code does not name its asset by both a code and an issuer.",
+                        ));
+                    }
+                };
+                Asked {
+                    amount: self.whole_units("amount", Some(chain))?,
+                    token,
+                }
+            }
+            Dialect::Ton => {
+                if let Some(expiry) = self.param(&["exp"])?
+                    && digits(expiry).ok_or_else(unreadable_parameter)? <= u128::from(now)
+                {
+                    return Err(SpectraBridgeError::invalid(
+                        "The scanned code has expired. Ask for a new one.",
+                    ));
+                }
+                if self.has(&["nft"]) {
+                    return Err(another_asset());
+                }
+                // In nanotons. With a `jetton` it is in that jetton's own
+                // smallest units, whose places the code does not say, so it
+                // is not read: scaled as nanotons, a 6-place jetton's amount
+                // would be a thousandth of what was asked.
+                let token = self.param(&["jetton"])?.map(str::to_string);
+                let amount = self.base_units("amount", chain, digits)?;
+                Asked {
+                    amount: amount.filter(|_| token.is_none()),
+                    token,
+                }
+            }
+            Dialect::Algorand => {
+                // An `asset` asks for an Algorand Standard Asset, which
+                // Spectra does not send.
+                if self.has(&["asset"]) {
+                    return Err(another_asset());
+                }
+                coin(self.base_units("amount", chain, digits)?)
+            }
+        })
+    }
+
+    /// Whether the code names any of `names` with a value.
+    fn has(&self, names: &[&str]) -> bool {
+        self.params
+            .iter()
+            .any(|(key, value)| names.contains(&key.as_str()) && !value.trim().is_empty())
+    }
+
+    /// A whole-unit decimal amount, BIP-21's `amount=0.1`, within the places
+    /// of `coin`'s own coin, or at its own when it is a token's.
+    fn whole_units(
+        &self,
+        name: &str,
+        coin: Option<Chain>,
+    ) -> Result<Option<String>, SpectraBridgeError> {
+        let Some(text) = self.param(&[name])? else {
             return Ok(None);
         };
-        // At its own precision: the asset's is checked where it is typed.
         let places = text
             .split_once('.')
+            .map_or(0, |(_, fraction)| fraction.trim_end_matches('0').len());
+        if coin.is_some_and(|chain| places > usize::from(chain.native_decimals())) {
+            return Err(unreadable_amount());
+        }
+        let written = text
+            .split_once('.')
             .map_or(0, |(_, fraction)| fraction.len());
-        let units = u32::try_from(places)
+        let units = u32::try_from(written)
             .ok()
-            .and_then(|places| crate::amount::input::parse_raw_amount(text, places).ok())
+            .and_then(|written| crate::amount::input::parse_raw_amount(text, written).ok())
             .ok_or_else(unreadable_amount)?;
         Ok((units > 0).then(|| text.to_string()))
     }
 
-    /// An amount in the network coin's base units — wei, nanotons — as a
-    /// whole-unit decimal. EIP-681 writes large values as `2.014e18`.
+    /// An amount in the network coin's base units (wei, nanotons, microAlgos),
+    /// written as `integer` reads it, as a whole-unit decimal.
     fn base_units(
         &self,
-        names: &[&str],
+        name: &str,
         chain: Chain,
+        integer: fn(&str) -> Option<u128>,
     ) -> Result<Option<String>, SpectraBridgeError> {
-        let Some(text) = self.param(names) else {
+        let Some(text) = self.param(&[name])? else {
             return Ok(None);
         };
-        let units = integer_with_exponent(text).ok_or_else(unreadable_amount)?;
+        let units = integer(text).ok_or_else(unreadable_amount)?;
         Ok((units > 0)
             .then(|| crate::amount::decimal::from_units(units, chain.native_decimals().into())))
     }
 }
 
-fn unreadable_amount() -> SpectraBridgeError {
-    SpectraBridgeError::invalid("The scanned code's amount is not a number Spectra can read.")
+fn message_body() -> SpectraBridgeError {
+    SpectraBridgeError::invalid("The scanned code asks for a message body Spectra cannot send.")
 }
 
-/// `1500`, `1.5e3` or `15e2` as the integer it writes; `None` for a
-/// fraction, a sign or anything else.
+/// A whole number in decimal digits alone.
+fn digits(text: &str) -> Option<u128> {
+    Some(text)
+        .filter(|text| text.bytes().all(|byte| byte.is_ascii_digit()))
+        .and_then(|text| text.parse().ok())
+}
+
+/// EIP-681's `number` where it is an integer: `1500`, `+1500`, `1.5e3` or
+/// `15e2`; `None` for a fraction, a negative or anything else.
 fn integer_with_exponent(text: &str) -> Option<u128> {
+    let text = text.strip_prefix('+').unwrap_or(text);
     let (mantissa, exponent) = match text.split_once(['e', 'E']) {
-        Some((mantissa, exponent)) => (mantissa, exponent.parse::<u32>().ok()?),
+        Some((mantissa, exponent)) => (mantissa, u32::try_from(digits(exponent)?).ok()?),
         None => (text, 0),
     };
     let (whole, fraction) = mantissa.split_once('.').unwrap_or((mantissa, ""));
@@ -676,28 +1026,19 @@ fn integer_with_exponent(text: &str) -> Option<u128> {
     digits.checked_mul(10u128.checked_pow(shift)?)
 }
 
-/// `%XX` escapes and `+` for a space, as a query writes them; `None` when the
-/// escapes do not decode to UTF-8.
+/// `%XX` escapes as RFC 3986 writes them, a `+` being itself; `None` when the
+/// escapes are not two hex digits or do not decode to UTF-8.
 fn percent_decoded(text: &str) -> Option<String> {
-    let bytes = text.as_bytes();
-    let mut decoded = Vec::with_capacity(bytes.len());
-    let mut index = 0;
-    while index < bytes.len() {
-        match bytes[index] {
+    let mut bytes = text.bytes();
+    let mut decoded = Vec::with_capacity(text.len());
+    while let Some(byte) = bytes.next() {
+        decoded.push(match byte {
             b'%' => {
-                let hex = text.get(index + 1..index + 3)?;
-                decoded.push(u8::from_str_radix(hex, 16).ok()?);
-                index += 3;
+                let mut nibble = || char::from(bytes.next()?).to_digit(16);
+                u8::try_from(nibble()? * 16 + nibble()?).ok()?
             }
-            b'+' => {
-                decoded.push(b' ');
-                index += 1;
-            }
-            byte => {
-                decoded.push(byte);
-                index += 1;
-            }
-        }
+            byte => byte,
+        });
     }
     String::from_utf8(decoded).ok()
 }
@@ -711,24 +1052,30 @@ fn percent_decoded(text: &str) -> Option<String> {
 fn memo(chain: Chain, code: &PaymentCode) -> Result<Option<PaymentMemo>, SpectraBridgeError> {
     let memo = match chain.mainnet_counterpart() {
         Chain::Ton => {
-            if code.param(&["bin", "init"]).is_some() {
-                return Err(SpectraBridgeError::invalid(
-                    "The scanned code asks for a message body Spectra cannot send.",
-                ));
+            if code.has(&["bin", "init"]) {
+                return Err(message_body());
             }
-            code.param(&["text"]).map(|value| PaymentMemo {
+            code.memo_text("text")?.map(|value| PaymentMemo {
                 kind: PaymentMemoKind::Comment,
                 value: value.to_string(),
             })
         }
-        Chain::Xrp => code.param(&["dt", "tag"]).map(|value| PaymentMemo {
+        Chain::Xrp => code.param(&["dt", "tag"])?.map(|value| PaymentMemo {
             kind: PaymentMemoKind::DestinationTag,
             value: value.to_string(),
         }),
-        Chain::Stellar => match code.param(&["memo"]) {
+        Chain::Stellar => match code.memo_text("memo")? {
             None => None,
             Some(value) => {
-                let kind = match code.param(&["memo_type"]) {
+                let kind = match code.param(&["memo_type"])? {
+                    // SEP-7 names no default. A number is an ID to one payee
+                    // and text to another, and the account is credited by the
+                    // right one alone.
+                    None if value.trim().bytes().all(|byte| byte.is_ascii_digit()) => {
+                        return Err(SpectraBridgeError::invalid(
+                            "The scanned code does not say whether its memo is text or an ID.",
+                        ));
+                    }
                     None | Some("MEMO_TEXT") => PaymentMemoKind::MemoText,
                     Some("MEMO_ID") => PaymentMemoKind::MemoId,
                     Some(other) => {
@@ -748,7 +1095,7 @@ fn memo(chain: Chain, code: &PaymentCode) -> Result<Option<PaymentMemo>, Spectra
         // key and a `memo` as a Memo instruction, and the payee finds the
         // payment by them. A Spectra transfer carries neither.
         Chain::Solana => {
-            if code.param(&["reference", "memo"]).is_some() {
+            if code.has(&["reference", "memo"]) {
                 return Err(SpectraBridgeError::invalid(
                     "The scanned code asks for a reference or memo on the payment, which Spectra cannot attach.",
                 ));
@@ -758,7 +1105,7 @@ fn memo(chain: Chain, code: &PaymentCode) -> Result<Option<PaymentMemo>, Spectra
         // ARC-26's `xnote` is a note the payer sends as written; its
         // `note` is the payer's to change or drop.
         Chain::Algorand => {
-            if code.param(&["xnote"]).is_some() {
+            if code.has(&["xnote"]) {
                 return Err(SpectraBridgeError::invalid(
                     "The scanned code asks for a note on the payment, which Spectra cannot attach.",
                 ));
@@ -769,7 +1116,7 @@ fn memo(chain: Chain, code: &PaymentCode) -> Result<Option<PaymentMemo>, Spectra
         // A transfer here carries none; an integrated address holds its
         // own.
         Chain::Monero => {
-            if code.param(&["tx_payment_id"]).is_some() {
+            if code.has(&["tx_payment_id"]) {
                 return Err(SpectraBridgeError::invalid(
                     "The scanned code asks for a payment ID, which Spectra cannot attach.",
                 ));
@@ -779,8 +1126,8 @@ fn memo(chain: Chain, code: &PaymentCode) -> Result<Option<PaymentMemo>, Spectra
         // A Cosmos SDK or Hedera transaction's memo and a Cardano
         // transaction's message, which an exchange reads to credit a
         // deposit.
-        Chain::Hedera | Chain::Cardano => text_memo(code),
-        cosmos if cosmos.is_cosmos() => text_memo(code),
+        Chain::Hedera | Chain::Cardano => text_memo(code)?,
+        cosmos if cosmos.is_cosmos() => text_memo(code)?,
         _ => None,
     };
     memo.map(|memo| memo.validated(chain))
@@ -789,11 +1136,11 @@ fn memo(chain: Chain, code: &PaymentCode) -> Result<Option<PaymentMemo>, Spectra
 }
 
 /// A code's `memo` parameter as a text memo.
-fn text_memo(code: &PaymentCode) -> Option<PaymentMemo> {
-    code.param(&["memo"]).map(|value| PaymentMemo {
+fn text_memo(code: &PaymentCode) -> Result<Option<PaymentMemo>, SpectraBridgeError> {
+    Ok(code.memo_text("memo")?.map(|value| PaymentMemo {
         kind: PaymentMemoKind::MemoText,
         value: value.to_string(),
-    })
+    }))
 }
 
 #[cfg(test)]
@@ -823,7 +1170,6 @@ mod tests {
             (Chain::Bitcoin, format!("  {BTC}  "), BTC),
             (Chain::Ethereum, format!("ethereum:{EVM}"), EVM),
             (Chain::Ethereum, format!("ethereum:pay-{EVM}@1"), EVM),
-            (Chain::Ethereum, format!("wc://x/{EVM}"), EVM),
         ];
         for (chain, payload, expected) in cases {
             assert_eq!(
@@ -1402,8 +1748,301 @@ mod tests {
         );
     }
 
+    fn refusal(chain: Chain, payload: &str) -> String {
+        match read(chain, payload) {
+            Ok(read) => panic!("{chain} read {payload} as {read:?}"),
+            Err(error) => error.to_string(),
+        }
+    }
+
+    const STELLAR: &str = "GDRXE2BQUC3AZNPVFSCEZ76NJ3WWL25FYFK6RGZGIEKWE4SOOHSUJUJ6";
+    const TON: &str = "UQBVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVR7q";
+    const ALGORAND: &str = "HNVCPPGOW2SC2YVDVDICU3YNONSTEFLXDXREHJR2YBEKDC2Z3IUZSC6YGI";
+
+    /// BIP-21's own example of a code that is invalid as a whole, `req-pop`
+    /// among them (BIP-321), in either case and with no value; its example of
+    /// unknown parameters that may be passed over.
+    #[test]
+    fn a_required_parameter_refuses_the_whole_code() {
+        for query in [
+            "req-somethingyoudontunderstand=50&req-somethingelseyoudontget=999",
+            "amount=1&req-pop=callback%3a",
+            "REQ-NEW=1",
+            "req-new",
+        ] {
+            let code = format!("bitcoin:{BTC}?{query}");
+            assert!(refusal(Chain::Bitcoin, &code).contains("cannot read"));
+            assert!(read_scanned_address(Chain::Bitcoin, code).is_err());
+        }
+        let ignored =
+            format!("bitcoin:{BTC}?somethingyoudontunderstand=50&somethingelseyoudontget=999");
+        assert_eq!(read(Chain::Bitcoin, &ignored).unwrap().address, BTC);
+    }
+
+    /// An address is read from its own network's scheme alone: a link that
+    /// has one in its path is no payment.
+    #[test]
+    fn a_link_with_an_address_in_it_is_refused() {
+        for (chain, code) in [
+            (Chain::Near, "https://example.com/pay?amount=5".to_string()),
+            (Chain::Near, "https://example.com".to_string()),
+            (
+                Chain::Ethereum,
+                format!("https://etherscan.io/token/{TOKEN}"),
+            ),
+            (Chain::Ethereum, format!("wc://x/{EVM}")),
+            (
+                Chain::Ton,
+                format!("https://app.tonkeeper.com/transfer/{TON}?amount=1500000000"),
+            ),
+            (Chain::Ton, format!("ton://{TON}")),
+            (Chain::Ton, format!("ton://transfer/{TON}/{TON}")),
+            (Chain::Bitcoin, format!("bitcoin:x/{BTC}")),
+        ] {
+            read(chain, &code).expect_err(&code);
+            read_scanned_address(chain, code.clone()).expect_err(&code);
+        }
+        assert_eq!(
+            read(Chain::Near, "example.com").unwrap().address,
+            "example.com"
+        );
+    }
+
+    /// `ethereum:` is a code for the EVM networks, not for VeChainThor, whose
+    /// addresses are spelled the same.
+    #[test]
+    fn an_ethereum_code_is_not_a_vechain_payment() {
+        let code = format!("ethereum:{EVM}?value=1e18");
+        assert!(refusal(Chain::Vechain, &code).contains("another network"));
+        assert_eq!(
+            read(Chain::Vechain, EVM).unwrap().address,
+            EVM.to_lowercase()
+        );
+    }
+
+    /// The amount is read in the unit a standard gives it, and left to the
+    /// payer on a network with none.
+    #[test]
+    fn an_amount_without_a_standard_unit_is_not_read() {
+        let tron = "TJRabPrwbZy45sbavfcjinPJC18kjpRTv8";
+        for (chain, code, address) in [
+            (Chain::Tron, format!("tron:{tron}?amount=5"), tron),
+            (Chain::Bitcoin, format!("{BTC}?amount=5"), BTC),
+            (Chain::Ton, format!("{TON}?amount=5000000000"), TON),
+        ] {
+            let scanned = read(chain, &code).unwrap();
+            assert_eq!(scanned.address, normalize_address(chain, address));
+            assert_eq!(scanned.amount, None, "{code}");
+        }
+        // XLS-2 writes an XRP Ledger address so, its amount in XRP.
+        let xrp = read(Chain::Xrp, &format!("{XRP}?dt=123&amount=10")).unwrap();
+        assert_eq!(xrp.amount.as_deref(), Some("10"));
+        assert_eq!(xrp.memo.map(|memo| memo.value), Some("123".into()));
+        // CIP-13 follows BIP-21, in ada.
+        let cardano = "addr1qy8ac7qqy0vtulyl7wntmsxc6wex80gvcyjy33qffrhm7sh927ysx5sftuw0dlft05dz3c7revpf7jx0xnlcjz3g69mq4afdhv";
+        let ada = read(Chain::Cardano, &format!("web+cardano:{cardano}?amount=2.5")).unwrap();
+        assert_eq!(ada.amount.as_deref(), Some("2.5"));
+    }
+
+    /// A code that names two amounts, tags or recipients does not say which
+    /// it asks for; BIP-321's examples among them. A key is read in any case.
+    #[test]
+    fn a_repeated_parameter_refuses_the_code() {
+        for (chain, code) in [
+            (Chain::Bitcoin, format!("bitcoin:{BTC}?amount=42&amount=10")),
+            (Chain::Bitcoin, format!("bitcoin:{BTC}?amount=42&AMOUNT=42")),
+            (
+                Chain::Bitcoin,
+                format!("bitcoin:{BTC}?label=Luke-Jr&label=Matt"),
+            ),
+            (Chain::Xrp, format!("ripple:{XRP}?dt=1&tag=2")),
+            (
+                Chain::Stellar,
+                format!("web+stellar:pay?destination={STELLAR}&destination={STELLAR}"),
+            ),
+            (Chain::Ethereum, format!("ethereum:{EVM}?value=1&value=2")),
+        ] {
+            assert!(refusal(chain, &code).contains("more than once"), "{code}");
+        }
+        let upper = format!("BITCOIN:{}?AMOUNT=0.5", BTC.to_uppercase());
+        let scanned = read(Chain::Bitcoin, &upper).unwrap();
+        assert_eq!(
+            (scanned.address.as_str(), scanned.amount.as_deref()),
+            (BTC, Some("0.5"))
+        );
+        let tag = read(Chain::Xrp, &format!("ripple:{XRP}?DT=7")).unwrap();
+        assert_eq!(tag.memo.map(|memo| memo.value), Some("7".into()));
+    }
+
+    /// SEP-7: `pay` alone is a payment, on the public network unless the
+    /// code names another, of XLM or of an asset with its issuer.
+    #[test]
+    fn a_stellar_code_is_read_as_sep7_states() {
+        // SEP-7's first example of `pay`.
+        let example = "web+stellar:pay?destination=GCALNQQBXAPZ2WIRSDDBMSTAKCUH5SG6U76YBFLQLIXJTF7FE5AX7AOO&amount=120.1234567&memo=skdjfasf&memo_type=MEMO_TEXT&msg=pay%20me%20with%20lumens";
+        let paid = read(Chain::Stellar, example).unwrap();
+        assert_eq!(paid.amount.as_deref(), Some("120.1234567"));
+        assert_eq!(paid.memo.map(|memo| memo.value), Some("skdjfasf".into()));
+
+        for operation in ["tx", "swap", ""] {
+            let code = format!("web+stellar:{operation}?destination={STELLAR}&amount=1");
+            assert!(refusal(Chain::Stellar, &code).contains("not a Stellar payment"));
+        }
+
+        let pay = format!("web+stellar:pay?destination={STELLAR}");
+        let test = "&network_passphrase=Test%20SDF%20Network%20%3B%20September%202015";
+        let public = "&network_passphrase=Public+Global+Stellar+Network+%3B+September+2015";
+        assert!(read(Chain::Stellar, &format!("{pay}{public}")).is_ok());
+        assert!(read(Chain::StellarTestnet, &format!("{pay}{test}")).is_ok());
+        for (chain, code) in [
+            (Chain::Stellar, format!("{pay}{test}")),
+            (Chain::StellarTestnet, pay.clone()),
+        ] {
+            assert!(refusal(chain, &code).contains("another network"));
+            assert!(read_scanned_address(chain, code).is_err());
+        }
+
+        assert!(read(Chain::Stellar, &format!("{pay}&asset_code=XLM")).is_ok());
+        for asset in ["asset_code=USD".into(), format!("asset_issuer={STELLAR}")] {
+            let code = format!("{pay}&amount=5&{asset}");
+            assert!(refusal(Chain::Stellar, &code).contains("both a code and an issuer"));
+        }
+
+        // A number is an ID or a text, and the code has to say which.
+        assert!(refusal(Chain::Stellar, &format!("{pay}&memo=9001")).contains("text or an ID"));
+        // What the payee would wait for elsewhere, and an unsigned origin.
+        let callback = format!("{pay}&callback=url%3Ahttps%3A%2F%2Fexample.com");
+        assert!(refusal(Chain::Stellar, &callback).contains("web service"));
+        read(Chain::Stellar, &format!("{pay}&origin_domain=example.com")).unwrap_err();
+    }
+
+    /// A TON code past its `exp` is refused, and one whose `exp` is no time;
+    /// an address field takes its address all the same.
+    #[test]
+    fn an_expired_ton_code_is_refused() {
+        let code = |exp: &str| format!("ton://transfer/{TON}?amount=1&exp={exp}");
+        let asked = |exp: &str, now| {
+            let code = PaymentCode::parse(&code(exp));
+            code.asked(Chain::Ton, Dialect::Ton, now).is_ok()
+        };
+        assert!(asked("1700000001", 1_700_000_000));
+        assert!(!asked("1700000000", 1_700_000_000));
+        assert!(!asked("soon", 1_700_000_000));
+        assert!(refusal(Chain::Ton, &code("1700000000")).contains("expired"));
+        assert!(read(Chain::Ton, &code("99999999999")).is_ok());
+        assert!(read_scanned_address(Chain::Ton, code("1700000000")).is_ok());
+    }
+
+    /// ARC-90: a code without a network is MainNet's, and one names another
+    /// by its genesis hash or alias. A key registration is no payment.
+    #[test]
+    fn an_algorand_code_is_held_to_its_network() {
+        let main_hash = "wGHE2Pwdvd7S12BL5FaOP20EGYesN73ktiC1qzkkit8";
+        let bare = format!("algorand://{ALGORAND}?amount=1000000#arc26");
+        let named = format!("algorand://gh:{main_hash}/{ALGORAND}?amount=1000000");
+        let test = format!("algorand://net:testnet/{ALGORAND}?amount=1000000");
+        for (chain, code, reads) in [
+            (Chain::Algorand, &bare, true),
+            (Chain::AlgorandTestnet, &bare, false),
+            (Chain::Algorand, &named, true),
+            (Chain::AlgorandTestnet, &named, false),
+            (Chain::Algorand, &test, false),
+            (Chain::AlgorandTestnet, &test, true),
+        ] {
+            let scanned = read(chain, code);
+            assert_eq!(scanned.is_ok(), reads, "{chain} {code}");
+            assert!(scanned.is_err() || scanned.unwrap().amount.as_deref() == Some("1"));
+        }
+        for refused in [
+            format!("algorand://{ALGORAND}?type=keyreg"),
+            format!("algorand://{ALGORAND}?amount=1e6"),
+            format!("algorand://app/{ALGORAND}"),
+        ] {
+            read(Chain::Algorand, &refused).expect_err(&refused);
+        }
+    }
+
+    /// eCash's additions to BIP-21 that a payment here cannot carry: its
+    /// examples of a token, an `OP_RETURN` output and a second recipient.
+    #[test]
+    fn an_ecash_code_for_more_than_a_payment_is_refused() {
+        let address = "ecash:qrwzys2q6xq98vwz0kjn6ulu5m6yljr5fyc909kalg";
+        for query in [
+            "token_id=aed861a31b96934b88c0252ede135cb9700d7649f69191235087a3030e553cb1&token_decimalized_qty=100.12",
+            "amount=100&op_return_raw=0401020304",
+            "amount=100&addr=qrwzys2q6xq98vwz0kjn6ulu5m6yljr5fyc909kalg",
+        ] {
+            let code = format!("{address}?{query}");
+            read(Chain::Ecash, &code).expect_err(&code);
+        }
+    }
+
+    /// An escape is two hex digits and a `+` is not a space: `%+1` is not
+    /// one, `amount=+1` no amount, and a memo with a raw `+` could be either
+    /// text. What follows a raw `#` may be the rest of a tag.
+    #[test]
+    fn an_ambiguous_escape_is_refused() {
+        for (chain, code) in [
+            (Chain::Bitcoin, format!("bitcoin:{BTC}?label=%+1")),
+            (Chain::Bitcoin, format!("bitcoin:{BTC}?amount=+1")),
+            (
+                Chain::Bitcoin,
+                format!("bitcoin:{BTC}?label=Order #5&amount=1"),
+            ),
+            (Chain::Ton, format!("ton://transfer/{TON}?text=a+b")),
+            (Chain::Ton, format!("ton://transfer/{TON}?text=order#42")),
+        ] {
+            read(chain, &code).expect_err(&code);
+        }
+        let plus = read(Chain::Ton, &format!("ton://transfer/{TON}?text=%20a%2Bb")).unwrap();
+        assert_eq!(plus.memo.map(|memo| memo.value), Some(" a+b".into()));
+    }
+
+    /// An amount finer than the coin is not one the network can pay.
+    #[test]
+    fn an_amount_past_the_coins_precision_is_refused() {
+        assert!(read(Chain::Bitcoin, &format!("bitcoin:{BTC}?amount=0.000000001")).is_err());
+        assert!(
+            read(
+                Chain::Bitcoin,
+                &format!("bitcoin:{BTC}?amount=0.1000000000")
+            )
+            .is_ok()
+        );
+    }
+
+    /// A test network's request names its network where the scheme can, and
+    /// a CashAddr address is not prefixed twice.
+    #[test]
+    fn a_test_networks_request_reads_back_on_it_alone() {
+        let bch = "bchtest:qpm2qsznhks23z7629mms6s4cwef74vcwvqcw003ap";
+        for (chain, mainnet, address) in [
+            (Chain::StellarTestnet, Chain::Stellar, STELLAR),
+            (Chain::BitcoinCashTestnet, Chain::BitcoinCash, bch),
+        ] {
+            let uri = payment_request_uri(chain, address.into(), Some("1.5".into()), None).unwrap();
+            let scanned = read(chain, &uri).unwrap();
+            assert_eq!(scanned.address, address, "{uri}");
+            assert_eq!(scanned.amount.as_deref(), Some("1.5"), "{uri}");
+            assert!(read(mainnet, &uri).is_err(), "{uri}");
+        }
+        assert!(read(Chain::BitcoinCashTestnet, &format!("bitcoincash:{bch}")).is_err());
+    }
+
+    /// ZIP-321's parameters are its scheme's: after a bare address a memo
+    /// would be passed over.
+    #[test]
+    fn a_bare_zcash_address_takes_no_parameters() {
+        let address = "tmEZhbWHTpdKMw5it8YDspUXSMGQyFwovpU";
+        assert_eq!(read(Chain::ZcashTestnet, address).unwrap().address, address);
+        assert!(read(Chain::ZcashTestnet, &format!("{address}?memo=x")).is_err());
+        assert!(read(Chain::ZcashTestnet, &format!("zcash:{address}?req-new=1")).is_err());
+    }
+
     #[test]
     fn integers_with_exponents() {
+        assert_eq!(integer_with_exponent("+15e2"), Some(1500));
+        assert_eq!(integer_with_exponent("15e+2"), None);
         assert_eq!(integer_with_exponent("1500"), Some(1500));
         assert_eq!(integer_with_exponent("1.5e3"), Some(1500));
         assert_eq!(integer_with_exponent("1.50e1"), Some(15));

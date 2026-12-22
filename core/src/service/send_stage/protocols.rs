@@ -49,6 +49,31 @@ pub(super) fn require_reviewed_fee(
     }
 }
 
+/// The most a transaction priced at `priced` is signed to pay, in the
+/// network's smallest unit: that, or the reviewed fee where it is lower.
+/// `least` is what `priced` comes to with no more headroom than the network
+/// needs to take the transaction; a review below it is refused
+/// ([`require_reviewed_fee`]).
+///
+/// For a network whose price moves between a quote and the build, or whose
+/// node draws part of it at random: a small rise comes out of the headroom
+/// rather than sending the person back to review.
+pub(super) fn fee_within_review(
+    chain: Chain,
+    request: &crate::send::SendExecutionRequest,
+    priced: u128,
+    least: u128,
+) -> Result<u128, SpectraBridgeError> {
+    require_reviewed_fee(chain, request, least)?;
+    Ok(request
+        .fee_amount
+        .as_ref()
+        .and_then(|reviewed| {
+            crate::amount::decimal::to_units(reviewed, u32::from(chain.native_decimals()))
+        })
+        .map_or(priced, |reviewed| priced.min(reviewed)))
+}
+
 impl WalletService {
     /// Verify the persisted transaction against current chain state without
     /// substituting new fields. Used before signing and before its first send.

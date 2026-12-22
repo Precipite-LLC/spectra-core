@@ -335,7 +335,11 @@ async fn a_quote_is_the_most_a_transfer_can_cost_and_what_is_left_after_it() {
     let max_fee = crate::send::filecoin::MAX_FEE;
     let preview = wallet
         .service
-        .preview_filecoin_send(Chain::Filecoin, SENDER, Some(RECIPIENT))
+        .preview_filecoin_send(
+            Chain::Filecoin,
+            SENDER,
+            Some((RECIPIENT, 1_500_000_000_000_000_000)),
+        )
         .await
         .unwrap();
     assert_eq!(preview.estimated_network_fee, units(fee));
@@ -354,7 +358,11 @@ async fn a_quote_is_the_most_a_transfer_can_cost_and_what_is_left_after_it() {
     node.balance.store(0, Ordering::SeqCst);
     let empty = wallet
         .service
-        .preview_filecoin_send(Chain::Filecoin, SENDER, Some(RECIPIENT))
+        .preview_filecoin_send(
+            Chain::Filecoin,
+            SENDER,
+            Some((RECIPIENT, 1_500_000_000_000_000_000)),
+        )
         .await
         .unwrap();
     assert_eq!(empty.estimated_network_fee, units(max_fee));
@@ -383,7 +391,7 @@ async fn the_quoted_maximum_builds() {
     for to in [RECIPIENT, ETHEREUM, ACTOR, EVM_ACTOR] {
         let named = wallet
             .service
-            .preview_filecoin_send(Chain::Filecoin, SENDER, Some(to))
+            .preview_filecoin_send(Chain::Filecoin, SENDER, Some((to, 1)))
             .await
             .unwrap();
         for (quote, exact) in [(&named, true), (&unnamed, false)] {
@@ -398,6 +406,65 @@ async fn the_quoted_maximum_builds() {
             }
         }
     }
+}
+
+/// The quote is the most the message the build makes can cost: of the
+/// amount entered, not of the balance.
+#[tokio::test]
+async fn a_quote_is_the_fee_the_build_prices() {
+    let node = Node::new();
+    node.gas_per_value_byte.store(1_300, Ordering::SeqCst);
+    let (wallet, _server) = wallet(node.clone()).await;
+    let mut fees = Vec::new();
+    for (amount, units) in [("0.000000000000000001", 1), ("4", 4 * 10u128.pow(18))] {
+        let quote = wallet
+            .service
+            .preview_filecoin_send(Chain::Filecoin, SENDER, Some((RECIPIENT, units)))
+            .await
+            .unwrap();
+        let mut request = wallet.request(RECIPIENT, amount);
+        request.fee_amount = Some(quote.estimated_network_fee.clone());
+        let built = wallet.build(request).await.unwrap();
+        let fee = prepared(&wallet, &built).await.maximum_fee().unwrap();
+        assert_eq!(
+            crate::amount::decimal::from_units(fee, 18),
+            quote.estimated_network_fee
+        );
+        fees.push(fee);
+    }
+    assert!(fees[0] < fees[1]);
+}
+
+/// A message never pays more than the fee reviewed: an estimate up to a
+/// third above it has its fee cap cut to what the review pays for, and
+/// its premium to that cap; one further above is refused.
+#[tokio::test]
+async fn a_build_priced_above_its_review_is_refused() {
+    let node = Node::new();
+    let (wallet, _server) = wallet(node.clone()).await;
+    let reviewed = u128::from(GAS_LIMIT) * 90_000;
+    let build = |fee_cap: u64| {
+        node.fee_cap.store(fee_cap, Ordering::SeqCst);
+        let mut request = wallet.request(RECIPIENT, "1");
+        request.fee_amount = Some(crate::amount::decimal::from_units(reviewed, 18));
+        wallet.build(request)
+    };
+    for asked in [101_213, 120_000] {
+        let built = build(asked).await.unwrap();
+        let message = prepared(&wallet, &built).await;
+        assert_eq!((message.gas_fee_cap, message.gas_premium), (90_000, 90_000));
+        assert_eq!(message.maximum_fee(), Some(reviewed));
+        let stored = wallet.service.load_send_artifact(built.id).await.unwrap();
+        assert_eq!(
+            stored.request.fee_amount,
+            Some(crate::amount::decimal::from_units(reviewed, 18))
+        );
+    }
+    assert_eq!(
+        refusal(build(120_001).await),
+        "Network fee changed; build and review again"
+    );
+    assert_eq!(wallet.service.list_sends().await.unwrap().len(), 2);
 }
 
 /// The composer's quote prices the transfer to the recipient named, as the

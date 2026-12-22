@@ -5,7 +5,7 @@ use std::sync::Arc;
 
 use starknet_crypto::Felt;
 
-use super::protocols::StagedAmount;
+use super::protocols::{StagedAmount, fee_within_review};
 use super::*;
 use crate::api::starknet_json_rpc::{FeeEstimate, ResourceBounds, StarknetClient};
 use crate::derivation::starknet::{decode_address, felt_hex, parse_felt};
@@ -69,30 +69,67 @@ async fn sending_account(
     }
 }
 
-/// The bounds an estimate's transactions get, headroom above what each
-/// used: the deployment's when there is one, then the transfer's.
-async fn estimate_bounds(
+/// The headroom above an estimate's amounts, and above its prices.
+const HEADROOM_PERCENT: u128 = crate::registry::STARKNET_FEE_HEADROOM_PERCENT;
+
+/// The least headroom above an estimate's prices a transfer is signed with.
+/// A block runs a transaction only while every price is within its bounds,
+/// and a price moves a little from one block to the next.
+const LEAST_PRICE_HEADROOM_PERCENT: u128 = HEADROOM_PERCENT / 2;
+
+/// A node's estimates of a transfer: its own, and that of the deployment
+/// before it when there is one.
+struct TransferEstimate {
+    transfer: FeeEstimate,
+    deployment: Option<FeeEstimate>,
+}
+
+/// The node's estimates of `unpriced`.
+async fn estimate(
     client: &StarknetClient,
     unpriced: &PreparedStarknetTransfer,
-) -> Result<(ResourceBounds, Option<ResourceBounds>), SpectraBridgeError> {
+) -> Result<TransferEstimate, SpectraBridgeError> {
     let (deploy, invoke) = unpriced.unsigned(ResourceBounds::ZERO, ResourceBounds::ZERO);
     let requests: Vec<serde_json::Value> = deploy
         .iter()
         .map(|deploy| deploy.request_body(true))
         .chain([invoke.request_body(true)])
         .collect();
-    let estimates = client.estimate_fees(&requests).await?;
-    let bounds = |estimate: &FeeEstimate| {
-        estimate
-            .bounds(crate::registry::STARKNET_FEE_HEADROOM_PERCENT)
-            .ok_or_else(|| SpectraBridgeError::failure("Starknet fee bounds overflow"))
+    let (transfer, deployment) = match client.estimate_fees(&requests).await?.as_slice() {
+        [transfer] if deploy.is_none() => (*transfer, None),
+        [deployment, transfer] if deploy.is_some() => (*transfer, Some(*deployment)),
+        _ => {
+            return Err(SpectraBridgeError::failure(
+                "Starknet fee estimate: one estimate per transaction",
+            ));
+        }
     };
-    match estimates.as_slice() {
-        [transfer] => Ok((bounds(transfer)?, None)),
-        [deployment, transfer] => Ok((bounds(transfer)?, Some(bounds(deployment)?))),
-        _ => Err(SpectraBridgeError::failure(
-            "Starknet fee estimate: one estimate per transaction",
-        )),
+    Ok(TransferEstimate {
+        transfer,
+        deployment,
+    })
+}
+
+impl TransferEstimate {
+    /// `unpriced` bounded [`HEADROOM_PERCENT`] above the amounts estimated
+    /// and `price_percent` above the prices, and the most it can then cost.
+    fn priced(
+        &self,
+        unpriced: &PreparedStarknetTransfer,
+        price_percent: u128,
+    ) -> Result<(PreparedStarknetTransfer, u128), SpectraBridgeError> {
+        let bounds = |estimate: &FeeEstimate| {
+            estimate
+                .bounds(HEADROOM_PERCENT, price_percent)
+                .ok_or_else(|| SpectraBridgeError::failure("Starknet fee bounds overflow"))
+        };
+        let mut priced = unpriced.clone();
+        priced.resource_bounds = bounds(&self.transfer)?;
+        if let (Some(deployment), Some(estimate)) = (&mut priced.deployment, &self.deployment) {
+            deployment.resource_bounds = bounds(estimate)?;
+        }
+        let fee = priced.max_fee()?;
+        Ok((priced, fee))
     }
 }
 
@@ -168,12 +205,23 @@ impl WalletService {
                 deploying.map(|key| (key, ResourceBounds::ZERO)),
             ),
         )?;
-        let (transfer_bounds, deploy_bounds) = estimate_bounds(&client, &unpriced).await?;
-        let prepared = crate::send::starknet::prepare_transfer(
+        // The bounds take what the review leaves of the headroom above the
+        // prices.
+        let estimate = estimate(&client, &unpriced).await?;
+        let budget = fee_within_review(
             chain,
-            terms(nonce, transfer_bounds, deploying.zip(deploy_bounds)),
+            request,
+            estimate.priced(&unpriced, HEADROOM_PERCENT)?.1,
+            estimate.priced(&unpriced, LEAST_PRICE_HEADROOM_PERCENT)?.1,
         )?;
-        let max_fee = prepared.max_fee()?;
+        let mut price_percent = HEADROOM_PERCENT;
+        let (prepared, max_fee) = loop {
+            let (prepared, fee) = estimate.priced(&unpriced, price_percent)?;
+            if fee <= budget {
+                break (prepared, fee);
+            }
+            price_percent -= 1;
+        };
         let strk = if token == fee_token {
             held
         } else {
@@ -301,14 +349,21 @@ impl WalletService {
         Ok(client.fetch_nonce(&prepared.sender).await? > prepared.nonce)
     }
 
-    /// A Starknet send's quote: the most a transfer of STRK from `address`
-    /// can cost — with the account's deployment when it has none — and what
-    /// its STRK can pay. The estimate moves at most one fri to a placeholder
-    /// recipient, so an empty account is quoted too.
+    /// A Starknet send's quote: the most the transfer of `amount` of `token`
+    /// (STRK with none named) from `address` to `recipient` can cost — with
+    /// the account's deployment when it has none — and what its STRK can
+    /// pay. The estimate is of the transfer the build makes, of what the
+    /// account holds where that is less, so an empty account is quoted too.
+    /// With no recipient named it pays an address that holds none of the
+    /// token, whose balance it creates: the network charges for storage a
+    /// transaction allocates.
     pub(in crate::service) async fn preview_starknet_send(
         &self,
         chain: Chain,
         address: &str,
+        recipient: Option<&str>,
+        token: Option<&str>,
+        amount: u128,
     ) -> Result<SendPreview, SpectraBridgeError> {
         let network = chain.starknet_network()?;
         let client = self
@@ -322,6 +377,16 @@ impl WalletService {
             )
             .await?;
         let sender = decode_address(chain, address)?;
+        let fee_token = parse_felt(network.fee_token)
+            .ok_or_else(|| SpectraBridgeError::failure("Invalid Starknet fee token"))?;
+        let token = match token {
+            Some(contract) => decode_address(chain, contract)?,
+            None => fee_token,
+        };
+        let recipient = match recipient {
+            Some(recipient) => decode_address(chain, recipient)?,
+            None => Felt::from_bytes_be_slice(&rand::random::<[u8; 31]>()),
+        };
         let public_key = self
             .app_state()
             .await
@@ -331,6 +396,11 @@ impl WalletService {
             .and_then(|wallet| wallet.starknet_public_key.clone());
         let account = sending_account(&client, chain, &sender, public_key.as_deref()).await?;
         let balance = client.fetch_balance(chain, &sender).await?;
+        let held = if token == fee_token {
+            balance
+        } else {
+            client.fetch_token_balance(&token, &sender).await?
+        };
         let (nonce, deployment) = match account {
             StarknetAccount::Deployed { nonce } => (nonce, None),
             StarknetAccount::Undeployed { public_key } => (
@@ -350,26 +420,16 @@ impl WalletService {
         let quoted = PreparedStarknetTransfer {
             chain_id: network.chain_id.to_string(),
             sender,
-            token: parse_felt(network.fee_token)
-                .ok_or_else(|| SpectraBridgeError::failure("Invalid Starknet fee token"))?,
-            recipient: Felt::ONE,
-            amount: balance.min(1),
+            token,
+            recipient,
+            amount: amount.min(held),
             nonce,
             resource_bounds: ResourceBounds::ZERO,
             deployment,
         };
-        let (transfer_bounds, deploy_bounds) = estimate_bounds(&client, &quoted).await?;
-        let priced = PreparedStarknetTransfer {
-            resource_bounds: transfer_bounds,
-            deployment: quoted.deployment.map(|deployment| {
-                crate::send::starknet::PreparedStarknetDeployment {
-                    resource_bounds: deploy_bounds.unwrap_or(ResourceBounds::ZERO),
-                    ..deployment
-                }
-            }),
-            ..quoted
-        };
-        let fee = priced.max_fee()?;
+        let (_, fee) = estimate(&client, &quoted)
+            .await?
+            .priced(&quoted, HEADROOM_PERCENT)?;
         let units = |amount: u128| {
             crate::amount::decimal::from_units(amount, u32::from(chain.native_decimals()))
         };

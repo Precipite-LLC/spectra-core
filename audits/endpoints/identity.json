@@ -1237,7 +1237,7 @@
   },
   {
    "chain": "scroll",
-   "endpoint": "https://scroll.blockscout.com",
+   "endpoint": "https://scrollscan.com",
    "api": "blockscout",
    "capabilities": [
     "history",
@@ -1246,7 +1246,7 @@
    ],
    "checked": true,
    "reachable": true,
-   "detail": "answered; its API cannot name its network"
+   "detail": "answered; its API cannot name its network (host as of 2026-12-22)"
   },
   {
    "chain": "mantle",
@@ -2144,16 +2144,15 @@
   },
   {
    "chain": "manta-pacific",
-   "endpoint": "https://pacific-explorer.manta.network",
+   "endpoint": "https://manta-pacific.edge.calderaexplorer.xyz",
    "api": "blockscout",
    "capabilities": [
     "history",
-    "token-history",
-    "token-discovery"
+    "token-history"
    ],
    "checked": true,
    "reachable": true,
-   "detail": "answered; its API cannot name its network"
+   "detail": "answered; its API cannot name its network (host and claims as of 2026-12-22)"
   },
   {
    "chain": "metis",

@@ -16,6 +16,7 @@ use crate::send::stages::{
 use crate::store::TransactionStatusChange;
 use crate::store::persistence_models::{TransactionFailure, TransactionRecord};
 use crate::store::wallet_domain::TransactionStatus;
+use futures::{StreamExt, TryStreamExt};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 /// Bitcoin Core's incremental relay fee before version 29.1, in sat/vB: a
@@ -203,6 +204,26 @@ impl WalletService {
         })
         .await
     }
+}
+
+/// Whether `transaction` may put an inscription or a rune in an output that
+/// none of its inputs carried. ord reads an inscription from an envelope in
+/// the tapscript of an input's witness, whose protocol is a push of `ord`, so
+/// any witness item holding those bytes counts; and it mints and etches only
+/// by a runestone, an output whose script starts `OP_RETURN OP_13`. A txid
+/// does not commit to witnesses: an input with neither a witness nor an
+/// input script was served without its witness, which may have held one.
+fn creates_assets(transaction: &bitcoin::Transaction) -> bool {
+    transaction.input.iter().any(|input| {
+        input
+            .witness
+            .iter()
+            .any(|item| item.windows(3).any(|bytes| bytes == b"ord"))
+            || (input.witness.is_empty() && input.script_sig.is_empty())
+    }) || transaction
+        .output
+        .iter()
+        .any(|output| output.script_pubkey.as_bytes().starts_with(&[0x6a, 0x5d]))
 }
 
 /// The sat/vB rate `fee` pays over `vsize`, to one decimal place, rounded
@@ -491,8 +512,6 @@ impl WalletService {
             .into_iter()
             .find(|source| source.script_pubkey == output.script_pubkey.as_bytes())
             .ok_or_else(|| SpectraBridgeError::invalid("The output does not pay this wallet"))?;
-        self.pending_plain_output(chain, &source.address, txid, vout)
-            .await?;
         // The parent's fee from what each input spends, read from its own
         // transaction; each confirmed, so parent and child are the whole
         // package that a miner weighs.
@@ -521,6 +540,8 @@ impl WalletService {
                 .checked_add(value)
                 .ok_or_else(|| SpectraBridgeError::failure("input total overflow"))?;
         }
+        self.pending_plain_output(chain, &source.address, txid, &parent, vout)
+            .await?;
         let parent_fee = parent
             .output
             .iter()
@@ -625,13 +646,21 @@ impl WalletService {
         .await
     }
 
-    /// An unconfirmed output at `address` that its indexer still lists as
-    /// unspent and its Ordinals indexer as carrying nothing else.
+    /// An unconfirmed output of `parent`, the transaction `txid` read from
+    /// bytes that hash to it, at `address`: its indexer still lists it as
+    /// unspent, its Ordinals indexer as carrying nothing else, and it can
+    /// carry nothing. The list alone does not say so, as the Ordinals indexer
+    /// may not have read the transaction for assets yet. By ord's rules an
+    /// output carries only what its transaction's inputs carried, what an
+    /// inscription envelope in an input's witness creates there, and what a
+    /// runestone mints or etches: so the parent has neither, and each input
+    /// spends an output the indexer states plain in a block it has indexed.
     async fn pending_plain_output(
         &self,
         chain: Chain,
         address: &str,
         txid: Txid,
+        parent: &bitcoin::Transaction,
         vout: u32,
     ) -> Result<(), SpectraBridgeError> {
         let listed = self
@@ -647,9 +676,13 @@ impl WalletService {
                 "The transaction is confirmed already",
             ));
         }
-        if !self
-            .ordinals_client(chain)
-            .await?
+        if creates_assets(parent) {
+            return Err(SpectraBridgeError::invalid(
+                "The transaction may create an inscription or move runes, so its unconfirmed output cannot be spent",
+            ));
+        }
+        let ordinals = self.ordinals_client(chain).await?;
+        if !ordinals
             .fetch_plain_outpoints(address)
             .await?
             .items
@@ -657,6 +690,26 @@ impl WalletService {
         {
             return Err(SpectraBridgeError::invalid(
                 "The output carries an inscription or a rune, or the Ordinals indexer does not list it",
+            ));
+        }
+        let indexed = ordinals.fetch_indexed_height().await?;
+        let spent: Vec<(Txid, u32)> = parent
+            .input
+            .iter()
+            .map(|input| {
+                let output = input.previous_output;
+                (output.txid.into(), output.vout)
+            })
+            .collect();
+        let ordinals = &ordinals;
+        let plain = futures::stream::iter(spent)
+            .map(|(txid, vout)| ordinals.is_indexed_plain_output(txid, vout, indexed))
+            .buffered(4)
+            .try_all(|plain| async move { plain })
+            .await?;
+        if !plain {
+            return Err(SpectraBridgeError::invalid(
+                "The transaction spends a coin the Ordinals indexer does not list as plain, so its output may carry an inscription or a rune; try again later",
             ));
         }
         Ok(())
@@ -735,22 +788,19 @@ impl WalletService {
             }
             Some(WalletOperation::ChildPaysForParent { parent, vout, .. }) => {
                 let input = &prepared.inputs[0];
-                self.pending_plain_output(chain, &input.source.address, input.utxo.txid, *vout)
-                    .await?;
                 let txid: Txid = parent
                     .parse()
                     .map_err(|_| SpectraBridgeError::invalid("Invalid txid"))?;
-                let output = self
+                let parent = self
                     .utxo_client(chain, &[EndpointCapability::Utxo])
                     .await?
                     .fetch_verified_transaction(txid)
-                    .await?
-                    .output
-                    .get(*vout as usize)
-                    .cloned()
-                    .ok_or_else(|| {
-                        SpectraBridgeError::failure("The transaction has no such output")
-                    })?;
+                    .await?;
+                self.pending_plain_output(chain, &input.source.address, txid, &parent, *vout)
+                    .await?;
+                let output = parent.output.get(*vout as usize).cloned().ok_or_else(|| {
+                    SpectraBridgeError::failure("The transaction has no such output")
+                })?;
                 if output.value.to_sat() != input.utxo.value
                     || output.script_pubkey.as_bytes() != input.utxo.script_pubkey
                 {

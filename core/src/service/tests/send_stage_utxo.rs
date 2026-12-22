@@ -633,6 +633,27 @@ fn ordinals_answer(
                 None => Value::Null,
             })
         }
+        ["utxo", txid, vout] => {
+            let outpoint = (txid.to_string(), vout.parse().unwrap());
+            let unconfirmed = ledger
+                .transactions
+                .get(*txid)
+                .is_some_and(|(_, confirmations)| *confirmations == 0);
+            let listed = inscriptions_of(&outpoint);
+            let count = listed.len() + usize::from(ledger.inscribed.contains(&outpoint));
+            answer(json!({
+                "txid": txid, "vout": outpoint.1, "satoshi": 1, "scriptPk": "",
+                // UniSat's height of an unconfirmed output.
+                "height": if unconfirmed {
+                    4_194_303
+                } else if ledger.unindexed.as_ref() == Some(&outpoint) {
+                    2
+                } else {
+                    1
+                },
+                "isSpent": true, "inscriptionsCount": count, "inscriptions": listed,
+            }))
+        }
         ["runes", "utxo", txid, vout, "balance"] => answer(json!(
             ledger
                 .runes
@@ -4045,6 +4066,107 @@ async fn a_pending_payment_to_the_wallet_is_sped_up_by_its_child() {
         refused.to_string().contains("another unconfirmed"),
         "{refused}"
     );
+}
+
+/// The child of a pending payment is built only where the payment can carry
+/// no inscription and no rune, though the Ordinals indexer lists it plain:
+/// its parent reveals no inscription, has no runestone and was served with
+/// its witness, and what the parent spends is stated plain in a block the
+/// indexer has indexed. What the indexer states is read again at signing.
+#[tokio::test]
+async fn a_child_spends_only_a_payment_that_can_carry_no_asset() {
+    let chain = Chain::BitcoinTestnet;
+    let account = Account::new(chain).await;
+    let receive = crate::send::account_utxo::source_script(chain, &account.receive.0).unwrap();
+    let (funding, _, _) = account.transaction(3, (P2PKH.to_vec(), 1), (P2PKH.to_vec(), 60_000), 6);
+    let spent = (funding.clone(), 1);
+    // Each parent pays the wallet 50,000 of the same 60,000.
+    let pay = |witness: &[Vec<u8>], extra: Option<Vec<u8>>| {
+        let parent = bitcoin::Transaction {
+            version: bitcoin::transaction::Version::TWO,
+            lock_time: bitcoin::absolute::LockTime::ZERO,
+            input: vec![bitcoin::TxIn {
+                previous_output: bitcoin::OutPoint {
+                    txid: funding.parse().unwrap(),
+                    vout: 1,
+                },
+                witness: bitcoin::Witness::from_slice(witness),
+                ..Default::default()
+            }],
+            output: [
+                (receive.clone(), 50_000),
+                (extra.unwrap_or(P2PKH.to_vec()), 9_000),
+            ]
+            .into_iter()
+            .map(|(script, value)| bitcoin::TxOut {
+                value: bitcoin::Amount::from_sat(value),
+                script_pubkey: bitcoin::ScriptBuf::from_bytes(script),
+            })
+            .collect(),
+        };
+        let txid = parent.compute_txid().to_string();
+        let mut ledger = account.ledger.lock().unwrap();
+        ledger.transactions.insert(
+            txid.clone(),
+            (bitcoin::consensus::encode::serialize_hex(&parent), 0),
+        );
+        ledger
+            .outputs
+            .insert(account.receive.0.clone(), vec![(txid.clone(), 0, 50_000)]);
+        txid
+    };
+    let build = |txid: String| {
+        account
+            .service
+            .build_bitcoin_child_pays_for_parent("w".into(), txid, 0, "20".into())
+    };
+    let signature = vec![1u8; 64];
+    // OP_FALSE OP_IF "ord" OP_ENDIF, then its control block.
+    let reveal = vec![0x00, 0x63, 0x03, b'o', b'r', b'd', 0x68];
+    for (witness, extra) in [
+        (vec![signature.clone(), reveal, vec![0xc0; 33]], None),
+        (vec![signature.clone()], Some(vec![0x6a, 0x5d, 0x01, 0x00])),
+        (Vec::new(), None),
+    ] {
+        let refused = build(pay(&witness, extra)).await.unwrap_err().to_string();
+        assert!(refused.contains("may create an inscription"), "{refused}");
+    }
+    let plain = pay(&[signature], None);
+    let built = build(plain.clone()).await.unwrap();
+    let sign = || {
+        account
+            .service
+            .sign_send(built.id.clone(), built.review_digest.clone(), None, None)
+    };
+    type Change = fn(&mut Ledger, (String, u32));
+    for change in [
+        (|ledger, _| ledger.lagging = true) as Change,
+        |ledger, spent| ledger.unindexed = Some(spent),
+        |ledger, spent| {
+            ledger
+                .inscriptions
+                .push((format!("{}i0", "cc".repeat(32)), 1, spent))
+        },
+        |ledger, spent| {
+            ledger.inscribed.insert(spent);
+        },
+        |ledger, spent| {
+            ledger.runes.insert(spent, vec![("840000:1".into(), 5)]);
+        },
+    ] {
+        change(&mut account.ledger.lock().unwrap(), spent.clone());
+        for refused in [build(plain.clone()).await.err(), sign().await.err()] {
+            let refused = refused.unwrap().to_string();
+            assert!(refused.contains("does not list as plain"), "{refused}");
+        }
+        let mut ledger = account.ledger.lock().unwrap();
+        ledger.lagging = false;
+        ledger.unindexed = None;
+        ledger.inscriptions.clear();
+        ledger.inscribed.clear();
+        ledger.runes.clear();
+    }
+    sign().await.unwrap();
 }
 
 /// A send to a silent payment address reviews a pending output and signs

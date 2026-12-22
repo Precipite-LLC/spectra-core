@@ -172,7 +172,9 @@ impl SubstrateClient {
     }
 
     /// The pinned context and the runtime metadata it was read from: the
-    /// metadata every call is built by is the one whose hash it signs.
+    /// metadata every call is built by is the one whose hash it signs. A
+    /// node whose runtime version is not the one the metadata names is
+    /// refused: the name and version go into that hash and are signed.
     async fn pinned_runtime(
         &self,
         chain: Chain,
@@ -183,8 +185,14 @@ impl SubstrateClient {
         let version = self
             .rpc_call("state_getRuntimeVersion", json!([block_hash]))
             .await?;
-        let (spec_name, spec_version, transaction_version) = decode_runtime_version(&version)?;
+        let stated = decode_runtime_version(&version)?;
         let metadata = self.metadata_at(&block_hash).await?;
+        let (spec_name, spec_version, transaction_version) = metadata.runtime_version()?;
+        if stated != (spec_name.clone(), spec_version, transaction_version) {
+            return Err(ApiError::decode(
+                "Substrate runtime version does not match its metadata",
+            ));
+        }
         let (transfer_pallet, transfer_call, existential_deposit, extensions, block_hash_count) =
             metadata.contract(chain)?;
         let metadata_hash = metadata.metadata_hash(chain, &spec_name, spec_version)?;

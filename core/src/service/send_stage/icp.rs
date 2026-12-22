@@ -4,6 +4,12 @@ use super::protocols::{StagedAmount, protocol_u64};
 use super::*;
 use crate::send::payload::SignedPayload;
 
+/// How far past a transfer's ingress expiry, in milliseconds, this device's
+/// clock and the ledger's newest block must both be before Rosetta's not
+/// finding it shows it never ran. The rule needs none; Rosetta may answer
+/// from several nodes, one of which may be a little behind another.
+const UNLANDED_MARGIN_MS: u64 = 60_000;
+
 impl WalletService {
     pub(super) async fn prepare_icp(
         &self,
@@ -90,6 +96,58 @@ impl WalletService {
             PreparedPayload::IcpStaking(p) => (now * 1_000_000_000.0) as u64 >= p.ingress_expiry_ns,
             _ => false,
         })
+    }
+
+    /// Whether a signed ledger transfer that a status read did not find ran:
+    /// once its ingress expiry is [`UNLANDED_MARGIN_MS`] behind both this
+    /// device's clock and the newest ledger block of a Rosetta node that
+    /// holds the whole ledger, that node, asked next, has it or proves it
+    /// never did. A canister does not start a call past its `ingress_expiry`
+    /// (the IC interface specification), the ledger dates a block by the
+    /// time it runs at and refuses one dated before the last, and every
+    /// transfer it makes is a block, found by the transfer's hash. Open
+    /// until then. A staking call's outcome is its certified receipts'.
+    pub(in crate::service) async fn icp_unlanded(
+        &self,
+        chain: Chain,
+        stored: &StoredSend,
+    ) -> Result<crate::service::pending_status::UnlandedSend, SpectraBridgeError> {
+        use crate::api::error::ApiError;
+        use crate::api::transaction_status::TransactionStatus;
+        use crate::service::pending_status::UnlandedSend;
+        let PreparedPayload::Icp(prepared) = &stored.prepared else {
+            return Ok(UnlandedSend::Open);
+        };
+        let Some(hash) = stored
+            .submission
+            .as_ref()
+            .and_then(|submission| submission.transaction_hash.as_deref())
+        else {
+            return Ok(UnlandedSend::Open);
+        };
+        let closes = prepared
+            .ingress_expiry_ns
+            .div_ceil(1_000_000)
+            .saturating_add(UNLANDED_MARGIN_MS);
+        if crate::store::now_unix() * 1000.0 < closes as f64 {
+            return Ok(UnlandedSend::Open);
+        }
+        let endpoints = self
+            .endpoints_for(chain, &[EndpointCapability::Verification])
+            .await?;
+        Ok(crate::api::http::race(&endpoints, |endpoint| async move {
+            let rosetta = IcpClient::new(Arc::new(vec![endpoint]));
+            if rosetta.fetch_whole_ledger_time().await? < closes {
+                return Err(ApiError::rejected(
+                    "ICP Rosetta has not reached the transfer's expiry",
+                ));
+            }
+            Ok(match rosetta.fetch_transaction_status(hash).await? {
+                TransactionStatus::Pending => UnlandedSend::Expired,
+                status => UnlandedSend::Landed(status),
+            })
+        })
+        .await?)
     }
 }
 

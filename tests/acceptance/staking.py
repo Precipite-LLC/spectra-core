@@ -112,9 +112,11 @@ class Node(JsonRpc):
         if method == 'getGenesisHash':
             return '5eykt4UsFv8P8NJdTREpY1vzqKqZKvdpKuc147dw2N9d'
         if method == 'getLatestBlockhash':
-            return {'value': {'blockhash': b58encode(bytes([0x33]) * 32), 'lastValidBlockHeight': 1000}}
+            return {'context': {'slot': 1}, 'value': {'blockhash': b58encode(bytes([0x33]) * 32), 'lastValidBlockHeight': 1000}}
         if method == 'isBlockhashValid':
             return {'value': s['block_valid']}
+        if method == 'getEpochInfo':
+            return {'absoluteSlot': 1, 'blockHeight': 1000 if s['block_valid'] else 1001}
         if method == 'getVoteAccounts':
             return {'current': [{'votePubkey': s['target'], 'commission': 5, 'activatedStake': 2000000000}], 'delinquent': []}
         if method == 'getStakeMinimumDelegation':

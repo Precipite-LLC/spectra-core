@@ -146,6 +146,7 @@ pub(super) fn review(
             data: None,
             asset: None,
             memo: None,
+            ..Default::default()
         }],
         fee: (u128::from(transfer.max_gas) * u128::from(transfer.gas_price)).to_string(),
         sequence: Some(transfer.sequence.to_string()),

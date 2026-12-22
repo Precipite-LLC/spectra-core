@@ -517,10 +517,6 @@ fn new_mainnet_indexers_declare_their_verified_account_methods() {
             "https://worldchain-mainnet.explorer.alchemy.com",
         ),
         (Chain::Chiliz, "https://scan-api.chiliz.com"),
-        (
-            Chain::MantaPacific,
-            "https://pacific-explorer.manta.network",
-        ),
         (Chain::Metis, "https://andromeda-explorer.metis.io"),
         (Chain::Flare, "https://flare-explorer.flare.network"),
         (Chain::MegaEth, "https://megaeth.blockscout.com"),
@@ -541,6 +537,21 @@ fn new_mainnet_indexers_declare_their_verified_account_methods() {
             assert!(record.capabilities.contains(&capability));
         }
     }
+    // Manta Pacific's explorer serves history and no token list.
+    let manta = crate::catalog::endpoints::catalog()
+        .records
+        .iter()
+        .find(|record| {
+            record.chain_id == Chain::MantaPacific && record.api == EndpointApi::Blockscout
+        })
+        .unwrap();
+    assert_eq!(
+        manta.capabilities,
+        [
+            EndpointCapability::History,
+            EndpointCapability::TokenHistory
+        ]
+    );
 }
 
 #[test]

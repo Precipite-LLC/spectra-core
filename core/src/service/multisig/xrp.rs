@@ -137,6 +137,7 @@ pub(super) fn review(
             data: None,
             asset: None,
             memo: payment.destination_tag.map(|tag| tag.to_string()),
+            ..Default::default()
         }],
         fee: payment.fee_drops.to_string(),
         sequence: Some(payment.sequence.to_string()),

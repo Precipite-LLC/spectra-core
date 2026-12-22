@@ -128,3 +128,30 @@ async fn a_refusal_ends_the_submission() {
         .unwrap_err();
     assert!(matches!(error, ApiError::Transport(_)), "{error}");
 }
+
+/// A loopback host an address book names is dialled over pinned TLS as any
+/// other: what listens there is sent a handshake, never the transaction.
+#[tokio::test]
+async fn a_loopback_node_of_an_address_book_is_not_dialled_in_the_clear() {
+    use tokio::io::AsyncReadExt as _;
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let first = tokio::spawn(async move {
+        let (mut stream, _) = listener.accept().await.unwrap();
+        let mut first = [0u8; 3];
+        stream.read_exact(&mut first).await.unwrap();
+        first
+    });
+    let server = book(&[("0.0.3", port)]).await;
+    let client = HederaHapiClient::new(Arc::new(vec![format!(
+        "{}/api/v1/network/nodes",
+        server.uri()
+    )]));
+    let error = client
+        .submit(&[(id("0.0.3"), vec![3])], "0.0.1234-1795522566-435000006")
+        .await
+        .unwrap_err();
+    assert!(matches!(error, ApiError::Transport(_)), "{error}");
+    // A TLS handshake record; HTTP/2 in the clear opens with "PRI".
+    assert_eq!(first.await.unwrap()[..2], [0x16, 0x03]);
+}

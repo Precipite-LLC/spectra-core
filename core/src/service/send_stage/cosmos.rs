@@ -2,7 +2,7 @@
 //! transfer of the network's own coin, and its send preview.
 use std::sync::Arc;
 
-use super::protocols::StagedAmount;
+use super::protocols::{StagedAmount, fee_within_review};
 use super::*;
 use crate::api::cosmos_rest::{CosmosAccount, CosmosClient};
 use crate::send::cosmos::{CosmosTransferTerms, PreparedCosmosTransfer};
@@ -28,17 +28,6 @@ const MAX_MARKET_PRICE_MULTIPLE: u128 = 100;
 /// five times what one is assumed to use.
 const MAX_TRANSFER_GAS: u64 = 5 * UNSIMULATED_TRANSFER_GAS;
 
-/// The most a transaction of `gas` may pay on `chain`: the gas at
-/// [`MAX_MARKET_PRICE_MULTIPLE`] times the network's floor price.
-fn fee_ceiling(chain: Chain, gas: u64) -> Result<u128, SpectraBridgeError> {
-    chain
-        .cosmos_network()?
-        .gas_price
-        .fee_for(gas)
-        .and_then(|fee| fee.checked_mul(MAX_MARKET_PRICE_MULTIPLE))
-        .ok_or_else(|| SpectraBridgeError::failure("Fee overflow"))
-}
-
 /// The gas limit a simulation's `gas_used` calls for.
 pub(in crate::service) fn gas_limit(gas_used: u64) -> Option<u64> {
     gas_used
@@ -46,38 +35,64 @@ pub(in crate::service) fn gas_limit(gas_used: u64) -> Option<u64> {
         .map(|gas| gas.div_ceil(100))
 }
 
-/// The price a transaction pays per unit of gas on `chain`: the network's
-/// floor, or its fee market's current price and a fifth more (the price may
-/// rise before the transaction lands) where that is higher.
+/// What a unit of gas costs on a network now.
+struct GasPrices {
+    /// The least the network takes: its floor, or its fee market's current
+    /// price where that is higher.
+    least: crate::registry::GasPrice,
+    /// The price a transaction pays: the floor, or the market's price and a
+    /// fifth more (it may rise before the transaction lands) where that is
+    /// higher.
+    paid: crate::registry::GasPrice,
+}
+
+/// The fee of `gas` at `price`.
+fn fee_for(price: crate::registry::GasPrice, gas: u64) -> Result<u128, SpectraBridgeError> {
+    price
+        .fee_for(gas)
+        .ok_or_else(|| SpectraBridgeError::failure("Fee overflow"))
+}
+
+async fn gas_prices(client: &CosmosClient, chain: Chain) -> Result<GasPrices, SpectraBridgeError> {
+    let floor = chain.cosmos_network()?.gas_price;
+    let Some(market) = client.fetch_market_gas_price(chain).await? else {
+        return Ok(GasPrices {
+            least: floor,
+            paid: floor,
+        });
+    };
+    // Whether `price` is more than `multiple` times the floor. Both
+    // fractions are small; comparing cross products is exact.
+    let above = |price: crate::registry::GasPrice, multiple: u128| {
+        price.numerator.saturating_mul(floor.denominator)
+            > floor
+                .numerator
+                .saturating_mul(multiple)
+                .saturating_mul(price.denominator)
+    };
+    let raised = crate::registry::GasPrice {
+        numerator: market.numerator.saturating_mul(6),
+        denominator: market.denominator.saturating_mul(5),
+    };
+    if above(raised, MAX_MARKET_PRICE_MULTIPLE) {
+        return Err(SpectraBridgeError::failure(format!(
+            "{}'s fee market asks more than {MAX_MARKET_PRICE_MULTIPLE} times its usual gas price, above what Spectra pays",
+            chain.chain_display_name()
+        )));
+    }
+    Ok(GasPrices {
+        least: if above(market, 1) { market } else { floor },
+        paid: if above(raised, 1) { raised } else { floor },
+    })
+}
+
+/// The price a transaction pays per unit of gas on `chain`
+/// ([`GasPrices::paid`]).
 pub(in crate::service) async fn gas_price(
     client: &CosmosClient,
     chain: Chain,
 ) -> Result<crate::registry::GasPrice, SpectraBridgeError> {
-    let floor = chain.cosmos_network()?.gas_price;
-    Ok(match client.fetch_market_gas_price(chain).await? {
-        Some(market) => {
-            let raised = crate::registry::GasPrice {
-                numerator: market.numerator.saturating_mul(6),
-                denominator: market.denominator.saturating_mul(5),
-            };
-            // Both fractions are small; comparing cross products is exact.
-            let above = |multiple: u128| {
-                raised.numerator.saturating_mul(floor.denominator)
-                    > floor
-                        .numerator
-                        .saturating_mul(multiple)
-                        .saturating_mul(raised.denominator)
-            };
-            if above(MAX_MARKET_PRICE_MULTIPLE) {
-                return Err(SpectraBridgeError::failure(format!(
-                    "{}'s fee market asks more than {MAX_MARKET_PRICE_MULTIPLE} times its usual gas price, above what Spectra pays",
-                    chain.chain_display_name()
-                )));
-            }
-            if above(1) { raised } else { floor }
-        }
-        None => floor,
-    })
+    Ok(gas_prices(client, chain).await?.paid)
 }
 
 /// The account a send must come from, refused while the chain has none.
@@ -94,25 +109,18 @@ pub(in crate::service) async fn existing_account(
     })
 }
 
-/// The gas limit and fee a transfer needs, from a node's simulation of it
-/// priced at the network's gas price.
-async fn price_transfer(
+/// The gas limit a transfer needs, from a node's simulation of it.
+async fn transfer_gas_limit(
     client: &CosmosClient,
-    chain: Chain,
     unpriced: &PreparedCosmosTransfer,
-) -> Result<(u64, u128), SpectraBridgeError> {
+) -> Result<u64, SpectraBridgeError> {
     let used = client.simulate(&unpriced.simulation_bytes()).await?;
     if used > MAX_TRANSFER_GAS {
         return Err(SpectraBridgeError::failure(format!(
             "The node says a transfer uses {used} gas, above the {MAX_TRANSFER_GAS} Spectra pays for at most"
         )));
     }
-    let limit = gas_limit(used).ok_or_else(|| SpectraBridgeError::failure("Gas overflow"))?;
-    let fee = gas_price(client, chain)
-        .await?
-        .fee_for(limit)
-        .ok_or_else(|| SpectraBridgeError::failure("Fee overflow"))?;
-    Ok((limit, fee))
+    gas_limit(used).ok_or_else(|| SpectraBridgeError::failure("Gas overflow"))
 }
 
 impl WalletService {
@@ -157,21 +165,15 @@ impl WalletService {
         let fees = self
             .cosmos_client(chain, &[EndpointCapability::Fee])
             .await?;
-        let (gas_limit, mut fee) = price_transfer(&fees, chain, &unpriced).await?;
-        // A reviewed fee that is higher than the network asks for is kept:
-        // it is what the person agreed to pay.
-        if let Some(reviewed) = request.fee_amount.as_deref() {
-            let reviewed =
-                crate::send::payload::fee_units(reviewed, u32::from(chain.native_decimals()))?;
-            fee = fee.max(u128::from(reviewed));
-        }
-        // The reviewed fee is the caller's number, and the whole of it is
-        // charged.
-        if fee > fee_ceiling(chain, gas_limit)? {
-            return Err(SpectraBridgeError::failure(
-                "The fee is above the most Spectra pays for this transfer",
-            ));
-        }
+        let gas_limit = transfer_gas_limit(&fees, &unpriced).await?;
+        let prices = gas_prices(&fees, chain).await?;
+        // The network charges the whole fee, used or not.
+        let fee = fee_within_review(
+            chain,
+            request,
+            fee_for(prices.paid, gas_limit)?,
+            fee_for(prices.least, gas_limit)?,
+        )?;
         let spendable = client.fetch_spendable(chain, sender).await?;
         let required = staged
             .amount
@@ -332,19 +334,23 @@ impl WalletService {
         .await?)
     }
 
-    /// A Cosmos send's quote: the fee a node's simulation prices for the
-    /// transfer of all `address` can spend to `destination` with `memo` (the
-    /// empty text for none), and what is left to send after it. A
-    /// transaction's gas grows with its bytes, so with no memo known the
-    /// transfer priced carries the longest the network takes and, with no
-    /// recipient named, pays an account that does not exist yet, which it
-    /// creates, at a 32-byte address. An address the chain has no account
-    /// for yet holds nothing to send.
+    /// A Cosmos send's quote: the fee a node's simulation prices for
+    /// `transfer`, the recipient and the amount in the coin's smallest unit,
+    /// with `memo` (the empty text for none), and what is left to send after
+    /// it. The transfer simulated is the one the build makes, up to an
+    /// amount that leaves one unit behind: one that empties the account
+    /// deletes its balance, which costs less gas than writing it. The
+    /// maximum is priced as its own transfer, since a longer amount takes
+    /// more gas. A transaction's gas grows with its bytes, so with no memo
+    /// known the transfer priced carries the longest the network takes and,
+    /// with no transfer named, pays the maximum to an account that does not
+    /// exist yet, which it creates, at a 32-byte address. An address the
+    /// chain has no account for yet holds nothing to send.
     pub(in crate::service) async fn preview_cosmos_send(
         &self,
         chain: Chain,
         address: &str,
-        destination: Option<&str>,
+        transfer: Option<(&str, u128)>,
         memo: Option<&str>,
     ) -> Result<SendPreview, SpectraBridgeError> {
         let client = self
@@ -359,12 +365,13 @@ impl WalletService {
             .await?;
         let decimals = u32::from(chain.native_decimals());
         let units = |amount: u128| crate::amount::decimal::from_units(amount, decimals);
-        let (fee, spendable) = match client.fetch_account(address).await? {
+        let price = gas_prices(&client, chain).await?.paid;
+        let (fee, spendable, maximum) = match client.fetch_account(address).await? {
             Some(account) => {
                 let height = client.fetch_latest_height().await?;
                 let spendable = client.fetch_spendable(chain, address).await?;
-                let recipient = match destination.map(str::trim).filter(|d| !d.is_empty()) {
-                    Some(destination) => destination.to_string(),
+                let recipient = match transfer {
+                    Some((to, _)) => to.to_string(),
                     None => crate::derivation::cosmos::encode_address(
                         chain,
                         &rand::random::<[u8; 32]>(),
@@ -378,37 +385,47 @@ impl WalletService {
                         &longest
                     }
                 };
-                let unpriced = crate::send::cosmos::prepare_transfer(
-                    chain,
-                    CosmosTransferTerms {
-                        sender: address,
-                        recipient: &recipient,
-                        amount: spendable.max(1),
-                        memo,
-                        account_number: account.account_number,
-                        sequence: account.sequence,
-                        gas_limit: UNSIMULATED_TRANSFER_GAS,
-                        fee: 0,
-                        // The send's own window: a block's margin expires
-                        // in a simulation on a fast network.
-                        timeout_height: height + chain.cosmos_timeout_blocks()?,
-                    },
-                )?;
-                let (_, fee) = price_transfer(&client, chain, &unpriced).await?;
-                (fee, spendable)
+                let timeout_height = height + chain.cosmos_timeout_blocks()?;
+                let priced = async |amount: u128| {
+                    let unpriced = crate::send::cosmos::prepare_transfer(
+                        chain,
+                        CosmosTransferTerms {
+                            sender: address,
+                            recipient: &recipient,
+                            amount,
+                            memo,
+                            account_number: account.account_number,
+                            sequence: account.sequence,
+                            gas_limit: UNSIMULATED_TRANSFER_GAS,
+                            fee: 0,
+                            // The send's own window: a block's margin expires
+                            // in a simulation on a fast network.
+                            timeout_height,
+                        },
+                    )?;
+                    fee_for(price, transfer_gas_limit(&client, &unpriced).await?)
+                };
+                let most = spendable.saturating_sub(1).max(1);
+                let amount = transfer.map_or(most, |(_, amount)| amount.clamp(1, most));
+                let fee = priced(amount).await?;
+                let left = spendable.saturating_sub(fee);
+                let maximum_fee = if left == 0 || left == amount {
+                    fee
+                } else {
+                    priced(left).await?
+                };
+                (
+                    if transfer.is_some() { fee } else { maximum_fee },
+                    spendable,
+                    spendable.saturating_sub(maximum_fee),
+                )
             }
-            None => (
-                gas_price(&client, chain)
-                    .await?
-                    .fee_for(UNSIMULATED_TRANSFER_GAS)
-                    .ok_or_else(|| SpectraBridgeError::failure("Fee overflow"))?,
-                0,
-            ),
+            None => (fee_for(price, UNSIMULATED_TRANSFER_GAS)?, 0, 0),
         };
         Ok(SendPreview {
             estimated_network_fee: units(fee),
             spendable_balance: units(spendable),
-            max_sendable: units(spendable.saturating_sub(fee)),
+            max_sendable: units(maximum),
             fee_basis: Some(match memo {
                 Some(_) => crate::error::LocalizableMessage::sentence(
                     "Simulated gas at the network's gas price; vesting coins excluded",

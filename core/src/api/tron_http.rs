@@ -994,16 +994,72 @@ impl TronHttpClient {
         &self,
         hash: &str,
     ) -> Result<crate::api::transaction_status::TransactionStatus, ApiError> {
-        if hash.len() != 64 || !hash.bytes().all(|b| b.is_ascii_hexdigit()) {
-            return Err(ApiError::invalid("Invalid Tron transaction hash"));
-        }
-        let result = self
+        tron_transaction_status(&self.solid_receipt(hash).await?, hash)
+    }
+
+    async fn solid_receipt(&self, hash: &str) -> Result<Value, ApiError> {
+        self.post(
+            "/walletsolidity/gettransactioninfobyid",
+            &json!({"value": transaction_hash(hash)?}),
+        )
+        .await
+    }
+
+    /// The number of the solidified block whose receipts the node holds
+    /// `hash`'s among; `None` where it holds no such receipt.
+    pub(crate) async fn fetch_receipt_block(&self, hash: &str) -> Result<Option<u64>, ApiError> {
+        let receipt = self.solid_receipt(hash).await?;
+        Ok(match named_transaction(&receipt, "id", hash)? {
+            false => None,
+            true => Some(
+                receipt["blockNumber"]
+                    .as_u64()
+                    .or_decode("Tron receipt: missing block")?,
+            ),
+        })
+    }
+
+    /// Whether a solidified block the node holds has the transaction
+    /// `hash`, whatever became of its receipt.
+    pub(crate) async fn holds_transaction(&self, hash: &str) -> Result<bool, ApiError> {
+        let transaction = self
             .post(
-                "/walletsolidity/gettransactioninfobyid",
-                &json!({"value":hash}),
+                "/walletsolidity/gettransactionbyid",
+                &json!({"value": transaction_hash(hash)?}),
             )
             .await?;
-        tron_transaction_status(&result, hash)
+        named_transaction(&transaction, "txID", hash)
+    }
+
+    /// The solidified block `number`, or the newest one: no block at or
+    /// below the newest is ever replaced.
+    pub(crate) async fn fetch_solid_block(
+        &self,
+        number: Option<u64>,
+    ) -> Result<SolidBlock, ApiError> {
+        let block = match number {
+            None => self.post("/walletsolidity/getnowblock", &json!({})).await?,
+            Some(number) => {
+                self.post("/walletsolidity/getblockbynum", &json!({"num": number}))
+                    .await?
+            }
+        };
+        let (at, id) = block_identity(&block)?;
+        if number.is_some_and(|number| number != at) {
+            return Err(ApiError::decode("Tron returned a different block"));
+        }
+        Ok(SolidBlock {
+            number: at,
+            id,
+            timestamp_ms: block
+                .pointer("/block_header/raw_data/timestamp")
+                .and_then(Value::as_u64)
+                .or_decode("missing Tron block timestamp")?,
+            first_transaction: block
+                .pointer("/transactions/0/txID")
+                .and_then(Value::as_str)
+                .map(str::to_string),
+        })
     }
 
     pub async fn fetch_balance(&self, address: &str) -> Result<TronBalance, ApiError> {
@@ -1121,6 +1177,61 @@ impl TronHttpClient {
     }
 }
 
+fn transaction_hash(hash: &str) -> Result<&str, ApiError> {
+    if hash.len() != 64 || !hash.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err(ApiError::invalid("Invalid Tron transaction hash"));
+    }
+    Ok(hash)
+}
+
+/// Whether a lookup of `hash` found it: a node answers an empty object for
+/// a transaction it does not hold, and one it holds names `hash` in `field`.
+fn named_transaction(answer: &Value, field: &str, hash: &str) -> Result<bool, ApiError> {
+    let object = answer
+        .as_object()
+        .or_decode("Tron transaction is not an object")?;
+    if object.is_empty() {
+        return Ok(false);
+    }
+    if !answer[field]
+        .as_str()
+        .is_some_and(|actual| actual.eq_ignore_ascii_case(hash))
+    {
+        return Err(ApiError::decode("Tron returned a different transaction"));
+    }
+    Ok(true)
+}
+
+/// A block's number and id, which starts with that number.
+fn block_identity(block: &Value) -> Result<(u64, [u8; 32]), ApiError> {
+    let number = block
+        .pointer("/block_header/raw_data/number")
+        .and_then(Value::as_u64)
+        .or_decode("missing Tron block number")?;
+    let id: [u8; 32] = hex::decode(
+        block["blockID"]
+            .as_str()
+            .or_decode("missing Tron block id")?,
+    )
+    .map_err(|_| ApiError::Decode("invalid Tron block id".into()))?
+    .try_into()
+    .map_err(|_| ApiError::Decode("Tron block id must be 32 bytes".into()))?;
+    if id[..8] != number.to_be_bytes() {
+        return Err(ApiError::decode(
+            "Tron block id disagrees with block number",
+        ));
+    }
+    Ok((number, id))
+}
+
+/// A solidified block, and the first transaction in it, if it has any.
+pub(crate) struct SolidBlock {
+    pub number: u64,
+    pub id: [u8; 32],
+    pub timestamp_ms: u64,
+    pub first_transaction: Option<String>,
+}
+
 fn tron_transaction_status(
     result: &Value,
     hash: &str,
@@ -1200,18 +1311,7 @@ impl TronHttpClient {
     /// nothing else of it.
     pub(crate) async fn transfer_reference(&self) -> Result<BlockReference, ApiError> {
         let block = self.post("/wallet/getnowblock", &json!({})).await?;
-        let number = block
-            .pointer("/block_header/raw_data/number")
-            .and_then(Value::as_u64)
-            .or_decode("missing Tron block number")?;
-        let id = hex::decode(
-            block["blockID"]
-                .as_str()
-                .or_decode("missing Tron block id")?,
-        )
-        .map_err(|_| ApiError::Decode("invalid Tron block id".into()))?
-        .try_into()
-        .map_err(|_| ApiError::Decode("Tron block id must be 32 bytes".into()))?;
+        let (number, id) = block_identity(&block)?;
         let timestamp_ms = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map_err(|_| ApiError::Decode("clock before epoch".into()))?

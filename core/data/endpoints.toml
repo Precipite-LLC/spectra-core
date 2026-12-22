@@ -168,8 +168,8 @@ capabilities = ["balance", "fee", "broadcast", "token-balance", "verification"]
 id = "manta-pacific.history.blockscout"
 api = "blockscout"
 chain_id = "manta-pacific"
-endpoint = "https://pacific-explorer.manta.network"
-capabilities = ["history", "token-history", "token-discovery"]
+endpoint = "https://manta-pacific.edge.calderaexplorer.xyz"
+capabilities = ["history", "token-history"]
 
 [[endpoints]]
 id = "metis.rpc.official"
@@ -1777,7 +1777,7 @@ capabilities = ["history", "token-discovery", "token-history"]
 id = "scroll.history.keyless"
 api = "blockscout"
 chain_id = "scroll"
-endpoint = "https://scroll.blockscout.com"
+endpoint = "https://scrollscan.com"
 capabilities = ["history", "token-discovery", "token-history"]
 
 [[endpoints]]

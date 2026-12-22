@@ -6,6 +6,22 @@ use super::WalletDatabase;
 use super::connection::with_conn;
 use super::error::DbError;
 
+/// A stored session: the row's own names for it, whatever its payload says.
+#[derive(Debug)]
+pub(crate) struct MultisigSessionRow {
+    pub id: String,
+    pub wallet_id: String,
+    pub payload: String,
+}
+
+fn session_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<MultisigSessionRow> {
+    Ok(MultisigSessionRow {
+        id: row.get(0)?,
+        wallet_id: row.get(1)?,
+        payload: row.get(2)?,
+    })
+}
+
 /// Store `payload` as session `id` of `wallet_id`, replacing what it was.
 pub(crate) fn multisig_session_save(
     database: &WalletDatabase,
@@ -27,12 +43,12 @@ pub(crate) fn multisig_session_save(
 pub(crate) fn multisig_session_load(
     database: &WalletDatabase,
     id: &str,
-) -> Result<Option<String>, DbError> {
+) -> Result<Option<MultisigSessionRow>, DbError> {
     with_conn(database, |conn| {
         conn.query_row(
-            "SELECT payload FROM multisig_sessions WHERE id = ?1",
+            "SELECT id, wallet_id, payload FROM multisig_sessions WHERE id = ?1",
             params![id],
-            |row| row.get(0),
+            session_row,
         )
         .optional()
         .map_err(DbError::from)
@@ -43,16 +59,16 @@ pub(crate) fn multisig_session_load(
 pub(crate) fn multisig_sessions_for_wallet(
     database: &WalletDatabase,
     wallet_id: &str,
-) -> Result<Vec<String>, DbError> {
+) -> Result<Vec<MultisigSessionRow>, DbError> {
     with_conn(database, |conn| {
         let mut stmt = conn
             .prepare(
-                "SELECT payload FROM multisig_sessions WHERE wallet_id = ?1
+                "SELECT id, wallet_id, payload FROM multisig_sessions WHERE wallet_id = ?1
                  ORDER BY json_extract(payload, '$.created_at'), id",
             )
             .map_err(DbError::from)?;
         let rows = stmt
-            .query_map(params![wallet_id], |row| row.get(0))
+            .query_map(params![wallet_id], session_row)
             .map_err(DbError::from)?;
         rows.collect::<Result<_, _>>().map_err(DbError::from)
     })

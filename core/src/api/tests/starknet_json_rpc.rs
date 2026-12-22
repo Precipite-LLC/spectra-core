@@ -15,7 +15,7 @@ fn live_estimate() -> Value {
 fn an_estimate_becomes_bounds_with_half_again_on_every_amount_and_price() {
     let estimate = fee_estimate(&live_estimate()).unwrap();
     assert_eq!(estimate.l2_gas, (0x187540, 0x6bc235206));
-    let bounds = estimate.bounds(50).unwrap();
+    let bounds = estimate.bounds(50, 50).unwrap();
     assert_eq!(bounds.l1_gas.max_amount, 0);
     assert_eq!(bounds.l1_gas.max_price_per_unit, 0x396eef64a169 * 3 / 2);
     assert_eq!(bounds.l2_gas.max_amount, 0x187540 * 3 / 2);

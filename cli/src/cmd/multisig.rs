@@ -111,6 +111,24 @@ fn signer_line(signer: &MultisigSigner) -> String {
     )
 }
 
+/// An amount in its coin or token, or the raw count where the token's
+/// decimals are not known, with the token's own id beside it.
+fn amount_text(
+    value: &str,
+    amount: Option<&str>,
+    symbol: Option<&str>,
+    asset: Option<&str>,
+) -> String {
+    let mut text = match (amount, symbol) {
+        (Some(amount), Some(symbol)) => format!("{amount} {symbol}"),
+        _ => value.to_string(),
+    };
+    if let Some(asset) = asset {
+        text.push_str(&format!("  [{asset}]"));
+    }
+    text
+}
+
 /// A multisig account's permissions: who signs, with what weight, toward
 /// which threshold.
 #[derive(Serialize)]
@@ -164,20 +182,41 @@ impl Report for SessionReport {
         for input in &session.inputs {
             println!(
                 "  in   {}  {}  {}/{} signed",
-                input.address, input.value, input.signatures, session.threshold
+                input.address,
+                amount_text(
+                    &input.value,
+                    input.amount.as_deref(),
+                    input.symbol.as_deref(),
+                    input.asset.as_deref()
+                ),
+                input.signatures,
+                session.threshold
             );
         }
         for output in &session.outputs {
             println!(
                 "  out  {}  {}{}{}",
                 output.address,
-                output.value,
-                if output.is_change { "  (change)" } else { "" },
+                amount_text(
+                    &output.value,
+                    output.amount.as_deref(),
+                    output.symbol.as_deref(),
+                    output.asset.as_deref()
+                ),
+                match (output.is_change, output.is_allowance, output.unlimited) {
+                    (true, ..) => "  (change)",
+                    (_, true, true) => "  (unlimited allowance)",
+                    (_, true, false) => "  (allowance)",
+                    _ => "",
+                },
                 output
                     .data
                     .as_ref()
                     .map_or(String::new(), |data| format!("  data {data}"))
             );
+            for warning in &output.warnings {
+                println!("       {} {warning}", out::accent("!"));
+            }
         }
         println!("  fee  {}", session.fee);
         if let Some(sequence) = &session.sequence {

@@ -484,3 +484,316 @@ async fn a_used_nonce_is_refused_and_a_new_session_takes_the_next_free_one() {
 
     assert_eq!(wallets.create().await.sequence.as_deref(), Some("9"));
 }
+
+/// Sepolia's USDC, which the fixture's token transfer calls.
+const TOKEN: &str = "0x1c7d4b196cb0c7b01d743fbc6116a902379c7238";
+/// A contract no token list names.
+const UNLISTED: &str = "0x6666666666666666666666666666666666666666";
+const SPENDER: &str = "0x7777777777777777777777777777777777777777";
+
+/// The call data of `signature` with `words`.
+fn call(signature: &str, words: &[String]) -> Vec<u8> {
+    use sha3::{Digest as _, Keccak256};
+    let mut data = Keccak256::digest(signature.as_bytes())[..4].to_vec();
+    data.extend(hex::decode(words.concat()).unwrap());
+    data
+}
+
+fn told(output: &MultisigOutput) -> Vec<String> {
+    output.warnings.iter().map(ToString::to_string).collect()
+}
+
+/// What a Safe's review shows of `data` sent to the token with `value` wei.
+fn shown(value: u128, data: Vec<u8>) -> Vec<MultisigOutput> {
+    let address = |text: &str| safe::parse_address(text).unwrap();
+    outputs(
+        &address(fixture()["safe"].as_str().unwrap()),
+        &SafeTx::call(address(TOKEN), value, data, 7),
+    )
+}
+
+impl Wallets {
+    async fn track_unlisted(&self, decimals: u32) {
+        use crate::store::state::StateCommand;
+        let _ = self
+            .service
+            .apply_state_command(StateCommand::RemoveCustomToken {
+                chain_id: CHAIN,
+                contract: UNLISTED.into(),
+            })
+            .await;
+        self.service
+            .apply_state_command(StateCommand::AddCustomToken {
+                standard: None,
+                chain_id: CHAIN,
+                symbol: "TEST".into(),
+                name: "Test".into(),
+                contract: UNLISTED.into(),
+                coingecko_id: String::new(),
+                coinpaprika_id: String::new(),
+                decimals: Some(decimals),
+            })
+            .await
+            .unwrap();
+    }
+
+    /// Read in a call to `to` that another owner wrote.
+    async fn import_call(&self, to: &str, data: Vec<u8>) -> MultisigSession {
+        let address = safe::parse_address(fixture()["safe"].as_str().unwrap()).unwrap();
+        let policy = SafePolicy {
+            version: "1.4.1".into(),
+            owners: safe().owners,
+            threshold: 2,
+        };
+        let tx = SafeTx::call(safe::parse_address(to).unwrap(), 0, data, 7);
+        let data = safe::session_data(&address, CHAIN.evm_chain_id().unwrap(), &policy, &tx, &[]);
+        self.service
+            .import_multisig(self.safe.clone(), serde_json::to_string(&data).unwrap())
+            .await
+            .unwrap()
+    }
+}
+
+/// Protocol-kit's transfer of Sepolia's USDC reads as who is paid and how
+/// much, in the catalog's unit.
+#[tokio::test]
+async fn a_token_transfer_shows_its_recipient_and_amount() {
+    let (server, _) = node(safe()).await;
+    let wallets = wallets(&server).await;
+    let vector = &fixture()["transactions"][1];
+    let data = hex::decode(&vector["data"].as_str().unwrap()[2..]).unwrap();
+    let session = wallets.import_call(TOKEN, data).await;
+    assert_eq!(
+        session.outputs,
+        [MultisigOutput {
+            address: "0x000000000000000000000000000000000000dead".into(),
+            value: "1234567".into(),
+            data: vector["data"].as_str().map(str::to_string),
+            asset: Some(TOKEN.into()),
+            symbol: Some("tUSDC".into()),
+            decimals: Some(6),
+            amount: Some("1.234567".into()),
+            ..Default::default()
+        }]
+    );
+}
+
+/// The symbol and decimals are the wallet's token list's: a contract it lacks
+/// is warned of, its amount left raw, and a signature given for what the list
+/// showed then is not one for what it shows now.
+#[tokio::test]
+async fn a_signature_is_for_the_token_amount_as_shown() {
+    let (server, _) = node(safe()).await;
+    let wallets = wallets(&server).await;
+    let mut reviewed = wallets
+        .import_call(
+            UNLISTED,
+            call(
+                "transfer(address,uint256)",
+                &[address_word(SPENDER), word(1_234_567)],
+            ),
+        )
+        .await;
+    let output = &reviewed.outputs[0];
+    assert_eq!(output.asset.as_deref(), Some(UNLISTED));
+    assert_eq!((output.value.as_str(), &output.amount), ("1234567", &None));
+    assert_eq!((&output.symbol, output.decimals), (&None, None));
+    assert_eq!(
+        told(output),
+        [format!(
+            "{UNLISTED} is not a token this wallet tracks: its amount is in its smallest unit, and what it is or does is not known here."
+        )]
+    );
+    for (decimals, amount) in [(6, "1.234567"), (4, "123.4567")] {
+        wallets.track_unlisted(decimals).await;
+        let session = wallets
+            .service
+            .multisig_session(reviewed.id.clone())
+            .await
+            .unwrap();
+        let output = &session.outputs[0];
+        assert_eq!(
+            (output.amount.as_deref(), output.symbol.as_deref()),
+            (Some(amount), Some("TEST"))
+        );
+        assert!(output.warnings.is_empty());
+        assert_eq!(session.transaction_id, reviewed.transaction_id);
+        assert_eq!(
+            wallets.sign(&reviewed, &wallets.owners[0]).await,
+            Err("The session is not the one reviewed; review it again.".into())
+        );
+        reviewed = session;
+    }
+    // A signature changes nothing that is shown.
+    let signed = wallets.sign(&reviewed, &wallets.owners[0]).await.unwrap();
+    assert_eq!(signed.review_digest, reviewed.review_digest);
+}
+
+/// An allowance is no payment: it names its spender and is marked, and one
+/// effectively without limit, or added to another, is warned of.
+#[test]
+fn an_allowance_names_its_spender_and_warns_when_it_has_no_limit() {
+    let all = format!(
+        "{SPENDER} could take all this Safe holds of the token, now and later, without its owners signing again."
+    );
+    let adds = format!("This adds to what {SPENDER} may already take.");
+    let below = format!("{:0>64}", format!("{:x}", (1u128 << 96) - 2));
+    let least = format!("{:0>64}", format!("{:x}", (1u128 << 96) - 1));
+    for (signature, amount, unlimited, warnings) in [
+        ("approve(address,uint256)", word(5), false, vec![]),
+        ("approve(address,uint256)", below, false, vec![]),
+        ("approve(address,uint256)", least, true, vec![all.clone()]),
+        (
+            "approve(address,uint256)",
+            "f".repeat(64),
+            true,
+            vec![all.clone()],
+        ),
+        (
+            "increaseAllowance(address,uint256)",
+            "f".repeat(64),
+            true,
+            vec![all, adds],
+        ),
+    ] {
+        let outputs = shown(0, call(signature, &[address_word(SPENDER), amount.clone()]));
+        let [output] = outputs.as_slice() else {
+            panic!("{outputs:?}");
+        };
+        assert_eq!(output.address, SPENDER);
+        assert_eq!(output.asset.as_deref(), Some(TOKEN));
+        assert!(output.is_allowance);
+        assert_eq!(
+            output.value,
+            num_bigint::BigUint::parse_bytes(amount.as_bytes(), 16)
+                .unwrap()
+                .to_string()
+        );
+        assert_eq!((output.unlimited, told(output)), (unlimited, warnings));
+    }
+}
+
+/// `transferFrom` pays its recipient, and says so where the tokens are
+/// another's; coin sent along with a token call is a row of its own.
+#[test]
+fn tokens_taken_from_another_and_coin_sent_along_are_shown() {
+    let own = fixture()["safe"].as_str().unwrap().to_string();
+    for (from, warnings) in [
+        (own.as_str(), vec![]),
+        (
+            SPENDER,
+            vec![format!(
+                "The tokens are taken from {SPENDER}, under an allowance it gave this Safe."
+            )],
+        ),
+    ] {
+        let recipient = "66".repeat(20);
+        let outputs = shown(
+            9,
+            call(
+                "transferFrom(address,address,uint256)",
+                &[address_word(from), address_word(&recipient), word(5)],
+            ),
+        );
+        let [coin, token] = outputs.as_slice() else {
+            panic!("{outputs:?}");
+        };
+        assert_eq!((coin.address.as_str(), coin.value.as_str()), (TOKEN, "9"));
+        assert!(coin.asset.is_none() && coin.data.is_none());
+        assert_eq!(token.address, format!("0x{recipient}"));
+        assert_eq!((token.value.as_str(), told(token)), ("5", warnings));
+    }
+}
+
+/// A call core does not decode is its contract, coin and data with a
+/// warning, and so is a token call whose arguments are not the standard's
+/// exactly; one that gives a whole collection away says so.
+#[test]
+fn a_call_that_is_not_decoded_is_warned_of() {
+    let undecoded = format!(
+        "Spectra does not decode this call to {TOKEN}, which can move or give away what the Safe holds: sign only if you know what it does."
+    );
+    let transfer = |words: &[String]| call("transfer(address,uint256)", words);
+    let approve_all = |approved: u64| {
+        call(
+            "setApprovalForAll(address,bool)",
+            &[address_word(SPENDER), word(approved)],
+        )
+    };
+    for (data, warning) in [
+        (vec![1, 2, 3], undecoded.clone()),
+        (
+            call("multiSend(bytes)", &[word(32), word(0)]),
+            undecoded.clone(),
+        ),
+        (transfer(&[address_word(SPENDER)]), undecoded.clone()),
+        (
+            transfer(&[address_word(SPENDER), word(5), word(0)]),
+            undecoded.clone(),
+        ),
+        (transfer(&["1".repeat(64), word(5)]), undecoded.clone()),
+        (approve_all(0), undecoded),
+        (
+            approve_all(1),
+            format!(
+                "{SPENDER} could take every item this Safe holds of the collection {TOKEN}, now and later, without its owners signing again."
+            ),
+        ),
+    ] {
+        let outputs = shown(9, data.clone());
+        let [output] = outputs.as_slice() else {
+            panic!("{outputs:?}");
+        };
+        assert_eq!(
+            (output.address.as_str(), output.value.as_str()),
+            (TOKEN, "9")
+        );
+        assert_eq!(output.asset, None);
+        assert_eq!(output.data, Some(format!("0x{}", hex::encode(&data))));
+        assert_eq!(told(output), [warning]);
+    }
+    assert!(told(&shown(9, Vec::new())[0]).is_empty());
+}
+
+/// A stored session is listed and discarded by its row's id, whatever its
+/// payload says: here one that names nothing and one that names another id.
+#[tokio::test]
+async fn a_stored_session_that_names_no_id_is_listed_and_discarded() {
+    let (server, _) = node(safe()).await;
+    let wallets = wallets(&server).await;
+    let good = wallets.create().await;
+    let db = wallets.service.bound_database().await.unwrap();
+    for (id, payload) in [
+        ("nameless", "{}"),
+        (
+            "renamed",
+            r#"{"id":"other","created_at":2.0,"body":{"scheme":"retired"}}"#,
+        ),
+    ] {
+        crate::wallet_db::multisig_session_save(&db, id, &wallets.safe, payload).unwrap();
+    }
+    let list = || async {
+        wallets
+            .service
+            .multisig_sessions(wallets.safe.clone())
+            .await
+            .unwrap()
+    };
+    let listed = list().await;
+    let ids: Vec<&str> = listed.iter().map(|session| session.id.as_str()).collect();
+    assert_eq!(ids, ["nameless", "renamed", good.id.as_str()]);
+    assert_eq!(
+        (listed[0].created_at, listed[1].created_at),
+        (None, Some(2))
+    );
+    for unread in &listed[..2] {
+        assert!(unread.problem.is_some() && !unread.takes_signatures);
+        let service = &wallets.service;
+        assert_eq!(
+            service.multisig_session(unread.id.clone()).await.unwrap(),
+            *unread
+        );
+        service.discard_multisig(unread.id.clone()).await.unwrap();
+    }
+    assert_eq!(list().await, [good]);
+}

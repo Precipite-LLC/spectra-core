@@ -1,5 +1,183 @@
 # Changelog
 
+## Beta 297: Read payment codes by their standards; harden transport; decode multisig reviews
+
+- **A scanned code is read as its scheme's standard states, or refused**
+  (`send/scanned_payment.rs`)
+  - An address is read from a bare address or the network's own scheme
+    (before: from any URL's path, so a web link could name the recipient).
+  - A code in any other network's scheme is refused: an `ethereum:` code on
+    VeChainThor is no longer read as VET.
+  - A `req-` parameter refuses the code, and so does a repeated one core
+    reads; names are read in any case.
+  - An amount is read only where a standard gives its unit, and refused when
+    finer than the coin (before: `amount` was read on every network).
+  - A SEP-7 code is read for `pay` alone, on the network it names, of an
+    asset with both code and issuer; a `callback`, an unsigned
+    `origin_domain` and a numeric memo of no stated type are refused.
+  - A TON code past its `exp` or naming an `nft` is refused.
+  - An `algorand://` code is held to the network it names, MainNet when none
+    (ARC-90); a key registration or application call is refused.
+  - An `ecash:` code for a token, an `OP_RETURN` output or further recipients
+    is refused, and a `ripple:` one for another currency.
+  - A `+` is no longer read as a space; a raw one in a memo, and a raw `#`,
+    refuse the code.
+  - A test network's payment request reads back on it alone
+    (`payment_request_uri`): Stellar testnet's names its passphrase, and
+    Bitcoin Cash testnet's address is not prefixed twice.
+- **The HTTP client sends a request where core decides or nowhere**
+  (`api/http.rs`, `api/grpc.rs`, `api/json_rpc.rs`)
+  - A client that cannot be built is replaced by the blocked one (before: a
+    direct one).
+  - A redirect is not followed: it is the endpoint's refusal, naming where it
+    points.
+  - A proxy in the environment is not used.
+  - An `.onion` host is not asked for without a proxy, over HTTP or gRPC.
+  - A JSON-RPC answer is taken only under the `id` asked with.
+- **What an endpoint answers is bounded** (`api/http.rs`, `api/error.rs`)
+  - An answer over 32 MiB, decompressed, is refused as it is read; a
+    refusal's body is kept to 64 KiB.
+  - An error shows on one line without control or invisible characters, a
+    service's words quoted and cut at 300 characters.
+- **Plain HTTP to a remote host is refused**
+  (`service/endpoint_directory.rs`, `api/grpc.rs`): an endpoint a person
+  names, and any gRPC endpoint, is `https://` unless its host is this device,
+  a private network address or `.onion`. Built-in rows are not held to the
+  directory's check.
+- **A Hedera node is always dialled over pinned TLS** (`pinned_channel` in
+  `api/grpc.rs`; before: a loopback host in the address book was dialled in
+  plaintext).
+- **Manta Pacific's and Scroll's explorers are named at the hosts their
+  earlier names redirect to** (`core/data/endpoints.toml`): Manta Pacific's
+  serves no token list and no longer claims token discovery.
+- **A multisig review shows tokens in their own unit** (`MultisigOutput`,
+  `MultisigInput`; `multisig show`)
+  - Each amount carries its symbol, decimals and exact decimal; a token's
+    come from the wallet's token list (before: a raw integer beside a
+    contract or id). A token paid out that the list lacks keeps the raw
+    amount and is warned of.
+  - A Cardano input has a row for each native asset it holds.
+- **A Safe session says what a token call does**
+  (`service/multisig/safe.rs`)
+  - `transfer`, `transferFrom`, `approve` and `increaseAllowance` show the
+    recipient or spender and the amount (before: "0 to the token contract"
+    and hex).
+  - `MultisigOutput.warnings` tells of an unlimited or added allowance,
+    tokens taken from another account, a whole collection given away and any
+    call not decoded.
+- **A multisig signature is given for what the review shows**
+  (`review_digest`): the digest covers the shown inputs and outputs as well
+  as the transaction, so a token whose listed symbol or decimals changed is
+  reviewed again.
+- **A stored multisig session is listed by its row's id**
+  (`wallet_db/multisig.rs`): one whose content names no id is listed and can
+  be discarded (before: left out).
+- **Cosmos SDK, Filecoin, Starknet and Aptos token builds pay no more than
+  the fee reviewed** (`fee_within_review` in
+  `service/send_stage/protocols.rs`; `cosmos.rs`, `filecoin.rs`,
+  `starknet.rs` and `aptos.rs` beside it)
+  - A Cosmos SDK build is refused where the review is below the market's
+    price for its gas, and pays the lower of the current and the reviewed fee
+    (before: the higher).
+  - A Filecoin build's fee cap is cut by up to a quarter to fit the review,
+    and refused past that.
+  - A Starknet build's price headroom is cut from 50% to no less than 25% to
+    fit the review, and refused past that.
+  - An Aptos token build priced above the review is refused.
+- **Those quotes price the transfer entered** (`preview_quote_only` in
+  `service/owned_send.rs`)
+  - A Cosmos SDK or Filecoin quote prices the amount entered (before: the
+    whole balance), and the maximum separately.
+  - A Starknet quote prices the token, recipient and amount (before: one fri
+    of STRK to a placeholder).
+  - An Aptos token's quote prices that token's transfer (before: APT's).
+- **A Solana send expires by finalized block height**
+  (`service/send_stage/solana.rs`, `send/solana.rs`,
+  `api/solana_json_rpc.rs`)
+  - A prepared Solana transaction stores the last valid block height and the
+    slot its blockhash was read with; one stored without them no longer
+    loads.
+  - A signed one is expired only once a node's finalized block height is past
+    that height (before: when a node called the blockhash invalid, which one
+    that has not reached it does too).
+  - A pending one closes as expired once that block is 150 blocks past the
+    height, with no ten-minute wait and no use of the device's clock (before:
+    both dated the build).
+  - The node's own ledger must reach back to the blockhash's slot (before:
+    its long-term storage counted, whose failed reads Agave answers as no
+    such signature).
+- **An expired Tron, VeChainThor or Internet Computer send is closed as
+  failed** (`tron_unlanded`, `vechain_unlanded` and `icp_unlanded` in
+  `service/send_stage/`, called from `service/pending_status.rs`; before: it
+  stayed pending for good)
+  - Tron: once a solidified block is a minute past the expiration and a node
+    whose receipts reach from the send's reference block to that block holds
+    no such transaction (`api/tron_http.rs`).
+  - VeChainThor: once a node has finalized the last block that can include it
+    and the chain up to that finalized block does not hold it
+    (`api/thor_rest.rs`).
+  - Internet Computer: once the ledger's newest block is a minute past the
+    transfer's ingress expiry and a Rosetta node holding the whole ledger
+    does not find it (`api/icp_rosetta.rs`); staking calls are unchanged.
+- **A child-pays-for-parent spends only an output that can carry no
+  inscription or rune** (`service/send_stage/fee_bump.rs`,
+  `api/unisat_open_api.rs`)
+  - A parent with an inscription envelope, a runestone or an input served
+    without its witness is refused, at build and at signing.
+  - Each coin the parent spends must be stated plain by the Ordinals indexer
+    at or below its indexed height (before: the indexer's list alone, which
+    may lag, decided).
+- **An output UniSat places in no block is unconfirmed** (`in_a_block` in
+  `api/unisat_open_api.rs`; before: the height 4,194,303 it gives such an
+  output read as a block's).
+- **A Bitcoin Cash balance leaves out what CashToken outputs hold**
+  (`Adapter::without_cash_tokens` in `api/utxo.rs`): each coin's transaction
+  is read once per process to tell.
+- **A Substrate runtime whose name, version or transaction version differs
+  from its metadata's `System.Version` is refused at build**
+  (`pinned_runtime`; before: the chain refused it at submission).
+
+Measured:
+
+- 2026-12-22, development machine: `make lint`, `make test` and `make test-cli`
+  pass.
+- 2026-12-22, read-only: two built-in explorer hosts answered with a redirect,
+  and the hosts redirected to answer the history calls; three Tron endpoints
+  serve receipts 100,000 solidified blocks back and seven VeChainThor
+  endpoints a receipt at a named head; UniSat gives an output no block holds
+  the height 4,194,303 ([audits/endpoints](../audits/endpoints/notes.md)).
+
+Tests: 49 new
+
+- Transport 13: a direct fallback, a followed redirect, an inherited proxy, an
+  unbounded body, plain HTTP or gRPC to a remote host, an onion name resolved
+  or dialled directly, a service's text shown as the wallet's, an address-book
+  loopback node in the clear, an answer under another `id`.
+- Payment codes 13: a code paying a recipient, amount, asset or network its
+  standard does not state.
+- Quotes 7: a quote off the build's fee, and a build above its review, on
+  Cosmos SDK, Filecoin, Starknet and Aptos.
+- Multisig 6: a Safe token call shown as hex or unwarned; a digest that
+  misses the shown amount; a session that names no id left out.
+- Expiry 5: a Tron, VeChainThor, ICP or Solana send closing on part of its
+  proof; a Tron reference completed to the wrong block.
+- Carried assets 4: a child spending an asset the indexer lists late; an
+  output taken as plain or confirmed without the indexer's statement;
+  CashToken satoshis counted as spendable.
+- Substrate 1: a runtime version its metadata does not name.
+
+Docs: `CHAIN-SUPPORT.md` (payment codes; send review; multisig accounts;
+  endpoints; Bitcoin fee bumps; Bitcoin Cash balance; Safe multisig; Tron,
+  VeChainThor, ICP and Solana sends that never land; Cosmos SDK, Filecoin,
+  Starknet and Aptos quotes; Substrate metadata; Manta Pacific's indexer),
+  `ARCHITECTURE.md` (`api/`), `OPEN-ITEMS.md`, `audits/security` (29 rows
+  changed, 2 new), `audits/endpoints` (redirected explorers, receipts at depth
+  and unconfirmed heights).
+
+Total: 72 .rs files changed (0 new), +5,028 −922 lines; data:
+  `core/data/endpoints.toml`, two acceptance files, three string tables (15
+  sentences added); dependencies unchanged; `cargo test` passing 2258 → 2307.
+
 ## Beta 296: Settle EVM nonces; hold back carried coins; hold fees to reviews
 
 - **EVM sends from one address at one nonce are settled together**

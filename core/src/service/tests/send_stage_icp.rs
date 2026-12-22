@@ -117,3 +117,139 @@ async fn an_icp_transfer_is_built_only_at_the_ledger_fee_to_a_checksummed_accoun
     let details = service.prepared_json(&built).await;
     assert_eq!(details["Icp"]["fee"], 10_000);
 }
+
+/// A transfer no status read finds closes as failed for its expiry once its
+/// ingress expiry is a minute behind this device's clock and behind the
+/// newest block of a Rosetta node holding the whole ledger, which does not
+/// find it. Not before, not when Rosetta has dropped blocks, and not when
+/// it finds the transfer: then it takes its outcome.
+#[tokio::test]
+async fn a_transfer_closes_as_expired_only_on_the_whole_proof() {
+    use crate::service::send_stage_support::{Secret, Wallet, node};
+    use crate::store::persistence_models::TransactionFailure;
+    use crate::store::wallet_domain::TransactionStatus as Status;
+    use std::sync::Mutex;
+    /// When Rosetta's newest block was made, the oldest it keeps if it
+    /// dropped any, whether it has the transfer once `unfound_reads`
+    /// searches found nothing, and the hash it accepted.
+    #[derive(Default)]
+    struct Rosetta {
+        time: u64,
+        oldest: Option<u64>,
+        found: bool,
+        unfound_reads: u32,
+        accepted: String,
+    }
+    for found in [false, true] {
+        let held = Arc::new(Mutex::new(Rosetta::default()));
+        let rosetta = held.clone();
+        let server = node(move |path, body| {
+            let mut rosetta = rosetta.lock().unwrap();
+            Some(match path {
+                "/network/list" => json!({"network_identifiers": [
+                    crate::api::icp_rosetta::network_identifier()
+                ]}),
+                "/network/status" => {
+                    let mut status = json!({"current_block_identifier": {"index": 9, "hash": "09"},
+                        "current_block_timestamp": rosetta.time, "peers": []});
+                    if let Some(index) = rosetta.oldest {
+                        status["oldest_block_identifier"] = json!({"index": index, "hash": "05"});
+                    }
+                    status
+                }
+                "/construction/preprocess" => json!({"required_public_keys": []}),
+                "/construction/metadata" => json!({"suggested_fee": [{"value": "10000",
+                    "currency": {"symbol": "ICP", "decimals": 8}}]}),
+                "/construction/submit" => {
+                    json!({"transaction_identifier": {"hash": rosetta.accepted}})
+                }
+                "/account/balance" => json!({"balances": [{"value": "1000000000"}]}),
+                "/search/transactions" if body["transaction_identifier"].is_null() => {
+                    json!({"transactions": [], "total_count": 0})
+                }
+                "/search/transactions" if !rosetta.found || rosetta.unfound_reads > 0 => {
+                    rosetta.unfound_reads = rosetta.unfound_reads.saturating_sub(1);
+                    json!({"transactions": [], "total_count": 0})
+                }
+                "/search/transactions" => json!({"transactions": [{
+                    "block_identifier": {"index": 7},
+                    "transaction": {"transaction_identifier": body["transaction_identifier"],
+                        "operations": [{"status": "COMPLETED"}]}}]}),
+                other => panic!("unexpected Rosetta request {other}"),
+            })
+        })
+        .await;
+        let wallet = Wallet::import(Chain::Icp, &server.uri(), Secret::Phrase(SEED)).await;
+        let built = wallet
+            .build(wallet.request(&wallet.address, "0.001"))
+            .await
+            .unwrap();
+        let signed = wallet.sign(&built).await.unwrap();
+        held.lock().unwrap().accepted = signed.transaction_hash.clone().unwrap();
+        wallet.broadcast(&signed).await.unwrap();
+        let service = &wallet.service;
+        // The transfer as if its ingress expiry had been `seconds` ago; when
+        // that was, in milliseconds.
+        let expired = |seconds: u64| {
+            let id = signed.id.clone();
+            async move {
+                let mut stored = service.load_send_artifact(id).await.unwrap();
+                let at = (crate::store::now_unix() * 1000.0) as u64 - seconds * 1000;
+                let PreparedPayload::Icp(prepared) = &mut stored.prepared else {
+                    panic!("not an ICP transfer");
+                };
+                prepared.ingress_expiry_ns = at * 1_000_000;
+                stored.view.review_digest = stored.digest().unwrap();
+                stored.view.revision += 1;
+                service.save_send_artifact(&stored, &[]).await.unwrap();
+                at
+            }
+        };
+        let poll = || async {
+            for tracker in service.status_trackers.write().await.values_mut() {
+                tracker.next_check_at_unix = 0.0;
+            }
+            service.poll_pending_transactions(Chain::Icp).await.unwrap()
+        };
+        let record = || async {
+            service
+                .transaction(built.id.clone())
+                .await
+                .unwrap()
+                .unwrap()
+        };
+        if !found {
+            // Not a minute past on this device's clock, whatever Rosetta says.
+            let expiry = expired(50).await;
+            held.lock().unwrap().time = expiry + 600_000;
+            assert!(poll().await.is_empty());
+            assert_eq!(record().await.status, Status::Pending);
+        }
+        let expiry = expired(600).await;
+        if !found {
+            for (time, oldest) in [(expiry + 59_999, None), (expiry + 60_000, Some(5))] {
+                {
+                    let mut rosetta = held.lock().unwrap();
+                    (rosetta.time, rosetta.oldest) = (time, oldest);
+                }
+                assert!(poll().await.is_empty(), "{time} {oldest:?}");
+                assert_eq!(record().await.status, Status::Pending);
+            }
+        }
+        {
+            let mut rosetta = held.lock().unwrap();
+            (rosetta.time, rosetta.oldest) = (expiry + 60_000, None);
+            // The status read finds nothing; the read after the window does.
+            (rosetta.found, rosetta.unfound_reads) = (found, u32::from(found));
+        }
+        assert_eq!(poll().await.len(), 1);
+        let closed = record().await;
+        if found {
+            assert_eq!(closed.status, Status::Confirmed);
+            assert_eq!(closed.failure_reason, None);
+        } else {
+            assert_eq!(closed.status, Status::Failed);
+            assert_eq!(closed.failure_reason, Some(TransactionFailure::Expired));
+        }
+    }
+}

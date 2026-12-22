@@ -266,6 +266,55 @@ impl WalletService {
         Ok(u64::from(client.fetch_best_block().await?.number) >= prepared.last_block())
     }
 
+    /// Whether a signed transaction that a status read did not find landed:
+    /// a node whose finalized block is at or past the last that can include
+    /// it, and whose chain up to that block does not hold it, proves it
+    /// never did. thor includes a transaction in no block above its
+    /// reference's number plus its expiration (`Transaction.IsExpired`), and
+    /// replaces no finalized block. The lookup names that block as its head,
+    /// so one answer covers every block up to it, and a node without the
+    /// block refuses it. The same lookup finding the transaction gives its
+    /// outcome. Open until then.
+    pub(in crate::service) async fn vechain_unlanded(
+        &self,
+        chain: Chain,
+        stored: &StoredSend,
+    ) -> Result<crate::service::pending_status::UnlandedSend, SpectraBridgeError> {
+        use crate::api::error::ApiError;
+        use crate::api::transaction_status::TransactionStatus;
+        use crate::service::pending_status::UnlandedSend;
+        let PreparedPayload::Vechain(prepared) = &stored.prepared else {
+            return Ok(UnlandedSend::Open);
+        };
+        let Some(id) = stored
+            .submission
+            .as_ref()
+            .and_then(|submission| submission.transaction_hash.as_deref())
+        else {
+            return Ok(UnlandedSend::Open);
+        };
+        let last = prepared.last_block();
+        let endpoints = self
+            .endpoints_for(chain, &[EndpointCapability::Verification])
+            .await?;
+        Ok(crate::api::http::race(&endpoints, |endpoint| async move {
+            let node = ThorClient::new(Arc::new(vec![endpoint]));
+            let finalized = node.fetch_finalized_block().await?;
+            if u64::from(finalized.number) < last {
+                return Err(ApiError::rejected(
+                    "VeChainThor node has not finalized the transaction's last block",
+                ));
+            }
+            Ok(
+                match node.fetch_transaction_status_at(id, &finalized.id).await? {
+                    TransactionStatus::Pending => UnlandedSend::Expired,
+                    status => UnlandedSend::Landed(status),
+                },
+            )
+        })
+        .await?)
+    }
+
     /// A VeChainThor send's quote: the most VTHO the transfer of `amount`
     /// from `address` to `destination` can cost, a node's simulation of it
     /// priced at the fee cap the build signs, and what can be sent of VET,

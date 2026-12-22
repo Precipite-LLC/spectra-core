@@ -363,7 +363,10 @@ build defect.
   writes as a JSON number from the number's text, never through a float.
   `endpoint` defines `EndpointApi` and the capabilities an adapter offers on
   each network; `tor` is the embedded Tor client every transport routes
-  through when it is on.
+  through when it is on. `http` follows no redirect, uses no proxy but the
+  one core gives it, reads no body past its bound, and sends nothing where
+  the client meant for a request cannot be built; `json_rpc` takes an answer
+  only under the `id` it asked with.
   `litecoin_p2p::wire` holds MWEB's wire format, which `send::litecoin_mweb`
   builds with. `price` reads market quotes and fiat rates from their
   keyless providers, and `zcash_parameters` downloads the Sapling proving

@@ -143,6 +143,7 @@ pub(super) fn review(
             data: None,
             asset: None,
             memo: transfer.comment,
+            ..Default::default()
         }],
         fee: "0".into(),
         sequence: session.seqno.map(|seqno| seqno.to_string()),

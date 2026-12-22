@@ -428,11 +428,12 @@ fn paying(raw: &[u8], address: Vec<u8>) -> Vec<u8> {
     raw
 }
 
-/// Each output address CSL writes is read by its header: a Shelley payment
-/// address (types 0 to 7) of the account's network as CSL's bech32; of the
-/// other network as another network's; a Byron address as one, on either
-/// network; a reward address, a header with bits CIP-19 leaves unused and a
-/// payment address cut short as unread. A stored output is held to the same.
+/// Each output address CSL writes is read by its header: a payment address
+/// of the account's network, Shelley (types 0 to 7) or Byron (type 8), as
+/// CSL writes its text; of the other network as another network's; a reward
+/// address, a header with bits CIP-19 leaves unused, a payment address cut
+/// short and a Byron address whose CRC fails as unread. A stored output is
+/// held to the same.
 #[test]
 fn output_addresses_are_read_by_type_and_network() {
     let fixture = fixture();
@@ -443,8 +444,6 @@ fn output_addresses_are_read_by_type_and_network() {
             .unwrap(),
     )
     .unwrap();
-    let byron =
-        "The transaction pays a Byron address; a multisig session pays Shelley addresses alone.";
     let other = "This transaction is for another network.";
     let unread = "The transaction is not a script spend as Spectra writes one.";
     for vector in fixture["addresses"].as_array().unwrap() {
@@ -461,7 +460,7 @@ fn output_addresses_are_read_by_type_and_network() {
             let read = address(&bytes, chain).map_err(|error| error.to_string());
             let read = read.as_ref().map(String::as_str).map_err(String::as_str);
             match (header, vector["chain"] == id) {
-                (0..=7, true) => {
+                (0..=8, true) => {
                     assert_eq!(read, Ok(vector["text"].as_str().unwrap()), "{context}");
                     // CSL's spend returns its change on mainnet.
                     if chain == Chain::Cardano {
@@ -469,20 +468,23 @@ fn output_addresses_are_read_by_type_and_network() {
                         assert_eq!(decoded.outputs[0].address, vector["text"], "{context}");
                     }
                 }
-                (0..=7, false) => assert_eq!(read, Err(other), "{context}"),
-                (8, _) => assert_eq!(read, Err(byron), "{context}"),
+                (0..=8, false) => assert_eq!(read, Err(other), "{context}"),
                 _ => assert_eq!(read, Err(unread), "{context}"),
-            }
-            if header == 8 {
-                let refusal = decode(&paying(&raw, bytes.clone()), &s1, chain).unwrap_err();
-                assert_eq!(refusal.to_string(), byron, "{context}");
             }
         }
     }
+    let byron = fixture["addresses"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|vector| vector["kind"] == "byron" && vector["chain"] == "cardano")
+        .unwrap();
+    let mut byron_crc = hex::decode(byron["bytes"].as_str().unwrap()).unwrap();
+    *byron_crc.last_mut().unwrap() ^= 1;
     let base = hex::decode(fixture["recipient"]["bytes"].as_str().unwrap()).unwrap();
     let mut unused_bits = base.clone();
     unused_bits[0] |= 0x02;
-    for malformed in [base[..56].to_vec(), unused_bits, Vec::new()] {
+    for malformed in [base[..56].to_vec(), unused_bits, byron_crc, Vec::new()] {
         assert_eq!(
             address(&malformed, Chain::Cardano).unwrap_err().to_string(),
             unread
@@ -511,16 +513,14 @@ fn output_addresses_are_read_by_type_and_network() {
             .to_string(),
         other
     );
-    stored.outputs[0].address = fixture["addresses"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .find(|vector| vector["kind"] == "byron" && vector["chain"] == "cardano")
-        .unwrap()["text"]
-        .as_str()
-        .unwrap()
-        .into();
-    assert!(payable(&stored, Chain::Cardano).is_err());
+    stored.outputs[0].address = byron["text"].as_str().unwrap().into();
+    payable(&stored, Chain::Cardano).unwrap();
+    assert_eq!(
+        payable(&stored, Chain::CardanoPreprod)
+            .unwrap_err()
+            .to_string(),
+        other
+    );
 }
 
 /// A script spend's CIP-20 message reads back from a cosigner's copy as

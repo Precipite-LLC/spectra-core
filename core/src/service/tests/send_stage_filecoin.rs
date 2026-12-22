@@ -10,6 +10,11 @@ const PHRASE: &str =
 const SENDER: &str = "f1qode47ievxlxzk6z2viuovedabmn3tq6t57uqhq";
 const RECIPIENT: &str = "f12oiips7bvuo3owfeietpqwhb6jf2zlcyoitbvra";
 const ETHEREUM: &str = "f410froq7cckvdpkdfabqcjsfvqjw3xle3otsxy5tvsy";
+/// Actor addresses: one whose actor has no f410f address, one whose actor
+/// has, and one no actor holds.
+const ACTOR: &str = "f2ceirceirceirceirceirceirceirceirbcteffa";
+const EVM_ACTOR: &str = "f2eirceirceirceirceirceirceirceirccemanvi";
+const NO_ACTOR: &str = "f2gmztgmztgmztgmztgmztgmztgmztgmztx2r2hwq";
 const GENESIS: &str = "bafy2bzacecnamqgqmifpluoeldx7zzglxcljo6oja4vrmtj7432rphldpdmm2";
 const GAS_LIMIT: u64 = 1_526_328;
 const PREMIUM: u64 = 100_022;
@@ -81,10 +86,7 @@ fn estimated_gas(node: &Node, message: &Value) -> u64 {
         0 => 0,
         value => 1 + 16 - u64::from(value.leading_zeros() / 8),
     };
-    let created = !matches!(
-        message["To"].as_str().unwrap(),
-        SENDER | "f01234" | "f05678"
-    );
+    let created = !matches!(message["To"].as_str().unwrap(), SENDER | ACTOR | EVM_ACTOR);
     GAS_LIMIT
         + value_bytes * node.gas_per_value_byte.load(Ordering::SeqCst)
         + if created {
@@ -108,8 +110,8 @@ fn answer(node: &Node, method: &str, params: &Value) -> Value {
         "Filecoin.StateGetActor" => match params[0].as_str().unwrap() {
             SENDER => json!({"Nonce": node.executed_nonce.load(Ordering::SeqCst),
                              "Balance": "0", "DelegatedAddress": null}),
-            "f01234" => json!({"Nonce": 3, "Balance": "0", "DelegatedAddress": null}),
-            "f05678" => json!({"Nonce": 0, "Balance": "0", "DelegatedAddress": ETHEREUM}),
+            ACTOR => json!({"Nonce": 3, "Balance": "0", "DelegatedAddress": null}),
+            EVM_ACTOR => json!({"Nonce": 0, "Balance": "0", "DelegatedAddress": ETHEREUM}),
             _ => Value::Null,
         },
         "Filecoin.GasEstimateMessageGas" => {
@@ -214,9 +216,9 @@ async fn an_ethereum_style_recipient_is_paid_through_invoke_evm() {
     let (wallet, _server) = wallet(node).await;
     for (recipient, method) in [
         (ETHEREUM, crate::send::filecoin::METHOD_INVOKE_EVM),
-        // An ID whose actor has an f410f address, and one whose has none.
-        ("f05678", crate::send::filecoin::METHOD_INVOKE_EVM),
-        ("f01234", crate::send::filecoin::METHOD_SEND),
+        // An actor with an f410f address, and one with none.
+        (EVM_ACTOR, crate::send::filecoin::METHOD_INVOKE_EVM),
+        (ACTOR, crate::send::filecoin::METHOD_SEND),
     ] {
         let built = wallet.build(wallet.request(recipient, "1")).await.unwrap();
         assert_eq!(
@@ -225,8 +227,27 @@ async fn an_ethereum_style_recipient_is_paid_through_invoke_evm() {
             "{recipient}"
         );
     }
-    // Nothing creates an actor at an ID.
-    assert!(refusal(wallet.build(wallet.request("f09999", "1")).await).contains("No actor"));
+    // Nothing creates an actor at an actor address.
+    assert!(refusal(wallet.build(wallet.request(NO_ACTOR, "1")).await).contains("No actor"));
+}
+
+/// An ID address is refused, whether or not an actor holds its number: it
+/// carries no checksum, and a reorganization can give its number to
+/// another actor.
+#[tokio::test]
+async fn an_id_address_is_refused() {
+    let node = Node::new();
+    let (wallet, _server) = wallet(node.clone()).await;
+    for id in ["f01234", "f09999"] {
+        assert_eq!(
+            refusal(wallet.build(wallet.request(id, "1")).await),
+            format!(
+                "{id} is an ID address: it carries no checksum, and the actor it names can \
+                 change. Send to that actor's own address."
+            )
+        );
+    }
+    assert!(node.pushed.lock().unwrap().is_empty());
 }
 
 #[tokio::test]
@@ -359,7 +380,7 @@ async fn the_quoted_maximum_builds() {
         .unwrap();
     // A key's account and an Ethereum-style one with no actor yet, and
     // actors that exist.
-    for to in [RECIPIENT, ETHEREUM, "f01234", "f05678"] {
+    for to in [RECIPIENT, ETHEREUM, ACTOR, EVM_ACTOR] {
         let named = wallet
             .service
             .preview_filecoin_send(Chain::Filecoin, SENDER, Some(to))
@@ -381,8 +402,7 @@ async fn the_quoted_maximum_builds() {
 
 /// The composer's quote prices the transfer to the recipient named, as the
 /// build does, rather than the most any message may pay; none named, or one
-/// the quote cannot price (an ID address with no actor, which the build
-/// refuses), leaves that most standing rather than failing the quote, and
+/// the quote cannot price (an ID address, which the build refuses), leaves that most standing rather than failing the quote, and
 /// the quote says which of the two it is (one entered was said to be none).
 #[tokio::test]
 async fn the_composers_quote_prices_the_recipient_named() {
@@ -428,7 +448,7 @@ async fn the_composers_quote_prices_the_recipient_named() {
         )
     );
     assert_eq!(
-        fee("f09999").await,
+        fee("f01234").await,
         (
             most,
             "This recipient could not be priced: the most any message may pay".into()

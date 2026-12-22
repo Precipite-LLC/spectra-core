@@ -457,16 +457,23 @@ fn validate_monero_address(chain: Chain, value: &str) -> AddressValidationResult
     }
 }
 
-/// A Shelley payment address of `chain`'s own network, written in lowercase:
-/// bech32 under `addr` on mainnet or `addr_test` on a test network, its
-/// checksum checked, and a CIP-19 header whose network nibble agrees (1
-/// mainnet, 0 a test network) and whose type's length matches. A Byron
-/// address is refused.
+/// A payment address of `chain`'s own network. A Shelley address is written
+/// in lowercase: bech32 under `addr` on mainnet or `addr_test` on a test
+/// network, its checksum checked, and a CIP-19 header whose network nibble
+/// agrees (1 mainnet, 0 a test network) and whose type's length matches. A
+/// Byron address is base58 as written, its bytes read as the ledger reads
+/// them and naming the network's protocol magic, or none on mainnet
+/// (`derivation::cardano::byron_on`).
 fn validate_cardano_address(chain: Chain, value: &str) -> AddressValidationResult {
     let lowered = value.to_lowercase();
     let mainnet = !chain.is_testnet();
     let Ok((hrp, data)) = bech32::decode(&lowered) else {
-        return invalid_result();
+        return match bs58::decode(value).into_vec() {
+            Ok(bytes) if crate::derivation::cardano::byron_on(&bytes, chain).is_ok_and(|on| on) => {
+                make_result(value.to_string())
+            }
+            _ => invalid_result(),
+        };
     };
     if hrp.as_str() != if mainnet { "addr" } else { "addr_test" } {
         return invalid_result();
@@ -477,9 +484,16 @@ fn validate_cardano_address(chain: Chain, value: &str) -> AddressValidationResul
     let length_fits = match header >> 4 {
         // Base addresses: a payment and a stake credential.
         0..=3 => data.len() == 57,
-        // Pointer addresses: a payment credential, then three naturals of
-        // at least a byte each.
-        4 | 5 => data.len() >= 32,
+        // Pointer addresses: a payment credential, then the slot, the
+        // transaction index and the certificate index, and nothing after.
+        4 | 5 => {
+            let mut at = 29;
+            data.len() > at
+                && pointer_natural(&data, &mut at, 32).is_some()
+                && pointer_natural(&data, &mut at, 16).is_some()
+                && pointer_natural(&data, &mut at, 16).is_some()
+                && at == data.len()
+        }
         // Enterprise addresses: a payment credential alone.
         6 | 7 => data.len() == 29,
         _ => false,
@@ -488,6 +502,23 @@ fn validate_cardano_address(chain: Chain, value: &str) -> AddressValidationResul
         return invalid_result();
     }
     make_result(lowered)
+}
+
+/// One of a pointer address's naturals at `at`, as cardano-ledger reads it
+/// since protocol version 9: seven bits a byte, most significant first, the
+/// top bit set on every byte but the last, in no more bytes than `bits`
+/// need and no larger than `bits` hold.
+fn pointer_natural(data: &[u8], at: &mut usize, bits: u32) -> Option<u64> {
+    let mut value = 0u64;
+    for _ in 0..bits.div_ceil(7) {
+        let byte = *data.get(*at)?;
+        *at += 1;
+        value = value << 7 | u64::from(byte & 0x7f);
+        if byte & 0x80 == 0 {
+            return (value >> bits == 0).then_some(value);
+        }
+    }
+    None
 }
 
 /// A Sui coin type: a package address, or `0xADDR::module::NAME`.
@@ -1194,5 +1225,135 @@ mod a_sibling_networks_address_is_refused {
             super::validate_address(Chain::Cardano, &upper).normalized_value,
             Some(upper.to_ascii_lowercase())
         );
+    }
+
+    /// A pointer address's three naturals are read as cardano-ledger reads
+    /// them since protocol version 9: a slot of at most 32 bits in at most
+    /// five bytes, indexes of at most 16 bits in at most three, and nothing
+    /// after them.
+    #[test]
+    fn a_pointer_address_is_read_as_the_ledger_reads_it() {
+        let pointer = |bytes: &[u8]| {
+            let data = [[0x41].as_slice(), &[0x11; 28], bytes].concat();
+            let text = bech32::encode::<bech32::Bech32>(bech32::Hrp::parse("addr").unwrap(), &data)
+                .unwrap();
+            super::validate_address(Chain::Cardano, &text).is_valid
+        };
+        // cardano-serialization-lib's pointer: slot 2498243, indexes 27 and 3.
+        assert!(pointer(&[0x81, 0x98, 0xbd, 0x43, 0x1b, 0x03]));
+        // The largest slot and indexes, and a leading zero group the ledger
+        // takes within the length.
+        assert!(pointer(&[
+            0x8f, 0xff, 0xff, 0xff, 0x7f, 0x83, 0xff, 0x7f, 0x80, 0x01
+        ]));
+        for refused in [
+            // A slot past 32 bits, and one in six bytes.
+            [0x90, 0x80, 0x80, 0x80, 0x00, 0x00, 0x00].as_slice(),
+            &[0x80, 0x80, 0x80, 0x80, 0x80, 0x01, 0x00, 0x00],
+            // An index past 16 bits, and one in four bytes.
+            &[0x01, 0x84, 0x80, 0x00, 0x00],
+            &[0x01, 0x80, 0x80, 0x80, 0x01, 0x00],
+            // A byte after the pointer, and a natural cut short.
+            &[0x01, 0x02, 0x03, 0x04],
+            &[0x01, 0x02, 0x83],
+            &[0x01, 0x02],
+        ] {
+            assert!(!pointer(refused), "{refused:02x?}");
+        }
+    }
+
+    /// A Byron address is read as cardano-ledger reads an output's: its CRC,
+    /// a key's type, a derivation path of at most 64 bytes, and the network's
+    /// protocol magic, none on mainnet; anything not written canonically is
+    /// refused.
+    #[test]
+    fn a_byron_address_is_read_as_the_ledger_reads_it() {
+        use ciborium::Value;
+        let cbor = |value: &Value| {
+            let mut out = Vec::new();
+            ciborium::ser::into_writer(value, &mut out).unwrap();
+            out
+        };
+        let crc = crc::Crc::<u32>::new(&crc::CRC_32_ISO_HDLC);
+        let wrap = |inner: Vec<u8>| {
+            let sum = crc.checksum(&inner);
+            cbor(&Value::Array(vec![
+                Value::Tag(24, Box::new(Value::Bytes(inner))),
+                Value::Integer(sum.into()),
+            ]))
+        };
+        let byron = |attributes: Vec<(Value, Value)>, kind: u8| {
+            wrap(cbor(&Value::Array(vec![
+                Value::Bytes(vec![0x22; 28]),
+                Value::Map(attributes),
+                Value::Integer(kind.into()),
+            ])))
+        };
+        let path = |length: usize| {
+            (
+                Value::Integer(1.into()),
+                Value::Bytes(cbor(&Value::Bytes(vec![0x33; length]))),
+            )
+        };
+        let magic = |magic: u64| {
+            (
+                Value::Integer(2.into()),
+                Value::Bytes(cbor(&Value::Integer(magic.into()))),
+            )
+        };
+        let valid = |bytes: &[u8], chain: Chain| {
+            let text = bs58::encode(bytes).into_string();
+            let result = super::validate_address(chain, &text);
+            assert!(!result.is_valid || result.normalized_value == Some(text));
+            result.is_valid
+        };
+        for (bytes, mainnet, preprod) in [
+            (byron(vec![], 0), true, false),
+            (byron(vec![path(64)], 0), true, false),
+            (byron(vec![path(64), magic(1)], 0), false, true),
+            (byron(vec![magic(1)], 0), false, true),
+            // Another testnet's magic, and mainnet's written out.
+            (byron(vec![magic(2)], 0), false, false),
+            (byron(vec![magic(764_824_073)], 0), false, false),
+            // A path past the ledger's limit, a redeem address, another
+            // attribute, and attributes out of order.
+            (byron(vec![path(65)], 0), false, false),
+            (byron(vec![], 2), false, false),
+            (
+                byron(vec![(Value::Integer(3.into()), Value::Bytes(vec![0]))], 0),
+                false,
+                false,
+            ),
+            (byron(vec![magic(1), path(8)], 0), false, false),
+        ] {
+            assert_eq!(valid(&bytes, Chain::Cardano), mainnet, "{bytes:02x?}");
+            assert_eq!(
+                valid(&bytes, Chain::CardanoPreprod),
+                preprod,
+                "{bytes:02x?}"
+            );
+        }
+        let sound = byron(vec![], 0);
+        let mut corrupt = sound.clone();
+        *corrupt.last_mut().unwrap() ^= 1;
+        let mut trailing = sound.clone();
+        trailing.push(0);
+        // The CRC as an eight-byte integer: the same value, not canonical.
+        let long_crc = {
+            let inner = cbor(&Value::Array(vec![
+                Value::Bytes(vec![0x22; 28]),
+                Value::Map(vec![]),
+                Value::Integer(0.into()),
+            ]));
+            let sum = crc.checksum(&inner);
+            let mut out = vec![0x82, 0xd8, 0x18, 0x58, inner.len() as u8];
+            out.extend(&inner);
+            out.push(0x1b);
+            out.extend(u64::from(sum).to_be_bytes());
+            out
+        };
+        for bytes in [corrupt, trailing, long_crc] {
+            assert!(!valid(&bytes, Chain::Cardano), "{bytes:02x?}");
+        }
     }
 }

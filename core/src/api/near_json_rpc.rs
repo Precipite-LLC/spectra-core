@@ -94,19 +94,57 @@ impl NearClient {
         Ok(())
     }
 
+    /// Whether transaction `hash`, signed by `sender`, is final, and how it
+    /// ran. One the node does not hold is still pending.
     pub(crate) async fn fetch_transaction_status(
         &self,
         hash: &str,
         sender: &str,
     ) -> Result<crate::api::transaction_status::TransactionStatus, ApiError> {
+        Ok(self
+            .find_transaction(hash, sender)
+            .await?
+            .unwrap_or(crate::api::transaction_status::TransactionStatus::Pending))
+    }
+
+    /// What a node holds of transaction `hash`, signed by `sender`, asked to
+    /// wait for nothing (`wait_until: NONE`): `None` when it answers that it
+    /// holds no such transaction (`UNKNOWN_TRANSACTION`), which it does at
+    /// once only when it waits for nothing; asked to wait for `FINAL`, it
+    /// polls an unknown transaction until its timeout and answers that.
+    /// Otherwise the outcome once final, and pending short of that.
+    pub(crate) async fn find_transaction(
+        &self,
+        hash: &str,
+        sender: &str,
+    ) -> Result<Option<crate::api::transaction_status::TransactionStatus>, ApiError> {
         crate::api::transaction_status::validate_base58_hash(hash, 32)?;
-        let response = self
-            .call(
-                "tx",
-                json!({"tx_hash":hash,"sender_account_id":sender,"wait_until":"FINAL"}),
-            )
-            .await?;
-        near_transaction_status(&response, hash, sender)
+        let body = json!({"jsonrpc": "2.0", "id": "1", "method": "tx", "params":
+            {"tx_hash": hash, "sender_account_id": sender, "wait_until": "NONE"}});
+        crate::api::http::race(&self.endpoints, |url| {
+            let body = &body;
+            async move {
+                let response: Value = self
+                    .client
+                    .post_json(&url, body, crate::api::http::RetryProfile::ChainRead)
+                    .await?;
+                if let Some(error) = response.get("error").filter(|error| !error.is_null()) {
+                    if error.pointer("/cause/name").and_then(Value::as_str)
+                        == Some("UNKNOWN_TRANSACTION")
+                    {
+                        return Ok(None);
+                    }
+                    return Err(ApiError::Rejected(format!(
+                        "near-json-rpc rpc error: {error}"
+                    )));
+                }
+                let result = response
+                    .get("result")
+                    .or_decode("near-json-rpc: missing result")?;
+                near_transaction_status(result, hash, sender).map(Some)
+            }
+        })
+        .await
     }
 
     pub fn new(endpoints: std::sync::Arc<Vec<String>>) -> Self {
@@ -148,14 +186,17 @@ fn near_transaction_status(
     sender: &str,
 ) -> Result<crate::api::transaction_status::TransactionStatus, ApiError> {
     use crate::api::transaction_status::TransactionStatus;
-    if response
-        .pointer("/transaction/hash")
-        .and_then(Value::as_str)
-        != Some(hash)
-        || response
-            .pointer("/transaction/signer_id")
+    // A view short of execution carries no transaction to name.
+    let named = response.get("transaction").is_some();
+    if named
+        && (response
+            .pointer("/transaction/hash")
             .and_then(Value::as_str)
-            != Some(sender)
+            != Some(hash)
+            || response
+                .pointer("/transaction/signer_id")
+                .and_then(Value::as_str)
+                != Some(sender))
     {
         return Err(ApiError::decode(
             "NEAR status: transaction identity mismatch",
@@ -165,7 +206,12 @@ fn near_transaction_status(
         Some("NONE" | "INCLUDED" | "EXECUTED_OPTIMISTIC" | "INCLUDED_FINAL" | "EXECUTED") => {
             return Ok(TransactionStatus::Pending);
         }
-        Some("FINAL") => {}
+        Some("FINAL") if named => {}
+        Some("FINAL") => {
+            return Err(ApiError::decode(
+                "NEAR status: transaction identity mismatch",
+            ));
+        }
         _ => return Err(ApiError::decode("NEAR status: missing finality result")),
     }
     let status = response["status"]
@@ -253,15 +299,7 @@ impl NearClient {
         crate::api::http::race(&self.endpoints, |endpoint| async move {
             let client = Self::new(std::sync::Arc::new(vec![endpoint]));
             let reference_hash = bs58::encode(reference).into_string();
-            let base = client
-                .call("block", json!({"block_id": reference_hash}))
-                .await?;
-            let height = base["header"]["height"]
-                .as_u64()
-                .or_decode("NEAR reference block: missing height")?;
-            if base["header"]["hash"].as_str() != Some(reference_hash.as_str()) {
-                return Err(ApiError::decode("NEAR reference block hash mismatch"));
-            }
+            let height = client.fetch_block_height(reference).await?;
             let canonical = client.call("block", json!({"block_id": height})).await?;
             if canonical["header"]["height"].as_u64() != Some(height) {
                 return Err(ApiError::decode("NEAR canonical block height mismatch"));
@@ -279,16 +317,7 @@ impl NearClient {
                 .as_str()
                 .filter(|hash| bs58::decode(hash).into_vec().is_ok_and(|v| v.len() == 32))
                 .or_decode("NEAR head block: invalid hash")?;
-            let config = client
-                .call(
-                    "EXPERIMENTAL_protocol_config",
-                    json!({"block_id":head_hash}),
-                )
-                .await?;
-            let period = config["transaction_validity_period"]
-                .as_u64()
-                .filter(|period| *period > 0)
-                .or_decode("NEAR protocol: invalid transaction validity period")?;
+            let period = client.fetch_validity_period(head_hash).await?;
             // nearcore store/utils.rs permits the exact boundary and rejects
             // a base that is newer than the head or on a different canonical fork.
             Ok(head_height
@@ -296,6 +325,69 @@ impl NearClient {
                 .is_some_and(|age| age <= period))
         })
         .await
+    }
+
+    /// The height of the block whose hash is `hash`, which the node must
+    /// still hold: a node that is not an archive drops old blocks.
+    pub(crate) async fn fetch_block_height(&self, hash: &[u8; 32]) -> Result<u64, ApiError> {
+        let hash = bs58::encode(hash).into_string();
+        let block = self.call("block", json!({"block_id": hash})).await?;
+        let height = block["header"]["height"]
+            .as_u64()
+            .or_decode("NEAR reference block: missing height")?;
+        if block["header"]["hash"].as_str() != Some(hash.as_str()) {
+            return Err(ApiError::decode("NEAR reference block hash mismatch"));
+        }
+        Ok(height)
+    }
+
+    /// How many blocks past its reference block a transaction stays valid
+    /// (`transaction_validity_period`), as of block `block_hash`: nearcore
+    /// includes a transaction in a chunk only while the chunk's previous
+    /// block is at most this many above the reference block.
+    pub(crate) async fn fetch_validity_period(&self, block_hash: &str) -> Result<u64, ApiError> {
+        let config = self
+            .call(
+                "EXPERIMENTAL_protocol_config",
+                json!({"block_id": block_hash}),
+            )
+            .await?;
+        config["transaction_validity_period"]
+            .as_u64()
+            .filter(|period| *period > 0)
+            .or_decode("NEAR protocol: invalid transaction validity period")
+    }
+
+    /// The nonce of `account`'s access key `public_key_b58` in the state the
+    /// newest final block left, with that block's height and hash, from one
+    /// answer: a query names the block it was read at.
+    pub(crate) async fn fetch_final_access_key_nonce(
+        &self,
+        account: &str,
+        public_key_b58: &str,
+    ) -> Result<(u64, u64, String), ApiError> {
+        let result = self
+            .call(
+                "query",
+                json!({
+                    "request_type": "view_access_key",
+                    "finality": "final",
+                    "account_id": account,
+                    "public_key": format!("ed25519:{public_key_b58}")
+                }),
+            )
+            .await?;
+        let nonce = result["nonce"]
+            .as_u64()
+            .or_decode("view_access_key: missing nonce")?;
+        let height = result["block_height"]
+            .as_u64()
+            .or_decode("view_access_key: missing block height")?;
+        let hash = result["block_hash"]
+            .as_str()
+            .filter(|hash| bs58::decode(hash).into_vec().is_ok_and(|v| v.len() == 32))
+            .or_decode("view_access_key: missing block hash")?;
+        Ok((nonce, height, hash.to_string()))
     }
 
     // ── NEP-141 (fungible token) support
@@ -1083,6 +1175,17 @@ mod transaction_status_tests {
         );
         assert_eq!(
             read(reply(&"G".repeat(44), "me.near", "FINAL", failure)),
+            mismatch
+        );
+        // Asked to wait for nothing, a node answers a view short of
+        // execution with no transaction in it; a final one must name it.
+        assert_eq!(
+            read(json!({"final_execution_status": "INCLUDED"})),
+            Ok(TransactionStatus::Pending)
+        );
+        assert_eq!(
+            read(json!({"final_execution_status": "FINAL",
+                "status": {"SuccessValue": ""}})),
             mismatch
         );
     }

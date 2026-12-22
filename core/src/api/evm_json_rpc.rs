@@ -117,12 +117,16 @@ pub struct EvmFeeEstimate {
     pub max_fee_per_gas_wei: u128,
 }
 
-/// What a submitted transaction committed to: its nonce and the fees it
-/// offered.
+/// What an endpoint answers for a submitted transaction's hash. Neither
+/// says more than the caller proves of it: bytes that hash to the hash, and
+/// a signature that recovers to the sender.
 #[derive(Debug, Clone)]
-pub struct SubmittedEvmTransaction {
-    pub nonce: u64,
-    pub fees: EvmFeeEstimate,
+pub enum SubmittedEvmTransaction {
+    /// Its signed bytes, which hash to the hash asked about.
+    Signed(Vec<u8>),
+    /// The fields `eth_getTransactionByHash` gives for it, to rebuild its
+    /// signed bytes from (`crate::send::evm_signed::rebuild`).
+    Fields(Value),
 }
 
 /// Lightweight ERC-20 metadata (symbol + decimals).
@@ -946,35 +950,57 @@ impl EvmClient {
             .or_decode("eth_getCode: expected string")
     }
 
-    /// The nonce and fees of an already-submitted transaction, by hash: its
-    /// `maxFeePerGas` and `maxPriorityFeePerGas`, or a legacy transaction's
-    /// `gasPrice` in both.
+    /// An already-submitted transaction, by hash: its signed bytes from the
+    /// first endpoint whose `eth_getRawTransactionByHash` answer hashes to
+    /// `tx_hash`, or where none does, the fields of the first whose
+    /// `eth_getTransactionByHash` knows it. An endpoint that does not serve
+    /// the method, has not seen the transaction, or answers other bytes (a
+    /// Metis node wraps them) loses the race rather than winning it.
     pub async fn fetch_submitted_transaction(
         &self,
         tx_hash: &str,
     ) -> Result<SubmittedEvmTransaction, ApiError> {
-        let result = self
-            .call("eth_getTransactionByHash", json!([tx_hash]))
-            .await?;
-        let field = |name: &str| result.get(name).and_then(Value::as_str);
-        let nonce =
-            parse_hex_u64(field("nonce").or_decode("eth_getTransactionByHash: missing nonce")?)?;
-        let fees = match (field("maxFeePerGas"), field("maxPriorityFeePerGas")) {
-            (Some(max_fee), Some(priority_fee)) => EvmFeeEstimate {
-                priority_fee_wei: parse_hex_u128(priority_fee)?,
-                max_fee_per_gas_wei: parse_hex_u128(max_fee)?,
-            },
-            _ => {
-                let price = parse_hex_u128(
-                    field("gasPrice").or_decode("eth_getTransactionByHash: missing gasPrice")?,
-                )?;
-                EvmFeeEstimate {
-                    priority_fee_wei: price,
-                    max_fee_per_gas_wei: price,
-                }
+        let ask = |url: String, method: &'static str| {
+            let client = std::sync::Arc::clone(&self.client);
+            async move {
+                crate::api::json_rpc::call(
+                    EndpointApi::EvmJsonRpc,
+                    &client,
+                    &[url],
+                    method,
+                    json!([tx_hash]),
+                )
+                .await
             }
         };
-        Ok(SubmittedEvmTransaction { nonce, fees })
+        let signed = race(&self.endpoints, |url| async move {
+            let answer = ask(url, "eth_getRawTransactionByHash").await?;
+            let raw = answer
+                .as_str()
+                .and_then(|raw| hex::decode(raw.strip_prefix("0x")?).ok())
+                .or_decode("eth_getRawTransactionByHash: expected signed bytes")?;
+            let digest = format!("0x{}", hex::encode(crate::derivation::evm::keccak256(&raw)));
+            if !digest.eq_ignore_ascii_case(tx_hash) {
+                return Err(ApiError::decode(
+                    "eth_getRawTransactionByHash: the bytes are another transaction",
+                ));
+            }
+            Ok(raw)
+        })
+        .await;
+        if let Ok(raw) = signed {
+            return Ok(SubmittedEvmTransaction::Signed(raw));
+        }
+        race(&self.endpoints, |url| async move {
+            let fields = ask(url, "eth_getTransactionByHash").await?;
+            if !fields.is_object() {
+                return Err(ApiError::decode(
+                    "eth_getTransactionByHash: the transaction is unknown",
+                ));
+            }
+            Ok(SubmittedEvmTransaction::Fields(fields))
+        })
+        .await
     }
 
     /// Fetch token metadata (symbol + decimals) in a single batch request.

@@ -11,8 +11,11 @@ use crate::send::payload::SignedPayload;
 use crate::send::preview_types::SendPreview;
 
 /// The method a transfer to `recipient` calls, from what the chain holds
-/// there. An ID or actor address names an actor that already exists, since
-/// nothing creates one at either; a send to one that does not is refused.
+/// there. An actor address names an actor that already exists, since
+/// nothing creates one at it; a send to one that does not is refused. An ID
+/// address is refused: it carries no checksum, so a mistyped one names
+/// another actor, and until its tipset is final a reorganization can give
+/// its number to another actor.
 async fn recipient_method(
     client: &LotusClient,
     chain: Chain,
@@ -20,7 +23,13 @@ async fn recipient_method(
 ) -> Result<u64, SpectraBridgeError> {
     let protocol = crate::derivation::filecoin::decode_address(chain, recipient)?.protocol();
     let ethereum_actor = match protocol {
-        FilecoinProtocol::Id | FilecoinProtocol::Actor => client
+        FilecoinProtocol::Id => {
+            return Err(SpectraBridgeError::refused(
+                "%@ is an ID address: it carries no checksum, and the actor it names can change. Send to that actor's own address.",
+                [recipient],
+            ));
+        }
+        FilecoinProtocol::Actor => client
             .fetch_actor(recipient)
             .await?
             .ok_or_else(|| {

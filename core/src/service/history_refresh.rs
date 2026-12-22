@@ -599,6 +599,9 @@ impl WalletService {
         for (id, next) in updates {
             self.advance_history_cursor(chain, id, next, None)?;
         }
+        // The merge may have confirmed a Bitcoin send that a replacement
+        // conflicts with, which fails the replacement.
+        self.settle_replacements(chain, None).await?;
         Ok(HistoryRefreshOutcome {
             wallets_refreshed,
             wallets_failed,

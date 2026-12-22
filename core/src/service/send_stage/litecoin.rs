@@ -50,52 +50,26 @@ impl WalletService {
         }
         let change_script =
             crate::derivation::utxo_address::parse_utxo_address(chain, sender)?.script_pubkey();
-        let vsize = crate::send::litecoin::estimate_ltc_vsize(
-            inputs.iter().map(|i| i.utxo.script_pubkey.as_slice()),
-            recipient.script_len(),
-            Some(&change_script),
-        )?;
-        let rate_fee = request
-            .fee_rate_svb
-            .as_deref()
-            .map(|rate| fee_for_vsize(rate, vsize))
-            .transpose()?;
-        let mut fee = match request.fee_sat {
-            Some(whole) => {
-                let fee = whole
-                    .checked_sub(mweb_fee)
-                    .filter(|fee| *fee > 0)
-                    .ok_or_else(|| SpectraBridgeError::invalid("Invalid fee"))?;
-                if rate_fee.is_some_and(|minimum| fee < minimum) {
-                    return Err(SpectraBridgeError::invalid(
-                        "Litecoin fee changed; build and review again",
-                    ));
-                }
-                fee
-            }
-            None => match rate_fee {
-                Some(fee) => fee,
-                None => super::utxo::fee_or_static(chain, None)?.max(vsize),
-            },
-        };
-        // The ceiling every UTXO network's rate is held to, whichever of
-        // the reviewed rate and the reviewed fee set this one.
-        if fee > super::utxo::MAX_FEE_RATE.saturating_mul(vsize) {
-            return Err(SpectraBridgeError::invalid("Invalid fee rate"));
-        }
         let paid = amount
             .checked_add(mweb_fee)
             .ok_or_else(|| SpectraBridgeError::invalid("Amount overflow"))?;
-        let change = crate::send::accounting::checked_change(
-            inputs.iter().map(|i| i.utxo.value),
+        let fee = canonical_fee(
+            chain,
+            &inputs,
+            recipient.script_len(),
+            &change_script,
             paid,
-            fee,
+            request.fee_rate_svb.as_deref(),
+            request
+                .fee_sat
+                .map(|whole| {
+                    whole
+                        .checked_sub(mweb_fee)
+                        .filter(|fee| *fee > 0)
+                        .ok_or_else(|| SpectraBridgeError::invalid("Invalid fee"))
+                })
+                .transpose()?,
         )?;
-        if change < crate::send::litecoin::litecoin_dust_threshold(chain, &change_script)? {
-            fee = fee
-                .checked_add(change)
-                .ok_or_else(|| SpectraBridgeError::invalid("Fee overflow"))?;
-        }
         Ok(match recipient {
             CanonicalRecipient::Script(recipient_script) => {
                 PreparedPayload::Litecoin(PreparedAccountUtxoTransaction {
@@ -211,6 +185,85 @@ fn sign_inputs(
         sender,
         &change_key,
     )
+}
+
+/// The fee of the canonical transaction that spends every one of `inputs`
+/// and pays `paid` to a script of `recipient_len` bytes, priced over the
+/// transaction it builds, as `utxo::select` prices every other UTXO
+/// network's: it has a change output when what that output's fee leaves
+/// stands, at least the change script's dust threshold; otherwise it has
+/// none, and what is left after its own fee joins that fee. `rate` is the
+/// reviewed sat/vB rate, the network's static fee (at least 1 sat/vB)
+/// without one; `fixed` is a reviewed fee paid instead, refused below the
+/// rate's for the transaction built. Either is refused above
+/// `MAX_FEE_RATE` over that transaction's size; what is left over that
+/// joins the fee is not counted.
+fn canonical_fee(
+    chain: Chain,
+    inputs: &[UtxoPreparedInput],
+    recipient_len: usize,
+    change_script: &[u8],
+    paid: u64,
+    rate: Option<&str>,
+    fixed: Option<u64>,
+) -> Result<u64, SpectraBridgeError> {
+    let left =
+        crate::send::accounting::checked_change(inputs.iter().map(|i| i.utxo.value), paid, 0)?;
+    let size = |change: Option<&[u8]>| {
+        crate::send::litecoin::estimate_ltc_vsize(
+            inputs.iter().map(|i| i.utxo.script_pubkey.as_slice()),
+            recipient_len,
+            change,
+        )
+    };
+    let (bare, with_change) = (size(None)?, size(Some(change_script))?);
+    let rate_fee = |vsize| rate.map(|rate| fee_for_vsize(rate, vsize)).transpose();
+    let policy_fee = |vsize: u64| -> Result<u64, SpectraBridgeError> {
+        match rate_fee(vsize)? {
+            Some(fee) => Ok(fee),
+            None => Ok(super::utxo::fee_or_static(chain, None)?.max(vsize)),
+        }
+    };
+    let below_rate = |fee: u64, vsize| -> Result<bool, SpectraBridgeError> {
+        Ok(rate_fee(vsize)?.is_some_and(|minimum| fee < minimum))
+    };
+    let changed = || SpectraBridgeError::invalid("Litecoin fee changed; build and review again");
+    if let Some(fee) = fixed
+        && below_rate(fee, bare)?
+    {
+        return Err(changed());
+    }
+    let dust = crate::send::litecoin::litecoin_dust_threshold(chain, change_script)?;
+    let change_fee = match fixed {
+        Some(fee) => fee,
+        None => policy_fee(with_change)?,
+    };
+    let (vsize, priced, fee) = match left.checked_sub(change_fee).filter(|c| *c >= dust) {
+        Some(_) => {
+            if let Some(fee) = fixed
+                && below_rate(fee, with_change)?
+            {
+                return Err(changed());
+            }
+            (with_change, change_fee, change_fee)
+        }
+        None => {
+            let priced = match fixed {
+                Some(fee) => fee,
+                None => policy_fee(bare)?,
+            };
+            if left < priced {
+                return Err(crate::send::error::SendError::insufficient_funds().into());
+            }
+            (bare, priced, left)
+        }
+    };
+    // The ceiling every UTXO network's rate is held to, whichever of the
+    // reviewed rate and the reviewed fee set this one.
+    if priced > super::utxo::MAX_FEE_RATE.saturating_mul(vsize) {
+        return Err(SpectraBridgeError::invalid("Invalid fee rate"));
+    }
+    Ok(fee)
 }
 
 /// Exact decimal sat/vB multiplication, rounded up once to whole satoshis.

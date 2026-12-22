@@ -13,7 +13,9 @@
 //! Prints one JSON line — the port and the wallet's and an outside
 //! recipient's addresses — then serves until killed. Each line on stdin is
 //! a command, answered `ok` on stdout once done: `refuse N` accepts N more
-//! good transactions and refuses the next, `mine N` mines N empty blocks.
+//! good transactions and refuses the next, `mine N` mines N empty blocks,
+//! and `fund N ADDRESS` mines a block paying the transparent `ADDRESS` N
+//! zatoshis.
 
 mod chain;
 mod grpc;
@@ -362,6 +364,22 @@ async fn main() {
                     for _ in 0..blocks {
                         state.chain.mine(vec![]);
                     }
+                }
+                ("fund", Some(zatoshis)) => {
+                    let to: TransparentAddress = zcash_keys::encoding::AddressCodec::decode(
+                        &network,
+                        words.next().expect("an address"),
+                    )
+                    .expect("a transparent address");
+                    let paid = Zatoshis::from_u64(u64::from(zatoshis)).expect("a value");
+                    let height = state.chain.next_height();
+                    let funding =
+                        faucet.pay(network, height, u64::from(zatoshis), move |builder| {
+                            builder
+                                .add_transparent_output(&to, paid)
+                                .expect("a transparent output");
+                        });
+                    state.chain.mine(vec![funding]);
                 }
                 _ => panic!("unknown command {line:?}"),
             }

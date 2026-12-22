@@ -33,6 +33,10 @@ struct Node {
     fails: AtomicBool,
     /// The keys the simulated reveals named.
     revealed_keys: Mutex<Vec<String>>,
+    /// Whether the indexer holds an operation looked up, and whether it was
+    /// applied, once the first `unfound_reads` lookups have found nothing.
+    found: Mutex<Option<bool>>,
+    unfound_reads: Mutex<u32>,
 }
 
 impl Node {
@@ -47,6 +51,8 @@ impl Node {
             extra_milligas: AtomicU64::new(0),
             fails: AtomicBool::new(false),
             revealed_keys: Mutex::new(Vec::new()),
+            found: Mutex::new(None),
+            unfound_reads: Mutex::new(0),
         })
     }
 
@@ -113,6 +119,27 @@ async fn mock(node: Arc<Node>) -> wiremock::MockServer {
                 "counter": node.counter.load(Ordering::SeqCst).to_string(),
                 "revealed": node.revealed.load(Ordering::SeqCst),
             }),
+            // The source's counter in the state the head's grandparent left.
+            _ if path
+                == format!("/chains/main/blocks/{BRANCH}/context/contracts/{SENDER}/counter") =>
+            {
+                json!(node.counter.load(Ordering::SeqCst).to_string())
+            }
+            // The indexer, at the same address.
+            "/v1/head" => json!({"chainId": node.chain_id}),
+            _ if path.starts_with("/v1/operations/") => {
+                let hash = path.trim_start_matches("/v1/operations/");
+                let mut unfound = node.unfound_reads.lock().unwrap();
+                match *node.found.lock().unwrap() {
+                    _ if *unfound > 0 => {
+                        *unfound -= 1;
+                        json!([])
+                    }
+                    Some(applied) => json!([{"hash": hash, "level": 1_599,
+                        "status": if applied { "applied" } else { "failed" }}]),
+                    None => json!([]),
+                }
+            }
             _ if path == format!("{contracts}{RECIPIENT}") => {
                 json!({"balance": "2500000", "counter": "93", "revealed": true})
             }
@@ -371,5 +398,87 @@ async fn another_network_or_an_unknown_protocol_is_refused() {
             assert!(refused.contains(protocol), "{refused}");
         }
         assert!(wallet.built_nothing().await);
+    }
+}
+
+/// A transfer no status read finds closes as failed for its expiry once a
+/// node's head is two blocks past the last level that can include it (its
+/// branch's level, `max_operations_ttl` and one more) and the source's
+/// counter in the state that block left is still below the transfer's.
+/// Not before, not while the counter has reached the transfer's, and not
+/// when the indexer, asked after, finds the transfer: then it takes its
+/// outcome.
+#[tokio::test]
+async fn a_transfer_closes_as_expired_only_on_the_whole_proof() {
+    use crate::store::persistence_models::TransactionFailure;
+    use crate::store::wallet_domain::TransactionStatus as Status;
+    for found in [None, Some(true), Some(false)] {
+        let node = Node::new(true);
+        let (wallet, server) = wallet(&node).await;
+        wallet.add_endpoint("tezos-rpc", &server.uri()).await;
+        wallet.add_endpoint("tzkt", &server.uri()).await;
+        let built = wallet
+            .build(wallet.request(RECIPIENT, "1.5"))
+            .await
+            .unwrap();
+        let signed = wallet.sign(&built).await.unwrap();
+        wallet.broadcast(&signed).await.unwrap();
+        let service = &wallet.service;
+        let poll = || async {
+            for tracker in service.status_trackers.write().await.values_mut() {
+                tracker.next_check_at_unix = 0.0;
+            }
+            service
+                .poll_pending_transactions(Chain::Tezos)
+                .await
+                .unwrap()
+        };
+        let record = || async {
+            service
+                .transaction(built.id.clone())
+                .await
+                .unwrap()
+                .unwrap()
+        };
+        // Branch 998, so level 998 + 600 + 1 is the last that can include it.
+        let last = 998 + 600 + 1;
+
+        if found.is_none() {
+            // The block two below the head is short of that level.
+            node.head.store(last + 1, Ordering::SeqCst);
+            assert!(poll().await.is_empty());
+            assert_eq!(record().await.status, Status::Pending);
+            // The counter has reached the transfer's.
+            node.head.store(last + 2, Ordering::SeqCst);
+            node.counter.store(8, Ordering::SeqCst);
+            assert!(poll().await.is_empty());
+            assert_eq!(record().await.status, Status::Pending);
+        }
+
+        node.head.store(last + 2, Ordering::SeqCst);
+        node.counter.store(7, Ordering::SeqCst);
+        if found.is_some() {
+            *node.found.lock().unwrap() = found;
+            // The status read finds nothing; the read after the window does.
+            *node.unfound_reads.lock().unwrap() = 1;
+        }
+        assert_eq!(poll().await.len(), 1);
+        let closed = record().await;
+        match found {
+            None => {
+                assert_eq!(closed.status, Status::Failed);
+                assert_eq!(closed.failure_reason, Some(TransactionFailure::Expired));
+            }
+            Some(applied) => {
+                let status = if applied {
+                    Status::Confirmed
+                } else {
+                    Status::Failed
+                };
+                assert_eq!(closed.status, status);
+                assert_ne!(closed.failure_reason, Some(TransactionFailure::Expired));
+                assert_eq!(closed.receipt_block_number, Some(1_599));
+            }
+        }
     }
 }

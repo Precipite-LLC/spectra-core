@@ -122,10 +122,11 @@ async fn an_nftoken_sequence_outside_the_ledgers_range_is_refused() {
 
 /// A node lists the blockers among each page of directory entries, so a
 /// page that lists none can have more after its marker: every page is read,
-/// each after the first at the validated ledger the first was, and a node
-/// whose pages never end is an error rather than a short count.
+/// each after the first at the validated ledger the first was, each kind on
+/// any page is named once, and a node whose pages never end is an error
+/// rather than a short list.
 #[tokio::test]
-async fn every_page_of_deletion_blockers_is_counted() {
+async fn every_page_of_deletion_blockers_is_read() {
     use std::sync::Mutex;
     use wiremock::{Request, matchers::any};
     const SOURCE: &str = "rHb9CJAWyB4rj91VRWn96DkukG4bwdtyTh";
@@ -148,6 +149,7 @@ async fn every_page_of_deletion_blockers_is_counted() {
                         assert_eq!(params["deletion_blockers_only"], true);
                         pages.lock().unwrap().push(params.clone());
                         let line = json!({"LedgerEntryType": "RippleState"});
+                        let vault = json!({"LedgerEntryType": "Vault"});
                         match params["marker"].as_str() {
                             None => json!({"account_objects": [], "marker": "a,1",
                                 "ledger_index": 99_999, "validated": true}),
@@ -155,7 +157,7 @@ async fn every_page_of_deletion_blockers_is_counted() {
                                 "marker": "a,2", "ledger_index": 99_999}),
                             Some(_) if endless => json!({"account_objects": [],
                                 "marker": "a,3", "ledger_index": 99_999}),
-                            Some(_) => json!({"account_objects": [line.clone(), line],
+                            Some(_) => json!({"account_objects": [vault, line],
                                 "ledger_index": 99_999}),
                         }
                     }
@@ -174,11 +176,56 @@ async fn every_page_of_deletion_blockers_is_counted() {
             assert_eq!(asked.len(), 100);
             continue;
         }
-        assert_eq!(state.unwrap().source.unwrap().blockers, 3);
+        assert_eq!(
+            state.unwrap().source.unwrap().blockers,
+            ["RippleState", "Vault"].map(String::from).into()
+        );
         assert_eq!(asked.len(), 3);
         assert_eq!(asked[0]["ledger_index"], "validated");
         assert!(asked[1..].iter().all(|page| page["ledger_index"] == 99_999));
     }
+}
+
+/// Trust lines are read over every page, each after the first at the
+/// validated ledger the first was, so a line that moves between pages as
+/// ledgers close is neither read twice nor missed.
+#[tokio::test]
+async fn every_page_of_trust_lines_is_read_at_one_ledger() {
+    use std::sync::Mutex;
+    use wiremock::{Request, matchers::any};
+    const HOLDER: &str = "rHb9CJAWyB4rj91VRWn96DkukG4bwdtyTh";
+    const ISSUER: &str = "rhub8VRN55s94qWKDv6jmDy1pUykJzF3wq";
+    let asked = Arc::new(Mutex::new(Vec::new()));
+    let pages = asked.clone();
+    let server = MockServer::start().await;
+    Mock::given(any())
+        .respond_with(move |request: &Request| {
+            let body: Value = request.body_json().unwrap();
+            assert_eq!(body["method"], "account_lines");
+            let params = body["params"][0].clone();
+            pages.lock().unwrap().push(params.clone());
+            let line = |currency: &str| {
+                json!({"account": ISSUER, "currency": currency, "balance": "1",
+                    "limit": "10", "limit_peer": "0"})
+            };
+            let result = match params["marker"].as_str() {
+                None => json!({"lines": [line("USD")], "marker": "b,1",
+                    "ledger_index": 88_888, "validated": true}),
+                Some(_) => json!({"lines": [line("EUR")], "ledger_index": 88_888}),
+            };
+            ResponseTemplate::new(200).set_body_json(json!({"result": result}))
+        })
+        .mount(&server)
+        .await;
+    let lines = XrplClient::new(Arc::new(vec![server.uri()]))
+        .fetch_trust_lines(HOLDER, None)
+        .await
+        .unwrap();
+    assert_eq!(lines.len(), 2);
+    let asked = asked.lock().unwrap();
+    assert_eq!(asked.len(), 2);
+    assert_eq!(asked[0]["ledger_index"], "validated");
+    assert_eq!(asked[1]["ledger_index"], 88_888);
 }
 
 /// An account root carrying the Sponsor amendment's fields (XLS-68), whose

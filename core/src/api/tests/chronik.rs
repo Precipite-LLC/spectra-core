@@ -76,10 +76,11 @@ async fn the_tip_is_read_from_blockchain_info() {
     assert_eq!(client.fetch_tip_height().await.unwrap(), 976_956);
 }
 
-/// The balance counts every output the address holds, the eToken one too;
-/// a send spends all but the one carrying an eToken, which it would burn.
+/// An output carrying an eToken is in neither the balance nor a send, which
+/// would burn the token: the balance is what the other outputs hold, all of
+/// which a send spends. The eToken output is listed apart.
 #[tokio::test]
-async fn outputs_carrying_an_etoken_count_but_are_not_spent() {
+async fn outputs_carrying_an_etoken_are_neither_counted_nor_spent() {
     let (server, client) = chronik().await;
     Mock::given(method("GET"))
         .and(path(format!("{SCRIPT_PATH}/utxos")))
@@ -89,18 +90,25 @@ async fn outputs_carrying_an_etoken_count_but_are_not_spent() {
     let balance = client.fetch_balance(HOLDER).await.unwrap();
     assert_eq!(
         (balance.confirmed_sats, balance.unconfirmed_sats),
-        (20_101_436_811, 0)
+        (20_101_436_811 - 546, 0)
     );
     let utxos = client.fetch_utxos(HOLDER).await.unwrap();
     assert_eq!(utxos.len(), 15);
     assert_eq!(
         utxos.iter().map(|utxo| utxo.value).sum::<u64>(),
-        20_101_436_811 - 546
+        balance.confirmed_sats
     );
-    assert!(!utxos.iter().any(
-        |utxo| utxo.txid == "cee43bd4d03a841adb47d1f69ee5166baa30e527d15246b576e1f2c160f3c7fe"
-    ));
+    let token = "cee43bd4d03a841adb47d1f69ee5166baa30e527d15246b576e1f2c160f3c7fe";
+    assert!(!utxos.iter().any(|utxo| utxo.txid == token));
     assert!(utxos.iter().all(|utxo| utxo.status.confirmed));
+    let carrying = client.fetch_token_outputs(HOLDER).await.unwrap();
+    assert_eq!(
+        carrying
+            .iter()
+            .map(|utxo| (utxo.txid.as_str(), utxo.value, utxo.status.confirmed))
+            .collect::<Vec<_>>(),
+        [(token, 546, true)]
+    );
     // The same address, written without its prefix, is the same script.
     assert_eq!(
         client

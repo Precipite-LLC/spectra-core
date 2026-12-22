@@ -140,8 +140,175 @@ async fn a_cardano_wallet_holds_its_base_address_assets_and_its_smart_wallets_re
     );
 }
 
+/// The SPL Token program, and Token-2022.
+const SPL_TOKEN: &str = "TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA";
+const TOKEN_2022: &str = "TokenzQdBNbLqP5VEhdkAS6EPFLC1PHnBqCXEpPxuEb";
+
+/// `owner`'s associated account for `mint` under `program`.
+fn solana_associated(owner: &str, mint: &str, program: &str) -> String {
+    let key = |text: &str| crate::derivation::solana::decode_b58_32(text).unwrap();
+    bs58::encode(
+        crate::send::solana::derive_associated_token_account(
+            &key(owner),
+            &key(mint),
+            &key(program),
+        )
+        .unwrap(),
+    )
+    .into_string()
+}
+
+/// A token account at `address` as `getTokenAccountsByOwner` lists it,
+/// parsed, with its account extensions named.
+fn spl_account(
+    address: &str,
+    program: &str,
+    mint: &str,
+    amount: &str,
+    state: &str,
+    extensions: &[&str],
+) -> Value {
+    json!({"pubkey": address, "account": {"owner": program, "lamports": 2_039_280, "data": {
+        "parsed": {"type": "account", "info": {
+            "mint": mint, "owner": "owner", "state": state,
+            "extensions": extensions.iter().map(|name| json!({"extension": name})).collect::<Vec<_>>(),
+            "tokenAmount": {"amount": amount, "decimals": 6}}}}}})
+}
+
+/// A Solana token's balance is what a send of it can spend: its owner's
+/// associated account's tokens, and none while that account is frozen or
+/// holds a non-transferable token. Tokens in another account of the mint
+/// are not counted, and a mint held only there is not discovered.
+#[tokio::test]
+async fn a_solana_token_balance_is_what_its_associated_account_can_send() {
+    use wiremock::{Mock, MockServer, Request, ResponseTemplate, matchers::any};
+    let owner = "BLeUXTx9thHGT7VJUtF9vHEmfMDgW1nnKZ9UVer2CoLX";
+    let mint = |byte: u8| bs58::encode([byte; 32]).into_string();
+    let (split, frozen, soulbound, elsewhere) = (mint(1), mint(2), mint(3), mint(4));
+    let other = bs58::encode([9u8; 32]).into_string();
+    let accounts = [
+        spl_account(
+            &solana_associated(owner, &split, SPL_TOKEN),
+            SPL_TOKEN,
+            &split,
+            "2500000",
+            "initialized",
+            &[],
+        ),
+        spl_account(&other, SPL_TOKEN, &split, "1000000", "initialized", &[]),
+        spl_account(
+            &solana_associated(owner, &frozen, SPL_TOKEN),
+            SPL_TOKEN,
+            &frozen,
+            "7000000",
+            "frozen",
+            &[],
+        ),
+        spl_account(
+            &solana_associated(owner, &soulbound, TOKEN_2022),
+            TOKEN_2022,
+            &soulbound,
+            "1000000",
+            "initialized",
+            &["immutableOwner", "nonTransferableAccount"],
+        ),
+        spl_account(
+            &other,
+            TOKEN_2022,
+            &elsewhere,
+            "3000000",
+            "initialized",
+            &[],
+        ),
+    ];
+    let server = MockServer::start().await;
+    Mock::given(any())
+        .respond_with(move |request: &Request| {
+            let call: Value = request.body_json().unwrap();
+            let filter = &call["params"][1];
+            let value: Vec<&Value> = accounts
+                .iter()
+                .filter(|account| {
+                    filter["mint"] == account["account"]["data"]["parsed"]["info"]["mint"]
+                        || filter["programId"] == account["account"]["owner"]
+                })
+                .collect();
+            ResponseTemplate::new(200).set_body_json(
+                json!({"jsonrpc": "2.0", "id": call["id"], "result": {"value": value}}),
+            )
+        })
+        .mount(&server)
+        .await;
+    let service = WalletService::serving(vec![crate::service::ChainEndpoints {
+        capabilities: crate::api::endpoint::EndpointCapability::ALL.to_vec(),
+        chain_id: Chain::Solana,
+        endpoints: vec![server.uri()],
+    }])
+    .unwrap();
+    let descriptor = |contract: &String| crate::service::TokenDescriptor {
+        standard: None,
+        contract: contract.clone(),
+        symbol: String::new(),
+        decimals: 6,
+        name: None,
+    };
+    let rows = service
+        .fetch_token_balances(
+            Chain::Solana,
+            owner.into(),
+            [&split, &frozen, &soulbound, &elsewhere]
+                .into_iter()
+                .map(descriptor)
+                .collect(),
+        )
+        .await
+        .unwrap();
+    let read: Vec<_> = rows
+        .iter()
+        .map(|row| (row.contract_address.clone(), row.balance_raw.as_str()))
+        .collect();
+    assert_eq!(
+        read,
+        [
+            (split.clone(), "2500000"),
+            (frozen, "0"),
+            (soulbound, "0"),
+            (elsewhere, "0"),
+        ]
+    );
+    let held = service
+        .discover_token_balances(Chain::Solana, owner.into())
+        .await
+        .unwrap();
+    let read: Vec<_> = held
+        .iter()
+        .map(|row| (row.contract_address.clone(), row.balance_raw.as_str()))
+        .collect();
+    assert_eq!(read, [(split, "2500000")]);
+}
+
+/// Accounts of one mint that disagree on its decimal count refuse the
+/// answer rather than read one of them by the other's count.
+#[test]
+fn solana_accounts_disagreeing_on_a_mints_decimals_are_refused() {
+    let owner = "BLeUXTx9thHGT7VJUtF9vHEmfMDgW1nnKZ9UVer2CoLX";
+    let mint = bs58::encode([1u8; 32]).into_string();
+    let account = |address: String, decimals: u8| crate::api::solana_json_rpc::SplAccount {
+        address,
+        program: SPL_TOKEN.into(),
+        mint: mint.clone(),
+        amount: 1,
+        decimals,
+        frozen: false,
+        non_transferable: false,
+    };
+    let associated = solana_associated(owner, &mint, SPL_TOKEN);
+    let other = bs58::encode([9u8; 32]).into_string();
+    assert!(sendable_spl(owner, vec![account(associated, 6), account(other, 9)]).is_err());
+}
+
 mod a_listing_answers_for_every_known_token {
-    use super::holding_key;
+    use super::{SPL_TOKEN, holding_key};
     use crate::registry::Chain;
     use crate::service::{TokenDescriptor, WalletService};
 
@@ -305,16 +472,21 @@ mod a_listing_answers_for_every_known_token {
         use wiremock::{Mock, MockServer, Request, ResponseTemplate, matchers::any};
         let owner = "BLeUXTx9thHGT7VJUtF9vHEmfMDgW1nnKZ9UVer2CoLX";
         let mint = "So11111111111111111111111111111111111111112";
+        let associated = super::solana_associated(owner, mint, SPL_TOKEN);
         let devnet = MockServer::start().await;
         Mock::given(any())
             .respond_with(move |request: &Request| {
                 let call: Value = request.body_json().unwrap();
                 let program = call["params"][1]["programId"].as_str().unwrap_or_default();
-                let value = if program.starts_with("Tokenkeg") {
-                    json!([{"account": {"data": {"parsed": {"info": {
-                        "mint": mint,
-                        "tokenAmount": {"amount": "2500000", "decimals": 6},
-                    }}}}}])
+                let value = if program == SPL_TOKEN {
+                    json!([super::spl_account(
+                        &associated,
+                        SPL_TOKEN,
+                        mint,
+                        "2500000",
+                        "initialized",
+                        &[]
+                    )])
                 } else {
                     json!([])
                 };

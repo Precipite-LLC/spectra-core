@@ -248,6 +248,45 @@ impl CosmosClient {
         account_from(&response["account"], address).map(Some)
     }
 
+    /// The account's number and sequence and the height whose state they
+    /// were read from, from one answer: the SDK's query server reads the
+    /// state its latest committed block left and names that block's height
+    /// in the `x-cosmos-block-height` header of the same answer, which the
+    /// gateway forwards as `grpc-metadata-x-cosmos-block-height`. An address
+    /// with no account, and an answer naming no height, are errors.
+    pub(crate) async fn fetch_account_at_height(
+        &self,
+        address: &str,
+    ) -> Result<(CosmosAccount, u64), ApiError> {
+        race(&self.endpoints, |base| async move {
+            let url = format!(
+                "{}/cosmos/auth/v1beta1/accounts/{address}",
+                base.trim_end_matches('/')
+            );
+            let (response, headers): (Value, _) = match self
+                .client
+                .get_json_with_response_headers(&url, RetryProfile::GatewayRead)
+                .await
+            {
+                Err(error) if is_not_found(&error) => {
+                    return Err(ApiError::rejected("Cosmos account is not on the network"));
+                }
+                read => read?,
+            };
+            let height = [
+                "grpc-metadata-x-cosmos-block-height",
+                "x-cosmos-block-height",
+            ]
+            .into_iter()
+            .find_map(|name| headers.get(name))
+            .and_then(|value| value.to_str().ok())
+            .and_then(|value| value.parse().ok())
+            .or_decode("Cosmos account: no block height")?;
+            Ok((account_from(&response["account"], address)?, height))
+        })
+        .await
+    }
+
     /// The gas a transaction uses, from a node's simulation of it.
     pub(crate) async fn simulate(&self, tx_bytes: &[u8]) -> Result<u64, ApiError> {
         let body = json!({

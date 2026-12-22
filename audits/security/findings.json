@@ -448,16 +448,16 @@
   {
    "id": "CORE-33",
    "area": "Secrets, derivation, amounts and the send flow",
-   "finding": "Send pipeline: a replaced Bitcoin send is marked failed when a node accepts the replacement; the review digest is unkeyed and a plain transfer's view is not derived from its prepared payload (\"Bind a stored send's review to its payload\"); the comments on `prepared_fields` and `fee_amount` state what the code does not do (\"Comments the code does not keep\").",
+   "finding": "Send pipeline: a replaced Bitcoin send is marked failed when a node accepts the replacement; the review digest is unkeyed and a plain transfer's view is not derived from its prepared payload (\"Bind a stored send's review to its payload\"); the comments on `prepared_fields` and `fee_amount` state what the code does not do (\"Comments the code does not keep\"). The replaced send is now settled by whichever of its conflict confirms.",
    "where": [
     "core/src/service/send_stage/fee_bump.rs",
     "core/src/send/stages.rs",
     "core/src/send/mod.rs"
    ],
    "severity": "information",
-   "state": "open",
-   "open_item": "Do not mark a replaced send failed on a node's acceptance",
-   "checked": "2026-12-12"
+   "state": "fixed-in-part",
+   "open_item": "Key a stored send's review digest",
+   "checked": "2026-12-22"
   },
   {
    "id": "CORE-34",
@@ -680,7 +680,7 @@
   {
    "id": "CORE-39",
    "area": "Secrets, derivation, amounts and the send flow",
-   "finding": "An Algorand or Hedera send closed for its expiry, and every other expired send, has no failure reason of its own: `TransactionFailure` has no variant for an expiry, and an expired XRP Ledger or Substrate send stays pending. `TransactionFailure::Expired` now names an Algorand or Hedera expiry. An expired XRP Ledger, Stellar or Substrate send is now closed as expired on its account's unused sequence or nonce.",
+   "finding": "An Algorand or Hedera send closed for its expiry, and every other expired send, has no failure reason of its own: `TransactionFailure` has no variant for an expiry, and an expired XRP Ledger or Substrate send stays pending. `TransactionFailure::Expired` now names an Algorand or Hedera expiry. An expired XRP Ledger, Stellar or Substrate send is now closed as expired on its account's unused sequence or nonce. Aptos, the Cosmos SDK networks, Tezos and NEAR now close one too.",
    "where": [
     "core/src/service/pending_status.rs",
     "core/src/store/persistence_models.rs"
@@ -688,7 +688,7 @@
    "severity": "information",
    "state": "fixed-in-part",
    "open_item": "Close an expired send on the remaining networks",
-   "checked": "2026-12-21"
+   "checked": "2026-12-22"
   },
   {
    "id": "SEND-1",
@@ -771,15 +771,15 @@
   {
    "id": "SEND-6",
    "area": "Staged send pipeline",
-   "finding": "A replaced Bitcoin send is marked failed when a node accepts the replacement, not when the replacement confirms, so an original that is mined instead reads as failed and the replacement stays pending.",
+   "finding": "A replaced Bitcoin send is marked failed when a node accepts the replacement, not when the replacement confirms, so an original that is mined instead reads as failed and the replacement stays pending. A conflict of a replaced send and its replacements is now settled by whichever confirms: that one is confirmed and the others failed, on a recheck, a history refresh and the pending poll.",
    "where": [
     "core/src/service/send_stage/fee_bump.rs",
     "core/src/service/send_stage/mod.rs"
    ],
    "severity": "information",
-   "state": "open",
-   "open_item": "Do not mark a replaced send failed on a node's acceptance",
-   "checked": "2026-12-12"
+   "state": "fixed",
+   "open_item": "",
+   "checked": "2026-12-22"
   },
   {
    "id": "SEND-7",
@@ -1462,14 +1462,14 @@
   {
    "id": "BTC-4",
    "area": "Bitcoin send path and Babylon staking",
-   "finding": "A replacement's minimum fee is computed from the replaced transaction alone, without its unconfirmed children's fees (BIP-125 rule 3), so nodes reject a speed-up of a send that has a child; no funds move; the minimum now counts every unconfirmed transaction spending the replaced one, and a replacement that would evict more than 100 or a confirmed one is refused; the minimum now pays the rate of the best-paying evicted set, and what is evicted is read again before signing and before the first broadcast.",
+   "finding": "A replacement's minimum fee is computed from the replaced transaction alone, without its unconfirmed children's fees (BIP-125 rule 3), so nodes reject a speed-up of a send that has a child; no funds move; the minimum now counts every unconfirmed transaction spending the replaced one, and a replacement that would evict more than 100 or a confirmed one is refused; the minimum now pays the rate of the best-paying evicted set, and what is evicted is read again before signing and before the first broadcast. Each listed spender's fee and weight are now read from its own bytes and the outputs it spends, and a replaced send the indexer no longer knows is bumped against itself.",
    "where": [
     "core/src/service/send_stage/fee_bump.rs"
    ],
    "severity": "availability",
    "state": "fixed-in-part",
    "open_item": "Read a fee bump's evicted set from more than the indexer's word",
-   "checked": "2026-12-15"
+   "checked": "2026-12-22"
   },
   {
    "id": "BTC-5",
@@ -1639,6 +1639,19 @@
    "checked": "2026-12-20"
   },
   {
+   "id": "BTC-12",
+   "area": "Bitcoin send path and Babylon staking",
+   "finding": "A replacement that lost to the send it replaced keeps the reservation of a coin it added, reads as replaced by a higher fee, and a send failed as replaced is still offered a rebroadcast.",
+   "where": [
+    "core/src/service/send_stage/fee_bump.rs",
+    "core/src/service/send_stage/mod.rs"
+   ],
+   "severity": "availability",
+   "state": "open",
+   "open_item": "Finish what a settled Bitcoin replacement leaves",
+   "checked": "2026-12-22"
+  },
+  {
    "id": "UTXO-1",
    "area": "UTXO networks other than Bitcoin",
    "finding": "Kaspa's fee was counted over a size of 62 bytes of overhead and 119 per input where rusty-kaspa's transaction_estimated_serialized_size gives 94 and 118, so a spend with fewer than 32 inputs paid less than the node's minimum and was refused on submission; the sizes are now rusty-kaspa's, and its test still asserts numbers entered by hand, not an SDK's mass.",
@@ -1706,14 +1719,14 @@
   {
    "id": "UTXO-TD4",
    "area": "UTXO networks other than Bitcoin",
-   "finding": "eCash's balance counts the XEC on token-carrying outputs, which no send spends, so the balance shown exceeds what can be sent by 546 satoshis per token output.",
+   "finding": "eCash's balance counts the XEC on token-carrying outputs, which no send spends, so the balance shown exceeds what can be sent by 546 satoshis per token output. The balance now leaves them out, and the coins page lists them as carrying other assets.",
    "where": [
     "core/src/api/chronik.rs"
    ],
    "severity": "information",
-   "state": "open",
-   "open_item": "Leave eCash token outputs out of the balance",
-   "checked": "2026-12-12"
+   "state": "fixed",
+   "open_item": "",
+   "checked": "2026-12-22"
   },
   {
    "id": "UTXO-TD5",
@@ -1779,15 +1792,41 @@
   {
    "id": "UTXO-10",
    "area": "UTXO networks other than Bitcoin",
-   "finding": "A spend whose change did not stand paid for a change output it did not have, and a quoted maximum spent every coin at that price; a spend is now priced over the transaction built. Litecoin's own stage still prices with change.",
+   "finding": "A spend whose change did not stand paid for a change output it did not have, and a quoted maximum spent every coin at that price; a spend is now priced over the transaction built. Litecoin's own stage still prices with change. Litecoin's stage and quote now price the transaction built too.",
    "where": [
     "core/src/service/send_stage/utxo.rs",
     "core/src/service/send_stage/litecoin.rs"
    ],
    "severity": "funds",
-   "state": "fixed-in-part",
-   "open_item": "Price a changeless Litecoin spend without its change output",
-   "checked": "2026-12-21"
+   "state": "fixed",
+   "open_item": "",
+   "checked": "2026-12-22"
+  },
+  {
+   "id": "UTXO-11",
+   "area": "UTXO networks other than Bitcoin",
+   "finding": "An output carrying a Doginal or a Litecoin inscription is spent by a plain or maximum send, to the recipient or as fee: only Bitcoin and Fractal keep inscribed outputs out.",
+   "where": [
+    "core/src/registry/utxo.rs",
+    "core/src/service/send_stage/utxo.rs"
+   ],
+   "severity": "funds",
+   "state": "open",
+   "open_item": "Leave inscribed Dogecoin and Litecoin outputs out of a send",
+   "checked": "2026-12-22"
+  },
+  {
+   "id": "UTXO-12",
+   "area": "UTXO networks other than Bitcoin",
+   "finding": "A Litecoin fee rate read through floating point lands a hair above the indexer's figure and is rounded up a whole unit, half as much again at 2 sat/vB.",
+   "where": [
+    "core/src/api/blockbook.rs",
+    "core/src/service/send_preview.rs"
+   ],
+   "severity": "funds",
+   "state": "open",
+   "open_item": "Read a Litecoin fee rate without rounding it up",
+   "checked": "2026-12-22"
   },
   {
    "id": "PRIV-1",
@@ -1996,14 +2035,14 @@
   {
    "id": "PRIV-11",
    "area": "Monero and Zcash shielded",
-   "finding": "A Zcash account's transparent outputs are asked for from its birthday, so one paid to a created wallet's transparent address before a first sync that came more than 100 blocks later, with a clock that was ahead, is never offered for shielding; the indexer still shows and spends it.",
+   "finding": "A Zcash account's transparent outputs are asked for from its birthday, so one paid to a created wallet's transparent address before a first sync that came more than 100 blocks later, with a clock that was ahead, is never offered for shielding; the indexer still shows and spends it. They are now asked for from the chain's start.",
    "where": [
     "core/src/service/zcash_shielded.rs"
    ],
    "severity": "information",
-   "state": "open",
-   "open_item": "Find a created Zcash wallet's transparent outputs below its account birthday",
-   "checked": "2026-12-20"
+   "state": "fixed",
+   "open_item": "",
+   "checked": "2026-12-22"
   },
   {
    "id": "EVM-1",
@@ -2233,14 +2272,41 @@
   {
    "id": "EVM-9",
    "area": "EVM networks, Safe multisig and ENS",
-   "finding": "A replacement of a send signed elsewhere takes its nonce from `eth_getTransactionByHash`, unchecked against the hash or the sender, so a node naming another nonce turns a speed-up into a second send.",
+   "finding": "A replacement of a send signed elsewhere took its nonce from `eth_getTransactionByHash`, unchecked against the hash or the sender, so a node naming another nonce turned a speed-up into a second send; its nonce and fees are now read from signed bytes, a node's `eth_getRawTransactionByHash` answer or ones rebuilt from the fields, that hash to the transaction, name the network and recover to the wallet's address.",
    "where": [
-    "core/src/api/evm_json_rpc.rs"
+    "core/src/api/evm_json_rpc.rs",
+    "core/src/service/owned_send.rs",
+    "core/src/send/evm_signed.rs"
    ],
    "severity": "funds",
-   "state": "open",
-   "open_item": "Check a replaced send's nonce when it was signed elsewhere",
+   "state": "fixed",
+   "open_item": "",
    "checked": "2026-12-21"
+  },
+  {
+   "id": "EVM-10",
+   "area": "EVM networks, Safe multisig and ENS",
+   "finding": "An EVM speed-up or cancel is a second send at the same nonce that marks nothing: both records stay pending and count as sent, and the one that loses never gets a receipt.",
+   "where": [
+    "core/src/service/owned_send.rs",
+    "core/src/service/pending_status.rs"
+   ],
+   "severity": "information",
+   "state": "open",
+   "open_item": "Settle an EVM replacement against the send it replaces",
+   "checked": "2026-12-22"
+  },
+  {
+   "id": "EVM-11",
+   "area": "EVM networks, Safe multisig and ENS",
+   "finding": "A nonce a caller set past the account's next was signed as given, and the transaction waited for the gap to fill; it is now refused at build and at signing.",
+   "where": [
+    "core/src/service/send_stage/evm.rs"
+   ],
+   "severity": "availability",
+   "state": "fixed",
+   "open_item": "",
+   "checked": "2026-12-22"
   },
   {
    "id": "ACCT-1",
@@ -2312,15 +2378,15 @@
   {
    "id": "ACCT-6",
    "area": "Solana, Sui, Aptos and NEAR",
-   "finding": "The Solana token balance sums every token account of a mint while a send spends the associated one alone, so tokens in another or a frozen account look spendable and the send is refused.",
+   "finding": "The Solana token balance sums every token account of a mint while a send spends the associated one alone, so tokens in another or a frozen account look spendable and the send is refused. The balance is now the associated account's, nothing while it is frozen or non-transferable; a mint's own rules are not read with it.",
    "where": [
     "core/src/api/solana_json_rpc.rs",
     "core/src/send/solana_token.rs"
    ],
    "severity": "information",
-   "state": "open",
-   "open_item": "Show a Solana token balance that can be sent",
-   "checked": "2026-12-12"
+   "state": "fixed-in-part",
+   "open_item": "Read a Solana mint's rules with its balance",
+   "checked": "2026-12-22"
   },
   {
    "id": "ACCT-7",
@@ -2508,6 +2574,18 @@
    "state": "open",
    "open_item": "Read Solana stakes for a payer short of SOL",
    "checked": "2026-12-16"
+  },
+  {
+   "id": "ACCT-14",
+   "area": "Solana, Sui, Aptos and NEAR",
+   "finding": "A NEAR status read asked the node to wait for finality, which a node answers for a transaction it does not hold with an error at its timeout: the read failed and a rebroadcast was refused. It now asks without waiting, and an unknown transaction reads pending.",
+   "where": [
+    "core/src/api/near_json_rpc.rs"
+   ],
+   "severity": "availability",
+   "state": "fixed",
+   "open_item": "",
+   "checked": "2026-12-22"
   },
   {
    "id": "MISC-1",
@@ -2808,27 +2886,27 @@
   {
    "id": "MISC-24",
    "area": "Tron, XRP Ledger and Stellar",
-   "finding": "The refusal to close an XRP Ledger account names four kinds of blocking object where the ledger's set is wider, and an `account_lines` read pages without holding one ledger.",
+   "finding": "The refusal to close an XRP Ledger account names four kinds of blocking object where the ledger's set is wider, and an `account_lines` read pages without holding one ledger. The refusal now names each kind the ledger lists, and later `account_lines` pages hold the first page's ledger.",
    "where": [
     "core/src/service/wallet_closing.rs",
     "core/src/api/xrpl_json_rpc.rs"
    ],
    "severity": "information",
-   "state": "open",
-   "open_item": "Name every kind of object that blocks closing an XRP Ledger account",
-   "checked": "2026-12-21"
+   "state": "fixed",
+   "open_item": "",
+   "checked": "2026-12-22"
   },
   {
    "id": "MISC-25",
    "area": "Tron, XRP Ledger and Stellar",
-   "finding": "The multisig session list fails whole when one stored session's review fails.",
+   "finding": "The multisig session list fails whole when one stored session's review fails. Such a session is now left out of the list, which no front end can then show or discard.",
    "where": [
     "core/src/service/multisig/mod.rs"
    ],
    "severity": "availability",
-   "state": "open",
-   "open_item": "List the other multisig sessions when one cannot be reviewed",
-   "checked": "2026-12-21"
+   "state": "fixed-in-part",
+   "open_item": "Show a multisig session that cannot be reviewed",
+   "checked": "2026-12-22"
   },
   {
    "id": "CTIS-1",
@@ -2977,14 +3055,14 @@
   {
    "id": "CTIS-10",
    "area": "Cardano, TON, Internet Computer and Starknet",
-   "finding": "A Cardano multisig import shows an output's address by its header's network bits alone, without reading its type or the wallet's network; reported from reading and not reproduced: a Byron output is co-signed and shown as a test-network address. An output is now read by its type and the account's network; a Byron output is refused, since core does not decode one.",
+   "finding": "A Cardano multisig import shows an output's address by its header's network bits alone, without reading its type or the wallet's network; reported from reading and not reproduced: a Byron output is co-signed and shown as a test-network address. An output is now read by its type and the account's network; a Byron output is refused, since core does not decode one. A Byron address is now read in base58 with its checksum, type and network magic, as a recipient and as a session's output, and a pointer address by the ledger's bounds.",
    "where": [
     "core/src/send/cardano_multisig.rs"
    ],
    "severity": "information",
-   "state": "fixed-in-part",
-   "open_item": "Read a Byron address",
-   "checked": "2026-12-21"
+   "state": "fixed",
+   "open_item": "",
+   "checked": "2026-12-22"
   },
   {
    "id": "CTIS-11",
@@ -3173,14 +3251,14 @@
   {
    "id": "SUBCOS-9",
    "area": "Substrate and Cosmos SDK networks",
-   "finding": "A Substrate multisig session whose executing approval is out waits for that immortal extrinsic's finalized block, so one a node dropped, or one another signatory's execution made moot, leaves the session waiting. The executing approval is now mortal, and a session whose approval passed its last valid block unfinalized takes the network's state again.",
+   "finding": "A Substrate multisig session whose executing approval is out waits for that immortal extrinsic's finalized block, so one a node dropped, or one another signatory's execution made moot, leaves the session waiting. The executing approval is now mortal, and a session whose approval passed its last valid block unfinalized takes the network's state again. A refresh now settles with no signature, and each approval short of the threshold is followed to its last valid block by the operation's record and its signatory's finalized nonce.",
    "where": [
     "core/src/service/multisig/substrate.rs"
    ],
    "severity": "availability",
    "state": "fixed-in-part",
-   "open_item": "Settle a Substrate multisig approval without a signature",
-   "checked": "2026-12-20"
+   "open_item": "Say why a Substrate multisig approval sent nothing",
+   "checked": "2026-12-22"
   },
   {
    "id": "SUBCOS-10",
@@ -3413,14 +3491,14 @@
   {
    "id": "TVF-F5",
    "area": "Tezos, VeChainThor and Filecoin",
-   "finding": "A Filecoin `f0` recipient is accepted when an actor exists at the chain head, where a reorganization can reassign the id to another actor that the message then pays (`recipient_method` in `core/src/service/send_stage/filecoin.rs`).",
+   "finding": "A Filecoin `f0` recipient is accepted when an actor exists at the chain head, where a reorganization can reassign the id to another actor that the message then pays (`recipient_method` in `core/src/service/send_stage/filecoin.rs`). An ID recipient is now refused at build.",
    "where": [
     "core/src/service/send_stage/filecoin.rs"
    ],
    "severity": "funds",
-   "state": "open",
-   "open_item": "Tighten Filecoin recipients",
-   "checked": "2026-12-12"
+   "state": "fixed",
+   "open_item": "",
+   "checked": "2026-12-22"
   },
   {
    "id": "TVF-F6",
@@ -3431,8 +3509,8 @@
    ],
    "severity": "funds",
    "state": "open",
-   "open_item": "Tighten Filecoin recipients",
-   "checked": "2026-12-12"
+   "open_item": "Read what decides a send from more than one endpoint",
+   "checked": "2026-12-22"
   },
   {
    "id": "TVF-F7",
@@ -3443,8 +3521,22 @@
    ],
    "severity": "funds",
    "state": "open",
-   "open_item": "Tighten Filecoin recipients",
-   "checked": "2026-12-12"
+   "open_item": "Keep one raw Filecoin key off both networks",
+   "checked": "2026-12-22"
+  },
+  {
+   "id": "TVF-F8",
+   "area": "Tezos, VeChainThor and Filecoin",
+   "finding": "A Tezos operation is called expired one level before the last block that can include it, from a head that is not final, so its reservation is released and a rebroadcast refused a block early.",
+   "where": [
+    "core/src/service/send_stage/tezos.rs",
+    "core/src/send/tezos.rs",
+    "core/src/registry/tezos.rs"
+   ],
+   "severity": "availability",
+   "state": "open",
+   "open_item": "Hold a Tezos operation to the level it can last be included at",
+   "checked": "2026-12-22"
   },
   {
    "id": "TVF-TD1",

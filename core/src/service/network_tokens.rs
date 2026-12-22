@@ -31,6 +31,60 @@ fn readable_tokens<E: std::fmt::Display>(
         .collect()
 }
 
+/// What a Solana token send of one mint can spend.
+struct SendableSpl {
+    mint: String,
+    raw: u128,
+    decimals: u8,
+}
+
+/// What a send of each mint among `owner`'s token `accounts` can spend: its
+/// associated account's tokens, which a send spends alone, and none while
+/// that account is frozen or holds a non-transferable token. Tokens in any
+/// other account of the mint are not counted. A mint whose accounts
+/// disagree on its decimals refuses the answer.
+fn sendable_spl(
+    owner: &str,
+    accounts: Vec<crate::api::solana_json_rpc::SplAccount>,
+) -> Result<Vec<SendableSpl>, ApiError> {
+    use crate::derivation::solana::decode_b58_32;
+    let owner = decode_b58_32(owner)?;
+    let mut sendable: Vec<SendableSpl> = Vec::new();
+    for account in accounts {
+        let associated = crate::send::solana::derive_associated_token_account(
+            &owner,
+            &decode_b58_32(&account.mint)?,
+            &decode_b58_32(&account.program)?,
+        )
+        .map_err(ApiError::invalid)?;
+        let raw = if bs58::encode(associated).into_string() == account.address
+            && !account.frozen
+            && !account.non_transferable
+        {
+            account.amount
+        } else {
+            0
+        };
+        match sendable.iter_mut().find(|held| held.mint == account.mint) {
+            Some(held) if held.decimals != account.decimals => {
+                return Err(ApiError::decode("SPL accounts disagree on mint decimals"));
+            }
+            Some(held) => {
+                held.raw = held
+                    .raw
+                    .checked_add(raw)
+                    .or_decode("SPL balance overflow")?;
+            }
+            None => sendable.push(SendableSpl {
+                mint: account.mint,
+                raw,
+                decimals: account.decimals,
+            }),
+        }
+    }
+    Ok(sendable)
+}
+
 /// Whether a token metadata read may reuse a recent answer.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum MetadataRead {
@@ -157,19 +211,20 @@ impl WalletService {
                 if endpoints.is_empty() {
                     return Ok(None);
                 }
-                SolanaClient::new(endpoints)
-                    .fetch_all_spl_balances(address)
-                    .await?
+                let accounts = SolanaClient::new(endpoints)
+                    .fetch_all_spl_accounts(address)
+                    .await?;
+                sendable_spl(address, accounts)?
                     .into_iter()
-                    .map(|b| {
-                        Ok(crate::api::HeldToken {
-                            standard: None,
-                            balance_raw: b.balance_raw,
-                            contract: b.mint,
-                            decimals: Some(b.decimals),
-                        })
+                    // A mint with nothing to send is not a holding.
+                    .filter(|held| held.raw > 0)
+                    .map(|held| crate::api::HeldToken {
+                        standard: None,
+                        balance_raw: held.raw,
+                        contract: held.mint,
+                        decimals: Some(held.decimals),
                     })
-                    .collect::<Result<_, crate::api::error::ApiError>>()?
+                    .collect()
             }
             Chain::Sui => {
                 let endpoints = self.endpoints_for(chain, &discovery).await?;
@@ -762,13 +817,13 @@ impl WalletService {
                 let (client, owner) = (&client, address.as_str());
                 let reads = tokens.iter().map(|token| async move {
                     // No account for the mint is a real zero. The mint's own
-                    // decimal count comes with its account when there is one;
-                    // the catalog's only stands in for a balance that is zero
-                    // either way.
-                    let (raw, decimals) = client
-                        .fetch_spl_balance(owner, &token.contract)
-                        .await?
-                        .map_or((0, token.decimals), |b| (b.balance_raw, b.decimals));
+                    // decimal count comes with its accounts when there are
+                    // any; the catalog's only stands in for a balance that is
+                    // zero either way.
+                    let accounts = client.fetch_spl_accounts(owner, &token.contract).await?;
+                    let (raw, decimals) = sendable_spl(owner, accounts)?
+                        .pop()
+                        .map_or((0, token.decimals), |held| (held.raw, held.decimals));
                     Ok::<_, ApiError>(TokenBalanceResult::known(
                         chain,
                         token,

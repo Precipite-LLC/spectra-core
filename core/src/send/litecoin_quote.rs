@@ -36,32 +36,42 @@ pub(crate) fn quote_inputs(
     }
     let total =
         super::litecoin::validate_ltc_values(chain, inputs.iter().map(|input| input.utxo.value))?;
-    let size = super::litecoin::estimate_ltc_vsize(
-        inputs
-            .iter()
-            .map(|input| input.utxo.script_pubkey.as_slice()),
-        recipient_len,
-        Some(change_script),
-    )?;
-    let fee = size
-        .checked_mul(rate)
-        .ok_or_else(|| SendError::invalid("Litecoin fee overflow"))?;
-    let remainder = total
+    // Priced as the build prices it, over the transaction it builds: with
+    // a change output when what that output's fee leaves stands, otherwise
+    // without one, what is left after its own fee joining that fee.
+    let size = |change: Option<&[u8]>| {
+        super::litecoin::estimate_ltc_vsize(
+            inputs
+                .iter()
+                .map(|input| input.utxo.script_pubkey.as_slice()),
+            recipient_len,
+            change,
+        )
+    };
+    let (bare_size, change_size) = (size(None)?, size(Some(change_script))?);
+    let price = |size: u64| {
+        size.checked_mul(rate)
+            .ok_or_else(|| SendError::invalid("Litecoin fee overflow"))
+    };
+    let (bare_fee, change_fee) = (price(bare_size)?, price(change_size)?);
+    let left = total
         .checked_sub(amount)
-        .and_then(|value| value.checked_sub(fee))
         .and_then(|value| value.checked_sub(mweb_fee));
     let dust = super::litecoin::litecoin_dust_threshold(chain, change_script)?;
-    let uses_change = remainder.is_some_and(|change| change >= dust && change > 0);
-    let actual_fee = match remainder {
-        Some(change) if !uses_change => fee
-            .checked_add(change)
-            .ok_or_else(|| SendError::invalid("Litecoin fee overflow"))?,
-        _ => fee,
+    let uses_change = left
+        .and_then(|left| left.checked_sub(change_fee))
+        .is_some_and(|change| change >= dust && change > 0);
+    let (size, fee) = match left {
+        _ if uses_change => (change_size, change_fee),
+        Some(left) if left > bare_fee => (bare_size, left),
+        _ => (bare_size, bare_fee),
     };
-    let actual_fee = actual_fee
+    let actual_fee = fee
         .checked_add(mweb_fee)
         .ok_or_else(|| SendError::invalid("Litecoin fee overflow"))?;
-    let maximum = total.saturating_sub(fee).saturating_sub(mweb_fee);
+    // A send of the most spends every input with nothing left over, so it
+    // has no change output.
+    let maximum = total.saturating_sub(bare_fee).saturating_sub(mweb_fee);
     let maximum = if recipient_dust.is_some_and(|dust| maximum < dust) {
         0
     } else {
@@ -131,13 +141,17 @@ mod tests {
                 let recipient = parse_utxo_address(chain, &destination)
                     .unwrap()
                     .script_pubkey();
-                let estimated_size = crate::send::litecoin::estimate_ltc_vsize(
-                    [input.utxo.script_pubkey.as_slice()],
-                    recipient.len(),
-                    Some(&input.utxo.script_pubkey),
-                )
-                .unwrap();
+                let size = |change: Option<&[u8]>| {
+                    crate::send::litecoin::estimate_ltc_vsize(
+                        [input.utxo.script_pubkey.as_slice()],
+                        recipient.len(),
+                        change,
+                    )
+                    .unwrap()
+                };
+                let estimated_size = size(Some(&input.utxo.script_pubkey));
                 let base_fee = estimated_size * 2;
+                let bare_fee = size(None) * 2;
                 let dust = crate::send::litecoin::litecoin_dust_threshold(
                     chain,
                     &input.utxo.script_pubkey,
@@ -161,7 +175,8 @@ mod tests {
                         matches!(preview.terms, SendFeeTerms::Utxo { uses_change_output, .. } if uses_change_output == uses_change)
                     );
                     assert_eq!(fee, base_fee + if uses_change { 0 } else { change });
-                    assert_eq!(units(&preview.max_sendable), input.utxo.value - base_fee);
+                    // The most leaves nothing over the changeless fee.
+                    assert_eq!(units(&preview.max_sendable), input.utxo.value - bare_fee);
                     let raw = crate::send::litecoin::sign_ltc_with_output_script(
                         chain,
                         std::slice::from_ref(&input.utxo),
@@ -265,7 +280,7 @@ mod tests {
         let size = crate::send::litecoin::estimate_ltc_vsize(
             [input.utxo.script_pubkey.as_slice()],
             recipient.utxo.script_pubkey.len(),
-            Some(&input.utxo.script_pubkey),
+            None,
         )
         .unwrap();
         for (available, maximum) in [(dust + size - 1, 0), (dust + size, dust)] {

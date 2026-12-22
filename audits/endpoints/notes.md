@@ -2,6 +2,37 @@
 
 What each endpoint check found, newest first. The per-endpoint table is in [README.md](README.md).
 
+## EVM transactions read back for a replacement, 2026-12-21
+
+Checked: 2026-12-21, read-only and without credentials: each of the 109
+built-in EVM endpoints asked `eth_getRawTransactionByHash` and
+`eth_getTransactionByHash` for up to four transactions other accounts sent
+in a recent block, and the fields rebuilt by `send::evm_signed::rebuild`.
+Per endpoint in [services.json](services.json) (`evm_raw_transactions`).
+
+- **Bytes.** 61 endpoints answered bytes that hash to the transaction, six
+  of them 1RPC's, which refused or rate-limited some of the requests. 39 do
+  not serve the method (not found, not available, not whitelisted, not
+  supported, or filtered): the networks' own endpoints of Arbitrum, Base,
+  Celo, Ink, Optimism and Unichain; every endpoint read of Arc, Cronos, Kava
+  EVM, MegaETH, Monad, peaq, Robinhood Chain, Sei, Somnia, Stable, World
+  Chain and zkSync Era; four of Hyperliquid's five, two of Linea mainnet's
+  three, 0G's official node and X Layer testnet's two. Metis's two answer
+  bytes wrapped with L1 metadata, which do not hash to the transaction.
+- **Fields.** Every ordinary signed transaction read (63 legacy, 156
+  EIP-1559 and Metis's 4 with no `type`) rebuilt to bytes that hash to it
+  and recover to the account its fields name, on every endpoint, including
+  those that leave an empty `accessList` out (0G's official node and 1RPC's
+  Unichain endpoint). Not rebuilt: blob transactions (Ethereum Hoodi),
+  Arbitrum's internal type 0x6a, Celo's type 0x7b, OP Stack deposits (0x7e)
+  and zkSync's type 0x71; a Kaia transaction of Kaia's own type 0x31 that
+  the node labels legacy; and system transactions on Somnia and Stable that
+  carry no signature. No EIP-2930 or EIP-7702 transaction was among those
+  read.
+- **Not read.** Both XDC endpoints answered HTTP 403; Merlin and 0G Galileo
+  had no transaction in their last 300 blocks; Mordor's etc-network endpoint
+  was rate limited.
+
 ## Get-methods and paging, 2026-12-20
 
 Checked: 2026-12-20, read-only and without credentials, with addresses made

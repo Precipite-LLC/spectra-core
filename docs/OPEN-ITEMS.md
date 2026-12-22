@@ -42,11 +42,6 @@ marks one the second pass could not settle from the code alone.
   delegation-pool call uses was not measured: one using more than 13,333
   units is signed at the 20,000 ceiling without its half again of headroom
   (`core/src/service/staking_protocols.rs`).
-- [ ] **Check a replaced send's nonce when it was signed elsewhere.** A
-  replacement of a send this wallet did not sign takes its nonce and fees
-  from `eth_getTransactionByHash`, unchecked against the hash or the sender
-  (`fetch_submitted_transaction` in `core/src/api/evm_json_rpc.rs`): a node
-  naming another nonce turns a speed-up into a second send.
 - [ ] **Review and bound the fee of a Safe execution.** Executing a Safe
   transaction signs the executing owner's own transaction in the same call,
   at a fee the session's review shows as zero
@@ -68,10 +63,15 @@ marks one the second pass could not settle from the code alone.
   call can need more energy than was reserved; an endpoint that serves
   `estimateenergy` would bound a call that forwards or reads its remaining
   energy, and neither built-in endpoint does.
-- [ ] **Price a changeless Litecoin spend without its change output.**
-  `prepare_litecoin` (`core/src/service/send_stage/litecoin.rs`) prices
-  every spend with a change output, so a spend whose change does not stand
-  pays that output's weight too.
+- [ ] **Read a Litecoin fee rate without rounding it up.** Blockbook's
+  `0.00002` LTC/kB is read through floating point as a hair over 2 sat/vB
+  (`fetch_fee_rate` in `core/src/api/blockbook.rs`) and rounded up to 3
+  (`core/src/service/send_preview.rs`), half as much again.
+- [ ] **Price a Cardano maximum for the recipient entered.** A quote without
+  a recipient prices the longest Byron address (`longest_recipient` in
+  `core/src/send/cardano.rs`), 55 bytes past a base address: a quoted maximum
+  leaves 2,420 lovelace more than a Shelley recipient needs, and a token's
+  carried ADA 237,050 more.
 - [ ] **State the fee a Sui transfer is charged.** A Sui quote and review
   state the transfer's gas budget, 0.01 SUI, as its fee
   (`Chain::static_fee_units` in `core/src/registry/send.rs`); the transfer is
@@ -105,13 +105,14 @@ marks one the second pass could not settle from the code alone.
   (`core/src/service/staking_substrate.rs`). The most that can be unbonded
   is not shown: it is a `StakingPosition` field and a row in both apps.
 - [ ] **Read a fee bump's evicted set from more than the indexer's word.**
-  The fee and weight of each transaction spending the replaced send are
-  Esplora's (`fetch_descendants` in `core/src/api/utxo.rs`), and with only
-  a BlockCypher endpoint the bump is refused. A replaced send that left the
-  mempools without being replaced fails a bump with the indexer's raw 404
-  and stays pending. Where the replaced send's inputs became unconfirmed
-  in a reorganization, the minimum holds only if the node orders that
-  cluster optimally (`replacement_minimum_fee` in
+  Which transactions spend the replaced send, and whether one is confirmed,
+  are Esplora's (`fetch_descendants` in `core/src/api/utxo.rs`); each one's
+  fee and weight are read from its own bytes, but a transaction and the
+  outputs it spends can be made up, so an indexer can still raise the minimum
+  or force the refusal past 100 transactions. With only a BlockCypher
+  endpoint the bump is refused. Where the replaced send's inputs became
+  unconfirmed in a reorganization, the minimum holds only if the node orders
+  that cluster optimally (`replacement_minimum_fee` in
   `core/src/service/send_stage/fee_bump.rs`).
 - [ ] **Prove Kaspa's mass against an SDK.** The size and mass a fee is
   counted over follow rusty-kaspa's source
@@ -152,29 +153,41 @@ marks one the second pass could not settle from the code alone.
   has sent again. An Algorand node that states a future round and a header
   for it dated now is not caught: a header is not checked against its
   block's certificate.
-- [ ] **Close an expired send on the remaining networks.** Hedera,
-  Algorand, the XRP Ledger, Stellar and Substrate close a send no status
-  read finds once its window is proved over
+- [ ] **Close an expired send on the remaining networks.** Hedera, Algorand,
+  the XRP Ledger, Stellar, Substrate, Aptos, the Cosmos SDK networks, Tezos
+  and NEAR close a send no status read finds once its window is proved over
   (`core/src/service/pending_status.rs`); every other expiring send stays
-  Pending. What would prove each: Aptos, the ledger's time past the
-  expiration and the account's sequence number not past the transaction's;
-  Cosmos, a height past the timeout height and the account's sequence at
-  the transaction's; Tezos, a final head past the branch's last level and
-  the source's counter below the operation's; NEAR, the block hash invalid
-  at a final block and the access key's nonce below the transaction's;
-  TON, a masterchain block dated past `valid_until` and the wallet's seqno
-  at the transfer's; Cardano, a tip past the TTL by a rollback-safe depth
-  and every input unspent; Solana, the blockhash invalid and no signature
-  status, both at `finalized`; Zcash transparent, a tip past the expiry
-  height and the inputs unspent. Tron, VeChain, ICP and shielded Zcash
-  have no account counter to read, so theirs rests on a complete history.
-  An XRP Ledger multisig submission keeps no history record and is not
-  polled (`core/src/service/multisig/xrp.rs`).
-- [ ] **Do not mark a replaced send failed on a node's acceptance.** When a
-  node accepts a Bitcoin replacement the original is marked failed at once
-  (`core/src/service/send_stage/fee_bump.rs`); if the original confirms
-  instead, history shows a payment that went through as failed. Reported:
-  whether a later history merge corrects it was not traced.
+  Pending. What would prove each: TON, a masterchain block dated past
+  `valid_until` and the wallet's seqno at the transfer's; Cardano, a tip past
+  the TTL by a rollback-safe depth and every input unspent; Solana, the
+  blockhash invalid and no signature status, both at `finalized`; Zcash
+  transparent, a tip past the expiry height and the inputs unspent. Tron,
+  VeChain, ICP and shielded Zcash have no account counter to read, so theirs
+  rests on a complete history. An XRP Ledger multisig submission and an Aptos
+  MultiKey one keep no history record and are not polled
+  (`core/src/service/multisig/`).
+- [ ] **Hold a Tezos operation to the level it can last be included at.**
+  `tezos_signature_expired` (`core/src/service/send_stage/tezos.rs`) calls an
+  operation expired at `expires_at_level`, read from the node's head; a block
+  includes it one level later (the predecessor's live blocks decide), and the
+  head is not final. A reservation is released and a rebroadcast refused one
+  block early. The field's comment in `core/src/send/tezos.rs` and the
+  registry's in `core/src/registry/tezos.rs` state the earlier level too.
+- [ ] **Settle an EVM replacement against the send it replaces.** A speed-up
+  or cancel is a second send at the same nonce (`replacement_draft` in
+  `core/src/service/owned_send.rs`); nothing marks the original, both records
+  stay pending and count as sent, and the one that loses never gets a
+  receipt, so it stays pending and replaceable
+  (`core/src/service/pending_status.rs`). A speed-up of a send signed
+  elsewhere sends the record's recipient and amount as a plain transfer,
+  whatever the proven transaction called.
+- [ ] **Finish what a settled Bitcoin replacement leaves.** A replacement
+  that lost to the send it replaced keeps the reservation of a coin it added,
+  which nothing releases (`release_expired_reservations` in
+  `core/src/service/send_stage/mod.rs`). `TransactionFailure` has no reason
+  for it: it reads as replaced by a send paying a higher fee. A send failed
+  as replaced is still offered a rebroadcast, which clears its reason and
+  leaves it failed until the next settlement (`rebroadcast_unavailable`).
 - [ ] **Make the signed stage durable before broadcast.** The wallet
   database runs in WAL mode with `synchronous = NORMAL`
   (`core/src/wallet_db/connection.rs`): a power loss just after a broadcast
@@ -201,28 +214,25 @@ marks one the second pass could not settle from the code alone.
   for a symbol or decimals, an FFI field and a row in both apps. A Cardano
   session's native-asset rows read the same way, and `MultisigInput` names
   no asset (`core/src/service/multisig/cardano.rs`).
-- [ ] **List the other multisig sessions when one cannot be reviewed.**
-  `multisig_sessions` (`core/src/service/multisig/mod.rs`) fails the whole
-  list on one session whose review fails, as a stored Tron session with a
-  lifetime past a day or a Cardano one paying a Byron output now does.
-- [ ] **Read a Byron address.** `decode_cardano_addr_bytes`
-  (`core/src/derivation/cardano.rs`) reads text that is not bech32 as
-  base58check, but a Byron address is plain base58 with a CRC32 inside its
-  CBOR, so none decodes; a multisig session refuses a Byron output for it
-  (`core/src/send/cardano_multisig.rs`). A pointer address is taken without
-  the ledger's check of its variable-length integers
-  (`core/src/validation/address.rs`).
+- [ ] **Show a multisig session that cannot be reviewed.**
+  `multisig_sessions` (`core/src/service/multisig/mod.rs`) leaves out a
+  session whose review fails or whose stored shape no longer reads, as a
+  stored Tron session with a lifetime past a day or a Substrate one from
+  before its approvals were tracked: `MultisigSession` has no field to say
+  so, so no app lists it or can discard it; the CLI discards it by id.
 - [ ] **Decode what a Safe transaction calls.** A session read from another
   owner shows a call to another contract as its address, native value and
   call data in hex (`core/src/service/multisig/safe.rs`), so an ERC-20
   `approve` or `transfer` is "0 to the token contract" and a hex string,
   with no recipient, amount or warning.
-- [ ] **Settle a Substrate multisig approval without a signature.**
-  Reading what came of a session's executing approval (`settle_substrate`
-  in `core/src/service/multisig/substrate.rs`) takes a signature request
-  where a refresh would do, and a first approval that never lands is not
-  followed to its last valid block: the session refuses every further
-  approval as not in a block yet until it is discarded.
+- [ ] **Say why a Substrate multisig approval sent nothing.** A refresh of
+  the session list reads what came of an executing approval but drops the
+  reason one was refused, expired or did not execute (`refresh_substrate` in
+  `core/src/service/multisig/substrate.rs`); only a signature request returns
+  it. A first approval whose nonce was used while no operation lists it, a
+  failed dispatch or an operation since ended, holds the session until it is
+  discarded: telling them apart needs that extrinsic's events. Neither app
+  hides Approve while an executing approval is out.
 - [ ] **Hold a Substrate runtime's version to its metadata.** The runtime
   name and version that go into the metadata hash come from
   `state_getRuntimeVersion` and are not compared with the metadata's own
@@ -247,12 +257,6 @@ marks one the second pass could not settle from the code alone.
 
 ### Recipients
 
-- [ ] **Tighten Filecoin recipients.** An `f0` id address is accepted at
-  the chain head, where a reorganization can reassign it; whether a
-  recipient is an EVM actor is one node's `DelegatedAddress`
-  (`core/src/service/send_stage/filecoin.rs`,
-  `core/src/api/lotus_json_rpc.rs`); a message binds no network, so a key
-  used on both can be replayed. Reported for the last two.
 - [ ] **Read scanned codes as their standards state.** In
   `core/src/send/scanned_payment.rs`: BIP-21's `req-` parameters are not
   recognized; any URL's path segment that passes the address rule is taken
@@ -302,7 +306,12 @@ marks one the second pass could not settle from the code alone.
   name's address, a token's decimals, balances, the nonce and a Safe's
   state are the first endpoint's answer (`core/src/api/http.rs`,
   `core/src/api/evm_json_rpc.rs`). An ENS answer sets the recipient; it is
-  shown and resolved again at review.
+  shown and resolved again at review. Whether a Filecoin `f2` recipient is
+  an EVM contract is one node's `DelegatedAddress`
+  (`core/src/service/send_stage/filecoin.rs`): a node that leaves it out
+  turns an `InvokeEVM` call into a method-0 transfer, which credits the
+  contract without running its code, and one that invents it makes the
+  message fail for its gas. Reported.
 - [ ] **More than one Monero mainnet daemon.** Mainnet has one built-in
   daemon (`core/data/endpoints.toml`), read without checking proof of work:
   it can show payments that do not exist, choose decoys and withhold
@@ -317,13 +326,7 @@ marks one the second pass could not settle from the code alone.
   below the keys asked for reads as absent, and its 1 kB request body
   limit fails a wallet of many addresses (`core/src/api/koios.rs`).
   Routescan's order across pages is not documented
-  (`core/src/api/blockscout.rs`). An XRP Ledger `account_lines` read pages
-  at `validated` without holding one ledger
-  (`core/src/api/xrpl_json_rpc.rs`).
-- [ ] **Name every kind of object that blocks closing an XRP Ledger
-  account.** The refusal names trust lines, escrows, payment channels and
-  checks; the ledger's set is wider (NFT pages, AMM and MPT entries among
-  them) (`core/src/service/wallet_closing.rs`).
+  (`core/src/api/blockscout.rs`).
 - [ ] **List approvals beyond ERC-20 `approve`.** The approvals list
   covers ERC-20 `approve` alone, not Permit2 or `setApprovalForAll`
   (`core/src/service/wallet_approvals.rs`).
@@ -402,6 +405,13 @@ marks one the second pass could not settle from the code alone.
   Zcash wallet database is plain SQLite beside an encrypted Monero scan
   cache, and the CLI's data directory takes default permissions
   (`cli/src/ctx.rs`); only `secrets/` is 0700.
+- [ ] **Keep one raw Filecoin key off both networks.** A Filecoin message
+  names no network: its signature covers the CID of its fields alone
+  (`core/src/send/filecoin.rs`), so a message signed on Calibration is
+  valid on mainnet at the same nonce. A phrase derives a different key on
+  each network; a private key can be imported on both, as import refuses
+  duplicates within a network only
+  (`core/src/service/wallet_import.rs`). Reported.
 - [ ] **Mint the device key once across processes.** The lock around
   minting is in-process (`core/src/secrets/device_key.rs`): two processes
   on first use each mint one, and the loser's sealed seeds cannot be read.
@@ -413,13 +423,22 @@ marks one the second pass could not settle from the code alone.
 
 ### What a wallet shows
 
-- [ ] **Show a Solana token balance that can be sent.** The balance sums
-  every token account of a mint (`core/src/api/solana_json_rpc.rs`); a send
-  spends the associated one alone, so tokens in another or a frozen account
-  look spendable and the send is refused.
-- [ ] **Leave eCash token outputs out of the balance.** The balance counts
-  the XEC on outputs that carry tokens, which no send spends
-  (`core/src/api/chronik.rs`).
+- [ ] **Read a Solana mint's rules with its balance.** A token balance is its
+  associated account's (`sendable_spl` in
+  `core/src/service/network_tokens.rs`) without a read of the mint, so a
+  paused mint, or one with an interest-bearing, scaled or unknown extension,
+  shows a balance whose send is refused (`validate_transfer_mint`).
+- [ ] **Leave inscribed Dogecoin and Litecoin outputs out of a send.**
+  `carries_ordinals` (`core/src/registry/utxo.rs`) names Bitcoin and Fractal
+  alone, so an output carrying a Doginal or a Litecoin inscription is spent
+  by a plain or maximum send, to the recipient or as fee. On Bitcoin an
+  inscribed output's coins count in the balance though no plain send spends
+  them.
+- [ ] **Refuse a Bitcoin Cash output that carries a CashToken.** Reported:
+  the built-in indexers list no output with a token prefix, so none is
+  counted or spent; one a custom indexer lists would be selected
+  (`core/src/service/send_stage/utxo.rs`) and signed without the prefix
+  (`core/src/send/legacy_p2pkh.rs`), which a node refuses.
 - [ ] **Find a second EVM account.** EVM derives
   `m/44'/60'/{account}'/0/0` alone (`core/data/chains.toml`); an account at
   `m/44'/60'/0'/0/{index}`, as MetaMask numbers them, does not appear and
@@ -437,13 +456,6 @@ marks one the second pass could not settle from the code alone.
 - [ ] **Survive a Tezos protocol change.** Tezos's constants sit behind one
   protocol hash (`core/src/registry/tezos.rs`): the next protocol disables
   every Tezos send until a release, as 026 did.
-- [ ] **Find a created Zcash wallet's transparent outputs below its account
-  birthday.** The first sync asks lightwalletd for transparent outputs from
-  the account birthday (`utxo_query_height`), so an output paid to the
-  wallet's transparent address between creation and a first sync that came
-  more than 100 blocks later, with a clock that was ahead, is never
-  shieldable; Blockbook still shows and spends it
-  (`core/src/service/zcash_shielded.rs`).
 - [ ] **Say which Aptos amount can be unlocked.** A partial unlock or
   withdrawal is refused unless the simulated event's amount matches
   exactly, the event matched by its suffix (`core/src/api/aptos_rest.rs`),
@@ -476,10 +488,6 @@ marks one the second pass could not settle from the code alone.
 
 ### Other
 
-- [ ] **An EVM send's nonce.** A nonce the caller sets above the account's
-  next is signed as given (`core/src/service/send_stage/evm.rs` refuses
-  only one below it), and the transaction waits until the gap fills. Decide
-  whether to refuse it.
 - [ ] **Replay between Bitcoin Cash, BSV and eCash.** Reported: the three
   sign with one fork id (`core/src/registry/utxo.rs`), so a coin from
   before their splits under one key could be replayed across them.

@@ -1041,8 +1041,9 @@ impl WalletService {
                 .clone()
                 .unwrap_or_default()
                 .resolve(chain)?;
-            if overrides.nonce.is_none() {
-                overrides.nonce = Some(self.next_send_nonce(chain, &sender).await?);
+            match overrides.nonce {
+                Some(nonce) => self.refuse_evm_nonce_gap(chain, &sender, nonce).await?,
+                None => overrides.nonce = Some(self.next_send_nonce(chain, &sender).await?),
             }
             let token_decimals = match &request.contract_address {
                 Some(contract) => {

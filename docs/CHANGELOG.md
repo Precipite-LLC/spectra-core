@@ -1,5 +1,193 @@
 # Changelog
 
+## Beta 295: Close more expired sends; settle replaced sends; prove EVM replacements
+
+- **An expired Aptos, Cosmos SDK, Tezos or NEAR send is closed as expired**
+  (`unlanded_send` in `service/pending_status.rs`; `aptos_unlanded`,
+  `cosmos_unlanded`, `tezos_unlanded`, `near_unlanded` in
+  `service/send_stage/`; one read each in `api/aptos_rest.rs`,
+  `api/cosmos_rest/mod.rs`, `api/tezos_rpc.rs`, `api/near_json_rpc.rs`)
+  - An Aptos transaction no status read finds closes once its expiration is a
+    minute behind the device's clock and a verified node's ledger, dated at or
+    past it, holds the sender's sequence number at the transaction's (before:
+    pending for good); coin, fungible-asset and delegation-pool transactions
+    alike.
+  - A Cosmos SDK transfer closes once a verified node reads the sender's
+    account from a block at or past its timeout height with the sequence still
+    the transaction's.
+  - A Tezos transfer closes once a verified node's block two below its head is
+    at or past the last level that can include it, the source's counter there
+    is below the batch's, and TzKT has no record of it.
+  - A NEAR transaction closes once a verified node's final block is more than
+    `transaction_validity_period` above its reference block and the key's nonce
+    there is below the transaction's.
+  - A sequence, counter or nonce another transaction took, or a transaction the
+    node holds short of final, leaves the send pending; one the node finds
+    takes its outcome.
+- **A NEAR status read asks the node to wait for nothing**
+  (`fetch_transaction_status` in `api/near_json_rpc.rs`): a transaction the
+  node does not hold reads pending, and a rebroadcast of it goes ahead (before:
+  `wait_until: FINAL`, which a node answers at its timeout with an error, so
+  the read failed and the rebroadcast was refused).
+- **A replaced Bitcoin send is settled by whichever of its conflict confirms**
+  (`settle_replacements`, `recheck_replacement` in
+  `service/send_stage/fee_bump.rs`; `service/transaction_recheck.rs`,
+  `service/history_refresh.rs`, `service/pending_status.rs`)
+  - When the replaced send confirms instead of its node-accepted replacement,
+    it is confirmed, the replacement failed as replaced by it, the wallet's
+    sends spending the replacement failed and those spending the replaced send
+    pending again (before: the replacement stayed pending and the payment
+    counted twice).
+  - A recheck of a send in such a conflict reads every member not confirmed and
+    settles them together; a replaced send read unconfirmed no longer becomes
+    pending again.
+  - A UTXO history refresh settles conflicts after its merge, and the pending
+    poll reads a conflict's failed sends while one of its sends is due.
+- **A Bitcoin fee bump weighs what it evicts by the transactions' own bytes**
+  (`listed_from_bytes`, `evicted_by_replacing`, `pending_inputs` in
+  `fee_bump.rs`)
+  - Each listed spender's fee and weight come from bytes that hash to its id
+    and the outputs its inputs spend (before: Esplora's figures); one that does
+    not spend what the indexer lists is refused.
+  - A replaced send the indexer no longer knows is bumped against itself alone,
+    its inputs read from the wallet's signed bytes (before: the indexer's 404
+    failed the bump).
+- **An EVM replacement takes the pending send's nonce and fees only from signed
+  bytes that prove them** (`replaced_evm_transaction` in
+  `service/owned_send.rs`, `send/evm_signed.rs`, `fetch_submitted_transaction`
+  in `api/evm_json_rpc.rs`)
+  - A send signed elsewhere is read from a node's `eth_getRawTransactionByHash`
+    bytes, else rebuilt from its `eth_getTransactionByHash` fields (before:
+    those fields' nonce and fees, unchecked).
+  - Bytes, stored, served or rebuilt, must hash to the transaction, name the
+    network's chain id and recover to the wallet's address, or the replacement
+    is refused.
+  - Legacy (EIP-155), EIP-2930, EIP-1559 and EIP-7702 transactions are read;
+    one with no chain id, a blob transaction, a network's own type and a high-s
+    signature are not.
+  - `WalletService::fetch_evm_submitted_transaction`, which had no caller, is
+    removed.
+- **A caller-set EVM nonce past the account's next is refused**
+  (`refuse_evm_nonce_gap` in `service/send_stage/evm.rs`, the EVM build in
+  `service/send_stage/mod.rs`): at build and again at signing, against the
+  node's pending count or one past the wallet's own pending or signed sends,
+  whichever is higher (before: signed as given).
+- **One multisig session that cannot be read or reviewed no longer fails the
+  rest** (`multisig_sessions`, `multisig_stored_for_wallet` in
+  `service/multisig/mod.rs`): it is left out of the list and of the open
+  sessions a new one is checked against, and `discard_multisig` still removes
+  it by id.
+- **A Substrate multisig session reads what came of its approvals on refresh,
+  with no signature** (`refresh_substrate` in `service/multisig/substrate.rs`;
+  `multisig_sessions`, `multisig_session`, `sign_multisig`)
+  - Listing or reading a session reads its executing approval's finalized
+    blocks and marks the transfer sent once they show it succeeded (before:
+    only a signature request did); signing while that approval is out is
+    refused.
+  - Each approval short of the threshold is stored with its nonce and last
+    valid block (`SubstrateSession.sent`); once a verified node finalized that
+    block with the signatory's nonce unused and the operation not listing it,
+    the session drops it and takes a new approval (before: every further
+    approval was refused until discard). One the operation lists is recorded
+    with its timepoint.
+  - A signatory whose own approval is in flight is refused another.
+  - An operation gone from chain while the session held its timepoint keeps its
+    approvals and takes no further one (before: it started over).
+  - Substrate sessions stored before this change no longer load.
+- **An eCash output carrying an eToken is out of the balance**
+  (`fetch_balance`, `fetch_token_outputs` in `api/chronik.rs`,
+  `service/wallet_coins.rs`): the coins page lists it as carrying other assets,
+  outside its address's balance (before: its XEC counted, so a maximum send
+  fell short of the balance).
+- **A Solana token's balance is what a send of it can spend**
+  (`fetch_all_spl_accounts`, `fetch_spl_accounts` in `api/solana_json_rpc.rs`,
+  `sendable_spl` in `service/network_tokens.rs`)
+  - A mint's balance is its owner's associated account's, none while that
+    account is frozen or holds a non-transferable token; another account of the
+    mint is not counted (before: every account summed).
+  - A mint held only outside a sendable associated account is not discovered.
+  - A listed token account without its address or program, or in a state
+    neither initialized nor frozen, refuses the listing.
+- **A Zcash wallet asks for its transparent outputs from the chain's start**
+  (`zcash_sync_batch` in `service/zcash_shielded.rs`): one mined below the
+  account's birthday is found and shielded (before: asked from the birthday).
+  The fixture pays a transparent address on command (`fund` in
+  `tools/zcash-fixture/src/main.rs`).
+- **A Byron address is a Cardano recipient** (`derivation/cardano.rs`,
+  `validation/address.rs`, `send/cardano.rs`, `send/cardano_multisig.rs`)
+  - Read as plain base58 with its CRC-32, a 28-byte root, type 0, a derivation
+    path of at most 64 bytes and the network's protocol magic (before: none
+    decoded).
+  - A multisig session takes a Byron output on its network (before: refused).
+  - A pointer address is held to the ledger's bounds on its three numbers, with
+    nothing after them.
+  - A quote without a recipient prices the longest Byron address (before: a
+    base address).
+- **A Filecoin ID address is refused as a recipient**
+  (`service/send_stage/filecoin.rs`): it carries no checksum and the actor it
+  names can change before finality (before: accepted where an actor existed at
+  the head).
+- **Closing an XRP Ledger account names what blocks it** (`deletion_blockers`
+  in `api/xrpl_json_rpc.rs`, `service/wallet_closing.rs`): the refusal lists
+  the kinds of ledger object found (before: four fixed kinds). Later
+  `account_lines` pages are read at the first page's ledger.
+- **A Litecoin spend is priced over the transaction built** (`canonical_fee` in
+  `service/send_stage/litecoin.rs`, `quote_inputs` in
+  `send/litecoin_quote.rs`): change stands only at or above its dust after its
+  own fee, otherwise there is no change output and what is left joins the fee;
+  a quoted maximum builds to the unit (before: every spend paid for a change
+  output).
+- **The test HTTP client asks each server to close its connection**
+  (`api/http.rs`, test builds only): the client's ephemeral ports no longer
+  wait out a closed connection, which the suite's loopback requests had outrun.
+  The Substrate multisig expiry test reads one batch of blocks and moves the
+  stored cursor over the rest.
+
+Measured:
+
+- 2026-12-22, development machine: `make lint`, `make test` and `make test-cli`
+  pass.
+- 2026-12-21, read-only, 109 EVM endpoints: 61 serve
+  `eth_getRawTransactionByHash` bytes that hash to the transaction, 39 lack the
+  method, and all 223 ordinary transactions read rebuilt to their hash and
+  sender ([audits/endpoints](../audits/endpoints/notes.md)).
+
+Tests: 33 new
+
+- Expiry 4: an expired Aptos, Cosmos, Tezos or NEAR send closing on part of its
+  proof, on a used counter, or over a transaction that was found.
+- Replaced Bitcoin sends 5: the replaced send confirming after its replacement
+  was accepted, the replacement confirming, neither, a restart between; an
+  indexer's fee and weight figures for what a bump evicts.
+- EVM 8: a signed transaction misread or misrebuilt for its type, or malformed,
+  high-s, without a chain id or a blob one read; a replacement from an unproven
+  nonce, another key's or another network's transaction; a lying endpoint
+  winning the race; a nonce past the next signed.
+- Multisig 6: a session that cannot be read or reviewed hiding the others; a
+  first approval that never landed holding the session; a used nonce taken as
+  not landed; an approval on chain left unrecorded; a second approval from one
+  signatory; an operation that ended elsewhere started over.
+- Balances 3: an eCash eToken output counted or left off the coins page; a
+  Solana balance counting another, a frozen or a non-transferable account; a
+  mint's accounts disagreeing on its decimals.
+- Recipients 5: a Byron address misread or of another network; a pointer
+  address past the ledger's bounds; a Filecoin ID recipient sent to; an XRP
+  Ledger refusal naming the wrong kinds.
+- Litecoin 2: a changeless spend paying for a change output; a quoted maximum
+  that does not build.
+
+Docs: `CHAIN-SUPPORT.md` (Aptos, NEAR, Cosmos SDK networks and Tezos sends that
+  never land; Bitcoin fee bumps; EVM overrides and replacing a pending send;
+  Substrate multisig; eCash sends; Solana tokens; Zcash restore height; Cardano
+  recipients and multisig outputs; Filecoin addresses; XRP Ledger closing; UTXO
+  fees), `OPEN-ITEMS.md`, `tests/README.md`, `audits/security` (16 rows
+  changed, 7 new), `audits/endpoints` (EVM raw-transaction reads).
+
+Total: 56 .rs files changed (2 new), +5,596 −960 lines; data:
+  `evm-signed-transactions.json` (new) and `cardano-assets.json` fixtures, two
+  vector generators (one new), three acceptance files, three string tables;
+  dependencies unchanged; `cargo test` passing 2192 → 2223.
+
 ## Beta 294: Close expired sends; check multisig reviews; bound fees
 
 - **An expired XRP Ledger, Stellar or Substrate send is closed as expired**

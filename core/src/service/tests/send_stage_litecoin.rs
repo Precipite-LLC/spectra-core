@@ -770,3 +770,213 @@ async fn an_owned_litecoin_build_pays_the_fee_its_preview_quoted() {
         );
     }
 }
+
+/// A spend is priced over the transaction it builds, each sized as
+/// bitcoinjs-lib signs it with every signature at its longest: with a
+/// change output where what that output's fee leaves is at least the dust
+/// threshold, otherwise without one, what is left joining the fee. The most
+/// a send pays leaves nothing over the fee of the transaction without
+/// change, and a reviewed fee is held to the rate's for the transaction
+/// built.
+#[test]
+fn a_litecoin_spend_is_priced_over_the_transaction_it_builds() {
+    let fixture: serde_json::Value = serde_json::from_str(include_str!(
+        "../../../tests/fixtures/account-utxo-transactions.json"
+    ))
+    .unwrap();
+    let vectors = fixture["sizes"].as_array().unwrap();
+    let vector = |name: String| vectors.iter().find(|v| v["name"] == name).unwrap();
+    let script = |value: &serde_json::Value| hex::decode(value.as_str().unwrap()).unwrap();
+    // The signed size, with what each signature falls short of 72 bytes:
+    // four units a byte in a signature script, one in a witness.
+    let longest = |vector: &serde_json::Value| {
+        let tx: bitcoin::Transaction =
+            bitcoin::consensus::deserialize(&script(&vector["raw"])).unwrap();
+        let short: u64 = tx
+            .input
+            .iter()
+            .map(|input| match input.witness.len() {
+                0 => match input.script_sig.instructions().next() {
+                    Some(Ok(bitcoin::script::Instruction::PushBytes(signature))) => {
+                        (72 - signature.len() as u64) * 4
+                    }
+                    _ => panic!("no signature"),
+                },
+                _ => 72 - input.witness[0].len() as u64,
+            })
+            .sum();
+        (tx.weight().to_wu() + short).div_ceil(4)
+    };
+    let chain = Chain::Litecoin;
+    for kind in ["p2pkh", "p2sh-p2wpkh", "p2wpkh", "p2pkh-p2wpkh"] {
+        let change = vector(format!("{kind}-change"));
+        let inputs: Vec<UtxoPreparedInput> = change["inputs"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|input| UtxoPreparedInput {
+                source: crate::send::stages::UtxoSendSource {
+                    address: String::new(),
+                    derivation_path: None,
+                    script_pubkey: script(&input["script"]),
+                },
+                utxo: crate::api::utxo::UtxoInput::fixture(
+                    input["txid"].as_str().unwrap(),
+                    input["vout"].as_u64().unwrap() as u32,
+                    input["value"].as_u64().unwrap(),
+                    script(&input["script"]),
+                ),
+            })
+            .collect();
+        let recipient_len = script(&change["outputs"][0]["script"]).len();
+        let change_script = script(&change["outputs"][1]["script"]);
+        let (bare, with_change) = (
+            longest(vector(format!("{kind}-changeless"))),
+            longest(change),
+        );
+        let estimate = |change: Option<&[u8]>| {
+            crate::send::litecoin::estimate_ltc_vsize(
+                inputs.iter().map(|i| i.utxo.script_pubkey.as_slice()),
+                recipient_len,
+                change,
+            )
+            .unwrap()
+        };
+        assert_eq!(
+            (estimate(None), estimate(Some(&change_script))),
+            (bare, with_change),
+            "{kind}"
+        );
+        let total: u64 = inputs.iter().map(|input| input.utxo.value).sum();
+        let dust = crate::send::litecoin::litecoin_dust_threshold(chain, &change_script).unwrap();
+        let fee = |paid: u64, fixed: Option<u64>| {
+            canonical_fee(
+                chain,
+                &inputs,
+                recipient_len,
+                &change_script,
+                paid,
+                Some("2"),
+                fixed,
+            )
+            .map_err(|error| error.to_string())
+        };
+        let (bare_fee, change_fee) = (2 * bare, 2 * with_change);
+        // The most a send pays, and one unit more.
+        assert_eq!(fee(total - bare_fee, None), Ok(bare_fee), "{kind}");
+        assert!(fee(total - bare_fee + 1, None).is_err(), "{kind}");
+        // Change at the dust threshold has its output; below it, joins the fee.
+        assert_eq!(
+            fee(total - change_fee - dust, None),
+            Ok(change_fee),
+            "{kind}"
+        );
+        assert_eq!(
+            fee(total - change_fee - dust + 1, None),
+            Ok(change_fee + dust - 1),
+            "{kind}"
+        );
+        // A reviewed fee: the changeless transaction's builds it; less, or
+        // less than a change output's where change would stand, does not.
+        assert_eq!(
+            fee(total - bare_fee, Some(bare_fee)),
+            Ok(bare_fee),
+            "{kind}"
+        );
+        let changed = Err("Litecoin fee changed; build and review again".to_string());
+        assert_eq!(fee(total - bare_fee, Some(bare_fee - 1)), changed, "{kind}");
+        assert_eq!(
+            fee(total - change_fee - dust, Some(bare_fee)),
+            changed,
+            "{kind}"
+        );
+    }
+}
+
+/// The most a quote offers builds: every coin spent to the recipient with
+/// no change output, paying the fee the quote showed, the changeless
+/// transaction's.
+#[tokio::test]
+async fn the_quoted_litecoin_maximum_builds_without_change() {
+    for purpose in [44, 84] {
+        let chain = Chain::Litecoin;
+        let root_path = format!("m/{purpose}'/2'/0'/0/0");
+        let funded = [(address(chain, &root_path), 300_000)];
+        let server = MockServer::start().await;
+        let funding = Funding::new(chain, &funded);
+        Mock::given(any())
+            .respond_with(move |r: &Request| {
+                let path = r.url.path();
+                let body = if path.starts_with("/api/v2/estimatefee/") {
+                    json!({"result": "0.00002"})
+                } else {
+                    funding
+                        .answer(path)
+                        .unwrap_or_else(|| panic!("unexpected provider request {path}"))
+                };
+                ResponseTemplate::new(200).set_body_json(body)
+            })
+            .mount(&server)
+            .await;
+        let (wallet, _database, _) = service(chain, server.uri(), &root_path, None).await;
+        let mut state = wallet.app_state().await.wallets[0].clone();
+        let mut coin = chain.native_holding_template();
+        coin.amount = "0.003".into();
+        state.holdings.push(coin);
+        wallet.upsert_wallet(state).await.unwrap();
+        let mut input = crate::service::send_review::SendReviewInput {
+            wallet_id: "w".into(),
+            holding_key: "litecoin:native".into(),
+            amount: "0.001".into(),
+            destination: address(chain, &format!("m/{purpose}'/2'/0'/0/9")),
+            overrides: None,
+            memo: None,
+            options: None,
+        };
+        let review = wallet.review_owned_send(input.clone()).await.unwrap();
+        input.amount = review.preview.unwrap().max_sendable;
+        let review = wallet.review_owned_send(input.clone()).await.unwrap();
+        let preview = review.preview.unwrap();
+        let quoted = preview.estimated_network_fee;
+        let crate::send::preview_types::SendFeeTerms::Utxo {
+            fee_rate_sat_vb: rate,
+            uses_change_output: false,
+            ..
+        } = preview.terms
+        else {
+            panic!("not a changeless UTXO quote: {:?}", preview.terms)
+        };
+        let built = wallet.build_owned_send(input.clone()).await.unwrap();
+        let signed = wallet
+            .sign_send(built.id, built.review_digest, None, None)
+            .await
+            .unwrap();
+        let tx: bitcoin::Transaction =
+            bitcoin::consensus::deserialize(&hex::decode(signed.signed_payload.unwrap()).unwrap())
+                .unwrap();
+        assert_eq!(tx.output.len(), 1, "{purpose}");
+        let sent = crate::amount::input::parse_raw_amount(&input.amount, 8).unwrap();
+        assert_eq!(u128::from(tx.output[0].value.to_sat()), sent, "{purpose}");
+        assert_eq!(
+            crate::amount::decimal::from_units((300_000 - tx.output[0].value.to_sat()).into(), 8),
+            quoted,
+            "{purpose}"
+        );
+        let script = |address: &str| {
+            crate::derivation::utxo_address::parse_utxo_address(chain, address)
+                .unwrap()
+                .script_pubkey()
+        };
+        let bare = crate::send::litecoin::estimate_ltc_vsize(
+            [script(&funded[0].0).as_slice()],
+            script(&input.destination).len(),
+            None,
+        )
+        .unwrap();
+        assert_eq!(
+            quoted,
+            crate::amount::decimal::from_units((rate * bare).into(), 8),
+            "{purpose}"
+        );
+    }
+}

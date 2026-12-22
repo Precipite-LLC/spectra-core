@@ -473,3 +473,152 @@ async fn a_fee_far_above_the_networks_own_is_refused() {
     assert!(error.contains("above the most Spectra pays"), "{error}");
     assert_eq!(wallet.service.list_sends().await.unwrap().len(), 3);
 }
+
+/// What a node answers the reads that close an expired transfer: the
+/// height whose state it read the sender's account from, and what a lookup
+/// of the transfer finds once the first `unfound_reads` lookups have found
+/// nothing.
+struct Proof {
+    height: u64,
+    found: Option<bool>,
+    unfound_reads: u32,
+}
+
+/// Answer the sender's account with the height its state was read at, and
+/// a transfer's lookup, from `proof`, ahead of [`mock`]'s answers.
+async fn answer_proof(
+    server: &wiremock::MockServer,
+    state: Arc<Chain_>,
+    proof: Arc<std::sync::Mutex<Proof>>,
+) {
+    use wiremock::matchers::{path, path_regex};
+    use wiremock::{Mock, Request, ResponseTemplate};
+    let read = proof.clone();
+    Mock::given(path(format!("/cosmos/auth/v1beta1/accounts/{SENDER}")))
+        .respond_with(move |_: &Request| {
+            ResponseTemplate::new(200)
+                .insert_header(
+                    "grpc-metadata-x-cosmos-block-height",
+                    read.lock().unwrap().height.to_string(),
+                )
+                .set_body_json(json!({"account": {
+                    "@type": "/cosmos.auth.v1beta1.BaseAccount",
+                    "address": SENDER,
+                    "account_number": "789012",
+                    "sequence": state.sequence.load(Ordering::SeqCst).to_string(),
+                }}))
+        })
+        .with_priority(1)
+        .mount(server)
+        .await;
+    Mock::given(path_regex("^/cosmos/tx/v1beta1/txs/[0-9A-Fa-f]+$"))
+        .respond_with(move |request: &Request| {
+            let hash = request.url.path().rsplit('/').next().unwrap().to_string();
+            let mut proof = proof.lock().unwrap();
+            let found = if proof.unfound_reads > 0 {
+                proof.unfound_reads -= 1;
+                None
+            } else {
+                proof.found
+            };
+            match found {
+                None => ResponseTemplate::new(404)
+                    .set_body_json(json!({"code": 5, "message": format!("tx not found: {hash}")})),
+                Some(succeeded) => ResponseTemplate::new(200).set_body_json(json!({
+                    "tx_response": {"txhash": hash, "height": "1010",
+                        "code": if succeeded { 0 } else { 5 }},
+                })),
+            }
+        })
+        .with_priority(1)
+        .mount(server)
+        .await;
+}
+
+/// A transfer no status read finds closes as failed for its expiry once a
+/// node reads the sender's account from the state of a block at or past
+/// the transfer's timeout height, with its sequence there still the
+/// transfer's. Not before, not while the sequence has moved on, and not
+/// when the node, asked after, finds the transfer: then it takes its
+/// outcome.
+#[tokio::test]
+async fn a_transfer_closes_as_expired_only_on_the_whole_proof() {
+    use crate::store::persistence_models::TransactionFailure;
+    use crate::store::wallet_domain::TransactionStatus as Status;
+    for found in [None, Some(true), Some(false)] {
+        let state = Chain_::new();
+        let server = mock(state.clone()).await;
+        let wallet = Wallet::import(Chain::CosmosHub, &server.uri(), Secret::Phrase(PHRASE)).await;
+        let built = wallet
+            .build(wallet.request(RECIPIENT, "1.5"))
+            .await
+            .unwrap();
+        let signed = wallet.sign(&built).await.unwrap();
+        wallet.broadcast(&signed).await.unwrap();
+        // Ten minutes of blocks past the height it was built at.
+        let timeout = 1_000 + 107;
+        let proof = Arc::new(std::sync::Mutex::new(Proof {
+            height: timeout - 1,
+            found: None,
+            unfound_reads: 0,
+        }));
+        answer_proof(&server, state.clone(), proof.clone()).await;
+        let service = &wallet.service;
+        let poll = || async {
+            for tracker in service.status_trackers.write().await.values_mut() {
+                tracker.next_check_at_unix = 0.0;
+            }
+            service
+                .poll_pending_transactions(Chain::CosmosHub)
+                .await
+                .unwrap()
+        };
+        let record = || async {
+            service
+                .transaction(built.id.clone())
+                .await
+                .unwrap()
+                .unwrap()
+        };
+
+        if found.is_none() {
+            // The node's state is short of the timeout height.
+            assert!(poll().await.is_empty());
+            assert_eq!(record().await.status, Status::Pending);
+            // The sequence has moved on.
+            proof.lock().unwrap().height = timeout;
+            state.sequence.store(8, Ordering::SeqCst);
+            assert!(poll().await.is_empty());
+            assert_eq!(record().await.status, Status::Pending);
+            state.sequence.store(7, Ordering::SeqCst);
+        }
+
+        {
+            let mut proof = proof.lock().unwrap();
+            proof.height = timeout;
+            if found.is_some() {
+                proof.found = found;
+                // The status read finds nothing; the read after the timeout does.
+                proof.unfound_reads = 1;
+            }
+        }
+        assert_eq!(poll().await.len(), 1);
+        let closed = record().await;
+        match found {
+            None => {
+                assert_eq!(closed.status, Status::Failed);
+                assert_eq!(closed.failure_reason, Some(TransactionFailure::Expired));
+            }
+            Some(succeeded) => {
+                let status = if succeeded {
+                    Status::Confirmed
+                } else {
+                    Status::Failed
+                };
+                assert_eq!(closed.status, status);
+                assert_ne!(closed.failure_reason, Some(TransactionFailure::Expired));
+                assert_eq!(closed.receipt_block_number, Some(1_010));
+            }
+        }
+    }
+}

@@ -291,6 +291,71 @@ async fn a_peercoin_reward_still_maturing_is_held_and_not_spendable() {
     );
 }
 
+/// On eCash a coin carrying an eToken is listed as carrying another asset
+/// and left out of its address's balance, as the wallet's balance leaves it
+/// out: no send spends it.
+#[tokio::test]
+async fn an_ecash_coin_carrying_an_etoken_is_held_and_out_of_the_balance() {
+    let chain = Chain::Ecash;
+    let path = "m/44'/1899'/0'/0/0";
+    let address = UtxoDerivation::new(chain, SEED, path.into())
+        .unwrap()
+        .derive(0)
+        .unwrap()
+        .0;
+    let script = crate::send::account_utxo::source_script(chain, &address).unwrap();
+    let (plain, token) = ("aa".repeat(32), "bb".repeat(32));
+    let listed = vec![
+        (plain.clone(), 0u32, 100_000i64, 91i32, false),
+        (token.clone(), 1, 546, 91, true),
+    ];
+    let served = script.clone();
+    let server = MockServer::start().await;
+    Mock::given(any())
+        .respond_with(move |request: &Request| {
+            let path = request.url.path();
+            let body = if path == "/blockchain-info" {
+                crate::api::chronik::blockchain_info_answer(100)
+            } else if path == format!("/script/p2pkh/{}/utxos", hex::encode(&served[3..23])) {
+                crate::api::chronik::script_utxos_carrying(served.clone(), &listed)
+            } else {
+                panic!("unexpected indexer read {path}")
+            };
+            ResponseTemplate::new(200).set_body_bytes(body)
+        })
+        .mount(&server)
+        .await;
+    let (service, _database) = account(chain, &server, path).await;
+    let coins = service.wallet_coins("w".into()).await.unwrap();
+    let outputs: Vec<_> = coins
+        .outputs
+        .iter()
+        .map(|output| {
+            (
+                output.txid.clone(),
+                output.amount.as_str(),
+                output.confirmations,
+                output.hold.clone(),
+            )
+        })
+        .collect();
+    assert_eq!(
+        outputs,
+        [
+            (plain, "1000", 10, None),
+            (token, "5.46", 10, Some(CoinHold::Assets)),
+        ]
+    );
+    assert_eq!(
+        (
+            coins.addresses[0].address.as_str(),
+            coins.addresses[0].balance.as_str(),
+            coins.addresses[0].used,
+        ),
+        (address.as_str(), "1000", true)
+    );
+}
+
 /// On Bitcoin a coin carrying an inscription lists its inscriptions, one
 /// the Ordinals indexer lists as carrying neither nothing nor inscriptions
 /// carries other assets, and an unconfirmed coin is not asked about. A coin

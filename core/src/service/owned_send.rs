@@ -865,13 +865,11 @@ impl WalletService {
                         "wallet has no native holding on transaction network",
                     )
                 })?;
+            let sender = wallet.address_on(chain).ok_or_else(|| {
+                SpectraBridgeError::failure("wallet has no address on transaction network")
+            })?;
             let destination = if cancel {
-                wallet
-                    .address_on(chain)
-                    .ok_or_else(|| {
-                        SpectraBridgeError::failure("wallet has no address on transaction network")
-                    })?
-                    .into()
+                sender.into()
             } else {
                 pending.to_address.clone()
             };
@@ -881,13 +879,7 @@ impl WalletService {
             } else {
                 pending.amount.to_string()
             };
-            let replaced = match this.signed_evm_transaction(&pending).await? {
-                Some(signed) => signed,
-                None => {
-                    this.fetch_evm_submitted_transaction(chain, pending.transaction_hash.clone())
-                        .await?
-                }
-            };
+            let replaced = this.replaced_evm_transaction(&pending, sender).await?;
             let nonce = i64::try_from(replaced.nonce)
                 .map_err(|_| SpectraBridgeError::failure("nonce exceeds supported range"))?;
             let preview = this
@@ -926,15 +918,68 @@ impl WalletService {
 }
 
 impl WalletService {
-    /// The nonce and fees `pending` was signed with, read from the signed
-    /// bytes stored with it when this wallet signed it: what a node reports
-    /// for its hash is not trusted where they are known here. `None` for a
-    /// send signed elsewhere, whose record names no stored send of this
-    /// transaction.
-    async fn signed_evm_transaction(
+    /// The nonce and fees `pending` was signed with, proven by its signed
+    /// bytes: stored with it when this wallet signed it, else a node's
+    /// answer for its hash, or rebuilt from the fields a node gives for it.
+    /// The bytes must hash to its hash, be signed for its network, and
+    /// recover to `sender`, the address that signs the replacement; what a
+    /// node says of a transaction is otherwise not trusted, since a nonce it
+    /// misnames turns a speed-up into a second send.
+    async fn replaced_evm_transaction(
         &self,
         pending: &crate::service::history_derived::ReplaceableSend,
-    ) -> Result<Option<crate::api::evm_json_rpc::SubmittedEvmTransaction>, SpectraBridgeError> {
+        sender: &str,
+    ) -> Result<crate::send::evm_signed::SignedEvmTransaction, SpectraBridgeError> {
+        use crate::api::evm_json_rpc::SubmittedEvmTransaction;
+        let chain = pending.chain_id;
+        let hash = pending.transaction_hash.as_str();
+        let unproven = || {
+            SpectraBridgeError::refused(
+                "What the network answers for transaction %@ does not prove its nonce and fees, so it is not replaced.",
+                [hash],
+            )
+        };
+        let raw = match self.stored_evm_bytes(pending).await? {
+            Some(raw) => raw,
+            None => {
+                let client = EvmClient::new(
+                    self.endpoints_for(chain, &[EndpointCapability::Verification])
+                        .await?,
+                    chain.evm_chain_id()?,
+                );
+                match client.fetch_submitted_transaction(hash).await? {
+                    SubmittedEvmTransaction::Signed(raw) => raw,
+                    SubmittedEvmTransaction::Fields(fields) => {
+                        crate::send::evm_signed::rebuild(&fields).ok_or_else(unproven)?
+                    }
+                }
+            }
+        };
+        let digest = format!("0x{}", hex::encode(crate::derivation::evm::keccak256(&raw)));
+        if !digest.eq_ignore_ascii_case(hash) {
+            return Err(unproven());
+        }
+        let signed = crate::send::evm_signed::decode(&raw)
+            .filter(|signed| chain.evm_chain_id().ok() == Some(signed.chain_id))
+            .ok_or_else(unproven)?;
+        if crate::send::flow::normalize_address(chain, &format!("0x{}", hex::encode(signed.sender)))
+            != crate::send::flow::normalize_address(chain, sender)
+        {
+            return Err(SpectraBridgeError::refused(
+                "Transaction %@ was not signed by this wallet's address, so it is not replaced.",
+                [hash],
+            ));
+        }
+        Ok(signed)
+    }
+
+    /// The signed bytes stored with `pending` when this wallet signed it.
+    /// `None` for a send signed elsewhere, whose record names no stored send
+    /// of this transaction.
+    async fn stored_evm_bytes(
+        &self,
+        pending: &crate::service::history_derived::ReplaceableSend,
+    ) -> Result<Option<Vec<u8>>, SpectraBridgeError> {
         let database = self.bound_database().await?;
         let id = pending.transaction_id.clone();
         let stored = tokio::task::spawn_blocking(move || {
@@ -975,56 +1020,8 @@ impl WalletService {
         if !digest.eq_ignore_ascii_case(hash) {
             return Err(mismatch());
         }
-        let (chain_id, signed) = signed_evm_terms(&raw).ok_or_else(mismatch)?;
-        if chain_id != pending.chain_id.evm_chain_id()? {
-            return Err(mismatch());
-        }
-        Ok(Some(signed))
+        Ok(Some(raw))
     }
-}
-
-/// The chain id, nonce and fees of `raw`, a signed EVM transaction as
-/// `send::evm` writes one: an EIP-1559 transaction (`0x02 ‖ rlp([chainId,
-/// nonce, maxPriorityFeePerGas, maxFeePerGas, …])`) offers its two fees, a
-/// legacy one (`rlp([nonce, gasPrice, gas, to, value, data, v, r, s])`) its
-/// gas price as both, its chain id in EIP-155's `v` (chain id × 2 + 35 or
-/// 36). `None` for anything else.
-fn signed_evm_terms(
-    raw: &[u8],
-) -> Option<(u64, crate::api::evm_json_rpc::SubmittedEvmTransaction)> {
-    use crate::api::evm_json_rpc::{EvmFeeEstimate, SubmittedEvmTransaction};
-    use alloy_rlp::{Decodable, Header};
-    let (typed, mut list) = match raw.split_first()? {
-        (2, rest) => (true, rest),
-        (first, _) if *first >= 0xc0 => (false, raw),
-        _ => return None,
-    };
-    let fields = &mut Header::decode_bytes(&mut list, true).ok()?;
-    if !list.is_empty() {
-        return None;
-    }
-    let signed = |nonce, max_fee_per_gas_wei, priority_fee_wei| SubmittedEvmTransaction {
-        nonce,
-        fees: EvmFeeEstimate {
-            priority_fee_wei,
-            max_fee_per_gas_wei,
-        },
-    };
-    if typed {
-        let chain_id = u64::decode(fields).ok()?;
-        let nonce = u64::decode(fields).ok()?;
-        let priority = u128::decode(fields).ok()?;
-        let max = u128::decode(fields).ok()?;
-        return Some((chain_id, signed(nonce, max, priority)));
-    }
-    let nonce = u64::decode(fields).ok()?;
-    let price = u128::decode(fields).ok()?;
-    // The gas limit, recipient, value and data.
-    for _ in 0..4 {
-        Header::decode_bytes(fields, false).ok()?;
-    }
-    let chain_id = u64::decode(fields).ok()?.checked_sub(35)? / 2;
-    Some((chain_id, signed(nonce, price, price)))
 }
 
 /// A replacement's fees: each the pending transaction's raised as

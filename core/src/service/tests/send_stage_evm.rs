@@ -661,6 +661,53 @@ async fn only_an_explicit_nonce_with_higher_fees_replaces_a_signed_send() {
     assert!(submitted(&accepts).await.is_empty());
 }
 
+/// A nonce the caller sets past the account's next is refused, when the
+/// send is built and again when it is signed, since it would wait until the
+/// nonces before it are used: the account's next is the node's pending
+/// count, or one past the wallet's own signed send, which holds its nonce.
+#[tokio::test]
+async fn a_caller_set_nonce_past_the_accounts_next_is_refused() {
+    let chain = Arc::new(std::sync::Mutex::new(ChainView {
+        nonce: 7,
+        ..Default::default()
+    }));
+    let accepts = node(Node::Accepts, chain.clone()).await;
+    let store = Store::new().await;
+    let service = store.open(&[&accepts]).await;
+    let at = |nonce: i64| {
+        let mut request = request(&recipient(), "0.01");
+        request.evm_overrides = Some(EvmSendOverridesInput {
+            nonce: Some(nonce),
+            ..Default::default()
+        });
+        request
+    };
+    let gap = |nonce: u64, next: u64| {
+        format!(
+            "Nonce {nonce} is past this account's next, {next}: the transaction would wait until the nonces before it are used."
+        )
+    };
+    let refused = service.build_send(at(8)).await.unwrap_err().to_string();
+    assert_eq!(refused, gap(8, 7));
+
+    let built = service.build_send(at(7)).await.unwrap();
+    // The node now counts one fewer: the send at 6 it counted is gone.
+    chain.lock().unwrap().nonce = 6;
+    assert_eq!(sign(&service, &built).await.unwrap_err(), gap(7, 6));
+    chain.lock().unwrap().nonce = 7;
+    assert_eq!(
+        sign(&service, &built).await.unwrap().stage,
+        SendStage::Signed
+    );
+
+    let after = service.build_send(at(8)).await.unwrap();
+    assert_eq!(
+        sign(&service, &after).await.unwrap().stage,
+        SendStage::Signed
+    );
+    assert!(submitted(&accepts).await.is_empty());
+}
+
 /// A stored send holds no secret: not the phrase, its key or the password
 /// that sealed them. Deleting the wallet deletes its sends and the
 /// reservations they hold.

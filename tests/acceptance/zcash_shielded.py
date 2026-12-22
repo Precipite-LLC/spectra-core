@@ -22,7 +22,8 @@ wallet's check of that address has come due.
 Spending the Sapling note needs the published Sapling parameters, which only
 download.z.cash serves: that is the one request beyond loopback, and it is
 refused. A restore height past the server's tip scans nothing; a created
-wallet's estimate past it starts the account 100 blocks below the tip. What
+wallet's estimate past it starts the account 100 blocks below the tip, and
+a transparent payment mined below that is still found and shielded. What
 a payment or a sync refuses before any network is read is tested in core."""
 
 import base64
@@ -394,16 +395,26 @@ class Shielded:
         self.refuses(self.spectra, 'past the chain', 'wallet', 'zcash-sync', 'Shielded')
 
     def a_created_wallet_starts_below_the_servers_tip(self):
-        # More than the margin of chain above START, the fixture's first block.
-        self.chain.control('mine', 101)
         self.spectra.run('wallet', 'new', '--chain', 'zcash', '--name', 'Shielded')
         self.serve(self.spectra)
         wallet = self.spectra.run('wallet', 'show', 'Shielded')['wallet']
+        # Before the first sync: a payment to the wallet's transparent
+        # address, then more than the margin of chain above it and START,
+        # the fixture's first block.
+        self.chain.control('fund', 30_000_000, wallet['address'])
+        self.chain.control('mine', 101)
         status = self.sync(self.spectra)
         # Estimated from today's clock, the height is past a chain that
         # stops near START, as one estimated by a clock running ahead is.
         assert wallet['restoreHeight'] > status['chainTipHeight'], (wallet, status)
         assert status['ready'] and status['restoreHeight'] == status['chainTipHeight'] - 100, status
+        # The payment, mined below the account's birthday, is found and
+        # shielded.
+        assert status['shieldable'] == '0.3', status
+        shield = self.spectra.run('wallet', 'shield', 'Shielded')['artifact']
+        assert shield['operation'] == {'kind': 'shield_transparent', 'amount': '0.29985'}, shield['operation']
+        mined = self.send(self.spectra, shield)
+        assert mined['transparent_inputs'] == [{'address': wallet['address'], 'value': 30_000_000}], mined
 
 
 if __name__ == '__main__':

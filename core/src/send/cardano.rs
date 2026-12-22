@@ -914,9 +914,8 @@ impl PreparedCardanoTransaction {
 
 /// The fee and the most ADA a send from `utxos` can deliver: everything but
 /// the fee and, where the outputs hold native assets, the minimum ADA their
-/// change keeps. The fee is priced for a base-address recipient, the longest
-/// a Shelley recipient is, and the longest message a memo holds, so the build
-/// never needs more.
+/// change keeps. The fee is priced for the longest recipient and the longest
+/// message a memo holds, so the build never needs more.
 pub(crate) fn ada_preview(
     utxos: &[CardanoInput],
     params: &CardanoProtocolParams,
@@ -978,19 +977,16 @@ fn payment_key_hash(address: &str) -> Result<[u8; 28], SendError> {
     }
 }
 
-/// A base address on `sender`'s network: the longest a Shelley recipient's
-/// is, so a quote for it never falls short.
+/// The longest recipient on `sender`'s network: a Byron address with the
+/// longest derivation path the ledger takes, longer than any Shelley
+/// address, so a quote for it never falls short.
 fn longest_recipient(sender: &str) -> Result<String, SendError> {
-    let hrp = if sender.starts_with("addr_test") {
-        "addr_test"
+    let chain = if sender.starts_with("addr_test") {
+        crate::registry::Chain::CardanoPreprod
     } else {
-        "addr"
+        crate::registry::Chain::Cardano
     };
-    bech32::encode::<bech32::Bech32>(
-        bech32::Hrp::parse(hrp).expect("valid hrp"),
-        &[[0x01].as_slice(), &[0xff; 56]].concat(),
-    )
-    .map_err(|_| refused("Cardano address encoding"))
+    Ok(crate::derivation::cardano::longest_byron_address(chain)?)
 }
 
 /// The most ADA a send of `asset` carries to its recipient: the minimum for

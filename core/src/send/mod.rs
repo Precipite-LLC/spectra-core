@@ -31,6 +31,7 @@ pub(crate) mod cardano_multisig;
 pub(crate) mod cosmos;
 pub mod decred;
 pub mod evm;
+pub(crate) mod evm_signed;
 pub(crate) mod filecoin;
 pub(crate) mod hedera;
 pub(crate) mod icp_stages;

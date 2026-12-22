@@ -280,6 +280,58 @@ impl WalletService {
         Ok(client.fetch_latest_height().await? >= prepared.timeout_height)
     }
 
+    /// Whether a signed transfer that a status read did not find landed: a
+    /// verified node whose state is at or past the transaction's timeout
+    /// height, and which holds the sender's sequence there at the
+    /// transaction's ([`CosmosClient::fetch_account_at_height`]), proves it
+    /// never landed. The SDK's ante handler refuses a transaction in any
+    /// block above its timeout height, and one it admits moves its signer's
+    /// sequence on, whatever its messages do; one it refuses inside a block
+    /// changes nothing, failed alike. The same node, asked next, finding it
+    /// gives its outcome. Open while the node's state is short of the
+    /// timeout height, and while it holds another sequence.
+    pub(in crate::service) async fn cosmos_unlanded(
+        &self,
+        chain: Chain,
+        stored: &StoredSend,
+    ) -> Result<crate::service::pending_status::UnlandedSend, SpectraBridgeError> {
+        use crate::api::error::ApiError;
+        use crate::api::transaction_status::TransactionStatus;
+        use crate::service::pending_status::UnlandedSend;
+        let PreparedPayload::Cosmos(prepared) = &stored.prepared else {
+            return Ok(UnlandedSend::Open);
+        };
+        let Some(hash) = stored
+            .submission
+            .as_ref()
+            .and_then(|submission| submission.transaction_hash.as_deref())
+        else {
+            return Ok(UnlandedSend::Open);
+        };
+        let endpoints = self
+            .endpoints_for(chain, &[EndpointCapability::Verification])
+            .await?;
+        Ok(crate::api::http::race(&endpoints, |endpoint| async move {
+            let node = CosmosClient::new(Arc::new(vec![endpoint]));
+            let (account, height) = node.fetch_account_at_height(&prepared.sender).await?;
+            if height < prepared.timeout_height {
+                return Err(ApiError::rejected(
+                    "Cosmos node's state has not reached the timeout height",
+                ));
+            }
+            match node.fetch_transaction_status(hash).await? {
+                TransactionStatus::Pending if account.sequence == prepared.sequence => {
+                    Ok(UnlandedSend::Expired)
+                }
+                TransactionStatus::Pending => Err(ApiError::rejected(
+                    "Cosmos account's sequence is not the transaction's",
+                )),
+                status => Ok(UnlandedSend::Landed(status)),
+            }
+        })
+        .await?)
+    }
+
     /// A Cosmos send's quote: the fee a node's simulation prices for the
     /// transfer of all `address` can spend to `destination` with `memo` (the
     /// empty text for none), and what is left to send after it. A

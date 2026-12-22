@@ -44,6 +44,23 @@ struct Ledger {
     submitted: Vec<Vec<u8>>,
     /// The hash the node answers a submission with.
     accepted: Option<String>,
+    /// What a lookup of a transaction by its hash finds, once the first
+    /// `unfound_reads` lookups have found nothing.
+    lookup: Lookup,
+    unfound_reads: u32,
+    /// The timestamp of the ledger version an account is read at.
+    ledger_micros: u64,
+}
+
+/// What the node holds of a transaction asked for by its hash.
+#[derive(Clone, Copy)]
+enum Lookup {
+    /// Uncommitted, in its pool.
+    Pool,
+    /// Nothing (404).
+    Unknown,
+    /// Committed, and whether it ran.
+    Committed(bool),
 }
 
 impl Default for Ledger {
@@ -59,6 +76,9 @@ impl Default for Ledger {
             simulated: Vec::new(),
             submitted: Vec::new(),
             accepted: None,
+            lookup: Lookup::Pool,
+            unfound_reads: 0,
+            ledger_micros: 0,
         }
     }
 }
@@ -145,7 +165,22 @@ async fn node(ledger: Arc<Mutex<Ledger>>) -> MockServer {
                     json!({"hash": ledger.accepted.clone().unwrap()})
                 }
                 path if path.starts_with("/transactions/by_hash/") => {
-                    json!({"hash": ledger.accepted.clone().unwrap(), "type": "pending_transaction"})
+                    let hash = path.trim_start_matches("/transactions/by_hash/");
+                    let lookup = if ledger.unfound_reads > 0 {
+                        ledger.unfound_reads -= 1;
+                        Lookup::Unknown
+                    } else {
+                        ledger.lookup
+                    };
+                    match lookup {
+                        Lookup::Pool => json!({"hash": hash, "type": "pending_transaction"}),
+                        Lookup::Unknown => {
+                            return ResponseTemplate::new(404)
+                                .set_body_json(json!({"error_code": "transaction_not_found"}));
+                        }
+                        Lookup::Committed(success) => json!({"hash": hash,
+                            "type": "user_transaction", "version": "1010", "success": success}),
+                    }
                 }
                 path if path == format!("/accounts/{SENDER}") => {
                     json!({"sequence_number": ledger.sequence.to_string(),
@@ -153,7 +188,12 @@ async fn node(ledger: Arc<Mutex<Ledger>>) -> MockServer {
                 }
                 other => panic!("unexpected request {other}"),
             };
-            ResponseTemplate::new(200).set_body_json(answer)
+            ResponseTemplate::new(200)
+                .insert_header(
+                    "x-aptos-ledger-timestampusec",
+                    ledger.ledger_micros.to_string(),
+                )
+                .set_body_json(answer)
         })
         .mount(&server)
         .await;
@@ -435,4 +475,155 @@ async fn the_quoted_apt_maximum_builds() {
         ("0.02", "0")
     );
     assert!(simulations(&ledger).is_empty());
+}
+
+/// Sign send `id`'s transfer again with an expiration `seconds` before this
+/// device's clock, as if it had been built then, and record it so. Returns
+/// the expiration.
+async fn expired_before(wallet: &Wallet, id: &str, seconds: u64) -> u64 {
+    use crate::send::payload::SignedPayload;
+    let service = &wallet.service;
+    let mut stored = service.load_send_artifact(id.to_string()).await.unwrap();
+    let PreparedPayload::Aptos(prepared) = &stored.prepared else {
+        panic!("not an Aptos transfer");
+    };
+    let expiration = crate::store::now_unix() as u64 - seconds;
+    let amount = crate::amount::input::parse_raw_amount(&stored.request.amount_str, 8).unwrap();
+    let transfer = crate::send::aptos::prepare_token_transfer(
+        SENDER,
+        &stored.view.recipient,
+        u64::try_from(amount).unwrap(),
+        prepared.sequence,
+        prepared.gas_price,
+        prepared.max_gas,
+        expiration,
+        1,
+        APT_TYPE,
+    )
+    .unwrap();
+    let (signed, hash) = transfer
+        .clone()
+        .sign(&crate::send::keys::Ed25519Seed::from_hex(KEY).unwrap())
+        .unwrap();
+    stored.view.signing_payload_hex = hex::encode(&transfer.message);
+    stored.prepared = PreparedPayload::Aptos(transfer);
+    stored.view.review_digest = stored.digest().unwrap();
+    let payload = SignedPayload::Hex(hex::encode(signed));
+    let submission = stored.submission.as_mut().unwrap();
+    submission.payload = payload.clone();
+    submission.transaction_hash = Some(hash.clone());
+    stored.view.signed_payload = Some(payload.to_string());
+    stored.view.transaction_hash = Some(hash.clone());
+    stored.signed_digest = stored.submission_digest().unwrap();
+    stored.view.revision += 1;
+    service.save_send_artifact(&stored, &[]).await.unwrap();
+    let mut history = service.transaction(id.to_string()).await.unwrap().unwrap();
+    history.transaction_hash = Some(hash);
+    service.upsert_history_records(vec![history]).await.unwrap();
+    expiration
+}
+
+/// A transfer no status read finds closes as failed for its expiry once
+/// its expiration is a minute behind this device's clock and a node dates
+/// the ledger it read the sender's account at no earlier, with the sender's
+/// sequence number there still the transfer's. Not before, not while the
+/// sequence number has moved on or the node holds the transfer in its
+/// pool, and not when the node, asked after, finds it committed: then it
+/// takes its outcome.
+#[tokio::test]
+async fn a_transfer_closes_as_expired_only_on_the_whole_proof() {
+    use crate::store::persistence_models::TransactionFailure;
+    use crate::store::wallet_domain::TransactionStatus as Status;
+    for found in [None, Some(true), Some(false)] {
+        let ledger = Arc::new(Mutex::new(Ledger::default()));
+        let (wallet, _server) = imported(&ledger).await;
+        let built = wallet
+            .build(wallet.request(&recipient(), "1"))
+            .await
+            .unwrap();
+        let signed = wallet.sign(&built).await.unwrap();
+        ledger.lock().unwrap().accepted = signed.transaction_hash.clone();
+        wallet.broadcast(&signed).await.unwrap();
+        let service = &wallet.service;
+        let poll = || async {
+            for tracker in service.status_trackers.write().await.values_mut() {
+                tracker.next_check_at_unix = 0.0;
+            }
+            service
+                .poll_pending_transactions(Chain::Aptos)
+                .await
+                .unwrap()
+        };
+        let record = || async {
+            service
+                .transaction(built.id.clone())
+                .await
+                .unwrap()
+                .unwrap()
+        };
+        {
+            let mut ledger = ledger.lock().unwrap();
+            ledger.lookup = Lookup::Unknown;
+            ledger.ledger_micros = u64::MAX;
+        }
+
+        if found.is_none() {
+            // Its expiration has not passed: open, whatever the node says.
+            assert!(poll().await.is_empty());
+            assert_eq!(record().await.status, Status::Pending);
+            // Passed less than a minute ago.
+            expired_before(&wallet, &built.id, 50).await;
+            assert!(poll().await.is_empty());
+        }
+
+        let expiration = expired_before(&wallet, &built.id, 600).await;
+        let whole = |ledger: &mut Ledger| {
+            ledger.lookup = Lookup::Unknown;
+            ledger.sequence = 7;
+            ledger.ledger_micros = expiration * 1_000_000;
+        };
+        if found.is_none() {
+            let gaps: [fn(&mut Ledger); 3] = [
+                |ledger| ledger.ledger_micros -= 1,
+                |ledger| ledger.sequence += 1,
+                |ledger| ledger.lookup = Lookup::Pool,
+            ];
+            for gap in gaps {
+                {
+                    let mut open = ledger.lock().unwrap();
+                    whole(&mut open);
+                    gap(&mut open);
+                }
+                assert!(poll().await.is_empty());
+                assert_eq!(record().await.status, Status::Pending);
+            }
+        }
+
+        {
+            let mut ledger = ledger.lock().unwrap();
+            whole(&mut ledger);
+            if let Some(success) = found {
+                ledger.lookup = Lookup::Committed(success);
+                // The status read finds nothing; the read after the window does.
+                ledger.unfound_reads = 1;
+            }
+        }
+        assert_eq!(poll().await.len(), 1);
+        let closed = record().await;
+        match found {
+            None => {
+                assert_eq!(closed.status, Status::Failed);
+                assert_eq!(closed.failure_reason, Some(TransactionFailure::Expired));
+            }
+            Some(success) => {
+                let status = if success {
+                    Status::Confirmed
+                } else {
+                    Status::Failed
+                };
+                assert_eq!(closed.status, status);
+                assert_ne!(closed.failure_reason, Some(TransactionFailure::Expired));
+            }
+        }
+    }
 }

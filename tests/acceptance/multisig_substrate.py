@@ -9,8 +9,9 @@ from the node, and its signatory's approval carries the call, within the
 weight the node reports, and the node executes it. Each review states the
 next approval's fee, and the first's deposit. The session there is sent
 only once the node's finalized block holds that approval, with polkadot.js's
-events for it (`substrate-multisig.json`) showing the transfer succeeded;
-then a further approval is refused. The rules each step is held to are
+events for it (`substrate-multisig.json`) showing the transfer succeeded,
+which listing the sessions reads with no signer named; then a further
+approval is refused. The rules each step is held to are
 core's tests (service::multisig_substrate, send::substrate_multisig, the
 Substrate API's).
 """
@@ -171,7 +172,7 @@ if __name__ == '__main__':
         assert executed['complete'] and not executed['submittedTxid'] and executed['fee'] == '0', executed
         assert live['executed'] == [(RECIPIENT, AMOUNT)] and not live['pending'], live
         executing = live['blocks'][live['height']][1]
-        sent = b.sign(executed, 'S1')
+        [sent] = b.run('multisig', 'list', 'Vault')['sessions']
         assert sent['submittedTxid'] == '0x' + hashlib.blake2b(bytes.fromhex(executing[2:]), digest_size=32).hexdigest(), sent
         refusal = b.fail('multisig', 'sign', at_b['id'], '--review-digest', at_b['reviewDigest'], '--signer', 'S1')
         assert 'already submitted' in refusal['error'], refusal

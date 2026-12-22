@@ -20,13 +20,14 @@ fn test_key() -> ([u8; 64], [u8; 32]) {
     (key, public)
 }
 
-/// A mainnet address's bech32 from its bytes.
+/// A mainnet address's text from its bytes: bech32 for Shelley, base58 for
+/// Byron.
 fn address(bytes_hex: &str) -> String {
-    bech32::encode::<bech32::Bech32>(
-        bech32::Hrp::parse("addr").unwrap(),
-        &hex::decode(bytes_hex).unwrap(),
-    )
-    .unwrap()
+    let bytes = hex::decode(bytes_hex).unwrap();
+    if bytes[0] >> 4 == 8 {
+        return bs58::encode(bytes).into_string();
+    }
+    bech32::encode::<bech32::Bech32>(bech32::Hrp::parse("addr").unwrap(), &bytes).unwrap()
 }
 
 fn assets(rows: &serde_json::Value) -> Vec<CardanoAssetAmount> {
@@ -170,6 +171,60 @@ fn native_asset_transactions_match_csl() {
             );
         }
         transaction.conserves().unwrap();
+    }
+}
+
+/// A Byron address CSL writes is a recipient, in the base58 CSL writes; the
+/// longest a recipient can be is as long as one carrying the longest
+/// derivation path the ledger takes, and a quote priced for it covers a send
+/// to any recipient.
+#[test]
+fn byron_recipients_are_paid_and_quoted_at_their_longest() {
+    use crate::registry::Chain;
+    let fixture: serde_json::Value =
+        serde_json::from_str(include_str!("../../../tests/fixtures/cardano-assets.json")).unwrap();
+    for byron in fixture["byron"].as_array().unwrap() {
+        let text = byron["text"].as_str().unwrap();
+        assert_eq!(address(byron["bytes"].as_str().unwrap()), text);
+        assert!(crate::send::flow::is_valid_send_address(
+            Chain::Cardano,
+            text.into()
+        ));
+        assert!(!crate::send::flow::is_valid_send_address(
+            Chain::CardanoPreprod,
+            text.into()
+        ));
+    }
+    let longest = hex::decode(fixture["byron"][1]["bytes"].as_str().unwrap()).unwrap();
+    for (chain, magic_bytes) in [(Chain::Cardano, 0), (Chain::CardanoPreprod, 3)] {
+        let text = crate::derivation::cardano::longest_byron_address(chain).unwrap();
+        assert!(crate::send::flow::is_valid_send_address(
+            chain,
+            text.clone()
+        ));
+        assert_eq!(
+            bs58::decode(&text).into_vec().unwrap().len(),
+            longest.len() + magic_bytes
+        );
+    }
+    let utxos = [utxo(1, 3_000_000, &[]), utxo(2, 2_500_000, &[])];
+    let (_, max) = ada_preview(&utxos, &params(), SENDER).unwrap();
+    for to in [
+        address(fixture["byron"][1]["bytes"].as_str().unwrap()),
+        recipient(),
+    ] {
+        let transaction = PreparedCardanoTransaction::plan(
+            &utxos,
+            &params(),
+            SENDER,
+            &to,
+            &CardanoTransfer::Ada(max),
+            100,
+            None,
+            &longest_message(),
+        )
+        .unwrap();
+        assert_eq!(transaction.outputs.len(), 1, "{to}");
     }
 }
 

@@ -919,25 +919,31 @@ impl WalletService {
             .await??;
         }
 
-        // Transparent outputs the account can shield, at its own addresses.
-        // Its ephemeral addresses are asked about apart, below.
-        let (addresses, utxos_from) = {
+        // Transparent outputs the account can shield, at its own addresses,
+        // whatever height they were mined at: one below the account's
+        // birthday too, as an output paid between a wallet's creation and a
+        // first sync that clamped the birthday below the tip is. lightwalletd
+        // filters the node's whole list of the addresses' unspent outputs by
+        // the start height, so asking from genesis costs nothing more. The
+        // account's ephemeral addresses are asked about apart, below.
+        let addresses = {
             let path = path.clone();
             tokio::task::spawn_blocking(move || {
                 let db = open_zcash_db(&path, network)?;
                 let account = crate::send::zcash_shielded::account_id(&db)?;
-                let addresses = db
-                    .get_transparent_receivers(account, true, false)
-                    .map_err(internal)?
-                    .into_keys()
-                    .map(|address| zcash_keys::encoding::AddressCodec::encode(&address, &network))
-                    .collect::<Vec<String>>();
-                let from = u32::from(db.utxo_query_height(account).map_err(internal)?);
-                Ok::<_, SpectraBridgeError>((addresses, from))
+                Ok::<_, SpectraBridgeError>(
+                    db.get_transparent_receivers(account, true, false)
+                        .map_err(internal)?
+                        .into_keys()
+                        .map(|address| {
+                            zcash_keys::encoding::AddressCodec::encode(&address, &network)
+                        })
+                        .collect::<Vec<String>>(),
+                )
             })
             .await??
         };
-        let utxos = session.utxos(addresses, utxos_from).await?;
+        let utxos = session.utxos(addresses, 0).await?;
         {
             let path = path.clone();
             tokio::task::spawn_blocking(move || {

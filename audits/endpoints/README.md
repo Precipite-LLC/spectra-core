@@ -8,7 +8,8 @@ Each endpoint's network was last asked through core on the date its row gives
 beside it: 2026-11-26 for the full check, later for endpoints added since.
 The lightwalletd servers' transaction lookups were checked on 2026-12-12.
 TON Center's get-methods and Koios's and BlockCypher's paging were checked on
-2026-12-20.
+2026-12-20, and each EVM endpoint's answers for a submitted transaction on
+2026-12-21.
 
 | File | What it holds |
 |---|---|
@@ -16,7 +17,7 @@ TON Center's get-methods and Koios's and BlockCypher's paging were checked on
 | [identity.json](identity.json) | Per endpoint, the network it answered as, through core (2026-11-26). |
 | [baseline-probe.json](baseline-probe.json) | The health probe as it was before the 2026-11-26 corrections. |
 | [candidates.json](candidates.json) | Providers asked for networks with no built-in indexer, and their answers (2026-12-11); none is in the catalog. |
-| [services.json](services.json) | Checks of particular services: Cosmos clients, EVM fee history, Litecoin MWEB, Cardano assets, issued assets, NFTs, Zcash shielded, Zcash transaction lookups, Monero, NearBlocks, toncenter. |
+| [services.json](services.json) | Checks of particular services: Cosmos clients, EVM fee history, EVM submitted transactions, Litecoin MWEB, Cardano assets, issued assets, NFTs, Zcash shielded, Zcash transaction lookups, Monero, NearBlocks, toncenter. |
 | [probe/](probe/) | The capability probe, which reads each network's facts from `core/src/registry/`. Run it again from the repository root with `python3 -B audits/endpoints/probe --out audits/endpoints/capabilities.json`. |
 | [notes.md](notes.md) | What each check found. |
 

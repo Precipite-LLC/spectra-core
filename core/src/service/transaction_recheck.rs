@@ -60,7 +60,9 @@ impl WalletService {
 
 impl WalletService {
     /// The poll's own reading and write, for one transaction the poll may
-    /// have stopped watching: a pending answer resumes polling.
+    /// have stopped watching: a pending answer resumes polling. A Bitcoin
+    /// send that a replacement conflicts with is read with the rest of its
+    /// conflict, which only one of them can win.
     async fn recheck_stored_status(
         &self,
         transaction_id: String,
@@ -74,6 +76,9 @@ impl WalletService {
                 reason: "Transaction not found.".into(),
             })?;
         let chain = recheck_chain(&expected)?;
+        if let Some(change) = self.recheck_replacement(&expected).await? {
+            return Ok(change);
+        }
         let hash = expected.transaction_hash.clone().unwrap_or_default();
         let status = self.fetch_utxo_tx_status(chain, hash).await?;
         let resolution = super::pending_status::utxo_resolution(&expected, status)?;

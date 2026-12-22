@@ -434,6 +434,7 @@ impl WalletService {
                 .apply_polled_pending_statuses(chain, resolutions, Some(records))
                 .await?;
             changes.extend(this.close_unlanded(chain, unlanded).await?);
+            changes.extend(this.settle_replacements(chain, Some(&due)).await?);
             Ok(changes)
         })
         .await
@@ -443,8 +444,11 @@ impl WalletService {
     /// send carries one whose passing can be proved: an Algorand payment's
     /// last valid round, a Hedera transfer's valid start and duration, an
     /// XRP Ledger transaction's last ledger, a Stellar transaction's time
-    /// bounds, a Substrate transaction's era. Open for every other send, and
-    /// for a record whose artifact is gone or names another transaction.
+    /// bounds, a Substrate transaction's era, an Aptos transaction's
+    /// expiration, a Cosmos transaction's timeout height, a Tezos batch's
+    /// branch, a NEAR transaction's reference block. Open for every other
+    /// send, and for a record whose artifact is gone or names another
+    /// transaction.
     async fn unlanded_send(
         &self,
         chain: Chain,
@@ -458,6 +462,10 @@ impl WalletService {
                 | EndpointApi::XrplJsonRpc
                 | EndpointApi::Horizon
                 | EndpointApi::SubstrateJsonRpc
+                | EndpointApi::AptosRest
+                | EndpointApi::CosmosRest
+                | EndpointApi::Tzkt
+                | EndpointApi::NearJsonRpc
         ) {
             return Ok(UnlandedSend::Open);
         }
@@ -490,6 +498,20 @@ impl WalletService {
             }
             crate::send::stages::PreparedPayload::Substrate(_) => {
                 self.substrate_unlanded(chain, &stored).await
+            }
+            crate::send::stages::PreparedPayload::Aptos(_) => {
+                self.aptos_unlanded(chain, &stored).await
+            }
+            crate::send::stages::PreparedPayload::Cosmos(_) => {
+                self.cosmos_unlanded(chain, &stored).await
+            }
+            crate::send::stages::PreparedPayload::Tezos(_) => {
+                self.tezos_unlanded(chain, &stored).await
+            }
+            crate::send::stages::PreparedPayload::Near { .. }
+            | crate::send::stages::PreparedPayload::NearFunctionCall(_)
+            | crate::send::stages::PreparedPayload::NearDeleteKey(_) => {
+                self.near_unlanded(chain, &stored).await
             }
             _ => Ok(UnlandedSend::Open),
         }

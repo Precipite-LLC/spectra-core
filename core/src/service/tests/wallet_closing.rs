@@ -15,7 +15,7 @@ fn xrp_state() -> XrpDeletionState {
             sequence: 1_000,
             owner_count: 2,
             minted_nft_sequence: None,
-            blockers: 0,
+            blockers: Default::default(),
         }),
         destination_flags: Some(0),
         ledger_index: 1_256,
@@ -43,9 +43,15 @@ fn xrp_refuses_what_the_network_would() {
     missing.source = None;
     assert!(refusal(xrp_deletion(&missing, DESTINATION, false)).contains("nothing to close"));
 
+    // Every kind present is named, each once, in the ledger's own words.
     let mut blocked = xrp_state();
-    blocked.source.as_mut().unwrap().blockers = 1;
-    assert!(refusal(xrp_deletion(&blocked, DESTINATION, false)).contains("trust lines"));
+    blocked.source.as_mut().unwrap().blockers =
+        ["RippleState", "MPToken", "Vault"].map(String::from).into();
+    assert_eq!(
+        refusal(xrp_deletion(&blocked, DESTINATION, false)),
+        "The account still owns ledger objects the network does not delete with it: \
+         MPToken, RippleState, Vault. Remove them first."
+    );
 
     let mut too_many = xrp_state();
     too_many.source.as_mut().unwrap().owner_count = 1_001;
@@ -221,7 +227,7 @@ async fn a_blocker_that_appears_after_the_review_is_refused_at_signing() {
         .await
         .unwrap_err()
         .to_string();
-    assert!(refusal.contains("escrows"), "{refusal}");
+    assert!(refusal.contains(": Escrow."), "{refusal}");
     let stored = service.inspect_send(built.id.clone()).await.unwrap();
     assert_eq!(stored.stage, crate::send::stages::SendStage::Prepared);
     blockers.lock().unwrap().clear();

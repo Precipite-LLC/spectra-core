@@ -457,6 +457,82 @@ impl WalletService {
             .transaction_block_is_valid(block_hash)
             .await?)
     }
+
+    /// Whether a signed transaction that a status read did not find landed:
+    /// a verified node's newest final block more than the validity period
+    /// above the transaction's reference block, whose state holds the
+    /// signing key's nonce below the transaction's
+    /// ([`NearClient::fetch_final_access_key_nonce`]), proves it never
+    /// landed. nearcore puts a transaction in a chunk only while the
+    /// chunk's previous block is at most `transaction_validity_period`
+    /// above its reference block, and converting it moves the key's nonce
+    /// to its own, whatever its receipts do. The same node, asked next,
+    /// holding no such transaction closes it, and holding it final gives
+    /// its outcome. Open while the final block is within the period, while
+    /// the key's nonce has reached the transaction's, while the node no
+    /// longer holds the reference block, and while it holds the
+    /// transaction short of final.
+    pub(in crate::service) async fn near_unlanded(
+        &self,
+        chain: Chain,
+        stored: &StoredSend,
+    ) -> Result<crate::service::pending_status::UnlandedSend, SpectraBridgeError> {
+        use crate::api::error::ApiError;
+        use crate::api::transaction_status::TransactionStatus;
+        use crate::service::pending_status::UnlandedSend;
+        let (signer, public_key, nonce, reference) = match &stored.prepared {
+            PreparedPayload::Near {
+                public_key,
+                nonce,
+                block_hash,
+                ..
+            } => (stored.view.sender.as_str(), public_key, *nonce, block_hash),
+            PreparedPayload::NearFunctionCall(p) => {
+                (p.signer.as_str(), &p.public_key, p.nonce, &p.block_hash)
+            }
+            PreparedPayload::NearDeleteKey(p) => {
+                (p.signer.as_str(), &p.public_key, p.nonce, &p.block_hash)
+            }
+            _ => return Ok(UnlandedSend::Open),
+        };
+        let Some(hash) = stored
+            .submission
+            .as_ref()
+            .and_then(|submission| submission.transaction_hash.as_deref())
+        else {
+            return Ok(UnlandedSend::Open);
+        };
+        let key = bs58::encode(public_key).into_string();
+        let endpoints = self
+            .endpoints_for(chain, &[EndpointCapability::Verification])
+            .await?;
+        Ok(crate::api::http::race(&endpoints, |endpoint| {
+            let key = &key;
+            async move {
+                let node = NearClient::new(Arc::new(vec![endpoint]));
+                let (key_nonce, height, block) =
+                    node.fetch_final_access_key_nonce(signer, key).await?;
+                let base = node.fetch_block_height(reference).await?;
+                let period = node.fetch_validity_period(&block).await?;
+                if height <= base.saturating_add(period) {
+                    return Err(ApiError::rejected(
+                        "NEAR node's final block is within the transaction's validity period",
+                    ));
+                }
+                match node.find_transaction(hash, signer).await? {
+                    None if key_nonce < nonce => Ok(UnlandedSend::Expired),
+                    None => Err(ApiError::rejected(
+                        "NEAR access key's nonce reached the transaction's",
+                    )),
+                    Some(TransactionStatus::Pending) => Err(ApiError::rejected(
+                        "NEAR node holds the transaction short of final",
+                    )),
+                    Some(status) => Ok(UnlandedSend::Landed(status)),
+                }
+            }
+        })
+        .await?)
+    }
 }
 
 /// The block a NEAR transaction references, which expires it.

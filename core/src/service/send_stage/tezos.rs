@@ -158,6 +158,18 @@ impl TezosPlan {
     }
 }
 
+/// The last level a block can include `prepared` at: one above its
+/// `expires_at_level`. Octez applies a block only when each of its
+/// operations' branches is among its predecessor's live blocks: the
+/// predecessor and the `max_operations_ttl` blocks before it
+/// (`Store.Chain.compute_live_blocks`, `Block_validation.check_liveness`).
+fn last_including_level(prepared: &PreparedTezosTransfer) -> Result<u64, SpectraBridgeError> {
+    prepared
+        .expires_at_level
+        .checked_add(1)
+        .ok_or_else(|| SpectraBridgeError::failure("Tezos level overflows"))
+}
+
 /// The transfer `plan` describes.
 fn prepared_from(
     chain: Chain,
@@ -357,6 +369,80 @@ impl WalletService {
             .tezos_client(chain, &[EndpointCapability::Verification])
             .await?;
         Ok(client.fetch_head_level().await? >= prepared.expires_at_level)
+    }
+
+    /// Whether a signed transfer that a status read did not find landed: a
+    /// verified node's final block (as deep below its head as a branch is
+    /// taken) at or past the last level that can include the batch
+    /// ([`last_including_level`]), whose state holds the source's counter
+    /// below the batch's first, proves it never landed: a batch that pays
+    /// its fees moves the counter to its last operation's, applied or
+    /// failed, and the counter read is pinned to that block by its hash.
+    /// The indexer that reads status, asked next, finding it gives its
+    /// outcome. Open while the final block is short of that level, while
+    /// the counter has reached the batch's, and while no indexer answers.
+    pub(in crate::service) async fn tezos_unlanded(
+        &self,
+        chain: Chain,
+        stored: &StoredSend,
+    ) -> Result<crate::service::pending_status::UnlandedSend, SpectraBridgeError> {
+        use crate::api::error::ApiError;
+        use crate::api::transaction_status::TransactionStatus;
+        use crate::service::pending_status::UnlandedSend;
+        let PreparedPayload::Tezos(prepared) = &stored.prepared else {
+            return Ok(UnlandedSend::Open);
+        };
+        let Some(hash) = stored
+            .submission
+            .as_ref()
+            .and_then(|submission| submission.transaction_hash.as_deref())
+        else {
+            return Ok(UnlandedSend::Open);
+        };
+        let last = last_including_level(prepared)?;
+        let depth = chain.tezos_network()?.branch_depth;
+        let first = prepared
+            .reveal
+            .map_or(prepared.transaction.counter, |reveal| reveal.counter);
+        let nodes = self
+            .endpoints_for(chain, &[EndpointCapability::Verification])
+            .await?;
+        crate::api::http::race(&nodes, |endpoint| async move {
+            let node = TezosClient::new(Arc::new(vec![endpoint]));
+            let settled = node.fetch_block(depth).await?;
+            if settled.level < last {
+                return Err(ApiError::rejected(
+                    "Tezos node has not finalized the operation's last level",
+                ));
+            }
+            if node
+                .fetch_counter_at(&settled.hash, &prepared.source)
+                .await?
+                >= first
+            {
+                return Err(ApiError::rejected(
+                    "Tezos source's counter reached the operation's",
+                ));
+            }
+            Ok(())
+        })
+        .await?;
+        let indexers = self
+            .api_endpoints(
+                chain,
+                crate::api::endpoint::EndpointApi::Tzkt,
+                &[EndpointCapability::Verification],
+            )
+            .await?;
+        Ok(
+            match crate::api::tzkt::TzktClient::new(Arc::new(indexers))
+                .fetch_transaction_status(hash)
+                .await?
+            {
+                TransactionStatus::Pending => UnlandedSend::Expired,
+                status => UnlandedSend::Landed(status),
+            },
+        )
     }
 
     /// A Tezos send's quote: what the transfer of the most `address` can

@@ -77,19 +77,32 @@ pub struct AptosClient {
 }
 
 impl AptosClient {
+    /// Whether transaction `hash` is committed, and whether it ran. One the
+    /// node does not hold, or holds uncommitted, is still pending.
     pub(crate) async fn fetch_transaction_status(
         &self,
         hash: &str,
     ) -> Result<crate::api::transaction_status::TransactionStatus, ApiError> {
+        Ok(self
+            .find_transaction(hash)
+            .await?
+            .unwrap_or(crate::api::transaction_status::TransactionStatus::Pending))
+    }
+
+    /// What a node holds of transaction `hash`: `None` when it holds no
+    /// such transaction (404); pending while it holds it uncommitted in its
+    /// pool; its outcome once committed.
+    pub(crate) async fn find_transaction(
+        &self,
+        hash: &str,
+    ) -> Result<Option<crate::api::transaction_status::TransactionStatus>, ApiError> {
         crate::api::transaction_status::validate_hex_hash(hash)?;
         let response: Value = match self.get(&format!("/transactions/by_hash/{hash}")).await {
             Ok(response) => response,
-            Err(ApiError::Status { status: 404, .. }) => {
-                return Ok(crate::api::transaction_status::TransactionStatus::Pending);
-            }
+            Err(ApiError::Status { status: 404, .. }) => return Ok(None),
             Err(error) => return Err(error),
         };
-        aptos_transaction_status(&response, hash)
+        aptos_transaction_status(&response, hash).map(Some)
     }
 
     pub fn new(endpoints: std::sync::Arc<Vec<String>>) -> Self {
@@ -262,6 +275,39 @@ impl AptosClient {
             .or_decode("account: missing authentication_key")?
             .to_ascii_lowercase();
         Ok(Some((sequence, key)))
+    }
+
+    /// An account's next sequence number and the timestamp, in
+    /// microseconds, of the ledger version it was read at, from one answer:
+    /// a node reads the account at its latest ledger version and names that
+    /// version's timestamp in the `X-Aptos-Ledger-TimestampUsec` header of
+    /// the same answer. An account the node does not hold, and an answer
+    /// without the header, are errors.
+    pub(crate) async fn fetch_account_sequence_at_ledger(
+        &self,
+        address: &str,
+    ) -> Result<(u64, u64), ApiError> {
+        race(&self.endpoints, |base| async move {
+            let (resp, headers): (Value, _) = self
+                .client
+                .get_json_with_response_headers(
+                    &format!("{}/accounts/{address}", base.trim_end_matches('/')),
+                    RetryProfile::ChainRead,
+                )
+                .await?;
+            let sequence: u64 = resp
+                .get("sequence_number")
+                .and_then(|v| v.as_str())
+                .and_then(|s| s.parse().ok())
+                .or_decode("account: missing sequence_number")?;
+            let timestamp: u64 = headers
+                .get("x-aptos-ledger-timestampusec")
+                .and_then(|value| value.to_str().ok())
+                .and_then(|value| value.parse().ok())
+                .or_decode("account: missing ledger timestamp")?;
+            Ok((sequence, timestamp))
+        })
+        .await
     }
 
     /// Refuses a node whose ledger belongs to another network.

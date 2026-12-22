@@ -2493,6 +2493,1499 @@
    }
   ]
  },
+ "evm_raw_transactions": {
+  "checked": "2026-12-21",
+  "check": "every built-in EVM endpoint asked eth_getRawTransactionByHash and eth_getTransactionByHash for up to four transactions of a recent block (up to 300 blocks back for a quiet network); the raw answer hashed with keccak256, and the fields rebuilt by send::evm_signed::rebuild, hashed and recovered to the account they name",
+  "note": "Read-only and without credentials, with transactions other accounts sent. Where every endpoint of a network fails to give bytes that hash to the transaction, a replacement rebuilds them from the fields; proved means the rebuilt bytes hash to the transaction and recover to the account the fields name. Not proved: blob transactions (0x3), Arbitrum's internal type (0x6a), Celo's fee-currency type (0x7b), OP Stack deposits (0x7e), zkSync's EIP-712 type (0x71), a Kaia transaction of its own type that the node labels legacy, and system transactions on Somnia and Stable that carry no signature. Metis serves its bytes wrapped with L1 metadata, so they do not hash, and its fields name no type; they rebuild as legacy.",
+  "endpoints": [
+   {
+    "id": "0g-galileo.rpc.drpc",
+    "chain_id": "0g-galileo",
+    "error": "no transaction in the recent blocks read"
+   },
+   {
+    "id": "0g-galileo.rpc.official",
+    "chain_id": "0g-galileo",
+    "error": "no transaction in the recent blocks read"
+   },
+   {
+    "id": "0g-galileo.rpc.thirdweb",
+    "chain_id": "0g-galileo",
+    "error": "no transaction in the recent blocks read"
+   },
+   {
+    "id": "0g.rpc.official",
+    "chain_id": "0g",
+    "transactions": 2,
+    "raw_served": 0,
+    "raw_hashes": 0,
+    "raw_error": "method not available",
+    "rebuilt_from_fields": {
+     "0x2": {
+      "proved": 2,
+      "not_proved": 0
+     }
+    }
+   },
+   {
+    "id": "0g.rpc.publicnode",
+    "chain_id": "0g",
+    "transactions": 2,
+    "raw_served": 2,
+    "raw_hashes": 2,
+    "rebuilt_from_fields": {
+     "0x2": {
+      "proved": 2,
+      "not_proved": 0
+     }
+    }
+   },
+   {
+    "id": "arbitrum.rpc.1rpc",
+    "chain_id": "arbitrum",
+    "transactions": 2,
+    "raw_served": 1,
+    "raw_hashes": 1,
+    "raw_error": "remote error",
+    "rebuilt_from_fields": {
+     "0x2": {
+      "proved": 1,
+      "not_proved": 0
+     },
+     "0x6a": {
+      "proved": 0,
+      "not_proved": 1
+     }
+    }
+   },
+   {
+    "id": "arbitrum.rpc.arb1",
+    "chain_id": "arbitrum",
+    "transactions": 2,
+    "raw_served": 0,
+    "raw_hashes": 0,
+    "raw_error": "method not available",
+    "rebuilt_from_fields": {
+     "0x2": {
+      "proved": 1,
+      "not_proved": 0
+     },
+     "0x6a": {
+      "proved": 0,
+      "not_proved": 1
+     }
+    }
+   },
+   {
+    "id": "arbitrum.rpc.publicnode",
+    "chain_id": "arbitrum",
+    "transactions": 4,
+    "raw_served": 4,
+    "raw_hashes": 4,
+    "rebuilt_from_fields": {
+     "0x2": {
+      "proved": 4,
+      "not_proved": 0
+     }
+    }
+   },
+   {
+    "id": "arbitrum.sepolia.rpc.publicnode",
+    "chain_id": "arbitrum-sepolia",
+    "transactions": 4,
+    "raw_served": 4,
+    "raw_hashes": 4,
+    "rebuilt_from_fields": {
+     "0x2": {
+      "proved": 4,
+      "not_proved": 0
+     }
+    }
+   },
+   {
+    "id": "arc.rpc.drpc",
+    "chain_id": "arc",
+    "transactions": 1,
+    "raw_served": 0,
+    "raw_hashes": 0,
+    "raw_error": "method not on the free plan",
+    "rebuilt_from_fields": {
+     "0x0": {
+      "proved": 1,
+      "not_proved": 0
+     }
+    }
+   },
+   {
+    "id": "arc.rpc.official",
+    "chain_id": "arc",
+    "transactions": 1,
+    "raw_served": 0,
+    "raw_hashes": 0,
+    "raw_error": "method not supported",
+    "rebuilt_from_fields": {
+     "0x0": {
+      "proved": 1,
+      "not_proved": 0
+     }
+    }
+   },
+   {
+    "id": "avalanche.fuji.rpc.publicnode",
+    "chain_id": "avalanche-fuji",
+    "transactions": 1,
+    "raw_served": 1,
+    "raw_hashes": 1,
+    "rebuilt_from_fields": {
+     "0x2": {
+      "proved": 1,
+      "not_proved": 0
+     }
+    }
+   },
+   {
+    "id": "avalanche.rpc.1rpc",
+    "chain_id": "avalanche",
+    "transactions": 2,
+    "raw_served": 1,
+    "raw_hashes": 1,
+    "raw_error": "method not found",
+    "rebuilt_from_fields": {
+     "0x2": {
+      "proved": 2,
+      "not_proved": 0
+     }
+    }
+   },
+   {
+    "id": "avalanche.rpc.primary",
+    "chain_id": "avalanche",
+    "transactions": 3,
+    "raw_served": 3,
+    "raw_hashes": 3,
+    "rebuilt_from_fields": {
+     "0x2": {
+      "proved": 3,
+      "not_proved": 0
+     }
+    }
+   },
+   {
+    "id": "avalanche.rpc.publicnode",
+    "chain_id": "avalanche",
+    "transactions": 4,
+    "raw_served": 4,
+    "raw_hashes": 4,
+    "rebuilt_from_fields": {
+     "0x2": {
+      "proved": 4,
+      "not_proved": 0
+     }
+    }
+   },
+   {
+    "id": "base.rpc.1rpc",
+    "chain_id": "base",
+    "transactions": 4,
+    "raw_served": 4,
+    "raw_hashes": 4,
+    "rebuilt_from_fields": {
+     "0x2": {
+      "proved": 4,
+      "not_proved": 0
+     }
+    }
+   },
+   {
+    "id": "base.rpc.mainnet",
+    "chain_id": "base",
+    "transactions": 4,
+    "raw_served": 0,
+    "raw_hashes": 0,
+    "raw_error": "refused by a request filter",
+    "rebuilt_from_fields": {
+     "0x2": {
+      "proved": 4,
+      "not_proved": 0
+     }
+    }
+   },
+   {
+    "id": "base.rpc.publicnode",
+    "chain_id": "base",
+    "transactions": 4,
+    "raw_served": 4,
+    "raw_hashes": 4,
+    "rebuilt_from_fields": {
+     "0x2": {
+      "proved": 4,
+      "not_proved": 0
+     }
+    }
+   },
+   {
+    "id": "base.sepolia.rpc.publicnode",
+    "chain_id": "base-sepolia",
+    "transactions": 4,
+    "raw_served": 4,
+    "raw_hashes": 4,
+    "rebuilt_from_fields": {
+     "0x2": {
+      "proved": 4,
+      "not_proved": 0
+     }
+    }
+   },
+   {
+    "id": "berachain.mainnet.evm",
+    "chain_id": "berachain",
+    "transactions": 4,
+    "raw_served": 4,
+    "raw_hashes": 4,
+    "rebuilt_from_fields": {
+     "0x2": {
+      "proved": 4,
+      "not_proved": 0
+     }
+    }
+   },
+   {
+    "id": "berachain.rpc.publicnode",
+    "chain_id": "berachain",
+    "transactions": 4,
+    "raw_served": 4,
+    "raw_hashes": 4,
+    "rebuilt_from_fields": {
+     "0x2": {
+      "proved": 4,
+      "not_proved": 0
+     }
+    }
+   },
+   {
+    "id": "bnb.rpc.1rpc",
+    "chain_id": "bnb",
+    "transactions": 4,
+    "raw_served": 4,
+    "raw_hashes": 4,
+    "rebuilt_from_fields": {
+     "0x0": {
+      "proved": 3,
+      "not_proved": 0
+     },
+     "0x2": {
+      "proved": 1,
+      "not_proved": 0
+     }
+    }
+   },
+   {
+    "id": "bnb.rpc.binance",
+    "chain_id": "bnb",
+    "transactions": 4,
+    "raw_served": 4,
+    "raw_hashes": 4,
+    "rebuilt_from_fields": {
+     "0x0": {
+      "proved": 4,
+      "not_proved": 0
+     }
+    }
+   },
+   {
+    "id": "bnb.rpc.defibit",
+    "chain_id": "bnb",
+    "transactions": 4,
+    "raw_served": 4,
+    "raw_hashes": 4,
+    "rebuilt_from_fields": {
+     "0x0": {
+      "proved": 4,
+      "not_proved": 0
+     }
+    }
+   },
+   {
+    "id": "bnb.rpc.ninicoin",
+    "chain_id": "bnb",
+    "transactions": 4,
+    "raw_served": 4,
+    "raw_hashes": 4,
+    "rebuilt_from_fields": {
+     "0x0": {
+      "proved": 3,
+      "not_proved": 0
+     },
+     "0x2": {
+      "proved": 1,
+      "not_proved": 0
+     }
+    }
+   },
+   {
+    "id": "bnb.rpc.primary",
+    "chain_id": "bnb",
+    "transactions": 4,
+    "raw_served": 4,
+    "raw_hashes": 4,
+    "rebuilt_from_fields": {
+     "0x0": {
+      "proved": 4,
+      "not_proved": 0
+     }
+    }
+   },
+   {
+    "id": "bnb.rpc.publicnode",
+    "chain_id": "bnb",
+    "transactions": 4,
+    "raw_served": 4,
+    "raw_hashes": 4,
+    "rebuilt_from_fields": {
+     "0x0": {
+      "proved": 4,
+      "not_proved": 0
+     }
+    }
+   },
+   {
+    "id": "bnb.testnet.rpc.publicnode",
+    "chain_id": "bnb-testnet",
+    "transactions": 3,
+    "raw_served": 3,
+    "raw_hashes": 3,
+    "rebuilt_from_fields": {
+     "0x0": {
+      "proved": 2,
+      "not_proved": 0
+     },
+     "0x2": {
+      "proved": 1,
+      "not_proved": 0
+     }
+    }
+   },
+   {
+    "id": "celo.mainnet.evm",
+    "chain_id": "celo",
+    "transactions": 4,
+    "raw_served": 0,
+    "raw_hashes": 0,
+    "raw_error": "method not whitelisted",
+    "rebuilt_from_fields": {
+     "0x2": {
+      "proved": 1,
+      "not_proved": 0
+     },
+     "0x7b": {
+      "proved": 0,
+      "not_proved": 3
+     }
+    }
+   },
+   {
+    "id": "celo.rpc.1rpc",
+    "chain_id": "celo",
+    "transactions": 4,
+    "raw_served": 3,
+    "raw_hashes": 3,
+    "raw_error": "method not whitelisted",
+    "rebuilt_from_fields": {
+     "0x2": {
+      "proved": 1,
+      "not_proved": 0
+     },
+     "0x7b": {
+      "proved": 0,
+      "not_proved": 3
+     }
+    }
+   },
+   {
+    "id": "celo.rpc.publicnode",
+    "chain_id": "celo",
+    "transactions": 4,
+    "raw_served": 4,
+    "raw_hashes": 4,
+    "rebuilt_from_fields": {
+     "0x2": {
+      "proved": 3,
+      "not_proved": 0
+     },
+     "0x7b": {
+      "proved": 0,
+      "not_proved": 1
+     }
+    }
+   },
+   {
+    "id": "celo.sepolia.rpc.primary",
+    "chain_id": "celo-sepolia",
+    "transactions": 1,
+    "raw_served": 0,
+    "raw_hashes": 0,
+    "raw_error": "method not whitelisted",
+    "rebuilt_from_fields": {
+     "0x7e": {
+      "proved": 0,
+      "not_proved": 1
+     }
+    }
+   },
+   {
+    "id": "chiliz.rpc.official",
+    "chain_id": "chiliz",
+    "transactions": 1,
+    "raw_served": 1,
+    "raw_hashes": 1,
+    "rebuilt_from_fields": {
+     "0x0": {
+      "proved": 1,
+      "not_proved": 0
+     }
+    }
+   },
+   {
+    "id": "chiliz.rpc.publicnode",
+    "chain_id": "chiliz",
+    "transactions": 1,
+    "raw_served": 1,
+    "raw_hashes": 1,
+    "rebuilt_from_fields": {
+     "0x0": {
+      "proved": 1,
+      "not_proved": 0
+     }
+    }
+   },
+   {
+    "id": "cronos.mainnet.evm",
+    "chain_id": "cronos",
+    "transactions": 1,
+    "raw_served": 0,
+    "raw_hashes": 0,
+    "raw_error": "method not available",
+    "rebuilt_from_fields": {
+     "0x2": {
+      "proved": 1,
+      "not_proved": 0
+     }
+    }
+   },
+   {
+    "id": "cronos.rpc.1rpc",
+    "chain_id": "cronos",
+    "transactions": 1,
+    "raw_served": 0,
+    "raw_hashes": 0,
+    "raw_error": "method not available",
+    "rebuilt_from_fields": {
+     "0x2": {
+      "proved": 1,
+      "not_proved": 0
+     }
+    }
+   },
+   {
+    "id": "cronos.rpc.publicnode",
+    "chain_id": "cronos",
+    "transactions": 1,
+    "raw_served": 0,
+    "raw_hashes": 0,
+    "raw_error": "method not available",
+    "rebuilt_from_fields": {
+     "0x2": {
+      "proved": 1,
+      "not_proved": 0
+     }
+    }
+   },
+   {
+    "id": "cronos.testnet.rpc.primary",
+    "chain_id": "cronos-testnet",
+    "transactions": 1,
+    "raw_served": 0,
+    "raw_hashes": 0,
+    "raw_error": "method not available",
+    "rebuilt_from_fields": {
+     "0x0": {
+      "proved": 1,
+      "not_proved": 0
+     }
+    }
+   },
+   {
+    "id": "ethereum.hoodi.rpc.1rpc",
+    "chain_id": "ethereum-hoodi",
+    "transactions": 4,
+    "raw_served": 4,
+    "raw_hashes": 4,
+    "rebuilt_from_fields": {
+     "0x3": {
+      "proved": 0,
+      "not_proved": 4
+     }
+    }
+   },
+   {
+    "id": "ethereum.hoodi.rpc.publicnode",
+    "chain_id": "ethereum-hoodi",
+    "transactions": 4,
+    "raw_served": 4,
+    "raw_hashes": 4,
+    "rebuilt_from_fields": {
+     "0x2": {
+      "proved": 4,
+      "not_proved": 0
+     }
+    }
+   },
+   {
+    "id": "ethereum.rpc.publicnode",
+    "chain_id": "ethereum",
+    "transactions": 4,
+    "raw_served": 4,
+    "raw_hashes": 4,
+    "rebuilt_from_fields": {
+     "0x2": {
+      "proved": 4,
+      "not_proved": 0
+     }
+    }
+   },
+   {
+    "id": "ethereum.sepolia.rpc.publicnode",
+    "chain_id": "ethereum-sepolia",
+    "transactions": 4,
+    "raw_served": 4,
+    "raw_hashes": 4,
+    "rebuilt_from_fields": {
+     "0x2": {
+      "proved": 4,
+      "not_proved": 0
+     }
+    }
+   },
+   {
+    "id": "ethereumclassic.mordor.rpc.etccooperative",
+    "chain_id": "ethereum-classic-mordor",
+    "transactions": 1,
+    "raw_served": 1,
+    "raw_hashes": 1,
+    "rebuilt_from_fields": {
+     "0x0": {
+      "proved": 1,
+      "not_proved": 0
+     }
+    }
+   },
+   {
+    "id": "ethereumclassic.mordor.rpc.etcnetwork",
+    "chain_id": "ethereum-classic-mordor",
+    "transactions": 1,
+    "raw_served": 0,
+    "raw_hashes": 0,
+    "raw_error": "rate limited",
+    "rebuilt_from_fields": {}
+   },
+   {
+    "id": "ethereumclassic.rpc.etcdesktop",
+    "chain_id": "ethereum-classic",
+    "transactions": 1,
+    "raw_served": 1,
+    "raw_hashes": 1,
+    "rebuilt_from_fields": {
+     "0x0": {
+      "proved": 1,
+      "not_proved": 0
+     }
+    }
+   },
+   {
+    "id": "flare.rpc.official",
+    "chain_id": "flare",
+    "transactions": 2,
+    "raw_served": 2,
+    "raw_hashes": 2,
+    "rebuilt_from_fields": {
+     "0x0": {
+      "proved": 1,
+      "not_proved": 0
+     },
+     "0x2": {
+      "proved": 1,
+      "not_proved": 0
+     }
+    }
+   },
+   {
+    "id": "hyperliquid.rpc.1rpc",
+    "chain_id": "hyperliquid",
+    "transactions": 4,
+    "raw_served": 0,
+    "raw_hashes": 0,
+    "raw_error": "method not found",
+    "rebuilt_from_fields": {
+     "0x2": {
+      "proved": 4,
+      "not_proved": 0
+     }
+    }
+   },
+   {
+    "id": "hyperliquid.rpc.primary",
+    "chain_id": "hyperliquid",
+    "transactions": 4,
+    "raw_served": 0,
+    "raw_hashes": 0,
+    "raw_error": "method not found",
+    "rebuilt_from_fields": {
+     "0x2": {
+      "proved": 4,
+      "not_proved": 0
+     }
+    }
+   },
+   {
+    "id": "hyperliquid.rpc.publicnode",
+    "chain_id": "hyperliquid",
+    "transactions": 4,
+    "raw_served": 4,
+    "raw_hashes": 4,
+    "rebuilt_from_fields": {
+     "0x2": {
+      "proved": 4,
+      "not_proved": 0
+     }
+    }
+   },
+   {
+    "id": "hyperliquid.testnet.rpc.drpc",
+    "chain_id": "hyperliquid-testnet",
+    "transactions": 1,
+    "raw_served": 0,
+    "raw_hashes": 0,
+    "raw_error": "method not available",
+    "rebuilt_from_fields": {
+     "0x2": {
+      "proved": 1,
+      "not_proved": 0
+     }
+    }
+   },
+   {
+    "id": "hyperliquid.testnet.rpc.primary",
+    "chain_id": "hyperliquid-testnet",
+    "transactions": 1,
+    "raw_served": 0,
+    "raw_hashes": 0,
+    "raw_error": "method not found",
+    "rebuilt_from_fields": {
+     "0x2": {
+      "proved": 1,
+      "not_proved": 0
+     }
+    }
+   },
+   {
+    "id": "ink.mainnet.evm",
+    "chain_id": "ink",
+    "transactions": 4,
+    "raw_served": 0,
+    "raw_hashes": 0,
+    "raw_error": "method not whitelisted",
+    "rebuilt_from_fields": {
+     "0x2": {
+      "proved": 4,
+      "not_proved": 0
+     }
+    }
+   },
+   {
+    "id": "ink.rpc.publicnode",
+    "chain_id": "ink",
+    "transactions": 4,
+    "raw_served": 4,
+    "raw_hashes": 4,
+    "rebuilt_from_fields": {
+     "0x2": {
+      "proved": 4,
+      "not_proved": 0
+     }
+    }
+   },
+   {
+    "id": "ink.sepolia.rpc.primary",
+    "chain_id": "ink-sepolia",
+    "transactions": 1,
+    "raw_served": 0,
+    "raw_hashes": 0,
+    "raw_error": "method not whitelisted",
+    "rebuilt_from_fields": {
+     "0x7e": {
+      "proved": 0,
+      "not_proved": 1
+     }
+    }
+   },
+   {
+    "id": "ink.sepolia.rpc.publicnode",
+    "chain_id": "ink-sepolia",
+    "transactions": 1,
+    "raw_served": 1,
+    "raw_hashes": 1,
+    "rebuilt_from_fields": {
+     "0x7e": {
+      "proved": 0,
+      "not_proved": 1
+     }
+    }
+   },
+   {
+    "id": "kaia.rpc.official",
+    "chain_id": "kaia",
+    "transactions": 1,
+    "raw_served": 1,
+    "raw_hashes": 1,
+    "rebuilt_from_fields": {
+     "0x0": {
+      "proved": 0,
+      "not_proved": 1
+     }
+    }
+   },
+   {
+    "id": "katana.rpc.official",
+    "chain_id": "katana",
+    "transactions": 1,
+    "raw_served": 1,
+    "raw_hashes": 1,
+    "rebuilt_from_fields": {
+     "0x7e": {
+      "proved": 0,
+      "not_proved": 1
+     }
+    }
+   },
+   {
+    "id": "kava-evm.rpc.kava-rpc",
+    "chain_id": "kava-evm",
+    "transactions": 3,
+    "raw_served": 0,
+    "raw_hashes": 0,
+    "raw_error": "method not available",
+    "rebuilt_from_fields": {
+     "0x0": {
+      "proved": 3,
+      "not_proved": 0
+     }
+    }
+   },
+   {
+    "id": "kava-evm.rpc.official",
+    "chain_id": "kava-evm",
+    "transactions": 3,
+    "raw_served": 0,
+    "raw_hashes": 0,
+    "raw_error": "method not available",
+    "rebuilt_from_fields": {
+     "0x0": {
+      "proved": 3,
+      "not_proved": 0
+     }
+    }
+   },
+   {
+    "id": "linea.rpc.1rpc",
+    "chain_id": "linea",
+    "transactions": 2,
+    "raw_served": 0,
+    "raw_hashes": 0,
+    "raw_error": "method not available",
+    "rebuilt_from_fields": {
+     "0x0": {
+      "proved": 2,
+      "not_proved": 0
+     }
+    }
+   },
+   {
+    "id": "linea.rpc.linea-rpc",
+    "chain_id": "linea",
+    "transactions": 2,
+    "raw_served": 2,
+    "raw_hashes": 2,
+    "rebuilt_from_fields": {
+     "0x0": {
+      "proved": 2,
+      "not_proved": 0
+     }
+    }
+   },
+   {
+    "id": "linea.rpc.rpc",
+    "chain_id": "linea",
+    "transactions": 2,
+    "raw_served": 0,
+    "raw_hashes": 0,
+    "raw_error": "method not available",
+    "rebuilt_from_fields": {
+     "0x0": {
+      "proved": 2,
+      "not_proved": 0
+     }
+    }
+   },
+   {
+    "id": "linea.sepolia.rpc.publicnode",
+    "chain_id": "linea-sepolia",
+    "transactions": 2,
+    "raw_served": 2,
+    "raw_hashes": 2,
+    "rebuilt_from_fields": {
+     "0x0": {
+      "proved": 2,
+      "not_proved": 0
+     }
+    }
+   },
+   {
+    "id": "manta-pacific.rpc.official",
+    "chain_id": "manta-pacific",
+    "transactions": 4,
+    "raw_served": 4,
+    "raw_hashes": 4,
+    "rebuilt_from_fields": {
+     "0x2": {
+      "proved": 3,
+      "not_proved": 0
+     },
+     "0x7e": {
+      "proved": 0,
+      "not_proved": 1
+     }
+    }
+   },
+   {
+    "id": "mantle.rpc.mantle-rpc",
+    "chain_id": "mantle",
+    "transactions": 2,
+    "raw_served": 2,
+    "raw_hashes": 2,
+    "rebuilt_from_fields": {
+     "0x0": {
+      "proved": 1,
+      "not_proved": 0
+     },
+     "0x7e": {
+      "proved": 0,
+      "not_proved": 1
+     }
+    }
+   },
+   {
+    "id": "mantle.rpc.rpc",
+    "chain_id": "mantle",
+    "transactions": 2,
+    "raw_served": 2,
+    "raw_hashes": 2,
+    "rebuilt_from_fields": {
+     "0x0": {
+      "proved": 1,
+      "not_proved": 0
+     },
+     "0x7e": {
+      "proved": 0,
+      "not_proved": 1
+     }
+    }
+   },
+   {
+    "id": "megaeth.rpc.official",
+    "chain_id": "megaeth",
+    "transactions": 4,
+    "raw_served": 0,
+    "raw_hashes": 0,
+    "raw_error": "method not supported",
+    "rebuilt_from_fields": {
+     "0x0": {
+      "proved": 2,
+      "not_proved": 0
+     },
+     "0x2": {
+      "proved": 2,
+      "not_proved": 0
+     }
+    }
+   },
+   {
+    "id": "merlin.rpc.official",
+    "chain_id": "merlin",
+    "error": "no transaction in the recent blocks read"
+   },
+   {
+    "id": "metis.rpc.official",
+    "chain_id": "metis",
+    "transactions": 3,
+    "raw_served": 3,
+    "raw_hashes": 0,
+    "rebuilt_from_fields": {
+     "none": {
+      "proved": 3,
+      "not_proved": 0
+     }
+    }
+   },
+   {
+    "id": "metis.rpc.publicnode",
+    "chain_id": "metis",
+    "transactions": 1,
+    "raw_served": 1,
+    "raw_hashes": 0,
+    "rebuilt_from_fields": {
+     "none": {
+      "proved": 1,
+      "not_proved": 0
+     }
+    }
+   },
+   {
+    "id": "monad.rpc.alchemy",
+    "chain_id": "monad",
+    "transactions": 4,
+    "raw_served": 0,
+    "raw_hashes": 0,
+    "raw_error": "method not found",
+    "rebuilt_from_fields": {
+     "0x2": {
+      "proved": 4,
+      "not_proved": 0
+     }
+    }
+   },
+   {
+    "id": "monad.rpc.quicknode",
+    "chain_id": "monad",
+    "transactions": 4,
+    "raw_served": 0,
+    "raw_hashes": 0,
+    "raw_error": "method not found",
+    "rebuilt_from_fields": {
+     "0x0": {
+      "proved": 1,
+      "not_proved": 0
+     },
+     "0x2": {
+      "proved": 3,
+      "not_proved": 0
+     }
+    }
+   },
+   {
+    "id": "opBNB.mainnet.evm",
+    "chain_id": "opbnb",
+    "transactions": 1,
+    "raw_served": 1,
+    "raw_hashes": 1,
+    "rebuilt_from_fields": {
+     "0x7e": {
+      "proved": 0,
+      "not_proved": 1
+     }
+    }
+   },
+   {
+    "id": "opbnb.rpc.1rpc",
+    "chain_id": "opbnb",
+    "transactions": 1,
+    "raw_served": 1,
+    "raw_hashes": 1,
+    "rebuilt_from_fields": {
+     "0x7e": {
+      "proved": 0,
+      "not_proved": 1
+     }
+    }
+   },
+   {
+    "id": "opbnb.rpc.publicnode",
+    "chain_id": "opbnb",
+    "transactions": 1,
+    "raw_served": 1,
+    "raw_hashes": 1,
+    "rebuilt_from_fields": {
+     "0x7e": {
+      "proved": 0,
+      "not_proved": 1
+     }
+    }
+   },
+   {
+    "id": "optimism.rpc.1rpc",
+    "chain_id": "optimism",
+    "transactions": 4,
+    "raw_served": 3,
+    "raw_hashes": 3,
+    "raw_error": "rate limited",
+    "rebuilt_from_fields": {
+     "0x2": {
+      "proved": 2,
+      "not_proved": 0
+     }
+    }
+   },
+   {
+    "id": "optimism.rpc.mainnet",
+    "chain_id": "optimism",
+    "transactions": 4,
+    "raw_served": 0,
+    "raw_hashes": 0,
+    "raw_error": "method not whitelisted",
+    "rebuilt_from_fields": {
+     "0x2": {
+      "proved": 4,
+      "not_proved": 0
+     }
+    }
+   },
+   {
+    "id": "optimism.rpc.publicnode",
+    "chain_id": "optimism",
+    "transactions": 4,
+    "raw_served": 4,
+    "raw_hashes": 4,
+    "rebuilt_from_fields": {
+     "0x2": {
+      "proved": 4,
+      "not_proved": 0
+     }
+    }
+   },
+   {
+    "id": "optimism.sepolia.rpc.publicnode",
+    "chain_id": "optimism-sepolia",
+    "transactions": 2,
+    "raw_served": 2,
+    "raw_hashes": 2,
+    "rebuilt_from_fields": {
+     "0x2": {
+      "proved": 1,
+      "not_proved": 0
+     },
+     "0x7e": {
+      "proved": 0,
+      "not_proved": 1
+     }
+    }
+   },
+   {
+    "id": "peaq.rpc.publicnode",
+    "chain_id": "peaq",
+    "transactions": 2,
+    "raw_served": 0,
+    "raw_hashes": 0,
+    "raw_error": "method not found",
+    "rebuilt_from_fields": {
+     "0x0": {
+      "proved": 1,
+      "not_proved": 0
+     },
+     "0x2": {
+      "proved": 1,
+      "not_proved": 0
+     }
+    }
+   },
+   {
+    "id": "peaq.rpc.quicknode",
+    "chain_id": "peaq",
+    "transactions": 2,
+    "raw_served": 0,
+    "raw_hashes": 0,
+    "raw_error": "method not found",
+    "rebuilt_from_fields": {
+     "0x0": {
+      "proved": 1,
+      "not_proved": 0
+     },
+     "0x2": {
+      "proved": 1,
+      "not_proved": 0
+     }
+    }
+   },
+   {
+    "id": "plasma.rpc.official",
+    "chain_id": "plasma",
+    "transactions": 4,
+    "raw_served": 4,
+    "raw_hashes": 4,
+    "rebuilt_from_fields": {
+     "0x2": {
+      "proved": 4,
+      "not_proved": 0
+     }
+    }
+   },
+   {
+    "id": "polygon.amoy.rpc.publicnode",
+    "chain_id": "polygon-amoy",
+    "transactions": 1,
+    "raw_served": 1,
+    "raw_hashes": 1,
+    "rebuilt_from_fields": {
+     "0x2": {
+      "proved": 1,
+      "not_proved": 0
+     }
+    }
+   },
+   {
+    "id": "polygon.rpc.1rpc",
+    "chain_id": "polygon",
+    "transactions": 4,
+    "raw_served": 3,
+    "raw_hashes": 3,
+    "raw_error": "method not found",
+    "rebuilt_from_fields": {
+     "0x2": {
+      "proved": 3,
+      "not_proved": 0
+     }
+    }
+   },
+   {
+    "id": "polygon.rpc.publicnode",
+    "chain_id": "polygon",
+    "transactions": 4,
+    "raw_served": 4,
+    "raw_hashes": 4,
+    "rebuilt_from_fields": {
+     "0x2": {
+      "proved": 4,
+      "not_proved": 0
+     }
+    }
+   },
+   {
+    "id": "robinhood-chain.rpc.official",
+    "chain_id": "robinhood-chain",
+    "transactions": 4,
+    "raw_served": 0,
+    "raw_hashes": 0,
+    "raw_error": "method not available",
+    "rebuilt_from_fields": {
+     "0x2": {
+      "proved": 4,
+      "not_proved": 0
+     }
+    }
+   },
+   {
+    "id": "scroll.rpc.1rpc",
+    "chain_id": "scroll",
+    "transactions": 1,
+    "raw_served": 1,
+    "raw_hashes": 1,
+    "rebuilt_from_fields": {
+     "0x0": {
+      "proved": 1,
+      "not_proved": 0
+     }
+    }
+   },
+   {
+    "id": "scroll.rpc.rpc",
+    "chain_id": "scroll",
+    "transactions": 1,
+    "raw_served": 1,
+    "raw_hashes": 1,
+    "rebuilt_from_fields": {
+     "0x0": {
+      "proved": 1,
+      "not_proved": 0
+     }
+    }
+   },
+   {
+    "id": "scroll.rpc.scroll-rpc",
+    "chain_id": "scroll",
+    "transactions": 1,
+    "raw_served": 1,
+    "raw_hashes": 1,
+    "rebuilt_from_fields": {
+     "0x0": {
+      "proved": 1,
+      "not_proved": 0
+     }
+    }
+   },
+   {
+    "id": "sei.mainnet.evm",
+    "chain_id": "sei",
+    "transactions": 1,
+    "raw_served": 0,
+    "raw_hashes": 0,
+    "raw_error": "method not available",
+    "rebuilt_from_fields": {
+     "0x2": {
+      "proved": 1,
+      "not_proved": 0
+     }
+    }
+   },
+   {
+    "id": "sei.rpc.publicnode",
+    "chain_id": "sei",
+    "transactions": 1,
+    "raw_served": 0,
+    "raw_hashes": 0,
+    "raw_error": "method not available",
+    "rebuilt_from_fields": {
+     "0x2": {
+      "proved": 1,
+      "not_proved": 0
+     }
+    }
+   },
+   {
+    "id": "somnia.rpc.official",
+    "chain_id": "somnia",
+    "transactions": 2,
+    "raw_served": 0,
+    "raw_hashes": 0,
+    "raw_error": "method not found",
+    "rebuilt_from_fields": {
+     "0x0": {
+      "proved": 0,
+      "not_proved": 2
+     }
+    }
+   },
+   {
+    "id": "sonic.mainnet.evm",
+    "chain_id": "sonic",
+    "transactions": 1,
+    "raw_served": 1,
+    "raw_hashes": 1,
+    "rebuilt_from_fields": {
+     "0x0": {
+      "proved": 1,
+      "not_proved": 0
+     }
+    }
+   },
+   {
+    "id": "sonic.rpc.1rpc",
+    "chain_id": "sonic",
+    "transactions": 1,
+    "raw_served": 1,
+    "raw_hashes": 1,
+    "rebuilt_from_fields": {
+     "0x0": {
+      "proved": 1,
+      "not_proved": 0
+     }
+    }
+   },
+   {
+    "id": "sonic.rpc.publicnode",
+    "chain_id": "sonic",
+    "transactions": 1,
+    "raw_served": 1,
+    "raw_hashes": 1,
+    "rebuilt_from_fields": {
+     "0x0": {
+      "proved": 1,
+      "not_proved": 0
+     }
+    }
+   },
+   {
+    "id": "sonic.testnet.rpc.primary",
+    "chain_id": "sonic-testnet",
+    "transactions": 1,
+    "raw_served": 1,
+    "raw_hashes": 1,
+    "rebuilt_from_fields": {
+     "0x2": {
+      "proved": 1,
+      "not_proved": 0
+     }
+    }
+   },
+   {
+    "id": "stable.rpc.official",
+    "chain_id": "stable",
+    "transactions": 1,
+    "raw_served": 0,
+    "raw_hashes": 0,
+    "raw_error": "method not available",
+    "rebuilt_from_fields": {
+     "0x2": {
+      "proved": 0,
+      "not_proved": 1
+     }
+    }
+   },
+   {
+    "id": "unichain.mainnet.evm",
+    "chain_id": "unichain",
+    "transactions": 4,
+    "raw_served": 0,
+    "raw_hashes": 0,
+    "raw_error": "method not whitelisted",
+    "rebuilt_from_fields": {
+     "0x2": {
+      "proved": 4,
+      "not_proved": 0
+     }
+    }
+   },
+   {
+    "id": "unichain.rpc.1rpc",
+    "chain_id": "unichain",
+    "transactions": 4,
+    "raw_served": 2,
+    "raw_hashes": 2,
+    "raw_error": "method not available; method not whitelisted",
+    "rebuilt_from_fields": {
+     "0x2": {
+      "proved": 4,
+      "not_proved": 0
+     }
+    }
+   },
+   {
+    "id": "unichain.rpc.publicnode",
+    "chain_id": "unichain",
+    "transactions": 4,
+    "raw_served": 4,
+    "raw_hashes": 4,
+    "rebuilt_from_fields": {
+     "0x2": {
+      "proved": 4,
+      "not_proved": 0
+     }
+    }
+   },
+   {
+    "id": "world-chain.rpc.alchemy",
+    "chain_id": "world-chain",
+    "transactions": 4,
+    "raw_served": 0,
+    "raw_hashes": 0,
+    "raw_error": "only core EVM methods allowed",
+    "rebuilt_from_fields": {
+     "0x0": {
+      "proved": 1,
+      "not_proved": 0
+     },
+     "0x2": {
+      "proved": 3,
+      "not_proved": 0
+     }
+    }
+   },
+   {
+    "id": "x-layer.testnet.rpc.okx",
+    "chain_id": "x-layer-testnet",
+    "transactions": 1,
+    "raw_served": 0,
+    "raw_hashes": 0,
+    "raw_error": "method not whitelisted",
+    "rebuilt_from_fields": {
+     "0x7e": {
+      "proved": 0,
+      "not_proved": 1
+     }
+    }
+   },
+   {
+    "id": "x-layer.testnet.rpc.primary",
+    "chain_id": "x-layer-testnet",
+    "transactions": 1,
+    "raw_served": 0,
+    "raw_hashes": 0,
+    "raw_error": "method not whitelisted",
+    "rebuilt_from_fields": {
+     "0x7e": {
+      "proved": 0,
+      "not_proved": 1
+     }
+    }
+   },
+   {
+    "id": "xLayer.mainnet.evm",
+    "chain_id": "x-layer",
+    "transactions": 4,
+    "raw_served": 4,
+    "raw_hashes": 4,
+    "rebuilt_from_fields": {
+     "0x0": {
+      "proved": 1,
+      "not_proved": 0
+     },
+     "0x2": {
+      "proved": 3,
+      "not_proved": 0
+     }
+    }
+   },
+   {
+    "id": "xdc.rpc.xinfin",
+    "chain_id": "xdc",
+    "error": "HTTP 403"
+   },
+   {
+    "id": "xdc.rpc.xinfin-e",
+    "chain_id": "xdc",
+    "error": "HTTP 403"
+   },
+   {
+    "id": "zkSyncEra.mainnet.evm",
+    "chain_id": "zksync-era",
+    "transactions": 1,
+    "raw_served": 0,
+    "raw_hashes": 0,
+    "raw_error": "method not whitelisted",
+    "rebuilt_from_fields": {
+     "0x0": {
+      "proved": 1,
+      "not_proved": 0
+     }
+    }
+   },
+   {
+    "id": "zksync-era.rpc.1rpc",
+    "chain_id": "zksync-era",
+    "transactions": 1,
+    "raw_served": 0,
+    "raw_hashes": 0,
+    "raw_error": "method not whitelisted",
+    "rebuilt_from_fields": {
+     "0x0": {
+      "proved": 1,
+      "not_proved": 0
+     }
+    }
+   },
+   {
+    "id": "zksync-era.sepolia.rpc.primary",
+    "chain_id": "zksync-era-sepolia",
+    "transactions": 1,
+    "raw_served": 0,
+    "raw_hashes": 0,
+    "raw_error": "method not found",
+    "rebuilt_from_fields": {
+     "0x71": {
+      "proved": 0,
+      "not_proved": 1
+     }
+    }
+   }
+  ]
+ },
  "litecoin_mweb_nodes": {
   "checked": "2026-10-08",
   "check": "Litecoin MWEB nodes",

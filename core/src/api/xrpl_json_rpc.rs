@@ -133,9 +133,10 @@ pub(crate) struct XrpDeletableAccount {
     pub owner_count: u64,
     /// `FirstNFTokenSequence + MintedNFTokens`, where the account has minted.
     pub minted_nft_sequence: Option<u64>,
-    /// Objects in its owner directory the network will not delete with it:
-    /// trust lines, escrows, payment channels, checks and the like.
-    pub blockers: u64,
+    /// The kinds of object in its owner directory the network will not
+    /// delete with it, by `LedgerEntryType` (`RippleState`, `Escrow`, …);
+    /// empty when there are none.
+    pub blockers: std::collections::BTreeSet<String>,
 }
 
 /// One of an account's trust lines, as `account_lines` reports it from the
@@ -821,7 +822,9 @@ impl XrplClient {
         .await
     }
 
-    /// `account_lines` on one node, every page of it.
+    /// `account_lines` on one node, every page of it, the pages after the
+    /// first read at the validated ledger the first was, so no line is
+    /// counted twice or missed between ledgers.
     async fn lines_at(
         &self,
         endpoint: &str,
@@ -829,11 +832,13 @@ impl XrplClient {
         peer: Option<&str>,
     ) -> Result<Vec<XrplTrustLine>, ApiError> {
         let mut lines = Vec::new();
+        let mut ledger: Option<u64> = None;
         let mut marker: Option<Value> = None;
         // Four hundred lines a page; a hundred pages is more trust lines than
         // any wallet keeps, and a node that never stops is not answering.
         for _ in 0..100 {
-            let mut params = json!({"account": address, "ledger_index": "validated", "limit": 400});
+            let mut params = json!({"account": address, "limit": 400,
+                "ledger_index": ledger.map_or(json!("validated"), |index| json!(index))});
             if let Some(peer) = peer {
                 params["peer"] = json!(peer);
             }
@@ -861,22 +866,36 @@ impl XrplClient {
                 lines.push(parse_trust_line(line)?);
             }
             match result.get("marker").filter(|marker| !marker.is_null()) {
-                Some(next) => marker = Some(next.clone()),
+                Some(next) => {
+                    if ledger.is_none() {
+                        ledger = Some(
+                            result
+                                .get("ledger_index")
+                                .and_then(Value::as_u64)
+                                .or_decode("account_lines: missing ledger index")?,
+                        );
+                    }
+                    marker = Some(next.clone());
+                }
                 None => return Ok(lines),
             }
         }
         Err(ApiError::decode("account_lines: pages never end"))
     }
 
-    /// How many objects in `address`'s owner directory block deleting it,
-    /// counted over every page of `account_objects` with
-    /// `deletion_blockers_only`, the pages after the first read at the
-    /// validated ledger the first was. A node pages before it filters: a
-    /// page looks through `limit` directory entries and lists the blockers
-    /// among them, so a page that lists none can have more after its
-    /// marker.
-    async fn deletion_blockers(&self, address: &str) -> Result<u64, ApiError> {
-        let mut blockers = 0u64;
+    /// The kinds of object in `address`'s owner directory that block
+    /// deleting it, by `LedgerEntryType`, read over every page of
+    /// `account_objects` with `deletion_blockers_only`, the pages after the
+    /// first read at the validated ledger the first was. A node pages before
+    /// it filters: a page looks through `limit` directory entries and lists
+    /// the blockers among them, so a page that lists none can have more
+    /// after its marker. The node's filter is the ledger's own list of
+    /// blocking kinds, so a kind added by an amendment is named as it is.
+    async fn deletion_blockers(
+        &self,
+        address: &str,
+    ) -> Result<std::collections::BTreeSet<String>, ApiError> {
+        let mut blockers = std::collections::BTreeSet::new();
         let mut ledger: Option<u64> = None;
         let mut marker: Option<Value> = None;
         // Four hundred entries a page, the most a node gives. A directory
@@ -889,11 +908,20 @@ impl XrplClient {
                 params["marker"] = marker;
             }
             let page = self.call("account_objects", params).await?;
-            blockers += page
+            for object in page
                 .get("account_objects")
                 .and_then(Value::as_array)
                 .or_decode("account_objects: missing list")?
-                .len() as u64;
+            {
+                let kind = object
+                    .get("LedgerEntryType")
+                    .and_then(Value::as_str)
+                    .filter(|kind| {
+                        !kind.is_empty() && kind.bytes().all(|byte| byte.is_ascii_alphanumeric())
+                    })
+                    .or_decode("account_objects: missing LedgerEntryType")?;
+                blockers.insert(kind.to_string());
+            }
             match page.get("marker").filter(|marker| !marker.is_null()) {
                 None => return Ok(blockers),
                 Some(next) => {

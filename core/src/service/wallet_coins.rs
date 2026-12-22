@@ -8,10 +8,11 @@
 //! the total and in no send, and says so, as is a Qtum coinstake output
 //! paying the address's key rather than its address. On Bitcoin and
 //! Fractal Bitcoin an output carrying an inscription or a rune is in the
-//! total and in no plain send, and says what it carries. A coin the user
-//! freezes stays out of every send until thawed. Read-only but for one step
-//! a refresh takes as well: a reserved receive address found used is moved
-//! past.
+//! total and in no plain send, and says what it carries. On eCash an output
+//! carrying an eToken is in neither, and says it carries another asset. A
+//! coin the user freezes stays out of every send until thawed. Read-only but
+//! for one step a refresh takes as well: a reserved receive address found
+//! used is moved past.
 
 use super::*;
 
@@ -27,7 +28,9 @@ pub struct OwnedAddressCoins {
     pub index: Option<u32>,
     /// Whether it has ever received.
     pub used: bool,
-    /// What its unspent outputs hold, as an exact decimal.
+    /// What its unspent outputs hold, as an exact decimal, of what the
+    /// wallet's balance counts: not the XEC an eCash output carrying an
+    /// eToken holds.
     pub balance: String,
 }
 
@@ -58,7 +61,7 @@ pub enum CoinHold {
     /// It carries these inscriptions (`<txid>i<index>`), which a plain
     /// send would hand to its recipient or its fee.
     Inscribed { inscriptions: Vec<String> },
-    /// The Ordinals indexer lists it as carrying runes or another asset.
+    /// Its indexer lists it as carrying runes, an eToken or another asset.
     Assets,
     /// The Ordinals indexer lists no more of its address's outputs, so
     /// what it carries is unknown.
@@ -127,6 +130,19 @@ impl WalletService {
             } else {
                 None
             };
+            // Chronik lists apart the outputs carrying an eToken, which the
+            // balance leaves out and no send spends.
+            let chronik = {
+                let endpoints = this
+                    .api_endpoints(
+                        chain,
+                        crate::api::endpoint::EndpointApi::Chronik,
+                        &[EndpointCapability::Utxo],
+                    )
+                    .await?;
+                (!endpoints.is_empty())
+                    .then(|| crate::api::chronik::ChronikClient::new(Arc::new(endpoints), chain))
+            };
             let frozen = this.frozen_outpoints(&wallet_id, chain).await?;
             let tip_height = client.fetch_tip_height().await?;
             let decimals = u32::from(chain.native_decimals());
@@ -139,6 +155,7 @@ impl WalletService {
             let reads = addresses.iter().map(|address| {
                 let client = &client;
                 let ordinals = ordinals.as_ref();
+                let chronik = chronik.as_ref();
                 async move {
                     let outputs: Vec<(String, u32, u64, u64, bool)> = if verified {
                         let own = crate::send::account_utxo::source_script(chain, address).ok();
@@ -177,14 +194,24 @@ impl WalletService {
                             })
                             .collect()
                     };
-                    let used = !outputs.is_empty() || client.has_activity(address).await?;
+                    let tokens = match chronik {
+                        Some(chronik) => chronik.fetch_token_outputs(address).await?,
+                        None => Vec::new(),
+                    };
+                    let used = !outputs.is_empty()
+                        || !tokens.is_empty()
+                        || client.has_activity(address).await?;
                     let carried = match ordinals {
                         Some(ordinals) if !outputs.is_empty() => {
                             carried_assets(ordinals, address, &outputs).await?
                         }
                         _ => HashMap::new(),
                     };
-                    let outputs = outputs
+                    let balance: u128 = outputs
+                        .iter()
+                        .map(|(_, _, value, _, _)| u128::from(*value))
+                        .sum();
+                    let mut outputs = outputs
                         .into_iter()
                         .map(|(txid, vout, value, confirmations, mature)| {
                             let hold = if mature {
@@ -195,18 +222,24 @@ impl WalletService {
                             (txid, vout, value, confirmations, hold)
                         })
                         .collect::<Vec<_>>();
-                    Ok::<_, crate::api::error::ApiError>((address.clone(), used, outputs))
+                    outputs.extend(tokens.into_iter().map(|utxo| {
+                        let height = utxo.status.block_height.filter(|_| utxo.status.confirmed);
+                        (
+                            utxo.txid,
+                            utxo.vout,
+                            utxo.value,
+                            confirmations(height),
+                            Some(CoinHold::Assets),
+                        )
+                    }));
+                    Ok::<_, crate::api::error::ApiError>((address.clone(), used, balance, outputs))
                 }
             });
             let read: Vec<_> = futures::future::try_join_all(reads).await?;
             let mut owned = Vec::new();
             let mut outputs = Vec::new();
             let mut maturing: u128 = 0;
-            for (address, used, unspent) in read {
-                let balance: u128 = unspent
-                    .iter()
-                    .map(|(_, _, value, _, _)| u128::from(*value))
-                    .sum();
+            for (address, used, balance, unspent) in read {
                 let place = places.get(&address).copied();
                 owned.push(OwnedAddressCoins {
                     address: address.clone(),

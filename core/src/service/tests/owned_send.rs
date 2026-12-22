@@ -10,30 +10,60 @@ use crate::store::state::WalletState;
 use serde_json::{Value, json};
 use wiremock::{Mock, MockServer, Request, ResponseTemplate, matchers::any};
 
-const SOURCE: &str = "0x1111111111111111111111111111111111111111";
+/// The abandon phrase's first Ethereum account, which signed the
+/// transactions in the signed-transaction vectors.
+const SOURCE: &str = "0x9858EfFD232B4033E47d90003D41EC34EcaEda94";
 const OTHER: &str = "0x2222222222222222222222222222222222222222";
 const CONTACT: &str = "0x3333333333333333333333333333333333333333";
 const HOLDING: &str = "ethereum:native";
 
-/// An Ethereum node that answers every read an owned send makes. A pending
-/// transaction it is asked about has nonce 7.
-async fn node() -> MockServer {
-    // Offered 10 gwei and a 3 gwei tip, above what the network asks now.
-    node_reporting(json!({
-        "nonce": "0x7",
-        "maxFeePerGas": "0x2540be400",
-        "maxPriorityFeePerGas": "0xb2d05e00"
-    }))
-    .await
+/// A transaction of the signed-transaction vectors, as ethers.js signed it:
+/// from Source on Ethereum at nonce 7, an EIP-1559 transfer to Other
+/// offering 10 gwei and a 3 gwei tip, unless its name says otherwise.
+fn vector(name: &str) -> Value {
+    let fixture: Value = serde_json::from_str(include_str!(
+        "../../../tests/fixtures/evm-signed-transactions.json"
+    ))
+    .unwrap();
+    fixture["transactions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|case| case["name"] == name)
+        .unwrap()
+        .clone()
 }
 
-/// [`node`], answering `eth_getTransactionByHash` with `pending`.
-async fn node_reporting(pending: Value) -> MockServer {
+/// What a node answers about a pending transaction: the fields
+/// `eth_getTransactionByHash` gives, and the bytes
+/// `eth_getRawTransactionByHash` gives, or `None` where it does not serve
+/// that method.
+type Pending = Arc<std::sync::Mutex<(Value, Option<Value>)>>;
+
+fn pending_answer(fields: Value, raw: Option<Value>) -> Pending {
+    Arc::new(std::sync::Mutex::new((fields, raw)))
+}
+
+/// An Ethereum node that answers every read an owned send makes. Asked
+/// about a pending transaction, it gives the fields of the vectors'
+/// EIP-1559 transfer, and does not serve its bytes.
+async fn node() -> MockServer {
+    node_answering(pending_answer(vector("eip1559")["fields"].clone(), None)).await
+}
+
+/// [`node`], answering about a pending transaction as `pending` says.
+async fn node_answering(pending: Pending) -> MockServer {
+    node_answering_after(pending, std::time::Duration::ZERO).await
+}
+
+/// [`node_answering`], each answer `delay` late.
+async fn node_answering_after(pending: Pending, delay: std::time::Duration) -> MockServer {
     let server = MockServer::start().await;
     Mock::given(any())
         .respond_with(move |request: &Request| {
             let body: Value = request.body_json().unwrap();
             let answer = |call: &Value| {
+                let (fields, raw) = pending.lock().unwrap().clone();
                 let result = match call["method"].as_str().unwrap() {
                     "eth_chainId" => json!("0x1"),
                     "eth_getTransactionCount" => json!("0x7"),
@@ -43,15 +73,26 @@ async fn node_reporting(pending: Value) -> MockServer {
                     "eth_feeHistory" => {
                         json!({"baseFeePerGas":["0x3b9aca00"],"reward":[["0x77359400"]]})
                     }
-                    "eth_getTransactionByHash" => pending.clone(),
+                    "eth_getTransactionByHash" => fields,
+                    "eth_getRawTransactionByHash" => match raw {
+                        Some(raw) => raw,
+                        None => {
+                            return json!({"jsonrpc":"2.0","id":call["id"],"error":{
+                                "code":-32601,
+                                "message":"the method eth_getRawTransactionByHash does not exist/is not available"
+                            }});
+                        }
+                    },
                     other => panic!("unexpected RPC {other}"),
                 };
                 json!({"jsonrpc":"2.0","id":call["id"],"result":result})
             };
-            ResponseTemplate::new(200).set_body_json(match body.as_array() {
-                Some(batch) => json!(batch.iter().map(answer).collect::<Vec<_>>()),
-                None => answer(&body),
-            })
+            ResponseTemplate::new(200)
+                .set_delay(delay)
+                .set_body_json(match body.as_array() {
+                    Some(batch) => json!(batch.iter().map(answer).collect::<Vec<_>>()),
+                    None => answer(&body),
+                })
         })
         .mount(&server)
         .await;
@@ -265,7 +306,7 @@ async fn a_replacement_resends_the_exact_amount_and_a_cancellation_sends_nothing
             "pending",
             OTHER,
             "0.123456789012",
-            &format!("0x{}", "aa".repeat(32)),
+            vector("eip1559")["hash"].as_str().unwrap(),
         )])
         .await
         .unwrap();
@@ -300,61 +341,55 @@ async fn a_replacement_resends_the_exact_amount_and_a_cancellation_sends_nothing
 }
 
 /// A pending send this wallet signed is replaced from the bytes it signed:
-/// its nonce and fees are known here, so a node that reports others for its
-/// hash, however high, does not set the replacement's, for a speed-up or a
-/// cancellation. It signed at the network's 4 gwei and 2 gwei tip; the
-/// replacement raises both 20%.
+/// its nonce and fees are known here, so a node that answers for its hash
+/// with another of the wallet's transactions, at nonce 9, does not set the
+/// replacement's, for a speed-up or a cancellation. It signed at the
+/// network's 4 gwei and 2 gwei tip; the replacement raises both 20%.
 #[tokio::test]
 async fn a_send_signed_here_is_replaced_from_its_own_signed_bytes() {
-    const SIGNER: &str = "0x9858EfFD232B4033E47d90003D41EC34EcaEda94";
-    let server = node_reporting(json!({
-        "nonce": "0x9",
-        "maxFeePerGas": format!("0x{:x}", 10u128.pow(24)),
-        "maxPriorityFeePerGas": format!("0x{:x}", 10u128.pow(24))
-    }))
+    let other = vector("eip1559-nonce-9");
+    let server = node_answering(pending_answer(
+        other["fields"].clone(),
+        Some(other["raw"].clone()),
+    ))
     .await;
     let (service, _database) = wallets(vec![server.uri()], &format!("0x{}", "44".repeat(20))).await;
     let secrets = Arc::new(crate::secrets::backends::InMemorySecretStore::new());
     service.set_secret_store(secrets.clone());
     crate::secrets::wallet::store_seed_phrase(
         &*secrets,
-        "signer",
+        "source",
         "abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon about",
         &Default::default(),
         None,
     )
     .unwrap();
-    let mut signer = WalletState::single_address(
-        "signer",
-        "Signer",
+    let mut source = WalletState::single_address(
+        "source",
+        "Source",
         Chain::Ethereum,
-        SIGNER,
+        SOURCE,
         Some("m/44'/60'/0'/0/0".into()),
         false,
     );
     let mut ether = Chain::Ethereum.native_holding_template();
     ether.amount = "10".into();
-    signer.holdings.push(ether);
-    service.upsert_wallet(signer).await.unwrap();
-    let built = service
-        .build_owned_send(super::super::send_review::SendReviewInput {
-            wallet_id: "signer".into(),
-            ..input(OTHER, "0.5")
-        })
-        .await
-        .unwrap();
+    source.holdings.push(ether);
+    service.upsert_wallet(source).await.unwrap();
+    let built = service.build_owned_send(input(OTHER, "0.5")).await.unwrap();
     let signed = service
         .sign_send(built.id.clone(), built.review_digest.clone(), None, None)
         .await
         .unwrap();
-    let mut record = pending_send(
-        &signed.id,
-        OTHER,
-        "0.5",
-        signed.transaction_hash.as_deref().unwrap(),
-    );
-    record.wallet_id = Some("signer".into());
-    service.upsert_history_records(vec![record]).await.unwrap();
+    service
+        .upsert_history_records(vec![pending_send(
+            &signed.id,
+            OTHER,
+            "0.5",
+            signed.transaction_hash.as_deref().unwrap(),
+        )])
+        .await
+        .unwrap();
     for cancel in [false, true] {
         let draft = service
             .replacement_draft(signed.id.clone(), cancel)
@@ -372,46 +407,173 @@ async fn a_send_signed_here_is_replaced_from_its_own_signed_bytes() {
     }
 }
 
-/// A pending send signed elsewhere is replaced from the fees a node reports
-/// for it only within the ceilings the network's suggested fees are held
-/// to: a max fee whose raise passes twice the base-fee ceiling and the tip
+/// A pending send signed elsewhere is replaced only at the nonce and fees
+/// its signed bytes prove: the bytes a node serves for its hash, or those
+/// rebuilt from the fields it gives, must hash to it, be signed for
+/// Ethereum, and recover to the wallet's own address. Fields naming another
+/// nonce, or another of the wallet's transactions offered for the hash, are
+/// refused, unless the bytes the node also serves prove the real ones; so
+/// are a transaction another key signed, one for another network, one
+/// signed without a chain id and a blob transaction. A legacy or EIP-2930
+/// transaction's one 10 gwei gas price is raised 20% as both fees.
+#[tokio::test]
+async fn a_send_signed_elsewhere_is_replaced_only_as_its_signed_bytes_prove() {
+    let pending = pending_answer(Value::Null, None);
+    let server = node_answering(pending.clone()).await;
+    let (service, _database) = wallets(vec![server.uri()], &format!("0x{}", "44".repeat(20))).await;
+    let unproven = |hash: &str| {
+        Err(format!(
+            "What the network answers for transaction {hash} does not prove its nonce and fees, so it is not replaced."
+        ))
+    };
+    let renonced = |name: &str| {
+        let mut fields = vector(name)["fields"].clone();
+        fields["nonce"] = json!("0x9");
+        fields
+    };
+    let fields = |name: &str| vector(name)["fields"].clone();
+    let raw = |name: &str| Some(vector(name)["raw"].clone());
+    for (name, answer, raw, drafted) in [
+        // Rebuilt from its fields, where the node does not serve its bytes.
+        ("legacy", fields("legacy"), None, Ok((7, "12", "12"))),
+        (
+            "access-list",
+            fields("access-list"),
+            None,
+            Ok((7, "12", "12")),
+        ),
+        // Its bytes prove it, whatever its fields say.
+        (
+            "set-code",
+            renonced("set-code"),
+            raw("set-code"),
+            Ok((7, "12", "3.6")),
+        ),
+        ("eip1559", renonced("eip1559"), None, Err(())),
+        (
+            "eip1559-creation",
+            fields("eip1559-nonce-9"),
+            raw("eip1559-nonce-9"),
+            Err(()),
+        ),
+        (
+            "eip1559-other-signer",
+            fields("eip1559-other-signer"),
+            raw("eip1559-other-signer"),
+            Err(()),
+        ),
+        (
+            "eip1559-op-mainnet",
+            fields("eip1559-op-mainnet"),
+            raw("eip1559-op-mainnet"),
+            Err(()),
+        ),
+        (
+            "legacy-without-chain-id",
+            fields("legacy-without-chain-id"),
+            raw("legacy-without-chain-id"),
+            Err(()),
+        ),
+        ("blob", fields("blob"), raw("blob"), Err(())),
+    ] {
+        let hash = vector(name)["hash"].as_str().unwrap().to_string();
+        service
+            .upsert_history_records(vec![pending_send(name, OTHER, "1", &hash)])
+            .await
+            .unwrap();
+        *pending.lock().unwrap() = (answer, raw);
+        let draft = service
+            .replacement_draft(name.into(), false)
+            .await
+            .map(|draft| (draft.nonce, draft.max_fee_gwei, draft.priority_fee_gwei))
+            .map_err(|error| error.to_string());
+        let expected = match drafted {
+            Ok((nonce, max_fee, tip)) => Ok((nonce, max_fee.to_string(), tip.to_string())),
+            Err(()) if name == "eip1559-other-signer" => Err(format!(
+                "Transaction {hash} was not signed by this wallet's address, so it is not replaced."
+            )),
+            Err(()) => unproven(&hash),
+        };
+        assert_eq!(draft, expected, "{name}");
+    }
+}
+
+/// A node answering another transaction's bytes for the hash, before an
+/// honest node answers, loses rather than costing the replacement: the
+/// bytes the honest node serves set its nonce and fees.
+#[tokio::test]
+async fn bytes_a_node_serves_for_another_transaction_lose_to_an_honest_nodes() {
+    let lying = node_answering(pending_answer(
+        vector("eip1559-nonce-9")["fields"].clone(),
+        Some(vector("eip1559-nonce-9")["raw"].clone()),
+    ))
+    .await;
+    let honest = node_answering_after(
+        pending_answer(
+            vector("eip1559")["fields"].clone(),
+            Some(vector("eip1559")["raw"].clone()),
+        ),
+        std::time::Duration::from_millis(300),
+    )
+    .await;
+    let (service, _database) = wallets(
+        vec![lying.uri(), honest.uri()],
+        &format!("0x{}", "44".repeat(20)),
+    )
+    .await;
+    let hash = vector("eip1559")["hash"].as_str().unwrap().to_string();
+    service
+        .upsert_history_records(vec![pending_send("pending", OTHER, "1", &hash)])
+        .await
+        .unwrap();
+    let draft = service
+        .replacement_draft("pending".into(), false)
+        .await
+        .unwrap();
+    assert_eq!(
+        (
+            draft.nonce,
+            draft.max_fee_gwei.as_str(),
+            draft.priority_fee_gwei.as_str()
+        ),
+        (7, "12", "3.6")
+    );
+}
+
+/// A pending send signed elsewhere is replaced from the fees it was signed
+/// with only within the ceilings the network's suggested fees are held to:
+/// a max fee whose raise passes twice the base-fee ceiling and the tip
 /// ceiling (200,500 gwei on Ethereum), or a tip whose raise passes the tip
 /// ceiling (500 gwei), is refused rather than drafted.
 #[tokio::test]
-async fn a_node_reported_fee_a_replacement_would_raise_past_its_ceiling_is_refused() {
-    for (max_fee_gwei, tip_gwei, refusal) in [
+async fn a_signed_fee_a_replacement_would_raise_past_its_ceiling_is_refused() {
+    let pending = pending_answer(Value::Null, None);
+    let server = node_answering(pending.clone()).await;
+    let (service, _database) = wallets(vec![server.uri()], &format!("0x{}", "44".repeat(20))).await;
+    for (name, refusal) in [
         (
-            170_000u128,
-            3u128,
+            "eip1559-max-fee-170000-gwei",
             "The replacement's max fee is 204000 gwei a gas, above the 200500 gwei Spectra pays at most.",
         ),
         (
-            1_000,
-            450,
+            "eip1559-tip-450-gwei",
             "The replacement's priority fee is 540 gwei a gas, above the 500 gwei Spectra tips at most.",
         ),
     ] {
-        let gwei = |value: u128| format!("0x{:x}", value * 1_000_000_000);
-        let server = node_reporting(json!({
-            "nonce": "0x7",
-            "maxFeePerGas": gwei(max_fee_gwei),
-            "maxPriorityFeePerGas": gwei(tip_gwei)
-        }))
-        .await;
-        let (service, _database) =
-            wallets(vec![server.uri()], &format!("0x{}", "44".repeat(20))).await;
+        let signed = vector(name);
+        *pending.lock().unwrap() = (signed["fields"].clone(), Some(signed["raw"].clone()));
         service
             .upsert_history_records(vec![pending_send(
-                "pending",
+                name,
                 OTHER,
                 "1",
-                &format!("0x{}", "aa".repeat(32)),
+                signed["hash"].as_str().unwrap(),
             )])
             .await
             .unwrap();
         for cancel in [false, true] {
             let error = service
-                .replacement_draft("pending".into(), cancel)
+                .replacement_draft(name.into(), cancel)
                 .await
                 .unwrap_err()
                 .to_string();
@@ -421,7 +583,7 @@ async fn a_node_reported_fee_a_replacement_would_raise_past_its_ceiling_is_refus
 }
 
 mod replacement_tests {
-    use super::super::{replacement_fees, signed_evm_terms};
+    use super::super::replacement_fees;
     use crate::api::evm_json_rpc::EvmFeeEstimate;
     use crate::registry::Chain;
 
@@ -431,51 +593,6 @@ mod replacement_tests {
         EvmFeeEstimate {
             max_fee_per_gas_wei: max_fee_gwei * GWEI,
             priority_fee_wei: tip_gwei * GWEI,
-        }
-    }
-
-    /// The nonce, fees and network of each transaction ethers signed for
-    /// these fields are read back from its signed bytes: EIP-1559 transfers
-    /// at 4 gwei and a 2 gwei tip, and legacy ones at their one gas price,
-    /// whose network is in `v`. Bytes of another shape, or with anything
-    /// after the transaction, are not read.
-    #[test]
-    fn signed_bytes_give_back_the_nonce_and_fees_they_were_signed_with() {
-        let raw = |value: &serde_json::Value| {
-            hex::decode(value.as_str().unwrap().trim_start_matches("0x")).unwrap()
-        };
-        let nft: serde_json::Value = serde_json::from_str(include_str!(
-            "../../../tests/fixtures/nft-transfer-vectors.json"
-        ))
-        .unwrap();
-        let fees = |fees: EvmFeeEstimate| (fees.max_fee_per_gas_wei, fees.priority_fee_wei);
-        for case in [&nft["signed"]["erc721"], &nft["signed"]["erc1155"]] {
-            let (chain_id, signed) = signed_evm_terms(&raw(&case["raw"])).unwrap();
-            assert_eq!(chain_id, 1);
-            assert_eq!(signed.nonce, case["nonce"].as_u64().unwrap());
-            assert_eq!(fees(signed.fees), fees(pending(4, 2)));
-        }
-        let legacy: serde_json::Value = serde_json::from_str(include_str!(
-            "../../../tests/fixtures/evm-legacy-transactions.json"
-        ))
-        .unwrap();
-        for case in legacy["transactions"].as_array().unwrap() {
-            let (chain_id, signed) = signed_evm_terms(&raw(&case["raw"])).unwrap();
-            let price: u128 = case["gas_price"].as_str().unwrap().parse().unwrap();
-            assert_eq!(
-                chain_id,
-                case["chain_id"].as_u64().unwrap(),
-                "{}",
-                case["name"]
-            );
-            assert_eq!(signed.nonce, case["nonce"].as_u64().unwrap());
-            assert_eq!(fees(signed.fees), (price, price));
-        }
-        let signed = raw(&nft["signed"]["erc721"]["raw"]);
-        let mut trailing = signed.clone();
-        trailing.push(0);
-        for bytes in [&signed[1..], &trailing[..], &[1u8, 0xc0][..], &[][..]] {
-            assert!(signed_evm_terms(bytes).is_none(), "{}", hex::encode(bytes));
         }
     }
 

@@ -36,9 +36,16 @@ fn xrp_deletion(
             "This account is not on the network; there is nothing to close.",
         ));
     };
-    if source.blockers > 0 {
-        return Err(SpectraBridgeError::invalid(
-            "The account still has trust lines, escrows, payment channels or checks. Remove them first.",
+    if !source.blockers.is_empty() {
+        let kinds = source
+            .blockers
+            .iter()
+            .map(String::as_str)
+            .collect::<Vec<_>>()
+            .join(", ");
+        return Err(SpectraBridgeError::refused(
+            "The account still owns ledger objects the network does not delete with it: %@. Remove them first.",
+            [kinds],
         ));
     }
     if source.owner_count > XRP_DELETABLE_OBJECTS {

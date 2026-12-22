@@ -163,6 +163,21 @@ fn units(sats: i64) -> Result<u64, ApiError> {
     u64::try_from(sats).map_err(|_| ApiError::decode("negative Chronik amount"))
 }
 
+/// A listed output as the UTXO family reports it.
+fn listed(utxo: ScriptUtxo) -> Result<Utxo, ApiError> {
+    let height = u64::try_from(utxo.block_height).ok();
+    let outpoint = utxo.outpoint.or_decode("Chronik output has no outpoint")?;
+    Ok(Utxo {
+        txid: display_hash(&outpoint.txid)?,
+        vout: outpoint.out_idx,
+        value: units(utxo.sats)?,
+        status: UtxoStatus {
+            confirmed: height.is_some(),
+            block_height: height,
+        },
+    })
+}
+
 /// A refusal's message, where the body is Chronik's error message.
 fn refusal(error: ApiError) -> ApiError {
     match error {
@@ -272,12 +287,12 @@ impl ChronikClient {
 
     /// Chronik lists the outputs the mempool leaves unspent, the mempool's
     /// own among them: the confirmed balance is theirs in blocks, and a
-    /// pending spend of one has already removed it. Outputs carrying an
-    /// eToken count, for the XEC they hold.
+    /// pending spend of one has already removed it. An output carrying an
+    /// eToken is left out: no send spends it, which would burn the token.
     pub(crate) async fn fetch_balance(&self, address: &str) -> Result<UtxoBalance, ApiError> {
         let answer = self.script_utxos(address).await?;
         let (mut confirmed, mut pending) = (0u64, 0u64);
-        for utxo in &answer.utxos {
+        for utxo in answer.utxos.iter().filter(|utxo| utxo.token.is_none()) {
             let value = units(utxo.sats)?;
             let total = if utxo.block_height >= 0 {
                 &mut confirmed
@@ -318,18 +333,21 @@ impl ChronikClient {
             {
                 continue;
             }
-            let outpoint = utxo.outpoint.or_decode("Chronik output has no outpoint")?;
-            utxos.push(Utxo {
-                txid: display_hash(&outpoint.txid)?,
-                vout: outpoint.out_idx,
-                value: units(utxo.sats)?,
-                status: UtxoStatus {
-                    confirmed: height.is_some(),
-                    block_height: height,
-                },
-            });
+            utxos.push(listed(utxo)?);
         }
         Ok(utxos)
+    }
+
+    /// The outputs carrying an eToken (SLP or ALP), the mempool's included:
+    /// in neither the balance nor any send, which would burn the token.
+    pub(crate) async fn fetch_token_outputs(&self, address: &str) -> Result<Vec<Utxo>, ApiError> {
+        self.script_utxos(address)
+            .await?
+            .utxos
+            .into_iter()
+            .filter(|utxo| utxo.token.is_some())
+            .map(listed)
+            .collect()
     }
 
     /// A page of 50 transactions touching `address`, newest first, with the
@@ -464,11 +482,24 @@ impl ChronikClient {
 /// for a server serves.
 #[cfg(test)]
 pub(crate) fn script_utxos_answer(script: Vec<u8>, utxos: &[(String, u32, i64, i32)]) -> Vec<u8> {
+    let plain: Vec<_> = utxos
+        .iter()
+        .map(|(txid, vout, sats, height)| (txid.clone(), *vout, *sats, *height, false))
+        .collect();
+    script_utxos_carrying(script, &plain)
+}
+
+/// [`script_utxos_answer`] with whether each output carries an eToken.
+#[cfg(test)]
+pub(crate) fn script_utxos_carrying(
+    script: Vec<u8>,
+    utxos: &[(String, u32, i64, i32, bool)],
+) -> Vec<u8> {
     ScriptUtxos {
         script,
         utxos: utxos
             .iter()
-            .map(|(txid, vout, sats, height)| {
+            .map(|(txid, vout, sats, height, token)| {
                 let mut txid = hex::decode(txid).expect("a hex txid");
                 txid.reverse();
                 ScriptUtxo {
@@ -479,10 +510,20 @@ pub(crate) fn script_utxos_answer(script: Vec<u8>, utxos: &[(String, u32, i64, i
                     block_height: *height,
                     is_coinbase: false,
                     sats: *sats,
-                    token: None,
+                    token: token.then_some(TokenPresence {}),
                 }
             })
             .collect(),
+    }
+    .encode_to_vec()
+}
+
+/// Chronik's answer naming its tip at `height`.
+#[cfg(test)]
+pub(crate) fn blockchain_info_answer(height: i32) -> Vec<u8> {
+    BlockchainInfo {
+        tip_hash: vec![0; 32],
+        tip_height: height,
     }
     .encode_to_vec()
 }

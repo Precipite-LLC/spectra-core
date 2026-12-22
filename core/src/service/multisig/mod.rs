@@ -10,7 +10,11 @@
 //! What a session shows is reviewed again from its stored transaction and
 //! signatures each time, against the policy it was built under; where that
 //! policy lives on the network, it is read again before a signature or a
-//! submission, and a session built under another one is refused.
+//! submission, and a session built under another one is refused. Where
+//! approvals are transactions, what came of those in flight is read from
+//! the network when a session is listed, read or signed. A session that
+//! cannot be read or reviewed is left out of the list, not the cause of
+//! its failing.
 //!
 //! Each scheme's own rules sit in its child module; this module owns the
 //! records, the storage and the dispatch.
@@ -377,20 +381,56 @@ impl WalletService {
         Ok(())
     }
 
+    /// The wallet's sessions that can be read. One that cannot, written in
+    /// a shape no longer read, can never be signed, submitted or finalized,
+    /// so what it would spend is free; it is left out, and can still be
+    /// discarded by its id.
     async fn multisig_stored_for_wallet(
         &self,
         wallet_id: &str,
     ) -> Result<Vec<StoredSession>, SpectraBridgeError> {
         let db = self.bound_database().await?;
         let wallet_id = wallet_id.to_string();
-        tokio::task::spawn_blocking(move || {
+        Ok(tokio::task::spawn_blocking(move || {
             crate::wallet_db::multisig_sessions_for_wallet(&db, &wallet_id)
         })
         .await
         .map_err(SpectraBridgeError::failure)??
         .iter()
-        .map(|payload| serde_json::from_str(payload).map_err(SpectraBridgeError::from))
-        .collect()
+        .filter_map(|payload| match serde_json::from_str(payload) {
+            Ok(stored) => Some(stored),
+            Err(error) => {
+                let id = serde_json::from_str::<serde_json::Value>(payload)
+                    .ok()
+                    .and_then(|value| value["id"].as_str().map(str::to_string));
+                tracing::warn!(session = ?id, %error, "multisig session unreadable; left out");
+                None
+            }
+        })
+        .collect())
+    }
+
+    /// Read from the network what came of a session's approvals in flight,
+    /// where its scheme submits approvals as transactions; what changed is
+    /// saved. Why an approval that was to execute the transfer sent nothing
+    /// is returned.
+    async fn multisig_refresh(
+        &self,
+        wallet: &WalletState,
+        stored: &mut StoredSession,
+    ) -> Result<Option<SpectraBridgeError>, SpectraBridgeError> {
+        match &stored.body {
+            SessionBody::Substrate(_) => self.refresh_substrate(wallet, stored).await,
+            _ => Ok(None),
+        }
+    }
+
+    /// `stored` refreshed, for a read that shows it: a refresh the network
+    /// does not answer leaves the session as stored.
+    async fn multisig_refreshed(&self, wallet: &WalletState, stored: &mut StoredSession) {
+        if let Err(error) = self.multisig_refresh(wallet, stored).await {
+            tracing::warn!(session = %stored.id, %error, "multisig session not refreshed");
+        }
     }
 
     /// The open sessions of `wallet_id`: not yet submitted.
@@ -730,6 +770,15 @@ impl WalletService {
                 ));
             }
             let (wallet, scheme) = this.multisig_wallet(&stored.wallet_id).await?;
+            // What came of an approval in flight decides what this one is.
+            if let Some(notice) = this.multisig_refresh(&wallet, &mut stored).await? {
+                return Err(notice);
+            }
+            if stored.submitted_txid.is_some() {
+                return Err(SpectraBridgeError::invalid(
+                    "This session was already submitted.",
+                ));
+            }
             let reviewed = this.multisig_view(&wallet, &stored).await?;
             if reviewed.review_digest != review_digest.trim() {
                 return Err(SpectraBridgeError::invalid(
@@ -789,7 +838,10 @@ impl WalletService {
         .await
     }
 
-    /// The account's sessions, oldest first.
+    /// The account's sessions, oldest first, each refreshed from the
+    /// network where approvals in flight wait on it. A session that cannot
+    /// be read or reviewed is left out rather than failing the rest; it can
+    /// still be discarded by its id.
     pub async fn multisig_sessions(
         &self,
         wallet_id: String,
@@ -798,8 +850,16 @@ impl WalletService {
         crate::service::worker::run(async move {
             let (wallet, _) = this.multisig_wallet(&wallet_id).await?;
             let mut sessions = Vec::new();
-            for stored in this.multisig_stored_for_wallet(&wallet_id).await? {
-                sessions.push(this.multisig_view(&wallet, &stored).await?);
+            for mut stored in this.multisig_stored_for_wallet(&wallet_id).await? {
+                this.multisig_refreshed(&wallet, &mut stored).await;
+                match this.multisig_view(&wallet, &stored).await {
+                    Ok(view) => sessions.push(view),
+                    Err(error) => tracing::warn!(
+                        session = %stored.id,
+                        %error,
+                        "multisig session cannot be reviewed; left out"
+                    ),
+                }
             }
             Ok(sessions)
         })
@@ -891,14 +951,16 @@ impl WalletService {
 }
 
 impl WalletService {
+    /// One session, refreshed as `multisig_sessions` refreshes each.
     pub async fn multisig_session(
         &self,
         session_id: String,
     ) -> Result<MultisigSession, SpectraBridgeError> {
         let this = self.clone();
         crate::service::worker::run(async move {
-            let stored = this.multisig_load(&session_id).await?;
+            let mut stored = this.multisig_load(&session_id).await?;
             let (wallet, _) = this.multisig_wallet(&stored.wallet_id).await?;
+            this.multisig_refreshed(&wallet, &mut stored).await;
             this.multisig_view(&wallet, &stored).await
         })
         .await

@@ -10,6 +10,12 @@
 //! sent once that approval's block shows the transfer succeeded. What
 //! travels between signatories is the transfer's call; who approved it is
 //! read from the network before every approval.
+//!
+//! Every approval is mortal. What came of one sent from this device is read
+//! from the network when the session is refreshed, with no key: an approval
+//! the operation lists is on chain, and one whose signatory's nonce at its
+//! last valid block, final, has not passed its own never landed, so the
+//! session takes another in its place.
 use super::*;
 use super::{
     MultisigAccount, MultisigOutput, MultisigPermission, MultisigScheme, MultisigSigner,
@@ -28,7 +34,7 @@ const OUTCOME_BLOCKS: u64 = 64;
 
 /// A session's content: the transfer, what the network last showed of its
 /// approvals, and what the next one costs.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub(crate) struct SubstrateSession {
     /// The transfer the account makes, hex, as its runtime encodes it.
@@ -36,17 +42,34 @@ pub(crate) struct SubstrateSession {
     /// The runtime's `Balances` pallet and `transfer_keep_alive` indices the
     /// call was encoded under.
     pub indices: (u8, u8),
-    /// The operation's timepoint, once its first approval is on chain.
+    /// The operation's timepoint, once its first approval is on chain. Kept
+    /// once the network no longer holds the operation: it ended, executed
+    /// or cancelled, and takes no further approval.
     pub timepoint: Option<Timepoint>,
-    /// The signatories whose approvals are on chain, or were submitted from
-    /// this device since it last looked; addresses.
+    /// The signatories whose approvals are on chain, or in `sent`;
+    /// addresses.
     pub approvals: Vec<String>,
     /// What the next approval costs the signatory that submits it, as last
     /// quoted; nothing once the approval that executes is out.
     pub cost: ApprovalCost,
+    /// Approvals short of the threshold submitted from this device that no
+    /// read has found on chain yet, while they may still land.
+    pub sent: Vec<Sent>,
     /// The approval that executes the transfer, once submitted, until its
     /// block shows what came of it.
     pub execution: Option<Execution>,
+}
+
+/// An approval short of the threshold, submitted from this device.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub(crate) struct Sent {
+    /// The signatory that submitted it, an address.
+    pub signatory: String,
+    /// The nonce it takes from its signatory's account.
+    pub nonce: u32,
+    /// The last block that can hold it.
+    pub last_valid: u64,
 }
 
 /// What an approval costs its signatory.
@@ -125,6 +148,19 @@ fn approvals_of(policy: &SubstrateMultisig, pending: &PendingMultisig) -> Vec<St
         .iter()
         .map(|key| policy.address_of(key))
         .collect()
+}
+
+/// The key of `address`, one of the policy's signatories.
+fn signatory_key(
+    policy: &SubstrateMultisig,
+    address: &str,
+) -> Result<[u8; 32], SpectraBridgeError> {
+    policy
+        .signatories
+        .iter()
+        .copied()
+        .find(|key| policy.address_of(key) == address)
+        .ok_or_else(|| SpectraBridgeError::failure("Unknown signatory"))
 }
 
 /// What a signature is given for: the transfer's call, and what the next
@@ -297,26 +333,71 @@ async fn quote(
     })
 }
 
-/// `call`'s session as `snapshot` shows its operation, with `extra`
-/// approvals sent from here that are not in a block yet while none is.
+/// Which of `sent` may still land, as `snapshot` and the finalized chain
+/// show them: one the operation lists is on chain, and one whose
+/// signatory's nonce after its last valid block, final, has not passed its
+/// own never landed and never can. Any other, a nonce past its own
+/// included, is kept: it may have landed in an operation since ended, or
+/// another transaction took its nonce, and which is not known.
+async fn in_flight(
+    client: &SubstrateClient,
+    chain: Chain,
+    snapshot: &MultisigSnapshot,
+    policy: &SubstrateMultisig,
+    sent: &[Sent],
+) -> Result<Vec<Sent>, SpectraBridgeError> {
+    let listed = snapshot
+        .pending
+        .as_ref()
+        .map(|pending| approvals_of(policy, pending))
+        .unwrap_or_default();
+    let mut kept = Vec::new();
+    for approval in sent {
+        if listed.contains(&approval.signatory) {
+            continue;
+        }
+        if snapshot.context.finalized_number >= approval.last_valid {
+            let key = signatory_key(policy, &approval.signatory)?;
+            let nonce = client
+                .finalized_nonce_at(chain, &key, approval.last_valid)
+                .await?;
+            if nonce.is_some_and(|nonce| nonce <= approval.nonce) {
+                continue;
+            }
+        }
+        kept.push(approval.clone());
+    }
+    Ok(kept)
+}
+
+/// `call`'s session as `snapshot` shows its operation, with the approvals
+/// `in_flight` from this device that no block shows yet. An operation
+/// `prior` held a timepoint for that the network no longer holds ended,
+/// executed or cancelled: the session keeps `prior`'s timepoint and
+/// approvals, and takes no further approval.
 async fn observed(
     client: &SubstrateClient,
     snapshot: &MultisigSnapshot,
     policy: &SubstrateMultisig,
     call: &[u8],
     indices: (u8, u8),
-    extra: &[String],
+    prior: Option<&SubstrateSession>,
+    in_flight: Vec<Sent>,
 ) -> Result<SubstrateSession, SpectraBridgeError> {
-    let timepoint = snapshot.pending.as_ref().map(|p| (p.height, p.index));
-    let mut approvals = match &snapshot.pending {
-        Some(pending) => approvals_of(policy, pending),
-        None => Vec::new(),
+    let (timepoint, mut approvals, sent) = match (&snapshot.pending, prior) {
+        (Some(pending), _) => (
+            Some((pending.height, pending.index)),
+            approvals_of(policy, pending),
+            in_flight,
+        ),
+        (None, Some(prior)) if prior.timepoint.is_some() => {
+            (prior.timepoint, prior.approvals.clone(), Vec::new())
+        }
+        (None, _) => (None, Vec::new(), in_flight),
     };
-    if snapshot.pending.is_none() {
-        for approval in extra {
-            if !approvals.contains(approval) {
-                approvals.push(approval.clone());
-            }
+    for approval in &sent {
+        if !approvals.contains(&approval.signatory) {
+            approvals.push(approval.signatory.clone());
         }
     }
     Ok(SubstrateSession {
@@ -325,8 +406,21 @@ async fn observed(
         cost: quote(client, snapshot, policy, call, approvals.len(), timepoint).await?,
         timepoint,
         approvals,
+        sent,
         execution: None,
     })
+}
+
+/// What one read of the network made of a session's approvals in flight.
+enum Look {
+    /// The executing approval's block shows the transfer succeeded.
+    Executed,
+    /// No finalized block read holds the executing approval, and later ones
+    /// still can: the last block read.
+    Waiting(u64),
+    /// The session as the network shows it now, and, where an executing
+    /// approval was out and nothing was sent, why.
+    Current(SubstrateSession, Option<&'static str>),
 }
 
 /// What signing reads from the network before an approval goes out.
@@ -336,7 +430,11 @@ enum Approval {
     Ready {
         prepared: Box<PreparedPolkadotTransaction>,
         timepoint: Option<Timepoint>,
-        approvals: Vec<[u8; 32]>,
+        /// The signatories approved once it is out, those in flight
+        /// included; addresses.
+        approvals: Vec<String>,
+        /// The approvals sent before it that are still in flight.
+        carried: Vec<Sent>,
         executes: bool,
         next: ApprovalCost,
         finalized: u64,
@@ -434,7 +532,7 @@ impl WalletService {
                         "The recipient would hold less than the existential deposit.",
                     ));
                 }
-                observed(&client, &snapshot, policy, &call, indices, &[]).await
+                observed(&client, &snapshot, policy, &call, indices, None, Vec::new()).await
             },
         )
         .await?;
@@ -473,12 +571,12 @@ impl WalletService {
             held => held,
         };
         // Approvals sent from here may not have reached a block yet.
-        let sent = match held.as_ref().map(|stored| &stored.body) {
-            Some(SessionBody::Substrate(held)) => held.approvals.clone(),
-            _ => Vec::new(),
+        let prior = match held.as_ref().map(|stored| &stored.body) {
+            Some(SessionBody::Substrate(held)) => Some(held.clone()),
+            _ => None,
         };
         let account = policy.account_id();
-        let (policy, account, call, sent) = (&policy, &account, &call, &sent);
+        let (policy, account, call, prior) = (&policy, &account, &call, prior.as_ref());
         let session = crate::api::http::race(
             &self.substrate_endpoints(chain).await?,
             |endpoint| async move {
@@ -491,7 +589,13 @@ impl WalletService {
                     snapshot.context.runtime.transfer_call,
                 );
                 substrate::decode_transfer(call, indices)?;
-                observed(&client, &snapshot, policy, call, indices, sent).await
+                let in_flight = match prior {
+                    Some(prior) => {
+                        in_flight(&client, chain, &snapshot, policy, &prior.sent).await?
+                    }
+                    None => Vec::new(),
+                };
+                observed(&client, &snapshot, policy, call, indices, prior, in_flight).await
             },
         )
         .await?;
@@ -510,8 +614,8 @@ impl WalletService {
     /// then executes, once this approval meets it. The approval is
     /// submitted from the signer's own account, and refused if it would
     /// cost more than the review showed; the session then shows what it
-    /// costs now. Once the executing approval is out, signing reads what
-    /// came of it instead.
+    /// costs now. Refused while the signatory's own approval, or the one
+    /// that executes, is in flight: a refresh reads what came of it.
     pub(super) async fn sign_substrate(
         &self,
         wallet: &WalletState,
@@ -523,7 +627,9 @@ impl WalletService {
             return Err(SpectraBridgeError::failure("not a Substrate session"));
         };
         if session.execution.is_some() {
-            return self.settle_substrate(wallet, stored).await;
+            return Err(SpectraBridgeError::invalid(
+                "The approval that executes the transfer is not in a finalized block yet; try again shortly.",
+            ));
         }
         let chain = wallet.chain_id;
         let signer_wallet_id = signer_wallet_id
@@ -545,6 +651,11 @@ impl WalletService {
                 )
             })?;
         let sender = policy.address_of(&signatory);
+        if session.sent.iter().any(|sent| sent.signatory == sender) {
+            return Err(SpectraBridgeError::invalid(
+                "This signatory already approved the transfer.",
+            ));
+        }
         let identity = self
             .resolve_send_identity(chain, &signer_wallet_id, password.as_deref())
             .await?;
@@ -609,15 +720,39 @@ impl WalletService {
                     &client, chain, sender_ref, context, approval, reserve,
                 )
                 .await?;
+                // Approvals sent from here before this one that the
+                // operation does not list yet.
+                let mut approvals: Vec<String> = approved
+                    .iter()
+                    .map(|key| policy_ref.address_of(key))
+                    .collect();
+                let carried: Vec<Sent> = session_ref
+                    .sent
+                    .iter()
+                    .filter(|sent| !approvals.contains(&sent.signatory))
+                    .cloned()
+                    .collect();
                 if prepared.fee > session_ref.cost.fee || reserve > session_ref.cost.deposit {
                     return Ok(Approval::Dearer(
-                        observed(&client, &snapshot, policy_ref, call_ref, session_ref.indices, &[])
-                            .await?,
+                        observed(
+                            &client,
+                            &snapshot,
+                            policy_ref,
+                            call_ref,
+                            session_ref.indices,
+                            Some(session_ref),
+                            carried,
+                        )
+                        .await?,
                     ));
                 }
-                let mut approvals = approved;
                 if !already {
-                    approvals.push(signatory);
+                    approvals.push(sender_ref.clone());
+                }
+                for sent in &carried {
+                    if !approvals.contains(&sent.signatory) {
+                        approvals.push(sent.signatory.clone());
+                    }
                 }
                 let next = if executes {
                     ApprovalCost::default()
@@ -629,21 +764,25 @@ impl WalletService {
                     prepared: Box::new(prepared),
                     timepoint,
                     approvals,
+                    carried,
                     executes,
                     next,
                     finalized: context.finalized_number,
                 })
             })
             .await?;
-        let (prepared, timepoint, approvals, executes, next, finalized) = match plan {
+        let (prepared, timepoint, approvals, mut carried, executes, next, finalized) = match plan {
             Approval::Ready {
                 prepared,
                 timepoint,
                 approvals,
+                carried,
                 executes,
                 next,
                 finalized,
-            } => (prepared, timepoint, approvals, executes, next, finalized),
+            } => (
+                prepared, timepoint, approvals, carried, executes, next, finalized,
+            ),
             Approval::Dearer(current) => {
                 stored.body = SessionBody::Substrate(current);
                 self.multisig_save(stored).await?;
@@ -661,118 +800,185 @@ impl WalletService {
         )
         .submit_extrinsic_hex(&format!("0x{}", hex::encode(raw)))
         .await?;
+        // The one that executes is read from its block's events; the others
+        // from the operation's record, once a block holds them.
+        let (sent, execution) = if executes {
+            (
+                Vec::new(),
+                Some(Execution {
+                    extrinsic: sent,
+                    signatory: sender,
+                    through: finalized,
+                    last_valid,
+                }),
+            )
+        } else {
+            carried.push(Sent {
+                signatory: sender,
+                nonce: prepared.nonce,
+                last_valid,
+            });
+            (carried, None)
+        };
         stored.body = SessionBody::Substrate(SubstrateSession {
             call: session.call.clone(),
             indices: session.indices,
             timepoint,
-            approvals: approvals.iter().map(|key| policy.address_of(key)).collect(),
+            approvals,
             cost: next,
-            execution: executes.then_some(Execution {
-                extrinsic: sent,
-                signatory: sender,
-                through: finalized,
-                last_valid,
-            }),
+            sent,
+            execution,
         });
         Ok(())
     }
 
-    /// Read what came of the session's executing approval from the
-    /// finalized blocks after the last one read. The transfer is sent once
-    /// its block shows the call succeeded; otherwise, or once its last valid
-    /// block is finalized without it, the session takes the network's state
-    /// again, and the refusal says why.
-    async fn settle_substrate(
+    /// Read what came of the session's approvals in flight from this
+    /// device, from the network alone: no key, password or signature is
+    /// needed. The executing approval is looked for in the finalized blocks
+    /// after the last one read, and the transfer is sent once its block
+    /// shows the call succeeded; until its last valid block is final
+    /// without it, it stays out. Otherwise, and for the other approvals,
+    /// the session takes the network's state, keeping those that may still
+    /// land, and why an executing approval sent nothing is returned. A
+    /// session with nothing in flight is not read. What changed is saved.
+    pub(super) async fn refresh_substrate(
         &self,
         wallet: &WalletState,
         stored: &mut StoredSession,
-    ) -> Result<(), SpectraBridgeError> {
+    ) -> Result<Option<SpectraBridgeError>, SpectraBridgeError> {
         let SessionBody::Substrate(session) = &stored.body else {
-            return Err(SpectraBridgeError::failure("not a Substrate session"));
+            return Ok(None);
         };
-        let Some(execution) = session.execution.clone() else {
-            return Ok(());
-        };
+        if session.execution.is_none() && session.sent.is_empty() {
+            return Ok(None);
+        }
+        let session = session.clone();
         let chain = wallet.chain_id;
-        let (policy, call, _) = read(wallet, session)?;
-        let approving = policy
-            .signatories
-            .iter()
-            .copied()
-            .find(|key| policy.address_of(key) == execution.signatory)
-            .ok_or_else(|| SpectraBridgeError::failure("Unknown executing signatory"))?;
+        let (policy, call, _) = read(wallet, &session)?;
         let (account, hash) = (policy.account_id(), substrate::call_hash(&call));
-        let (outcome, through) = {
-            let (execution, account, hash, approving) = (&execution, &account, &hash, &approving);
+        // The session without its executing approval, for when that
+        // approval sent nothing.
+        let base = SubstrateSession {
+            approvals: session
+                .approvals
+                .iter()
+                .filter(|address| {
+                    session
+                        .execution
+                        .as_ref()
+                        .is_none_or(|execution| execution.signatory != **address)
+                })
+                .cloned()
+                .collect(),
+            execution: None,
+            ..session.clone()
+        };
+        let look = {
+            let (session, base, policy, call, account, hash) =
+                (&session, &base, &policy, &call, &account, &hash);
             crate::api::http::race(
                 &self.substrate_endpoints(chain).await?,
                 |endpoint| async move {
-                    SubstrateClient::new(Arc::new(vec![endpoint]))
-                        .approval_outcome(
-                            chain,
-                            &execution.extrinsic,
-                            account,
-                            hash,
-                            approving,
-                            execution.through,
-                            OUTCOME_BLOCKS,
-                        )
-                        .await
+                    let client = SubstrateClient::new(Arc::new(vec![endpoint]));
+                    let mut outcome = None;
+                    if let Some(execution) = &session.execution {
+                        let approving = signatory_key(policy, &execution.signatory)?;
+                        let (found, through) = client
+                            .approval_outcome(
+                                chain,
+                                &execution.extrinsic,
+                                account,
+                                hash,
+                                &approving,
+                                execution.through,
+                                OUTCOME_BLOCKS,
+                            )
+                            .await?;
+                        match found {
+                            Some(ApprovalOutcome::Executed(true)) => return Ok(Look::Executed),
+                            None if through < execution.last_valid => {
+                                return Ok(Look::Waiting(through));
+                            }
+                            found => outcome = Some(found),
+                        }
+                    }
+                    let snapshot = client.multisig_snapshot(chain, account, hash).await?;
+                    let in_flight =
+                        in_flight(&client, chain, &snapshot, policy, &session.sent).await?;
+                    let (prior, notice) = match outcome {
+                        None => (Some(base), None),
+                        // The pallet ended the operation and dispatched its
+                        // call, which failed: it starts again.
+                        Some(Some(ApprovalOutcome::Executed(_))) => (
+                            None,
+                            Some(
+                                "The approvals met the threshold, but the network refused the transfer: nothing was sent, and it needs every approval again.",
+                            ),
+                        ),
+                        // The operation ended otherwise, executed or
+                        // cancelled: the session shows it so.
+                        Some(_) if snapshot.pending.is_none() => (Some(base), None),
+                        // Every block that could hold it is finalized
+                        // without it.
+                        Some(None) => (
+                            Some(base),
+                            Some(
+                                "The approval that was to execute the transfer expired before a block took it; nothing was sent.",
+                            ),
+                        ),
+                        Some(Some(ApprovalOutcome::Failed | ApprovalOutcome::Approved)) => (
+                            Some(base),
+                            Some(
+                                "The approval that was to execute the transfer did not execute it; nothing was sent.",
+                            ),
+                        ),
+                    };
+                    // A runtime that changed since is refused at the next
+                    // approval.
+                    let current = observed(
+                        &client,
+                        &snapshot,
+                        policy,
+                        call,
+                        session.indices,
+                        prior,
+                        in_flight,
+                    )
+                    .await?;
+                    Ok::<_, SpectraBridgeError>(Look::Current(current, notice))
                 },
             )
             .await?
         };
-        let refusal = match outcome {
-            Some(ApprovalOutcome::Executed(true)) => {
-                stored.body = SessionBody::Substrate(SubstrateSession {
+        let (updated, submitted, notice) = match look {
+            Look::Executed => (
+                SubstrateSession {
                     execution: None,
                     ..session.clone()
-                });
-                stored.submitted_txid = Some(execution.extrinsic);
-                return Ok(());
-            }
-            None if through < execution.last_valid => {
-                stored.body = SessionBody::Substrate(SubstrateSession {
-                    execution: Some(Execution {
-                        through,
-                        ..execution
-                    }),
-                    ..session.clone()
-                });
-                self.multisig_save(stored).await?;
-                return Err(SpectraBridgeError::invalid(
-                    "The approval that executes the transfer is not in a finalized block yet; try again shortly.",
-                ));
-            }
-            // Every block that could hold it is finalized without it.
-            None => SpectraBridgeError::invalid(
-                "The approval that was to execute the transfer expired before a block took it; nothing was sent.",
+                },
+                session
+                    .execution
+                    .as_ref()
+                    .map(|execution| execution.extrinsic.clone()),
+                None,
             ),
-            // The pallet ended the operation before dispatching its call.
-            Some(ApprovalOutcome::Executed(_)) => SpectraBridgeError::invalid(
-                "The approvals met the threshold, but the network refused the transfer: nothing was sent, and it needs every approval again.",
-            ),
-            Some(ApprovalOutcome::Failed | ApprovalOutcome::Approved) => {
-                SpectraBridgeError::invalid(
-                    "The approval that was to execute the transfer did not execute it; nothing was sent.",
-                )
+            Look::Waiting(through) => {
+                let mut waiting = session.clone();
+                if let Some(execution) = &mut waiting.execution {
+                    execution.through = through;
+                }
+                (waiting, None, None)
             }
+            Look::Current(current, notice) => (current, None, notice),
         };
-        // A runtime that changed since is refused at the next approval.
-        let indices = session.indices;
-        let (policy_ref, call_ref) = (&policy, &call);
-        let current = crate::api::http::race(
-            &self.substrate_endpoints(chain).await?,
-            |endpoint| async move {
-                let client = SubstrateClient::new(Arc::new(vec![endpoint]));
-                let snapshot = client.multisig_snapshot(chain, &account, &hash).await?;
-                observed(&client, &snapshot, policy_ref, call_ref, indices, &[]).await
-            },
-        )
-        .await?;
-        stored.body = SessionBody::Substrate(current);
-        self.multisig_save(stored).await?;
-        Err(refusal)
+        if updated != session || submitted.is_some() {
+            stored.body = SessionBody::Substrate(updated);
+            if submitted.is_some() {
+                stored.submitted_txid = submitted;
+            }
+            self.multisig_save(stored).await?;
+        }
+        Ok(notice.map(SpectraBridgeError::invalid))
     }
 }
 

@@ -75,29 +75,31 @@ fn set(value: &Value) -> Result<&[Value], SendError> {
     }
 }
 
-/// An output's address as a person pastes it: bech32 under `chain`'s
-/// network's prefix, taken only where the rule a recipient is held to
-/// (`validation::address`) takes it, a Shelley payment address (CIP-19
-/// types 0 to 7) of that network whose length fits its type. A Byron
-/// address, whose CBOR starts with the array header 0x82, is refused as one,
-/// as a send's recipient is; a Shelley header naming the other network as
-/// another network's; anything else, a reward address included, as unread.
+/// An output's address as a person pastes it, taken only where the rule a
+/// recipient is held to (`validation::address`) takes it: a Shelley payment
+/// address (CIP-19 types 0 to 7) of `chain`'s network whose length fits its
+/// type, in bech32 under the network's prefix, or a Byron address (type 8,
+/// whose CBOR starts with the array header 0x82) of that network, in base58.
+/// A Shelley header naming the other network, or a Byron address naming
+/// another network's magic, is refused as another network's; anything else,
+/// a reward address included, as unread.
 fn address(bytes: &[u8], chain: Chain) -> Result<String, SendError> {
     let header = *bytes.first().ok_or_else(unread)?;
-    if header == 0x82 {
-        return Err(SendError::invalid(
-            "The transaction pays a Byron address; a multisig session pays Shelley addresses alone.",
-        ));
-    }
     let mainnet = !chain.is_testnet();
-    if header >> 4 <= 7 && header & 0x0f == u8::from(!mainnet) {
-        return Err(SendError::invalid(
-            "This transaction is for another network.",
-        ));
-    }
-    let hrp = bech32::Hrp::parse(if mainnet { "addr" } else { "addr_test" })
-        .map_err(SendError::invalid)?;
-    let text = bech32::encode::<bech32::Bech32>(hrp, bytes).map_err(|_| unread())?;
+    let another_network = || SendError::invalid("This transaction is for another network.");
+    let text = if header >> 4 == 8 {
+        if !crate::derivation::cardano::byron_on(bytes, chain).map_err(|_| unread())? {
+            return Err(another_network());
+        }
+        bs58::encode(bytes).into_string()
+    } else {
+        if header >> 4 <= 7 && header & 0x0f == u8::from(!mainnet) {
+            return Err(another_network());
+        }
+        let hrp = bech32::Hrp::parse(if mainnet { "addr" } else { "addr_test" })
+            .map_err(SendError::invalid)?;
+        bech32::encode::<bech32::Bech32>(hrp, bytes).map_err(|_| unread())?
+    };
     if !crate::send::flow::is_valid_send_address(chain, text.clone()) {
         return Err(unread());
     }

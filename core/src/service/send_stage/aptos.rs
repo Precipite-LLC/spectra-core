@@ -9,6 +9,12 @@ use crate::send::preview_types::SendPreview;
 /// APT as `coin::transfer` names it.
 const APT: &str = "0x1::aptos_coin::AptosCoin";
 
+/// How many seconds past a transaction's expiration this device's clock
+/// must be before a node's word that it never landed is asked for: a node
+/// that dates its ledger past the expiration sooner is ahead of the clock
+/// the expiration was set by.
+const UNLANDED_MARGIN_SECS: u64 = 60;
+
 impl WalletService {
     /// Recheck a prepared Aptos transaction against the chain: its network,
     /// sequence number and expiration, the balances that pay it, and a
@@ -233,6 +239,78 @@ impl WalletService {
                 return Err(SpectraBridgeError::failure("Not a Aptos transaction"));
             }
         })
+    }
+
+    /// Whether a signed transaction that a status read did not find landed:
+    /// once its expiration is [`UNLANDED_MARGIN_SECS`] behind this device's
+    /// clock, a verified node whose latest ledger is dated at or past the
+    /// expiration, and which holds the sender's next sequence number there
+    /// at the transaction's ([`AptosClient::fetch_account_sequence_at_ledger`]),
+    /// proves it never landed. The framework's prologue runs a transaction
+    /// only while the block's time in whole seconds is short of its
+    /// expiration and only at its sender's next sequence number, which a
+    /// committed transaction moves on, failed or not; block times never go
+    /// back. The same node, asked next, holding it committed gives its
+    /// outcome. Open until then, while the node holds another sequence
+    /// number, and while it holds the transaction uncommitted. Every
+    /// `PreparedPayload::Aptos` is one: a coin or fungible-asset transfer,
+    /// and a delegation-pool staking call.
+    pub(in crate::service) async fn aptos_unlanded(
+        &self,
+        chain: Chain,
+        stored: &StoredSend,
+    ) -> Result<crate::service::pending_status::UnlandedSend, SpectraBridgeError> {
+        use crate::api::error::ApiError;
+        use crate::api::transaction_status::TransactionStatus;
+        use crate::service::pending_status::UnlandedSend;
+        let PreparedPayload::Aptos(prepared) = &stored.prepared else {
+            return Ok(UnlandedSend::Open);
+        };
+        let Some(hash) = stored
+            .submission
+            .as_ref()
+            .and_then(|submission| submission.transaction_hash.as_deref())
+        else {
+            return Ok(UnlandedSend::Open);
+        };
+        if crate::store::now_unix()
+            < prepared.expiration.saturating_add(UNLANDED_MARGIN_SECS) as f64
+        {
+            return Ok(UnlandedSend::Open);
+        }
+        // The signing message is the RawTransaction's prefix hash, then its
+        // sender: the account whose sequence number the transaction takes.
+        let Some(sender) = prepared.message.get(32..64) else {
+            return Ok(UnlandedSend::Open);
+        };
+        let sender = format!("0x{}", hex::encode(sender));
+        let endpoints = self
+            .endpoints_for(chain, &[EndpointCapability::Verification])
+            .await?;
+        Ok(crate::api::http::race(&endpoints, |endpoint| {
+            let sender = &sender;
+            async move {
+                let node = AptosClient::new(Arc::new(vec![endpoint]));
+                let (sequence, ledger_micros) =
+                    node.fetch_account_sequence_at_ledger(sender).await?;
+                if ledger_micros / 1_000_000 < prepared.expiration {
+                    return Err(ApiError::rejected(
+                        "Aptos node's ledger has not reached the transaction's expiration",
+                    ));
+                }
+                match node.find_transaction(hash).await? {
+                    None if sequence == prepared.sequence => Ok(UnlandedSend::Expired),
+                    None => Err(ApiError::rejected(
+                        "Aptos account's sequence number is not the transaction's",
+                    )),
+                    Some(TransactionStatus::Pending) => Err(ApiError::rejected(
+                        "Aptos node holds the transaction uncommitted",
+                    )),
+                    Some(status) => Ok(UnlandedSend::Landed(status)),
+                }
+            }
+        })
+        .await?)
     }
 
     /// Whether a signed Aptos transaction can no longer land.

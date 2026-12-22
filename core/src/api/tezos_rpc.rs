@@ -218,6 +218,27 @@ impl TezosClient {
         account_from(&answer)
     }
 
+    /// The counter of `address`'s last manager operation in the state block
+    /// `block` (its hash) left: naming the block by hash pins the read to
+    /// that block on whichever server answers. An implicit account the
+    /// block does not hold answers the global counter, which every account's
+    /// counter is created at and every manager operation advances.
+    pub(crate) async fn fetch_counter_at(
+        &self,
+        block: &str,
+        address: &str,
+    ) -> Result<u64, ApiError> {
+        let answer = self
+            .get(&format!(
+                "/chains/main/blocks/{block}/context/contracts/{address}/counter"
+            ))
+            .await?;
+        answer
+            .as_str()
+            .and_then(|counter| counter.parse().ok())
+            .or_decode("Tezos counter: not a number")
+    }
+
     /// What `address` can spend, in mutez: an implicit account's or a
     /// contract's balance. An account the chain does not hold has none.
     pub(crate) async fn fetch_balance(&self, address: &str) -> Result<u128, ApiError> {

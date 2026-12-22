@@ -55,64 +55,77 @@ impl SolanaTransfer {
     }
 }
 
-#[derive(Debug, Clone)]
-pub struct SplBalance {
+/// One token account of a `getTokenAccountsByOwner` answer.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SplAccount {
+    pub address: String,
+    /// The token program that owns it, which owns its mint too.
+    pub program: String,
     pub mint: String,
-    pub balance_raw: u128,
+    pub amount: u128,
     pub decimals: u8,
+    /// Frozen by the mint's freeze authority: nothing leaves it.
+    pub frozen: bool,
+    /// A Token-2022 non-transferable token's (`NonTransferableAccount`):
+    /// nothing leaves it either.
+    pub non_transferable: bool,
 }
 
-/// Each token account in a `getTokenAccountsByOwner` answer, summed into
-/// `into` per mint. An account that does not parse refuses the answer:
-/// leaving it out would report less than the owner holds.
-fn sum_token_accounts(answer: &Value, into: &mut Vec<SplBalance>) -> Result<(), ApiError> {
-    let accounts = answer
+/// Each token account in a `getTokenAccountsByOwner` answer. An account
+/// that does not parse refuses the answer: leaving it out would report less
+/// than the owner holds.
+fn token_accounts(answer: &Value) -> Result<Vec<SplAccount>, ApiError> {
+    answer
         .get("value")
-        .and_then(|v| v.as_array())
-        .or_decode("getTokenAccountsByOwner: missing account list")?;
-    for account in accounts {
-        let info = account
-            .pointer("/account/data/parsed/info")
-            .or_decode("SPL account: missing parsed info")?;
-        let mint = info
-            .get("mint")
-            .and_then(|v| v.as_str())
-            .or_decode("SPL account: missing mint")?;
-        let amount = info
-            .get("tokenAmount")
-            .or_decode("SPL account: missing tokenAmount")?;
-        let raw: u128 = amount
-            .get("amount")
-            .and_then(|v| v.as_str())
-            .or_decode("SPL account: missing amount")?
-            .parse()
-            .map_err(|_| ApiError::Decode("SPL account: invalid amount".into()))?;
-        let decimals = crate::api::checked_token_decimals(u128::from(
-            amount
-                .get("decimals")
-                .and_then(|v| v.as_u64())
-                .or_decode("SPL account: missing decimals")?,
-        ))?;
-        match into.iter_mut().find(|balance| balance.mint == mint) {
-            Some(existing) => {
-                if existing.decimals != decimals {
-                    return Err(ApiError::Decode(
-                        "SPL accounts disagree on mint decimals".into(),
-                    ));
-                }
-                existing.balance_raw = existing
-                    .balance_raw
-                    .checked_add(raw)
-                    .or_decode("SPL balance overflow")?;
-            }
-            None => into.push(SplBalance {
-                mint: mint.to_string(),
-                balance_raw: raw,
-                decimals,
-            }),
-        }
-    }
-    Ok(())
+        .and_then(Value::as_array)
+        .or_decode("getTokenAccountsByOwner: missing account list")?
+        .iter()
+        .map(|account| {
+            let text = |pointer: &str, missing: &'static str| {
+                account
+                    .pointer(pointer)
+                    .and_then(Value::as_str)
+                    .map(str::to_string)
+                    .or_decode(missing)
+            };
+            let info = account
+                .pointer("/account/data/parsed/info")
+                .or_decode("SPL account: missing parsed info")?;
+            let amount = info
+                .get("tokenAmount")
+                .or_decode("SPL account: missing tokenAmount")?;
+            Ok(SplAccount {
+                address: text("/pubkey", "SPL account: missing address")?,
+                program: text("/account/owner", "SPL account: missing program")?,
+                mint: text(
+                    "/account/data/parsed/info/mint",
+                    "SPL account: missing mint",
+                )?,
+                amount: amount
+                    .get("amount")
+                    .and_then(Value::as_str)
+                    .or_decode("SPL account: missing amount")?
+                    .parse()
+                    .map_err(|_| ApiError::Decode("SPL account: invalid amount".into()))?,
+                decimals: crate::api::checked_token_decimals(u128::from(
+                    amount
+                        .get("decimals")
+                        .and_then(Value::as_u64)
+                        .or_decode("SPL account: missing decimals")?,
+                ))?,
+                frozen: match info.get("state").and_then(Value::as_str) {
+                    Some("initialized") => false,
+                    Some("frozen") => true,
+                    _ => return Err(ApiError::decode("SPL account: not initialized")),
+                },
+                non_transferable: info["extensions"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .any(|extension| extension["extension"] == "nonTransferableAccount"),
+            })
+        })
+        .collect()
 }
 
 // ── Solana client
@@ -474,17 +487,13 @@ impl SolanaClient {
         Ok(out)
     }
 
-    /// Every SPL token account the owner holds, in one call.
-    ///
-    /// `getTokenAccountsByOwner` filtered by `programId` rather than by mint
-    /// returns the lot, and the parsed account carries the mint's own
-    /// `decimals` — so discovery answers "what does this address hold" and
-    /// "how is it denominated" together, without a catalog and without an
-    /// indexer.
-    /// Every token the owner holds under the SPL Token and Token-2022
-    /// programs, one row per mint. A program that will not answer refuses
-    /// the listing: skipping it would report what it holds as nothing.
-    pub async fn fetch_all_spl_balances(&self, owner: &str) -> Result<Vec<SplBalance>, ApiError> {
+    /// Every token account the owner holds under the SPL Token and
+    /// Token-2022 programs. `getTokenAccountsByOwner` filtered by `programId`
+    /// rather than by mint returns the lot, and the parsed account carries
+    /// the mint's own `decimals`, so discovery needs neither a catalog nor
+    /// an indexer. A program that will not answer refuses the listing:
+    /// skipping it would report what it holds as nothing.
+    pub async fn fetch_all_spl_accounts(&self, owner: &str) -> Result<Vec<SplAccount>, ApiError> {
         let mut out = Vec::new();
         for program in TOKEN_PROGRAMS {
             let answer = self
@@ -497,20 +506,17 @@ impl SolanaClient {
                     ]),
                 )
                 .await?;
-            sum_token_accounts(&answer, &mut out)?;
+            out.extend(token_accounts(&answer)?);
         }
-        // A closed or emptied account is not a holding.
-        out.retain(|balance| balance.balance_raw > 0);
         Ok(out)
     }
 
-    /// The owner's balance of one mint, or `None` when it has no account for
-    /// it, which is a real zero.
-    pub async fn fetch_spl_balance(
+    /// Every token account of one mint the owner holds; none is a real zero.
+    pub async fn fetch_spl_accounts(
         &self,
         owner: &str,
         mint: &str,
-    ) -> Result<Option<SplBalance>, ApiError> {
+    ) -> Result<Vec<SplAccount>, ApiError> {
         let answer = self
             .call(
                 "getTokenAccountsByOwner",
@@ -521,14 +527,13 @@ impl SolanaClient {
                 ]),
             )
             .await?;
-        let mut found = Vec::new();
-        sum_token_accounts(&answer, &mut found)?;
-        if found.iter().any(|balance| balance.mint != mint) {
+        let accounts = token_accounts(&answer)?;
+        if accounts.iter().any(|account| account.mint != mint) {
             return Err(ApiError::Decode(
                 "getTokenAccountsByOwner answered for another mint".into(),
             ));
         }
-        Ok(found.pop())
+        Ok(accounts)
     }
 
     pub async fn fetch_recent_blockhash(&self) -> Result<String, ApiError> {
@@ -806,10 +811,19 @@ mod balance_read_tests {
     use super::*;
     use wiremock::{Mock, MockServer, Request, ResponseTemplate, matchers::any};
 
+    /// Each account is read with its address, program, state and whether it
+    /// holds a non-transferable token; one that does not read, or of another
+    /// mint than asked, refuses the answer.
     #[tokio::test]
     async fn spl_empty_accounts_are_zero_but_malformed_accounts_are_errors() {
+        fn holding(mint: &str, raw: &str, decimals: u64, state: &str, extensions: Value) -> Value {
+            json!({"pubkey": format!("{mint}-{raw}"), "account": {"owner": TOKEN_PROGRAMS[1], "data": {
+                "program": "spl-token-2022", "parsed": {"type": "account", "info": {
+                    "mint": mint, "owner": "owner", "state": state, "extensions": extensions,
+                    "tokenAmount": {"amount": raw, "decimals": decimals}}}}}})
+        }
         fn account(mint: &str, raw: &str, decimals: u64) -> Value {
-            json!({"account":{"data":{"parsed":{"info":{"mint":mint,"tokenAmount":{"amount":raw,"decimals":decimals}}}}}})
+            holding(mint, raw, decimals, "initialized", json!([]))
         }
         async fn answering(accounts: Value) -> (MockServer, SolanaClient) {
             let server = MockServer::start().await;
@@ -825,34 +839,61 @@ mod balance_read_tests {
             let client = SolanaClient::new(std::sync::Arc::new(vec![server.uri()]));
             (server, client)
         }
+        let soulbound =
+            json!([{"extension": "immutableOwner"}, {"extension": "nonTransferableAccount"}]);
         for (accounts, expected) in [
-            (json!([]), Some(None)),
+            (json!([]), Some(vec![])),
             (
-                json!([account("mint", "10", 6), account("mint", "20", 6)]),
-                Some(Some(30)),
+                json!([
+                    account("mint", "10", 6),
+                    holding("mint", "20", 6, "frozen", json!([])),
+                    holding("mint", "30", 6, "initialized", soulbound),
+                ]),
+                Some(vec![
+                    ("mint-10".to_string(), 10, false, false),
+                    ("mint-20".to_string(), 20, true, false),
+                    ("mint-30".to_string(), 30, false, true),
+                ]),
             ),
             (json!([{}]), None),
             (json!([account("mint", "bad", 6)]), None),
-            (
-                json!([account("mint", "1", 6), account("mint", "1", 9)]),
-                None,
-            ),
             (json!([account("mint", "1", 39)]), None),
             (json!([account("other", "1", 6)]), None),
+            (
+                json!([holding("mint", "1", 6, "uninitialized", json!([]))]),
+                None,
+            ),
         ] {
             let (_server, client) = answering(accounts).await;
-            let result = client.fetch_spl_balance("owner", "mint").await;
+            let result = client.fetch_spl_accounts("owner", "mint").await;
             match expected {
                 None => assert!(result.is_err()),
-                Some(None) => assert!(result.unwrap().is_none()),
-                Some(Some(raw)) => assert_eq!(result.unwrap().unwrap().balance_raw, raw),
+                Some(expected) => assert_eq!(
+                    result
+                        .unwrap()
+                        .into_iter()
+                        .map(|account| {
+                            assert_eq!(
+                                (account.program.as_str(), account.decimals),
+                                (TOKEN_PROGRAMS[1], 6)
+                            );
+                            (
+                                account.address,
+                                account.amount,
+                                account.frozen,
+                                account.non_transferable,
+                            )
+                        })
+                        .collect::<Vec<_>>(),
+                    expected
+                ),
             }
         }
         // The listing reads every account the same way: one without its mint
         // refuses the listing rather than leaving the token out.
         let unnamed = json!([{"account":{"data":{"parsed":{"info":{"tokenAmount":{"amount":"5","decimals":6}}}}}}]);
         let (_server, client) = answering(unnamed).await;
-        assert!(client.fetch_all_spl_balances("owner").await.is_err());
+        assert!(client.fetch_all_spl_accounts("owner").await.is_err());
     }
 
     /// Withheld transfer fees whose total overflows refuse the listing

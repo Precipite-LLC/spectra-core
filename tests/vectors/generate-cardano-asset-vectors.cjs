@@ -1,11 +1,15 @@
 // Cardano transfers that carry native assets, built by the Cardano
 // Serialization Library from explicit inputs, outputs, fee and TTL: a token
 // sent from mixed inputs with its minimum ADA, an ADA send spending a
-// token-bearing input whose tokens return as change, and change holding two
-// policies' assets. Each records CSL's minimum ADA per output and minimum
-// fee, and the transaction signed with the abandon-phrase payment key.
+// token-bearing input whose tokens return as change, change holding two
+// policies' assets, and payments to Byron addresses: an Icarus address
+// CSL derives, and one carrying a derivation path of 64 bytes, the most the
+// ledger's UTXO rule lets an output's Byron address carry, whose bytes CSL
+// reads back. Each records CSL's minimum ADA per output and minimum fee, and
+// the transaction signed with the abandon-phrase payment key.
 // node tests/vectors/generate-cardano-asset-vectors.cjs
 const fs = require('node:fs');
+const zlib = require('node:zlib');
 const C = require('@emurgo/cardano-serialization-lib-nodejs');
 
 const witness = JSON.parse(fs.readFileSync('core/tests/fixtures/cardano-emurgo-witness.json', 'utf8'));
@@ -64,6 +68,35 @@ function build(name, inputs, outputs, fee, ttl) {
   };
 }
 
+const check = (condition, message) => { if (!condition) throw new Error(message); };
+const head = (major, n) => {
+  if (n < 24) return Buffer.from([(major << 5) | n]);
+  if (n < 0x100) return Buffer.from([(major << 5) | 24, n]);
+  if (n < 0x10000) { const b = Buffer.alloc(3); b[0] = (major << 5) | 25; b.writeUInt16BE(n, 1); return b; }
+  const b = Buffer.alloc(5); b[0] = (major << 5) | 26; b.writeUInt32BE(n, 1); return b;
+};
+const cborBytes = bytes => Buffer.concat([head(2, bytes.length), bytes]);
+// [#6.24(bytes .cbor [root, {1: bytes .cbor bytes payload}, 0]), crc32]:
+// a key's Byron address on mainnet carrying a derivation path.
+const byronWithPath = (root, payload) => {
+  const attributes = Buffer.concat([head(5, 1), head(0, 1), cborBytes(cborBytes(payload))]);
+  const inner = Buffer.concat([head(4, 3), cborBytes(root), attributes, head(0, 0)]);
+  return Buffer.concat([head(4, 2), Buffer.from([0xd8, 0x18]), cborBytes(inner), head(0, zlib.crc32(inner))]);
+};
+const byronIcarus = C.ByronAddress.icarus_from_key(
+  C.Bip32PrivateKey.from_bip39_entropy(Buffer.alloc(16, 0x5a), Buffer.alloc(0)).to_public(), 764824073);
+const byronLongest = C.ByronAddress.from_bytes(byronWithPath(Buffer.alloc(28, 0x33), Buffer.alloc(64, 0x44)));
+const byron = [byronIcarus, byronLongest].map(address => {
+  const bytes = Buffer.from(address.to_bytes());
+  check(C.ByronAddress.is_valid(address.to_base58()), 'byron: CSL reads the base58');
+  check(address.byron_protocol_magic() === 764824073, 'byron: mainnet magic');
+  check(bytes.readUInt32BE(bytes.length - 4) > 0xffff, 'byron: a CRC of four bytes');
+  return { text: address.to_base58(), bytes: bytes.toString('hex'), attributes: Buffer.from(address.attributes()).toString('hex') };
+});
+let corrupt = byronWithPath(Buffer.alloc(28, 0x33), Buffer.alloc(64, 0x44));
+corrupt[corrupt.length - 1] ^= 1;
+check((() => { try { C.ByronAddress.from_bytes(corrupt); return false; } catch { return true; } })(), 'byron: CSL refuses a CRC that fails');
+
 const hash = byte => byte.repeat(32);
 const asset = (policy, name, quantity) => ({ policy, name, quantity });
 const cases = [
@@ -93,12 +126,31 @@ const cases = [
     { address: sender.toString('hex'), lovelace: '6800000', assets: [
       asset(POLICY_B, 'ffff', '1'), asset(POLICY_A, 'cafe0000', '2'), asset(POLICY_A, 'ff', '3'), asset(POLICY_B, '00', '4')] },
   ], '200000', 100),
+  // ADA to an Icarus Byron address.
+  build('byron_send', [
+    { tx_hash: hash('55'), tx_index: 2, lovelace: '4000000', assets: [] },
+  ], [
+    { address: byron[0].bytes, lovelace: '2500000', assets: [] },
+    { address: sender.toString('hex'), lovelace: '1331463', assets: [] },
+  ], '168537', 100),
+  // A token to the longest Byron address with its minimum ADA.
+  build('byron_token_send', [
+    { tx_hash: hash('66'), tx_index: 0, lovelace: '6000000', assets: [asset(POLICY_A, '0102', '9')] },
+  ], [
+    { address: byron[1].bytes, lovelace: '1366270', assets: [asset(POLICY_A, '0102', '9')] },
+    { address: sender.toString('hex'), lovelace: '4446000', assets: [] },
+  ], '187730', 100),
 ];
+for (const { name, inputs, outputs, fee } of cases) {
+  const sum = rows => rows.reduce((total, row) => total + BigInt(row.lovelace), 0n);
+  check(sum(inputs) === sum(outputs) + BigInt(fee), `${name}: conserves`);
+}
 
 fs.writeFileSync('core/tests/fixtures/cardano-assets.json', JSON.stringify({
   provenance: '@emurgo/cardano-serialization-lib-nodejs 17.0.0',
   params,
   sender: sender.toString('hex'),
   recipient: recipient.toString('hex'),
+  byron,
   cases,
 }, null, 2) + '\n');

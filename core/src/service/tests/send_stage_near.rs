@@ -36,6 +36,13 @@ struct Account {
     decimals: u8,
     gas_price: u128,
     nep145: Nep145,
+    /// The height of the newest final block, whose state a query reads.
+    final_height: u64,
+    /// Whether the node holds a transaction looked up, final, and whether
+    /// it succeeded, once the first `unfound_reads` lookups have found
+    /// nothing.
+    found: Option<bool>,
+    unfound_reads: u32,
 }
 
 impl Default for Account {
@@ -48,6 +55,9 @@ impl Default for Account {
             decimals: 6,
             gas_price: 100_000_000,
             nep145: Nep145::Registered,
+            final_height: 10_000,
+            found: None,
+            unfound_reads: 0,
         }
     }
 }
@@ -65,7 +75,7 @@ fn b58(byte: u8) -> String {
 
 async fn near(account: Arc<Mutex<Account>>) -> wiremock::MockServer {
     node(move |_, body| {
-        let live = account.lock().unwrap();
+        let mut live = account.lock().unwrap();
         let params = &body["params"];
         let view = |value: Value| {
             json!({"result": serde_json::to_vec(&value).unwrap(), "logs": [], "block_height": 100})
@@ -86,7 +96,8 @@ async fn near(account: Arc<Mutex<Account>>) -> wiremock::MockServer {
             }
             "query" => match params["request_type"].as_str().unwrap() {
                 "view_access_key" => json!({"nonce": live.nonce, "permission":
-                    if live.full_access { json!("FullAccess") } else { json!({"FunctionCall": {}}) }}),
+                    if live.full_access { json!("FullAccess") } else { json!({"FunctionCall": {}}) },
+                    "block_height": live.final_height, "block_hash": b58(0x77)}),
                 // nearcore's answer for a name no account holds.
                 "view_account" if params["account_id"] == "nobody.near" => {
                     return Some(json!({"jsonrpc": "2.0", "id": body["id"], "error": {
@@ -130,6 +141,36 @@ async fn near(account: Arc<Mutex<Account>>) -> wiremock::MockServer {
                 }
                 other => panic!("unexpected query {other}"),
             },
+            "broadcast_tx_commit" => {
+                use base64::Engine;
+                let signed = base64::engine::general_purpose::STANDARD
+                    .decode(params[0].as_str().unwrap())
+                    .unwrap();
+                json!({"transaction": {"hash":
+                    crate::send::near::signed_transaction_hash(&signed).unwrap()}})
+            }
+            "tx" => {
+                let found = if live.unfound_reads > 0 {
+                    live.unfound_reads -= 1;
+                    None
+                } else {
+                    live.found
+                };
+                let Some(succeeded) = found else {
+                    // nearcore's answer, when asked to wait for nothing, for a
+                    // transaction it does not hold.
+                    return Some(json!({"jsonrpc": "2.0", "id": body["id"], "error": {
+                        "name": "HANDLER_ERROR", "cause": {"name": "UNKNOWN_TRANSACTION",
+                        "info": {"requested_transaction_hash": params["tx_hash"]}},
+                        "code": -32000, "message": "Server error"}}));
+                };
+                assert_eq!(params["wait_until"], "NONE");
+                json!({"final_execution_status": "FINAL",
+                    "transaction": {"hash": params["tx_hash"],
+                        "signer_id": params["sender_account_id"]},
+                    "status": if succeeded { json!({"SuccessValue": ""}) }
+                        else { json!({"Failure": {}}) }})
+            }
             other => panic!("unexpected NEAR request {other}"),
         };
         Some(json!({"jsonrpc": "2.0", "id": body["id"], "result": result}))
@@ -391,4 +432,82 @@ async fn a_reviewed_near_send_is_refused_at_signing_when_the_account_changed() {
     }
     *account.lock().unwrap() = Account::default();
     assert_eq!(wallet.sign(&built).await.unwrap().stage, SendStage::Signed);
+}
+
+/// A send no status read finds closes as failed for its expiry once the
+/// newest final block a node holds is more than the validity period above
+/// the block the send references, and the signing key's nonce in the state
+/// that block left is below the send's. Not before, not while the nonce
+/// has reached the send's, and not when the node, asked after, finds the
+/// send: then it takes its outcome.
+#[tokio::test]
+async fn a_send_closes_as_expired_only_on_the_whole_proof() {
+    use crate::store::persistence_models::TransactionFailure;
+    use crate::store::wallet_domain::TransactionStatus as Status;
+    for found in [None, Some(true), Some(false)] {
+        let (wallet, _server, account) = wallet().await;
+        let built = wallet.build(native(&wallet)).await.unwrap();
+        let signed = wallet.sign(&built).await.unwrap();
+        let sent = wallet.broadcast(&signed).await.unwrap();
+        assert_eq!(sent.transaction_hash, signed.transaction_hash);
+        let service = &wallet.service;
+        let poll = || async {
+            for tracker in service.status_trackers.write().await.values_mut() {
+                tracker.next_check_at_unix = 0.0;
+            }
+            service
+                .poll_pending_transactions(Chain::Near)
+                .await
+                .unwrap()
+        };
+        let record = || async {
+            service
+                .transaction(built.id.clone())
+                .await
+                .unwrap()
+                .unwrap()
+        };
+        // The send references the final block at 10,000.
+        let last = 10_000 + 86_400;
+
+        if found.is_none() {
+            // The final block is still within the period.
+            account.lock().unwrap().final_height = last;
+            assert!(poll().await.is_empty());
+            assert_eq!(record().await.status, Status::Pending);
+            // The key's nonce has reached the send's.
+            account.lock().unwrap().final_height = last + 1;
+            account.lock().unwrap().nonce = 8;
+            assert!(poll().await.is_empty());
+            assert_eq!(record().await.status, Status::Pending);
+        }
+
+        {
+            let mut account = account.lock().unwrap();
+            account.final_height = last + 1;
+            account.nonce = 7;
+            if found.is_some() {
+                account.found = found;
+                // The status read finds nothing; the read after the window does.
+                account.unfound_reads = 1;
+            }
+        }
+        assert_eq!(poll().await.len(), 1);
+        let closed = record().await;
+        match found {
+            None => {
+                assert_eq!(closed.status, Status::Failed);
+                assert_eq!(closed.failure_reason, Some(TransactionFailure::Expired));
+            }
+            Some(succeeded) => {
+                let status = if succeeded {
+                    Status::Confirmed
+                } else {
+                    Status::Failed
+                };
+                assert_eq!(closed.status, status);
+                assert_ne!(closed.failure_reason, Some(TransactionFailure::Expired));
+            }
+        }
+    }
 }

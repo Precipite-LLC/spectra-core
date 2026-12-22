@@ -2,8 +2,8 @@
 //! key derivation, and CIP-19 Shelley address encoding
 //!
 //! - Decoding reads Shelley bech32 (`addr1` / `addr_test1`) and Byron
-//!   base58, as a dApp's transaction may carry either; a recipient must be a
-//!   Shelley address of its network (`validation/address.rs`).
+//!   base58; a recipient must be either of its network
+//!   (`validation/address.rs`).
 //! - Derivation uses CIP-3 Icarus + CIP-1852: BIP-39 entropy → PBKDF2 root
 //!   xprv → BIP-32-Ed25519 (Khovratovich-Law) child walk → ed25519 keypair.
 //! - A phrase derives a CIP-19 base address (header type 0): the payment key
@@ -20,7 +20,9 @@ use zeroize::Zeroizing;
 
 // ── Address decoding ─────────────────────────────────────────────────────
 
-// Decode a Cardano address: bech32 for Shelley (addr1/addr_test1), base58check for Byron.
+/// Decode a Cardano address: bech32 for Shelley (`addr1`, `addr_test1`), and
+/// plain base58 for Byron, whose bytes must read as [`byron_magic`] reads
+/// them.
 pub(crate) fn decode_cardano_addr_bytes(address: &str) -> Result<Vec<u8>, DerivationError> {
     if address.starts_with("addr1") || address.starts_with("addr_test1") {
         bech32::decode(address)
@@ -28,11 +30,138 @@ pub(crate) fn decode_cardano_addr_bytes(address: &str) -> Result<Vec<u8>, Deriva
             .map_err(|e| DerivationError::Invalid(format!("cardano bech32 decode: {e}").into()))
     } else {
         let decoded = bs58::decode(address)
-            .with_check(None)
             .into_vec()
             .map_err(|e| DerivationError::Invalid(format!("cardano base58 decode: {e}").into()))?;
+        byron_magic(&decoded)?;
         Ok(decoded)
     }
+}
+
+/// The longest derivation-path payload an output's Byron address may carry:
+/// the ledger's UTXO rule refuses an output whose bootstrap attributes are
+/// longer (`OutputBootAddrAttrsTooBig`).
+const BYRON_PAYLOAD_LIMIT: usize = 64;
+
+/// The CBOR item `bytes` holds, refused unless it is all of `bytes` and
+/// written the one canonical way: definite lengths, each as short as it can
+/// be.
+fn canonical_cbor(bytes: &[u8]) -> Option<ciborium::Value> {
+    let value: ciborium::Value = ciborium::de::from_reader(bytes).ok()?;
+    let mut written = Vec::with_capacity(bytes.len());
+    ciborium::ser::into_writer(&value, &mut written).ok()?;
+    (written == bytes).then_some(value)
+}
+
+/// The protocol magic a Byron address's bytes name, `None` for mainnet's,
+/// which names none. Read as cardano-ledger reads the address of an output it
+/// takes: `[#6.24(bytes .cbor [root, attributes, type]), crc32]`, the CRC-32
+/// over the tagged bytes, a 28-byte root and nothing after the list.
+/// Refused beyond what the ledger refuses: a type other than a key's (0;
+/// a redeem address cannot be spent since Shelley), an attribute other than
+/// the derivation path (1) and the protocol magic (2), each at most once and
+/// in order, and anything not written canonically.
+pub(crate) fn byron_magic(bytes: &[u8]) -> Result<Option<u32>, DerivationError> {
+    use ciborium::Value;
+    const CRC: crc::Crc<u32> = crc::Crc::<u32>::new(&crc::CRC_32_ISO_HDLC);
+    let invalid = || DerivationError::invalid("Invalid Byron address");
+    let Some(Value::Array(outer)) = canonical_cbor(bytes) else {
+        return Err(invalid());
+    };
+    let [Value::Tag(24, inner), Value::Integer(crc)] = outer.as_slice() else {
+        return Err(invalid());
+    };
+    let Value::Bytes(inner) = inner.as_ref() else {
+        return Err(invalid());
+    };
+    if u32::try_from(*crc).ok() != Some(CRC.checksum(inner)) {
+        return Err(invalid());
+    }
+    let Some(Value::Array(parts)) = canonical_cbor(inner) else {
+        return Err(invalid());
+    };
+    let [
+        Value::Bytes(root),
+        Value::Map(attributes),
+        Value::Integer(kind),
+    ] = parts.as_slice()
+    else {
+        return Err(invalid());
+    };
+    if root.len() != 28 || u8::try_from(*kind).ok() != Some(0) {
+        return Err(invalid());
+    }
+    let mut magic = None;
+    let mut last = 0u8;
+    for (key, value) in attributes {
+        let (Value::Integer(key), Value::Bytes(value)) = (key, value) else {
+            return Err(invalid());
+        };
+        let key = u8::try_from(*key).map_err(|_| invalid())?;
+        if key <= last {
+            return Err(invalid());
+        }
+        last = key;
+        match (key, canonical_cbor(value)) {
+            (1, Some(Value::Bytes(payload))) if payload.len() <= BYRON_PAYLOAD_LIMIT => {}
+            (2, Some(Value::Integer(value))) => {
+                magic = Some(u32::try_from(value).map_err(|_| invalid())?);
+            }
+            _ => return Err(invalid()),
+        }
+    }
+    Ok(magic)
+}
+
+/// Whether a Byron address's bytes name `chain`'s network: no protocol magic
+/// on mainnet, the network's own on a testnet. (The ledger reads any magic as
+/// a testnet's; one of another testnet is not this one's.)
+pub(crate) fn byron_on(bytes: &[u8], chain: Chain) -> Result<bool, DerivationError> {
+    let network = chain.cardano_network_magic()?;
+    Ok(match byron_magic(bytes)? {
+        None => !chain.is_testnet(),
+        Some(magic) => chain.is_testnet() && u64::from(magic) == network,
+    })
+}
+
+/// The longest Byron address a recipient on `chain` can be: a derivation
+/// path at the ledger's limit, the network's magic on a testnet, and a CRC
+/// that takes four bytes. A quote priced for it never falls short.
+pub(crate) fn longest_byron_address(chain: Chain) -> Result<String, DerivationError> {
+    use ciborium::Value;
+    let cbor = |value: &Value| {
+        let mut out = Vec::new();
+        ciborium::ser::into_writer(value, &mut out).map_err(DerivationError::invalid)?;
+        Ok::<_, DerivationError>(out)
+    };
+    let mut attributes = vec![(
+        Value::Integer(1.into()),
+        Value::Bytes(cbor(&Value::Bytes(vec![0xff; BYRON_PAYLOAD_LIMIT]))?),
+    )];
+    if chain.is_testnet() {
+        let magic = chain.cardano_network_magic()?;
+        attributes.push((
+            Value::Integer(2.into()),
+            Value::Bytes(cbor(&Value::Integer(magic.into()))?),
+        ));
+    }
+    const CRC: crc::Crc<u32> = crc::Crc::<u32>::new(&crc::CRC_32_ISO_HDLC);
+    // The root varies until the CRC takes its full four bytes.
+    for seed in 0u8.. {
+        let inner = cbor(&Value::Array(vec![
+            Value::Bytes(vec![seed; 28]),
+            Value::Map(attributes.clone()),
+            Value::Integer(0.into()),
+        ]))?;
+        let crc = CRC.checksum(&inner);
+        if crc > u32::from(u16::MAX) {
+            let bytes = cbor(&Value::Array(vec![
+                Value::Tag(24, Box::new(Value::Bytes(inner))),
+                Value::Integer(crc.into()),
+            ]))?;
+            return Ok(bs58::encode(bytes).into_string());
+        }
+    }
+    unreachable!("a root whose CRC takes four bytes")
 }
 
 // ── BIP-32 path parsing ──────────────────────────────────────────────────

@@ -1008,6 +1008,60 @@ impl Account {
         (txid, 1, value)
     }
 
+    /// A transaction spending `spent`, outputs of transactions the indexer
+    /// serves, paying all but `fee` in one output and weighing `weight`
+    /// units (a multiple of four, past its unpadded size), its first
+    /// input's script padding it: served unconfirmed, and listed as
+    /// spending the first of `spent`, the indexer stating that fee and
+    /// weight. Its id.
+    fn spender(&self, spent: &[(String, u32)], fee: u64, weight: u64) -> String {
+        let mut ledger = self.ledger.lock().unwrap();
+        let value: u64 = spent
+            .iter()
+            .map(|(txid, vout)| {
+                bitcoin::consensus::encode::deserialize_hex::<bitcoin::Transaction>(
+                    &ledger.transactions[txid].0,
+                )
+                .unwrap()
+                .output[*vout as usize]
+                    .value
+                    .to_sat()
+            })
+            .sum();
+        let mut tx = bitcoin::Transaction {
+            version: bitcoin::transaction::Version::TWO,
+            lock_time: bitcoin::absolute::LockTime::ZERO,
+            input: spent
+                .iter()
+                .map(|(txid, vout)| bitcoin::TxIn {
+                    previous_output: bitcoin::OutPoint {
+                        txid: txid.parse().unwrap(),
+                        vout: *vout,
+                    },
+                    ..Default::default()
+                })
+                .collect(),
+            output: vec![bitcoin::TxOut {
+                value: bitcoin::Amount::from_sat(value - fee),
+                script_pubkey: bitcoin::ScriptBuf::from_bytes(P2PKH.to_vec()),
+            }],
+        };
+        let bare = tx.total_size() as u64;
+        let padding = (weight / 4 - bare) as usize;
+        let padding = if padding <= 252 { padding } else { padding - 2 };
+        tx.input[0].script_sig = bitcoin::ScriptBuf::from_bytes(vec![0x51; padding]);
+        assert_eq!(tx.weight().to_wu(), weight);
+        let txid = tx.compute_txid().to_string();
+        ledger.transactions.insert(
+            txid.clone(),
+            (bitcoin::consensus::encode::serialize_hex(&tx), 0),
+        );
+        ledger
+            .spenders
+            .push((txid.clone(), spent[0].clone(), fee, weight, false));
+        txid
+    }
+
     /// A Decred transaction whose second output pays `script` `value`, in
     /// its full serialization, that the indexer serves; the outpoint of
     /// that output. Its id is BLAKE-256 of its prefix.
@@ -2234,11 +2288,8 @@ async fn a_replacement_pays_for_the_transactions_spending_the_replaced_one() {
     .unwrap();
     // The recipient spends its output at 40 sat/vB, and another spends
     // that: 5,640 and 4,000 sat more to pay, 141 and 100 vB more evicted.
-    let spender = |serial: u8| hex::encode([serial; 32]);
-    account.ledger.lock().unwrap().spenders = vec![
-        (spender(1), (hash.clone(), 0), 5_640, 564, false),
-        (spender(2), (spender(1), 0), 4_000, 400, false),
-    ];
+    let first = account.spender(&[(hash.clone(), 0)], 5_640, 564);
+    account.spender(&[(first, 0)], 4_000, 400);
     let build = |rate: &str| {
         account
             .service
@@ -2271,21 +2322,16 @@ async fn a_replacement_pays_for_the_transactions_spending_the_replaced_one() {
 
     // 99 descendants are evicted with it, the most nodes relay; a 100th
     // is one too many.
-    let chain_of = |count: u8| {
-        (1..=count)
-            .map(|serial| {
-                let spent = if serial == 1 {
-                    hash.clone()
-                } else {
-                    spender(serial - 1)
-                };
-                (spender(serial), (spent, 0), 100, 400, false)
-            })
-            .collect::<Vec<_>>()
+    let chain_of = |count: usize| {
+        account.ledger.lock().unwrap().spenders.clear();
+        let mut spent = hash.clone();
+        for _ in 0..count {
+            spent = account.spender(&[(spent, 0)], 100, 400);
+        }
     };
-    account.ledger.lock().unwrap().spenders = chain_of(99);
+    chain_of(99);
     build("200").await.unwrap();
-    account.ledger.lock().unwrap().spenders = chain_of(100);
+    chain_of(100);
     let refused = build("200").await.unwrap_err();
     assert!(refused.to_string().contains("more than 100"), "{refused}");
 }
@@ -2332,11 +2378,8 @@ async fn a_replacement_pays_the_rate_of_the_best_chunk_of_what_it_evicts() {
     };
     // The recipient's child pays 20,000 over 440 units; its own child
     // 1,000 over 40,000.
-    let spender = |serial: u8| hex::encode([serial; 32]);
-    account.ledger.lock().unwrap().spenders = vec![
-        (spender(1), (hash.clone(), 0), 20_000, 440, false),
-        (spender(2), (spender(1), 0), 1_000, 40_000, false),
-    ];
+    let first = account.spender(&[(hash.clone(), 0)], 20_000, 440);
+    account.spender(&[(first, 0)], 1_000, 40_000);
     // The replaced coin and two more pay the recipient and change.
     let vsize = crate::send::bitcoin::estimate_vsize(
         [own.as_slice(); 3],
@@ -2390,8 +2433,7 @@ async fn a_replacement_reads_what_it_evicts_again_before_it_is_signed() {
             .sign_send(built.id.clone(), built.review_digest.clone(), None, None)
     };
     // The recipient spends its output at 40 sat/vB.
-    account.ledger.lock().unwrap().spenders =
-        vec![(hex::encode([1; 32]), (hash, 0), 5_640, 564, false)];
+    account.spender(&[(hash, 0)], 5_640, 564);
     let refused = sign().await.unwrap_err();
     assert!(
         refused
@@ -2438,8 +2480,7 @@ async fn a_replacement_reads_what_it_evicts_again_before_it_is_broadcast() {
     };
     let submitted = account.ledger.lock().unwrap().submitted.len();
     // The recipient spends its output at 40 sat/vB.
-    account.ledger.lock().unwrap().spenders =
-        vec![(hex::encode([1; 32]), (hash.clone(), 0), 5_640, 564, false)];
+    account.spender(&[(hash.clone(), 0)], 5_640, 564);
     let refused = broadcast().await.unwrap_err();
     assert!(
         refused
@@ -2473,12 +2514,14 @@ async fn a_replacement_reads_what_it_evicts_again_before_it_is_broadcast() {
     );
 }
 
-/// A replacement a node took before its first recorded broadcast is no
-/// longer read against the replaced send, which the indexer then no longer
-/// knows: served by the indexer, it is sent. Served by neither, it is
-/// refused.
+/// A send the indexer no longer knows, as once it left the mempools or a
+/// node took a replacement of it, evicts nothing the indexer lists: its
+/// replacement pays for it alone, is signed from the inputs of its own
+/// signed bytes and is sent, and the send's record is marked replaced.
 #[tokio::test]
-async fn a_replacement_the_indexer_serves_is_sent_though_the_replaced_send_is_gone() {
+async fn a_send_the_indexer_no_longer_knows_is_replaced_against_itself() {
+    use crate::store::persistence_models::TransactionFailure;
+    use crate::store::wallet_domain::TransactionStatus;
     let chain = Chain::BitcoinTestnet;
     let account = Account::new(chain).await;
     account.fund(&account.root, 1, 100_000);
@@ -2486,40 +2529,30 @@ async fn a_replacement_the_indexer_serves_is_sent_though_the_replaced_send_is_go
     request.fee_rate_svb = Some("2".into());
     let original =
         sign_and_broadcast(&account, account.service.build_send(request).await.unwrap()).await;
-    let built = account
-        .service
-        .build_bitcoin_replacement(original.id.clone(), "10".into(), false)
-        .await
-        .unwrap();
-    let signed = account
-        .service
-        .sign_send(built.id, built.review_digest, None, None)
-        .await
-        .unwrap();
-    let broadcast = || {
-        account
-            .service
-            .broadcast_send(signed.id.clone(), vec![account.server.uri()])
-    };
-    let hash = signed.transaction_hash.clone().unwrap();
     account
         .ledger
         .lock()
         .unwrap()
         .gone
         .insert(original.transaction_hash.clone().unwrap());
-    assert!(broadcast().await.is_err());
-    {
-        let mut ledger = account.ledger.lock().unwrap();
-        ledger.accepted_hash = hash.clone();
-        ledger
-            .transactions
-            .insert(hash, (signed.signed_payload.clone().unwrap(), 0));
-    }
-    let sent = broadcast().await.unwrap();
+    let built = account
+        .service
+        .build_bitcoin_replacement(original.id.clone(), "10".into(), false)
+        .await
+        .unwrap();
+    let replacement = sign_and_broadcast(&account, built).await;
+    let record = account
+        .service
+        .history_record(&original.id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(record.status, TransactionStatus::Failed);
     assert_eq!(
-        sent.attempts.last().unwrap().outcome,
-        SubmissionOutcome::Accepted
+        record.failure_reason,
+        Some(TransactionFailure::Replaced {
+            transaction_hash: replacement.transaction_hash.unwrap()
+        })
     );
 }
 
@@ -2778,6 +2811,481 @@ async fn a_pending_bitcoin_send_is_sped_up_then_cancelled() {
     assert!(refused.to_string().contains("confirmed"), "{refused}");
 }
 
+/// What a replacement evicts is read from the evicted transactions' own
+/// bytes: a child of the replaced send's recipient, which the indexer
+/// states pays 10 sat over 400 units, is weighed by its bytes and its fee
+/// read from the outputs its inputs spend, one of them another
+/// transaction's; one the indexer lists spending the replaced send that
+/// does not spend it is refused.
+#[tokio::test]
+async fn a_replacement_weighs_what_it_evicts_by_their_bytes() {
+    use super::super::fee_bump::{Evicted, replacement_minimum_fee};
+    let chain = Chain::BitcoinTestnet;
+    let account = Account::new(chain).await;
+    account.fund(&account.root, 1, 100_000);
+    let mut request = account.request(chain, 60_000);
+    request.fee_rate_svb = Some("2".into());
+    let original =
+        sign_and_broadcast(&account, account.service.build_send(request).await.unwrap()).await;
+    let hash = original.transaction_hash.clone().unwrap();
+    let replaced = prepared_transfer(&account, &original.id).await;
+    let weight = served_weight(&account, &hash);
+    let vsize = crate::send::bitcoin::estimate_vsize(
+        replaced
+            .inputs
+            .iter()
+            .map(|input| input.utxo.script_pubkey.as_slice()),
+        replaced.outputs.iter().map(|(script, _)| script.len()),
+    )
+    .unwrap();
+    let (funding, _, _) = account.transaction(7, (P2PKH.to_vec(), 1), (P2PKH.to_vec(), 30_000), 6);
+    account.spender(&[(hash.clone(), 0), (funding.clone(), 1)], 8_000, 828);
+    {
+        let mut ledger = account.ledger.lock().unwrap();
+        let listed = ledger.spenders.last_mut().unwrap();
+        (listed.2, listed.3) = (10, 400);
+    }
+    let minimum = replacement_minimum_fee(
+        &Evicted::alone(replaced.fee, weight).with(8_000, 828, &[0]),
+        vsize,
+    );
+    assert!(
+        minimum
+            > replacement_minimum_fee(
+                &Evicted::alone(replaced.fee, weight).with(10, 400, &[0]),
+                vsize
+            )
+    );
+    let build = |rate: u64| {
+        account
+            .service
+            .build_bitcoin_replacement(original.id.clone(), rate.to_string(), false)
+    };
+    let refused = build(minimum.div_ceil(vsize) - 1).await.unwrap_err();
+    assert!(
+        refused
+            .to_string()
+            .contains(&format!("at least {} sat/vB", minimum.div_ceil(vsize))),
+        "{refused}"
+    );
+    let built = build(minimum.div_ceil(vsize)).await.unwrap();
+    assert!(prepared_transfer(&account, &built.id).await.fee >= minimum);
+
+    account.spender(&[(funding, 1)], 100, 400);
+    account
+        .ledger
+        .lock()
+        .unwrap()
+        .spenders
+        .last_mut()
+        .unwrap()
+        .1 = (hash, 1);
+    let refused = build(200).await.unwrap_err();
+    assert!(
+        refused.to_string().contains("does not spend it"),
+        "{refused}"
+    );
+}
+
+/// A pending send of the wallet's, `original`; a child the wallet built to
+/// speed it up, spending its change, which marks nothing failed; and a
+/// speed-up replacing the send, which a node accepted: the send failed for
+/// it and the child for its parent's replacement.
+async fn a_replaced_send(
+    account: &Account,
+) -> (
+    crate::send::stages::SendArtifact,
+    crate::send::stages::SendArtifact,
+    crate::send::stages::SendArtifact,
+) {
+    use crate::store::persistence_models::TransactionFailure;
+    use crate::store::wallet_domain::TransactionStatus;
+    let chain = account.chain;
+    let own = crate::send::account_utxo::source_script(chain, &account.root).unwrap();
+    let coin = account.transaction(1, (P2PKH.to_vec(), 1), (own, 100_000), 6);
+    account
+        .ledger
+        .lock()
+        .unwrap()
+        .outputs
+        .insert(account.root.clone(), vec![coin]);
+    let mut request = account.request(chain, 60_000);
+    request.fee_rate_svb = Some("2".into());
+    let original =
+        sign_and_broadcast(account, account.service.build_send(request).await.unwrap()).await;
+    let hash = original.transaction_hash.clone().unwrap();
+    let change = prepared_transfer(account, &original.id).await.outputs[1].1;
+    account
+        .ledger
+        .lock()
+        .unwrap()
+        .outputs
+        .insert(account.root.clone(), vec![(hash.clone(), 1, change)]);
+    let child = account
+        .service
+        .build_bitcoin_child_pays_for_parent("w".into(), hash, 1, "20".into())
+        .await
+        .unwrap();
+    let child = sign_and_broadcast(account, child).await;
+    assert!(
+        account
+            .service
+            .settle_replacements(chain, None)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    for id in [&original.id, &child.id] {
+        assert_eq!(status(account, id).await.0, TransactionStatus::Pending);
+    }
+    let built = account
+        .service
+        .build_bitcoin_replacement(original.id.clone(), "60".into(), false)
+        .await
+        .unwrap();
+    let replacement = sign_and_broadcast(account, built).await;
+    let by = replacement.transaction_hash.clone().unwrap();
+    assert_eq!(
+        status(account, &original.id).await,
+        (
+            TransactionStatus::Failed,
+            Some(TransactionFailure::Replaced {
+                transaction_hash: by.clone()
+            })
+        )
+    );
+    assert_eq!(
+        status(account, &child.id).await,
+        (
+            TransactionStatus::Failed,
+            Some(TransactionFailure::AncestorReplaced {
+                transaction_hash: by
+            })
+        )
+    );
+    assert_eq!(sent(account, &original, &replacement).await, 1);
+    (original, child, replacement)
+}
+
+/// The status and failure of the record `id`.
+async fn status(
+    account: &Account,
+    id: &str,
+) -> (
+    crate::store::wallet_domain::TransactionStatus,
+    Option<crate::store::persistence_models::TransactionFailure>,
+) {
+    let record = account.service.history_record(id).await.unwrap().unwrap();
+    (record.status, record.failure_reason)
+}
+
+/// How many of a send and its replacement history counts as sent: those
+/// not failed.
+async fn sent(
+    account: &Account,
+    original: &crate::send::stages::SendArtifact,
+    replacement: &crate::send::stages::SendArtifact,
+) -> usize {
+    let mut count = 0;
+    for id in [&original.id, &replacement.id] {
+        if status(account, id).await.0 != crate::store::wallet_domain::TransactionStatus::Failed {
+            count += 1;
+        }
+    }
+    count
+}
+
+/// A replaced send that confirms after all is confirmed, and its
+/// replacement, which left the mempools, failed for it: the poll, having
+/// read the replacement pending, reads the send it replaced. The child
+/// spending the send's change is pending again. Settled, nothing more
+/// changes.
+#[tokio::test]
+async fn a_replaced_send_that_confirms_fails_its_replacement() {
+    use crate::store::persistence_models::TransactionFailure;
+    use crate::store::wallet_domain::TransactionStatus;
+    let chain = Chain::BitcoinTestnet;
+    let account = Account::new(chain).await;
+    let (original, child, replacement) = a_replaced_send(&account).await;
+    let hash = original.transaction_hash.clone().unwrap();
+    {
+        let mut ledger = account.ledger.lock().unwrap();
+        ledger.transactions.get_mut(&hash).unwrap().1 = 1;
+        ledger
+            .gone
+            .insert(replacement.transaction_hash.clone().unwrap());
+    }
+    let due = HashSet::from([replacement.id.clone()]);
+    let changes = account
+        .service
+        .settle_replacements(chain, Some(&due))
+        .await
+        .unwrap();
+    let mut changed: Vec<_> = changes
+        .iter()
+        .map(|change| (change.id.clone(), change.old_status, change.new_status))
+        .collect();
+    changed.sort_by(|a, b| a.0.cmp(&b.0));
+    let mut expected = vec![
+        (
+            original.id.clone(),
+            TransactionStatus::Failed,
+            TransactionStatus::Confirmed,
+        ),
+        (
+            child.id.clone(),
+            TransactionStatus::Failed,
+            TransactionStatus::Pending,
+        ),
+        (
+            replacement.id.clone(),
+            TransactionStatus::Pending,
+            TransactionStatus::Failed,
+        ),
+    ];
+    expected.sort_by(|a, b| a.0.cmp(&b.0));
+    assert_eq!(changed, expected);
+    assert_eq!(
+        status(&account, &original.id).await,
+        (TransactionStatus::Confirmed, None)
+    );
+    let record = account
+        .service
+        .history_record(&original.id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(record.receipt_block_number, Some(1));
+    assert_eq!(
+        status(&account, &replacement.id).await,
+        (
+            TransactionStatus::Failed,
+            Some(TransactionFailure::Replaced {
+                transaction_hash: hash
+            })
+        )
+    );
+    assert_eq!(
+        status(&account, &child.id).await,
+        (TransactionStatus::Pending, None)
+    );
+    assert_eq!(sent(&account, &original, &replacement).await, 1);
+    assert!(
+        account
+            .service
+            .settle_replacements(chain, Some(&due))
+            .await
+            .unwrap()
+            .is_empty()
+    );
+}
+
+/// A replacement that confirms leaves the send it replaced failed for it,
+/// and the child of that send failed for its parent's replacement: a
+/// recheck of the send reads it gone and changes nothing.
+#[tokio::test]
+async fn a_replacement_that_confirms_leaves_the_send_it_replaced_failed() {
+    use crate::store::persistence_models::TransactionFailure;
+    use crate::store::wallet_domain::TransactionStatus;
+    let chain = Chain::BitcoinTestnet;
+    let account = Account::new(chain).await;
+    let (original, child, replacement) = a_replaced_send(&account).await;
+    let by = replacement.transaction_hash.clone().unwrap();
+    {
+        let mut ledger = account.ledger.lock().unwrap();
+        ledger.transactions.get_mut(&by).unwrap().1 = 1;
+        ledger
+            .gone
+            .insert(original.transaction_hash.clone().unwrap());
+    }
+    account
+        .service
+        .poll_pending_transactions(chain)
+        .await
+        .unwrap();
+    let change = account
+        .service
+        .recheck_transaction_status(original.id.clone())
+        .await
+        .unwrap();
+    assert!(!change.status_changed);
+    assert_eq!(
+        status(&account, &replacement.id).await,
+        (TransactionStatus::Confirmed, None)
+    );
+    assert_eq!(
+        status(&account, &original.id).await,
+        (
+            TransactionStatus::Failed,
+            Some(TransactionFailure::Replaced {
+                transaction_hash: by.clone()
+            })
+        )
+    );
+    assert_eq!(
+        status(&account, &child.id).await,
+        (
+            TransactionStatus::Failed,
+            Some(TransactionFailure::AncestorReplaced {
+                transaction_hash: by
+            })
+        )
+    );
+    assert_eq!(sent(&account, &original, &replacement).await, 1);
+}
+
+/// While neither a replaced send nor its replacement confirms, the send
+/// reads replaced and only the replacement counts as sent: a recheck of
+/// the send reads both pending and leaves it so, and a history merge from
+/// an indexer that lists the send unconfirmed, not having seen the
+/// replacement, is settled back. A merge that lists the send confirmed
+/// fails the replacement.
+#[tokio::test]
+async fn a_replaced_send_reads_replaced_until_its_conflict_confirms() {
+    use crate::store::persistence_models::TransactionFailure;
+    use crate::store::wallet_domain::TransactionStatus;
+    let chain = Chain::BitcoinTestnet;
+    let account = Account::new(chain).await;
+    let (original, child, replacement) = a_replaced_send(&account).await;
+    let hash = original.transaction_hash.clone().unwrap();
+    let by = replacement.transaction_hash.clone().unwrap();
+    let replaced = (
+        TransactionStatus::Failed,
+        Some(TransactionFailure::Replaced {
+            transaction_hash: by.clone(),
+        }),
+    );
+    let change = account
+        .service
+        .recheck_transaction_status(original.id.clone())
+        .await
+        .unwrap();
+    assert!(!change.status_changed);
+    assert_eq!(status(&account, &original.id).await, replaced);
+    assert_eq!(sent(&account, &original, &replacement).await, 1);
+
+    let stored = account
+        .service
+        .history_record(&original.id)
+        .await
+        .unwrap()
+        .unwrap();
+    let listed = |confirmed: bool| {
+        let mut row = serde_json::to_value(&stored).unwrap();
+        row["id"] = json!("provider-row");
+        row["status"] = json!(if confirmed { "confirmed" } else { "pending" });
+        row.as_object_mut().unwrap().remove("failureReason");
+        serde_json::from_value::<crate::store::persistence_models::TransactionRecord>(row).unwrap()
+    };
+    account
+        .service
+        .merge_fetched_history(vec![listed(false)])
+        .await
+        .unwrap();
+    assert_eq!(
+        status(&account, &original.id).await.0,
+        TransactionStatus::Pending
+    );
+    assert!(
+        account
+            .service
+            .settle_replacements(chain, None)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    assert_eq!(status(&account, &original.id).await, replaced);
+    assert_eq!(sent(&account, &original, &replacement).await, 1);
+
+    account
+        .service
+        .merge_fetched_history(vec![listed(true)])
+        .await
+        .unwrap();
+    account
+        .service
+        .settle_replacements(chain, None)
+        .await
+        .unwrap();
+    assert_eq!(
+        status(&account, &original.id).await,
+        (TransactionStatus::Confirmed, None)
+    );
+    assert_eq!(
+        status(&account, &replacement.id).await,
+        (
+            TransactionStatus::Failed,
+            Some(TransactionFailure::Replaced {
+                transaction_hash: hash
+            })
+        )
+    );
+    assert_eq!(
+        status(&account, &child.id).await,
+        (TransactionStatus::Pending, None)
+    );
+    assert_eq!(sent(&account, &original, &replacement).await, 1);
+}
+
+/// What settles a replaced send is all in the store: a service opened
+/// again on the same database, after the replaced send confirmed, fails
+/// its replacement on a recheck of the replacement.
+#[tokio::test]
+async fn a_replaced_send_is_settled_after_a_restart() {
+    use crate::store::persistence_models::TransactionFailure;
+    use crate::store::wallet_domain::TransactionStatus;
+    let chain = Chain::BitcoinTestnet;
+    let account = Account::new(chain).await;
+    let (original, child, replacement) = a_replaced_send(&account).await;
+    let hash = original.transaction_hash.clone().unwrap();
+    {
+        let mut ledger = account.ledger.lock().unwrap();
+        ledger.transactions.get_mut(&hash).unwrap().1 = 1;
+        ledger
+            .gone
+            .insert(replacement.transaction_hash.clone().unwrap());
+    }
+    let reopened = WalletService::serving(vec![ChainEndpoints {
+        capabilities: EndpointCapability::ALL.to_vec(),
+        chain_id: chain,
+        endpoints: vec![account.server.uri()],
+    }])
+    .unwrap();
+    reopened.opened(account._database.string()).await.unwrap();
+    let change = reopened
+        .recheck_transaction_status(replacement.id.clone())
+        .await
+        .unwrap();
+    assert_eq!(
+        (change.old_status, change.new_status, change.status_changed),
+        (TransactionStatus::Pending, TransactionStatus::Failed, true)
+    );
+    let status = |id: String| {
+        let reopened = reopened.clone();
+        async move {
+            let record = reopened.history_record(&id).await.unwrap().unwrap();
+            (record.status, record.failure_reason)
+        }
+    };
+    assert_eq!(
+        status(replacement.id.clone()).await,
+        (
+            TransactionStatus::Failed,
+            Some(TransactionFailure::Replaced {
+                transaction_hash: hash
+            })
+        )
+    );
+    assert_eq!(
+        status(original.id.clone()).await,
+        (TransactionStatus::Confirmed, None)
+    );
+    assert_eq!(
+        status(child.id.clone()).await,
+        (TransactionStatus::Pending, None)
+    );
+}
+
 /// The signed weight of the transaction the indexer serves as `hash`.
 fn served_weight(account: &Account, hash: &str) -> u64 {
     let ledger = account.ledger.lock().unwrap();
@@ -2879,8 +3387,7 @@ async fn a_speed_up_drops_change_its_rate_leaves_too_small() {
     // asks more than the coin's 900 pays: both coins are spent, with
     // change, and 12 sat/vB is the least rate whose fee over them pays
     // what is evicted (the coin alone, without change, would ask 22).
-    account.ledger.lock().unwrap().spenders =
-        vec![(hex::encode([1; 32]), (hash, 0), 2_000, 440, false)];
+    account.spender(&[(hash, 0)], 2_000, 440);
     let evicted = Evicted::alone(282, weight).with(2_000, 440, &[0]);
     assert!(900 < replacement_minimum_fee(&evicted, bare));
     let both =

@@ -511,7 +511,19 @@ async fn the_review_states_the_fee_the_payment_was_priced_at() {
         ..Default::default()
     };
     let mut request = wallet.request(&recipient, "1.5");
-    request.fee_amount = Some("0.0004".into());
+    // Under what the network asks: refused, not raised.
+    request.fee_amount = Some("0.000999".into());
+    assert!(
+        refusal(
+            wallet
+                .service
+                .build_send_with_review(request.clone(), Some(quoted.clone()))
+                .await
+        )
+        .contains("Network fee changed")
+    );
+    assert!(wallet.built_nothing().await);
+    request.fee_amount = None;
     let built = wallet
         .service
         .build_send_with_review(request, Some(quoted))

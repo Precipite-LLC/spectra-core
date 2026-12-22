@@ -385,7 +385,10 @@ async fn a_reviewed_bound_above_the_ceiling_is_refused() {
         refusal(wallet.build(reviewed("1.00000001")).await)
             .contains("above the 100000000 Spectra pays at most")
     );
+    // A tinybar under what the network asks.
+    assert!(refusal(wallet.build(reviewed("0.01949001")).await).contains("Network fee changed"));
     assert!(wallet.built_nothing().await);
+    assert!(wallet.build(reviewed("0.01949002")).await.is_ok());
 
     // At the ceiling, the transfer is bounded at it.
     let built = wallet.build(reviewed("1")).await.unwrap();

@@ -7,10 +7,14 @@ use crate::store::persistence_models::TransactionRecord;
 
 pub(super) fn recheck_chain(record: &TransactionRecord) -> Result<Chain, SpectraBridgeError> {
     let chain = record.chain_id;
-    let PendingStatusPoll::Utxo { require_send_kind } = chain.pending_status_poll() else {
-        return Err(SpectraBridgeError::invalid(
-            "Status recheck is not available for this transaction.",
-        ));
+    let (require_send_kind, prefix) = match chain.pending_status_poll() {
+        PendingStatusPoll::Utxo { require_send_kind } => (require_send_kind, ""),
+        PendingStatusPoll::EvmReceipt => (true, "0x"),
+        _ => {
+            return Err(SpectraBridgeError::invalid(
+                "Status recheck is not available for this transaction.",
+            ));
+        }
     };
     if require_send_kind && !record.kind.is_submitted() {
         return Err(SpectraBridgeError::invalid(
@@ -21,7 +25,10 @@ pub(super) fn recheck_chain(record: &TransactionRecord) -> Result<Chain, Spectra
         .transaction_hash
         .as_deref()
         .ok_or_else(|| SpectraBridgeError::invalid("This transaction has no hash to recheck."))?;
-    if hash.len() != 64 || !hash.bytes().all(|c| c.is_ascii_hexdigit()) {
+    if hash
+        .strip_prefix(prefix)
+        .is_none_or(|digits| digits.len() != 64 || !digits.bytes().all(|c| c.is_ascii_hexdigit()))
+    {
         return Err(SpectraBridgeError::invalid(
             "This transaction has no valid hash to recheck.",
         ));
@@ -31,7 +38,7 @@ pub(super) fn recheck_chain(record: &TransactionRecord) -> Result<Chain, Spectra
 
 #[uniffi::export(async_runtime = "tokio")]
 impl WalletService {
-    /// Recheck one stored UTXO transaction even if automatic polling has stopped.
+    /// Recheck one stored UTXO transaction or EVM send even if automatic polling has stopped.
     /// Failed reads leave both the saved status and its poll tracker untouched,
     /// and are recorded in the operational log.
     pub async fn recheck_transaction_status(
@@ -62,7 +69,8 @@ impl WalletService {
     /// The poll's own reading and write, for one transaction the poll may
     /// have stopped watching: a pending answer resumes polling. A Bitcoin
     /// send that a replacement conflicts with is read with the rest of its
-    /// conflict, which only one of them can win.
+    /// conflict, which only one of them can win, and an EVM send with the
+    /// rest of the wallet's sends at its nonce.
     async fn recheck_stored_status(
         &self,
         transaction_id: String,
@@ -77,6 +85,9 @@ impl WalletService {
             })?;
         let chain = recheck_chain(&expected)?;
         if let Some(change) = self.recheck_replacement(&expected).await? {
+            return Ok(change);
+        }
+        if let Some(change) = self.recheck_evm_send(&expected).await? {
             return Ok(change);
         }
         let hash = expected.transaction_hash.clone().unwrap_or_default();

@@ -11,12 +11,14 @@ next approval's fee, and the first's deposit. The session there is sent
 only once the node's finalized block holds that approval, with polkadot.js's
 events for it (`substrate-multisig.json`) showing the transfer succeeded,
 which listing the sessions reads with no signer named; then a further
-approval is refused. The rules each step is held to are
+approval is refused. A session stored in a form no longer read is listed with
+why, refused a signature and discarded by its id. The rules each step is held to are
 core's tests (service::multisig_substrate, send::substrate_multisig, the
 Substrate API's).
 """
 import hashlib
 import json
+import sqlite3
 
 from harness import (ABANDON, LEGAL, POLKADOT_ASSET_HUB_VERSION, JsonRpc, Spectra, asks_for_metadata, b58decode,
                      b58encode, block_hash, fixture, metadata_v15, scale_compact, scratch, serve, signed_by)
@@ -177,5 +179,17 @@ if __name__ == '__main__':
         refusal = b.fail('multisig', 'sign', at_b['id'], '--review-digest', at_b['reviewDigest'], '--signer', 'S1')
         assert 'already submitted' in refusal['error'], refusal
         assert live['submitted'] == [account_of(addresses['S0']), account_of(addresses['S1'])], live['submitted']
+
+        with sqlite3.connect(b.directory / 'spectra.sqlite') as store:
+            store.execute("UPDATE multisig_sessions SET payload = json_remove(payload, '$.body')")
+        [unread] = b.run('multisig', 'list', 'Vault')['sessions']
+        assert unread['id'] == at_b['id'] and 'cannot read' in unread['problem'], unread
+        assert not unread['complete'] and not unread['takesSignatures'] and not unread['reviewDigest'], unread
+        refusal = b.fail('multisig', 'sign', unread['id'], '--review-digest', at_b['reviewDigest'], '--signer', 'S1')
+        assert 'cannot read' in refusal['error'], refusal
+        b.run('multisig', 'discard', unread['id'], '--yes')
+        assert b.run('multisig', 'list', 'Vault')['sessions'] == []
+        assert len(live['submitted']) == 2, live['submitted']
     print('PASS asset hub multisig: a transfer approved by hash in one data directory and with its call in '
-          'another, executed once, its session there sent once its block showed it succeeded')
+          'another, executed once, its session there sent once its block showed it succeeded; one no longer read listed '
+          'with why and only discarded')

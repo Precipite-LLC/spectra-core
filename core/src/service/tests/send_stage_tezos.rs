@@ -284,8 +284,9 @@ async fn what_the_network_would_refuse_is_refused_before_signing() {
     assert!(refusal(wallet.sign(&built).await).contains("counter"));
     node.counter.store(7, Ordering::SeqCst);
 
-    // The branch is no longer live.
-    node.head.store(998 + 600, Ordering::SeqCst);
+    // No block above the head can include it: the last that could is one
+    // above the branch's 600 live blocks.
+    node.head.store(998 + 600 + 1, Ordering::SeqCst);
     assert!(refusal(wallet.sign(&built).await).contains("expired"));
     node.head.store(1_000, Ordering::SeqCst);
 
@@ -399,6 +400,43 @@ async fn another_network_or_an_unknown_protocol_is_refused() {
         }
         assert!(wallet.built_nothing().await);
     }
+}
+
+/// A signed transfer is expired, its counter free and its rebroadcast
+/// refused, once the block two below the head is the last that can include
+/// it (its branch's level, `max_operations_ttl` and one more). While only
+/// the head has reached that level, another block there could still include
+/// it, so it goes again.
+#[tokio::test]
+async fn a_signed_transfer_expires_with_the_final_block_that_could_include_it() {
+    let node = Node::new(true);
+    let (wallet, server) = wallet(&node).await;
+    wallet.add_endpoint("tezos-rpc", &server.uri()).await;
+    wallet.add_endpoint("tzkt", &server.uri()).await;
+    let built = wallet.build(wallet.request(RECIPIENT, "1")).await.unwrap();
+    let signed = wallet.sign(&built).await.unwrap();
+    wallet.broadcast(&signed).await.unwrap();
+    let last = 998 + 600 + 1;
+    for (head, expired) in [(last - 1, false), (last + 1, false), (last + 2, true)] {
+        node.head.store(head, Ordering::SeqCst);
+        let stored = wallet
+            .service
+            .load_send_artifact(signed.id.clone())
+            .await
+            .unwrap();
+        assert_eq!(
+            wallet
+                .service
+                .signed_send_expired(Chain::Tezos, &stored)
+                .await
+                .unwrap(),
+            expired,
+            "{head}"
+        );
+    }
+    assert!(refusal(wallet.broadcast(&signed).await).contains("expired"));
+    node.head.store(last + 1, Ordering::SeqCst);
+    wallet.broadcast(&signed).await.unwrap();
 }
 
 /// A transfer no status read finds closes as failed for its expiry once a

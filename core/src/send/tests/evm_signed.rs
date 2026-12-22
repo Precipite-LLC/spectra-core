@@ -32,8 +32,8 @@ fn wei(value: &Value) -> u128 {
 
 /// Every type a wallet's send can be, legacy under EIP-155, EIP-2930,
 /// EIP-1559 (a transfer and a contract creation) and EIP-7702, gives back
-/// its network, nonce, fees and the account viem recovers, and the fields a
-/// node gives for it rebuild its exact bytes.
+/// its network, nonce, fees, what it calls and pays, and the account viem
+/// recovers, and the fields a node gives for it rebuild its exact bytes.
 #[test]
 fn each_type_a_wallet_sends_is_read_and_rebuilt_from_its_fields() {
     let fixture = signed_transactions();
@@ -67,7 +67,24 @@ fn each_type_a_wallet_sends_is_read_and_rebuilt_from_its_fields() {
             ),
             "{name}"
         );
-        assert_eq!(rebuild(&case["fields"]), Some(bytes), "{name}");
+        let fields = &case["fields"];
+        assert_eq!(
+            (
+                read.to
+                    .map_or(Value::Null, |to| format!("0x{}", hex::encode(to)).into()),
+                format!("0x{:x}", read.value),
+                format!("0x{}", hex::encode(&read.data)),
+                read.sets_code,
+            ),
+            (
+                fields["to"].clone(),
+                fields["value"].as_str().unwrap().to_string(),
+                fields["input"].as_str().unwrap().to_string(),
+                name == "set-code",
+            ),
+            "{name}"
+        );
+        assert_eq!(rebuild(fields), Some(bytes), "{name}");
     }
 }
 
@@ -126,6 +143,11 @@ fn transactions_signed_for_the_send_vectors_are_read() {
     for case in [&nft["signed"]["erc721"], &nft["signed"]["erc1155"]] {
         let read = decode(&raw(&case["raw"])).unwrap();
         assert_eq!(read.nonce, case["nonce"].as_u64().unwrap());
+        assert_eq!(
+            format!("0x{}", hex::encode(&read.data)),
+            case["data"].as_str().unwrap()
+        );
+        assert_eq!(read.plain_transfer(), None);
         assert_eq!(
             (read.fees.max_fee_per_gas_wei, read.fees.priority_fee_wei),
             (4_000_000_000, 2_000_000_000)

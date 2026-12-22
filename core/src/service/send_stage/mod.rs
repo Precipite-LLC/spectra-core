@@ -10,6 +10,7 @@ mod aptos;
 mod cardano;
 pub(super) mod cosmos;
 mod evm;
+mod evm_replacement;
 mod fee_bump;
 mod filecoin;
 mod hedera;
@@ -31,6 +32,7 @@ mod tron;
 pub(super) mod utxo;
 mod vechain;
 pub(super) mod xrp;
+mod zcash_unlanded;
 
 #[cfg(test)]
 #[path = "../tests/send_stage.rs"]
@@ -715,6 +717,9 @@ impl WalletService {
                         "Transaction is already confirmed",
                     ));
                 }
+                if let Some(reason) = super::send_records::replaced_reason(&record) {
+                    return Err(SpectraBridgeError::failure(reason));
+                }
                 record
             }
             None => {
@@ -912,11 +917,17 @@ impl WalletService {
         {
             history.transaction_hash = accepted.transaction_hash.clone();
             history.failure_reason = None;
-            if icp_staking {
-                history.status = TransactionStatus::Confirmed;
-            }
+            // A send that had failed is in a node's hands again: pending, so
+            // that the poll reads what comes of it.
+            history.status = if icp_staking {
+                TransactionStatus::Confirmed
+            } else {
+                TransactionStatus::Pending
+            };
             let replacement = history.transaction_hash.clone();
             self.save_send_record(history).await?;
+            // An EVM send a node accepted outbids the others at its nonce.
+            self.settle_evm_sends(chain, None).await?;
             if let (
                 Some(crate::send::stages::WalletOperation::ReplaceTransaction { replaced, .. }),
                 Some(replacement),

@@ -282,6 +282,13 @@ impl Ledger {
                 let (identity, hash) = Chain::Bitcoin.identity_block().unwrap();
                 json(json!({"code": 0, "msg": "ok", "data": {"id": hash, "height": identity}}))
             }
+            ["ordinals", "v1", "indexer", rest @ ("runes" | "brc20"), height] => json(
+                crate::api::unisat_open_api::indexed_height_answer(
+                    &[*rest, *height],
+                    u64::from(u32::MAX),
+                )
+                .unwrap(),
+            ),
             ["ordinals", "v1", "indexer", "address", address, "available-utxo-data"] => {
                 let held: Vec<(String, u32, u64)> = self
                     .held_by(address)

@@ -152,11 +152,15 @@ async fn every_peercoin_request_refuses_wrong_network_or_precision() {
 }
 
 #[tokio::test]
-async fn fee_rates_convert_each_networks_native_precision() {
-    for (chain, expected) in [
-        (Chain::Bitcoin, 1000.0),
-        (Chain::Peercoin, 10.0),
-        (Chain::PeercoinTestnet, 10.0),
+async fn fee_rates_are_exact_in_each_networks_native_precision() {
+    for (chain, answer, expected) in [
+        (Chain::Bitcoin, "0.01", 1_000_000),
+        (Chain::Peercoin, "0.01", 10_000),
+        (Chain::PeercoinTestnet, "0.01", 10_000),
+        // Two litoshis a byte, which floating point reads as a hair more.
+        (Chain::Litecoin, "0.00002", 2_000),
+        // Under one a byte.
+        (Chain::Litecoin, "0.00000101", 101),
     ] {
         let server = MockServer::start().await;
         Mock::given(any())
@@ -164,16 +168,31 @@ async fn fee_rates_convert_each_networks_native_precision() {
                 ResponseTemplate::new(200).set_body_json(if request.url.path() == "/api/v2" {
                     status(chain)
                 } else {
-                    json!({"result":"0.01"})
+                    json!({"result": answer})
                 })
             })
             .mount(&server)
             .await;
         let client = BlockbookClient::new(Arc::new(vec![server.uri()]), chain);
-        assert_eq!(
-            client.fetch_fee_rate(6).await.unwrap().sats_per_vbyte,
-            expected
-        );
+        let rate = client.fetch_fee_rate(6).await.unwrap();
+        assert_eq!(Some(rate), crate::api::utxo::FeeRate::per_kvb(expected));
+        let whole = expected.div_ceil(1000);
+        assert_eq!(rate.whole_sats_per_vbyte(), whole);
+    }
+}
+
+/// Blockbook answers a network it cannot estimate for with zero or a
+/// negative amount: neither is a rate.
+#[tokio::test]
+async fn no_blockbook_estimate_is_not_a_rate() {
+    for answer in ["0", "-0.00000001", "", "1e-5"] {
+        let server = MockServer::start().await;
+        Mock::given(any())
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({"result": answer})))
+            .mount(&server)
+            .await;
+        let client = BlockbookClient::new(Arc::new(vec![server.uri()]), Chain::Litecoin);
+        assert!(client.fetch_fee_rate(6).await.is_err(), "{answer}");
     }
 }
 

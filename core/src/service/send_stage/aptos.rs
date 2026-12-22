@@ -1,6 +1,6 @@
 //! Aptos: building, revalidating, signing and expiring its staged
 //! transactions, and a transfer's send preview.
-use super::protocols::{StagedAmount, protocol_u64};
+use super::protocols::{StagedAmount, protocol_u64, require_reviewed_fee};
 use super::*;
 use crate::send::aptos::{MAX_GAS, gas_unit_price, measured_gas, require_simulated};
 use crate::send::payload::SignedPayload;
@@ -139,6 +139,11 @@ impl WalletService {
         };
         let gas = measured_gas(&client, &transfer(MAX_GAS)?.sponsored_simulation()?).await?;
         let budget = u128::from(gas) * u128::from(price);
+        // A token's quote prices a transfer of APT, which bounds nothing
+        // about the token's own.
+        if token.is_none() {
+            require_reviewed_fee(chain, request, budget)?;
+        }
         let balance = AptosClient::new(
             self.endpoints_for(chain, &[EndpointCapability::Balance])
                 .await?,

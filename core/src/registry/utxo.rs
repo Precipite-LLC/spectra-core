@@ -122,6 +122,26 @@ impl Chain {
         )
     }
 
+    /// The most an output that may be an inscription's postage holds on a
+    /// network whose outputs carry inscriptions while no indexer core reads
+    /// lists which; `None` elsewhere. No send spends an output this small
+    /// there. It is a guess from the value alone: an inscription in a larger
+    /// output is not seen, and a payment this small is held back with them.
+    ///
+    /// Litecoin's `ord` (ord-litecoin's `TARGET_POSTAGE` and `MAX_POSTAGE`)
+    /// puts an inscription in 10,000 litoshis and leaves an output of up to
+    /// 20,000 as it is when it sends one. The Doginals inscriber
+    /// (doginals.js) puts one in 100,000 koinu, below the 1,000,000 of
+    /// [`Self::relay_dust_threshold`], under which no send here pays an
+    /// output, so all below that is held back.
+    pub(crate) fn inscription_postage_limit(self) -> Option<u64> {
+        match self.mainnet_counterpart() {
+            Self::Litecoin => Some(20_000),
+            Self::Dogecoin => Some(999_999),
+            _ => None,
+        }
+    }
+
     /// Whether a send chooses its coins and takes a fee rate, a pending send
     /// is sped up or cancelled by a replacement and a pending coin by a
     /// child, and a payment carries `OP_RETURN` text: Bitcoin and its test
@@ -193,18 +213,28 @@ impl Chain {
         matches!(self.mainnet_counterpart(), Self::Peercoin | Self::Qtum)
     }
 
+    /// Whether the network's outputs can carry a CashToken (CHIP-2022-02):
+    /// Bitcoin Cash and its test network.
+    pub(crate) fn carries_cash_tokens(self) -> bool {
+        self.mainnet_counterpart() == Self::BitcoinCash
+    }
+
     /// Whether a send reads an output paying `script_pubkey` from its
     /// hash-verified transaction rather than take the indexer's word for its
     /// amount: wherever a signature spending it would not commit to the
-    /// amount, so that one the indexer understated would go to the fee, and
-    /// on a network whose staking rewards mature. Bitcoin's legacy signature
-    /// hash, which P2PKH and P2SH spend under on the Bitcoin-format networks
-    /// and every spend on Dogecoin, Dash and Peercoin, commits no amount, and
-    /// nor does Decred's; BIP143's and BIP341's commit a native witness
-    /// program's, and BIP143 with a fork id (Bitcoin Cash, Bitcoin SV,
-    /// Bitcoin Gold, eCash), ZIP-244 (Zcash) and Kaspa's every input's.
+    /// amount, so that one the indexer understated would go to the fee, on a
+    /// network whose staking rewards mature, and on Bitcoin Cash, where an
+    /// output of the address may carry a CashToken: its script is then the
+    /// address's behind the token prefix (`PREFIX_TOKEN`, 0xef), which the
+    /// signature must commit and no signer here writes. Bitcoin's legacy
+    /// signature hash, which P2PKH and P2SH spend under on the Bitcoin-format
+    /// networks and every spend on Dogecoin, Dash and Peercoin, commits no
+    /// amount, and nor does Decred's; BIP143's and BIP341's commit a native
+    /// witness program's, and BIP143 with a fork id (Bitcoin Cash, Bitcoin
+    /// SV, Bitcoin Gold, eCash), ZIP-244 (Zcash) and Kaspa's every input's.
     pub(crate) fn reads_outputs_from_transactions(self, script_pubkey: &[u8]) -> bool {
         self.matures_staking_rewards()
+            || self.carries_cash_tokens()
             || match self.utxo_transfer() {
                 Some(UtxoTransfer::LegacyP2pkh | UtxoTransfer::Decred) => true,
                 Some(UtxoTransfer::Bitcoin | UtxoTransfer::Litecoin) => {

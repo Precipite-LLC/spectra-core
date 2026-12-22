@@ -542,10 +542,14 @@ impl WalletService {
             .collect();
         // A signed coin of the wallet's carries nothing but bitcoin.
         let ordinals = self.ordinals_client(chain).await?;
+        // Read before the lists, which are then at least as new.
+        let indexed = ordinals.fetch_indexed_height().await?;
         let mut plain: BTreeMap<String, std::collections::BTreeSet<(Txid, u32)>> = BTreeMap::new();
         for (input, address) in inputs.iter().zip(&signed_sources) {
             if !plain.contains_key(address) {
-                let listed = ordinals.fetch_plain_outpoints(address).await?;
+                let listed = ordinals
+                    .fetch_indexed_plain_outpoints(address, indexed)
+                    .await?;
                 plain.insert(
                     address.clone(),
                     listed

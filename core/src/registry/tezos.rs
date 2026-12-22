@@ -19,9 +19,10 @@ pub(crate) struct TezosProtocol {
     /// The protocol hash a node's `/chains/main/blocks/head/protocols`
     /// names.
     pub hash: &'static str,
-    /// How many blocks an operation's branch stays live for: an operation
-    /// whose branch is at level `L` can be included up to level
-    /// `L + max_operations_ttl`.
+    /// How many blocks after it an operation's branch stays live for: a
+    /// block includes an operation whose branch is at level `L` while its
+    /// predecessor is at most at level `L + max_operations_ttl`, so the last
+    /// that can is at level `L + max_operations_ttl + 1`.
     pub max_operations_ttl: u64,
     /// The mutez burned for each byte of storage an operation adds.
     pub cost_per_byte: u64,

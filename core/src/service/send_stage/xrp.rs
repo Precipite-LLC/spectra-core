@@ -1,6 +1,6 @@
 //! XRP Ledger: building, revalidating, signing and expiring its staged
 //! transactions.
-use super::protocols::{StagedAmount, protocol_u64};
+use super::protocols::{StagedAmount, protocol_u64, require_reviewed_fee};
 use super::*;
 use crate::api::xrpl_json_rpc::XrpPaymentState;
 use crate::send::payload::SignedPayload;
@@ -225,6 +225,7 @@ impl WalletService {
                 .fetch_fee()
                 .await?;
                 crate::send::xrp::validate_drops(u128::from(fee_drops))?;
+                require_reviewed_fee(chain, request, u128::from(fee_drops))?;
                 match request.contract_address.as_deref() {
                     Some(asset) => PreparedPayload::XrpIssuedPayment(
                         crate::send::xrp_issued::PreparedXrpIssuedPayment::plan(

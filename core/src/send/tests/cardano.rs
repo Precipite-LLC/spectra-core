@@ -208,7 +208,9 @@ fn byron_recipients_are_paid_and_quoted_at_their_longest() {
         );
     }
     let utxos = [utxo(1, 3_000_000, &[]), utxo(2, 2_500_000, &[])];
-    let (_, max) = ada_preview(&utxos, &params(), SENDER).unwrap();
+    let max = quote(&utxos, &params(), SENDER, None, None, None)
+        .unwrap()
+        .maximum;
     for to in [
         address(fixture["byron"][1]["bytes"].as_str().unwrap()),
         recipient(),
@@ -226,6 +228,116 @@ fn byron_recipients_are_paid_and_quoted_at_their_longest() {
         .unwrap();
         assert_eq!(transaction.outputs.len(), 1, "{to}");
     }
+}
+
+/// A token's quote carries what cardano-serialization-lib requires of that
+/// very output, to a Shelley recipient and to the longest Byron one, and is
+/// the transaction built; with no recipient named the longest is priced.
+#[test]
+fn a_token_quote_carries_the_minimum_of_the_output_built() {
+    let fixture: serde_json::Value =
+        serde_json::from_str(include_str!("../../../tests/fixtures/cardano-assets.json")).unwrap();
+    for (name, longest) in [("token_send", 1_370_580), ("byron_token_send", 1_366_270)] {
+        let case = fixture["cases"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|case| case["name"] == name)
+            .unwrap();
+        let utxos: Vec<CardanoInput> = case["inputs"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|input| CardanoInput {
+                address: SENDER.into(),
+                path: None,
+                tx_hash: input["tx_hash"].as_str().unwrap().into(),
+                tx_index: input["tx_index"].as_u64().unwrap() as u32,
+                lovelace: number(&input["lovelace"]),
+                assets: assets(&input["assets"]),
+            })
+            .collect();
+        let output = &case["outputs"][0];
+        let to = address(output["address"].as_str().unwrap());
+        let sent = assets(&output["assets"]).remove(0);
+        let transfer = CardanoTransfer::Asset {
+            asset: CardanoAssetId::parse(&sent.asset).unwrap(),
+            quantity: sent.quantity,
+        };
+        let quoted = quote(
+            &utxos,
+            &params(),
+            SENDER,
+            Some(&to),
+            Some(&transfer),
+            Some(&[]),
+        )
+        .unwrap();
+        let built = PreparedCardanoTransaction::plan(
+            &utxos,
+            &params(),
+            SENDER,
+            &to,
+            &transfer,
+            100_000_000,
+            None,
+            &[],
+        )
+        .unwrap();
+        assert_eq!(quoted.carried, number(&output["min_ada"]), "{name}");
+        assert_eq!(quoted.carried, built.outputs[0].lovelace, "{name}");
+        assert_eq!(quoted.fee, built.fee, "{name}");
+        let unnamed = quote(&utxos, &params(), SENDER, None, Some(&transfer), Some(&[])).unwrap();
+        assert_eq!(unnamed.carried, longest, "{name}");
+    }
+}
+
+/// The maximum quoted for a recipient named and a message known is the most
+/// the build sends them: a lovelace more is refused.
+#[test]
+fn a_quoted_maximum_is_the_most_its_recipient_can_be_sent() {
+    let base = address(&format!("01{}{}", "22".repeat(28), "33".repeat(28)));
+    let message = message_lines("Invoice 1234");
+    for held in [&[][..], &[("0102", 9)]] {
+        let utxos = [utxo(1, 3_000_000, &[]), utxo(2, 2_500_000, held)];
+        for (to, message) in [(&base, &[][..]), (&recipient(), &message[..])] {
+            let quoted = quote(&utxos, &params(), SENDER, Some(to), None, Some(message)).unwrap();
+            let plan = |lovelace| {
+                PreparedCardanoTransaction::plan(
+                    &utxos,
+                    &params(),
+                    SENDER,
+                    to,
+                    &CardanoTransfer::Ada(lovelace),
+                    100_000_000,
+                    None,
+                    message,
+                )
+            };
+            assert_eq!(plan(quoted.maximum).unwrap().fee, quoted.fee);
+            assert!(plan(quoted.maximum + 1).is_err());
+        }
+        // The longest address is 55 bytes past a base address, at 44
+        // lovelace a byte.
+        let at = |to: Option<&str>| {
+            quote(&utxos, &params(), SENDER, to, None, Some(&[]))
+                .unwrap()
+                .maximum
+        };
+        assert_eq!(at(Some(&base)) - at(None), 2_420);
+    }
+}
+
+/// A transfer whose change is too small to stand is quoted at the fee it
+/// pays with that change, not at the fee of its size.
+#[test]
+fn a_quote_states_the_change_paid_away_as_fee() {
+    let utxos = [utxo(1, 3_000_000, &[])];
+    let all = quote(&utxos, &params(), SENDER, None, None, Some(&[])).unwrap();
+    let transfer = CardanoTransfer::Ada(all.maximum - 500_000);
+    let quoted = quote(&utxos, &params(), SENDER, None, Some(&transfer), Some(&[])).unwrap();
+    assert_eq!(quoted.fee, all.fee + 500_000);
+    assert_eq!(quoted.maximum, all.maximum);
 }
 
 const SENDER: &str = "addr1vy8ac7qqy0vtulyl7wntmsxc6wex80gvcyjy33qffrhm7ss7lxrqp";
@@ -575,7 +687,9 @@ fn the_most_a_preview_offers_carries_the_longest_message() {
     let message = message_lines(&longest);
     assert_eq!(message.len(), 5);
     let utxos = [utxo(1, 3_000_000, &[]), utxo(2, 2_500_000, &[])];
-    let (_, max) = ada_preview(&utxos, &params(), SENDER).unwrap();
+    let max = quote(&utxos, &params(), SENDER, None, None, None)
+        .unwrap()
+        .maximum;
     for message in [Vec::new(), message] {
         let transaction = PreparedCardanoTransaction::plan(
             &utxos,

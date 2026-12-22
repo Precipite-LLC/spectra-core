@@ -1233,6 +1233,9 @@ fn outputs_whose_spends_commit_no_amount_are_read_from_their_transactions() {
             Chain::Peercoin => assert!(legacy && witness_read, "{chain}"),
             // ZIP-244, under the upgrade a transfer is built in.
             Chain::Zcash => assert!(!reads(&p2pkh) && !reads(&p2sh), "{chain}"),
+            // Its signatures commit the amount; its scripts may carry a
+            // CashToken.
+            Chain::BitcoinCash => assert!(legacy, "{chain}"),
             _ => match AccountProtocol::for_chain(chain).unwrap() {
                 AccountProtocol::Bitcoin => assert!(
                     legacy

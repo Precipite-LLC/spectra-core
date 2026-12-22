@@ -159,10 +159,17 @@ impl TezosPlan {
 }
 
 /// The last level a block can include `prepared` at: one above its
-/// `expires_at_level`. Octez applies a block only when each of its
-/// operations' branches is among its predecessor's live blocks: the
-/// predecessor and the `max_operations_ttl` blocks before it
-/// (`Store.Chain.compute_live_blocks`, `Block_validation.check_liveness`).
+/// `expires_at_level`. Octez validates a block only when each of its
+/// operations' branches is among its predecessor's live blocks, which are
+/// the predecessor and the `max_operations_ttl` blocks before it
+/// (`Block_validator_process.validate_block`, `Block_validation.check_liveness`
+/// and `Store.Chain.compute_live_blocks`, whose window is one more than
+/// `max_operations_ttl`). Every use holds an operation to this level: the
+/// check before signing and before a first broadcast against the node's
+/// head, since no node holds the operation yet and refusing it early costs a
+/// rebuild; a signed operation's expiry and the proof that it never landed
+/// against a final block, since a block that includes it can still replace
+/// the head.
 fn last_including_level(prepared: &PreparedTezosTransfer) -> Result<u64, SpectraBridgeError> {
     prepared
         .expires_at_level
@@ -286,7 +293,7 @@ impl WalletService {
                 "Tezos changed protocol; build and review again",
             ));
         }
-        if client.fetch_head_level().await? >= prepared.expires_at_level {
+        if client.fetch_head_level().await? >= last_including_level(prepared)? {
             return Err(SpectraBridgeError::failure(
                 "Tezos operation expired; build and review again",
             ));
@@ -355,8 +362,10 @@ impl WalletService {
         Ok((SignedPayload::Hex(hex::encode(signed)), Some(hash)))
     }
 
-    /// Whether a signed Tezos operation can no longer be included: the
-    /// chain has reached the level its branch expires at.
+    /// Whether a signed Tezos operation can no longer be included: a final
+    /// block, as deep below the head as a branch is taken, is at or past the
+    /// last level that can include it ([`last_including_level`]). Until then
+    /// its counter stays reserved and it may be sent again.
     pub(super) async fn tezos_signature_expired(
         &self,
         chain: Chain,
@@ -368,7 +377,10 @@ impl WalletService {
         let client = self
             .tezos_client(chain, &[EndpointCapability::Verification])
             .await?;
-        Ok(client.fetch_head_level().await? >= prepared.expires_at_level)
+        let settled = client
+            .fetch_block(chain.tezos_network()?.branch_depth)
+            .await?;
+        Ok(settled.level >= last_including_level(prepared)?)
     }
 
     /// Whether a signed transfer that a status read did not find landed: a

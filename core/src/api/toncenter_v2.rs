@@ -160,6 +160,24 @@ impl ToncenterV2Client {
     /// nanotons, and its code and data as BOCs (empty unless active), from
     /// one verified node.
     pub async fn fetch_account_state(&self, address: &str) -> Result<TonAccountState, ApiError> {
+        Ok(self.read_account(address).await?.0)
+    }
+
+    /// [`Self::fetch_account_state`] with the time of the block that state
+    /// is of, in unix seconds: `sync_utime`, the `gen_utime` of the
+    /// account's own shard block, which a masterchain block commits.
+    pub(crate) async fn fetch_dated_account_state(
+        &self,
+        address: &str,
+    ) -> Result<(TonAccountState, u64), ApiError> {
+        let (state, time) = self.read_account(address).await?;
+        Ok((state, time.or_decode("TON: missing account state time")?))
+    }
+
+    async fn read_account(
+        &self,
+        address: &str,
+    ) -> Result<(TonAccountState, Option<u64>), ApiError> {
         race(&self.endpoints, |endpoint| async move {
             let node = Self::new(std::sync::Arc::new(vec![endpoint]));
             let response: Value = node
@@ -174,7 +192,7 @@ impl ToncenterV2Client {
                     .decode(result[field].as_str().unwrap_or_default())
                     .map_err(|_| ApiError::Decode("TON: invalid account BOC".into()))
             };
-            Ok(TonAccountState {
+            let state = TonAccountState {
                 state: result["state"]
                     .as_str()
                     .or_decode("TON: missing account state")?
@@ -188,7 +206,8 @@ impl ToncenterV2Client {
                     .map_err(ApiError::decode)?,
                 code: boc("code")?,
                 data: boc("data")?,
-            })
+            };
+            Ok((state, result["sync_utime"].as_u64()))
         })
         .await
     }

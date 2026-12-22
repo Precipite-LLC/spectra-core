@@ -191,7 +191,11 @@ impl WalletService {
 }
 
 /// Why `record` cannot go out again, or `None` when it can: an unconfirmed
-/// send whose signed transaction this device stored (`signed_here`).
+/// send whose signed transaction this device stored (`signed_here`), and
+/// which no other send of the wallet's took the coins of. While neither of
+/// those two is confirmed, nodes holding the replacement refuse the replaced
+/// one, which pays less; what is sped up or cancelled then is the
+/// replacement.
 pub(super) fn rebroadcast_unavailable(
     record: &TransactionRecord,
     signed_here: bool,
@@ -203,7 +207,23 @@ pub(super) fn rebroadcast_unavailable(
     } else if !signed_here {
         Some("signed payload was not saved")
     } else {
-        None
+        replaced_reason(record)
+    }
+}
+
+/// Why a send failed for a replacement is not submitted again.
+pub(super) fn replaced_reason(record: &TransactionRecord) -> Option<&'static str> {
+    if record.status != TransactionStatus::Failed {
+        return None;
+    }
+    match record.failure_reason {
+        Some(TransactionFailure::Replaced { .. }) => {
+            Some("another transaction took this one's place")
+        }
+        Some(TransactionFailure::AncestorReplaced { .. }) => {
+            Some("another transaction took the place of one this transaction depends on")
+        }
+        _ => None,
     }
 }
 
@@ -363,7 +383,7 @@ mod tests {
     }
 
     /// Only an unconfirmed send whose signed transaction is stored here goes
-    /// out again.
+    /// out again, and not one that another send took the place of.
     #[test]
     fn only_an_unconfirmed_send_signed_here_is_rebroadcast() {
         let record = |kind: &str, status: &str| -> TransactionRecord {
@@ -392,6 +412,24 @@ mod tests {
                 rebroadcast_unavailable(&record(kind, status), signed_here),
                 Some(refusal)
             );
+        }
+        let transaction_hash = "ab".repeat(32);
+        for (reason, refused) in [
+            (TransactionFailure::Expired, false),
+            (
+                TransactionFailure::Replaced {
+                    transaction_hash: transaction_hash.clone(),
+                },
+                true,
+            ),
+            (
+                TransactionFailure::AncestorReplaced { transaction_hash },
+                true,
+            ),
+        ] {
+            let mut failed = record("send", "failed");
+            failed.failure_reason = Some(reason);
+            assert_eq!(rebroadcast_unavailable(&failed, true).is_some(), refused);
         }
     }
 }

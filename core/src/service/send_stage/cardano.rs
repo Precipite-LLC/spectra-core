@@ -1,9 +1,16 @@
 //! Cardano: building, revalidating, signing and expiring its staged
 //! transactions.
-use super::protocols::{StagedAmount, protocol_u64};
+use super::protocols::{StagedAmount, protocol_u64, require_reviewed_fee};
 use super::*;
 use crate::api::error::ApiError;
 use crate::send::payload::SignedPayload;
+
+/// How many slots past a transaction's `ttl` the tip must be before the
+/// chain up to it cannot be rolled back: Cardano's stability window, `3k/f`,
+/// within which the chain grows by the security parameter `k` of 2,160
+/// blocks, the most a node rolls back, at an active slot coefficient `f` of
+/// 0.05. It is 36 hours; Preview, whose `k` is smaller, needs less.
+const STABILITY_WINDOW_SLOTS: u64 = 3 * 2_160 * 20;
 
 impl WalletService {
     pub(super) async fn prepare_cardano(
@@ -49,6 +56,17 @@ impl WalletService {
                 return Err(SpectraBridgeError::failure("Not a Cardano network"));
             }
         };
+        // A token's quote states the ADA it carries with the fee. The review
+        // states the fee alone, and that ADA beside it.
+        let carried = match (&request.contract_address, prepared.outputs.first()) {
+            (Some(_), Some(output)) => output.lovelace,
+            _ => 0,
+        };
+        require_reviewed_fee(
+            chain,
+            request,
+            u128::from(prepared.fee) + u128::from(carried),
+        )?;
         // The fee the transaction body states, with any change too small
         // to stand as an output, is the one the review states.
         request.fee_amount = Some(crate::amount::decimal::from_units(
@@ -165,6 +183,71 @@ impl WalletService {
             }
             _ => false,
         })
+    }
+
+    /// Whether a signed transaction that a status read did not find landed:
+    /// a verified node whose tip is [`STABILITY_WINDOW_SLOTS`] past its
+    /// `ttl`, and which holds one of its inputs unspent, proves it never
+    /// did. A block takes a transaction only in a slot before its `ttl`
+    /// (`inInterval` of the ledger's `ValidityInterval`), a transaction that
+    /// lands spends every input it names, and no block that old is rolled
+    /// back. The same node holding the transaction gives its outcome. Open
+    /// until then, while every input is spent or unknown to the node, and
+    /// while the node is short of that slot.
+    pub(in crate::service) async fn cardano_unlanded(
+        &self,
+        chain: Chain,
+        stored: &StoredSend,
+    ) -> Result<crate::service::pending_status::UnlandedSend, SpectraBridgeError> {
+        use crate::api::transaction_status::TransactionStatus;
+        use crate::service::pending_status::UnlandedSend;
+        let PreparedPayload::Cardano(prepared) = &stored.prepared else {
+            return Ok(UnlandedSend::Open);
+        };
+        let Some(hash) = stored
+            .submission
+            .as_ref()
+            .and_then(|submission| submission.transaction_hash.as_deref())
+        else {
+            return Ok(UnlandedSend::Open);
+        };
+        let closes = prepared.ttl.saturating_add(STABILITY_WINDOW_SLOTS);
+        let inputs: Vec<String> = prepared
+            .inputs
+            .iter()
+            .map(|input| format!("{}#{}", input.tx_hash, input.tx_index))
+            .collect();
+        let endpoints = self
+            .endpoints_for(chain, &[EndpointCapability::Verification])
+            .await?;
+        Ok(crate::api::http::race(&endpoints, |endpoint| {
+            let inputs = &inputs;
+            async move {
+                let node = KoiosClient::new(Arc::new(vec![endpoint]));
+                if node.fetch_latest_slot().await? < closes {
+                    return Err(ApiError::rejected(
+                        "Cardano node's tip has not settled the transaction's expiry",
+                    ));
+                }
+                match node.fetch_transaction_status(hash).await? {
+                    TransactionStatus::Pending => {}
+                    status => return Ok(UnlandedSend::Landed(status)),
+                }
+                if node
+                    .fetch_outputs(inputs)
+                    .await?
+                    .iter()
+                    .any(|(_, spent)| !spent)
+                {
+                    Ok(UnlandedSend::Expired)
+                } else {
+                    Err(ApiError::rejected(
+                        "Cardano node holds none of the transaction's inputs unspent",
+                    ))
+                }
+            }
+        })
+        .await?)
     }
 }
 

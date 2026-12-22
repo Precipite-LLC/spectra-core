@@ -144,7 +144,8 @@ impl Report for AccountReport {
     }
 }
 
-/// A session as core reviews it against the account's policy.
+/// A session as core reviews it against the account's policy, or why it
+/// cannot be reviewed.
 #[derive(Serialize)]
 struct SessionReport {
     session: MultisigSession,
@@ -154,6 +155,11 @@ impl Report for SessionReport {
     fn render(&self) {
         let session = &self.session;
         println!();
+        if let Some(problem) = &session.problem {
+            println!("  {}", session.id);
+            println!("  {} {problem}", out::accent("!"));
+            return;
+        }
         println!("  {}  {}", session.id, session.transaction_id);
         for input in &session.inputs {
             println!(
@@ -192,6 +198,9 @@ impl Report for SessionReport {
         if let Some(txid) = &session.submitted_txid {
             println!("  submitted  {txid}");
         }
+        if let Some(notice) = &session.notice {
+            println!("  {} {notice}", out::accent("!"));
+        }
         println!("  review digest  {}", session.review_digest);
         println!("  {}", session.data);
     }
@@ -209,6 +218,10 @@ impl Report for SessionsReport {
             println!("  {}", out::hint("no sessions"));
         }
         for session in &self.sessions {
+            if let Some(problem) = &session.problem {
+                println!("  {}  {} {problem}", session.id, out::accent("!"));
+                continue;
+            }
             println!(
                 "  {}  {}  {}/{} signed{}",
                 session.id,
@@ -220,6 +233,9 @@ impl Report for SessionsReport {
                     .as_ref()
                     .map_or(String::new(), |_| "  submitted".into())
             );
+            if let Some(notice) = &session.notice {
+                println!("    {} {notice}", out::accent("!"));
+            }
         }
     }
 }

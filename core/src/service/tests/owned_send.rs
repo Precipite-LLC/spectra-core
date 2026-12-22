@@ -444,9 +444,9 @@ async fn a_send_signed_elsewhere_is_replaced_only_as_its_signed_bytes_prove() {
         ),
         // Its bytes prove it, whatever its fields say.
         (
-            "set-code",
-            renonced("set-code"),
-            raw("set-code"),
+            "eip1559",
+            renonced("eip1559"),
+            raw("eip1559"),
             Ok((7, "12", "3.6")),
         ),
         ("eip1559", renonced("eip1559"), None, Err(())),
@@ -580,6 +580,80 @@ async fn a_signed_fee_a_replacement_would_raise_past_its_ceiling_is_refused() {
             assert_eq!(error, refusal);
         }
     }
+}
+
+/// A speed-up pays again what the pending transaction pays, so one that does
+/// anything else is not sped up, whatever its record says of it: an NFT
+/// contract called to move a token, a contract created, an EIP-7702
+/// transaction setting an account's code. Each is still cancelled, by a
+/// transfer of nothing home at its nonce. A plain transfer whose record
+/// names another recipient and amount is sped up as it was signed.
+#[tokio::test]
+async fn a_speed_up_of_anything_but_a_plain_transfer_is_refused_and_a_cancel_is_not() {
+    let nft: Value = serde_json::from_str(include_str!(
+        "../../../tests/fixtures/nft-transfer-vectors.json"
+    ))
+    .unwrap();
+    let caller = nft["signed"]["signer"].as_str().unwrap();
+    let pending = pending_answer(Value::Null, None);
+    let server = node_answering(pending.clone()).await;
+    let (service, _database) = wallets(vec![server.uri()], &format!("0x{}", "44".repeat(20))).await;
+    let mut wallet =
+        WalletState::single_address("caller", "Caller", Chain::Ethereum, caller, None, true);
+    let mut ether = Chain::Ethereum.native_holding_template();
+    ether.amount = "10".into();
+    wallet.holdings.push(ether);
+    service.upsert_wallet(wallet).await.unwrap();
+    for (name, wallet, home, signed) in [
+        ("call", "caller", caller, nft["signed"]["erc721"].clone()),
+        ("creation", "source", SOURCE, vector("eip1559-creation")),
+        ("set-code", "source", SOURCE, vector("set-code")),
+    ] {
+        *pending.lock().unwrap() = (Value::Null, Some(signed["raw"].clone()));
+        let hash = signed["hash"].as_str().unwrap();
+        let mut record = pending_send(name, OTHER, "1", hash);
+        record.wallet_id = Some(wallet.into());
+        service.upsert_history_records(vec![record]).await.unwrap();
+        assert_eq!(
+            service
+                .replacement_draft(name.into(), false)
+                .await
+                .unwrap_err()
+                .to_string(),
+            format!(
+                "Transaction {hash} does more than pay its recipient, so it cannot be sped up; cancel it instead."
+            ),
+        );
+        let cancel = service.replacement_draft(name.into(), true).await.unwrap();
+        assert_eq!(
+            (
+                cancel.destination.as_str(),
+                cancel.amount.as_str(),
+                cancel.nonce
+            ),
+            (home, "0", signed["nonce"].as_i64().unwrap()),
+            "{name}"
+        );
+    }
+    let signed = vector("eip1559");
+    *pending.lock().unwrap() = (Value::Null, Some(signed["raw"].clone()));
+    service
+        .upsert_history_records(vec![pending_send(
+            "transfer",
+            CONTACT,
+            "5",
+            signed["hash"].as_str().unwrap(),
+        )])
+        .await
+        .unwrap();
+    let draft = service
+        .replacement_draft("transfer".into(), false)
+        .await
+        .unwrap();
+    assert_eq!(
+        (draft.destination.as_str(), draft.amount.as_str()),
+        (OTHER, "0.123456789012")
+    );
 }
 
 mod replacement_tests {

@@ -1,5 +1,173 @@
 # Changelog
 
+## Beta 296: Settle EVM nonces; hold back carried coins; hold fees to reviews
+
+- **EVM sends from one address at one nonce are settled together**
+  (`service/send_stage/evm_replacement.rs`, new; `nonce_used_by_another` in
+  `api/evm_json_rpc.rs`; called from `service/pending_status.rs`,
+  `service/history_refresh.rs`, `service/transaction_recheck.rs` and
+  `broadcast_send_owned`)
+  - Once a node accepts a speed-up or cancel, the send it outbids is failed as
+    replaced by it (before: both stayed pending and both counted as sent).
+  - When one of them is mined it takes its receipt's outcome and each other is
+    failed as replaced by it; the pending poll, a history refresh and a recheck
+    settle them.
+  - When none is mined, every node that answers counts the nonce used in its
+    `finalized` block (64 blocks below its latest where it refuses the tag) and
+    none holds a receipt for any of them, all are failed with the new exported
+    `TransactionFailure::NonceUsedElsewhere`.
+  - A send signed elsewhere is settled at the nonce its signed bytes proved
+    when its replacement was drafted, which its record now keeps.
+  - An EVM send can be rechecked by its hash (before: refused).
+- **An EVM speed-up pays what the pending transaction's signed bytes pay**
+  (`replacement_draft` in `service/owned_send.rs`, `send/evm_signed.rs`): the
+  recipient and value come from the proven bytes (before: the record's, as a
+  plain transfer whatever the transaction called), and a transaction with call
+  data, a contract creation or an EIP-7702 one is refused a speed-up and still
+  cancelled.
+- **A replaced send's reason no longer claims a higher fee**
+  (`TransactionFailure::Replaced`, `AncestorReplaced` in
+  `store/persistence_models.rs`): each reads that the named transaction took
+  its place, which also holds for a replacement that lost to the send it
+  replaced.
+- **A coin whose contents no indexer vouches for stays out of a send**
+  (`service/send_stage/utxo.rs`, `service/send_stage/runes.rs`,
+  `service/wallet_coins.rs`, `service/dapp/btc.rs`, `api/unisat_open_api.rs`,
+  `api/bch_rest_v2.rs`, `registry/utxo.rs`)
+  - On Bitcoin and Fractal Bitcoin an output in a block above the lower of
+    UniSat's runes and BRC-20 index heights is not spent, by a send or a dApp's
+    PSBT, and the coins page shows it as not listed (before: listed as plain,
+    so an inscription or rune indexed late could be paid away).
+  - A rune send checks again at signing that its rune coins carry no
+    inscription.
+  - UniSat's tip height is its `blocks` less one (before: `blocks`, one too
+    high, so confirmations ran one high).
+  - A Litecoin output of 20,000 litoshis or less and a Dogecoin one below 0.01
+    DOGE are not spent, and the coins page marks each with the new exported
+    `CoinHold::PostageSized`; the balance still counts them.
+  - A Bitcoin Cash output is read from its transaction, whose bytes hash to its
+    txid, and one carrying a CashToken is not spent and is shown as carrying
+    other assets (before: one an indexer listed was signed without its token
+    prefix).
+- **A settled Bitcoin replacement leaves nothing behind**
+  (`settle_replacements` in `service/send_stage/fee_bump.rs`,
+  `send_release_lost` in `wallet_db/sends.rs`, `fetch_agreed_tx_status` in
+  `api/utxo.rs`, `replaced_reason` in `service/send_records.rs`)
+  - The settlement that confirms one send of a conflict frees, in the same
+    write, what the others and the sends spending them reserved (before: a
+    replacement that lost kept the coin it added reserved), and runs again for
+    a wallet left with such a reservation.
+  - A conflict's send is read as confirmed only where two endpoints agree, on a
+    network with two.
+  - A send failed as replaced is refused a rebroadcast (before: offered, and
+    the rebroadcast cleared its reason).
+  - A node's acceptance of a broadcast sets the record pending.
+  - A fee bump is refused when weighing what it evicts would read more than 500
+    transactions.
+- **A fee quote prices the transfer entered, and eight more networks hold the
+  build to it** (`send/cardano.rs`, `service/send_preview.rs`,
+  `require_reviewed_fee` in `service/send_stage/protocols.rs`, `api/utxo.rs`,
+  `api/blockbook.rs`, `api/blockcypher.rs`, `registry/send.rs`)
+  - A Cardano quote is the fee, maximum and carried ADA of the transaction the
+    build makes of the recipient, amount and memo entered
+    (`send::cardano::quote`; before: the longest Byron address whatever was
+    entered, leaving 2,420 lovelace of a maximum unsent and carrying 237,050
+    too many with a token); `ada_preview` and `token_send_ada` are removed.
+  - A UTXO indexer's fee rate is kept as whole satoshis per 1,000 bytes and
+    rounded up to a whole sat/vB once (`FeeRate`): Blockbook's `0.00002` LTC/kB
+    is 2 sat/vB (before: 3, through floating point), and an Esplora's
+    51.00000000000001 is 51.
+  - Algorand, Hedera, Aptos (APT), VeChainThor, the XRP Ledger, Stellar, Tron
+    and Cardano refuse a build priced above the fee reviewed. An XRP Ledger,
+    Stellar and Tron request now carries that fee (`SendFeeField::FeeAmount`),
+    and a reviewed fee of zero is accepted, as for a Tron transfer free
+    bandwidth pays for.
+  - VeChainThor's quote, review and funds check state the gas at the max fee
+    signed, gas × (2·base + tip) (before: base + tip, below what the
+    transaction can cost).
+- **A send that never landed is closed as expired on four more networks**
+  (`unlanded_send` in `service/pending_status.rs`; `ton_unlanded`,
+  `solana_unlanded`, `cardano_unlanded` in `service/send_stage/`;
+  `service/send_stage/zcash_unlanded.rs`, new; reads added to
+  `api/toncenter_v2.rs`, `api/solana_json_rpc.rs`, `api/blockbook.rs`)
+  - A TON transfer closes once a verified node's state of the wallet is dated a
+    minute past `valid_until` with the seqno still the message's and the
+    indexer has no record of it.
+  - A Solana transaction closes, from ten minutes after its build, once a
+    verified node's finalized bank, dated as long after the build, refuses its
+    blockhash and the finalized history the node holds from ten minutes before
+    the build has no such signature.
+  - A Cardano transaction closes once a verified Koios node's tip is 129,600
+    slots past its TTL, the node has no record of it and holds one of its
+    inputs unspent.
+  - A transparent Zcash send closes once a verified Blockbook's tip is 1,000
+    blocks past its expiry height, the indexer holds no such transaction and
+    lists one of its inputs unspent in a block.
+  - A transaction the node finds takes its outcome; anything short of the whole
+    proof leaves the send pending (before, on all four: pending for good).
+- **A Tezos operation is held to the last level that can include it**
+  (`tezos_signature_expired` in `service/send_stage/tezos.rs`,
+  `last_including_level` in `send/tezos.rs`): one level past
+  `expires_at_level`, read from a block the head has built past, for releasing
+  a reservation and refusing a rebroadcast (before: a level early, from the
+  head).
+- **A multisig session that cannot be read or reviewed is listed, and a
+  Substrate one says why an approval came to nothing**
+  (`service/multisig/mod.rs`, `service/multisig/substrate.rs`,
+  `cli/src/cmd/multisig.rs`)
+  - The exported `MultisigSession` gains `created_at`, `problem`, `notice` and
+    `takes_signatures`. A session whose stored form no longer reads or whose
+    review fails is listed with `problem` set and can only be discarded
+    (before: left out of the list).
+  - Submitting and finalizing a session review it first.
+  - A Substrate approval that no finalized block up to its last valid one
+    holds, or whose block shows it failed, is dropped with its reason in
+    `notice`, kept until the next approval goes out; one recorded in an
+    operation the network no longer holds ends the session (`takes_signatures`
+    false).
+  - A Substrate session stored before this change no longer loads and is listed
+    as unreadable.
+  - The CLI prints a session's problem or notice.
+
+Measured:
+
+- 2026-12-22, development machine: `make lint`, `make test` and `make test-cli`
+  pass.
+- 2026-12-22, read-only: UniSat's `blocks` is one above its tip's height and
+  its runes index stood 31 and 32 blocks behind on Bitcoin's test networks;
+  nodes of Ethereum, Base, Arbitrum and Gnosis answer a transaction count at
+  `finalized` ([audits/endpoints](../audits/endpoints/notes.md)).
+
+Tests: 36 new
+
+- EVM 6: a conflict settled for the wrong send, left open after a restart or
+  closed on a nonce nobody else used; a send signed elsewhere settled at an
+  unproven nonce; a speed-up of a call paying as a plain transfer.
+- Carried assets 6: a coin above the indexer's height, a postage-sized coin or
+  a CashToken output spent or shown as plain; UniSat's heights misread.
+- Bitcoin replacements 6: a loser's reservation kept, also across a crash; one
+  endpoint confirming a conflict; a replaced send rebroadcast; an invented
+  spender raising the fee signed.
+- Quotes 8: a rate inflated by floating point or taken from no estimate; a
+  Cardano quote off the transaction built; an Aptos, Tron or VeChainThor build
+  above its review signed.
+- Expiry 6: a TON, Solana, Cardano or Zcash send closing on part of its proof;
+  a Tezos operation expiring a level early; a TON seqno misread.
+- Multisig 4: a Substrate approval that failed, lost its nonce or outlived its
+  operation holding the session or losing its reason.
+
+Docs: `CHAIN-SUPPORT.md` (send review; multisig accounts; UTXO sends and fees;
+  Bitcoin inscriptions and fee bumps; Litecoin, Bitcoin Cash, Dogecoin, Fractal
+  Bitcoin and transparent Zcash sends; replacing a pending EVM send; Solana,
+  Cardano, TON and Tezos sends that never land; Cardano quotes; Substrate
+  multisig; VeChainThor transfers), `OPEN-ITEMS.md`, `tests/README.md`,
+  `audits/security` (19 rows changed, 6 new), `audits/endpoints` (index
+  heights, raw transactions and the `finalized` tag).
+
+Total: 75 .rs files changed (4 new), +5,210 −560 lines; data: six acceptance
+  files, three string tables (9 sentences added, 3 reworded); dependencies
+  unchanged; `cargo test` passing 2223 → 2258.
+
 ## Beta 295: Close more expired sends; settle replaced sends; prove EVM replacements
 
 - **An expired Aptos, Cosmos SDK, Tezos or NEAR send is closed as expired**

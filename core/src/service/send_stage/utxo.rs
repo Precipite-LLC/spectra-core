@@ -59,13 +59,14 @@ impl OutputReader {
     /// output is not spent; nor is a coinbase or coinstake output short of
     /// its maturity, nor a Kaspa coinbase output, whose maturity the indexer
     /// does not say. Where a spend's signature would not commit to an
-    /// output's amount, or staking rewards mature
-    /// ([`Chain::reads_outputs_from_transactions`]), each output is read from
-    /// its hash-verified transaction: an amount the indexer misstates is
-    /// refused, and an output whose transaction pays another script than the
-    /// address's (a reward paying its key) is passed over. A Kaspa output
-    /// the indexer reports with another script is refused rather than signed
-    /// for.
+    /// output's amount, where staking rewards mature, and where an output may
+    /// carry a CashToken ([`Chain::reads_outputs_from_transactions`]), each
+    /// output is read from its hash-verified transaction: an amount the
+    /// indexer misstates is refused, and an output whose transaction pays
+    /// another script than the address's (a reward paying its key, the
+    /// address's script behind a token prefix) is passed over. A Kaspa
+    /// output the indexer reports with another script is refused rather than
+    /// signed for.
     pub(super) async fn confirmed(
         &self,
         chain: Chain,
@@ -503,9 +504,12 @@ impl WalletService {
 
     /// Every confirmed output paying one of `sources`. Where outputs carry
     /// inscriptions and runes ([`Chain::carries_ordinals`]), only those the
-    /// Ordinals indexer lists as carrying nothing else: an output it does
-    /// not list is not spent, so an asset is never handed to a recipient or
-    /// the fee.
+    /// Ordinals indexer lists as carrying nothing else, in a block it has
+    /// indexed: an output it does not list, or has not caught up with, is
+    /// not spent, so an asset is never handed to a recipient or the fee.
+    /// Where outputs carry inscriptions and no indexer says which, none as
+    /// small as an inscription's postage
+    /// ([`Chain::inscription_postage_limit`]).
     pub(in crate::service) async fn inputs_paying(
         &self,
         chain: Chain,
@@ -517,19 +521,28 @@ impl WalletService {
         } else {
             None
         };
+        let postage = chain.inscription_postage_limit().unwrap_or(0);
+        let mut indexed = None;
         let mut inputs = Vec::new();
         let mut outpoints = BTreeSet::new();
         for source in sources {
             let confirmed = reader.confirmed(chain, &source).await?;
             let plain = match &ordinals {
-                Some(client) if !confirmed.is_empty() => Some(
-                    client
-                        .fetch_plain_outpoints(&source.address)
-                        .await?
-                        .items
-                        .into_iter()
-                        .collect::<BTreeSet<_>>(),
-                ),
+                Some(client) if !confirmed.is_empty() => {
+                    // Read before the lists, which are then at least as new.
+                    let indexed = match indexed {
+                        Some(height) => height,
+                        None => *indexed.insert(client.fetch_indexed_height().await?),
+                    };
+                    Some(
+                        client
+                            .fetch_indexed_plain_outpoints(&source.address, indexed)
+                            .await?
+                            .items
+                            .into_iter()
+                            .collect::<BTreeSet<_>>(),
+                    )
+                }
                 _ => None,
             };
             for output in confirmed {
@@ -537,9 +550,10 @@ impl WalletService {
                 if output.value == 0 || null || !outpoints.insert((output.txid, output.vout)) {
                     return Err(SpectraBridgeError::invalid("Invalid or duplicate input"));
                 }
-                if plain
-                    .as_ref()
-                    .is_some_and(|plain| !plain.contains(&(output.txid, output.vout)))
+                if output.value <= postage
+                    || plain
+                        .as_ref()
+                        .is_some_and(|plain| !plain.contains(&(output.txid, output.vout)))
                 {
                     continue;
                 }
@@ -606,12 +620,12 @@ impl WalletService {
                         .ok_or_else(|| SpectraBridgeError::invalid("Invalid fee rate"))?,
                     None if !chain.reads_indexer_fee_rate() => floor.to_string(),
                     None => {
-                        let rate = self.bitcoin_fee_rate(chain).await?.sats_per_vbyte;
-                        if !rate.is_finite() || rate <= 0.0 || rate > MAX_FEE_RATE as f64 {
+                        let rate = self.bitcoin_fee_rate(chain).await?.whole_sats_per_vbyte();
+                        if rate > MAX_FEE_RATE {
                             return Err(SpectraBridgeError::failure("Invalid fee rate"));
                         }
                         // Whole sat/vB, rounded up: the rate the review states.
-                        (rate.ceil() as u64).max(floor).to_string()
+                        rate.max(floor).to_string()
                     }
                 })
             }
@@ -803,6 +817,7 @@ impl WalletService {
             }
         }
         self.validate_inscription_transfer(stored).await?;
+        self.validate_rune_transfer(stored).await?;
         let pending = self.pending_inputs(stored).await?;
         let keys = self
             .unspent_input_keys(chain, &prepared.inputs, signer, &pending)

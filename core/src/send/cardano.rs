@@ -912,21 +912,83 @@ impl PreparedCardanoTransaction {
     }
 }
 
-/// The fee and the most ADA a send from `utxos` can deliver: everything but
-/// the fee and, where the outputs hold native assets, the minimum ADA their
-/// change keeps. The fee is priced for the longest recipient and the longest
-/// message a memo holds, so the build never needs more.
-pub(crate) fn ada_preview(
+/// What a send is quoted at, in lovelace.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct CardanoQuote {
+    pub fee: u64,
+    /// The most ADA a send of ADA delivers.
+    pub maximum: u64,
+    /// The ADA a native asset's output holds, which its recipient keeps;
+    /// zero for a send of ADA.
+    pub carried: u64,
+}
+
+/// The quote for `transfer` to `recipient` carrying `message`: the fee of
+/// the transaction [`PreparedCardanoTransaction::plan`] makes of it and the
+/// minimum ADA its asset takes along, both what the build signs from the
+/// same outputs. A recipient or message not known is priced at its longest,
+/// and a transfer not known, or that cannot be planned, at the fee of
+/// sending the maximum.
+pub(crate) fn quote(
     utxos: &[CardanoInput],
     params: &CardanoProtocolParams,
     sender: &str,
+    recipient: Option<&str>,
+    transfer: Option<&CardanoTransfer>,
+    message: Option<&[String]>,
+) -> Result<CardanoQuote, SendError> {
+    let recipient = match recipient {
+        Some(recipient) => recipient.to_string(),
+        None => longest_recipient(sender)?,
+    };
+    let message = message.map_or_else(longest_message, <[String]>::to_vec);
+    let (fee, maximum) = most_ada(utxos, params, sender, &recipient, &message)?;
+    let carried = match transfer {
+        Some(CardanoTransfer::Asset { asset, quantity }) => minimum_ada(
+            &recipient,
+            &[CardanoAssetAmount {
+                asset: asset.identifier(),
+                quantity: *quantity,
+            }],
+            params,
+        )?,
+        _ => 0,
+    };
+    let planned = transfer.and_then(|transfer| {
+        PreparedCardanoTransaction::plan(
+            utxos,
+            params,
+            sender,
+            &recipient,
+            transfer,
+            u64::from(u32::MAX),
+            None,
+            &message,
+        )
+        .ok()
+    });
+    Ok(CardanoQuote {
+        fee: planned.map_or(fee, |transaction| transaction.fee),
+        maximum,
+        carried,
+    })
+}
+
+/// The fee and the most ADA a send from `utxos` to `recipient` carrying
+/// `message` can deliver: everything but the fee and, where the outputs hold
+/// native assets, the minimum ADA their change keeps.
+fn most_ada(
+    utxos: &[CardanoInput],
+    params: &CardanoProtocolParams,
+    sender: &str,
+    recipient: &str,
+    message: &[String],
 ) -> Result<(u64, u64), SendError> {
     let total = utxos
         .iter()
         .try_fold(0u64, |sum, input| sum.checked_add(input.lovelace))
         .ok_or_else(|| refused("Cardano input value overflow"))?;
     let held = amounts(&tally(utxos.iter().flat_map(|input| input.assets.clone()))?);
-    let recipient = longest_recipient(sender)?;
     let keep = if held.is_empty() {
         0
     } else {
@@ -936,7 +998,7 @@ pub(crate) fn ada_preview(
     for _ in 0..16 {
         let max = total.saturating_sub(keep).saturating_sub(fee);
         let mut outputs = vec![CardanoOutput {
-            address: recipient.clone(),
+            address: recipient.to_string(),
             lovelace: max,
             assets: Vec::new(),
         }];
@@ -953,7 +1015,7 @@ pub(crate) fn ada_preview(
             fee,
             ttl: u64::from(u32::MAX),
             script: None,
-            message: longest_message(),
+            message: message.to_vec(),
             staking: None,
         }
         .minimum_fee(params)?;
@@ -987,23 +1049,6 @@ fn longest_recipient(sender: &str) -> Result<String, SendError> {
         crate::registry::Chain::Cardano
     };
     Ok(crate::derivation::cardano::longest_byron_address(chain)?)
-}
-
-/// The most ADA a send of `asset` carries to its recipient: the minimum for
-/// the largest quantity at the longest address.
-pub(crate) fn token_send_ada(
-    sender: &str,
-    asset: &str,
-    params: &CardanoProtocolParams,
-) -> Result<u64, SendError> {
-    minimum_ada(
-        &longest_recipient(sender)?,
-        &[CardanoAssetAmount {
-            asset: asset.to_string(),
-            quantity: u64::MAX,
-        }],
-        params,
-    )
 }
 
 /// What a selection of inputs lacks.

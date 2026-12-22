@@ -627,3 +627,40 @@ async fn a_transfer_closes_as_expired_only_on_the_whole_proof() {
         }
     }
 }
+
+/// An APT transfer whose gas costs more than its quote is refused; the
+/// quote prices the costliest transfer, so one that opens the recipient's
+/// store is within it. A token's quote prices APT's transfer and bounds
+/// nothing.
+#[tokio::test]
+async fn an_apt_transfer_dearer_than_its_quote_is_refused() {
+    let ledger = Arc::new(Mutex::new(Ledger::default()));
+    let (wallet, _server) = imported(&ledger).await;
+    let quoted = quote(&wallet).await.unwrap().estimated_network_fee;
+    let reviewed = |mut request: crate::send::SendExecutionRequest| {
+        request.fee_amount = Some(quoted.clone());
+        request
+    };
+    let asset = format!("0x{}", "44".repeat(32));
+    for to in [recipient(), fresh()] {
+        assert!(
+            wallet
+                .build(reviewed(wallet.request(&to, "1.5")))
+                .await
+                .is_ok()
+        );
+    }
+    ledger.lock().unwrap().price = 101;
+    let error = refusal(
+        wallet
+            .build(reviewed(wallet.request(&fresh(), "1.5")))
+            .await,
+    );
+    assert!(error.contains("Network fee changed"), "{error}");
+    assert!(
+        wallet
+            .build(reviewed(wallet.token_request(&fresh(), "1.5", &asset, 6)))
+            .await
+            .is_ok()
+    );
+}

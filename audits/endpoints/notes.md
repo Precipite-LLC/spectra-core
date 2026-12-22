@@ -2,6 +2,23 @@
 
 What each endpoint check found, newest first. The per-endpoint table is in [README.md](README.md).
 
+## Index heights, raw transactions and the `finalized` tag, 2026-12-22
+
+Checked: 2026-12-22, read-only and without credentials.
+
+- **UniSat's heights.** `/blockchain/info` answers `blocks` one above the
+  height of the tip an Esplora indexer of the same network names. Its
+  indexes state their own heights, `/runes/status` (`bestHeight`) and
+  `/brc20/bestheight`; no route read states the inscription index's. On
+  Bitcoin's test networks the runes index stood behind the tip, 31 blocks on
+  Testnet 3 and 32 on Testnet 4.
+- **Bitcoin Cash raw transactions.** The built-in REST v2 indexer's
+  `getRawTransaction` answers bytes that hash to the txid asked for.
+- **The `finalized` tag.** `eth_getTransactionCount` at `finalized` was
+  answered by nodes of Ethereum, Base, Arbitrum and Gnosis. A BNB Smart Chain
+  node refused it (a missing trie node), and an Ethereum Classic node gave no
+  answer; core then reads the block 64 below the node's latest.
+
 ## EVM transactions read back for a replacement, 2026-12-21
 
 Checked: 2026-12-21, read-only and without credentials: each of the 109

@@ -160,6 +160,58 @@ pub(crate) fn send_release_reservations(
     })
 }
 
+/// Free what sends that can no longer confirm reserve, in the caller's
+/// transaction: the `resources` the confirmed send `winner` spends pass to
+/// it from whichever of `lost` holds them, and everything else `lost`
+/// holds is freed. The artifacts themselves stay.
+pub(crate) fn send_release_lost(
+    conn: &rusqlite::Connection,
+    winner: &str,
+    resources: &[String],
+    lost: &[String],
+) -> Result<(), DbError> {
+    let mut keep = conn
+        .prepare_cached(
+            "UPDATE send_reservations SET artifact_id=?1 WHERE resource=?2 AND artifact_id=?3",
+        )
+        .map_err(DbError::from)?;
+    let mut free = conn
+        .prepare_cached("DELETE FROM send_reservations WHERE artifact_id=?1")
+        .map_err(DbError::from)?;
+    for id in lost {
+        for resource in resources {
+            keep.execute(params![winner, resource, id])
+                .map_err(DbError::from)?;
+        }
+        free.execute([id]).map_err(DbError::from)?;
+    }
+    Ok(())
+}
+
+/// The wallets on `chain` with a signed send that reserves something and
+/// whose history record is not confirmed, or that has none.
+pub(crate) fn send_wallets_with_unconfirmed_reservations(
+    database: &WalletDatabase,
+    chain: crate::registry::Chain,
+) -> Result<Vec<String>, DbError> {
+    with_conn(database, |conn| {
+        let mut stmt = conn
+            .prepare(
+                "SELECT DISTINCT json_extract(a.payload, '$.view.wallet_id')
+                 FROM send_reservations r
+                 JOIN send_artifacts a ON a.id = r.artifact_id
+                 LEFT JOIN history_records h ON h.id = a.id
+                 WHERE json_extract(a.payload, '$.view.chain_id') = ?1
+                   AND (h.id IS NULL OR json_extract(h.payload, '$.status') <> 'confirmed')",
+            )
+            .map_err(DbError::from)?;
+        stmt.query_map(params![chain], |row| row.get(0))
+            .map_err(DbError::from)?
+            .collect::<Result<_, _>>()
+            .map_err(DbError::from)
+    })
+}
+
 /// Execution proofs merge in their own atomic transaction without changing the
 /// immutable review revision. A later ordinary artifact save also merges them,
 /// so parallel endpoint responses cannot overwrite one another's checkpoints.

@@ -12,7 +12,7 @@ child-pays-for-parent (core/src/service/tests/send_stage_utxo.rs)."""
 import subprocess
 from urllib.parse import unquote, urlsplit
 
-from harness import BINARY, Handler, Spectra, fixture, scratch, segwit_script, serve, unisat_available
+from harness import BINARY, Handler, Spectra, fixture, scratch, segwit_script, serve, unisat_available, unisat_indexed
 from multisig_psbt import BLOCK_ONE, NETWORK, PHRASES, txid
 
 RECIPIENT = NETWORK['psbt']['recipient']['address']
@@ -35,6 +35,8 @@ class Node(Handler):
         if parts == ['ordinals', 'v1', 'indexer', 'height', '1', 'block']:
             return self.reply({'code': 0, 'msg': 'ok', 'data': {'id': BLOCK_ONE, 'height': 1}})
         # The inscribed coin is left out of the available ones.
+        if parts[:3] == ['ordinals', 'v1', 'indexer'] and (indexed := unisat_indexed(parts[3:])):
+            return self.reply(indexed)
         if parts[:4] == ['ordinals', 'v1', 'indexer', 'address'] and parts[5:] == ['available-utxo-data']:
             coins = [coin for coin in self.state['funds'].get(parts[4], []) if coin != INSCRIBED]
             return self.reply(unisat_available(parts[4], coins))
@@ -150,7 +152,7 @@ if __name__ == '__main__':
         assert original['status'] == 'failed' and original['failureReason'] == {
             'kind': 'replaced', 'transactionHash': resigned['transaction_hash']}, original
         shown = text(spectra, 'txs', 'show', signed['id'])
-        reason = f"replaced · Replaced by transaction {resigned['transaction_hash']}, which pays a higher fee."
+        reason = f"replaced · Transaction {resigned['transaction_hash']} took this one's place."
         assert reason in shown, shown
         [pending] = spectra.run('txs', 'replaceable')['replaceable']
         assert pending['transaction'] == resigned['id'], pending

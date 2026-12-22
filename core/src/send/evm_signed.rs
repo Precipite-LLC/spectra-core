@@ -1,5 +1,5 @@
 //! A signed EVM transaction read back from its bytes: its network, nonce and
-//! fees, and the account its signature recovers to. The bytes are a node's
+//! fees, what it calls, and the account its signature recovers to. The bytes are a node's
 //! answer, or rebuilt from the fields a node gives for a hash
 //! (`eth_getTransactionByHash`); only bytes that hash to the transaction's
 //! hash say anything about it. Signing is [`super::evm`]'s.
@@ -23,6 +23,25 @@ pub(crate) struct SignedEvmTransaction {
     pub fees: EvmFeeEstimate,
     /// The account its signature recovers to.
     pub sender: [u8; 20],
+    /// The account or contract it calls; `None` where it creates a contract.
+    pub to: Option<[u8; 20]>,
+    /// What it pays `to`, in the network's smallest unit.
+    pub value: u128,
+    /// The data it calls `to` with, or a creation's code.
+    pub data: Vec<u8>,
+    /// Whether it is an EIP-7702 transaction, whose authorizations set the
+    /// code of the accounts that signed them.
+    pub sets_code: bool,
+}
+
+impl SignedEvmTransaction {
+    /// The recipient and the value of a transaction that does nothing but
+    /// pay the network's coin: a call without data, which sets no account's
+    /// code. `None` for any other.
+    pub(crate) fn plain_transfer(&self) -> Option<([u8; 20], u128)> {
+        let to = self.to?;
+        (self.data.is_empty() && !self.sets_code).then_some((to, self.value))
+    }
 }
 
 /// secp256k1's order halved: EIP-2 refuses a signature whose `s` is above it.
@@ -107,11 +126,22 @@ pub(crate) fn decode(raw: &[u8]) -> Option<SignedEvmTransaction> {
     signature.push(27 + parity);
     let digest = crate::derivation::evm::keccak256(&payload);
     let sender = super::safe::recover_signer(&digest, &signature).ok()?;
+    // Every type has the recipient, value and data in that order, after the
+    // fees and the gas limit.
+    let to_at = fee_at + if matches!(kind, 0 | 1) { 2 } else { 3 };
+    let to = match string_of(unsigned[to_at])? {
+        [] => None,
+        to => Some(to.try_into().ok()?),
+    };
     Some(SignedEvmTransaction {
         chain_id,
         nonce,
         fees,
         sender,
+        to,
+        value: int::<u128>(unsigned[to_at + 1])?,
+        data: string_of(unsigned[to_at + 2])?.to_vec(),
+        sets_code: kind == 4,
     })
 }
 
@@ -206,10 +236,16 @@ fn int<T: Decodable>(mut item: &[u8]) -> Option<T> {
     item.is_empty().then_some(value)
 }
 
-/// A signature's `r` or `s`, a 256-bit integer in its shortest form.
-fn word(mut item: &[u8]) -> Option<[u8; 32]> {
+/// A byte string item, refused where it is a list.
+fn string_of(mut item: &[u8]) -> Option<&[u8]> {
     let bytes = Header::decode_bytes(&mut item, false).ok()?;
-    if !item.is_empty() || bytes.len() > 32 || bytes.first() == Some(&0) {
+    item.is_empty().then_some(bytes)
+}
+
+/// A signature's `r` or `s`, a 256-bit integer in its shortest form.
+fn word(item: &[u8]) -> Option<[u8; 32]> {
+    let bytes = string_of(item)?;
+    if bytes.len() > 32 || bytes.first() == Some(&0) {
         return None;
     }
     let mut word = [0; 32];

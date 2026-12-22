@@ -265,20 +265,15 @@ impl BlockbookClient {
         )?)
     }
 
-    /// The fee rate for a `blocks` confirmation target, in sat/vB.
+    /// The fee rate for a `blocks` confirmation target: Blockbook's decimal
+    /// of the coin per 1,000 bytes, read digit by digit.
     pub async fn fetch_fee_rate(&self, blocks: u32) -> Result<FeeRate, ApiError> {
         let estimate: BlockbookFeeEstimate =
             self.get(&format!("/api/v2/estimatefee/{blocks}")).await?;
-        let coin_per_kb = estimate
-            .result
-            .parse::<f64>()
-            .ok()
-            .filter(|v| v.is_finite() && *v > 0.0)
-            .or_decode("Blockbook has no fee estimate")?;
-        Ok(FeeRate {
-            sats_per_vbyte: coin_per_kb * 10_f64.powi(i32::from(self.chain.native_decimals()))
-                / 1000.0,
-        })
+        crate::amount::decimal::to_units(&estimate.result, u32::from(self.chain.native_decimals()))
+            .and_then(|units| u64::try_from(units).ok())
+            .and_then(FeeRate::per_kvb)
+            .or_decode("Blockbook has no fee estimate")
     }
 
     /// A page of 50 transactions touching `address`, newest first.
@@ -370,6 +365,26 @@ impl BlockbookClient {
             block_time: tx.block_time,
             confirmations: tx.confirmations,
         })
+    }
+
+    /// [`Self::fetch_tx_status`], `None` when Blockbook answers that it
+    /// holds no such transaction, in the chain or its mempool.
+    pub(crate) async fn find_transaction(
+        &self,
+        txid: &str,
+    ) -> Result<Option<UtxoTxStatus>, ApiError> {
+        match self.fetch_tx_status(txid).await {
+            Ok(status) => Ok(Some(status)),
+            Err(ApiError::Status { status: 400, body })
+                if serde_json::from_str::<serde_json::Value>(&body).is_ok_and(|answer| {
+                    answer["error"].as_str()
+                        == Some(format!("Transaction '{txid}' not found").as_str())
+                }) =>
+            {
+                Ok(None)
+            }
+            Err(error) => Err(error),
+        }
     }
 
     /// Submit a signed transaction. Blockbook answers with the txid.

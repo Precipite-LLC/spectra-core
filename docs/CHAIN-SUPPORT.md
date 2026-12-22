@@ -112,11 +112,14 @@ transaction that expired without being sent gives back the sequence, nonce or
 inputs it held when the next send needs them; one that carries no expiry holds
 them. A quote for a recipient the person entered prices the transfer to it
 where the recipient changes the cost (Tron, Filecoin, a Cosmos SDK network,
-Tezos, VeChainThor's VTHO and a Solana token payment); with none entered, or
-one it cannot price, the quote is the costliest transfer, and the build prices
-or refuses the recipient. A Cosmos SDK quote prices the memo entered and a
-Bitcoin quote the `OP_RETURN` output it adds, none when no memo is entered; a
-memo the build would refuse is priced as the longest the network takes. A send
+Tezos, Cardano, VeChainThor's VTHO and a Solana token payment); with none
+entered, or one it cannot price, the quote is the costliest transfer, and the
+build prices or refuses the recipient. A Cosmos SDK or Cardano quote prices the
+memo entered and a Bitcoin quote the `OP_RETURN` output it adds, none when no
+memo is entered; a memo the build would refuse is priced as the longest the
+network takes. On Algorand, Hedera, Aptos (APT), VeChainThor, the XRP Ledger,
+Stellar, Tron and Cardano a build that prices above the fee reviewed is
+refused, as it is on the EVM, UTXO and Substrate networks and NEAR. A send
 to an address none of the user's wallets has paid warns of a new address: only
 a stored send of a non-zero amount of the network's coin or of a listed token
 counts as having paid one, not a payment received from the address, a transfer
@@ -180,7 +183,8 @@ data read from another signer or coordinator is decoded and encoded again,
 refused unless it comes out byte for byte the same. Signatures travel between
 signers as data in the network's own form, except on TON, where each approval
 is a message on chain and only the order passes between signers: no
-coordination service is used.
+coordination service is used. A session that can no longer be read or reviewed
+is listed with why, and can only be discarded.
 
 The overview names each network's scheme, and its section the details. No
 network sets up or changes a signer set. No session built here spends tokens;
@@ -296,14 +300,14 @@ Qtum, Fractal Bitcoin, DigiByte) is version 2 with every input signalling
 replace-by-fee; Bitcoin offers the fee bumps its section names. Where a signature would not commit to an
 output's amount — a P2PKH or P2SH output under Bitcoin's legacy signature hash
 on Bitcoin, Litecoin, Fractal Bitcoin and DigiByte, every output on Dogecoin,
-Dash, Peercoin and Decred — and on Qtum, the output is read from its
-transaction, whose bytes must hash to its txid (Decred's prefix under
+Dash, Peercoin and Decred — and on Qtum and Bitcoin Cash, the output is read
+from its transaction, whose bytes must hash to its txid (Decred's prefix under
 BLAKE-256), and an amount the indexer lists that the transaction does not pay
 is refused before a build and again at signing; an output whose transaction
 pays another script than its address's is not spent. BlockCypher's unspent
 outputs are read 2,000 at a time, each page below the last block read, to the
 end of `hasMore`; an address with more than 10,000 is refused. A native witness output
-and every output under a fork id (Bitcoin Cash, BSV, Bitcoin Gold, eCash),
+and every output under a fork id (BSV, Bitcoin Gold, eCash),
 ZIP-244 (Zcash) or Kaspa's signature hash, which commit the amounts they spend,
 take the indexer's listing.
 
@@ -320,8 +324,9 @@ submission goes only through a built-in one.
 transaction's size, never below its static fee. Bitcoin reads its indexer's
 6-block estimate (the next target above when it has none for six blocks, and 10
 sat/vB when an Esplora lists no target; a failed read fails the send) and
-Litecoin its 3-block one (1 sat/vB when the read fails), each rounded up to a
-whole sat/vB; a reviewed rate can be given instead. A rate above 10,000 per
+Litecoin its 3-block one (1 sat/vB when the read fails), each read as the whole
+satoshis per 1,000 bytes the indexer states and rounded up once to a whole
+sat/vB; a reviewed rate can be given instead. A rate above 10,000 per
 virtual byte, the ceiling Bitcoin Core itself sends under, is refused from
 either source, as is any fee that comes to more over the size of the
 transaction built, whether set by a rate, a reviewed fee, a child's package or
@@ -403,12 +408,16 @@ broadcast.
 **Inscriptions and runes.** An output can carry Ordinals inscriptions and runes
 beside its coin, which a plain spend hands to its recipient or the fee. A send
 on Bitcoin, its test networks and Fractal Bitcoin spends only the outputs
-UniSat's Open API (the `ordinals` capability) lists as carrying nothing else;
-with no such endpoint enabled it is refused. UniSat lists an address's outputs
+UniSat's Open API (the `ordinals` capability) lists as carrying nothing else,
+in a block at or below the lower of its runes and BRC-20 index heights (a newer
+coin waits until both have it); with no such endpoint enabled it is refused. A
+rune send checks again at signing that the coins it spends carry no
+inscription. UniSat lists an address's outputs
 no further than the 500th: Fractal Bitcoin's coins and sends refuse an address
 with more, as does a rune send from an address whose rune outputs it lists only
 in part. The coins page says what each coin carries: its inscriptions, other
-assets, or nothing the indexer lists.
+assets, or nothing the indexer lists; a coin in a block the indexer has not
+indexed reads as not listed.
 
 **Coins.** A coin can be frozen, which keeps it out of every send until it is
 thawed. A send can name the coins it spends, which are spent exactly (a frozen
@@ -435,8 +444,8 @@ change pays the rate over its size and is refused, naming the least whole rate
 at which one builds, when that does not pay this; one without change pays
 everything its coins leave beside the recipients. What it evicts is read again
 before it is signed and before its first broadcast, and it is refused when its
-fee no longer pays for that, when it would evict more than 100 transactions or
-when one of them is confirmed. A speed-up pays the same recipients; a cancel
+fee no longer pays for that, when it would evict more than 100 transactions,
+when weighing them would read more than 500, or when one of them is confirmed. A speed-up pays the same recipients; a cancel
 returns everything to the wallet and can only be cancelled again. Once a node
 accepts the replacement, the replaced send is recorded as failed, replaced by
 the new one, and each pending send of the wallet's that spends it, directly or
@@ -445,7 +454,10 @@ pending poll reads the replaced send while its replacement is pending, and a
 recheck and a history refresh weigh the two too, so when the replaced send
 confirms instead it is confirmed, the replacement failed, replaced by it, the
 sends spending the replacement failed and those spending the replaced send
-pending again. One of them is counted as sent at any time. An unconfirmed
+pending again. One of them is counted as sent at any time. A settlement
+confirms one on two endpoints' word where the network has two, and in the same
+write frees what the others, and the sends spending them, reserved. A send
+failed as replaced is not broadcast again. An unconfirmed
 output paying the wallet can be spent by a child (CPFP) whose fee lifts the
 parent and child together to the rate given. An inscription's or a rune's send
 is not replaced.
@@ -604,7 +616,11 @@ type 1.
 SegWit of version 0 or 1 (Taproot); an account spends version 0 alone.
 
 **Sends.** A transparent send spends every confirmed output, in a version-1
-transaction that does not signal replace-by-fee.
+transaction that does not signal replace-by-fee. An output of 20,000 litoshis
+or less, the most Litecoin's `ord` leaves on an inscription, is not spent,
+since no indexer read here lists Litecoin inscriptions; one in a larger output
+is not recognised. The balance counts these outputs, and the coins page says
+each may carry an inscription.
 
 **Messages.** Signed with `signmessage` from a P2PKH address; a SegWit address
 signs none.
@@ -677,7 +693,10 @@ legacy or CashAddr, with or without its `bitcoincash:` or `bchtest:` prefix; a
 CashAddr is a 20-byte P2PKH or P2SH, and P2SH32 and token-aware types are
 refused.
 
-**Sends.** P2PKH under BIP-143 with `SIGHASH_FORKID` at fork id 0.
+**Sends.** P2PKH under BIP-143 with `SIGHASH_FORKID` at fork id 0. Each output
+is read from its transaction, whose bytes hash to its txid, and one carrying a
+CashToken (its script behind the token prefix, CHIP-2022-02) is not spent; the
+coins page shows it as carrying other assets, outside its balances.
 
 **Multisig.** A `sh(sortedmulti(k, …))` descriptor, up to 15 keys; a spend is a
 BCHN PSBT (`SIGHASH_ALL|FORKID`). A custom Bitcoin Cash indexer cannot prove
@@ -713,7 +732,10 @@ version 0.
 
 **Sends.** P2PKH under the legacy signature hash. Dogecoin Core's dust limit is
 0.01 DOGE: below it an output pays that much again in fee, and below a tenth of
-it an output is not relayed.
+it an output is not relayed. An output below 0.01 DOGE, where Doginals sit
+(0.001 DOGE), is not spent, since no indexer read here lists them; one in a
+larger output is not recognised. The balance counts these outputs, and the
+coins page says each may carry an inscription.
 
 **Multisig.** A `sh(sortedmulti(k, …))` descriptor, up to 15 keys; a spend is
 Dogecoin Core's partially signed transaction (legacy digest). A Dogecoin
@@ -776,8 +798,8 @@ coinstake outputs are not spent.
 **Addresses.** Bitcoin's, Taproot included. A Bitcoin indexer configured for
 Fractal hands a Fractal send no inputs.
 
-**Sends.** Only the outputs UniSat lists as available are spent, so none
-carrying an inscription or a rune is.
+**Sends.** Only the outputs UniSat lists as available, in a block it has
+indexed, are spent, so none carrying an inscription or a rune is.
 
 **Inscriptions, runes and BRC-20.** Inscriptions are listed and sent as NFTs,
 runes listed and sent and BRC-20 tokens listed, as on [Bitcoin](#bitcoin).
@@ -848,7 +870,9 @@ the largest it needs, and pays further recipients after the first; its fee is
 ZIP-317's for the inputs and outputs it has, so it takes no fee rate. A TEX
 address (ZIP-320) takes only transparent funds, so the transparent send pays
 it, the P2PKH script of its key hash; the transparent send refuses a Sapling or
-unified address.
+unified address. One no status read finds is closed as failed, as expired, once
+a verified Blockbook's tip is 1,000 blocks past its expiry height, that indexer
+holds no such transaction and lists one of its inputs unspent in a block.
 
 **Payment codes.** A `zcash:` code is ZIP-321, read and written by
 librustzcash's `zip321`: a text memo in base64url, and further payments
@@ -1147,9 +1171,11 @@ is signed, since the transaction would wait for the nonces before it.
 **Messages.** EIP-191 `personal_sign`; EIP-712 typed data and a message of
 exactly 32 bytes are refused.
 
-**Replacing a pending send.** A pending native send can be sped up, and any
-pending send cancelled by a zero-value transfer to the wallet itself at the
-same nonce. The pending transaction's nonce and fees are read from its signed
+**Replacing a pending send.** A pending native send that only pays its
+recipient can be sped up, paying the recipient and value its signed bytes pay;
+one that calls with data, creates a contract or sets an account's code
+(EIP-7702) cannot. Any pending send can be cancelled by a zero-value transfer
+to the wallet itself at the same nonce. The pending transaction's nonce and fees are read from its signed
 bytes: those Spectra stored for it, else a node's `eth_getRawTransactionByHash`
 answer, else rebuilt from its `eth_getTransactionByHash` fields. They must hash
 to its hash, be signed for the network and recover to the wallet's address, so
@@ -1160,6 +1186,17 @@ the pending transaction offered (a legacy or EIP-2930 transaction's gas price
 for both), and never below a fresh estimate or 0.1 gwei; a replacement whose
 tip, or legacy gas price, passes the network's tip ceiling, or whose max fee
 passes twice the base-fee ceiling and the tip ceiling, is refused.
+
+The wallet's sends from one address at one nonce are settled together, by the
+pending poll, a history refresh and a recheck. Once a node accepts a
+replacement, the send it outbids is recorded as failed, replaced by it. When
+one of them is mined it is confirmed, or failed if it reverted, and every other
+is failed, replaced by it. When none is and a transaction outside the wallet
+used the nonce, all are failed: every node that answers must count the nonce
+used in its `finalized` block (64 blocks below its latest where it refuses that
+tag) and hold no receipt for any of them. One of them is counted as sent at any
+time. A send signed elsewhere is settled by the nonce its signed bytes proved
+when its replacement was drafted.
 
 **Tokens.** ERC-20, under the network's registry label where it has one (BEP-20
 on BNB Smart Chain, opBNB and BNB testnet, ARC-20 on Avalanche and Fuji).
@@ -1324,6 +1361,12 @@ account below that minimum. A stored transfer, SOL or token, signs only while
 the fee its message pays (its signatures, and any compute-unit price times
 limit) is within the fee its review states; the rent a token payment carries is
 not counted as fee.
+
+**Sends that never land.** A transaction no status read finds is closed as
+failed, as expired, from ten minutes after its build, once a verified node's
+finalized bank, dated as long after the build, refuses its blockhash, and the
+finalized history that node holds from a block dated ten minutes before the
+build has no such signature. A node without that history leaves it pending.
 
 **Payment codes.** A scanned Solana Pay code gives its recipient, `amount`
 and `spl-token`. One that asks for a `reference` or a `memo` on the payment
@@ -1673,9 +1716,18 @@ of `[#6.24(bytes .cbor [root, attributes, type]), crc32]`, read as the ledger
 reads an output's: the CRC holds, the root is 28 bytes, the type is a key's
 (0), a derivation path is at most 64 bytes, and its protocol magic is the
 network's (none on mainnet, 1 on Preprod); a redeem address, another
-attribute or anything not written canonically is refused. A send's quoted fee
-and a token send's carried ADA are priced for the longest Byron address a
-recipient can be, longer than any Shelley one.
+attribute or anything not written canonically is refused.
+
+A quote prices the transaction the build makes of the recipient, amount and
+memo entered, with the minimum ADA a token's own output carries; with no
+recipient entered it prices the longest Byron address a recipient can be,
+longer than any Shelley one. Change too small to stand as an output is quoted
+as fee.
+
+A transaction no status read finds is closed as failed, as expired, once a
+verified Koios node's tip is 129,600 slots (36 hours, the stability window)
+past its TTL, that node has no record of it and holds one of its inputs
+unspent.
 
 A base address's network account shows the stake address its stake credential
 names (CIP-19 type 14, or 15 for a script's) with the registration, available
@@ -2023,6 +2075,11 @@ than a quote. A wallet's first send (seqno 0) deploys its contract with the
 message, and expires a minute after it is built like any other. A wallet's network account shows its contract state (active,
 uninitialized or frozen).
 
+**Sends that never land.** A transfer no status read finds is closed as failed,
+as expired, once a verified node's state of the wallet is dated a minute past
+the message's `valid_until` with the wallet's seqno still the message's, and
+the indexer has no record of it. A seqno that moved leaves it pending.
+
 **Comments.** A transfer or multisig order carries a text comment of up to 123
 bytes, one cell; a jetton transfer forwards it to the recipient as its forward
 payload. TON has no flag that requires a comment. A scanned `ton://transfer`
@@ -2234,9 +2291,12 @@ executes the call does not mark the transfer sent: a refresh of the session, by
 listing or reading it, reads that approval's finalized blocks with no
 signature, and the transfer is sent only when `MultisigExecuted` reports
 success; until then a further approval is refused. An approval short of the
-threshold that no block took is dropped once its last valid block is final with
-its signatory's nonce unused and the operation not listing it, and the session
-takes another; a signatory with an approval out is refused a second. An
+threshold is dropped, with why, once no finalized block up to its last valid
+one holds it or its block shows it failed, and the session takes another; one a
+block recorded in an operation the network no longer holds ends the session,
+which takes no further approval. A signatory with an approval out is refused a
+second. Why an approval came to nothing stays on the session until the next
+goes out. An
 operation that ended on chain while the session held its timepoint takes no
 further approval. If the call failed, the operation has ended, nothing was
 sent, and the session starts again from a first approval. If the executing
@@ -2410,8 +2470,9 @@ paid in VTHO, a VET transfer's too. The gas is the clause's intrinsic gas and
 what a node's simulation at the next block uses, a fifth more (at least
 15,000) when code runs; the max fee is twice the base fee plus the node's
 priority fee; a base fee above 10^15 wei a gas (a hundred times the network's
-floor) or a priority fee above the base fee is refused, and the VTHO balance
-must cover the gas at the base fee and that tip, as nodes require. VTHO's
+floor) or a priority fee above the base fee is refused. The quote and the
+review state the gas at that max fee, the most the transfer can cost, and the
+VTHO balance must cover it (a node takes the base fee and tip). VTHO's
 quoted maximum is its balance less the fee of a transfer whose amount is as
 wide as the balance with no zero byte; with no recipient entered, or the sender
 itself, VTHO is priced to an account that does not exist yet. A transfer whose
@@ -2486,7 +2547,9 @@ its branch's level plus `max_operations_ttl`. One no status read finds is
 closed as failed, as expired, once a verified node's block two below its head
 is at or past that level, the source's counter in that block's state is below
 the operation's, and TzKT has no record of it. A counter that reached the
-operation's leaves it pending.
+operation's leaves it pending. A signed operation's reservation is released,
+and a rebroadcast of it refused, from that same block and level; signing and a
+first broadcast are refused from that level at the node's head.
 
 **History.** TzKT's transactions, one row per operation group, fees aside; a
 failed send is listed at the amount it asked for.

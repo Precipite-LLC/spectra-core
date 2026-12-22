@@ -1153,7 +1153,8 @@ async fn an_expired_payment_gives_its_sequence_back() {
 }
 
 /// An XRP or Stellar payment's review states the fee read when it was
-/// built, which is the fee signed, not the earlier quote's.
+/// built, which is the fee signed, not the earlier quote's; one above the
+/// quote's is refused.
 #[tokio::test]
 async fn an_xrp_or_stellar_review_states_the_fee_the_payment_carries() {
     use crate::send::stages::{FeeBound, NetworkFee, SendArtifactReview};
@@ -1203,10 +1204,13 @@ async fn an_xrp_or_stellar_review_states_the_fee_the_payment_carries() {
         ),
         ..wallet.request(tx["Destination"].as_str().unwrap(), "1")
     };
-    request.fee_amount = Some("0.000012".into());
+    request.fee_amount = Some("0.004999".into());
+    let error = refusal(wallet.build(request.clone()).await);
+    assert!(error.contains("Network fee changed"), "{error}");
+    request.fee_amount = Some("0.006".into());
     let built = wallet
         .service
-        .build_send_with_review(request, Some(quoted("0.000012", "1.000012")))
+        .build_send_with_review(request, Some(quoted("0.006", "1.006")))
         .await
         .unwrap();
     assert_eq!(built.review.network_fee, stated("0.005"));
@@ -1215,9 +1219,12 @@ async fn an_xrp_or_stellar_review_states_the_fee_the_payment_carries() {
     let (wallet, _server, _, destination) = stellar_wallet(false).await;
     let mut request = wallet.request(&destination, "1");
     request.fee_amount = Some("0.0000001".into());
+    let error = refusal(wallet.build(request.clone()).await);
+    assert!(error.contains("Network fee changed"), "{error}");
+    request.fee_amount = Some("0.9".into());
     let built = wallet
         .service
-        .build_send_with_review(request, Some(quoted("0.0000001", "1.0000001")))
+        .build_send_with_review(request, Some(quoted("0.9", "1.9")))
         .await
         .unwrap();
     let PreparedPayload::Stellar { fee_stroops, .. } = wallet

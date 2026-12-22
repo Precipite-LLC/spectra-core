@@ -44,6 +44,75 @@ async fn the_indexer_names_fractals_block_one() {
     );
 }
 
+/// `blocks` counts the genesis block, so the tip is one below it; the
+/// assets indexed reach the lower of the two heights stated.
+#[tokio::test]
+async fn heights_are_the_tips_and_the_lowest_asset_index() {
+    let (server, client) = unisat().await;
+    let data = |data| serde_json::json!({"code": 0, "msg": "ok", "data": data});
+    serve(
+        &server,
+        "/blockchain/info",
+        data(serde_json::json!({"blocks": 167_644})),
+    )
+    .await;
+    serve(
+        &server,
+        "/runes/status",
+        data(serde_json::json!({"bestHeight": 167_611})),
+    )
+    .await;
+    serve(
+        &server,
+        "/brc20/bestheight",
+        data(serde_json::json!({"height": 167_631})),
+    )
+    .await;
+    assert_eq!(client.fetch_tip_height().await.unwrap(), 167_643);
+    assert_eq!(client.fetch_indexed_height().await.unwrap(), 167_611);
+}
+
+/// The indexed plain outputs leave out one mined above the index and one
+/// unconfirmed, which the whole list holds.
+#[tokio::test]
+async fn plain_outputs_above_the_index_are_left_out() {
+    let (server, client) = unisat().await;
+    let txid = |byte: &str| byte.repeat(32);
+    let mut listed = available_answer(
+        Chain::FractalBitcoin,
+        HOLDER,
+        &[
+            (txid("aa"), 0, 1_000),
+            (txid("bb"), 0, 1_000),
+            (txid("cc"), 0, 1_000),
+        ],
+    );
+    listed["data"]["utxo"][0]["height"] = 100.into();
+    listed["data"]["utxo"][1]["height"] = 101.into();
+    listed["data"]["utxo"][2]["height"] = 0.into();
+    listed["data"]["utxo"][2]["confirmations"] = 0.into();
+    serve(
+        &server,
+        &format!("/address/{HOLDER}/available-utxo-data"),
+        listed,
+    )
+    .await;
+    let indexed = client
+        .fetch_indexed_plain_outpoints(HOLDER, 100)
+        .await
+        .unwrap();
+    assert_eq!(indexed.items, [(txid("aa").parse().unwrap(), 0)]);
+    assert_eq!(
+        client
+            .fetch_plain_outpoints(HOLDER)
+            .await
+            .unwrap()
+            .items
+            .len(),
+        3
+    );
+}
+
 #[tokio::test]
 async fn balance_reads_the_confirmed_and_pending_amounts() {
     let (server, client) = unisat().await;

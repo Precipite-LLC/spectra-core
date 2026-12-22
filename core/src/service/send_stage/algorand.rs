@@ -2,7 +2,7 @@
 //! ALGO, its send preview and its status.
 use std::sync::Arc;
 
-use super::protocols::StagedAmount;
+use super::protocols::{StagedAmount, require_reviewed_fee};
 use super::*;
 use crate::api::algod::{AlgodClient, AlgorandAccount, AlgorandParams};
 use crate::api::algorand_indexer::AlgorandIndexerClient;
@@ -253,7 +253,9 @@ impl WalletService {
             first_valid: params.last_round,
             last_valid: params.last_round + crate::registry::ALGORAND_MAX_TXN_LIFE,
         };
-        let fee = network_fee(chain, terms(1), &params)?.max(reviewed.unwrap_or(0));
+        let priced = network_fee(chain, terms(1), &params)?;
+        require_reviewed_fee(chain, request, u128::from(priced))?;
+        let fee = priced.max(reviewed.unwrap_or(0));
         let prepared = crate::send::algorand::prepare_payment(chain, terms(fee))?;
         if prepared.receiver != prepared.sender {
             require_receiver_minimum(

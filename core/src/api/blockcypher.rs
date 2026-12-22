@@ -51,9 +51,9 @@ struct BlockcypherTxref {
 /// Response from GET {base}: the chain's fee levels, per 1000 bytes.
 #[derive(Debug, Deserialize)]
 struct BlockcypherChain {
-    high_fee_per_kb: f64,
-    medium_fee_per_kb: f64,
-    low_fee_per_kb: f64,
+    high_fee_per_kb: u64,
+    medium_fee_per_kb: u64,
+    low_fee_per_kb: u64,
 }
 
 // ── Client
@@ -222,7 +222,7 @@ impl BlockcypherClient {
         })
     }
 
-    /// The fee rate for a `confirmation_target`, in sat/vB: BlockCypher's
+    /// The fee rate for a `confirmation_target`: BlockCypher's
     /// high level within two blocks, medium within six, low beyond.
     pub async fn fetch_fee_rate(&self, confirmation_target: u32) -> Result<FeeRate, ApiError> {
         let chain: BlockcypherChain = self.get("").await?;
@@ -231,12 +231,8 @@ impl BlockcypherClient {
             3..=6 => chain.medium_fee_per_kb,
             _ => chain.low_fee_per_kb,
         };
-        if !per_kb.is_finite() || per_kb <= 0.0 {
-            return Err(ApiError::Decode("BlockCypher has no fee estimate".into()));
-        }
-        Ok(FeeRate {
-            sats_per_vbyte: per_kb / 1000.0,
-        })
+        FeeRate::per_kvb(per_kb)
+            .ok_or_else(|| ApiError::Decode("BlockCypher has no fee estimate".into()))
     }
 
     pub async fn fetch_tx_status(&self, txid: &str) -> Result<UtxoTxStatus, ApiError> {

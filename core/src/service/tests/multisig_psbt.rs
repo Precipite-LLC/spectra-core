@@ -88,6 +88,10 @@ async fn indexer(chain: Chain, funds: Funds, posted: Posted) -> MockServer {
             };
             let body = match parts.as_slice() {
                 ["fee-estimates"] => json!({"6": 2.5, "144": 1.0}),
+                ["ordinals", "v1", "indexer", rest @ ("runes" | "brc20"), height] => {
+                    crate::api::unisat_open_api::indexed_height_answer(&[*rest, *height], 1)
+                        .unwrap()
+                }
                 ["ordinals", "v1", "indexer", "address", address, "available-utxo-data"] => {
                     crate::api::unisat_open_api::available_answer(chain, address, &held(address))
                 }

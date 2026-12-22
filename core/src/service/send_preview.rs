@@ -574,24 +574,9 @@ impl WalletService {
                 });
             }
             Chain::Cardano => {
-                let utxos = self.cardano_inputs(chain, &address).await?;
-                let params = KoiosClient::new(
-                    self.endpoints_for(chain, &[EndpointCapability::Fee])
-                        .await?,
-                )
-                .fetch_protocol_params()
-                .await?;
-                let (fee, max) = crate::send::cardano::ada_preview(&utxos, &params, &address)?;
-                let total: u128 = utxos.iter().map(|utxo| u128::from(utxo.lovelace)).sum();
-                return Ok(SendPreview {
-                    estimated_network_fee: units(u128::from(fee)),
-                    spendable_balance: units(total),
-                    max_sendable: units(u128::from(max)),
-                    fee_basis: Some(crate::error::LocalizableMessage::sentence(
-                        "Protocol fee for this transaction's size; ADA held with tokens stays with them as change",
-                    )),
-                    ..Default::default()
-                });
+                return self
+                    .preview_cardano_send(chain, &address, None, None, None)
+                    .await;
             }
             _ => {}
         }
@@ -630,6 +615,55 @@ pub(crate) struct NativeFeeEstimate {
 mod tests;
 
 impl WalletService {
+    /// A Cardano send's quote: the fee of the transaction the build plans
+    /// for `transfer` to `recipient` with `memo` (the empty text for none),
+    /// and the ADA a token takes with it, and as the maximum the most ADA
+    /// that transaction can deliver. What is not known is priced at its
+    /// costliest: the longest address, the longest message, and every input
+    /// spent where no transfer is named or none can be planned. A token's
+    /// balance is the caller's to fill in.
+    pub(in crate::service) async fn preview_cardano_send(
+        &self,
+        chain: Chain,
+        address: &str,
+        recipient: Option<&str>,
+        transfer: Option<&crate::send::cardano::CardanoTransfer>,
+        memo: Option<&str>,
+    ) -> Result<SendPreview, SpectraBridgeError> {
+        let units = |lovelace: u128| {
+            crate::amount::decimal::from_units(lovelace, u32::from(chain.native_decimals()))
+        };
+        let utxos = self.cardano_inputs(chain, address).await?;
+        let params = KoiosClient::new(
+            self.endpoints_for(chain, &[EndpointCapability::Fee])
+                .await?,
+        )
+        .fetch_protocol_params()
+        .await?;
+        let quote = crate::send::cardano::quote(
+            &utxos,
+            &params,
+            address,
+            recipient,
+            transfer,
+            memo.map(crate::send::cardano::message_lines).as_deref(),
+        )?;
+        let total: u128 = utxos.iter().map(|utxo| u128::from(utxo.lovelace)).sum();
+        Ok(SendPreview {
+            estimated_network_fee: units(u128::from(quote.fee) + u128::from(quote.carried)),
+            spendable_balance: units(total),
+            max_sendable: units(u128::from(quote.maximum)),
+            fee_basis: Some(crate::error::LocalizableMessage::sentence(
+                if quote.carried > 0 {
+                    "Network fee and the minimum ADA sent with the token"
+                } else {
+                    "Protocol fee for this transaction's size; ADA held with tokens stays with them as change"
+                },
+            )),
+            ..Default::default()
+        })
+    }
+
     /// A SOL transfer's quote: one signature's fee, and as the maximum what
     /// a transfer can send, which empties the account
     /// ([`crate::send::solana::native_maximum`]): the balance less the fee,
@@ -728,7 +762,7 @@ impl WalletService {
                 .await?
                 .fetch_fee_rate(3)
                 .await
-                .map(|rate| rate.sats_per_vbyte.ceil().max(1.0) as u64)
+                .map(crate::api::utxo::FeeRate::whole_sats_per_vbyte)
                 .unwrap_or(1)
         };
         if rate > super::send_stage::utxo::MAX_FEE_RATE {

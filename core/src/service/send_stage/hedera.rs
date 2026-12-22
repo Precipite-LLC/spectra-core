@@ -7,7 +7,7 @@
 //! come from the address book its submission will read.
 use std::sync::Arc;
 
-use super::protocols::StagedAmount;
+use super::protocols::{StagedAmount, require_reviewed_fee};
 use super::*;
 use crate::api::hedera_mirror::{HederaAccount, HederaAccountKey, HederaMirrorClient};
 use crate::derivation::hedera::{HederaAccountId, HederaPublicKey};
@@ -228,12 +228,15 @@ impl WalletService {
         let nodes: Vec<HederaAccountId> = nodes.into_iter().map(|node| node.account).collect();
         let nodes = pick_nodes(&nodes, crate::registry::HEDERA_SUBMISSION_NODES);
         let amount = staged.amount;
+        let reviewed_request = &*request;
         let (key, max_fee) = crate::api::http::race(&staged.eps, |endpoint| {
             async move {
                 let client = HederaMirrorClient::new(Arc::new(vec![endpoint]));
                 let key = single_key(chain, payer, client.fetch_account(payer).await?)?;
                 check_recipient(&client, chain, recipient).await?;
-                let max_fee = fee_bound(&client).await?.max(reviewed.unwrap_or(0));
+                let bound = fee_bound(&client).await?;
+                require_reviewed_fee(chain, reviewed_request, bound)?;
+                let max_fee = bound.max(reviewed.unwrap_or(0));
                 let balance = client.fetch_balance(payer).await?;
                 let required = amount
                     .checked_add(max_fee)

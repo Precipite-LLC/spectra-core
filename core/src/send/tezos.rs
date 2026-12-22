@@ -65,8 +65,9 @@ pub(crate) struct PreparedTezosTransfer {
     pub(crate) protocol: String,
     /// The block the operation is branched from.
     pub(crate) branch: String,
-    /// The first level the operation can no longer be included at: its
-    /// branch's level and the protocol's `max_operations_ttl`.
+    /// The last level whose successor can include the operation: its
+    /// branch's level and the protocol's `max_operations_ttl`. A block
+    /// includes it while its predecessor is at or below this level.
     pub(crate) expires_at_level: u64,
     pub(crate) source: String,
     pub(crate) destination: String,

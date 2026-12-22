@@ -13,9 +13,13 @@
 //!
 //! Every approval is mortal. What came of one sent from this device is read
 //! from the network when the session is refreshed, with no key: an approval
-//! the operation lists is on chain, and one whose signatory's nonce at its
-//! last valid block, final, has not passed its own never landed, so the
-//! session takes another in its place.
+//! the operation lists is on chain; one whose signatory's nonce at its last
+//! valid block, final, has not passed its own never landed, so the session
+//! takes another in its place; and one whose nonce was used while no
+//! operation lists it is looked for in the finalized blocks that can hold
+//! it, whose events tell an approval that failed from an operation since
+//! ended. Why one did not count stays on the session until the next goes
+//! out.
 use super::*;
 use super::{
     MultisigAccount, MultisigOutput, MultisigPermission, MultisigScheme, MultisigSigner,
@@ -25,11 +29,12 @@ use crate::api::substrate_json_rpc::multisig::{
     ApprovalOutcome, MultisigSnapshot, PendingMultisig,
 };
 use crate::derivation::substrate_multisig::SubstrateMultisig;
+use crate::error::LocalizableMessage;
 use crate::send::polkadot::PreparedPolkadotTransaction;
 use crate::send::substrate_multisig::{self as substrate, MultisigTransfer, Timepoint};
 use crate::store::state::WalletState;
 
-/// How many finalized blocks one look for an executing approval reads.
+/// How many finalized blocks one look for an approval reads.
 const OUTCOME_BLOCKS: u64 = 64;
 
 /// A session's content: the transfer, what the network last showed of its
@@ -58,14 +63,69 @@ pub(crate) struct SubstrateSession {
     /// The approval that executes the transfer, once submitted, until its
     /// block shows what came of it.
     pub execution: Option<Execution>,
+    /// The network no longer holds the operation the session's approvals
+    /// went to: it was executed or cancelled, and takes no further approval.
+    pub ended: bool,
+    /// Why the last approval from this device that came to nothing did,
+    /// until the next goes out.
+    pub notice: Option<Notice>,
+}
+
+/// Why an approval sent from this device came to nothing.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) enum Notice {
+    /// The pallet ended the operation and dispatched its call, which failed.
+    TransferRefused,
+    /// No block that could hold the executing approval does.
+    ExecutionExpired,
+    /// The executing approval failed, or was recorded and executed nothing.
+    NotExecuted,
+    /// No block that could hold an approval short of the threshold does.
+    ApprovalExpired,
+    /// An approval short of the threshold is in a block, and failed.
+    ApprovalFailed,
+}
+
+impl Notice {
+    fn message(self) -> LocalizableMessage {
+        match self {
+            Self::TransferRefused => LocalizableMessage::sentence(
+                "The approvals met the threshold, but the network refused the transfer: nothing was sent, and it needs every approval again.",
+            ),
+            Self::ExecutionExpired => LocalizableMessage::sentence(
+                "The approval that was to execute the transfer expired before a block took it; nothing was sent.",
+            ),
+            Self::NotExecuted => LocalizableMessage::sentence(
+                "The approval that was to execute the transfer did not execute it; nothing was sent.",
+            ),
+            Self::ApprovalExpired => LocalizableMessage::sentence(
+                "The approval sent from this device never reached a block and no longer counts; approve again.",
+            ),
+            Self::ApprovalFailed => LocalizableMessage::sentence(
+                "The network refused the approval sent from this device, so it does not count.",
+            ),
+        }
+    }
+}
+
+/// Why no approval goes out while the executing one is.
+fn executing() -> LocalizableMessage {
+    LocalizableMessage::sentence(
+        "The approval that executes the transfer is not in a finalized block yet; try again shortly.",
+    )
 }
 
 /// An approval short of the threshold, submitted from this device.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub(crate) struct Sent {
+    /// Its extrinsic hash.
+    pub extrinsic: String,
     /// The signatory that submitted it, an address.
     pub signatory: String,
+    /// The last finalized block read without finding it.
+    pub through: u64,
     /// The nonce it takes from its signatory's account.
     pub nonce: u32,
     /// The last block that can hold it.
@@ -213,6 +273,25 @@ pub(super) fn deposit(session: &SubstrateSession) -> Option<String> {
     (session.cost.deposit > 0).then(|| session.cost.deposit.to_string())
 }
 
+/// What the session waits for, or why its last approval came to nothing.
+pub(super) fn notice(session: &SubstrateSession) -> Option<LocalizableMessage> {
+    if session.execution.is_some() {
+        return Some(executing());
+    }
+    if session.ended {
+        return Some(LocalizableMessage::sentence(
+            "The network no longer holds this transfer's approvals: it was executed or cancelled, and takes no more.",
+        ));
+    }
+    session.notice.map(Notice::message)
+}
+
+/// Whether a signatory's approval could go out now: not while the one that
+/// executes is, nor once the operation ended.
+pub(super) fn takes_approvals(session: &SubstrateSession) -> bool {
+    session.execution.is_none() && !session.ended
+}
+
 pub(super) fn account(wallet: &WalletState) -> Result<MultisigAccount, SpectraBridgeError> {
     let policy = policy(wallet)?;
     Ok(MultisigAccount {
@@ -333,48 +412,95 @@ async fn quote(
     })
 }
 
-/// Which of `sent` may still land, as `snapshot` and the finalized chain
-/// show them: one the operation lists is on chain, and one whose
-/// signatory's nonce after its last valid block, final, has not passed its
-/// own never landed and never can. Any other, a nonce past its own
-/// included, is kept: it may have landed in an operation since ended, or
-/// another transaction took its nonce, and which is not known.
+/// What a read made of the approvals in flight short of the threshold.
+#[derive(Default)]
+struct InFlight {
+    /// Those that may still land, or whose block is not read yet.
+    kept: Vec<Sent>,
+    /// The signatories whose approvals a finalized block records and the
+    /// operation, at a later one, does not: it ended.
+    landed: Vec<String>,
+    /// Why one of them came to nothing.
+    notice: Option<Notice>,
+}
+
+/// What became of `sent`, as `snapshot` and the finalized chain show it: one
+/// the operation lists is on chain, and one whose signatory's nonce after
+/// its last valid block, final, has not passed its own never landed and
+/// never can. One whose nonce was used while the operation does not list it
+/// is looked for in the finalized blocks that can hold it: its events tell
+/// that it failed, or that it was recorded in an operation since ended; in
+/// none of them, another transaction took its nonce.
 async fn in_flight(
     client: &SubstrateClient,
     chain: Chain,
     snapshot: &MultisigSnapshot,
     policy: &SubstrateMultisig,
+    call_hash: &[u8; 32],
     sent: &[Sent],
-) -> Result<Vec<Sent>, SpectraBridgeError> {
+) -> Result<InFlight, SpectraBridgeError> {
     let listed = snapshot
         .pending
         .as_ref()
         .map(|pending| approvals_of(policy, pending))
         .unwrap_or_default();
-    let mut kept = Vec::new();
+    let context = &snapshot.context;
+    // No later than the block the operation was read at, so that a block
+    // that records an approval it does not list says the operation ended.
+    let finalized = context.finalized_number.min(context.best_number);
+    let mut read = InFlight::default();
     for approval in sent {
         if listed.contains(&approval.signatory) {
             continue;
         }
-        if snapshot.context.finalized_number >= approval.last_valid {
-            let key = signatory_key(policy, &approval.signatory)?;
-            let nonce = client
-                .finalized_nonce_at(chain, &key, approval.last_valid)
-                .await?;
-            if nonce.is_some_and(|nonce| nonce <= approval.nonce) {
-                continue;
+        let key = signatory_key(policy, &approval.signatory)?;
+        let nonce = client
+            .finalized_nonce_at(chain, &key, finalized.min(approval.last_valid))
+            .await?;
+        if nonce.is_none_or(|nonce| nonce <= approval.nonce) {
+            if nonce.is_some() && finalized >= approval.last_valid {
+                read.notice = Some(Notice::ApprovalExpired);
+            } else {
+                read.kept.push(approval.clone());
             }
+            continue;
         }
-        kept.push(approval.clone());
+        let limit = finalized
+            .saturating_sub(approval.through)
+            .min(OUTCOME_BLOCKS);
+        let (outcome, through) = client
+            .approval_outcome(
+                chain,
+                &approval.extrinsic,
+                &policy.account_id(),
+                call_hash,
+                &key,
+                approval.through,
+                limit,
+            )
+            .await?;
+        match outcome {
+            Some(ApprovalOutcome::Failed) => read.notice = Some(Notice::ApprovalFailed),
+            Some(ApprovalOutcome::Approved | ApprovalOutcome::Executed(_)) => {
+                read.landed.push(approval.signatory.clone());
+            }
+            None if through >= approval.last_valid => {
+                read.notice = Some(Notice::ApprovalExpired);
+            }
+            None => read.kept.push(Sent {
+                through: through.max(approval.through),
+                ..approval.clone()
+            }),
+        }
     }
-    Ok(kept)
+    Ok(read)
 }
 
 /// `call`'s session as `snapshot` shows its operation, with the approvals
 /// `in_flight` from this device that no block shows yet. An operation
 /// `prior` held a timepoint for that the network no longer holds ended,
-/// executed or cancelled: the session keeps `prior`'s timepoint and
-/// approvals, and takes no further approval.
+/// executed or cancelled, and so did one a block records an approval in: the
+/// session keeps what it knew of it, and takes no further approval.
 async fn observed(
     client: &SubstrateClient,
     snapshot: &MultisigSnapshot,
@@ -382,18 +508,20 @@ async fn observed(
     call: &[u8],
     indices: (u8, u8),
     prior: Option<&SubstrateSession>,
-    in_flight: Vec<Sent>,
+    in_flight: InFlight,
 ) -> Result<SubstrateSession, SpectraBridgeError> {
-    let (timepoint, mut approvals, sent) = match (&snapshot.pending, prior) {
+    let (timepoint, mut approvals, sent, ended) = match (&snapshot.pending, prior) {
         (Some(pending), _) => (
             Some((pending.height, pending.index)),
             approvals_of(policy, pending),
-            in_flight,
+            in_flight.kept,
+            false,
         ),
-        (None, Some(prior)) if prior.timepoint.is_some() => {
-            (prior.timepoint, prior.approvals.clone(), Vec::new())
+        (None, Some(prior)) if prior.timepoint.is_some() || prior.ended => {
+            (prior.timepoint, prior.approvals.clone(), Vec::new(), true)
         }
-        (None, _) => (None, Vec::new(), in_flight),
+        (None, _) if !in_flight.landed.is_empty() => (None, in_flight.landed, Vec::new(), true),
+        (None, _) => (None, Vec::new(), in_flight.kept, false),
     };
     for approval in &sent {
         if !approvals.contains(&approval.signatory) {
@@ -408,6 +536,10 @@ async fn observed(
         approvals,
         sent,
         execution: None,
+        ended,
+        notice: in_flight
+            .notice
+            .or_else(|| prior.and_then(|prior| prior.notice)),
     })
 }
 
@@ -418,9 +550,9 @@ enum Look {
     /// No finalized block read holds the executing approval, and later ones
     /// still can: the last block read.
     Waiting(u64),
-    /// The session as the network shows it now, and, where an executing
-    /// approval was out and nothing was sent, why.
-    Current(SubstrateSession, Option<&'static str>),
+    /// The session as the network shows it now, and why an approval that was
+    /// out came to nothing, where this read found it did.
+    Current(SubstrateSession, Option<Notice>),
 }
 
 /// What signing reads from the network before an approval goes out.
@@ -532,7 +664,16 @@ impl WalletService {
                         "The recipient would hold less than the existential deposit.",
                     ));
                 }
-                observed(&client, &snapshot, policy, &call, indices, None, Vec::new()).await
+                observed(
+                    &client,
+                    &snapshot,
+                    policy,
+                    &call,
+                    indices,
+                    None,
+                    InFlight::default(),
+                )
+                .await
             },
         )
         .await?;
@@ -576,14 +717,14 @@ impl WalletService {
             _ => None,
         };
         let account = policy.account_id();
-        let (policy, account, call, prior) = (&policy, &account, &call, prior.as_ref());
+        let hash = substrate::call_hash(&call);
+        let (policy, account, call, hash, prior) =
+            (&policy, &account, &call, &hash, prior.as_ref());
         let session = crate::api::http::race(
             &self.substrate_endpoints(chain).await?,
             |endpoint| async move {
                 let client = SubstrateClient::new(Arc::new(vec![endpoint]));
-                let snapshot = client
-                    .multisig_snapshot(chain, account, &substrate::call_hash(call))
-                    .await?;
+                let snapshot = client.multisig_snapshot(chain, account, hash).await?;
                 let indices = (
                     snapshot.context.runtime.transfer_pallet,
                     snapshot.context.runtime.transfer_call,
@@ -591,9 +732,9 @@ impl WalletService {
                 substrate::decode_transfer(call, indices)?;
                 let in_flight = match prior {
                     Some(prior) => {
-                        in_flight(&client, chain, &snapshot, policy, &prior.sent).await?
+                        in_flight(&client, chain, &snapshot, policy, hash, &prior.sent).await?
                     }
-                    None => Vec::new(),
+                    None => InFlight::default(),
                 };
                 observed(&client, &snapshot, policy, call, indices, prior, in_flight).await
             },
@@ -627,9 +768,9 @@ impl WalletService {
             return Err(SpectraBridgeError::failure("not a Substrate session"));
         };
         if session.execution.is_some() {
-            return Err(SpectraBridgeError::invalid(
-                "The approval that executes the transfer is not in a finalized block yet; try again shortly.",
-            ));
+            return Err(SpectraBridgeError::InvalidInput {
+                reason: executing(),
+            });
         }
         let chain = wallet.chain_id;
         let signer_wallet_id = signer_wallet_id
@@ -741,7 +882,10 @@ impl WalletService {
                             call_ref,
                             session_ref.indices,
                             Some(session_ref),
-                            carried,
+                            InFlight {
+                                kept: carried,
+                                ..InFlight::default()
+                            },
                         )
                         .await?,
                     ));
@@ -814,7 +958,9 @@ impl WalletService {
             )
         } else {
             carried.push(Sent {
+                extrinsic: sent,
                 signatory: sender,
+                through: finalized,
                 nonce: prepared.nonce,
                 last_valid,
             });
@@ -828,6 +974,8 @@ impl WalletService {
             cost: next,
             sent,
             execution,
+            ended: false,
+            notice: None,
         });
         Ok(())
     }
@@ -839,8 +987,9 @@ impl WalletService {
     /// shows the call succeeded; until its last valid block is final
     /// without it, it stays out. Otherwise, and for the other approvals,
     /// the session takes the network's state, keeping those that may still
-    /// land, and why an executing approval sent nothing is returned. A
-    /// session with nothing in flight is not read. What changed is saved.
+    /// land. Why an approval came to nothing stays on the session, and is
+    /// returned by the read that found it. A session with nothing in flight
+    /// is not read. What changed is saved.
     pub(super) async fn refresh_substrate(
         &self,
         wallet: &WalletState,
@@ -904,38 +1053,27 @@ impl WalletService {
                     }
                     let snapshot = client.multisig_snapshot(chain, account, hash).await?;
                     let in_flight =
-                        in_flight(&client, chain, &snapshot, policy, &session.sent).await?;
+                        in_flight(&client, chain, &snapshot, policy, hash, &session.sent).await?;
                     let (prior, notice) = match outcome {
-                        None => (Some(base), None),
+                        None => (Some(base), in_flight.notice),
                         // The pallet ended the operation and dispatched its
                         // call, which failed: it starts again.
-                        Some(Some(ApprovalOutcome::Executed(_))) => (
-                            None,
-                            Some(
-                                "The approvals met the threshold, but the network refused the transfer: nothing was sent, and it needs every approval again.",
-                            ),
-                        ),
+                        Some(Some(ApprovalOutcome::Executed(_))) => {
+                            (None, Some(Notice::TransferRefused))
+                        }
                         // The operation ended otherwise, executed or
                         // cancelled: the session shows it so.
                         Some(_) if snapshot.pending.is_none() => (Some(base), None),
                         // Every block that could hold it is finalized
                         // without it.
-                        Some(None) => (
-                            Some(base),
-                            Some(
-                                "The approval that was to execute the transfer expired before a block took it; nothing was sent.",
-                            ),
-                        ),
-                        Some(Some(ApprovalOutcome::Failed | ApprovalOutcome::Approved)) => (
-                            Some(base),
-                            Some(
-                                "The approval that was to execute the transfer did not execute it; nothing was sent.",
-                            ),
-                        ),
+                        Some(None) => (Some(base), Some(Notice::ExecutionExpired)),
+                        Some(Some(ApprovalOutcome::Failed | ApprovalOutcome::Approved)) => {
+                            (Some(base), Some(Notice::NotExecuted))
+                        }
                     };
                     // A runtime that changed since is refused at the next
                     // approval.
-                    let current = observed(
+                    let mut current = observed(
                         &client,
                         &snapshot,
                         policy,
@@ -945,6 +1083,7 @@ impl WalletService {
                         in_flight,
                     )
                     .await?;
+                    current.notice = notice.or(current.notice);
                     Ok::<_, SpectraBridgeError>(Look::Current(current, notice))
                 },
             )
@@ -978,7 +1117,9 @@ impl WalletService {
             }
             self.multisig_save(stored).await?;
         }
-        Ok(notice.map(SpectraBridgeError::invalid))
+        Ok(notice.map(|notice| SpectraBridgeError::InvalidInput {
+            reason: notice.message(),
+        }))
     }
 }
 

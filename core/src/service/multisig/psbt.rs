@@ -467,7 +467,7 @@ impl WalletService {
         let rate = match (&spend.fee_rate, policy.script) {
             (Some(rate), _) => rate.trim().parse::<f64>().ok(),
             (None, UtxoMultisigScript::Wsh) => {
-                Some(self.bitcoin_fee_rate(chain).await?.sats_per_vbyte.ceil())
+                Some(self.bitcoin_fee_rate(chain).await?.whole_sats_per_vbyte() as f64)
             }
             (None, UtxoMultisigScript::Sh) => Some(1.0),
         }

@@ -202,13 +202,18 @@ impl Chain {
             // charge, for the deployment and the transfer together.
             // Tezos's fee amount is what the batch pays bakers and burns for
             // storage at most, from a node's simulation.
-            // VeChainThor's is the VTHO a simulation's gas costs at the
-            // block's base fee and the suggested tip.
+            // VeChainThor's is the most VTHO a simulation's gas can cost, at
+            // the fee cap signed: twice the block's base fee, and the tip.
             // Aptos's is the most the transaction pays: the gas it is
             // signed for, half as much again as a simulation used, at the
             // node's gas unit price.
+            // XRP's and Stellar's are the fee the node's ledger asks, and
+            // Tron's what the transfer burns.
             Chain::Cardano
             | Chain::Aptos
+            | Chain::Xrp
+            | Chain::Stellar
+            | Chain::Tron
             | Chain::Near
             | Chain::Algorand
             | Chain::Vechain

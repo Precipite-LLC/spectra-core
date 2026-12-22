@@ -11,7 +11,7 @@ import base64
 import json
 from urllib.parse import unquote, urlsplit
 
-from harness import Handler, Spectra, scratch, segwit_script, serve, unisat_available
+from harness import Handler, Spectra, scratch, segwit_script, serve, unisat_available, unisat_indexed
 from multisig_psbt import BLOCK_ONE, NETWORK, PHRASES, txid
 
 ORIGIN = 'https://dapp.example'
@@ -51,6 +51,8 @@ class Node(Handler):
             return self.text(BLOCK_ONE)
         if parts == ['ordinals', 'v1', 'indexer', 'height', '1', 'block']:
             return self.reply({'code': 0, 'msg': 'ok', 'data': {'id': BLOCK_ONE, 'height': 1}})
+        if parts[:3] == ['ordinals', 'v1', 'indexer'] and (indexed := unisat_indexed(parts[3:])):
+            return self.reply(indexed)
         if parts[:4] == ['ordinals', 'v1', 'indexer', 'address'] and parts[5:] == ['available-utxo-data']:
             return self.reply(unisat_available(parts[4], self.state['funds'].get(parts[4], [])))
         known = {txid(raw): raw for raw in self.state['transactions'] + self.state['broadcasts']}

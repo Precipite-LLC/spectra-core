@@ -5,6 +5,12 @@ use super::*;
 use crate::send::payload::SignedPayload;
 use base64::{Engine, engine::general_purpose::STANDARD};
 
+/// How far apart, in seconds, a transaction's build and each time compared
+/// with it must be before the comparison is relied on: the build is dated by
+/// this device's clock, the blocks by the cluster's. A blockhash is taken
+/// for 150 blocks, about a minute, so waiting this long delays little.
+const UNLANDED_MARGIN_SECS: f64 = 600.0;
+
 impl WalletService {
     /// Recheck a prepared Solana transaction against the chain.
     pub(super) async fn validate_solana_state(
@@ -220,6 +226,77 @@ impl WalletService {
                 .await?
                 .max(1),
         ))
+    }
+
+    /// Whether a signed transaction that a status read did not find landed.
+    /// Every one core builds names a recent blockhash, never a durable
+    /// nonce, and a bank takes it only while that blockhash is among its
+    /// last 150. From [`UNLANDED_MARGIN_SECS`] after its build, one verified
+    /// node proves it never landed when its finalized bank refuses the
+    /// blockhash, that bank's block is dated that long after the build, and
+    /// the finalized history it holds, from a block dated that long before
+    /// the build through that bank's, has no such signature. The bank's date
+    /// is needed because a bank short of the blockhash refuses it as well;
+    /// the first block's, because a node that has dropped the blocks of that
+    /// time finds nothing in them. The history holding the signature gives
+    /// its outcome. Open until then, and while no node has all of it.
+    pub(in crate::service) async fn solana_unlanded(
+        &self,
+        chain: Chain,
+        stored: &StoredSend,
+    ) -> Result<crate::service::pending_status::UnlandedSend, SpectraBridgeError> {
+        use crate::api::error::ApiError;
+        use crate::api::transaction_status::TransactionStatus;
+        use crate::service::pending_status::UnlandedSend;
+        let Some(transaction) = solana_transaction(&stored.prepared) else {
+            return Ok(UnlandedSend::Open);
+        };
+        let Some(signature) = stored
+            .submission
+            .as_ref()
+            .and_then(|submission| submission.transaction_hash.as_deref())
+        else {
+            return Ok(UnlandedSend::Open);
+        };
+        let built = stored.view.created_at;
+        if crate::store::now_unix() < built + UNLANDED_MARGIN_SECS {
+            return Ok(UnlandedSend::Open);
+        }
+        let endpoints = self
+            .endpoints_for(chain, &[EndpointCapability::Verification])
+            .await?;
+        Ok(crate::api::http::race(&endpoints, |endpoint| async move {
+            let node = SolanaClient::new(Arc::new(vec![endpoint]));
+            let Some(finalized) = node
+                .blockhash_invalid_at_finalized(&transaction.blockhash)
+                .await?
+            else {
+                return Err(ApiError::rejected(
+                    "Solana node still takes the transaction's blockhash",
+                ));
+            };
+            if (node.fetch_block_time(finalized).await? as f64) < built + UNLANDED_MARGIN_SECS {
+                return Err(ApiError::rejected(
+                    "Solana node's finalized block is not past the transaction's window",
+                ));
+            }
+            let first = node.fetch_first_available_block().await?;
+            if node.fetch_block_time(first).await? as f64 > built - UNLANDED_MARGIN_SECS {
+                return Err(ApiError::rejected(
+                    "Solana node no longer holds the transaction's window",
+                ));
+            }
+            Ok(
+                match node
+                    .fetch_finalized_status_through(signature, finalized)
+                    .await?
+                {
+                    TransactionStatus::Pending => UnlandedSend::Expired,
+                    status => UnlandedSend::Landed(status),
+                },
+            )
+        })
+        .await?)
     }
 
     /// Whether a signed Solana transaction can no longer land.

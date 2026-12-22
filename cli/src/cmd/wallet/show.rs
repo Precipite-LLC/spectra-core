@@ -191,6 +191,7 @@ impl Report for CoinsReport {
                 }
                 Some(CoinHold::Assets) => "  carries runes or other assets".into(),
                 Some(CoinHold::Unlisted) => "  not listed by the Ordinals indexer".into(),
+                Some(CoinHold::PostageSized) => "  may carry an inscription".into(),
             };
             println!(
                 "  {}:{}  {} {}  {} conf{}{}",

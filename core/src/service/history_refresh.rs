@@ -466,6 +466,12 @@ impl WalletService {
         for (id, page, exhausted) in cursor_updates {
             self.set_history_page(chain_id, id, page, exhausted)?;
         }
+        // The merge may have confirmed one of the sends at a nonce, which
+        // fails the others.
+        let networks: std::collections::BTreeSet<Chain> = networks.into_values().collect();
+        for network in networks {
+            self.settle_evm_sends(network, None).await?;
+        }
         Ok(HistoryRefreshOutcome {
             wallets_refreshed,
             wallets_failed,

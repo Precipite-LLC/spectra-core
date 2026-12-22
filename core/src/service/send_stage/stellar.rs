@@ -1,6 +1,6 @@
 //! Stellar: building, revalidating, signing and expiring its staged
 //! transactions.
-use super::protocols::StagedAmount;
+use super::protocols::{StagedAmount, require_reviewed_fee};
 use super::*;
 use crate::api::horizon::StellarPaymentState;
 use crate::send::payload::SignedPayload;
@@ -282,6 +282,7 @@ impl WalletService {
             PreparedPayload::StellarAssetPayment(payment) => payment.fee_stroops,
             _ => return Err(SpectraBridgeError::failure("Not a Stellar payment")),
         };
+        require_reviewed_fee(chain, request, u128::from(fee_stroops))?;
         request.fee_amount = Some(crate::amount::decimal::from_units(
             u128::from(fee_stroops),
             u32::from(chain.native_decimals()),

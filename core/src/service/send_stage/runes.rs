@@ -6,15 +6,16 @@
 //! protocol to place by default. Each of the two carries the network's
 //! least output; the fee comes from the wallet's plain coins. An output
 //! that holds an inscription as well is never spent: its inscription would
-//! go with the first output's satoshis.
+//! go with the first output's satoshis. Nor is one mined above what the
+//! indexer has indexed, whose inscriptions it does not list yet.
 
 use super::utxo::{change_dust, select};
 use super::*;
-use crate::api::utxo::UtxoInput;
+use crate::api::utxo::{Txid, UtxoInput};
 use crate::send::account_utxo::PreparedAccountTransfer;
 use crate::send::runes::{RuneId, transfer_runestone};
-use crate::send::stages::{PreparedPayload, UtxoPreparedInput};
-use std::collections::BTreeSet;
+use crate::send::stages::{PreparedPayload, StoredSend, UtxoPreparedInput};
+use std::collections::{BTreeMap, BTreeSet};
 
 /// The runestone's edict output: the recipient's.
 const RECIPIENT_OUTPUT: u32 = 0;
@@ -108,9 +109,50 @@ impl WalletService {
         Ok(PreparedPayload::AccountTransfer(prepared))
     }
 
-    /// The wallet's confirmed outputs holding `rune` that carry no
-    /// inscription and are not frozen, largest holding first, until they
-    /// hold `amount` of it.
+    /// Before signing a rune's send: the Ordinals indexer lists each output
+    /// it spends as plain or, the rune's own, in a list of inscribed ones
+    /// read whole, as carrying no inscription.
+    pub(super) async fn validate_rune_transfer(
+        &self,
+        stored: &StoredSend,
+    ) -> Result<(), SpectraBridgeError> {
+        let chain = stored.view.chain_id;
+        if !chain.carries_ordinals() || stored.request.contract_address.is_none() {
+            return Ok(());
+        }
+        let PreparedPayload::AccountTransfer(prepared) = &stored.prepared else {
+            return Err(SpectraBridgeError::invalid("Expected an account transfer"));
+        };
+        let ordinals = self.ordinals_client(chain).await?;
+        let indexed = ordinals.fetch_indexed_height().await?;
+        let mut spent: BTreeMap<&str, BTreeSet<(Txid, u32)>> = BTreeMap::new();
+        for input in &prepared.inputs {
+            spent
+                .entry(&input.source.address)
+                .or_default()
+                .insert((input.utxo.txid, input.utxo.vout));
+        }
+        for (address, mut spent) in spent {
+            let plain = ordinals
+                .fetch_indexed_plain_outpoints(address, indexed)
+                .await?;
+            spent.retain(|outpoint| !plain.items.contains(outpoint));
+            if !spent.is_empty()
+                && !inscribed_outpoints(&ordinals, address)
+                    .await?
+                    .is_disjoint(&spent)
+            {
+                return Err(SpectraBridgeError::failure(
+                    "A coin this send spends carries an inscription; build and review again",
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    /// The wallet's outputs holding `rune`, in blocks the indexer has
+    /// indexed, that carry no inscription and are not frozen, largest
+    /// holding first, until they hold `amount` of it.
     async fn rune_inputs(
         &self,
         wallet_id: &str,
@@ -119,6 +161,7 @@ impl WalletService {
         amount: u128,
     ) -> Result<Vec<UtxoPreparedInput>, SpectraBridgeError> {
         let ordinals = self.ordinals_client(chain).await?;
+        let indexed = ordinals.fetch_indexed_height().await?;
         let frozen = self.frozen_outpoints(wallet_id, chain).await?;
         let id = rune.to_string();
         let mut holding = Vec::new();
@@ -130,20 +173,7 @@ impl WalletService {
             if outputs.is_empty() {
                 continue;
             }
-            let inscribed = ordinals.fetch_inscribed_outputs(&source.address).await?;
-            // A list cut short may leave out an inscription on a rune
-            // output, which would then be spent as a plain one.
-            if !inscribed.complete {
-                return Err(SpectraBridgeError::failed(
-                    "The Ordinals indexer lists more inscribed coins at %@ than it pages, so a coin there holding this rune may carry an inscription, which would go with it.",
-                    [source.address.as_str()],
-                ));
-            }
-            let inscribed: BTreeSet<_> = inscribed
-                .items
-                .into_iter()
-                .map(|output| (output.txid, output.vout))
-                .collect();
+            let inscribed = inscribed_outpoints(&ordinals, &source.address).await?;
             for output in outputs {
                 let held = output
                     .runes
@@ -152,7 +182,8 @@ impl WalletService {
                     .try_fold(0u128, |sum, balance| sum.checked_add(balance.amount))
                     .ok_or_else(|| SpectraBridgeError::failure("token balance overflow"))?;
                 if held == 0
-                    || !output.confirmed
+                    || output.height == 0
+                    || output.height > indexed
                     || inscribed.contains(&(output.txid, output.vout))
                     || frozen.contains(&(output.txid.to_string(), output.vout))
                 {
@@ -187,4 +218,25 @@ impl WalletService {
         }
         Ok(inputs)
     }
+}
+
+/// The outputs of `address` that carry inscriptions. A list cut short may
+/// leave out an inscription on a rune output, which would then be spent as a
+/// plain one, and is refused.
+async fn inscribed_outpoints(
+    ordinals: &crate::api::unisat_open_api::UnisatOpenApiClient,
+    address: &str,
+) -> Result<BTreeSet<(Txid, u32)>, SpectraBridgeError> {
+    let inscribed = ordinals.fetch_inscribed_outputs(address).await?;
+    if !inscribed.complete {
+        return Err(SpectraBridgeError::failed(
+            "The Ordinals indexer lists more inscribed coins at %@ than it pages, so a coin there holding this rune may carry an inscription, which would go with it.",
+            [address],
+        ));
+    }
+    Ok(inscribed
+        .items
+        .into_iter()
+        .map(|output| (output.txid, output.vout))
+        .collect())
 }

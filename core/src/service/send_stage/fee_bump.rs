@@ -6,8 +6,9 @@
 
 use super::utxo::{FeePolicy, change_dust, select};
 use super::*;
-use crate::api::utxo::{Txid, UtxoInput};
+use crate::api::utxo::{Txid, UtxoInput, UtxoTxStatus};
 use crate::send::account_utxo::{AccountProtocol, PreparedAccountTransfer};
+use crate::send::reservation::Reservation;
 use crate::send::stages::{
     NewArtifact, PreparedPayload, SendArtifactReview, SendStage, StoredSend, SubmissionOutcome,
     UtxoPreparedInput, WalletOperation,
@@ -29,6 +30,11 @@ const INCREMENTAL_RELAY_FEE: u64 = 1;
 /// Version 31 counts the clusters a replacement conflicts with instead,
 /// which for one replaced transaction is one.
 const MAX_REPLACEMENT_CANDIDATES: usize = 100;
+
+/// The most transactions read to weigh what one replacement evicts: the
+/// evicted ones and those that pay their inputs, each a request. An indexer
+/// can list a transaction it made up, of as many inputs as it likes.
+const MAX_WEIGHED_TRANSACTIONS: usize = 500;
 
 /// What a replacement evicts: the replaced transaction first, then every
 /// unconfirmed transaction spending it, directly or through another.
@@ -1099,8 +1105,11 @@ impl WalletService {
     }
 
     /// Settle the conflicts `scope` names ([`Settlement::conflict`]): the reads
-    /// it asks first, then every conflict's records in one write against the
-    /// store as it is then.
+    /// it asks first, then every conflict's records, and what the sends that
+    /// lost one reserve ([`Settlement::lost`]), in one write against the
+    /// store as it is then. A pass over the chain takes in every wallet with
+    /// an unconfirmed send that reserves something, so what a confirmation
+    /// written before a crash should have freed is freed by the next.
     async fn settle(
         &self,
         chain: Chain,
@@ -1110,9 +1119,22 @@ impl WalletService {
             return Ok(Vec::new());
         }
         let records = self.chain_records(chain).await?;
+        let database = self.bound_database().await?;
         let wallets: BTreeSet<String> = match &scope {
             Settle::Conflict { wallet, .. } => BTreeSet::from([wallet.to_string()]),
-            Settle::Stored | Settle::Due(_) => unsettled_wallets(&records),
+            Settle::Stored | Settle::Due(_) => {
+                let database = database.clone();
+                let mut wallets = unsettled_wallets(&records);
+                wallets.extend(
+                    tokio::task::spawn_blocking(move || {
+                        crate::wallet_db::send_wallets_with_unconfirmed_reservations(
+                            &database, chain,
+                        )
+                    })
+                    .await??,
+                );
+                wallets
+            }
         };
         let mut owners = Vec::new();
         for wallet in wallets {
@@ -1161,7 +1183,7 @@ impl WalletService {
                     }
                     let asked =
                         matches!(&scope, Settle::Conflict { txid: asked, .. } if asked == txid);
-                    match self.fetch_utxo_tx_status(chain, txid.to_string()).await {
+                    match self.agreed_status(chain, *txid).await {
                         Ok(status) if status.txid.parse::<Txid>().ok() == Some(*txid) => {
                             reads.insert(*txid, status);
                         }
@@ -1179,9 +1201,8 @@ impl WalletService {
         if owners.is_empty() {
             return Ok(Vec::new());
         }
-        let database = self.bound_database().await?;
         let mut changes = tokio::task::spawn_blocking(move || {
-            crate::wallet_db::history_update_chain(&database, chain, |rows| {
+            crate::wallet_db::history_update_chain_checked(&database, chain, |conn, rows| {
                 let before: HashMap<String, TransactionStatus> = rows
                     .iter()
                     .map(|row| (row.id.clone(), row.status))
@@ -1194,6 +1215,24 @@ impl WalletService {
                 for owner in &owners {
                     for group in &owner.conflicts {
                         settlement.conflict(owner, group, &reads);
+                    }
+                }
+                for owner in &owners {
+                    for group in &owner.conflicts {
+                        let Some((winner, lost)) = settlement.lost(owner, group) else {
+                            continue;
+                        };
+                        let winner = &owner.sends[winner];
+                        let spent: Vec<String> = winner
+                            .outpoints
+                            .iter()
+                            .map(|&(txid, index)| Reservation::Outpoint { txid, index }.key(chain))
+                            .collect();
+                        let lost: Vec<String> = lost
+                            .iter()
+                            .map(|&index| owner.sends[index].id.clone())
+                            .collect();
+                        crate::wallet_db::send_release_lost(conn, &winner.id, &spent, &lost)?;
                     }
                 }
                 let Settlement {
@@ -1224,6 +1263,25 @@ impl WalletService {
         .map_err(SpectraBridgeError::failure)??;
         self.record_status_changes(&mut changes).await;
         Ok(changes)
+    }
+
+    /// Whether the transaction `txid` is confirmed, by two of the chain's
+    /// endpoints where it has two
+    /// ([`crate::api::utxo::UtxoClient::fetch_agreed_tx_status`]): what a
+    /// read here confirms fails its rivals, which nothing polls after, and
+    /// frees their coins.
+    async fn agreed_status(
+        &self,
+        chain: Chain,
+        txid: Txid,
+    ) -> Result<UtxoTxStatus, SpectraBridgeError> {
+        let configured = self
+            .configured_chain_endpoints(chain, &[EndpointCapability::Verification])
+            .await;
+        let endpoints = self.network_checks.admit_every(chain, configured).await?;
+        Ok(crate::api::utxo::UtxoClient::new(chain, endpoints)
+            .fetch_agreed_tx_status(&txid.to_string())
+            .await?)
     }
 
     /// The stored records on `chain`.
@@ -1282,6 +1340,8 @@ struct OwnSend {
     txid: Txid,
     /// The transactions whose outputs its inputs spend.
     parents: BTreeSet<Txid>,
+    /// Those outputs.
+    outpoints: Vec<(Txid, u32)>,
     /// The transaction it replaces, where it is a replacement.
     replaces: Option<Txid>,
     /// Whether a node accepted it.
@@ -1306,6 +1366,11 @@ impl OwnSend {
                 .inputs
                 .iter()
                 .map(|input| input.utxo.txid)
+                .collect(),
+            outpoints: prepared
+                .inputs
+                .iter()
+                .map(|input| (input.utxo.txid, input.utxo.vout))
                 .collect(),
             replaces,
             accepted: send
@@ -1443,6 +1508,33 @@ impl Settlement {
         }
     }
 
+    /// The one send of `owner`'s conflict `group` whose record is confirmed,
+    /// and those that can no longer confirm for it: every other one of the
+    /// conflict, broadcast or only signed, and each send spending an output
+    /// of one of those, directly or through another. `None` while none is
+    /// confirmed, when each may still confirm and keeps its coins, and where
+    /// the records contradict each other.
+    fn lost(&self, owner: &Owner, group: &[usize]) -> Option<(usize, BTreeSet<usize>)> {
+        let sends = &owner.sends;
+        let confirmed = |index: usize| {
+            self.record(&owner.wallet, &sends[index])
+                .is_some_and(|record| record.status == TransactionStatus::Confirmed)
+        };
+        let winner = group.iter().copied().find(|&index| confirmed(index))?;
+        let mut lost: BTreeSet<usize> = group
+            .iter()
+            .copied()
+            .filter(|&index| index != winner)
+            .collect();
+        let spends: Vec<(Txid, BTreeSet<Txid>)> = sends
+            .iter()
+            .map(|send| (send.txid, send.parents.clone()))
+            .collect();
+        let from = lost.iter().map(|&index| sends[index].txid).collect();
+        lost.extend(spending(&spends, from));
+        (!lost.iter().any(|&index| confirmed(index))).then_some((winner, lost))
+    }
+
     /// Settle one conflict of `owner`'s sends, `group`, reading `reads`
     /// beside the records: a replacement a node accepted is not final, as
     /// the send it replaces may confirm instead, and exactly one of them can.
@@ -1460,12 +1552,7 @@ impl Settlement {
     ///   The poll goes on reading the failed ones while one is pending.
     /// - More than one confirmed, which the chain cannot hold: nothing
     ///   changes.
-    fn conflict(
-        &mut self,
-        owner: &Owner,
-        group: &[usize],
-        reads: &BTreeMap<Txid, crate::api::utxo::UtxoTxStatus>,
-    ) {
+    fn conflict(&mut self, owner: &Owner, group: &[usize], reads: &BTreeMap<Txid, UtxoTxStatus>) {
         let sends = &owner.sends;
         let wallet = owner.wallet.as_str();
         let members: Vec<usize> = group
@@ -1620,8 +1707,9 @@ impl Settlement {
 /// bytes', what it spends among `walk` its inputs', and its fee what those
 /// inputs spend, each read from the transaction paying it, less what it
 /// pays. A transaction that does not spend what the indexer lists it
-/// spending is refused. Whether one is confirmed, and which spend an
-/// output, stay the indexer's word.
+/// spending is refused, as are more transactions to read than
+/// [`MAX_WEIGHED_TRANSACTIONS`]. Whether one is confirmed, and which spend
+/// an output, stay the indexer's word.
 async fn listed_from_bytes(
     client: &crate::api::utxo::UtxoClient,
     replaced: &bitcoin::Transaction,
@@ -1630,11 +1718,22 @@ async fn listed_from_bytes(
 ) -> Result<BTreeMap<Txid, (u64, u64, BTreeSet<Txid>)>, SpectraBridgeError> {
     let mut known: BTreeMap<Txid, bitcoin::Transaction> =
         BTreeMap::from([(replaced.compute_txid().into(), replaced.clone())]);
+    let mut reads: BTreeSet<Txid> = listed.iter().map(|descendant| descendant.txid).collect();
     for descendant in &listed {
-        known.insert(
-            descendant.txid,
-            client.fetch_verified_transaction(descendant.txid).await?,
+        let tx = client.fetch_verified_transaction(descendant.txid).await?;
+        reads.extend(
+            tx.input
+                .iter()
+                .map(|input| Txid::from(input.previous_output.txid)),
         );
+        reads.remove(&replaced.compute_txid().into());
+        if reads.len() > MAX_WEIGHED_TRANSACTIONS {
+            return Err(SpectraBridgeError::refused(
+                "The transactions spending the one replaced spend too many others to weigh: more than %@.",
+                [MAX_WEIGHED_TRANSACTIONS],
+            ));
+        }
+        known.insert(descendant.txid, tx);
     }
     let mut found = BTreeMap::new();
     for descendant in listed {

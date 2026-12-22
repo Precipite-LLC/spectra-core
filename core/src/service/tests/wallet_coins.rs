@@ -356,6 +356,92 @@ async fn an_ecash_coin_carrying_an_etoken_is_held_and_out_of_the_balance() {
     );
 }
 
+/// A Bitcoin Cash output carrying a CashToken is in no balance and says so,
+/// its script read from its transaction; on Litecoin a coin as small as an
+/// inscription's postage says that it may carry one.
+#[tokio::test]
+async fn a_cash_token_and_a_postage_sized_coin_say_they_are_held() {
+    use bitcoin::hashes::Hash as _;
+    for (chain, path, value, prefix, held) in [
+        (
+            Chain::BitcoinCash,
+            "m/44'/145'/0'/0/0",
+            1_000u64,
+            [&[0xef][..], &[0x11; 32], &[0x10, 0x01]].concat(),
+            (CoinHold::Assets, "0.003"),
+        ),
+        (
+            Chain::Litecoin,
+            "m/84'/2'/0'/0/0",
+            10_000,
+            Vec::new(),
+            (CoinHold::PostageSized, "0.0031"),
+        ),
+    ] {
+        let address = UtxoDerivation::new(chain, SEED, path.into())
+            .unwrap()
+            .derive(0)
+            .unwrap()
+            .0;
+        let script = crate::send::account_utxo::source_script(chain, &address).unwrap();
+        let tx = bitcoin::Transaction {
+            version: bitcoin::transaction::Version::TWO,
+            lock_time: bitcoin::absolute::LockTime::ZERO,
+            input: vec![bitcoin::TxIn {
+                previous_output: bitcoin::OutPoint {
+                    txid: bitcoin::Txid::from_byte_array([7; 32]),
+                    vout: 0,
+                },
+                ..Default::default()
+            }],
+            output: [
+                (script.clone(), 300_000),
+                ([prefix, script].concat(), value),
+            ]
+            .into_iter()
+            .map(|(script, value)| bitcoin::TxOut {
+                value: bitcoin::Amount::from_sat(value),
+                script_pubkey: bitcoin::ScriptBuf::from_bytes(script),
+            })
+            .collect(),
+        };
+        let (txid, raw) = (
+            tx.compute_txid().to_string(),
+            bitcoin::consensus::encode::serialize_hex(&tx),
+        );
+        let served = txid.clone();
+        let server = MockServer::start().await;
+        Mock::given(any())
+            .respond_with(move |request: &Request| {
+                let path = request.url.path();
+                let body = if path == "/api/v2" {
+                    json!({"blockbook": {"bestHeight": 100}, "backend": {"blocks": 100}})
+                } else if path.starts_with("/api/v2/utxo/") {
+                    json!([(0, 300_000), (1, value)].map(|(vout, value)| json!({
+                        "txid": served, "vout": vout, "value": value.to_string(),
+                        "confirmations": 10, "height": 91,
+                    })))
+                } else if path == format!("/api/v2/tx/{served}") {
+                    json!({"txid": served, "hex": raw})
+                } else {
+                    return ResponseTemplate::new(404);
+                };
+                ResponseTemplate::new(200).set_body_json(body)
+            })
+            .mount(&server)
+            .await;
+        let (service, _database) = account(chain, &server, path).await;
+        let coins = service.wallet_coins("w".into()).await.unwrap();
+        let holds: Vec<_> = coins
+            .outputs
+            .iter()
+            .map(|output| (output.vout, output.confirmations, output.hold.clone()))
+            .collect();
+        assert_eq!(holds, [(0, 10, None), (1, 10, Some(held.0))], "{chain}");
+        assert_eq!(coins.addresses[0].balance, held.1, "{chain}");
+    }
+}
+
 /// On Bitcoin a coin carrying an inscription lists its inscriptions, one
 /// the Ordinals indexer lists as carrying neither nothing nor inscriptions
 /// carries other assets, and an unconfirmed coin is not asked about. A coin
@@ -386,12 +472,21 @@ async fn a_bitcoin_coin_says_what_it_carries_and_whether_it_is_frozen() {
     let (listed, served_address) = (held.clone(), address.clone());
     let (plain_listed, inscribed_listed, inscription_listed) =
         (plain.clone(), inscribed.clone(), inscription.clone());
+    let indexed = Arc::new(std::sync::atomic::AtomicU64::new(100));
+    let served_height = indexed.clone();
     let server = MockServer::start().await;
     Mock::given(any())
         .respond_with(move |request: &Request| {
             let path = request.url.path().to_string();
             let parts: Vec<&str> = path.trim_matches('/').split('/').collect();
+            let height = served_height.load(std::sync::atomic::Ordering::Relaxed);
             let body = match parts.as_slice() {
+                ["ordinals", "v1", "indexer", rest @ ..]
+                    if crate::api::unisat_open_api::indexed_height_answer(rest, height)
+                        .is_some() =>
+                {
+                    crate::api::unisat_open_api::indexed_height_answer(rest, height).unwrap()
+                }
                 ["blocks", "tip", "height"] => json!(100),
                 ["address", address, "utxo"] if *address == served_address => json!(
                     listed
@@ -473,6 +568,20 @@ async fn a_bitcoin_coin_says_what_it_carries_and_whether_it_is_frozen() {
         read(service.wallet_coins("w".into()).await.unwrap()),
         expected(false)
     );
+
+    // Until the Ordinals indexer has a coin's block, what it carries is
+    // unknown unless it lists an inscription there.
+    indexed.store(0, std::sync::atomic::Ordering::Relaxed);
+    let holds: Vec<_> = read(service.wallet_coins("w".into()).await.unwrap())
+        .into_iter()
+        .map(|(_, _, hold, _)| hold)
+        .collect();
+    assert_eq!(
+        holds[..3],
+        [Some(CoinHold::Unlisted), Some(CoinHold::Unlisted), None]
+    );
+    assert!(matches!(&holds[3], Some(CoinHold::Inscribed { .. })));
+    indexed.store(100, std::sync::atomic::Ordering::Relaxed);
 
     // A txid in either case names one coin.
     service

@@ -44,7 +44,10 @@ pub(super) fn validate_execution_amount(
         crate::derivation::ton::parse_ton_address(&request.to_address)
             .and_then(|a| a.for_network(chain.is_testnet()))?;
     }
-    if let Some(fee) = &request.fee_amount {
+    // A Tron transfer that free bandwidth pays for is quoted at nothing.
+    if let Some(fee) = &request.fee_amount
+        && !crate::amount::decimal::is_zero(fee)
+    {
         crate::send::payload::fee_units(fee, u32::from(chain.native_decimals()))?;
     }
     if let Some(budget) = &request.gas_budget {

@@ -6,17 +6,25 @@
 //! holds, the next receive address, and every unspent output with its
 //! confirmations. On Peercoin and Qtum a staking reward still maturing is in
 //! the total and in no send, and says so, as is a Qtum coinstake output
-//! paying the address's key rather than its address. On Bitcoin and
-//! Fractal Bitcoin an output carrying an inscription or a rune is in the
-//! total and in no plain send, and says what it carries. On eCash an output
-//! carrying an eToken is in neither, and says it carries another asset. A
-//! coin the user freezes stays out of every send until thawed. Read-only but
-//! for one step a refresh takes as well: a reserved receive address found
-//! used is moved past.
+//! paying the address's key rather than its address. On Bitcoin and Fractal
+//! Bitcoin an output carrying an inscription or a rune is in the total and in
+//! no plain send, and says what it carries. On eCash an output carrying an
+//! eToken is in neither, and says it carries another asset, and so it is on
+//! Bitcoin Cash with one carrying a CashToken. On Dogecoin and Litecoin,
+//! whose inscriptions no indexer read here lists, a coin as small as an
+//! inscription's postage is in the total and in no send, and says that it
+//! may carry one. A coin the user freezes stays out of every send
+//! until thawed. Read-only but for one step a refresh takes as well: a
+//! reserved receive address found used is moved past.
 
 use super::*;
 
 pub use crate::wallet_db::AddressBranch;
+
+/// The first byte of the script field of a Bitcoin Cash output carrying a
+/// CashToken, before the token's category and amount and then the locking
+/// script (`PREFIX_TOKEN`, CHIP-2022-02).
+const PREFIX_TOKEN: u8 = 0xef;
 
 /// One address the wallet owns.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, uniffi::Record)]
@@ -29,8 +37,8 @@ pub struct OwnedAddressCoins {
     /// Whether it has ever received.
     pub used: bool,
     /// What its unspent outputs hold, as an exact decimal, of what the
-    /// wallet's balance counts: not the XEC an eCash output carrying an
-    /// eToken holds.
+    /// wallet's balance counts: not what an eCash output carrying an eToken
+    /// or a Bitcoin Cash one carrying a CashToken holds.
     pub balance: String,
 }
 
@@ -61,11 +69,15 @@ pub enum CoinHold {
     /// It carries these inscriptions (`<txid>i<index>`), which a plain
     /// send would hand to its recipient or its fee.
     Inscribed { inscriptions: Vec<String> },
-    /// Its indexer lists it as carrying runes, an eToken or another asset.
+    /// It carries runes, an eToken, a CashToken or another asset.
     Assets,
-    /// The Ordinals indexer lists no more of its address's outputs, so
-    /// what it carries is unknown.
+    /// What it carries is unknown: the Ordinals indexer lists no more of its
+    /// address's outputs or has not indexed its block.
     Unlisted,
+    /// It is as small as an inscription's postage on a network whose
+    /// inscriptions no indexer read here lists, so it may carry one
+    /// ([`Chain::inscription_postage_limit`]).
+    PostageSized,
 }
 
 /// The addresses and coins behind a wallet's balance.
@@ -146,7 +158,12 @@ impl WalletService {
             let frozen = this.frozen_outpoints(&wallet_id, chain).await?;
             let tip_height = client.fetch_tip_height().await?;
             let decimals = u32::from(chain.native_decimals());
-            let verified = chain.matures_staking_rewards();
+            let verified = chain.matures_staking_rewards() || chain.carries_cash_tokens();
+            let postage = chain.inscription_postage_limit().unwrap_or(0);
+            let indexed = match &ordinals {
+                Some(ordinals) => ordinals.fetch_indexed_height().await?,
+                None => 0,
+            };
             let confirmations = |height: Option<u64>| {
                 height
                     .filter(|height| *height <= tip_height)
@@ -157,11 +174,26 @@ impl WalletService {
                 let ordinals = ordinals.as_ref();
                 let chronik = chronik.as_ref();
                 async move {
+                    let mut tokens: Vec<(String, u32, u64, u64)> = Vec::new();
                     let outputs: Vec<(String, u32, u64, u64, bool)> = if verified {
                         let own = crate::send::account_utxo::source_script(chain, address).ok();
-                        client
+                        let (carrying, plain): (Vec<_>, Vec<_>) = client
                             .fetch_verified_outputs(address)
                             .await?
+                            .into_iter()
+                            .partition(|output| {
+                                chain.carries_cash_tokens()
+                                    && output.input.script_pubkey.first() == Some(&PREFIX_TOKEN)
+                            });
+                        tokens.extend(carrying.into_iter().map(|output| {
+                            (
+                                output.input.txid.to_string(),
+                                output.input.vout,
+                                output.input.value,
+                                confirmations(output.block_height),
+                            )
+                        }));
+                        plain
                             .into_iter()
                             .map(|output| {
                                 let input = output.input;
@@ -194,16 +226,21 @@ impl WalletService {
                             })
                             .collect()
                     };
-                    let tokens = match chronik {
-                        Some(chronik) => chronik.fetch_token_outputs(address).await?,
-                        None => Vec::new(),
-                    };
+                    if let Some(chronik) = chronik {
+                        tokens.extend(chronik.fetch_token_outputs(address).await?.into_iter().map(
+                            |utxo| {
+                                let height =
+                                    utxo.status.block_height.filter(|_| utxo.status.confirmed);
+                                (utxo.txid, utxo.vout, utxo.value, confirmations(height))
+                            },
+                        ));
+                    }
                     let used = !outputs.is_empty()
                         || !tokens.is_empty()
                         || client.has_activity(address).await?;
                     let carried = match ordinals {
                         Some(ordinals) if !outputs.is_empty() => {
-                            carried_assets(ordinals, address, &outputs).await?
+                            carried_assets(ordinals, address, &outputs, indexed, tip_height).await?
                         }
                         _ => HashMap::new(),
                     };
@@ -214,7 +251,9 @@ impl WalletService {
                     let mut outputs = outputs
                         .into_iter()
                         .map(|(txid, vout, value, confirmations, mature)| {
-                            let hold = if mature {
+                            let hold = if mature && value <= postage {
+                                Some(CoinHold::PostageSized)
+                            } else if mature {
                                 carried.get(&(txid.to_ascii_lowercase(), vout)).cloned()
                             } else {
                                 Some(CoinHold::Maturing)
@@ -222,16 +261,13 @@ impl WalletService {
                             (txid, vout, value, confirmations, hold)
                         })
                         .collect::<Vec<_>>();
-                    outputs.extend(tokens.into_iter().map(|utxo| {
-                        let height = utxo.status.block_height.filter(|_| utxo.status.confirmed);
-                        (
-                            utxo.txid,
-                            utxo.vout,
-                            utxo.value,
-                            confirmations(height),
-                            Some(CoinHold::Assets),
-                        )
-                    }));
+                    outputs.extend(
+                        tokens
+                            .into_iter()
+                            .map(|(txid, vout, value, confirmations)| {
+                                (txid, vout, value, confirmations, Some(CoinHold::Assets))
+                            }),
+                    );
                     Ok::<_, crate::api::error::ApiError>((address.clone(), used, balance, outputs))
                 }
             });
@@ -373,25 +409,35 @@ impl WalletService {
 
 /// What each confirmed output of `address` among `outputs` carries besides
 /// the coin, by (lowercase txid, vout), as the Ordinals indexer lists it: an
-/// output it lists as carrying nothing is absent. An unconfirmed output is
-/// not asked about; no send spends it yet.
+/// output it lists as carrying nothing is absent. What an output mined above
+/// `indexed`, the last block the indexer has indexed, carries is unknown. An
+/// unconfirmed output is not asked about; no send spends it yet.
 async fn carried_assets(
     ordinals: &crate::api::unisat_open_api::UnisatOpenApiClient,
     address: &str,
     outputs: &[(String, u32, u64, u64, bool)],
+    indexed: u64,
+    tip_height: u64,
 ) -> Result<HashMap<(String, u32), CoinHold>, crate::api::error::ApiError> {
     let key = |txid: &crate::api::utxo::Txid, vout: u32| (txid.to_string(), vout);
-    let plain = ordinals.fetch_plain_outpoints(address).await?;
+    let plain = ordinals
+        .fetch_indexed_plain_outpoints(address, indexed)
+        .await?;
     let plain_keys: std::collections::HashSet<_> = plain
         .items
         .iter()
         .map(|(txid, vout)| key(txid, *vout))
         .collect();
-    let unlisted: Vec<(String, u32)> = outputs
+    let unlisted: Vec<((String, u32), bool)> = outputs
         .iter()
         .filter(|(_, _, _, confirmations, _)| *confirmations > 0)
-        .map(|(txid, vout, ..)| (txid.to_ascii_lowercase(), *vout))
-        .filter(|outpoint| !plain_keys.contains(outpoint))
+        .map(|(txid, vout, _, confirmations, _)| {
+            (
+                (txid.to_ascii_lowercase(), *vout),
+                tip_height + 1 - confirmations <= indexed,
+            )
+        })
+        .filter(|(outpoint, _)| !plain_keys.contains(outpoint))
         .collect();
     if unlisted.is_empty() {
         return Ok(HashMap::new());
@@ -404,7 +450,7 @@ async fn carried_assets(
         .collect();
     Ok(unlisted
         .into_iter()
-        .map(|outpoint| {
+        .map(|(outpoint, block_indexed)| {
             let hold = match by_outpoint.get(&outpoint) {
                 Some(output) => CoinHold::Inscribed {
                     inscriptions: output
@@ -413,7 +459,7 @@ async fn carried_assets(
                         .map(|inscription| inscription.id.clone())
                         .collect(),
                 },
-                None if plain.complete && inscribed.complete => CoinHold::Assets,
+                None if block_indexed && plain.complete && inscribed.complete => CoinHold::Assets,
                 None => CoinHold::Unlisted,
             };
             (outpoint, hold)

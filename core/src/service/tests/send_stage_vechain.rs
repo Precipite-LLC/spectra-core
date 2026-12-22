@@ -210,8 +210,8 @@ async fn a_vet_transfer_is_priced_in_vtho_signed_and_accepted() {
     assert_eq!(transfer.max_fee_per_gas, 20_500_000_000_000);
     assert_eq!(hex::encode(transfer.block_ref), &BEST_ID[2..18]);
     assert_eq!(transfer.expiration, 60);
-    // 21,000 gas at the base fee and the tip.
-    assert_eq!(stored.request.fee_amount.as_deref(), Some("0.2205"));
+    // 21,000 gas at the fee cap signed: twice the base fee, and the tip.
+    assert_eq!(stored.request.fee_amount.as_deref(), Some("0.4305"));
     assert_eq!(
         built.signing_payload_hex,
         hex::encode(transfer.unsigned().unwrap())
@@ -313,8 +313,9 @@ async fn what_the_network_would_refuse_is_refused_before_signing() {
             .is_err()
     );
 
-    // VET is there; the VTHO its gas needs is not.
-    ledger.lock().unwrap().vtho = VTHO / 10;
+    // VET is there; the VTHO its gas can cost is not: enough at today's
+    // base fee, not at the cap signed.
+    ledger.lock().unwrap().vtho = VTHO * 43 / 100;
     assert!(
         refusal(wallet.build(wallet.request(RECIPIENT, "1")).await)
             .contains("Insufficient VTHO for the VeChainThor network fee")
@@ -381,7 +382,7 @@ async fn a_base_fee_or_tip_above_its_ceiling_is_refused() {
         .unwrap();
     assert_eq!(prepared(&stored).max_priority_fee_per_gas, CEILING);
     assert_eq!(prepared(&stored).max_fee_per_gas, 3 * CEILING);
-    assert_eq!(quote().await.unwrap().estimated_network_fee, "42");
+    assert_eq!(quote().await.unwrap().estimated_network_fee, "63");
 
     // A wei a gas past either.
     ledger.lock().unwrap().base_fee = Some(CEILING + 1);
@@ -446,6 +447,28 @@ async fn the_quoted_vtho_maximum_builds() {
     }
 }
 
+/// A quote states the cap the build signs, so a build within it goes ahead,
+/// and one a risen base fee puts above it is refused.
+#[tokio::test]
+async fn a_transfer_that_can_cost_more_than_was_quoted_is_refused() {
+    let ledger = Arc::new(Mutex::new(Ledger::default()));
+    let (wallet, _server) = imported(&ledger).await;
+    let quoted = wallet
+        .service
+        .preview_vechain_send(Chain::Vechain, SENDER, RECIPIENT, Some((ENERGY, 18)), VTHO)
+        .await
+        .unwrap()
+        .estimated_network_fee;
+    let mut request = wallet.token_request(RECIPIENT, "1", ENERGY, 18);
+    request.fee_amount = Some(quoted.clone());
+    let built = wallet.build(request.clone()).await.unwrap();
+    let stored = wallet.service.load_send_artifact(built.id).await.unwrap();
+    assert_eq!(stored.request.fee_amount, Some(quoted));
+    *ledger.lock().unwrap().base_fee.as_mut().unwrap() += 1;
+    let error = refusal(wallet.build(request).await);
+    assert!(error.contains("Network fee changed"), "{error}");
+}
+
 #[tokio::test]
 async fn a_quote_prices_vet_and_vtho_in_vtho() {
     let ledger = Arc::new(Mutex::new(Ledger::default()));
@@ -455,7 +478,7 @@ async fn a_quote_prices_vet_and_vtho_in_vtho() {
         .preview_vechain_send(Chain::Vechain, SENDER, RECIPIENT, None, 1)
         .await
         .unwrap();
-    assert_eq!(vet.estimated_network_fee, "0.2205");
+    assert_eq!(vet.estimated_network_fee, "0.4305");
     // The fee is VTHO's, so all the VET can go.
     assert_eq!(vet.spendable_balance, "2000");
     assert_eq!(vet.max_sendable, "2000");
@@ -467,7 +490,7 @@ async fn a_quote_prices_vet_and_vtho_in_vtho() {
     assert_eq!(vtho.spendable_balance, "3");
     // The fee is the amount's; the maximum leaves the fee of an amount as
     // wide as the balance, eight bytes, with none of them zero.
-    let per_gas = 10_500_000_000_000u128;
+    let per_gas = 20_500_000_000_000u128;
     let fee_with = |amount: u128| {
         let data = crate::send::evm::encode_erc20_transfer(&RECIPIENT.to_ascii_lowercase(), amount)
             .unwrap();

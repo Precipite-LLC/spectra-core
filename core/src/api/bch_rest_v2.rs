@@ -11,7 +11,7 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 
 use crate::api::http::{HttpClient, RetryProfile, race};
-use crate::api::utxo::{Utxo, UtxoBalance, UtxoHistoryEntry, UtxoStatus, UtxoTxStatus};
+use crate::api::utxo::{Txid, Utxo, UtxoBalance, UtxoHistoryEntry, UtxoStatus, UtxoTxStatus};
 
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -151,6 +151,15 @@ impl BchRestClient {
                 }
             })
             .collect())
+    }
+
+    /// A transaction's bytes: `GET /rawtransactions/getRawTransaction/{txid}`,
+    /// as hex.
+    pub(crate) async fn fetch_raw_transaction(&self, txid: Txid) -> Result<Vec<u8>, ApiError> {
+        Ok(hex::decode(
+            self.get::<String>(&format!("/rawtransactions/getRawTransaction/{txid}"))
+                .await?,
+        )?)
     }
 
     /// A page of the address's transactions. `net_sats` is what the address

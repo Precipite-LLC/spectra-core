@@ -37,9 +37,25 @@ struct Answer<T> {
     data: Option<T>,
 }
 
+/// `/blockchain/info`. `blocks` counts the blocks, genesis included: one
+/// more than the tip's height.
 #[derive(Debug, Deserialize)]
 struct ChainInfo {
     blocks: u64,
+}
+
+/// `/runes/status`: the last block whose runes are indexed.
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct RunesStatus {
+    best_height: u64,
+}
+
+/// `/brc20/bestheight`: the last block whose BRC-20 inscriptions are
+/// indexed.
+#[derive(Debug, Deserialize)]
+struct Brc20Height {
+    height: u64,
 }
 
 #[derive(Debug, Deserialize)]
@@ -234,7 +250,8 @@ pub(crate) struct RuneOutput {
     pub txid: Txid,
     pub vout: u32,
     pub value: u64,
-    pub confirmed: bool,
+    /// The block holding it; 0 while unconfirmed.
+    pub height: u64,
     pub runes: Vec<RuneBalance>,
 }
 
@@ -483,7 +500,7 @@ impl UnisatOpenApiClient {
                 txid: output.txid.parse().ok().or_decode("UniSat txid")?,
                 vout: output.vout,
                 value: output.satoshi,
-                confirmed: output.height > 0,
+                height: output.height,
                 runes: output
                     .runes
                     .into_iter()
@@ -616,7 +633,24 @@ impl UnisatOpenApiClient {
     }
 
     pub(crate) async fn fetch_tip_height(&self) -> Result<u64, ApiError> {
-        Ok(self.get::<ChainInfo>("/blockchain/info").await?.blocks)
+        self.get::<ChainInfo>("/blockchain/info")
+            .await?
+            .blocks
+            .checked_sub(1)
+            .or_decode("UniSat chain has no blocks")
+    }
+
+    /// The last block whose assets the indexer has indexed: an output mined
+    /// above it is listed as plain whatever it carries. The lower of the two
+    /// heights the API states, its runes' and its BRC-20's; it states none
+    /// for inscriptions, which BRC-20 is read from, so theirs is at least
+    /// BRC-20's.
+    pub(crate) async fn fetch_indexed_height(&self) -> Result<u64, ApiError> {
+        let (runes, brc20) = futures::try_join!(
+            self.get::<RunesStatus>("/runes/status"),
+            self.get::<Brc20Height>("/brc20/bestheight"),
+        )?;
+        Ok(runes.best_height.min(brc20.height))
     }
 
     pub(crate) async fn fetch_block_hash(&self, height: u64) -> Result<String, ApiError> {
@@ -716,17 +750,41 @@ impl UnisatOpenApiClient {
     /// The outputs of `address` that carry nothing but the coin, as far as
     /// the indexer lists them: no inscription, rune or other asset. Read as
     /// an allowlist of what may be spent; a send's whole spendable set takes
-    /// [`Listed::whole`].
+    /// [`Listed::whole`]. It holds outputs whose block the indexer has not
+    /// read for assets yet; a spend of confirmed coins takes
+    /// [`Self::fetch_indexed_plain_outpoints`].
     pub(crate) async fn fetch_plain_outpoints(
         &self,
         address: &str,
+    ) -> Result<Listed<(Txid, u32)>, ApiError> {
+        self.plain_outpoints(address, |_| true).await
+    }
+
+    /// [`Self::fetch_plain_outpoints`] without those unconfirmed or mined
+    /// above `indexed`, a [`Self::fetch_indexed_height`] read before: what
+    /// those carry is not known yet.
+    pub(crate) async fn fetch_indexed_plain_outpoints(
+        &self,
+        address: &str,
+        indexed: u64,
+    ) -> Result<Listed<(Txid, u32)>, ApiError> {
+        self.plain_outpoints(address, |utxo| {
+            utxo.confirmations > 0 && utxo.height > 0 && utxo.height <= indexed
+        })
+        .await
+    }
+
+    async fn plain_outpoints(
+        &self,
+        address: &str,
+        takes: impl Fn(&AvailableUtxo) -> bool,
     ) -> Result<Listed<(Txid, u32)>, ApiError> {
         let listed = self.outputs(address, "available-utxo-data").await?;
         Ok(Listed {
             items: listed
                 .items
                 .into_iter()
-                .filter(|utxo| utxo.inscriptions.is_empty())
+                .filter(|utxo| utxo.inscriptions.is_empty() && takes(utxo))
                 .map(|utxo| {
                     Ok((
                         utxo.txid.parse::<Txid>().ok().or_decode("UniSat txid")?,
@@ -932,6 +990,18 @@ pub(crate) fn available_answer(
             "height": 1, "confirmations": 6, "isSpent": false, "inscriptions": [],
         })).collect::<Vec<_>>(),
     }})
+}
+
+/// UniSat's answer to the two reads of [`UnisatOpenApiClient::fetch_indexed_height`]
+/// (`path` after `/v1/indexer`), both at `height`; `None` for any other.
+#[cfg(test)]
+pub(crate) fn indexed_height_answer(path: &[&str], height: u64) -> Option<serde_json::Value> {
+    let data = match path {
+        ["runes", "status"] => serde_json::json!({"bestHeight": height}),
+        ["brc20", "bestheight"] => serde_json::json!({"height": height}),
+        _ => return None,
+    };
+    Some(serde_json::json!({"code": 0, "msg": "ok", "data": data}))
 }
 
 #[cfg(test)]

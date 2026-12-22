@@ -3,7 +3,7 @@
 //! a VET transfer draws on two balances and a VTHO transfer on one.
 use std::sync::Arc;
 
-use super::protocols::StagedAmount;
+use super::protocols::{StagedAmount, require_reviewed_fee};
 use super::*;
 use crate::api::thor_rest::{ThorBlock, ThorCall, ThorClient};
 use crate::send::payload::SignedPayload;
@@ -63,17 +63,10 @@ fn bounded_fees(block: &ThorBlock, tip: u128) -> Result<(u128, u128), SpectraBri
     Ok((base_fee, tip))
 }
 
-/// What a transaction priced on `block` pays per unit of gas: the base fee
-/// and the tip.
-fn fee_per_gas(block: &ThorBlock, tip: u128) -> Result<u128, SpectraBridgeError> {
-    block
-        .base_fee_per_gas
-        .ok_or_else(|| SpectraBridgeError::failure("VeChainThor block carries no base fee"))?
-        .checked_add(tip)
-        .ok_or_else(|| SpectraBridgeError::failure("Fee overflow"))
-}
-
-/// The VTHO a transaction priced at `per_gas` costs.
+/// The most VTHO a transaction of `gas` signed at `per_gas` can cost. thor
+/// takes all its gas at the including block's base fee and the tip, up to
+/// `per_gas`, before running it, and returns what is not used
+/// (`ResolvedTransaction.BuyGas`).
 fn fee_of(gas: u64, per_gas: u128) -> Result<u128, SpectraBridgeError> {
     u128::from(gas)
         .checked_mul(per_gas)
@@ -189,7 +182,8 @@ impl WalletService {
         let gas = gas_limit(crate::send::vechain::intrinsic_gas(&clause.2), used)
             .ok_or_else(|| SpectraBridgeError::failure("Gas overflow"))?;
         let prepared = crate::send::vechain::prepare_transfer(chain, terms(gas))?;
-        let fee = fee_of(gas, fee_per_gas(&block, tip)?)?;
+        let fee = fee_of(gas, max_fee)?;
+        require_reviewed_fee(chain, request, fee)?;
         self.require_vechain_funds(&client, chain, &prepared, fee)
             .await?;
         request.fee_amount = Some(crate::amount::decimal::from_units(
@@ -229,12 +223,13 @@ impl WalletService {
                 "VeChainThor transaction expired; build and review again",
             ));
         }
-        // What the block's base fee and the signed tip cost now, within the
-        // signed cap.
-        let per_gas =
-            fee_per_gas(&block, prepared.max_priority_fee_per_gas)?.min(prepared.max_fee_per_gas);
-        self.require_vechain_funds(&client, chain, prepared, fee_of(prepared.gas, per_gas)?)
-            .await
+        self.require_vechain_funds(
+            &client,
+            chain,
+            prepared,
+            fee_of(prepared.gas, prepared.max_fee_per_gas)?,
+        )
+        .await
     }
 
     pub(super) async fn sign_staged_vechain(
@@ -271,9 +266,9 @@ impl WalletService {
         Ok(u64::from(client.fetch_best_block().await?.number) >= prepared.last_block())
     }
 
-    /// A VeChainThor send's quote: the VTHO a node's simulation of the
-    /// transfer of `amount` from `address` to `destination` costs at the
-    /// block's base fee and the suggested tip, and what can be sent of VET,
+    /// A VeChainThor send's quote: the most VTHO the transfer of `amount`
+    /// from `address` to `destination` can cost, a node's simulation of it
+    /// priced at the fee cap the build signs, and what can be sent of VET,
     /// VTHO or the token `token` names (its contract and stored decimals).
     /// A transfer the sender's balance cannot run is priced at its intrinsic
     /// gas, and a token's at a typical transfer's besides.
@@ -303,7 +298,7 @@ impl WalletService {
             )
             .await?;
         let block = client.fetch_best_block().await?;
-        let (_, tip) = bounded_fees(&block, client.fetch_priority_fee().await?)?;
+        let (base_fee, tip) = bounded_fees(&block, client.fetch_priority_fee().await?)?;
         let account = client.fetch_account(address).await?;
         let (contract, held) = match token {
             None => (None, account.balance),
@@ -364,7 +359,8 @@ impl WalletService {
             Err(crate::api::error::ApiError::Rejected(_)) => 0,
             Err(error) => return Err(error.into()),
         };
-        let per_gas = fee_per_gas(&block, tip)?;
+        let per_gas = max_fee_per_gas(base_fee, tip)
+            .ok_or_else(|| SpectraBridgeError::failure("Fee overflow"))?;
         let fee_with = |data: &[u8]| {
             let gas = gas_limit(crate::send::vechain::intrinsic_gas(data), used)
                 .ok_or_else(|| SpectraBridgeError::failure("Gas overflow"))?;
@@ -392,7 +388,7 @@ impl WalletService {
             spendable_balance: units(held),
             max_sendable: units(max_sendable),
             fee_basis: Some(crate::error::LocalizableMessage::sentence(
-                "Simulated gas at the block's base fee and the suggested tip, paid in VTHO",
+                "The most the transfer can cost, paid in VTHO: simulated gas at twice the block's base fee and the suggested tip",
             )),
             ..Default::default()
         })

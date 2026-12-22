@@ -18,7 +18,7 @@ core/src/send/tests/psbt.rs).
 import hashlib
 from urllib.parse import unquote, urlsplit
 
-from harness import Handler, Spectra, fixture, scratch, serve, signed_by, unisat_available
+from harness import Handler, Spectra, fixture, scratch, serve, signed_by, unisat_available, unisat_indexed
 
 FIXTURE = fixture('multisig-psbt.json')
 PHRASES = FIXTURE['phrases']
@@ -64,6 +64,8 @@ class Esplora(Handler):
         # nothing but bitcoin.
         if parts == ['ordinals', 'v1', 'indexer', 'height', '1', 'block']:
             return self.reply({'code': 0, 'msg': 'ok', 'data': {'id': BLOCK_ONE, 'height': 1}})
+        if parts[:3] == ['ordinals', 'v1', 'indexer'] and (indexed := unisat_indexed(parts[3:])):
+            return self.reply(indexed)
         if parts[:4] == ['ordinals', 'v1', 'indexer', 'address'] and parts[5:] == ['available-utxo-data']:
             return self.reply(unisat_available(parts[4], self.state['funds'].get(parts[4], [])))
         if parts[0] == 'address' and len(parts) == 2:

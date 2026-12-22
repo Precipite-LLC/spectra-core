@@ -2,9 +2,47 @@
 //! transactions.
 use super::protocols::{StagedAmount, protocol_u64};
 use super::*;
+use crate::api::error::ApiError;
 use crate::send::payload::SignedPayload;
 use crate::send::payment_memo::PaymentMemo;
 use base64::{Engine, engine::general_purpose::STANDARD};
+
+/// How many seconds past a message's `valid_until` both this device's clock
+/// and the account state a node answers from must be before the message is
+/// taken as never applied: time for the indexer, asked next, to list one
+/// that ran in the last blocks that could take it.
+const UNLANDED_MARGIN_SECS: u64 = 60;
+
+/// The seqno a wallet account in `state` takes next: 0 before it is
+/// deployed, and after that the one its data holds, in the layout of the two
+/// contracts core signs for. v4R2's data is the seqno, the wallet id, the
+/// key and one bit for its plugins; W5's has one bit more, whether
+/// signatures are allowed, ahead of the seqno.
+fn wallet_seqno(state: &crate::api::toncenter_v2::TonAccountState) -> Result<u32, ApiError> {
+    const V4R2_BITS: usize = 32 + 32 + 256 + 1;
+    match state.state.as_str() {
+        "uninitialized" => return Ok(0),
+        "active" => {}
+        _ => {
+            return Err(ApiError::decode(
+                "TON: account is frozen or state is unreadable",
+            ));
+        }
+    }
+    let data = crate::derivation::ton::cell_from_boc(&state.data).map_err(ApiError::decode)?;
+    let mut data = data.reader();
+    match data.remaining_bits() {
+        V4R2_BITS => {}
+        bits if bits == V4R2_BITS + 1 => {
+            data.bit().map_err(ApiError::decode)?;
+        }
+        _ => return Err(ApiError::decode("TON: not a wallet's data")),
+    }
+    data.uint(32)
+        .map_err(ApiError::decode)?
+        .try_into()
+        .map_err(ApiError::decode)
+}
 
 impl WalletService {
     /// Recheck a prepared TON transaction against the chain.
@@ -207,6 +245,68 @@ impl WalletService {
                 return Err(SpectraBridgeError::failure("Not a TON transaction"));
             }
         })
+    }
+
+    /// Whether a signed message that a status read did not find was applied:
+    /// once its `valid_until` is [`UNLANDED_MARGIN_SECS`] behind this
+    /// device's clock, a verified node's state of the sender's account, of a
+    /// block dated that far past `valid_until` too and still holding the
+    /// message's seqno ([`wallet_seqno`]), proves its transfer never ran.
+    /// Both wallet contracts refuse a message unless `valid_until` is after
+    /// the block's time and its seqno is the stored one, which they raise
+    /// and commit before they send; the times of the blocks an account is in
+    /// never go back. State, seqno and time are one answer, so no lagging
+    /// node can pair an old seqno with a new time. The indexer that reads
+    /// status, asked next, finding the message gives its outcome. Open until
+    /// then, while the wallet holds another seqno, and while no indexer
+    /// answers. `record` is `stored`'s.
+    pub(in crate::service) async fn ton_unlanded(
+        &self,
+        chain: Chain,
+        stored: &StoredSend,
+        record: &crate::store::persistence_models::TransactionRecord,
+    ) -> Result<crate::service::pending_status::UnlandedSend, SpectraBridgeError> {
+        use crate::api::transaction_status::TransactionStatus;
+        use crate::service::pending_status::UnlandedSend;
+        let PreparedPayload::Ton {
+            seqno, valid_until, ..
+        } = &stored.prepared
+        else {
+            return Ok(UnlandedSend::Open);
+        };
+        let closes = u64::from(*valid_until).saturating_add(UNLANDED_MARGIN_SECS);
+        if crate::store::now_unix() < closes as f64 {
+            return Ok(UnlandedSend::Open);
+        }
+        let nodes = self
+            .endpoints_for(chain, &[EndpointCapability::Verification])
+            .await?;
+        crate::api::http::race(&nodes, |endpoint| async move {
+            let (state, time) = ToncenterV2Client::new(Arc::new(vec![endpoint]))
+                .fetch_dated_account_state(&stored.view.sender)
+                .await?;
+            if time < closes {
+                return Err(ApiError::rejected(
+                    "TON node's account state is not past the message's expiry",
+                ));
+            }
+            if wallet_seqno(&state)? != *seqno {
+                return Err(ApiError::rejected(
+                    "TON wallet's seqno is not the message's",
+                ));
+            }
+            Ok(())
+        })
+        .await?;
+        Ok(
+            match self
+                .fetch_pending_transaction_status(chain, EndpointApi::ToncenterV3, record)
+                .await?
+            {
+                TransactionStatus::Pending => UnlandedSend::Expired,
+                status => UnlandedSend::Landed(status),
+            },
+        )
     }
 
     /// Whether a signed TON transaction can no longer land.

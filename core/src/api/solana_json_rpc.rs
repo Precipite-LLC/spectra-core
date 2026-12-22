@@ -380,6 +380,75 @@ impl SolanaClient {
             .or_decode("isBlockhashValid: missing value")
     }
 
+    /// The slot of this node's finalized bank when that bank no longer takes
+    /// a transaction built on `blockhash`, `None` while it does. A bank
+    /// answers the same of a blockhash it has not reached yet.
+    pub(crate) async fn blockhash_invalid_at_finalized(
+        &self,
+        blockhash: &str,
+    ) -> Result<Option<u64>, ApiError> {
+        let answer = self
+            .call(
+                "isBlockhashValid",
+                json!([blockhash, {"commitment": "finalized"}]),
+            )
+            .await?;
+        let valid = answer["value"]
+            .as_bool()
+            .or_decode("isBlockhashValid: missing value")?;
+        let slot = answer["context"]["slot"]
+            .as_u64()
+            .or_decode("isBlockhashValid: missing slot")?;
+        Ok((!valid).then_some(slot))
+    }
+
+    /// The lowest slot whose block, and so whose transactions, this node
+    /// still holds.
+    pub(crate) async fn fetch_first_available_block(&self) -> Result<u64, ApiError> {
+        self.call("getFirstAvailableBlock", json!([]))
+            .await?
+            .as_u64()
+            .or_decode("getFirstAvailableBlock: missing slot")
+    }
+
+    /// When the block at `slot` was produced, in unix seconds.
+    pub(crate) async fn fetch_block_time(&self, slot: u64) -> Result<i64, ApiError> {
+        self.call("getBlockTime", json!([slot]))
+            .await?
+            .as_i64()
+            .or_decode("getBlockTime: missing time")
+    }
+
+    /// What the finalized history of a node that has it through `slot` says
+    /// of `signature`: pending when it holds none. A node short of `slot` is
+    /// refused, by itself or for the slot it answers from.
+    pub(crate) async fn fetch_finalized_status_through(
+        &self,
+        signature: &str,
+        slot: u64,
+    ) -> Result<crate::api::transaction_status::TransactionStatus, ApiError> {
+        crate::api::transaction_status::validate_base58_hash(signature, 64)?;
+        let result = self
+            .call(
+                "getSignatureStatuses",
+                json!([[signature], {
+                    "searchTransactionHistory": true,
+                    "commitment": "finalized",
+                    "minContextSlot": slot,
+                }]),
+            )
+            .await?;
+        if result["context"]["slot"]
+            .as_u64()
+            .is_none_or(|at| at < slot)
+        {
+            return Err(ApiError::rejected(
+                "Solana node's history is short of the slot asked for",
+            ));
+        }
+        solana_transaction_status(&result)
+    }
+
     pub(crate) async fn verify_network(
         &self,
         chain: crate::registry::Chain,

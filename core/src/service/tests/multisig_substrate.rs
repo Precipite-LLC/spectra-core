@@ -393,6 +393,15 @@ impl Account {
     }
 }
 
+/// What the session says of its approvals.
+fn noticed(session: &MultisigSession) -> String {
+    session
+        .notice
+        .as_ref()
+        .map(ToString::to_string)
+        .unwrap_or_default()
+}
+
 /// `DepositBase + DepositFactor × 2` as polkadot.js reads Asset Hub's
 /// constants.
 fn deposit() -> u128 {
@@ -657,8 +666,10 @@ async fn a_transfer_that_failed_on_execution_is_not_sent() {
     assert!(reset.submitted_txid.is_none() && !reset.complete);
     assert_eq!(reset.signed_weight, 0);
     assert_eq!(reset.deposit, Some(deposit().to_string()));
+    assert!(noticed(&reset).contains("refused the transfer"));
     // It can be approved again, from the start.
-    account.sign(&reset, "s0").await.unwrap();
+    let again = account.sign(&reset, "s0").await.unwrap();
+    assert_eq!(again.notice, None);
     assert_eq!(account.submitted().len(), 3);
 }
 
@@ -718,6 +729,27 @@ async fn an_executing_approval_that_failed_sends_nothing() {
     );
 }
 
+/// Listing the sessions finds what came of the executing approval, and the
+/// session says so then and on every later read, until the next approval
+/// goes out; while the approval is out, it takes no other.
+#[tokio::test]
+async fn why_an_approval_sent_nothing_outlives_the_read_that_found_it() {
+    let account = account().await;
+    let executing = account.executing().await;
+    assert!(!executing.takes_signatures);
+    assert!(noticed(&executing).contains("not in a finalized block yet"));
+    account.finalize("failed");
+    for _ in 0..2 {
+        let [current] = <[_; 1]>::try_from(account.list().await).unwrap();
+        assert!(noticed(&current).contains("did not execute it"));
+        assert!(current.takes_signatures && !current.complete);
+    }
+    let current = account.session(&executing).await;
+    assert!(noticed(&current).contains("did not execute it"));
+    let again = account.sign(&current, "s1").await.unwrap();
+    assert!(!noticed(&again).contains("did not execute it"));
+}
+
 /// When the operation ended while the executing approval was out, executed
 /// or cancelled by another approval, the session keeps what it knew of it
 /// rather than starting the transfer anew: no further approval goes out.
@@ -731,6 +763,8 @@ async fn an_operation_that_ended_elsewhere_takes_no_new_approval() {
     assert!(ended.submitted_txid.is_none() && !ended.complete);
     assert_eq!(ended.sequence.as_deref(), Some("123-2"));
     assert_eq!(ended.signed_weight, 1);
+    assert!(!ended.takes_signatures);
+    assert!(noticed(&ended).contains("executed or cancelled"));
     let refusal = account.sign(&ended, "s2").await.unwrap_err();
     assert!(refusal.contains("executed or cancelled"), "{refusal}");
     assert_eq!(account.submitted().len(), 2);
@@ -760,6 +794,7 @@ async fn a_first_approval_that_never_landed_gives_way_past_its_last_valid_block(
     let [current] = <[_; 1]>::try_from(account.list().await).unwrap();
     assert_eq!(current.signed_weight, 0);
     assert_eq!(current.deposit, Some(deposit().to_string()));
+    assert!(noticed(&current).contains("never reached a block"));
     account.sign(&current, "s1").await.unwrap();
     assert_eq!(
         account.submitted(),
@@ -767,26 +802,82 @@ async fn a_first_approval_that_never_landed_gives_way_past_its_last_valid_block(
     );
 }
 
-/// A first approval whose signatory's nonce is spent by its last valid
-/// block, with no operation listing it, may have landed in an operation
-/// since ended: it stays, and no approval goes out in its place.
-#[tokio::test]
-async fn a_first_approval_whose_nonce_was_spent_stays() {
-    let account = account().await;
+/// A session whose first approval, by `s0`, is out, its nonce then used and
+/// the operation not listed.
+async fn first_approval_spent(account: &Account) -> MultisigSession {
     let created = account
         .service
-        .create_multisig("vault".into(), account.spend("1"))
+        .create_multisig("vault".into(), account.spend(VECTOR_AMOUNT))
         .await
         .unwrap();
-    account.sign(&created, "s0").await.unwrap();
-    {
-        let mut live = account.live.lock().unwrap();
-        live.finalized = 711;
-        live.nonces.insert(account.keys["s0"], 1);
-    }
+    let approved = account.sign(&created, "s0").await.unwrap();
+    let mut live = account.live.lock().unwrap();
+    live.nonces.insert(account.keys["s0"], 1);
+    approved
+}
+
+/// A first approval whose nonce is used while no operation lists it holds
+/// the session until the blocks that can hold it are read; once they are,
+/// without it, another transaction took its nonce and it gives way.
+#[tokio::test]
+async fn a_first_approval_whose_nonce_another_took_gives_way_once_its_blocks_are_read() {
+    let account = account().await;
+    let created = first_approval_spent(&account).await;
+    account.live.lock().unwrap().finalized = 711;
     let [current] = <[_; 1]>::try_from(account.list().await).unwrap();
     assert_eq!(current.signed_weight, 1);
-    let refusal = account.sign(&current, "s1").await.unwrap_err();
+    let mut stored = account.service.multisig_load(&created.id).await.unwrap();
+    let SessionBody::Substrate(session) = &mut stored.body else {
+        panic!("a Substrate session");
+    };
+    // The blocks up to its last are read a batch a refresh; the stored
+    // cursor is moved over them rather than every one being served.
+    assert_eq!(session.sent[0].through, 200 + OUTCOME_BLOCKS);
+    session.sent[0].through = 710;
+    account.service.multisig_save(&stored).await.unwrap();
+    let [current] = <[_; 1]>::try_from(account.list().await).unwrap();
+    assert_eq!(current.signed_weight, 0);
+    assert!(noticed(&current).contains("never reached a block"));
+    account.sign(&current, "s1").await.unwrap();
+}
+
+/// A first approval the network refused is told from one whose operation
+/// ended, by its block's events: the transfer takes a first approval anew,
+/// with why.
+#[tokio::test]
+async fn a_first_approval_that_failed_gives_way_with_its_reason() {
+    let account = account().await;
+    first_approval_spent(&account).await;
+    account.finalize("failed");
+    let [current] = <[_; 1]>::try_from(account.list().await).unwrap();
+    assert_eq!(current.signed_weight, 0);
+    assert_eq!(current.deposit, Some(deposit().to_string()));
+    assert!(current.takes_signatures);
+    assert!(noticed(&current).contains("refused the approval"));
+    account.sign(&current, "s0").await.unwrap();
+    assert_eq!(account.submitted().len(), 2);
+}
+
+/// A first approval a block recorded, in an operation the network no longer
+/// holds, ended with it: the session takes no approval that could make the
+/// transfer twice, read again from its data included.
+#[tokio::test]
+async fn a_first_approval_whose_operation_ended_takes_no_other() {
+    let account = account().await;
+    first_approval_spent(&account).await;
+    account.finalize("approved");
+    let [ended] = <[_; 1]>::try_from(account.list().await).unwrap();
+    assert_eq!(ended.signed_weight, 1);
+    assert!(!ended.takes_signatures);
+    assert!(noticed(&ended).contains("executed or cancelled"));
+    let read = account
+        .service
+        .import_multisig("vault".into(), ended.data.clone())
+        .await
+        .unwrap();
+    assert_eq!((read.id.as_str(), read.signed_weight), (&*ended.id, 1));
+    assert!(!read.takes_signatures);
+    let refusal = account.sign(&read, "s1").await.unwrap_err();
     assert!(refusal.contains("executed or cancelled"), "{refusal}");
     assert_eq!(account.submitted(), [account.keys["s0"]]);
 }
@@ -818,10 +909,11 @@ async fn a_refresh_records_an_approval_found_on_chain() {
 }
 
 /// A session that cannot be reviewed, or whose stored form can no longer be
-/// read, hides no other session and blocks no new one; each is discarded by
-/// its id.
+/// read, is listed with why and nothing it would spend, beside every other;
+/// it blocks no new one, is neither signed, submitted nor finalized, and is
+/// discarded by its id.
 #[tokio::test]
-async fn a_session_that_cannot_be_reviewed_hides_no_other() {
+async fn a_session_that_cannot_be_reviewed_is_listed_and_only_discarded() {
     let account = account().await;
     let good = account
         .service
@@ -839,35 +931,89 @@ async fn a_session_that_cannot_be_reviewed_hides_no_other() {
             cost: ApprovalCost::default(),
             sent: Vec::new(),
             execution: None,
+            ended: false,
+            notice: None,
         }),
     );
-    unreviewable.created_at = 0.0;
+    unreviewable.created_at = 1.0;
     account.service.multisig_save(&unreviewable).await.unwrap();
     let db = account.service.bound_database().await.unwrap();
     crate::wallet_db::multisig_session_save(
         &db,
         "unreadable",
         "vault",
-        r#"{"id":"unreadable","body":{"scheme":"retired"}}"#,
+        r#"{"id":"unreadable","wallet_id":"vault","created_at":2.0,"body":{"scheme":"retired"}}"#,
     )
     .unwrap();
 
-    assert_eq!(account.list().await, std::slice::from_ref(&good));
+    let [broken, unread, listed] = <[_; 3]>::try_from(account.list().await).unwrap();
+    assert_eq!(listed, good);
+    assert!(good.takes_signatures && good.problem.is_none());
+    for (session, id, created_at, problem) in [
+        (
+            &broken,
+            unreviewable.id.as_str(),
+            1,
+            "Not a Substrate call.",
+        ),
+        (
+            &unread,
+            "unreadable",
+            2,
+            "stored in a form this version cannot read",
+        ),
+    ] {
+        assert_eq!(
+            (session.id.as_str(), session.wallet_id.as_str()),
+            (id, "vault")
+        );
+        assert_eq!((session.chain, session.scheme), (CHAIN, good.scheme));
+        assert_eq!(session.created_at, Some(created_at));
+        assert!(
+            session
+                .problem
+                .as_ref()
+                .unwrap()
+                .to_string()
+                .contains(problem)
+        );
+        assert!(!session.complete && !session.takes_signatures);
+        assert!(session.review_digest.is_empty() && session.data.is_empty());
+        assert!(session.outputs.is_empty() && session.signers.is_empty());
+        assert_eq!(account.session(session).await, *session);
+        let service = &account.service;
+        for refusal in [
+            account.sign(session, "s0").await.unwrap_err(),
+            service
+                .submit_multisig(session.id.clone(), None, None)
+                .await
+                .unwrap_err()
+                .to_string(),
+            service
+                .finalize_multisig(session.id.clone())
+                .await
+                .unwrap_err()
+                .to_string(),
+        ] {
+            assert!(refusal.contains(problem), "{refusal}");
+        }
+    }
+    assert!(account.submitted().is_empty());
     let another = account
         .service
         .create_multisig("vault".into(), account.spend("2"))
         .await
         .unwrap();
+    for id in [unreviewable.id, "unreadable".into()] {
+        account.service.discard_multisig(id.clone()).await.unwrap();
+        assert!(account.service.multisig_session(id).await.is_err());
+    }
     // Built in the same second, the two list in either order.
     let mut listed = account.list().await;
     listed.sort_by(|a, b| a.id.cmp(&b.id));
     let mut built = vec![good, another];
     built.sort_by(|a, b| a.id.cmp(&b.id));
     assert_eq!(listed, built);
-    for id in [unreviewable.id, "unreadable".into()] {
-        account.service.discard_multisig(id.clone()).await.unwrap();
-        assert!(account.service.multisig_session(id).await.is_err());
-    }
 }
 
 /// An approval after the first, short of the threshold, is followed the

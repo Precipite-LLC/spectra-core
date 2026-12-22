@@ -211,6 +211,52 @@ async fn esplora_lists_what_spends_a_transaction() {
     assert!(alone.fetch_descendants(txid(1), 3, 99).await.is_err());
 }
 
+/// A status that settles something is confirmed by two endpoints naming
+/// one block, or by the only one there is: not by one that another reads
+/// unconfirmed or in another block, nor by one no other answers beside.
+#[tokio::test]
+async fn an_agreed_status_takes_two_endpoints_to_confirm() {
+    let txid = "ab".repeat(32);
+    let serving = |response: ResponseTemplate| async move {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .respond_with(response)
+            .mount(&server)
+            .await;
+        server
+    };
+    let in_block = |height: u64| {
+        ResponseTemplate::new(200)
+            .set_body_json(serde_json::json!({"confirmed": true, "block_height": height}))
+    };
+    let first = serving(in_block(5)).await;
+    let second = serving(in_block(5)).await;
+    let later = serving(in_block(6)).await;
+    let pending =
+        serving(ResponseTemplate::new(200).set_body_json(serde_json::json!({"confirmed": false})))
+            .await;
+    let unknown = serving(ResponseTemplate::new(404)).await;
+    let ask = |servers: Vec<&MockServer>| {
+        let endpoints = servers
+            .into_iter()
+            .map(|server| endpoint(EndpointApi::Esplora, server))
+            .collect();
+        let client = UtxoClient::new(Chain::Bitcoin, endpoints);
+        let txid = txid.clone();
+        async move {
+            client
+                .fetch_agreed_tx_status(&txid)
+                .await
+                .map(|status| (status.confirmed, status.block_height))
+        }
+    };
+    assert_eq!(ask(vec![&first]).await.unwrap(), (true, Some(5)));
+    assert_eq!(ask(vec![&first, &second]).await.unwrap(), (true, Some(5)));
+    assert_eq!(ask(vec![&first, &pending]).await.unwrap(), (false, None));
+    assert_eq!(ask(vec![&first, &later]).await.unwrap(), (false, None));
+    assert!(ask(vec![&first, &unknown]).await.is_err());
+}
+
 // ── Outputs read from their transactions
 
 use crate::api::endpoint::EndpointApi as Api;

@@ -465,6 +465,24 @@ impl WalletService {
                     self.preview_asset_hub_asset_send(chain, &address, &token.contract)
                         .await?
                 }
+                // The token's output carries the minimum ADA its size
+                // needs, which leaves the sender with it.
+                Chain::Cardano => {
+                    let transfer = crate::send::cardano::CardanoTransfer::Asset {
+                        asset: crate::registry::cardano_asset::CardanoAssetId::parse(
+                            &token.contract,
+                        )?,
+                        quantity: u64::try_from(crate::amount::input::parse_raw_amount(
+                            &amount,
+                            u32::from(real_decimals),
+                        )?)
+                        .map_err(|_| {
+                            SpectraBridgeError::invalid("Amount exceeds protocol range")
+                        })?,
+                    };
+                    self.quote_cardano_send(chain, &address, &destination, &transfer, memo.as_ref())
+                        .await?
+                }
                 _ => {
                     self.fetch_shared_send_preview(chain, address.clone())
                         .await?
@@ -493,27 +511,6 @@ impl WalletService {
             preview.spendable_balance = balance.balance_display.clone();
             preview.max_sendable = max_sendable;
             match chain.mainnet_counterpart() {
-                Chain::Cardano => {
-                    // The token's output carries the minimum ADA its size
-                    // needs, which leaves the sender with it.
-                    let params = KoiosClient::new(
-                        self.endpoints_for(chain, &[EndpointCapability::Fee])
-                            .await?,
-                    )
-                    .fetch_protocol_params()
-                    .await?;
-                    let carried =
-                        crate::send::cardano::token_send_ada(&address, &token.contract, &params)?;
-                    let carried = crate::amount::decimal::from_units(u128::from(carried), 6);
-                    preview.estimated_network_fee =
-                        crate::amount::decimal::add(&preview.estimated_network_fee, &carried)
-                            .ok_or_else(|| {
-                                SpectraBridgeError::failure("Invalid Cardano fee estimate")
-                            })?;
-                    preview.fee_basis = Some(crate::error::LocalizableMessage::sentence(
-                        "Network fee and the minimum ADA sent with the token",
-                    ));
-                }
                 Chain::Ton => {
                     preview.estimated_network_fee =
                         crate::amount::decimal::add(&preview.estimated_network_fee, "0.1")
@@ -575,6 +572,16 @@ impl WalletService {
                 )
                 .await?
             }
+            Chain::Cardano => {
+                let transfer = crate::send::cardano::CardanoTransfer::Ada(
+                    u64::try_from(crate::amount::input::parse_raw_amount(&amount, decimals)?)
+                        .map_err(|_| {
+                            SpectraBridgeError::invalid("Amount exceeds protocol range")
+                        })?,
+                );
+                self.quote_cardano_send(chain, &address, &destination, &transfer, memo.as_ref())
+                    .await?
+            }
             Chain::Tezos => {
                 self.preview_tezos_send(chain, &address, Some(&destination))
                     .await?
@@ -632,6 +639,26 @@ impl WalletService {
             _ => self.fetch_shared_send_preview(chain, address).await?,
         };
         wrap(preview).map(Some)
+    }
+}
+
+impl WalletService {
+    /// The quote for `transfer`: with a recipient named, of the very
+    /// transaction the build makes. A memo the build refuses is priced as
+    /// the longest.
+    async fn quote_cardano_send(
+        &self,
+        chain: Chain,
+        address: &str,
+        destination: &str,
+        transfer: &crate::send::cardano::CardanoTransfer,
+        memo: Option<&crate::send::payment_memo::PaymentMemo>,
+    ) -> Result<SendPreview, SpectraBridgeError> {
+        let memo = crate::send::payment_memo::PaymentMemo::text(memo, chain).ok();
+        priced_for(destination, |named| {
+            self.preview_cardano_send(chain, address, named, Some(transfer), memo)
+        })
+        .await
     }
 }
 
@@ -821,7 +848,10 @@ pub struct OwnedReplacementDraft {
 
 #[uniffi::export(async_runtime = "tokio")]
 impl WalletService {
-    /// Reconstruct a replacement from the stored pending transaction, never UI metadata.
+    /// A replacement of a pending send, from its signed bytes, never UI
+    /// metadata. A speed-up pays the recipient and value those bytes pay,
+    /// and is refused where they do anything but pay the network's coin; a
+    /// cancel, a transfer of nothing to the wallet itself, never is.
     pub async fn replacement_draft(
         &self,
         transaction_id: String,
@@ -868,18 +898,21 @@ impl WalletService {
             let sender = wallet.address_on(chain).ok_or_else(|| {
                 SpectraBridgeError::failure("wallet has no address on transaction network")
             })?;
-            let destination = if cancel {
-                sender.into()
-            } else {
-                pending.to_address.clone()
-            };
-            // Stored amount precision is retained; eight-decimal formatting lost value.
-            let amount = if cancel {
-                "0".into()
-            } else {
-                pending.amount.to_string()
-            };
             let replaced = this.replaced_evm_transaction(&pending, sender).await?;
+            let (destination, amount) = if cancel {
+                (sender.to_string(), "0".to_string())
+            } else {
+                let (to, value) = replaced.plain_transfer().ok_or_else(|| {
+                    SpectraBridgeError::refused(
+                        "Transaction %@ does more than pay its recipient, so it cannot be sped up; cancel it instead.",
+                        [&pending.transaction_hash],
+                    )
+                })?;
+                (
+                    crate::derivation::evm::eip55_checksum(&to),
+                    crate::amount::decimal::from_units(value, u32::from(chain.native_decimals())),
+                )
+            };
             let nonce = i64::try_from(replaced.nonce)
                 .map_err(|_| SpectraBridgeError::failure("nonce exceeds supported range"))?;
             let preview = this
@@ -924,7 +957,10 @@ impl WalletService {
     /// The bytes must hash to its hash, be signed for its network, and
     /// recover to `sender`, the address that signs the replacement; what a
     /// node says of a transaction is otherwise not trusted, since a nonce it
-    /// misnames turns a speed-up into a second send.
+    /// misnames turns a speed-up into a second send. The proven nonce of a
+    /// send signed elsewhere is kept in its record: once it is replaced no
+    /// node need answer for it, and its settlement
+    /// ([`Self::settle_evm_sends`]) goes by its nonce.
     async fn replaced_evm_transaction(
         &self,
         pending: &crate::service::history_derived::ReplaceableSend,
@@ -970,7 +1006,52 @@ impl WalletService {
                 [hash],
             ));
         }
+        if pending
+            .recorded_nonce
+            .and_then(|nonce| u64::try_from(nonce).ok())
+            != Some(signed.nonce)
+        {
+            self.record_proven_nonce(pending, sender, signed.nonce)
+                .await?;
+        }
         Ok(signed)
+    }
+
+    /// Write the nonce its signed bytes prove, and the sender they recover
+    /// to, to each of the wallet's records of `pending`'s transaction.
+    async fn record_proven_nonce(
+        &self,
+        pending: &crate::service::history_derived::ReplaceableSend,
+        sender: &str,
+        nonce: u64,
+    ) -> Result<(), SpectraBridgeError> {
+        let nonce = i64::try_from(nonce)
+            .map_err(|_| SpectraBridgeError::failure("nonce exceeds supported range"))?;
+        let database = self.bound_database().await?;
+        let (wallet, hash) = (pending.wallet_id.clone(), pending.transaction_hash.clone());
+        let (chain, sender) = (pending.chain_id, sender.to_string());
+        tokio::task::spawn_blocking(move || {
+            crate::wallet_db::history_update_chain(&database, chain, |rows| {
+                let writes = rows
+                    .into_iter()
+                    .filter(|row| {
+                        row.wallet_id.as_deref() == Some(&wallet)
+                            && row.kind.is_submitted()
+                            && row
+                                .transaction_hash
+                                .as_deref()
+                                .is_some_and(|row| row.trim().eq_ignore_ascii_case(&hash))
+                    })
+                    .map(|mut row| {
+                        row.nonce = Some(nonce);
+                        row.source_address = Some(sender.clone());
+                        row
+                    })
+                    .collect();
+                Ok::<_, SpectraBridgeError>((writes, ()))
+            })
+        })
+        .await?
     }
 
     /// The signed bytes stored with `pending` when this wallet signed it.
@@ -1006,22 +1087,29 @@ impl WalletService {
         {
             return Ok(None);
         }
-        let mismatch = || {
-            SpectraBridgeError::failure("The stored transaction is not the one its record names")
-        };
-        let raw = stored
-            .submission
-            .as_ref()
-            .ok_or_else(mismatch)?
-            .payload
-            .raw_hex()?;
-        let raw = hex::decode(raw.strip_prefix("0x").unwrap_or(raw))?;
-        let digest = format!("0x{}", hex::encode(crate::derivation::evm::keccak256(&raw)));
-        if !digest.eq_ignore_ascii_case(hash) {
-            return Err(mismatch());
-        }
-        Ok(Some(raw))
+        signed_evm_bytes(&stored, hash).map(Some)
     }
+}
+
+/// `stored`'s signed bytes, which must hash to `hash`.
+pub(super) fn signed_evm_bytes(
+    stored: &crate::send::stages::StoredSend,
+    hash: &str,
+) -> Result<Vec<u8>, SpectraBridgeError> {
+    let mismatch =
+        || SpectraBridgeError::failure("The stored transaction is not the one its record names");
+    let raw = stored
+        .submission
+        .as_ref()
+        .ok_or_else(mismatch)?
+        .payload
+        .raw_hex()?;
+    let raw = hex::decode(raw.strip_prefix("0x").unwrap_or(raw))?;
+    let digest = format!("0x{}", hex::encode(crate::derivation::evm::keccak256(&raw)));
+    if !digest.eq_ignore_ascii_case(hash) {
+        return Err(mismatch());
+    }
+    Ok(raw)
 }
 
 /// A replacement's fees: each the pending transaction's raised as

@@ -13,8 +13,9 @@
 //! submission, and a session built under another one is refused. Where
 //! approvals are transactions, what came of those in flight is read from
 //! the network when a session is listed, read or signed. A session that
-//! cannot be read or reviewed is left out of the list, not the cause of
-//! its failing.
+//! cannot be read or reviewed is listed with why (`problem`) and nothing
+//! else of its content, and is only discarded: every other action on it is
+//! refused.
 //!
 //! Each scheme's own rules sit in its child module; this module owns the
 //! records, the storage and the dispatch.
@@ -163,7 +164,8 @@ pub struct MultisigOutput {
     pub memo: Option<String>,
 }
 
-/// A session as a signer reviews it.
+/// A session as a signer reviews it; or, with a `problem`, one that cannot
+/// be reviewed, whose every reviewed field is empty.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, uniffi::Record)]
 #[serde(rename_all = "camelCase")]
 pub struct MultisigSession {
@@ -171,6 +173,21 @@ pub struct MultisigSession {
     pub wallet_id: String,
     pub chain: Chain,
     pub scheme: MultisigScheme,
+    /// When it was built or read here, in unix seconds; `None` only where
+    /// its stored form no longer says.
+    pub created_at: Option<u64>,
+    /// Why the session cannot be reviewed. It then says nothing of what it
+    /// spends, takes no signature, and can only be discarded. `None` for
+    /// every session that can be reviewed.
+    pub problem: Option<crate::error::LocalizableMessage>,
+    /// What came of an approval sent from this device, or what the session
+    /// waits for, where approvals are transactions: kept until the next
+    /// approval goes out. `None` where there is nothing to say.
+    pub notice: Option<crate::error::LocalizableMessage>,
+    /// Whether a signer can sign it now. `false` once it is submitted, while
+    /// the approval that executes it is out, once its operation ended, and
+    /// where it has a `problem`.
+    pub takes_signatures: bool,
     /// The transaction's id on its network: fixed before anyone signs,
     /// except on the XRP Ledger, where it covers the signatures gathered.
     pub transaction_id: String,
@@ -319,6 +336,74 @@ impl StoredSession {
     }
 }
 
+/// What a stored session no longer read still names of itself.
+#[derive(Debug)]
+struct UnreadableSession {
+    id: Option<String>,
+    wallet_id: Option<String>,
+    created_at: Option<u64>,
+    submitted_txid: Option<String>,
+}
+
+/// Why a stored session whose shape is no longer read takes no action.
+fn unreadable() -> crate::error::LocalizableMessage {
+    crate::error::LocalizableMessage::sentence(
+        "This transaction was stored in a form this version cannot read; it can only be discarded.",
+    )
+}
+
+fn read_stored(payload: &str) -> Result<StoredSession, UnreadableSession> {
+    serde_json::from_str(payload).map_err(|error| {
+        let stored: serde_json::Value = serde_json::from_str(payload).unwrap_or_default();
+        let text = |field: &str| stored[field].as_str().map(str::to_string);
+        let named = UnreadableSession {
+            id: text("id"),
+            wallet_id: text("wallet_id"),
+            created_at: stored["created_at"].as_f64().map(|at| at as u64),
+            submitted_txid: text("submitted_txid"),
+        };
+        tracing::warn!(session = ?named.id, %error, "multisig session unreadable");
+        named
+    })
+}
+
+/// A session of `wallet` that cannot be reviewed: what is known without a
+/// review, and why.
+fn unreviewed(
+    wallet: &WalletState,
+    scheme: MultisigScheme,
+    id: String,
+    created_at: Option<u64>,
+    submitted_txid: Option<String>,
+    problem: crate::error::LocalizableMessage,
+) -> MultisigSession {
+    MultisigSession {
+        id,
+        wallet_id: wallet.id.clone(),
+        chain: wallet.chain_id,
+        scheme,
+        created_at,
+        problem: Some(problem),
+        notice: None,
+        takes_signatures: false,
+        transaction_id: String::new(),
+        review_digest: String::new(),
+        threshold: 0,
+        signers: Vec::new(),
+        signed_weight: 0,
+        inputs: Vec::new(),
+        outputs: Vec::new(),
+        fee: String::new(),
+        deposit: None,
+        sequence: None,
+        expires_at: None,
+        expires_at_height: None,
+        complete: false,
+        data: String::new(),
+        submitted_txid,
+    }
+}
+
 /// What a scheme's review of a session says, before the session's identity
 /// is put around it.
 pub(crate) struct SessionReview {
@@ -358,15 +443,22 @@ impl WalletService {
         Ok((wallet, scheme))
     }
 
-    async fn multisig_load(&self, id: &str) -> Result<StoredSession, SpectraBridgeError> {
+    async fn multisig_payload(&self, id: &str) -> Result<String, SpectraBridgeError> {
         let db = self.bound_database().await?;
         let id = id.to_string();
-        let payload =
-            tokio::task::spawn_blocking(move || crate::wallet_db::multisig_session_load(&db, &id))
-                .await
-                .map_err(SpectraBridgeError::failure)??
-                .ok_or_else(|| SpectraBridgeError::invalid("No such multisig session"))?;
-        Ok(serde_json::from_str(&payload)?)
+        tokio::task::spawn_blocking(move || crate::wallet_db::multisig_session_load(&db, &id))
+            .await
+            .map_err(SpectraBridgeError::failure)??
+            .ok_or_else(|| SpectraBridgeError::invalid("No such multisig session"))
+    }
+
+    /// The session, for an action on it: refused where it cannot be read.
+    async fn multisig_load(&self, id: &str) -> Result<StoredSession, SpectraBridgeError> {
+        read_stored(&self.multisig_payload(id).await?).map_err(|_| {
+            SpectraBridgeError::InvalidInput {
+                reason: unreadable(),
+            }
+        })
     }
 
     async fn multisig_save(&self, stored: &StoredSession) -> Result<(), SpectraBridgeError> {
@@ -381,14 +473,12 @@ impl WalletService {
         Ok(())
     }
 
-    /// The wallet's sessions that can be read. One that cannot, written in
-    /// a shape no longer read, can never be signed, submitted or finalized,
-    /// so what it would spend is free; it is left out, and can still be
-    /// discarded by its id.
+    /// The wallet's sessions, oldest first, each as read, or as what one
+    /// that cannot be read names of itself.
     async fn multisig_stored_for_wallet(
         &self,
         wallet_id: &str,
-    ) -> Result<Vec<StoredSession>, SpectraBridgeError> {
+    ) -> Result<Vec<Result<StoredSession, UnreadableSession>>, SpectraBridgeError> {
         let db = self.bound_database().await?;
         let wallet_id = wallet_id.to_string();
         Ok(tokio::task::spawn_blocking(move || {
@@ -397,23 +487,14 @@ impl WalletService {
         .await
         .map_err(SpectraBridgeError::failure)??
         .iter()
-        .filter_map(|payload| match serde_json::from_str(payload) {
-            Ok(stored) => Some(stored),
-            Err(error) => {
-                let id = serde_json::from_str::<serde_json::Value>(payload)
-                    .ok()
-                    .and_then(|value| value["id"].as_str().map(str::to_string));
-                tracing::warn!(session = ?id, %error, "multisig session unreadable; left out");
-                None
-            }
-        })
+        .map(|payload| read_stored(payload))
         .collect())
     }
 
     /// Read from the network what came of a session's approvals in flight,
     /// where its scheme submits approvals as transactions; what changed is
-    /// saved. Why an approval that was to execute the transfer sent nothing
-    /// is returned.
+    /// saved. Why an approval sent nothing, or did not count, is returned
+    /// when this read is the one that found it.
     async fn multisig_refresh(
         &self,
         wallet: &WalletState,
@@ -433,7 +514,55 @@ impl WalletService {
         }
     }
 
-    /// The open sessions of `wallet_id`: not yet submitted.
+    /// `stored`, refreshed, as a signer reviews it, or with why it cannot be
+    /// reviewed.
+    async fn multisig_shown(
+        &self,
+        wallet: &WalletState,
+        scheme: MultisigScheme,
+        stored: Result<StoredSession, UnreadableSession>,
+    ) -> Option<MultisigSession> {
+        let mut stored = match stored {
+            Ok(stored) => stored,
+            Err(named) => {
+                return Some(unreviewed(
+                    wallet,
+                    scheme,
+                    named.id?,
+                    named.created_at,
+                    named.submitted_txid,
+                    unreadable(),
+                ));
+            }
+        };
+        self.multisig_refreshed(wallet, &mut stored).await;
+        Some(match self.multisig_view(wallet, &stored).await {
+            Ok(view) => view,
+            Err(error) => {
+                tracing::warn!(session = %stored.id, %error, "multisig session cannot be reviewed");
+                let problem = match error {
+                    SpectraBridgeError::InvalidInput { reason }
+                    | SpectraBridgeError::Failure { reason } => reason,
+                    // A parser's own words are for the log.
+                    _ => crate::error::LocalizableMessage::sentence(
+                        "This transaction cannot be reviewed; it can only be discarded.",
+                    ),
+                };
+                unreviewed(
+                    wallet,
+                    scheme,
+                    stored.id,
+                    Some(stored.created_at as u64),
+                    stored.submitted_txid,
+                    problem,
+                )
+            }
+        })
+    }
+
+    /// The open sessions of `wallet_id`: not yet submitted. One that cannot
+    /// be read can never be signed, submitted or finalized, so what it would
+    /// spend is free, and it is not among them.
     async fn multisig_open_sessions(
         &self,
         wallet_id: &str,
@@ -442,6 +571,7 @@ impl WalletService {
             .multisig_stored_for_wallet(wallet_id)
             .await?
             .into_iter()
+            .flatten()
             .filter(|stored| stored.submitted_txid.is_none())
             .collect())
     }
@@ -500,11 +630,23 @@ impl WalletService {
         };
         let mut signers = review.signers;
         self.name_signer_wallets(wallet, scheme, &mut signers).await;
+        let open = stored.submitted_txid.is_none();
+        let (notice, takes_signatures) = match &stored.body {
+            SessionBody::Substrate(session) if open => (
+                self::substrate::notice(session),
+                self::substrate::takes_approvals(session),
+            ),
+            _ => (None, open),
+        };
         Ok(MultisigSession {
             id: stored.id.clone(),
             wallet_id: stored.wallet_id.clone(),
             chain: stored.chain,
             scheme,
+            created_at: Some(stored.created_at as u64),
+            problem: None,
+            notice,
+            takes_signatures,
             transaction_id: review.transaction_id,
             review_digest: review.digest,
             threshold: review.threshold,
@@ -839,27 +981,18 @@ impl WalletService {
     }
 
     /// The account's sessions, oldest first, each refreshed from the
-    /// network where approvals in flight wait on it. A session that cannot
-    /// be read or reviewed is left out rather than failing the rest; it can
-    /// still be discarded by its id.
+    /// network where approvals in flight wait on it. One that cannot be read
+    /// or reviewed is listed with its `problem`.
     pub async fn multisig_sessions(
         &self,
         wallet_id: String,
     ) -> Result<Vec<MultisigSession>, SpectraBridgeError> {
         let this = self.clone();
         crate::service::worker::run(async move {
-            let (wallet, _) = this.multisig_wallet(&wallet_id).await?;
+            let (wallet, scheme) = this.multisig_wallet(&wallet_id).await?;
             let mut sessions = Vec::new();
-            for mut stored in this.multisig_stored_for_wallet(&wallet_id).await? {
-                this.multisig_refreshed(&wallet, &mut stored).await;
-                match this.multisig_view(&wallet, &stored).await {
-                    Ok(view) => sessions.push(view),
-                    Err(error) => tracing::warn!(
-                        session = %stored.id,
-                        %error,
-                        "multisig session cannot be reviewed; left out"
-                    ),
-                }
+            for stored in this.multisig_stored_for_wallet(&wallet_id).await? {
+                sessions.extend(this.multisig_shown(&wallet, scheme, stored).await);
             }
             Ok(sessions)
         })
@@ -886,6 +1019,8 @@ impl WalletService {
                 ));
             }
             let (wallet, _) = this.multisig_wallet(&stored.wallet_id).await?;
+            // One that cannot be reviewed is refused, whatever its scheme.
+            this.multisig_view(&wallet, &stored).await?;
             let txid = match &stored.body {
                 SessionBody::Psbt { .. } | SessionBody::P2sh(_) => {
                     refuse_executor(&executor_wallet_id, &password)?;
@@ -958,10 +1093,20 @@ impl WalletService {
     ) -> Result<MultisigSession, SpectraBridgeError> {
         let this = self.clone();
         crate::service::worker::run(async move {
-            let mut stored = this.multisig_load(&session_id).await?;
-            let (wallet, _) = this.multisig_wallet(&stored.wallet_id).await?;
-            this.multisig_refreshed(&wallet, &mut stored).await;
-            this.multisig_view(&wallet, &stored).await
+            let stored = read_stored(&this.multisig_payload(&session_id).await?);
+            let wallet_id = match &stored {
+                Ok(stored) => Some(stored.wallet_id.clone()),
+                Err(named) => named.wallet_id.clone(),
+            };
+            let refused = || SpectraBridgeError::InvalidInput {
+                reason: unreadable(),
+            };
+            let (wallet, scheme) = this
+                .multisig_wallet(&wallet_id.ok_or_else(refused)?)
+                .await?;
+            this.multisig_shown(&wallet, scheme, stored)
+                .await
+                .ok_or_else(refused)
         })
         .await
     }
@@ -976,6 +1121,8 @@ impl WalletService {
         crate::service::worker::run(async move {
             let stored = this.multisig_load(&session_id).await?;
             let (wallet, _) = this.multisig_wallet(&stored.wallet_id).await?;
+            // One that cannot be reviewed is refused, whatever its scheme.
+            let reviewed = this.multisig_view(&wallet, &stored).await?;
             match &stored.body {
                 SessionBody::Psbt { psbt } => self::psbt::finalize(&wallet, psbt),
                 SessionBody::P2sh(spend) => self::psbt::finalize_p2sh(&wallet, spend),
@@ -993,7 +1140,6 @@ impl WalletService {
                 | SessionBody::Xrp(_)
                 | SessionBody::Stellar(_)
                 | SessionBody::Cardano(_) => {
-                    let reviewed = this.multisig_view(&wallet, &stored).await?;
                     if !reviewed.complete {
                         return Err(SpectraBridgeError::invalid(
                             "The signers' weights do not yet meet the threshold.",

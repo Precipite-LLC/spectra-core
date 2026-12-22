@@ -24,6 +24,31 @@ pub(super) fn protocol_u64(amount: u128) -> Result<u64, SpectraBridgeError> {
     u64::try_from(amount).map_err(|_| SpectraBridgeError::failure("Amount exceeds protocol range"))
 }
 
+/// Refuse a transaction that pays `priced`, in the network's smallest unit,
+/// where that is above the fee `request` was reviewed at. A request without
+/// one was not quoted: its review states the fee priced here.
+///
+/// Only for a network whose quote bounds what its build prices from the same
+/// state of the network: elsewhere the build would be refused for no change.
+pub(super) fn require_reviewed_fee(
+    chain: Chain,
+    request: &crate::send::SendExecutionRequest,
+    priced: u128,
+) -> Result<(), SpectraBridgeError> {
+    let Some(reviewed) = &request.fee_amount else {
+        return Ok(());
+    };
+    let within = crate::amount::decimal::to_units(reviewed, u32::from(chain.native_decimals()))
+        .is_some_and(|reviewed| priced <= reviewed);
+    if within {
+        Ok(())
+    } else {
+        Err(SpectraBridgeError::failure(
+            "Network fee changed; build and review again",
+        ))
+    }
+}
+
 impl WalletService {
     /// Verify the persisted transaction against current chain state without
     /// substituting new fields. Used before signing and before its first send.

@@ -367,6 +367,23 @@ async fn a_trx_send_is_built_only_while_the_balance_pays_its_amount_and_burn() {
     );
 }
 
+/// A transfer that burns more than its quote stated is not built.
+#[tokio::test]
+async fn a_tron_send_that_burns_more_than_was_quoted_is_refused() {
+    let (wallet, _server, ledger) = wallet().await;
+    ledger.lock().unwrap().recipient_on_network = false;
+    let quoted = |fee: &str| {
+        let mut request = wallet.request(&receiver(), "1");
+        request.fee_amount = Some(fee.into());
+        request
+    };
+    let error = refusal(wallet.build(quoted("1.099999")).await);
+    assert_eq!(error, "Network fee changed; build and review again");
+    assert!(wallet.built_nothing().await);
+    let built = wallet.build(quoted("1.1")).await.unwrap();
+    assert_eq!(fee(&wallet, &built).await, "1.1");
+}
+
 /// What a TRX transfer burns is read again at signing: refused once it is
 /// more than the review stated, or once the balance no longer pays it with
 /// the amount; and the balance again at the first broadcast.

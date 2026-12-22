@@ -167,10 +167,37 @@ impl UtxoHistoryEntry {
     }
 }
 
-/// Satoshis (or the coin's smallest unit) per virtual byte.
-#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
+/// A fee rate in satoshis (or the coin's smallest unit) per 1,000 virtual
+/// bytes, the whole number a node keeps one in (Bitcoin Core's `CFeeRate`):
+/// a rate under one a virtual byte is kept as it is.
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub struct FeeRate {
-    pub sats_per_vbyte: f64,
+    sats_per_kvb: u64,
+}
+
+impl FeeRate {
+    /// `None` for a rate of zero, which is no estimate.
+    pub(crate) fn per_kvb(sats: u64) -> Option<Self> {
+        (sats > 0).then_some(Self { sats_per_kvb: sats })
+    }
+
+    /// A rate an indexer states per virtual byte as a JSON number. electrs
+    /// multiplies its node's coins per 1,000 bytes by 100,000 in floating
+    /// point, so 51 is served as 51.00000000000001: the nearest whole number
+    /// per 1,000 bytes is the node's own.
+    pub(crate) fn from_vbyte_number(rate: f64) -> Option<Self> {
+        let per_kvb = (rate * 1000.0).round();
+        (per_kvb.is_finite() && per_kvb >= 1.0 && per_kvb < u64::MAX as f64)
+            .then_some(per_kvb as u64)
+            .and_then(Self::per_kvb)
+    }
+
+    /// Whole satoshis per virtual byte, rounded up: the unit a send is
+    /// priced and reviewed in. Down would pay less than the estimate, and
+    /// nothing at all below one.
+    pub(crate) fn whole_sats_per_vbyte(self) -> u64 {
+        self.sats_per_kvb.div_ceil(1000)
+    }
 }
 
 /// An unspent output read from its transaction, whose bytes hash to the
@@ -479,18 +506,62 @@ impl UtxoClient {
     }
 
     pub async fn fetch_tx_status(&self, txid: &str) -> Result<UtxoTxStatus, ApiError> {
-        self.race(|adapter| async move {
-            match adapter {
-                Adapter::Esplora(c) => c.fetch_tx_status(txid).await,
-                Adapter::Blockbook(c) => c.fetch_tx_status(txid).await,
-                Adapter::Blockcypher(c) => c.fetch_tx_status(txid).await,
-                Adapter::Whatsonchain(c) => c.fetch_tx_status(txid).await,
-                Adapter::BchRest(c) => c.fetch_tx_status(txid).await,
-                Adapter::Chronik(c) => c.fetch_tx_status(txid).await,
-                Adapter::Unisat(c) => c.fetch_tx_status(txid).await,
+        self.race(|adapter| async move { adapter.fetch_tx_status(txid).await })
+            .await
+    }
+
+    /// [`Self::fetch_tx_status`] where being wrong costs more than waiting:
+    /// confirmed only once two endpoints say so, in the same block where
+    /// both name one, unless there is one endpoint alone, whose answer
+    /// stands. Every endpoint is asked at once, as for the first answer.
+    /// Confirmed by one while another reads it unconfirmed is unconfirmed;
+    /// while no other answers, the read fails with what the last one said.
+    pub(crate) async fn fetch_agreed_tx_status(
+        &self,
+        txid: &str,
+    ) -> Result<UtxoTxStatus, ApiError> {
+        use futures::StreamExt;
+        let mut asked: futures::stream::FuturesUnordered<_> = self
+            .endpoints
+            .iter()
+            .map(|endpoint| {
+                let adapter = self.adapter(endpoint);
+                async move { adapter?.fetch_tx_status(txid).await }
+            })
+            .collect();
+        let mut confirmed: Vec<UtxoTxStatus> = Vec::new();
+        let mut unconfirmed = None;
+        let mut failed = ApiError::NoEndpoint;
+        while let Some(answer) = asked.next().await {
+            match answer {
+                Ok(status) if status.confirmed => {
+                    let agreed = self.endpoints.len() == 1
+                        || confirmed.iter().any(|other| {
+                            other.block_height.is_none()
+                                || status.block_height.is_none()
+                                || other.block_height == status.block_height
+                        });
+                    if agreed {
+                        return Ok(status);
+                    }
+                    confirmed.push(status);
+                }
+                Ok(status) => unconfirmed = Some(status),
+                Err(error) => failed = error,
             }
-        })
-        .await
+        }
+        match (unconfirmed, confirmed.pop()) {
+            (Some(status), _) => Ok(status),
+            // Two or more name different blocks, none unconfirmed.
+            (None, Some(status)) if !confirmed.is_empty() => Ok(UtxoTxStatus {
+                confirmed: false,
+                block_height: None,
+                block_time: None,
+                confirmations: None,
+                ..status
+            }),
+            (None, _) => Err(failed),
+        }
     }
 
     /// The transaction `txid`, read from bytes that must hash to it.
@@ -564,6 +635,18 @@ impl Adapter {
         }
     }
 
+    async fn fetch_tx_status(&self, txid: &str) -> Result<UtxoTxStatus, ApiError> {
+        match self {
+            Adapter::Esplora(c) => c.fetch_tx_status(txid).await,
+            Adapter::Blockbook(c) => c.fetch_tx_status(txid).await,
+            Adapter::Blockcypher(c) => c.fetch_tx_status(txid).await,
+            Adapter::Whatsonchain(c) => c.fetch_tx_status(txid).await,
+            Adapter::BchRest(c) => c.fetch_tx_status(txid).await,
+            Adapter::Chronik(c) => c.fetch_tx_status(txid).await,
+            Adapter::Unisat(c) => c.fetch_tx_status(txid).await,
+        }
+    }
+
     async fn fetch_tip_height(&self) -> Result<u64, ApiError> {
         match self {
             Adapter::Esplora(c) => c.fetch_tip_height().await,
@@ -576,18 +659,19 @@ impl Adapter {
         }
     }
 
-    /// A transaction's bytes, as the indexer serves them. WhatsOnChain, BCH
-    /// REST and Chronik index only fork-id networks, whose signatures commit
-    /// every amount they spend, and are not asked.
+    /// A transaction's bytes, as the indexer serves them. WhatsOnChain
+    /// and Chronik index only networks whose signatures commit every amount
+    /// they spend and whose scripts carry no CashToken, and are not asked.
     async fn fetch_raw_transaction(&self, txid: Txid) -> Result<Vec<u8>, ApiError> {
         match self {
             Adapter::Esplora(c) => c.fetch_raw_transaction(txid).await,
             Adapter::Blockbook(c) => c.fetch_raw_transaction(txid).await,
             Adapter::Blockcypher(c) => c.fetch_raw_transaction(txid).await,
             Adapter::Unisat(c) => c.fetch_raw_transaction(txid).await,
-            Adapter::Whatsonchain(_) | Adapter::BchRest(_) | Adapter::Chronik(_) => Err(
-                ApiError::invalid("This indexer does not serve raw transactions"),
-            ),
+            Adapter::BchRest(c) => c.fetch_raw_transaction(txid).await,
+            Adapter::Whatsonchain(_) | Adapter::Chronik(_) => Err(ApiError::invalid(
+                "This indexer does not serve raw transactions",
+            )),
         }
     }
 

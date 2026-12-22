@@ -233,6 +233,16 @@ impl WalletService {
                             .fetch_utxo_tx_status(chain, hash)
                             .await
                             .and_then(|status| utxo_resolution(record, status));
+                        // Not found, or not read: a Zcash send whose expiry
+                        // height has passed may be proved never to land.
+                        if resolved.is_err()
+                            && let Ok(UnlandedSend::Expired) = this
+                                .unlanded_send(chain, EndpointApi::Blockbook, record)
+                                .await
+                        {
+                            unlanded.push(record.clone());
+                            continue;
+                        }
                         match resolved {
                             Ok(resolution) => {
                                 this.record_status_poll(
@@ -435,6 +445,7 @@ impl WalletService {
                 .await?;
             changes.extend(this.close_unlanded(chain, unlanded).await?);
             changes.extend(this.settle_replacements(chain, Some(&due)).await?);
+            changes.extend(this.settle_evm_sends(chain, Some(&due)).await?);
             Ok(changes)
         })
         .await
@@ -446,9 +457,11 @@ impl WalletService {
     /// XRP Ledger transaction's last ledger, a Stellar transaction's time
     /// bounds, a Substrate transaction's era, an Aptos transaction's
     /// expiration, a Cosmos transaction's timeout height, a Tezos batch's
-    /// branch, a NEAR transaction's reference block. Open for every other
-    /// send, and for a record whose artifact is gone or names another
-    /// transaction.
+    /// branch, a NEAR transaction's reference block, a TON message's
+    /// `valid_until`, a Solana transaction's recent blockhash, a Cardano
+    /// transaction's `ttl`, a transparent Zcash transaction's expiry height.
+    /// Open for every other send, and for a record whose artifact is gone or
+    /// names another transaction.
     async fn unlanded_send(
         &self,
         chain: Chain,
@@ -466,7 +479,11 @@ impl WalletService {
                 | EndpointApi::CosmosRest
                 | EndpointApi::Tzkt
                 | EndpointApi::NearJsonRpc
-        ) {
+                | EndpointApi::ToncenterV3
+                | EndpointApi::SolanaJsonRpc
+                | EndpointApi::Koios
+        ) && !(api == EndpointApi::Blockbook && chain.mainnet_counterpart() == Chain::Zcash)
+        {
             return Ok(UnlandedSend::Open);
         }
         let stored = self.load_send_artifact(record.id.clone()).await?;
@@ -512,6 +529,19 @@ impl WalletService {
             | crate::send::stages::PreparedPayload::NearFunctionCall(_)
             | crate::send::stages::PreparedPayload::NearDeleteKey(_) => {
                 self.near_unlanded(chain, &stored).await
+            }
+            crate::send::stages::PreparedPayload::Ton { .. } => {
+                self.ton_unlanded(chain, &stored, record).await
+            }
+            crate::send::stages::PreparedPayload::Solana(_)
+            | crate::send::stages::PreparedPayload::SolanaAccountClosure(_) => {
+                self.solana_unlanded(chain, &stored).await
+            }
+            crate::send::stages::PreparedPayload::Cardano(_) => {
+                self.cardano_unlanded(chain, &stored).await
+            }
+            crate::send::stages::PreparedPayload::AccountTransfer(_) => {
+                self.zcash_unlanded(chain, &stored).await
             }
             _ => Ok(UnlandedSend::Open),
         }

@@ -275,6 +275,10 @@ impl EvmClient {
 /// Scroll's public nodes did on 2026-11-26.
 pub(crate) const MAX_BATCH_CALLS: usize = 10;
 
+/// How far below its latest block a node without a `finalized` one is asked
+/// for a settled nonce: within the 128 recent states a geth node keeps.
+const SETTLED_DEPTH: u64 = 64;
+
 // EVM fetch paths: native balance, nonce, fee estimate, gas estimate, code,
 // receipts, tx nonce by hash, ENS resolution, ERC-20 balance + metadata,
 // Keyless explorer history + token transfers.
@@ -546,6 +550,77 @@ impl EvmClient {
                 .as_str()
                 .or_decode("eth_getTransactionCount: expected string")?,
         )
+    }
+
+    /// Whether a transaction other than `hashes` took `nonce` of `address`
+    /// for good: every endpoint that answers, on this network, counts the
+    /// nonce used in a block that no longer changes, and has no receipt for
+    /// any of them. One that does not agree makes it `false`; an error means
+    /// that none answered.
+    pub(crate) async fn nonce_used_by_another(
+        &self,
+        address: &str,
+        nonce: u64,
+        hashes: &[String],
+    ) -> Result<bool, ApiError> {
+        let answers = futures::future::join_all(self.endpoints.iter().map(|url| async move {
+            let node = Self {
+                endpoints: std::sync::Arc::new(vec![url.clone()]),
+                chain_id: self.chain_id,
+                client: std::sync::Arc::clone(&self.client),
+            };
+            node.verify_network().await?;
+            if node.fetch_settled_nonce(address).await? <= nonce {
+                return Ok(false);
+            }
+            for hash in hashes {
+                let receipt = node
+                    .call("eth_getTransactionReceipt", json!([hash]))
+                    .await?;
+                if !receipt.is_null() {
+                    return Ok(false);
+                }
+            }
+            Ok(true)
+        }))
+        .await;
+        let mut agreed = false;
+        let mut failure = ApiError::NoEndpoint;
+        for answer in answers {
+            match answer {
+                Ok(true) => agreed = true,
+                Ok(false) => return Ok(false),
+                Err(error) => failure = error,
+            }
+        }
+        if agreed { Ok(true) } else { Err(failure) }
+    }
+
+    /// The next nonce counting only transactions in the `finalized` block,
+    /// which the execution API defines as one that cannot be re-orged, or
+    /// where a node refuses that tag, in the block [`SETTLED_DEPTH`] below
+    /// its latest.
+    async fn fetch_settled_nonce(&self, address: &str) -> Result<u64, ApiError> {
+        let at = |block: String| async move {
+            let result = self
+                .call("eth_getTransactionCount", json!([address, block]))
+                .await?;
+            parse_hex_u64(
+                result
+                    .as_str()
+                    .or_decode("eth_getTransactionCount: expected string")?,
+            )
+        };
+        match at("finalized".into()).await {
+            Err(ApiError::Rejected(_) | ApiError::Status { .. } | ApiError::Decode(_)) => {
+                let block = self
+                    .fetch_block_number()
+                    .await?
+                    .saturating_sub(SETTLED_DEPTH);
+                at(format!("0x{block:x}")).await
+            }
+            answer => answer,
+        }
     }
 
     pub async fn fetch_nonce(&self, address: &str) -> Result<u64, ApiError> {

@@ -202,6 +202,13 @@ def unisat_available(address, held):
          'isSpent': False, 'inscriptions': []} for t, n, v in held]}}
 
 
+def unisat_indexed(parts, height=1):
+    """UniSat's answer to the path `parts` (after `/v1/indexer`) where it
+    states the last block whose assets it has indexed, or None."""
+    data = {('runes', 'status'): {'bestHeight': height}, ('brc20', 'bestheight'): {'height': height}}.get(tuple(parts))
+    return data and {'code': 0, 'msg': 'ok', 'data': data}
+
+
 def scale_compact(value):
     """SCALE's compact encoding of an unsigned integer."""
     if value < 64:

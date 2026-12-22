@@ -1,6 +1,6 @@
 //! Tron: building, revalidating, signing and expiring its staged
 //! transactions.
-use super::protocols::{StagedAmount, protocol_u64};
+use super::protocols::{StagedAmount, protocol_u64, require_reviewed_fee};
 use super::*;
 use crate::send::payload::SignedPayload;
 
@@ -197,6 +197,7 @@ impl WalletService {
                 } else {
                     self.require_tron_funds(chain, &prepared, sender).await?
                 };
+                require_reviewed_fee(chain, request, u128::from(fee))?;
                 request.fee_amount = Some(crate::amount::decimal::from_units(
                     u128::from(fee),
                     u32::from(chain.native_decimals()),

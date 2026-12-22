@@ -466,9 +466,12 @@ async fn a_transaction_paying_out_or_dropping_a_native_asset_is_refused() {
         }),
     );
     service.multisig_save(&stored).await.unwrap();
+    let shown = service.multisig_session(stored.id.clone()).await.unwrap();
+    let problem = shown.problem.unwrap().to_string();
+    assert!(problem.contains("pays out native assets"), "{problem}");
     for refusal in [
         service
-            .multisig_session(stored.id.clone())
+            .finalize_multisig(stored.id.clone())
             .await
             .unwrap_err(),
         service

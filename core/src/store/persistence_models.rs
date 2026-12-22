@@ -24,13 +24,16 @@ pub enum TransactionFailure {
     RebroadcastOutcomeUnknown,
     /// What a node or provider said, verbatim.
     Reported { message: String },
-    /// The wallet replaced the transaction with another paying a higher fee,
-    /// so it will not confirm.
+    /// Another of the wallet's transactions, `transaction_hash`, took its
+    /// place: a replacement of it that a node accepted or that confirmed,
+    /// or the transaction it was to replace, which confirmed instead.
     Replaced { transaction_hash: String },
-    /// The transaction spent an output of one the wallet replaced, directly
-    /// or through another, so the replacement, `transaction_hash`, evicted
-    /// it too and it will not confirm.
+    /// The transaction spent an output of one that `transaction_hash` took
+    /// the place of, directly or through another.
     AncestorReplaced { transaction_hash: String },
+    /// A transaction that is not the wallet's used the nonce this one was
+    /// signed with, so no block can include it.
+    NonceUsedElsewhere,
 }
 
 impl TransactionFailure {
@@ -49,11 +52,14 @@ impl TransactionFailure {
             }
             Self::Reported { message } => message.clone(),
             Self::Replaced { transaction_hash } => {
-                format!("Replaced by transaction {transaction_hash}, which pays a higher fee.")
+                format!("Transaction {transaction_hash} took this one's place.")
             }
             Self::AncestorReplaced { transaction_hash } => format!(
-                "Evicted by transaction {transaction_hash}, which replaced a transaction this one depends on."
+                "Transaction {transaction_hash} took the place of one this transaction depends on."
             ),
+            Self::NonceUsedElsewhere => {
+                "Another transaction from this address used the same nonce, so this one will not be included.".into()
+            }
         }
     }
 }

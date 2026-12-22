@@ -40,6 +40,9 @@ async fn koios(live: Arc<Mutex<Koios>>) -> wiremock::MockServer {
             "/tip" => json!([{"abs_slot": live.tip}]),
             // The account has used no address but the wallet's own.
             "/account_addresses" => json!([]),
+            // No address has been used, and no asset is described or
+            // programmable.
+            "/address_info" | "/address_txs" | "/asset_info" | "/asset_utxos" => json!([]),
             "/address_utxos" => crate::api::koios::listed(
                 url,
                 json!([
@@ -95,34 +98,81 @@ async fn a_cardano_transaction_lives_7200_slots_past_the_tip() {
     assert_eq!(prepared["Cardano"]["ttl"], 8_200);
 }
 
-/// The review states the fee the transaction body carries, whatever the
-/// quote it came with said.
+/// A quote prices the transaction the build makes of the recipient, amount
+/// and memo entered: its fee, and the minimum ADA a token's own output
+/// carries. The review then states the fee, and a transaction paying more
+/// than was quoted is refused.
 #[tokio::test]
-async fn a_cardano_review_states_the_fee_the_transaction_carries() {
-    use crate::send::stages::{FeeBound, NetworkFee, SendArtifactReview};
-    let (wallet, _server, _) = wallet(1_000).await;
-    let mut request = wallet.request(&recipient(), "1");
-    request.fee_amount = Some("0.000001".into());
-    let quoted = SendArtifactReview {
-        network_fee: Some(NetworkFee {
-            amount: "0.000001".into(),
-            bound: FeeBound::Estimate,
-            value: None,
-        }),
-        total: Some("1.000001".into()),
-        ..Default::default()
+async fn a_cardano_send_is_quoted_as_built_and_refused_above_its_quote() {
+    use crate::registry::PaymentMemoKind;
+    use crate::send::payment_memo::PaymentMemo;
+    let units = |text: &str| crate::amount::decimal::to_units(text, 6).unwrap();
+    // A slot of five bytes, as every current one is.
+    let (wallet, _server, _) = wallet(100_000_000).await;
+    let token = format!("{}.01", "a".repeat(56));
+    let token_key = wallet
+        .hold_token("Cardano Native Token", &token, 0, "1")
+        .await;
+    let mut state = wallet.service.stored_wallet(&wallet.id).await.unwrap();
+    let mut coin = Chain::Cardano.native_holding_template();
+    coin.amount = "3.17".into();
+    let coin_key = coin.deployment_id();
+    state.holdings.push(coin);
+    wallet.service.upsert_wallet(state).await.unwrap();
+    let memo = Some(PaymentMemo {
+        kind: PaymentMemoKind::MemoText,
+        value: "Invoice 1234".into(),
+    });
+    for (holding, amount, token) in [
+        (&coin_key, "1", None),
+        (&token_key, "1", Some(token.as_str())),
+    ] {
+        let input = crate::service::send_review::SendReviewInput {
+            wallet_id: wallet.id.clone(),
+            holding_key: holding.clone(),
+            amount: amount.into(),
+            destination: recipient(),
+            overrides: None,
+            memo: memo.clone(),
+            options: None,
+        };
+        let review = wallet
+            .service
+            .review_owned_send(input.clone())
+            .await
+            .unwrap();
+        let quoted = review.request.fee_amount.clone().unwrap();
+        let built = wallet.service.build_owned_send(input).await.unwrap();
+        let prepared = &wallet.service.prepared_json(&built).await["Cardano"];
+        let fee = u128::from(prepared["fee"].as_u64().unwrap());
+        let carried = match token {
+            Some(_) => u128::from(prepared["outputs"][0]["lovelace"].as_u64().unwrap()),
+            None => 0,
+        };
+        assert_eq!(units(&quoted), fee + carried);
+        assert_eq!(units(&built.review.network_fee.unwrap().amount), fee);
+        let mut request = review.request;
+        request.fee_amount = Some(crate::amount::decimal::from_units(fee + carried - 1, 6));
+        let error = refusal(wallet.build(request).await);
+        assert!(error.contains("Network fee changed"), "{error}");
+    }
+    // With no recipient the longest is priced, and the maximum is lower.
+    let quote = |to: String| {
+        wallet.service.preview_owned_send(
+            wallet.id.clone(),
+            coin_key.clone(),
+            "1".into(),
+            to,
+            None,
+            None,
+            None,
+        )
     };
-    let built = wallet
-        .service
-        .build_send_with_review(request, Some(quoted))
-        .await
-        .unwrap();
-    let prepared = wallet.service.prepared_json(&built).await;
-    let fee = prepared["Cardano"]["fee"].as_u64().unwrap();
-    assert!(fee > 150_000, "{fee}");
-    assert_eq!(
-        built.review.network_fee.map(|shown| shown.amount),
-        Some(crate::amount::decimal::from_units(u128::from(fee), 6))
+    let maximum = |quote: Option<crate::service::owned_send::OwnedSendPreview>| {
+        units(&quote.unwrap().preview.max_sendable)
+    };
+    assert!(
+        maximum(quote(recipient()).await.unwrap()) > maximum(quote(String::new()).await.unwrap())
     );
 }
 
@@ -313,4 +363,107 @@ async fn a_cardano_wallet_spends_from_its_accounts_other_addresses() {
     let mut expected = [key_hash(&own), key_hash(&change)];
     expected.sort();
     assert_eq!(hashes, expected);
+}
+
+/// A transaction no status read finds closes as failed for its expiry once
+/// the tip is Cardano's stability window past its `ttl` and a node holds an
+/// input of it unspent. Not before, not while its inputs are spent or
+/// unknown to the node, and not when the node, asked after, finds the
+/// transaction: then it takes its outcome.
+#[tokio::test]
+async fn a_transaction_closes_as_expired_only_on_the_whole_proof() {
+    use crate::store::persistence_models::TransactionFailure;
+    use crate::store::wallet_domain::TransactionStatus as Status;
+    for found in [false, true] {
+        let (wallet, server, live) = wallet(1_000).await;
+        let built = wallet
+            .build(wallet.request(&recipient(), "1"))
+            .await
+            .unwrap();
+        let signed = wallet.sign(&built).await.unwrap();
+        let hash = signed.transaction_hash.clone().unwrap();
+        // Whether each output asked for is spent (`None`: not known), and
+        // whether the node finds the transaction once a first read has not.
+        let spent = Arc::new(Mutex::new(Some(true)));
+        let asked = spent.clone();
+        Mock::given(path("/utxo_info"))
+            .respond_with(move |request: &wiremock::Request| {
+                let body: Value = serde_json::from_slice(&request.body).unwrap();
+                let rows: Vec<Value> = body["_utxo_refs"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .filter_map(|reference| {
+                        let (hash, index) = reference.as_str()?.split_once('#')?;
+                        let spent = (*asked.lock().unwrap())?;
+                        Some(json!({"address": "addr", "tx_hash": hash,
+                            "tx_index": index.parse::<u64>().ok()?, "value": "1170000",
+                            "is_spent": spent, "asset_list": []}))
+                    })
+                    .collect();
+                ResponseTemplate::new(200).set_body_json(rows)
+            })
+            .with_priority(1)
+            .mount(&server)
+            .await;
+        let reads = Arc::new(Mutex::new(0));
+        let (counted, landed) = (reads.clone(), hash.clone());
+        Mock::given(path("/tx_info"))
+            .respond_with(move |_: &wiremock::Request| {
+                let mut reads = counted.lock().unwrap();
+                *reads += 1;
+                ResponseTemplate::new(200).set_body_json(if found && *reads > 1 {
+                    json!([{"tx_hash": landed, "block_height": 77, "plutus_contracts": []}])
+                } else {
+                    json!([])
+                })
+            })
+            .with_priority(1)
+            .mount(&server)
+            .await;
+        wallet.broadcast(&signed).await.unwrap();
+        *reads.lock().unwrap() = 0;
+        let service = &wallet.service;
+        let poll = || async {
+            for tracker in service.status_trackers.write().await.values_mut() {
+                tracker.next_check_at_unix = 0.0;
+            }
+            service
+                .poll_pending_transactions(Chain::Cardano)
+                .await
+                .unwrap()
+        };
+        let record = || async {
+            service
+                .transaction(built.id.clone())
+                .await
+                .unwrap()
+                .unwrap()
+        };
+        // Built at slot 1,000, so its `ttl` is 8,200.
+        let settled = 8_200 + 129_600;
+        if !found {
+            for (tip, state) in [
+                (settled - 1, Some(false)),
+                (settled, Some(true)),
+                (settled, None),
+            ] {
+                live.lock().unwrap().tip = tip;
+                *spent.lock().unwrap() = state;
+                assert!(poll().await.is_empty(), "{tip} {state:?}");
+                assert_eq!(record().await.status, Status::Pending);
+            }
+        }
+        live.lock().unwrap().tip = settled;
+        *spent.lock().unwrap() = Some(found);
+        assert_eq!(poll().await.len(), 1);
+        let closed = record().await;
+        if found {
+            assert_eq!(closed.status, Status::Confirmed);
+            assert_eq!(closed.receipt_block_number, Some(77));
+        } else {
+            assert_eq!(closed.status, Status::Failed);
+            assert_eq!(closed.failure_reason, Some(TransactionFailure::Expired));
+        }
+    }
 }

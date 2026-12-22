@@ -306,7 +306,8 @@ impl EsploraClient {
             .copied()
             .unwrap_or(10.0);
 
-        Ok(FeeRate { sats_per_vbyte })
+        FeeRate::from_vbyte_number(sats_per_vbyte)
+            .ok_or_else(|| ApiError::Decode("Esplora has no fee estimate".into()))
     }
 
     /// A transaction's bytes: `GET /tx/{txid}/hex`, as text.
@@ -440,5 +441,32 @@ mod tests {
             .await;
         let client = EsploraClient::new(HttpClient::shared(), Arc::new(vec![server.uri()]));
         assert!(client.fetch_history(address, None).await.is_err());
+    }
+
+    /// electrs multiplies its node's rate by 100,000 in floating point: 51
+    /// sat/vB is served as 51.00000000000001 and is 51, not 52. A rate under
+    /// one a byte is kept, and priced at one; none is an error.
+    #[tokio::test]
+    async fn a_rate_served_in_floating_point_is_the_nodes_own() {
+        for (served, per_kvb, whole) in [
+            (0.00051 * 100_000.0, 51_000, 51),
+            (2.5, 2_500, 3),
+            (0.101, 101, 1),
+        ] {
+            let server = MockServer::start().await;
+            Mock::given(any())
+                .respond_with(
+                    ResponseTemplate::new(200).set_body_json(serde_json::json!({"6": served})),
+                )
+                .mount(&server)
+                .await;
+            let client = EsploraClient::new(HttpClient::shared(), Arc::new(vec![server.uri()]));
+            let rate = client.fetch_fee_rate(6).await.unwrap();
+            assert_eq!(Some(rate), FeeRate::per_kvb(per_kvb));
+            assert_eq!(rate.whole_sats_per_vbyte(), whole);
+        }
+        for none in [0.0, -1.0, f64::NAN, f64::INFINITY] {
+            assert_eq!(FeeRate::from_vbyte_number(none), None);
+        }
     }
 }

@@ -4,6 +4,34 @@ use crate::send::stages::StoredSend;
 use crate::wallet_db::error::DbError;
 use rusqlite::OptionalExtension;
 
+/// A row of `send_artifacts`, `a`, that nothing was ever submitted of: no
+/// attempt recorded, no history record, and no earlier step of it on chain.
+/// It reads the row's JSON alone, so it answers for a row that does not
+/// decode too, and a row that does not say is not one.
+const UNSUBMITTED: &str = "(json_type(a.payload, '$.view.attempts') IS 'array'
+    AND json_array_length(a.payload, '$.view.attempts') = 0
+    AND coalesce(json_array_length(a.payload, '$.icp_staking_receipts'), 0) = 0
+    AND coalesce(json_array_length(a.payload, '$.prepared.IcpStaking.prior_calls'), 0) = 0
+    AND NOT EXISTS (SELECT 1 FROM history_records h WHERE h.id = a.id))";
+
+const CHANGED: &str = "Transaction changed concurrently; reload it before continuing";
+
+/// The send a row holds, which this build reads and vouches for.
+fn read_send(payload: &str) -> Result<StoredSend, DbError> {
+    let stored = StoredSend::decode(payload).map_err(DbError::from)?;
+    stored
+        .validate()
+        .map_err(|e| DbError::Corrupt(e.to_string()))?;
+    Ok(stored)
+}
+
+/// Take the writer before reading: a deferred WAL snapshot cannot upgrade
+/// after another process commits, even with a busy timeout.
+fn immediate(conn: &rusqlite::Connection) -> Result<rusqlite::Transaction<'_>, DbError> {
+    rusqlite::Transaction::new_unchecked(conn, rusqlite::TransactionBehavior::Immediate)
+        .map_err(DbError::from)
+}
+
 pub(crate) fn send_load(database: &WalletDatabase, id: &str) -> Result<StoredSend, DbError> {
     with_conn(database, |conn| {
         let payload: String = conn
@@ -13,12 +41,111 @@ pub(crate) fn send_load(database: &WalletDatabase, id: &str) -> Result<StoredSen
                 |r| r.get(0),
             )
             .map_err(|e| DbError::Invalid(format!("Transaction artifact not found: {e}")))?;
-        let stored = StoredSend::decode(&payload).map_err(DbError::from)?;
-        stored
-            .validate()
-            .map_err(|e| DbError::Corrupt(e.to_string()))?;
-        Ok(stored)
+        read_send(&payload)
     })
+}
+
+/// Write `stored` over the revision before it, or as a new row, with the
+/// receipts that arrived for it since. A row another process moved on, or
+/// deleted, is refused.
+fn write_send(conn: &rusqlite::Connection, stored: &StoredSend) -> Result<(), DbError> {
+    let mut stored = stored.clone();
+    let previous: Option<String> = conn
+        .query_row(
+            "SELECT payload FROM send_artifacts WHERE id=?1",
+            [&stored.view.id],
+            |r| r.get(0),
+        )
+        .optional()
+        .map_err(DbError::from)?;
+    if let Some(previous) = previous {
+        let previous = StoredSend::decode(&previous).map_err(DbError::from)?;
+        merge_receipts(
+            &mut stored.icp_staking_receipts,
+            &previous.icp_staking_receipts,
+        )?;
+    }
+    stored
+        .validate()
+        .map_err(|e| DbError::Invalid(e.to_string()))?;
+    let payload = serde_json::to_string(&stored).map_err(DbError::from)?;
+    let changed = if stored.view.revision == 0 {
+        conn.execute(
+            "INSERT INTO send_artifacts(id,revision,payload) VALUES(?1,0,?2)",
+            params![stored.view.id, payload],
+        )
+    } else {
+        conn.execute(
+            "UPDATE send_artifacts SET revision=?2,payload=?3 WHERE id=?1 AND revision=?4",
+            params![
+                stored.view.id,
+                stored.view.revision,
+                payload,
+                stored.view.revision - 1
+            ],
+        )
+    }
+    .map_err(DbError::from)?;
+    if changed != 1 {
+        return Err(DbError::Invalid(CHANGED.into()));
+    }
+    Ok(())
+}
+
+/// The signed send a resource is reserved by.
+enum Holder {
+    Send(Box<StoredSend>),
+    /// By its id: a row this build cannot read, and so cannot replace.
+    Unreadable(String),
+}
+
+/// Who holds `resource`. A row this build cannot read can never be sent
+/// from here: it holds what it reserves only when something was submitted
+/// of it, or it does not say. One nothing was submitted of gives its
+/// reservations back here, where they are in the way.
+fn holder_of(conn: &rusqlite::Connection, resource: &str) -> Result<Option<Holder>, DbError> {
+    let row: Option<(String, String, bool)> = conn
+        .prepare_cached(&format!(
+            "SELECT a.id, a.payload, {UNSUBMITTED} FROM send_reservations r
+             JOIN send_artifacts a ON a.id=r.artifact_id WHERE r.resource=?1"
+        ))
+        .map_err(DbError::from)?
+        .query_row([resource], |row| {
+            Ok((row.get(0)?, row.get(1)?, row.get(2)?))
+        })
+        .optional()
+        .map_err(DbError::from)?;
+    let Some((id, payload, unsubmitted)) = row else {
+        return Ok(None);
+    };
+    match read_send(&payload) {
+        Ok(stored) => Ok(Some(Holder::Send(Box::new(stored)))),
+        Err(_) if unsubmitted => {
+            release(conn, &id)?;
+            Ok(None)
+        }
+        Err(_) => Ok(Some(Holder::Unreadable(id))),
+    }
+}
+
+/// Free everything `artifact_id` reserves.
+fn release(conn: &rusqlite::Connection, artifact_id: &str) -> Result<(), DbError> {
+    conn.execute(
+        "DELETE FROM send_reservations WHERE artifact_id=?1",
+        [artifact_id],
+    )
+    .map_err(DbError::from)?;
+    Ok(())
+}
+
+fn reserve(conn: &rusqlite::Connection, resource: &str, artifact_id: &str) -> Result<(), DbError> {
+    conn.execute(
+        "INSERT INTO send_reservations(resource,artifact_id) VALUES(?1,?2)
+         ON CONFLICT(resource) DO UPDATE SET artifact_id=excluded.artifact_id",
+        [resource, artifact_id],
+    )
+    .map_err(DbError::from)?;
+    Ok(())
 }
 
 /// Compare-and-swap protects against another process signing the same artifact.
@@ -33,115 +160,225 @@ pub(crate) fn send_save(
         .validate()
         .map_err(|e| DbError::Invalid(e.to_string()))?;
     with_conn(database, |conn| {
-        // Acquire the writer before reading: a deferred WAL snapshot cannot
-        // upgrade after another signer commits, even with a busy timeout.
-        let tx =
-            rusqlite::Transaction::new_unchecked(conn, rusqlite::TransactionBehavior::Immediate)
-                .map_err(DbError::from)?;
-        let mut stored = stored.clone();
-        let previous: Option<String> = tx
-            .query_row(
-                "SELECT payload FROM send_artifacts WHERE id=?1",
-                [&stored.view.id],
-                |r| r.get(0),
-            )
-            .optional()
-            .map_err(DbError::from)?;
-        if let Some(previous) = previous {
-            let previous = StoredSend::decode(&previous).map_err(DbError::from)?;
-            merge_receipts(
-                &mut stored.icp_staking_receipts,
-                &previous.icp_staking_receipts,
-            )?;
-        }
-        stored
-            .validate()
-            .map_err(|e| DbError::Invalid(e.to_string()))?;
-        let payload = serde_json::to_string(&stored).map_err(DbError::from)?;
-        let changed = if stored.view.revision == 0 {
-            tx.execute(
-                "INSERT INTO send_artifacts(id,revision,payload) VALUES(?1,0,?2)",
-                params![stored.view.id, payload],
-            )
-        } else {
-            tx.execute(
-                "UPDATE send_artifacts SET revision=?2,payload=?3 WHERE id=?1 AND revision=?4",
-                params![
-                    stored.view.id,
-                    stored.view.revision,
-                    payload,
-                    stored.view.revision - 1
-                ],
-            )
-        }
-        .map_err(DbError::from)?;
-        if changed != 1 {
-            return Err(DbError::Invalid(
-                "Transaction changed concurrently; reload it before continuing".into(),
-            ));
-        }
+        let tx = immediate(conn)?;
+        write_send(&tx, stored)?;
         for resource in reservations
             .iter()
             .map(|reservation| reservation.key(stored.view.chain_id))
         {
-            let prior: Option<String> = tx.query_row(
-                "SELECT a.payload FROM send_reservations r JOIN send_artifacts a ON a.id=r.artifact_id WHERE r.resource=?1",
-                [&resource], |row| row.get(0)).optional().map_err(DbError::from)?;
-            if let Some(prior) = prior {
-                let previous = StoredSend::decode(&prior).map_err(DbError::from)?;
-                previous
-                    .validate()
-                    .map_err(|e| DbError::Corrupt(e.to_string()))?;
-                if previous.view.id != stored.view.id
-                    && !permits_evm_replacement(&stored, &previous)
-                    && !permits_utxo_replacement(&stored, &previous)
-                {
-                    return Err(DbError::Invalid("Transaction input is already reserved by another signed transaction; a replacement names the transaction it replaces and pays a higher fee".into()));
+            let free = match holder_of(&tx, &resource)? {
+                None => true,
+                Some(Holder::Send(previous)) => {
+                    previous.view.id == stored.view.id
+                        || permits_evm_replacement(stored, &previous)
+                        || permits_utxo_replacement(stored, &previous)
                 }
-                tx.execute(
-                    "UPDATE send_reservations SET artifact_id=?2 WHERE resource=?1",
-                    params![resource, stored.view.id],
+                Some(Holder::Unreadable(id)) => id == stored.view.id,
+            };
+            if !free {
+                return Err(DbError::Invalid("Transaction input is already reserved by another signed transaction; a replacement names the transaction it replaces and pays a higher fee".into()));
+            }
+            reserve(&tx, &resource, &stored.view.id)?;
+        }
+        tx.commit().map_err(DbError::from)
+    })
+}
+
+/// Store that `stored` is about to be submitted, before anything is sent:
+/// the attempts it now lists, as its next revision, and `record`, the
+/// history row that follows it from here, in one transaction. So a send with
+/// no attempt recorded is one no node was given, whatever interrupts it. A
+/// send deleted or moved on since it was read is refused, and so is one a
+/// receipt settled meanwhile.
+pub(crate) fn send_begin_submission(
+    database: &WalletDatabase,
+    stored: &StoredSend,
+    record: &crate::store::persistence_models::TransactionRecord,
+) -> Result<(), DbError> {
+    history_update_chain_checked(database, stored.view.chain_id, |conn, rows| {
+        let present: bool = conn
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM wallets WHERE id = ?1)",
+                [&stored.view.wallet_id],
+                |row| row.get(0),
+            )
+            .map_err(DbError::from)?;
+        if !present {
+            return Err(DbError::Invalid("wallet removed during submission".into()));
+        }
+        if rows.iter().any(|row| {
+            row.id == record.id
+                && row.status == crate::store::wallet_domain::TransactionStatus::Confirmed
+        }) {
+            return Err(DbError::Invalid("Transaction is already confirmed".into()));
+        }
+        write_send(conn, stored)?;
+        Ok((vec![record.clone()], ()))
+    })
+}
+
+/// Delete the send `id` as it stands at `revision`, and give back what it
+/// reserves, in one transaction: it can never be submitted from here again.
+/// Only one that nothing was submitted of, unless the caller proved that the
+/// network can no longer include it (`cannot_land`).
+///
+/// A replacement took over what the send it replaces reserved, and that
+/// send may still be sent: each resource goes to the newest of the wallet's
+/// other signed sends that consumes it and has not failed, or is freed.
+pub(crate) fn send_discard(
+    database: &WalletDatabase,
+    id: &str,
+    revision: u64,
+    cannot_land: bool,
+) -> Result<(), DbError> {
+    with_conn(database, |conn| {
+        let tx = immediate(conn)?;
+        let payload: Option<String> = tx
+            .query_row(
+                &format!(
+                    "SELECT a.payload FROM send_artifacts a
+                     WHERE a.id=?1 AND a.revision=?2 AND (?3 OR {UNSUBMITTED})"
+                ),
+                params![id, revision, cannot_land],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(DbError::from)?;
+        let discarded = read_send(&payload.ok_or_else(|| DbError::Invalid(CHANGED.into()))?)?;
+        let mut held: std::collections::HashSet<String> = tx
+            .prepare("SELECT resource FROM send_reservations WHERE artifact_id=?1")
+            .map_err(DbError::from)?
+            .query_map([id], |row| row.get(0))
+            .map_err(DbError::from)?
+            .collect::<Result<_, _>>()
+            .map_err(DbError::from)?;
+        release(&tx, id)?;
+        tx.execute("DELETE FROM send_artifacts WHERE id=?1", [id])
+            .map_err(DbError::from)?;
+        if !held.is_empty() {
+            let mut others = tx
+                .prepare(
+                    "SELECT a.payload FROM send_artifacts a
+                     LEFT JOIN history_records h ON h.id = a.id
+                     WHERE json_extract(a.payload, '$.view.wallet_id') = ?1
+                       AND json_extract(a.payload, '$.view.chain_id') = ?2
+                       AND json_extract(a.payload, '$.view.stage') = 'Signed'
+                       AND coalesce(json_extract(h.payload, '$.status'), 'pending') <> 'failed'
+                     ORDER BY a.rowid DESC",
                 )
                 .map_err(DbError::from)?;
-            } else {
-                tx.execute(
-                    "INSERT INTO send_reservations(resource,artifact_id) VALUES(?1,?2)",
-                    params![resource, stored.view.id],
+            let others = others
+                .query_map(
+                    params![discarded.view.wallet_id, discarded.view.chain_id],
+                    |row| row.get::<_, String>(0),
                 )
                 .map_err(DbError::from)?;
+            for payload in others {
+                // A row this build cannot read says nothing of what it
+                // consumes, and cannot be sent from here.
+                let Ok(other) = read_send(&payload.map_err(DbError::from)?) else {
+                    continue;
+                };
+                for reservation in other.reservations().unwrap_or_default() {
+                    let resource = reservation.key(other.view.chain_id);
+                    if held.remove(&resource) {
+                        reserve(&tx, &resource, &other.view.id)?;
+                    }
+                }
             }
         }
         tx.commit().map_err(DbError::from)
     })
 }
 
-/// The signed artifacts other than `except` that hold any of `resources`.
+/// Which signed send holds each of `resources`, by its id; one nothing
+/// holds is not in the answer.
 pub(crate) fn send_reservation_holders(
     database: &WalletDatabase,
     resources: &[String],
-    except: &str,
-) -> Result<Vec<StoredSend>, DbError> {
+) -> Result<std::collections::HashMap<String, String>, DbError> {
     with_conn(database, |conn| {
-        let mut holders: Vec<StoredSend> = Vec::new();
+        let mut holders = std::collections::HashMap::new();
         for resource in resources {
-            let payload: Option<String> = conn
-                .query_row(
-                    "SELECT a.payload FROM send_reservations r JOIN send_artifacts a ON a.id=r.artifact_id WHERE r.resource=?1",
-                    [resource],
-                    |row| row.get(0),
-                )
-                .optional()
-                .map_err(DbError::from)?;
-            let Some(payload) = payload else { continue };
-            let holder = StoredSend::decode(&payload).map_err(DbError::from)?;
-            holder
-                .validate()
-                .map_err(|e| DbError::Corrupt(e.to_string()))?;
-            if holder.view.id != except && holders.iter().all(|h| h.view.id != holder.view.id) {
-                holders.push(holder);
-            }
+            let id = match holder_of(conn, resource)? {
+                None => continue,
+                Some(Holder::Send(stored)) => stored.view.id,
+                Some(Holder::Unreadable(id)) => id,
+            };
+            holders.insert(resource.clone(), id);
         }
         Ok(holders)
+    })
+}
+
+/// The sequence numbers from `from` on that signed sends of `sender` on
+/// `chain` reserve.
+pub(crate) fn send_held_sequences(
+    database: &WalletDatabase,
+    chain: crate::registry::Chain,
+    sender: &str,
+    from: u64,
+) -> Result<Vec<u64>, DbError> {
+    let prefix = Reservation::sequences_of(chain, sender);
+    with_conn(database, |conn| {
+        let resources: Vec<String> = conn
+            .prepare_cached(
+                "SELECT resource FROM send_reservations
+                 WHERE resource > ?1 AND substr(resource, 1, length(?1)) = ?1",
+            )
+            .map_err(DbError::from)?
+            .query_map([&prefix], |row| row.get(0))
+            .map_err(DbError::from)?
+            .collect::<Result<_, _>>()
+            .map_err(DbError::from)?;
+        let mut held = Vec::new();
+        for resource in resources {
+            let sequence: u64 = resource[prefix.len()..]
+                .parse()
+                .map_err(|_| DbError::Corrupt(format!("reserved sequence {resource}")))?;
+            if sequence >= from && holder_of(conn, &resource)?.is_some() {
+                held.push(sequence);
+            }
+        }
+        Ok(held)
+    })
+}
+
+/// The wallet's signed sends on `chain` that were submitted and whose fate
+/// nobody knows: no node said it took one, and its record has not settled.
+/// A row this build cannot read is left out; it says nothing of what it
+/// paid.
+pub(crate) fn sends_of_unknown_outcome(
+    database: &WalletDatabase,
+    chain: crate::registry::Chain,
+    wallet: &str,
+) -> Result<Vec<StoredSend>, DbError> {
+    with_conn(database, |conn| {
+        let mut stmt = conn
+            .prepare(
+                "SELECT a.payload FROM send_artifacts a
+                 LEFT JOIN history_records h ON h.id = a.id
+                 WHERE json_extract(a.payload, '$.view.wallet_id') = ?1
+                   AND json_extract(a.payload, '$.view.chain_id') = ?2
+                   AND json_extract(a.payload, '$.view.stage') = 'Signed'
+                   AND json_array_length(a.payload, '$.view.attempts') > 0
+                   AND NOT EXISTS (
+                       SELECT 1 FROM json_each(a.payload, '$.view.attempts')
+                       WHERE json_extract(value, '$.outcome') = 'Accepted')
+                   AND coalesce(json_extract(h.payload, '$.status'), 'pending') = 'pending'
+                 ORDER BY a.rowid DESC",
+            )
+            .map_err(DbError::from)?;
+        let rows = stmt
+            .query_map(params![wallet, chain], |row| row.get::<_, String>(0))
+            .map_err(DbError::from)?;
+        let mut sends = Vec::new();
+        for row in rows {
+            if let Ok(stored) = read_send(&row.map_err(DbError::from)?) {
+                sends.push(stored);
+            }
+        }
+        Ok(sends)
     })
 }
 
@@ -150,14 +387,7 @@ pub(crate) fn send_release_reservations(
     database: &WalletDatabase,
     artifact_id: &str,
 ) -> Result<(), DbError> {
-    with_conn(database, |conn| {
-        conn.execute(
-            "DELETE FROM send_reservations WHERE artifact_id=?1",
-            [artifact_id],
-        )
-        .map_err(DbError::from)?;
-        Ok(())
-    })
+    with_conn(database, |conn| release(conn, artifact_id))
 }
 
 /// Free what sends that can no longer confirm reserve, in the caller's
@@ -224,9 +454,7 @@ pub(crate) fn send_record_icp_receipt(
         .validate()
         .map_err(|e| DbError::Invalid(e.to_string()))?;
     with_conn(database, |conn| {
-        let tx =
-            rusqlite::Transaction::new_unchecked(conn, rusqlite::TransactionBehavior::Immediate)
-                .map_err(DbError::from)?;
+        let tx = immediate(conn)?;
         let payload: String = tx
             .query_row(
                 "SELECT payload FROM send_artifacts WHERE id=?1",
@@ -273,8 +501,8 @@ fn merge_receipts(
 /// A row that does not decode, or fails its integrity check — written by
 /// another build, or altered — is left out rather than failing the list: it
 /// is never offered to resume or sign, and one bad row does not hide every
-/// good one. It stays on disk. The signed-send queries below stay strict,
-/// since they decide nonces and reservations.
+/// good one. It stays on disk. What it reserves stays reserved only while
+/// it may be on the network ([`holder_of`]).
 pub(crate) fn send_list(database: &WalletDatabase) -> Result<Vec<StoredSend>, DbError> {
     with_conn(database, |conn| {
         let mut stmt = conn
@@ -285,10 +513,7 @@ pub(crate) fn send_list(database: &WalletDatabase) -> Result<Vec<StoredSend>, Db
             .map_err(DbError::from)?;
         let mut sends = Vec::new();
         for row in rows {
-            let Ok(stored) = StoredSend::decode(&row.map_err(DbError::from)?) else {
-                continue;
-            };
-            if stored.validate().is_ok() {
+            if let Ok(stored) = read_send(&row.map_err(DbError::from)?) {
                 sends.push(stored);
             }
         }
@@ -296,53 +521,38 @@ pub(crate) fn send_list(database: &WalletDatabase) -> Result<Vec<StoredSend>, Db
     })
 }
 
-/// Only decode and validate signed artifacts belonging to this sender or wallet.
-pub(crate) fn signed_sends_for_sender(
-    database: &WalletDatabase,
-    chain: crate::registry::Chain,
-    sender: &str,
-) -> Result<Vec<StoredSend>, DbError> {
-    signed_sends_where(
-        database,
-        "json_extract(payload, '$.view.chain_id') = ?1 AND lower(json_extract(payload, '$.view.sender')) = lower(?2)",
-        chain,
-        sender,
-    )
-}
-
+/// The wallet's signed sends on `chain`, which decide what it can still
+/// spend. A row this build cannot read fails the read, unless nothing was
+/// submitted of it: it can never be sent from here, so it spends nothing.
 pub(crate) fn signed_sends_for_wallet(
     database: &WalletDatabase,
     chain: crate::registry::Chain,
     wallet: &str,
 ) -> Result<Vec<StoredSend>, DbError> {
-    signed_sends_where(
-        database,
-        "json_extract(payload, '$.view.chain_id') = ?1 AND json_extract(payload, '$.view.wallet_id') = ?2",
-        chain,
-        wallet,
-    )
-}
-
-fn signed_sends_where(
-    database: &WalletDatabase,
-    predicate: &str,
-    chain: crate::registry::Chain,
-    owner: &str,
-) -> Result<Vec<StoredSend>, DbError> {
     with_conn(database, |conn| {
-        let mut stmt = conn.prepare(&format!("SELECT payload FROM send_artifacts WHERE {predicate} AND json_extract(payload, '$.view.stage') = 'Signed'"))
+        let mut stmt = conn
+            .prepare(&format!(
+                "SELECT a.payload, {UNSUBMITTED} FROM send_artifacts a
+                 WHERE json_extract(a.payload, '$.view.chain_id') = ?1
+                   AND json_extract(a.payload, '$.view.wallet_id') = ?2
+                   AND json_extract(a.payload, '$.view.stage') = 'Signed'"
+            ))
             .map_err(DbError::from)?;
         let rows = stmt
-            .query_map(params![chain, owner], |r| r.get::<_, String>(0))
+            .query_map(params![chain, wallet], |r| {
+                Ok((r.get::<_, String>(0)?, r.get::<_, bool>(1)?))
+            })
             .map_err(DbError::from)?;
-        rows.map(|row| {
-            let stored = StoredSend::decode(&row.map_err(DbError::from)?).map_err(DbError::from)?;
-            stored
-                .validate()
-                .map_err(|e| DbError::Corrupt(e.to_string()))?;
-            Ok(stored)
-        })
-        .collect()
+        let mut sends = Vec::new();
+        for row in rows {
+            let (payload, unsubmitted) = row.map_err(DbError::from)?;
+            match read_send(&payload) {
+                Ok(stored) => sends.push(stored),
+                Err(_) if unsubmitted => {}
+                Err(error) => return Err(error),
+            }
+        }
+        Ok(sends)
     })
 }
 
@@ -587,7 +797,7 @@ mod query_tests {
     }
 
     #[test]
-    fn signed_queries_skip_unrelated_artifacts_but_refuse_invalid_selected_artifacts() {
+    fn a_wallets_signed_sends_skip_unrelated_rows_and_refuse_an_unreadable_submitted_one() {
         let db = WalletDatabase::new(":memory:");
         with_conn(&db, |conn| {
             for (id, chain, sender, wallet, stage) in [
@@ -602,31 +812,28 @@ mod query_tests {
                 }}).to_string();
                 conn.execute("INSERT INTO send_artifacts VALUES (?1, 0, ?2)", params![id, payload]).unwrap();
             }
-            for (predicate, index) in [
-                ("json_extract(payload, '$.view.chain_id') = 'ethereum' AND lower(json_extract(payload, '$.view.sender')) = '0xabc'", "idx_send_sender"),
-                ("json_extract(payload, '$.view.wallet_id') = 'w' AND json_extract(payload, '$.view.chain_id') = 'ethereum'", "idx_send_wallet"),
-            ] {
-                let plan: Vec<String> = conn.prepare(&format!("EXPLAIN QUERY PLAN SELECT payload FROM send_artifacts WHERE {predicate} AND json_extract(payload, '$.view.stage') = 'Signed'"))
-                    .unwrap().query_map([], |r| r.get(3)).unwrap().map(Result::unwrap).collect();
-                assert!(plan.iter().any(|line| line.contains(index)), "{plan:?}");
-            }
+            let plan: Vec<String> = conn.prepare("EXPLAIN QUERY PLAN SELECT a.payload FROM send_artifacts a WHERE json_extract(a.payload, '$.view.wallet_id') = 'w' AND json_extract(a.payload, '$.view.chain_id') = 'ethereum' AND json_extract(a.payload, '$.view.stage') = 'Signed'")
+                .unwrap().query_map([], |r| r.get(3)).unwrap().map(Result::unwrap).collect();
+            assert!(plan.iter().any(|line| line.contains("idx_send_wallet")), "{plan:?}");
             Ok::<_, DbError>(())
         }).unwrap();
-        assert!(
-            signed_sends_for_sender(&db, crate::registry::Chain::Ethereum, "0xABC")
-                .unwrap()
-                .is_empty()
-        );
         assert!(
             signed_sends_for_wallet(&db, crate::registry::Chain::Ethereum, "w")
                 .unwrap()
                 .is_empty()
         );
-        with_conn(&db, |conn| {
-            conn.execute("UPDATE send_artifacts SET payload = json_set(payload, '$.view.stage', 'Signed') WHERE id = 'unsigned'", []).unwrap();
-            Ok::<_, DbError>(())
-        }).unwrap();
-        assert!(signed_sends_for_sender(&db, crate::registry::Chain::Ethereum, "0xABC").is_err());
-        assert!(signed_sends_for_wallet(&db, crate::registry::Chain::Ethereum, "w").is_err());
+        // Signed, and unreadable: refused when it was submitted or does not
+        // say, and passed over when it says nothing was.
+        for (attempts, readable) in [("null", false), ("[{}]", false), ("[]", true)] {
+            with_conn(&db, |conn| {
+                conn.execute("UPDATE send_artifacts SET payload = json_set(payload, '$.view.stage', 'Signed', '$.view.attempts', json(?1)) WHERE id = 'unsigned'", [attempts]).unwrap();
+                Ok::<_, DbError>(())
+            }).unwrap();
+            assert_eq!(
+                signed_sends_for_wallet(&db, crate::registry::Chain::Ethereum, "w").is_ok(),
+                readable,
+                "{attempts}"
+            );
+        }
     }
 }

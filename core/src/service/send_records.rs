@@ -95,6 +95,30 @@ impl WalletService {
             memo: None,
         })
     }
+    /// Store what `stored` is about to submit, and the `record` that follows
+    /// it, together: nothing is sent before both are on disk.
+    pub(super) async fn begin_submission(
+        &self,
+        stored: &crate::send::stages::StoredSend,
+        record: &TransactionRecord,
+    ) -> Result<(), SpectraBridgeError> {
+        let (stored, record) = (stored.clone(), record.clone());
+        self.write_persisted(move |service| async move {
+            super::send_execution::send_chain_for(
+                &service.app_state().await,
+                &stored.view.wallet_id,
+                stored.view.chain_id,
+            )?;
+            let database = service.bound_database().await?;
+            tokio::task::spawn_blocking(move || {
+                crate::wallet_db::send_begin_submission(&database, &stored, &record)
+            })
+            .await??;
+            Ok(())
+        })
+        .await
+    }
+
     pub(super) async fn save_send_record(
         &self,
         record: TransactionRecord,
@@ -266,6 +290,11 @@ impl WalletService {
         Ok(lock.lock_owned().await)
     }
 
+    /// The nonce the next send of `source` takes: past what the network
+    /// counts, past every send of it still pending, and past every nonce a
+    /// signed send reserves. A pending send the network dropped keeps its
+    /// nonce: a node may still hold it, or be given it again, so the nonce
+    /// is used only by sending that one again or by replacing it.
     pub(super) async fn next_send_nonce(
         &self,
         chain: Chain,
@@ -303,22 +332,17 @@ impl WalletService {
         }
         let db = self.bound_database().await?;
         let sender = source.to_owned();
-        let artifacts = tokio::task::spawn_blocking(move || {
-            crate::wallet_db::signed_sends_for_sender(&db, chain, &sender)
+        let from = next;
+        let held = tokio::task::spawn_blocking(move || {
+            crate::wallet_db::send_held_sequences(&db, chain, &sender, from)
         })
         .await??;
-        for artifact in artifacts {
-            if artifact.view.chain_id == chain
-                && artifact.view.sender.eq_ignore_ascii_case(source)
-                && artifact.view.stage == crate::send::stages::SendStage::Signed
-                && let crate::send::stages::PreparedPayload::Evm(p) = artifact.prepared
-            {
-                next = next.max(
-                    p.nonce
-                        .checked_add(1)
-                        .ok_or_else(|| SpectraBridgeError::failure("EVM nonce exhausted"))?,
-                );
-            }
+        for nonce in held {
+            next = next.max(
+                nonce
+                    .checked_add(1)
+                    .ok_or_else(|| SpectraBridgeError::failure("EVM nonce exhausted"))?,
+            );
         }
         Ok(next)
     }

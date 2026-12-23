@@ -1,6 +1,57 @@
 use super::*;
 use zeroize::Zeroizing;
 
+/// What is said of a send that was submitted and that no node said it took,
+/// by its id: where one call sends, and where the same payment is made again.
+pub(super) const UNRESOLVED: &str =
+    "Submission not accepted or uncertain; inspect transaction %@ before retrying.";
+
+/// Whether two sends of one wallet on one network do the same thing twice:
+/// pay the same amounts of the same asset to the same recipients with the
+/// same memo, or repeat one staking action, wallet operation or EVM call.
+/// What they pay the network, and the coins or nonce they spend, do not
+/// count.
+pub(super) fn same_payment(
+    a: &crate::send::stages::StoredSend,
+    b: &crate::send::stages::StoredSend,
+) -> bool {
+    let chain = a.view.chain_id;
+    let paid = |address: &str, amount: &str, memo: Option<&String>| {
+        (
+            crate::send::flow::normalize_address(chain, address),
+            crate::amount::decimal::canonical(amount),
+            memo.cloned(),
+        )
+    };
+    let payments = |send: &crate::send::stages::StoredSend| -> Vec<_> {
+        std::iter::once(paid(&send.view.recipient, &send.view.amount, None))
+            .chain(
+                send.view
+                    .additional_payments
+                    .iter()
+                    .map(|payment| paid(&payment.address, &payment.amount, payment.memo.as_ref())),
+            )
+            .collect()
+    };
+    let asset = |send: &crate::send::stages::StoredSend| {
+        crate::catalog::tokens::normalize_token_identifier(
+            send.request.contract_address.clone(),
+            chain,
+        )
+    };
+    let call = |send: &crate::send::stages::StoredSend| {
+        let overrides = send.request.evm_overrides.as_ref()?;
+        let data = overrides.calldata_hex.as_deref()?.to_ascii_lowercase();
+        Some(data.trim_start_matches("0x").to_string()).filter(|data| !data.is_empty())
+    };
+    a.view.staking == b.view.staking
+        && a.view.operation == b.view.operation
+        && a.view.memo == b.view.memo
+        && asset(a) == asset(b)
+        && call(a) == call(b)
+        && payments(a) == payments(b)
+}
+
 /// Validate before keys or network reads; token precision is checked again
 /// after metadata resolution. Native precision belongs to the registry.
 pub(super) fn validate_execution_amount(
@@ -44,11 +95,12 @@ pub(super) fn validate_execution_amount(
         crate::derivation::ton::parse_ton_address(&request.to_address)
             .and_then(|a| a.for_network(chain.is_testnet()))?;
     }
-    // A Tron transfer that free bandwidth pays for is quoted at nothing.
+    // A Tron transfer that free bandwidth pays for is quoted at nothing. A
+    // network that carries its fee in fewer bits reads it so in its stage.
     if let Some(fee) = &request.fee_amount
         && !crate::amount::decimal::is_zero(fee)
     {
-        crate::send::payload::fee_units(fee, u32::from(chain.native_decimals()))?;
+        crate::send::payload::wide_fee_units(fee, u32::from(chain.native_decimals()))?;
     }
     if let Some(budget) = &request.gas_budget {
         crate::send::payload::fee_units(budget, u32::from(chain.native_decimals()))?;
@@ -198,21 +250,19 @@ impl WalletService {
                 None,
             )
             .await?;
-        let stored = self.load_send_artifact(signed.id.clone()).await?;
+        let (stored, completed) = match self.submit_signed(&signed.id, chain).await {
+            Ok(submitted) => submitted,
+            Err(cause) => return Err(self.failed_after_signing(chain, signed.id, cause).await),
+        };
         let submission = stored
             .submission
             .ok_or_else(|| SpectraBridgeError::failure("Signed content missing"))?;
-        let endpoints = self.send_endpoints(chain).await?;
-        let completed = self.broadcast_send(signed.id, endpoints).await?;
         if !completed
             .attempts
             .iter()
             .any(|a| a.outcome == crate::send::stages::SubmissionOutcome::Accepted)
         {
-            return Err(SpectraBridgeError::failed(
-                "Submission not accepted or uncertain; inspect transaction %@ before retrying.",
-                [&completed.id],
-            ));
+            return Err(SpectraBridgeError::failed(UNRESOLVED, [&completed.id]));
         }
         let hash = completed
             .attempts
@@ -239,6 +289,50 @@ impl WalletService {
             transaction_hash: hash,
             evm,
         })
+    }
+}
+
+impl WalletService {
+    async fn submit_signed(
+        &self,
+        id: &str,
+        chain: Chain,
+    ) -> Result<
+        (
+            crate::send::stages::StoredSend,
+            crate::send::stages::SendArtifact,
+        ),
+        SpectraBridgeError,
+    > {
+        let stored = self.load_send_artifact(id.into()).await?;
+        let endpoints = self.send_endpoints(chain).await?;
+        let completed = self.broadcast_send(id.into(), endpoints).await?;
+        Ok((stored, completed))
+    }
+
+    /// What a one-call send that failed after it was signed says. When
+    /// nothing was submitted, the signed transaction is discarded, and with
+    /// it what it reserved: the call left nothing behind, and `cause` is all
+    /// there is to say. Otherwise a node may have it, and the error names it:
+    /// `cause`, which goes to the log, would read as if nothing was sent.
+    async fn failed_after_signing(
+        &self,
+        chain: Chain,
+        id: String,
+        cause: SpectraBridgeError,
+    ) -> SpectraBridgeError {
+        if self.discard_stored_send(id.clone()).await.is_ok() {
+            return cause;
+        }
+        self.record_event(
+            crate::service::DiagnosticLogLevel::Error,
+            "Broadcast",
+            format!("Broadcast of transaction {id} failed: {cause}"),
+            Some(chain),
+            None,
+        )
+        .await;
+        SpectraBridgeError::failed(UNRESOLVED, [id])
     }
 }
 

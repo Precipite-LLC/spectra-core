@@ -10,6 +10,7 @@
 
 use super::*;
 use crate::derivation::setup::WalletSecretFormat;
+use crate::secrets::Redacted;
 use crate::store::state::{WalletSigning, WalletState};
 
 /// One thing a wallet's keys can be exported as.
@@ -33,12 +34,28 @@ pub enum WalletKeyKind {
 }
 
 /// One exported key, and the encoding it is written in.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, uniffi::Record)]
+#[derive(Serialize, uniffi::Record)]
 #[serde(rename_all = "camelCase")]
 pub struct WalletKeyExport {
     pub kind: WalletKeyKind,
     pub format: crate::derivation::setup::WalletSecretFormatNote,
     pub value: String,
+}
+
+/// Without the key.
+impl std::fmt::Debug for WalletKeyExport {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let Self {
+            kind,
+            format,
+            value: _,
+        } = self;
+        f.debug_struct("WalletKeyExport")
+            .field("kind", kind)
+            .field("format", format)
+            .field("value", &Redacted)
+            .finish()
+    }
 }
 
 /// What `wallet`'s keys can be exported as.

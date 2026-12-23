@@ -9,8 +9,10 @@ beside it: 2026-11-26 for the full check, later for endpoints added since.
 The lightwalletd servers' transaction lookups were checked on 2026-12-12.
 TON Center's get-methods and Koios's and BlockCypher's paging were checked on
 2026-12-20, each EVM endpoint's answers for a submitted transaction on
-2026-12-21, and UniSat's index heights, Bitcoin Cash raw transactions and the
-`finalized` tag on 2026-12-22.
+2026-12-21, UniSat's index heights, Bitcoin Cash raw transactions and the
+`finalized` tag on 2026-12-22, and what the proof of an expired send reads, on
+the networks with more than one server, and Koios's and TON Center's request
+limits on 2026-12-23.
 
 | File | What it holds |
 |---|---|

@@ -49,6 +49,16 @@ pub(crate) enum Reservation {
 }
 
 impl Reservation {
+    /// What the key of every [`Self::AccountSequence`] of `sender` on
+    /// `chain` begins with; the sequence, in decimal, is the rest.
+    pub(crate) fn sequences_of(chain: Chain, sender: &str) -> String {
+        format!(
+            "{}:sequence:{}:",
+            chain.str_id(),
+            super::flow::normalize_address(chain, sender)
+        )
+    }
+
     /// The one spelling `send_reservations` stores this under on `chain`.
     pub(crate) fn key(&self, chain: Chain) -> String {
         let chain_id = chain.str_id();
@@ -59,7 +69,7 @@ impl Reservation {
                 sender: who,
                 sequence,
             } => {
-                format!("{chain_id}:sequence:{}:{sequence}", sender(who))
+                format!("{}{sequence}", Self::sequences_of(chain, who))
             }
             Self::AccessKeyNonce {
                 sender: who,

@@ -510,6 +510,21 @@ impl WalletService {
                     self.quote_cardano_send(chain, &address, &destination, &transfer, memo.as_ref())
                         .await?
                 }
+                Chain::Ton => {
+                    self.preview_ton_send(chain, &address, &destination, true, memo.as_ref())
+                        .await?
+                }
+                _ if chain.carries_ordinals() => {
+                    self.preview_rune_send(
+                        chain,
+                        &wallet_id,
+                        &address,
+                        &token.contract,
+                        crate::amount::input::parse_raw_amount(&amount, u32::from(real_decimals))?,
+                        &destination,
+                    )
+                    .await?
+                }
                 _ => {
                     self.fetch_shared_send_preview(chain, address.clone())
                         .await?
@@ -537,54 +552,26 @@ impl WalletService {
             };
             preview.spendable_balance = balance.balance_display.clone();
             preview.max_sendable = max_sendable;
-            match chain.mainnet_counterpart() {
-                Chain::Ton => {
-                    preview.estimated_network_fee =
-                        crate::amount::decimal::add(&preview.estimated_network_fee, "0.1")
-                            .ok_or_else(|| {
-                                SpectraBridgeError::failure("Invalid jetton gas budget")
-                            })?;
-                    preview.fee_basis = Some(crate::error::LocalizableMessage::sentence(
-                        "Network estimate and 0.1 TON attached to the jetton wallet",
-                    ));
-                }
-                // A payment to a recipient with no account for the token
-                // opens one, whose rent goes with the token. One the quote
-                // cannot read is left to the build.
-                Chain::Solana if !destination.is_empty() => {
-                    if let Ok(Some(rent)) = self
-                        .solana_account_rent(chain, &destination, &token.contract)
-                        .await
-                    {
-                        let rent = crate::amount::decimal::from_units(
-                            u128::from(rent),
-                            u32::from(chain.native_decimals()),
-                        );
-                        preview.estimated_network_fee =
-                            crate::amount::decimal::add(&preview.estimated_network_fee, &rent)
-                                .ok_or_else(|| {
-                                    SpectraBridgeError::failure("Invalid fee estimate")
-                                })?;
-                        preview.fee_basis = Some(crate::error::LocalizableMessage::sentence(
-                            "Network fee and the rent that opens the recipient's token account",
-                        ));
-                    }
-                }
-                // A rune's output carries the network's least output, which
-                // leaves the sender with it.
-                _ if chain.carries_ordinals() => {
-                    let carried = crate::amount::decimal::from_units(
-                        u128::from(crate::service::send_stage::utxo::change_dust(chain)?),
-                        u32::from(chain.native_decimals()),
-                    );
-                    preview.estimated_network_fee =
-                        crate::amount::decimal::add(&preview.estimated_network_fee, &carried)
-                            .ok_or_else(|| SpectraBridgeError::failure("Invalid fee estimate"))?;
-                    preview.fee_basis = Some(crate::error::LocalizableMessage::sentence(
-                        "Network fee and the least output that carries the rune",
-                    ));
-                }
-                _ => {}
+            // A payment to a recipient with no account for the token opens
+            // one, whose rent goes with the token. A quote that cannot read
+            // whether it does fails: without the rent it would state less
+            // than the send costs, and the build would be refused for it.
+            if chain.mainnet_counterpart() == Chain::Solana
+                && !destination.is_empty()
+                && let Some(rent) = self
+                    .solana_account_rent(chain, &destination, &token.contract)
+                    .await?
+            {
+                let rent = crate::amount::decimal::from_units(
+                    u128::from(rent),
+                    u32::from(chain.native_decimals()),
+                );
+                preview.estimated_network_fee =
+                    crate::amount::decimal::add(&preview.estimated_network_fee, &rent)
+                        .ok_or_else(|| SpectraBridgeError::failure("Invalid fee estimate"))?;
+                preview.fee_basis = Some(crate::error::LocalizableMessage::sentence(
+                    "Network fee and the rent that opens the recipient's token account",
+                ));
             }
             return wrap(preview).map(Some);
         }
@@ -610,7 +597,12 @@ impl WalletService {
                     .await?
             }
             Chain::Tezos => {
-                self.preview_tezos_send(chain, &address, Some(&destination))
+                let sent = crate::amount::input::parse_raw_amount(&amount, decimals)?;
+                self.quote_tezos_send(chain, &address, Some(&destination), Some(sent))
+                    .await?
+            }
+            Chain::Ton => {
+                self.preview_ton_send(chain, &address, &destination, false, memo.as_ref())
                     .await?
             }
             Chain::Litecoin => {
@@ -822,19 +814,27 @@ impl WalletService {
         if let Some(message) = amount_refusal(&verdict) {
             return Err(SpectraBridgeError::Failure { reason: message });
         }
+        // A rune's send pays the quoted rate over the coins that hold the
+        // rune, which it is built from, so it carries no fee of its own.
+        let rune = chain.carries_ordinals() && preflight.token_contract_address.is_some();
         let fee_rate_svb = match preview.as_ref().map(|preview| &preview.terms) {
             Some(SendFeeTerms::Utxo {
                 fee_rate_sat_vb, ..
-            }) if matches!(
-                chain.mainnet_counterpart(),
-                Chain::Bitcoin | Chain::Litecoin
-            ) =>
+            }) if rune
+                || matches!(
+                    chain.mainnet_counterpart(),
+                    Chain::Bitcoin | Chain::Litecoin
+                ) =>
             {
                 Some(fee_rate_sat_vb.to_string())
             }
             _ => None,
         };
         use crate::registry::SendFeeField;
+        // The fee the build is held to: a signed transaction pays at most
+        // this, all a send costs beside its amount. Sui signs its own budget.
+        let holds_fee = (preview.is_some() || shape.fee_field != SendFeeField::None)
+            && shape.fee_field != SendFeeField::GasBudget;
         Ok(OwnedSendQuote {
             request: crate::send::SendExecutionRequest {
                 token_standard: holding.token_standard,
@@ -846,11 +846,12 @@ impl WalletService {
                 contract_address: preflight.token_contract_address,
                 token_decimals: preflight.token_decimals,
                 fee_rate_svb,
-                // Where a send chooses its coins (Bitcoin, Zcash), its fee
-                // follows what it spends and pays: the build reviews it
-                // exactly rather than taking the preview's.
+                // Where a send chooses its coins (Bitcoin, Zcash, a rune's),
+                // its fee follows what it spends and pays: the build prices
+                // it rather than paying the preview's.
                 fee_sat: if shape.fee_field == SendFeeField::FeeSats
                     && !chain.send_options_offered().coins
+                    && !rune
                 {
                     Some(crate::send::payload::fee_units(
                         &fee,
@@ -860,7 +861,7 @@ impl WalletService {
                     None
                 },
                 gas_budget: (shape.fee_field == SendFeeField::GasBudget).then(|| fee.clone()),
-                fee_amount: (shape.fee_field == SendFeeField::FeeAmount).then(|| fee.clone()),
+                fee_amount: holds_fee.then(|| fee.clone()),
                 evm_overrides: overrides,
                 memo,
                 coins: Vec::new(),

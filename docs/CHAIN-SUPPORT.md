@@ -130,7 +130,12 @@ transaction, the review of the built send states that fee, not the earlier
 quote's, and that review's digest is what a signature approves. A signed
 transaction that expired without being sent gives back the sequence, nonce or
 inputs it held when the next send needs them; one that carries no expiry holds
-them. A quote for a recipient the person entered prices the transfer to it
+them until it is discarded. Discarding is refused once a transaction was
+submitted, unless it failed and can no longer be included. Coin selection
+leaves out what a signed transaction already spends. A submitted transaction
+that no status read finds is closed as expired only once two servers each show
+what its network's section asks of one, or the only server where the network's
+endpoints are on one. A quote for a recipient the person entered prices the transfer to it
 where the recipient changes the cost (Tron, Filecoin, a Cosmos SDK network,
 Tezos, Cardano, Starknet, an Aptos token, VeChainThor's VTHO and a Solana
 token payment); with none
@@ -139,12 +144,21 @@ build prices or refuses the recipient. A Cosmos SDK or Cardano quote prices the
 memo entered and a Bitcoin quote the `OP_RETURN` output it adds, none when no
 memo is entered; a memo the build would refuse is priced as the longest the
 network takes. On Algorand, Hedera, Aptos, VeChainThor, the XRP Ledger,
-Stellar, Tron and Cardano a build that prices above the fee reviewed is
-refused, as it is on the EVM, UTXO and Substrate networks and NEAR. On the
+Stellar, Tron, Cardano, Solana, TON, Tezos and Monero a build that prices
+above the fee reviewed is refused, as it is on the EVM, UTXO and Substrate
+networks and NEAR. What is held is all the quote states beside the amount: a
+Solana token account's rent, a jetton's 0.1 TON, the storage a Tezos transfer
+burns and the output that carries a rune. A UTXO payment whose coins now make
+it dearer is refused too; one with a rate, coins or recipients of the person's
+own states its fee when built. On the
 Cosmos SDK networks, Filecoin and Starknet, whose prices move between blocks,
 a build priced a little above it is signed at the reviewed fee, out of the
 headroom the price carries, and one further above is refused; none pays more
-than the review. A send
+than the review. A review warns when the network fee is a tenth or more of
+everything sent: compared exactly where the fee is paid in the asset sent, and
+by value where it is not and both have a price. It does not warn on a test
+network, of a fee known to be worth less than one US dollar, or for an
+operation that moves no amount. A send
 to an address none of the user's wallets has paid warns of a new address: only
 a stored send of a non-zero amount of the network's coin or of a listed token
 counts as having paid one, not a payment received from the address, a transfer
@@ -1489,16 +1503,18 @@ nothing and below an empty account's rent-exempt minimum.
 
 **Staking.** Wallet-controlled stake account creation and delegation, full
 deactivation, unlocked withdrawal and simulated excess-lamport withdrawal. The
-staker and withdrawer authorities are checked, and a lockup by the simulation
-refusing. The review includes the stake account's rent. The payer's SOL is read
-before building and again before signing, ahead of the simulation: it must pay
-the network fee and, for a stake, the amount and the stake account's
-rent-exempt minimum, read from the network for its 200 bytes; and what the fee
-leaves, and what the whole transaction leaves (a withdrawal returns its amount
-to the payer), must each be nothing or at least an empty account's rent-exempt
-minimum. Rewards compound in the stake account; there is no separate claim.
-Dated mainnet simulations validate current instruction layouts with zero
-signatures and no broadcast.
+staker and withdrawer authorities are checked, and a lockup is read from the
+account. Positions are computed from the stake account, the Clock and
+StakeHistory sysvars and the network's rent today, as the stake program does;
+the reserve in the account's `Meta` is not used. The review includes the stake
+account's rent. The payer's SOL is read before building and again before
+signing, ahead of the simulation: it must pay the network fee and, for a stake,
+the amount and the stake account's rent-exempt minimum, read from the network
+for its 200 bytes; and what the fee leaves, and what the whole transaction
+leaves (a withdrawal returns its amount to the payer), must each be nothing or
+at least an empty account's rent-exempt minimum. Rewards compound in the stake
+account; there is no separate claim. Dated mainnet simulations validate current
+instruction layouts with zero signatures and no broadcast.
 
 **Messages.** Ed25519 over the message bytes; a message that reads as a Solana
 transaction is refused.
@@ -1771,9 +1787,13 @@ since any address may name any stake key. Koios answers a list at most 1,000
 rows at a time, and a node may answer fewer: each list is read page by page
 from one node in a fixed order (outputs by transaction and index, addresses by
 address) until a page comes back empty, and more than 10,000 rows are refused
-rather than read short; a balance is one such list of the wallet's addresses.
-Change returns to the wallet's own address, and each address a spend draws on
-witnesses it with its own payment key.
+rather than read short; a balance is one such list of the wallet's addresses. A
+request's keys are split to fit the node's body limit, and a key left
+unanswered is asked for again. An output that carries a reference script is
+counted in the balance and never spent: Conway charges for the script's bytes,
+and Koios states no size for a native script. Change returns to the wallet's
+own address, and each address a spend draws on witnesses it with its own
+payment key.
 
 A raw key is a validated 64-byte extended key, as 128 hex digits; it, and a
 watched address, holds no account key and reads its own address alone, and a
@@ -2126,13 +2146,15 @@ review states the most a session pays, its gas times its price. The on-chain
 delegator balances and Move simulation; validator identities alone do not prove
 delegation pools. A pool must be on the allowlist, and a stake must leave at
 least 10 APT of shares after the add-stake fee. Existing positions are found
-through the Aptos Indexer. Rewards compound in the pool. A stake, unlock or
-withdrawal is measured and signed as a transfer is: simulated with no account
-paying its gas, signed for half as much gas again as it used and at most 20,000
-units, at the node's gas unit price, a price of zero or above 10,000 octas
-refused; a simulation that reports more gas used than the transaction carried
-is refused. Holdings and delegation pools are read from the indexer to an empty
-page; more than 10,000 are refused.
+through the Aptos Indexer. Rewards compound in the pool. A pool counts in
+shares, so part of a balance unlocks or withdraws as entered or an octa less;
+any other amount is refused with the amount the pool would move. A stake,
+unlock or withdrawal is measured and signed as a transfer is: simulated with no
+account paying its gas, signed for half as much gas again as it used and at
+most 20,000 units, at the node's gas unit price, a price of zero or above
+10,000 octas refused; a simulation that reports more gas used than the
+transaction carried is refused. Holdings and delegation pools are read from the
+indexer to an empty page; more than 10,000 are refused.
 
 ## TON
 
@@ -2150,7 +2172,9 @@ account the stored address is for the key, and refuses an address no version
 gives it.
 
 **Transfers.** Send mode 3 alone, at the registry's fee of 0.007 TON rather
-than a quote. A wallet's first send (seqno 0) deploys its contract with the
+than a quote; a payment to a masterchain (`-1:`) account is quoted 0.01 TON
+more, and with a comment another 0.001 TON and 0.00001 TON a bit. A wallet's
+first send (seqno 0) deploys its contract with the
 message, and expires a minute after it is built like any other. A wallet's network account shows its contract state (active,
 uninitialized or frozen).
 
@@ -2178,6 +2202,9 @@ network flags checked first; raw, bounceable and non-bounceable aliases cannot
 create duplicate holdings. Jetton amounts use TEP-74's 120-bit integer range,
 including amounts beyond 64-bit units; values outside the wire format are
 refused before signing.
+
+The jetton list is read to its first short page; one that changes while it is
+read is refused, and so is one not ended past 10,000 wallets.
 
 **History.** TON Center v2 for TON and v3 for jettons.
 
@@ -2600,7 +2627,9 @@ carries no checksum, and until its tipset is final a reorganization can give
 its number to another actor. The other network's prefix, `0x…`, mixed case or
 a non-canonical address is refused. A message names no network, so one signed
 on either network is valid on the other at the same nonce; a phrase derives a
-different key on each (coin type 461 and 1).
+different key on each (coin type 461 and 1). A key a wallet signs with on one
+network is refused on the other, whether imported, copied or derived along a
+custom path.
 
 **Transfers.** The message is DAG-CBOR, signed with recoverable secp256k1 over
 BLAKE2b-256 of its CID. Gas is the node's estimate, its gas limit times fee cap

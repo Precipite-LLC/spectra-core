@@ -6,6 +6,7 @@ use serde::{Deserialize, Serialize};
 
 use super::state::{ResidentState, StateCommand, StateEvent};
 use super::token_preferences::MAX_TOKEN_DECIMALS;
+use crate::error::SpectraBridgeError;
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, uniffi::Record)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -355,14 +356,17 @@ pub fn app_settings_defaults() -> AppSettings {
 #[uniffi::export]
 pub fn app_settings_applying(settings: AppSettings, update: AppSettingUpdate) -> AppSettings {
     let mut settings = settings;
-    apply_app_setting(&mut settings, update);
+    // The command that stores the update gives the reason it is refused for.
+    let _ = apply_app_setting(&mut settings, update);
     settings
 }
 
-/// Apply one settings update, trimming strings and bounding numbers.
-/// Unknown chains and invalid SOCKS5 URLs leave state unchanged;
-/// `false` tells the caller to emit a refusal event.
-fn apply_app_setting(settings: &mut AppSettings, update: AppSettingUpdate) -> bool {
+/// Apply one settings update, trimming strings and bounding numbers, or
+/// refuse it with the reason, which leaves the settings as they were.
+fn apply_app_setting(
+    settings: &mut AppSettings,
+    update: AppSettingUpdate,
+) -> Result<(), SpectraBridgeError> {
     fn clamp<T: PartialOrd>(value: T, range: std::ops::RangeInclusive<T>) -> T {
         let (low, high) = range.into_inner();
         if value < low {
@@ -381,17 +385,14 @@ fn apply_app_setting(settings: &mut AppSettings, update: AppSettingUpdate) -> bo
             api,
             endpoint,
         } => {
-            let Ok(endpoint) =
-                crate::service::CustomEndpoint::validated(chain_id, api, endpoint, capabilities)
-            else {
-                return false;
-            };
+            let endpoint =
+                crate::service::CustomEndpoint::validated(chain_id, api, endpoint, capabilities)?;
             if settings.custom_endpoints.iter().any(|saved| {
                 saved.chain_id == endpoint.chain_id
                     && saved.api == endpoint.api
                     && saved.endpoint == endpoint.endpoint
             }) {
-                return false;
+                return Err(already_saved());
             }
             settings.custom_endpoints.insert(0, endpoint);
         }
@@ -421,16 +422,16 @@ fn apply_app_setting(settings: &mut AppSettings, update: AppSettingUpdate) -> bo
                 .iter()
                 .position(|saved| saved.chain_id == chain_id && saved.endpoint == endpoint)
             else {
-                return false;
+                return Err(SpectraBridgeError::invalid(
+                    "The endpoint being edited is no longer saved",
+                ));
             };
-            let Ok(replacement) = crate::service::CustomEndpoint::validated(
+            let replacement = crate::service::CustomEndpoint::validated(
                 chain_id,
                 api,
                 new_endpoint,
                 capabilities,
-            ) else {
-                return false;
-            };
+            )?;
             // Another saved endpoint already says the same; the one edited
             // may of course say what it said before.
             if settings
@@ -444,7 +445,7 @@ fn apply_app_setting(settings: &mut AppSettings, update: AppSettingUpdate) -> bo
                         && saved.endpoint == replacement.endpoint
                 })
             {
-                return false;
+                return Err(already_saved());
             }
             settings.custom_endpoints[index] = replacement;
         }
@@ -469,10 +470,10 @@ fn apply_app_setting(settings: &mut AppSettings, update: AppSettingUpdate) -> bo
             if value.trim().is_empty() {
                 settings.tor_custom_proxy_address = default_tor_custom_proxy_address();
             } else {
-                let Some(parsed) = parsed_socks5_proxy(&value) else {
-                    return false;
-                };
-                settings.tor_custom_proxy_address = parsed;
+                settings.tor_custom_proxy_address =
+                    parsed_socks5_proxy(&value).ok_or_else(|| {
+                        SpectraBridgeError::invalid("Enter a SOCKS5 proxy as socks5://host:port")
+                    })?;
             }
         }
         AppSettingUpdate::LargeMovementAlertPercentThreshold { value } => {
@@ -483,7 +484,27 @@ fn apply_app_setting(settings: &mut AppSettings, update: AppSettingUpdate) -> bo
             settings.large_movement_alert_usd_threshold = clamp(value, LARGE_MOVEMENT_USD_RANGE)
         }
     }
-    true
+    Ok(())
+}
+
+/// The user's own endpoints hold one of each URL and API on a network.
+fn already_saved() -> SpectraBridgeError {
+    SpectraBridgeError::invalid("This URL is already saved for this API type")
+}
+
+/// Apply one settings update to the state, or refuse it with the reason and
+/// leave the state as it was.
+pub(crate) fn set_app_setting(
+    state: &mut ResidentState,
+    update: AppSettingUpdate,
+) -> Result<Vec<StateEvent>, SpectraBridgeError> {
+    let before = state.settings.clone();
+    apply_app_setting(&mut state.settings, update)?;
+    Ok(if state.settings == before {
+        Vec::new()
+    } else {
+        vec![StateEvent::AppSettingChanged]
+    })
 }
 
 /// Store a pin set: trimmed, de-duplicated with the first occurrence winning,
@@ -514,14 +535,9 @@ pub(super) fn reduce(
     events: &mut Vec<StateEvent>,
 ) {
     match command {
+        // The service calls `set_app_setting` itself, for the reason.
         StateCommand::SetAppSetting { update } => {
-            let before = state.settings.clone();
-            let accepted = apply_app_setting(&mut state.settings, update);
-            if !accepted {
-                events.push(StateEvent::AppSettingRejected);
-            } else if state.settings != before {
-                events.push(StateEvent::AppSettingChanged);
-            }
+            events.extend(set_app_setting(state, update).unwrap_or_default())
         }
         StateCommand::ResetAppSettings => {
             let before = std::mem::take(&mut state.settings);

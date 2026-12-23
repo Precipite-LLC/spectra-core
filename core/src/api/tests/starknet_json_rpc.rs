@@ -85,15 +85,19 @@ fn a_status_is_confirmed_once_a_block_accepted_it() {
 #[test]
 fn an_error_object_is_an_answer_with_its_code() {
     // As PublicNode answered a counterfactual account's class on 2026-11-24.
+    let asked = json!(1);
     let missing = decode(
         "starknet_getClassHashAt",
+        &asked,
         json!({"jsonrpc": "2.0", "error": {"code": 20, "message": "Contract not found"}, "id": 1}),
     )
     .unwrap()
     .unwrap_err();
     assert_eq!(missing.code, CONTRACT_NOT_FOUND);
+    // One the node could not read the request of carries no id.
     let refused = decode(
         "starknet_addInvokeTransaction",
+        &asked,
         json!({"error": {"code": 55, "message": "Account validation failed", "data": "argent/invalid-owner-sig"}}),
     )
     .unwrap()
@@ -104,12 +108,36 @@ fn an_error_object_is_an_answer_with_its_code() {
             .contains("argent/invalid-owner-sig")
     );
     assert_eq!(
-        decode("starknet_chainId", json!({"result": "0x534e5f4d41494e"}))
-            .unwrap()
-            .unwrap(),
+        decode(
+            "starknet_chainId",
+            &asked,
+            json!({"id": 1, "result": "0x534e5f4d41494e"})
+        )
+        .unwrap()
+        .unwrap(),
         json!("0x534e5f4d41494e")
     );
-    assert!(decode("starknet_chainId", json!({"id": 1})).is_err());
+    assert!(decode("starknet_chainId", &asked, json!({"id": 1})).is_err());
+}
+
+/// A result or an error under another id, or a result under none, is the
+/// answer to another request: a balance read as the chain id's, or the
+/// "not found" of another account's class.
+#[test]
+fn an_answer_to_another_request_is_refused() {
+    for answer in [
+        json!({"id": 2, "result": "0x1"}),
+        json!({"id": "1", "result": "0x1"}),
+        json!({"id": null, "result": "0x1"}),
+        json!({"result": "0x1"}),
+        json!({"id": 2, "error": {"code": 20, "message": "Contract not found"}}),
+    ] {
+        let error = decode("starknet_call", &json!(1), answer.clone()).unwrap_err();
+        assert!(
+            error.to_string().contains("another request"),
+            "{answer}: {error}"
+        );
+    }
 }
 
 #[test]

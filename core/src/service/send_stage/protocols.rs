@@ -74,6 +74,32 @@ pub(super) fn fee_within_review(
         .map_or(priced, |reviewed| priced.min(reviewed)))
 }
 
+/// Refuse a payment built from chosen coins, or Monero's outputs, that pays a
+/// higher fee than `request` was reviewed at ([`require_reviewed_fee`]). Its
+/// fee follows what it spends, and what is left over below the least output
+/// joins it, so coins that came or went since the quote raise it even at the
+/// reviewed rate, or beside a reviewed fee. A request whose options the quote
+/// did not price carries no such figure
+/// ([`crate::send::SendOptions::apply`]).
+fn require_quoted_spend(
+    chain: Chain,
+    request: &crate::send::SendExecutionRequest,
+    prepared: &PreparedPayload,
+) -> Result<(), SpectraBridgeError> {
+    let fee = match prepared {
+        PreparedPayload::AccountTransfer(prepared) => u128::from(prepared.fee),
+        PreparedPayload::Litecoin(prepared) | PreparedPayload::Peercoin(prepared) => {
+            u128::from(prepared.fee)
+        }
+        PreparedPayload::LitecoinPegIn(prepared) => {
+            u128::from(prepared.mweb_fee) + u128::from(prepared.canonical_fee)
+        }
+        PreparedPayload::Monero(prepared) => u128::from(prepared.fee),
+        _ => return Ok(()),
+    };
+    require_reviewed_fee(chain, request, fee)
+}
+
 impl WalletService {
     /// Verify the persisted transaction against current chain state without
     /// substituting new fields. Used before signing and before its first send.
@@ -193,7 +219,7 @@ impl WalletService {
         if chain.is_cosmos() {
             return self.prepare_cosmos(chain, request, sender, staged).await;
         }
-        Ok(match chain.mainnet_counterpart() {
+        let prepared = match chain.mainnet_counterpart() {
             Chain::Xrp => self.prepare_xrp(chain, request, sender, staged).await?,
             Chain::Stellar => self.prepare_stellar(chain, request, sender, staged).await?,
             Chain::Ton => self.prepare_ton(chain, request, sender, staged).await?,
@@ -260,7 +286,9 @@ impl WalletService {
                     "Transparent preparation unavailable for this protocol",
                 ));
             }
-        })
+        };
+        require_quoted_spend(chain, request, &prepared)?;
+        Ok(prepared)
     }
 
     pub(super) async fn sign_staged_protocol(

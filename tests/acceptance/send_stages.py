@@ -4,8 +4,9 @@
 Build, sign and broadcast each run in their own process on one store: the
 signed send is read back as signed, nothing reaches the node until
 `broadcast-signed --yes`, and a retry sends the same bytes. Two processes
-racing to sign sends at one nonce: one wins, the other is refused. What each
-stage checks is core's, tested with `cargo test`.
+racing to sign sends at one nonce: one wins, the other is refused, until the
+winner is discarded with `send discard --yes`. What each stage checks is
+core's, tested with `cargo test`.
 """
 import concurrent.futures
 
@@ -61,5 +62,21 @@ if __name__ == '__main__':
             raced = list(workers.map(sign, contenders))
         assert sum(r.returncode == 0 for r in raced) == 1, [(r.stdout, r.stderr) for r in raced]
         assert any('reserved' in r.stdout for r in raced if r.returncode), [(r.stdout, r.stderr) for r in raced]
+        assert len(state['submitted']) == 2, state['submitted']
+
+        # The winner is deleted only with --yes, and then its nonce is the
+        # loser's to sign at. The submitted send is not deleted at all.
+        winner, loser = (0, 1) if raced[0].returncode == 0 else (1, 0)
+        kept = spectra.process('send', 'discard', contenders[winner]['id'])
+        assert kept.returncode == 2 and 'stays valid' in kept.stdout, (kept.stdout, kept.stderr)
+        assert spectra.run('send', 'inspect', contenders[winner]['id'])['artifact']['stage'] == 'Signed'
+        gone = spectra.run('send', 'discard', contenders[winner]['id'], '--yes')
+        assert gone['discarded'] == contenders[winner]['id'], gone
+        listed = [artifact['id'] for artifact in spectra.run('send', 'list')['artifacts']]
+        assert contenders[winner]['id'] not in listed and contenders[loser]['id'] in listed, listed
+        resigned = sign(contenders[loser])
+        assert resigned.returncode == 0, (resigned.stdout, resigned.stderr)
+        refused = spectra.process('send', 'discard', signed['id'], '--yes')
+        assert refused.returncode and 'cannot be discarded' in refused.stdout, (refused.stdout, refused.stderr)
         assert len(state['submitted']) == 2, state['submitted']
     print('transparent send stage acceptance passed')

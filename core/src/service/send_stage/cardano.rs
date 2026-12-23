@@ -1,6 +1,7 @@
 //! Cardano: building, revalidating, signing and expiring its staged
 //! transactions.
 use super::protocols::{StagedAmount, protocol_u64, require_reviewed_fee};
+use super::utxo::{HeldOutpoints, spent_by_signed};
 use super::*;
 use crate::api::error::ApiError;
 use crate::send::payload::SignedPayload;
@@ -36,7 +37,8 @@ impl WalletService {
                 let message = crate::send::cardano::message_lines(
                     crate::send::payment_memo::PaymentMemo::text(request.memo.as_ref(), chain)?,
                 );
-                let utxos = self.cardano_inputs(chain, sender).await?;
+                let (utxos, held_back) = self.cardano_unspent(chain, sender).await?;
+                let (utxos, spent) = self.unheld_cardano_inputs(chain, utxos).await?;
                 crate::send::cardano::PreparedCardanoTransaction::plan(
                     &utxos,
                     &client.fetch_protocol_params().await?,
@@ -50,7 +52,14 @@ impl WalletService {
                         .ok_or_else(|| SpectraBridgeError::failure("Slot overflow"))?,
                     None,
                     &message,
-                )?
+                )
+                .map_err(|error| {
+                    if spent.is_empty() {
+                        short_of_held_back(error, &transfer, &held_back)
+                    } else {
+                        short_of_spent(error, &spent)
+                    }
+                })?
             }
             _ => {
                 return Err(SpectraBridgeError::failure("Not a Cardano network"));
@@ -220,7 +229,7 @@ impl WalletService {
         let endpoints = self
             .endpoints_for(chain, &[EndpointCapability::Verification])
             .await?;
-        Ok(crate::api::http::race(&endpoints, |endpoint| {
+        Ok(UnlandedSend::prove(&endpoints, |endpoint| {
             let inputs = &inputs;
             async move {
                 let node = KoiosClient::new(Arc::new(vec![endpoint]));
@@ -251,15 +260,121 @@ impl WalletService {
     }
 }
 
+/// The refusal of a transaction the wallet's free outputs cannot fund: where a
+/// signed send already spends others of them, it names that send.
+pub(in crate::service) fn short_of_spent(
+    error: crate::send::error::SendError,
+    spent: &HeldOutpoints,
+) -> SpectraBridgeError {
+    match error {
+        crate::send::error::SendError::InsufficientFunds(_) => {
+            spent_by_signed(spent).unwrap_or_else(|| error.into())
+        }
+        error => error.into(),
+    }
+}
+
+/// The refusal of a transfer the spendable outputs cannot fund: where some of
+/// what it lacks is in the outputs [`WalletService::cardano_unspent`] holds
+/// back, it says so.
+fn short_of_held_back(
+    error: crate::send::error::SendError,
+    transfer: &crate::send::cardano::CardanoTransfer,
+    held_back: &[crate::send::cardano::CardanoInput],
+) -> SpectraBridgeError {
+    use crate::send::cardano::CardanoTransfer;
+    if held_back.is_empty() || !matches!(error, crate::send::error::SendError::InsufficientFunds(_))
+    {
+        return error.into();
+    }
+    if let CardanoTransfer::Asset { asset, .. } = transfer {
+        let asset = asset.identifier();
+        let held = |output: &crate::send::cardano::CardanoInput| {
+            output.assets.iter().any(|amount| amount.asset == asset)
+        };
+        if held_back.iter().any(held) {
+            return SpectraBridgeError::refused(
+                "Not enough of this token can be sent: some is in an output that carries a reference script, which Spectra does not spend.",
+                [""; 0],
+            );
+        }
+    }
+    let lovelace = held_back
+        .iter()
+        .map(|output| u128::from(output.lovelace))
+        .sum();
+    SpectraBridgeError::refused(
+        "Not enough ADA can be sent: %@ ADA is in outputs that carry a reference script, which Spectra does not spend.",
+        [crate::amount::decimal::from_units(lovelace, 6)],
+    )
+}
+
 impl WalletService {
-    /// Every unspent output of the wallet at `address`, across its
-    /// account's used addresses, with the assets each holds and where its
-    /// key is.
+    /// Those of `inputs` that no signed send already spends: what a new
+    /// transaction and its quote choose from; and beside them the ones left
+    /// out, each with the id of the send that spends it. The check before
+    /// signing reads them all, the ones it signs for among them.
+    pub(in crate::service) async fn unheld_cardano_inputs(
+        &self,
+        chain: Chain,
+        inputs: Vec<crate::send::cardano::CardanoInput>,
+    ) -> Result<(Vec<crate::send::cardano::CardanoInput>, HeldOutpoints), SpectraBridgeError> {
+        let outpoints = inputs
+            .iter()
+            .map(|input| {
+                let txid = input
+                    .tx_hash
+                    .parse::<crate::api::utxo::Txid>()
+                    .map_err(|_| {
+                        SpectraBridgeError::invalid("The indexer reported an invalid txid")
+                    })?;
+                Ok((txid, input.tx_index))
+            })
+            .collect::<Result<Vec<_>, SpectraBridgeError>>()?;
+        let held = self
+            .held_outpoints(chain, outpoints.iter().copied())
+            .await?;
+        let free = inputs
+            .into_iter()
+            .zip(outpoints)
+            .filter(|(_, outpoint)| !held.contains_key(outpoint))
+            .map(|(input, _)| input)
+            .collect();
+        Ok((free, held))
+    }
+
+    /// The unspent outputs a transaction of the wallet at `address` may
+    /// spend: [`Self::cardano_unspent`]'s first.
     pub(in crate::service) async fn cardano_inputs(
         &self,
         chain: Chain,
         address: &str,
     ) -> Result<Vec<crate::send::cardano::CardanoInput>, SpectraBridgeError> {
+        Ok(self.cardano_unspent(chain, address).await?.0)
+    }
+
+    /// Every unspent output of the wallet at `address`, across its
+    /// account's used addresses, with the assets each holds and where its
+    /// key is: those a transaction may spend, then those held back.
+    ///
+    /// An output that carries a reference script is held back. Conway charges
+    /// every transaction that spends one for the script's bytes, 15 lovelace
+    /// each and a fifth more for each 25,600 (`getConwayMinFeeTx`), beside
+    /// the linear fee [`crate::send::cardano`] prices, and Koios gives no size
+    /// for a native script. Whoever put a script there meant it to stay, and
+    /// anyone can send such an output to any address, so one is never spent
+    /// rather than have the node refuse the send it was selected for.
+    async fn cardano_unspent(
+        &self,
+        chain: Chain,
+        address: &str,
+    ) -> Result<
+        (
+            Vec<crate::send::cardano::CardanoInput>,
+            Vec<crate::send::cardano::CardanoInput>,
+        ),
+        SpectraBridgeError,
+    > {
         let client = KoiosClient::new(
             self.endpoints_for(chain, &[EndpointCapability::Utxo])
                 .await?,
@@ -267,34 +382,40 @@ impl WalletService {
         let owned = self
             .cardano_owned_addresses(&client, chain, address)
             .await?;
-        client
+        let (held_back, spendable): (Vec<_>, Vec<_>) = client
             .fetch_utxos(&crate::service::cardano_account::addresses(&owned))
             .await?
             .into_iter()
-            .map(|utxo| {
-                let path = owned
-                    .iter()
-                    .find(|owned| owned.address == utxo.address)
-                    .and_then(|owned| owned.path);
-                Ok(crate::send::cardano::CardanoInput {
-                    address: utxo.address,
-                    path,
-                    assets: utxo
-                        .assets
+            .partition(|utxo| utxo.reference_script);
+        let inputs = |utxos: Vec<crate::api::koios::CardanoUtxo>| {
+            utxos
+                .into_iter()
+                .map(|utxo| {
+                    let path = owned
                         .iter()
-                        .map(|asset| {
-                            Ok(crate::send::cardano::CardanoAssetAmount {
-                                asset: asset.id()?.identifier(),
-                                quantity: asset.amount()?,
+                        .find(|owned| owned.address == utxo.address)
+                        .and_then(|owned| owned.path);
+                    Ok(crate::send::cardano::CardanoInput {
+                        address: utxo.address,
+                        path,
+                        assets: utxo
+                            .assets
+                            .iter()
+                            .map(|asset| {
+                                Ok(crate::send::cardano::CardanoAssetAmount {
+                                    asset: asset.id()?.identifier(),
+                                    quantity: asset.amount()?,
+                                })
                             })
-                        })
-                        .collect::<Result<_, ApiError>>()?,
-                    tx_hash: utxo.tx_hash,
-                    tx_index: utxo.tx_index,
-                    lovelace: utxo.lovelace,
+                            .collect::<Result<_, ApiError>>()?,
+                        tx_hash: utxo.tx_hash,
+                        tx_index: utxo.tx_index,
+                        lovelace: utxo.lovelace,
+                    })
                 })
-            })
-            .collect()
+                .collect::<Result<Vec<_>, SpectraBridgeError>>()
+        };
+        Ok((inputs(spendable)?, inputs(held_back)?))
     }
 }
 

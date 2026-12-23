@@ -609,6 +609,15 @@ async fn litecoin_build_boundaries_default_fee_covers_many_inputs_and_respects_e
                 })
         );
         req.fee_sat = Some(50);
+        // The signed send holds every coin, and says so, until it is
+        // discarded.
+        let refused = wallet
+            .build_send(req.clone())
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(refused.contains(&signed.id), "{refused}");
+        wallet.discard_send(signed.id).await.unwrap();
         let explicit = wallet.build_send(req).await.unwrap();
         let explicit = wallet.load_send_artifact(explicit.id).await.unwrap();
         let PreparedPayload::Litecoin(prepared) = explicit.prepared else {

@@ -6,7 +6,7 @@
 //! names that key, which only signing has: its first transfer is limited by
 //! the protocol's own costs for a reveal and for a transfer to an implicit
 //! account, and is simulated with its key just before it is signed.
-use super::protocols::{StagedAmount, protocol_u64};
+use super::protocols::{StagedAmount, protocol_u64, require_reviewed_fee};
 use super::*;
 use crate::api::tezos_rpc::{
     TezosAccount, TezosBlock, TezosClient, TezosConsumption, TezosContent,
@@ -258,10 +258,11 @@ impl WalletService {
                 [symbol, required.as_str(), symbol],
             ));
         }
-        request.fee_amount = Some(crate::amount::decimal::from_units(
-            network_cost(chain, &prepared)?,
-            decimals,
-        ));
+        // The quote priced this transfer and the costliest one the account
+        // could send, so only the network's state can have raised it.
+        let cost = network_cost(chain, &prepared)?;
+        require_reviewed_fee(chain, request, cost)?;
+        request.fee_amount = Some(crate::amount::decimal::from_units(cost, decimals));
         Ok(PreparedPayload::Tezos(prepared))
     }
 
@@ -419,7 +420,8 @@ impl WalletService {
         let nodes = self
             .endpoints_for(chain, &[EndpointCapability::Verification])
             .await?;
-        crate::api::http::race(&nodes, |endpoint| async move {
+        let proved = |_: &()| true;
+        crate::api::http::race_agreed(&nodes, proved, |endpoint| async move {
             let node = TezosClient::new(Arc::new(vec![endpoint]));
             let settled = node.fetch_block(depth).await?;
             if settled.level < last {
@@ -472,6 +474,20 @@ impl WalletService {
         address: &str,
         destination: Option<&str>,
     ) -> Result<SendPreview, SpectraBridgeError> {
+        self.quote_tezos_send(chain, address, destination, None)
+            .await
+    }
+
+    /// [`Self::preview_tezos_send`] for a transfer of `amount` mutez. What a
+    /// contract's code costs can turn on the amount it is paid, so one paid
+    /// less than the most the account can send is priced at that amount too.
+    pub(in crate::service) async fn quote_tezos_send(
+        &self,
+        chain: Chain,
+        address: &str,
+        destination: Option<&str>,
+        amount: Option<u128>,
+    ) -> Result<SendPreview, SpectraBridgeError> {
         let client = self
             .tezos_client(
                 chain,
@@ -506,13 +522,22 @@ impl WalletService {
                 cost_of(&mut plan, most)?.max(least)
             }
         };
+        let most = balance.saturating_sub(cost);
+        let cost = match amount.filter(|amount| (2..most).contains(amount)) {
+            Some(amount) if named.is_some() && !decode_address(destination)?.is_implicit() => {
+                plan.limit(&client, chain, address, destination, protocol_u64(amount)?)
+                    .await?;
+                cost_of(&mut plan, amount)?.max(cost)
+            }
+            _ => cost,
+        };
         let units = |amount: u128| {
             crate::amount::decimal::from_units(amount, u32::from(chain.native_decimals()))
         };
         Ok(SendPreview {
             estimated_network_fee: units(cost),
             spendable_balance: units(balance),
-            max_sendable: units(balance.saturating_sub(cost)),
+            max_sendable: units(most),
             // A contract's code could cost anything, so the quote with none
             // named holds for a tz address only, and the build prices the
             // recipient itself.

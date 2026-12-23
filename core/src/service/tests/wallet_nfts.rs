@@ -655,6 +655,17 @@ async fn a_cardano_wallet_lists_its_nfts_apart_from_its_tokens_and_sends_one() {
         carried
     );
     wallet.sign(&built).await.unwrap();
+    // The signed transfer spends the wallet's one output, so another waits
+    // until it is discarded.
+    let error = refusal(send(HANDLES, HANDLE).await);
+    assert!(
+        error.contains(&format!(
+            "the signed transaction {} already spends",
+            built.id
+        )),
+        "{error}"
+    );
+    wallet.service.discard_send(built.id.clone()).await.unwrap();
     // A stored transfer whose first output no longer pays the token alone
     // to the recipient is not signed.
     let handle = send(HANDLES, HANDLE).await.unwrap();

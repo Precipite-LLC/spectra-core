@@ -132,8 +132,13 @@ impl SecretStore for InMemorySecretStore {
 ///
 /// Layout is `<root>/<bucket>/<encoded-key>`, one file per secret, where
 /// `bucket` is [`SecretClass::bucket`]. Writes are atomic per key: the value
-/// goes to a temporary file in the same directory and is then renamed over the
-/// destination, so a crash mid-write cannot leave a truncated secret behind.
+/// goes to a temporary file of the write's own in the same directory and is
+/// then renamed over the destination, so neither a crash mid-write nor another
+/// process writing the same key can leave a truncated secret behind.
+///
+/// A device key is written once: the temporary file is linked into place,
+/// which fails where the key already is, and the one there stands. Of two
+/// processes that each mint one on first use, both then read the same key.
 ///
 /// See the module docs for the (limited) protection this offers.
 #[derive(Debug, Clone)]
@@ -185,13 +190,25 @@ impl SecretStore for FileSecretStore {
 
         let path = self.secret_path(kind, &key)?;
         // Same-directory temp file keeps the rename on one filesystem, which is
-        // what makes it atomic.
-        let temp = path.with_extension("tmp");
-        write_private(&temp, &value)?;
-        std::fs::rename(&temp, &path).map_err(|e| {
+        // what makes it atomic. Its name is this write's alone: two processes
+        // sharing one could put a half-written value in place.
+        let temp = path.with_extension(format!("{:016x}.tmp", rand::random::<u64>()));
+        let placed = write_private(&temp, &value).and_then(|()| {
+            if kind != SecretClass::DeviceKey {
+                return std::fs::rename(&temp, &path)
+                    .map_err(|e| backend(&path, "rename into place", &e));
+            }
+            match std::fs::hard_link(&temp, &path) {
+                Ok(()) => Ok(()),
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => Ok(()),
+                Err(e) => Err(backend(&path, "link into place", &e)),
+            }
+        });
+        // A rename took it; a link, or a failure, leaves it.
+        if kind == SecretClass::DeviceKey || placed.is_err() {
             let _ = std::fs::remove_file(&temp);
-            backend(&path, "rename into place", &e)
-        })
+        }
+        placed
     }
 
     fn delete_secret(&self, kind: SecretClass, key: String) -> Result<(), SecretStoreError> {
@@ -229,7 +246,7 @@ fn write_private(path: &Path, value: &str) -> Result<(), SecretStoreError> {
     use std::io::Write;
 
     let mut options = std::fs::OpenOptions::new();
-    options.write(true).create(true).truncate(true);
+    options.write(true).create_new(true);
     #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt;
@@ -362,6 +379,59 @@ mod tests {
         let root = temp_root("conforms");
         let store = FileSecretStore::new(&*root).unwrap();
         assert_conforms(&store);
+    }
+
+    /// Processes that each mint a device key on first use write it at once:
+    /// one is kept, whole, every writer then reads it, and a later write
+    /// leaves it. Nothing else is left in the bucket.
+    #[test]
+    fn the_first_device_key_written_is_the_one_kept() {
+        let root = temp_root("device-key");
+        let read = || {
+            FileSecretStore::new(&*root)
+                .unwrap()
+                .load_secret(SecretClass::DeviceKey, "signing-material".into())
+                .unwrap()
+        };
+        let start = std::sync::Barrier::new(8);
+        let seen: Vec<(String, String)> = std::thread::scope(|scope| {
+            let writers: Vec<_> = (0..8)
+                .map(|writer| {
+                    let (root, start, read) = (&*root, &start, &read);
+                    scope.spawn(move || {
+                        let store = FileSecretStore::new(root).unwrap();
+                        let minted = format!("key {writer}").repeat(1000);
+                        start.wait();
+                        store
+                            .save_secret(
+                                SecretClass::DeviceKey,
+                                "signing-material".into(),
+                                minted.clone(),
+                            )
+                            .unwrap();
+                        (minted, read())
+                    })
+                })
+                .collect();
+            writers.into_iter().map(|w| w.join().unwrap()).collect()
+        });
+        let kept = read();
+        assert!(seen.iter().any(|(minted, _)| *minted == kept));
+        assert!(seen.iter().all(|(_, read)| *read == kept));
+
+        FileSecretStore::new(&*root)
+            .unwrap()
+            .save_secret(
+                SecretClass::DeviceKey,
+                "signing-material".into(),
+                "later".into(),
+            )
+            .unwrap();
+        assert_eq!(read(), kept);
+        assert_eq!(
+            std::fs::read_dir(root.join("device_key")).unwrap().count(),
+            1
+        );
     }
 
     #[test]

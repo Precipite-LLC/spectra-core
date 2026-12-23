@@ -7,7 +7,7 @@ use zeroize::Zeroizing;
 
 mod algorand;
 mod aptos;
-mod cardano;
+pub(super) mod cardano;
 pub(super) mod cosmos;
 mod evm;
 mod evm_replacement;
@@ -96,6 +96,10 @@ pub struct SendProgress {
     /// A submitted staking action whose execution is not settled can have its
     /// status read again (`recheck_staking`).
     pub can_recheck: bool,
+    /// Nothing of it was ever submitted, so it can be deleted
+    /// (`discard_send`). A rebuilt staking action's funding was: its record
+    /// says so.
+    pub can_discard: bool,
 }
 
 impl SendProgress {
@@ -104,6 +108,9 @@ impl SendProgress {
         transaction: Option<crate::store::persistence_models::TransactionRecord>,
     ) -> Self {
         let submitted = !artifact.attempts.is_empty();
+        let recorded = transaction
+            .as_ref()
+            .is_some_and(|record| record.id == artifact.id);
         // A record speaks for what was submitted. A repaired staking action
         // keeps its id but has been rebuilt since its record was written,
         // and has no submission of its own yet.
@@ -165,6 +172,7 @@ impl SendProgress {
             can_rebroadcast,
             can_repair,
             can_recheck,
+            can_discard: !submitted && !recorded,
         }
     }
 }
@@ -233,6 +241,17 @@ impl WalletService {
             Ok(this.load_send_artifact(id).await?.view)
         })
         .await
+    }
+
+    /// Delete a transaction that will not be sent, and give back the coins,
+    /// nonce or sequence it reserved. Only one that was never submitted, or
+    /// that failed and that the network can no longer include: any other may
+    /// still land, and what it spends is not free. Discarding signs nothing
+    /// and tells the network nothing: a copy of a signed transaction held
+    /// elsewhere stays valid, and can still be sent from there.
+    pub async fn discard_send(&self, id: String) -> Result<(), SpectraBridgeError> {
+        let this = self.clone();
+        crate::service::worker::run(async move { this.discard_stored_send(id).await }).await
     }
 
     /// Where a staged transaction stands and what may be done with it now,
@@ -317,6 +336,8 @@ impl WalletService {
             // What the transaction consumes, read from the reviewed artifact
             // before anything is signed: a payload that cannot say refuses.
             let reservations = stored.reservations()?;
+            this.refuse_unresolved_repeat(&stored, &reservations)
+                .await?;
             let submission = match &stored.prepared {
                 PreparedPayload::ZcashShielded(p) => {
                     this.sign_zcash_shielded(&stored, p, password.as_ref().map(|p| p.as_str()))
@@ -358,8 +379,8 @@ impl WalletService {
             stored.submission = Some(submission);
             stored.signed_digest = stored.submission_digest()?;
             stored.view.revision += 1;
-            this.release_expired_reservations(&stored, &reservations)
-                .await?;
+            // Frees what an expired one held; any other holder refuses the save.
+            this.reserved_by(chain, &reservations).await?;
             this.save_send_artifact(&stored, &reservations).await?;
             Ok(stored.view)
         })
@@ -426,56 +447,131 @@ impl WalletService {
         new: crate::send::stages::NewArtifact,
     ) -> Result<SendArtifact, SpectraBridgeError> {
         let state = self.app_state().await;
-        let fee_asset = new.request.chain_id.fee_holding_template();
-        let stored = StoredSend::prepared(new, |fee| {
-            super::valuation::display_value_of(&state, &fee_asset, fee)
+        let stored = StoredSend::prepared(new, |request, fee| {
+            super::send_preflight::review_values(&state, request, fee)
         })?;
         self.save_send_artifact(&stored, &[]).await?;
         Ok(stored.view)
     }
 
-    /// Free what an expired signed transaction still reserves of what
-    /// `stored` is about to: its sequence, nonce or inputs. A transaction
-    /// the network can no longer include consumes nothing, and one that was
-    /// included moved the counter on, so `stored`, built on what the network
-    /// holds now, does not ask for the same resource. A holder that has not
-    /// expired, or whose expiry cannot be read, keeps its reservation, and
-    /// storing `stored` is then refused.
-    async fn release_expired_reservations(
+    /// Which signed send holds each of `reservations` on `chain`, by the
+    /// reservation's key and the send's id; one that is free is not in the
+    /// answer. A send that has expired gives back what it holds first: a
+    /// transaction the network can no longer include consumes nothing, and
+    /// one that was included moved the counter on or spent the coin, so what
+    /// is built on what the network holds now does not ask for it. A holder
+    /// that has not expired, or whose expiry cannot be read, keeps what it
+    /// reserves.
+    pub(super) async fn reserved_by(
         &self,
-        stored: &StoredSend,
+        chain: Chain,
         reservations: &[crate::send::reservation::Reservation],
-    ) -> Result<(), SpectraBridgeError> {
+    ) -> Result<std::collections::HashMap<String, String>, SpectraBridgeError> {
         if reservations.is_empty() {
-            return Ok(());
+            return Ok(Default::default());
         }
-        let chain = stored.view.chain_id;
         let resources: Vec<String> = reservations.iter().map(|r| r.key(chain)).collect();
         let db = self.bound_database().await?;
-        let id = stored.view.id.clone();
-        let holders = {
+        let mut held = {
             let db = db.clone();
             tokio::task::spawn_blocking(move || {
-                crate::wallet_db::send_reservation_holders(&db, &resources, &id)
+                crate::wallet_db::send_reservation_holders(&db, &resources)
             })
             .await??
         };
-        for holder in holders {
+        let holders: std::collections::HashSet<String> = held.values().cloned().collect();
+        for id in holders {
+            // One this build cannot read cannot be asked whether it expired.
+            let Ok(holder) = self.load_send_artifact(id.clone()).await else {
+                continue;
+            };
             if holder.submission.is_none()
                 || !self
-                    .signed_send_expired(holder.view.chain_id, &holder)
+                    .signed_send_expired(chain, &holder)
                     .await
                     .unwrap_or(false)
             {
                 continue;
             }
+            held.retain(|_, holder| *holder != id);
             let _writer = self.state_writer.lock().await;
             let db = db.clone();
             tokio::task::spawn_blocking(move || {
-                crate::wallet_db::send_release_reservations(&db, &holder.view.id)
+                crate::wallet_db::send_release_reservations(&db, &id)
             })
             .await??;
         }
+        Ok(held)
+    }
+
+    /// Refuse to sign the payment another send makes while nobody knows what
+    /// became of that one: it was submitted, no node said it took it, and it
+    /// has not settled. The network may take both, each on its own coins or
+    /// nonce, and the recipient would be paid twice. Not when the two
+    /// consume one resource, as a replacement and what it replaces do: only
+    /// one of those can land.
+    async fn refuse_unresolved_repeat(
+        &self,
+        stored: &StoredSend,
+        reservations: &[crate::send::reservation::Reservation],
+    ) -> Result<(), SpectraBridgeError> {
+        let db = self.bound_database().await?;
+        let chain = stored.view.chain_id;
+        let wallet = stored.view.wallet_id.clone();
+        let unresolved = tokio::task::spawn_blocking(move || {
+            crate::wallet_db::sends_of_unknown_outcome(&db, chain, &wallet)
+        })
+        .await??;
+        for earlier in unresolved {
+            if earlier.view.id != stored.view.id
+                && super::send_execution::same_payment(&earlier, stored)
+                && !earlier
+                    .reservations()?
+                    .iter()
+                    .any(|reservation| reservations.contains(reservation))
+            {
+                return Err(SpectraBridgeError::failed(
+                    super::send_execution::UNRESOLVED,
+                    [&earlier.view.id],
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    /// [`Self::discard_send`], under the sender's lock a broadcast takes, so
+    /// neither sees the other half done. Another process is held off by the
+    /// revision: a broadcast stores its attempts over the revision it read
+    /// before it sends anything, so one that finds the send gone sends
+    /// nothing, and a discard that finds it moved on deletes nothing.
+    pub(super) async fn discard_stored_send(&self, id: String) -> Result<(), SpectraBridgeError> {
+        let initial = self.load_send_artifact(id.clone()).await?;
+        let chain = initial.view.chain_id;
+        let _guard = self.lock_sender(chain, &initial.view.sender).await?;
+        let stored = self.load_send_artifact(id.clone()).await?;
+        let record = self.history_record(&id).await?;
+        // A repaired neuron has no attempt of its own yet, and its record is
+        // of the funding that is on chain.
+        let submitted = !stored.view.attempts.is_empty()
+            || record.is_some()
+            || !stored.icp_staking_receipts.is_empty();
+        let cannot_land = submitted
+            && !stored.view.attempts.is_empty()
+            && !matches!(stored.prepared, PreparedPayload::IcpStaking(_))
+            && record.is_some_and(|record| record.status == TransactionStatus::Failed)
+            && self.signed_send_expired(chain, &stored).await?;
+        if submitted && !cannot_land {
+            return Err(SpectraBridgeError::refused(
+                "This transaction was submitted and may be on the network, so what it spends is not free. It cannot be discarded.",
+                [] as [&str; 0],
+            ));
+        }
+        let _writer = self.state_writer.lock().await;
+        let db = self.bound_database().await?;
+        tokio::task::spawn_blocking(move || {
+            crate::wallet_db::send_discard(&db, &id, stored.view.revision, cannot_land)
+        })
+        .await??;
         Ok(())
     }
 
@@ -706,9 +802,6 @@ impl WalletService {
                     .await?;
             }
         }
-        stored.view.selected_endpoints = endpoints.clone();
-        stored.view.revision += 1;
-        self.save_send_artifact(&stored, &[]).await?;
         let existing = self.history_record(&stored.view.id).await?;
         let mut history = match existing {
             Some(record) => {
@@ -806,10 +899,9 @@ impl WalletService {
             .map(i64::try_from)
             .transpose()
             .map_err(|_| SpectraBridgeError::failure("Nonce exceeds history range"))?;
-        self.save_send_record(history.clone()).await?;
         // Every selected endpoint gets the payload at once. Each attempt is
-        // saved as uncertain before anything is sent, so a crash mid-way
-        // never loses the record of a submission.
+        // saved as uncertain, with the history record, before anything is
+        // sent, so a crash mid-way never loses the record of a submission.
         let first = stored.view.attempts.len();
         let mut submissions = Vec::with_capacity(endpoints.len());
         for endpoint in endpoints {
@@ -834,8 +926,12 @@ impl WalletService {
             });
             submissions.push((api, endpoint));
         }
+        stored.view.selected_endpoints = submissions
+            .iter()
+            .map(|(_, endpoint)| endpoint.clone())
+            .collect();
         stored.view.revision += 1;
-        self.save_send_artifact(&stored, &[]).await?;
+        self.begin_submission(&stored, &history).await?;
         let submission = &submission;
         let artifact_id = &stored.view.id;
         let results =
@@ -1106,9 +1202,11 @@ impl WalletService {
         if let PreparedPayload::Evm(transaction) = &prepared {
             let budget = transaction.maximum_fee_wei()?;
             if let Some(reviewed) = &request.fee_amount {
-                let reviewed =
-                    crate::send::payload::fee_units(reviewed, u32::from(chain.native_decimals()))?;
-                if budget > u128::from(reviewed) {
+                let reviewed = crate::send::payload::wide_fee_units(
+                    reviewed,
+                    u32::from(chain.native_decimals()),
+                )?;
+                if budget > reviewed {
                     return Err(crate::send::error::SendError::invalid(
                         "Network fee changed; build and review again",
                     )

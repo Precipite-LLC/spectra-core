@@ -16,7 +16,7 @@ use spectra_core::catalog::chains::ChainTag;
 use spectra_core::derivation::setup::WalletSetupMethod;
 use spectra_core::registry::{Chain, TokenStandard};
 use spectra_core::service::{CustomEndpoint, WalletService};
-use spectra_core::store::state::{AppSettingUpdate, StateCommand, StateEvent};
+use spectra_core::store::state::{AppSettingUpdate, StateCommand};
 use spectra_core::store::wallet_domain::TransactionKind;
 
 use super::resolve_chain;
@@ -537,13 +537,10 @@ pub fn endpoints(ctx: &Ctx, out: Out, command: EndpointsCommand) -> CliResult<()
             value: args.value,
         },
     };
-    let transition = ctx.apply(StateCommand::SetAppSetting { update })?;
-    if transition.events.contains(&StateEvent::AppSettingRejected) {
-        return Err(CliError::rejected(
-            "Invalid or duplicate endpoint, or unsupported/empty capabilities for this adapter",
-        ));
-    }
-    let settings = transition.state.settings;
+    let settings = ctx
+        .apply(StateCommand::SetAppSetting { update })?
+        .state
+        .settings;
     out.report(&CustomEndpointsReport {
         custom_endpoints: settings.custom_endpoints,
         custom_endpoints_only: settings.custom_endpoints_only,

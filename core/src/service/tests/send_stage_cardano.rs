@@ -18,12 +18,14 @@ fn vector() -> Value {
     .unwrap()
 }
 
-/// What the Koios node says: its network's magic, the tip's slot, and
-/// whether the wallet's 1.17 ADA output has since gained a native asset.
+/// What the Koios node says: its network's magic, the tip's slot, whether
+/// the wallet's 1.17 ADA output has since gained a native asset, and whether
+/// it holds 50 ADA and a token more beside a reference script.
 struct Koios {
     magic: &'static str,
     tip: u64,
     changed: bool,
+    reference_script: bool,
 }
 
 const MAINNET: &str = "764824073";
@@ -43,16 +45,24 @@ async fn koios(live: Arc<Mutex<Koios>>) -> wiremock::MockServer {
             // No address has been used, and no asset is described or
             // programmable.
             "/address_info" | "/address_txs" | "/asset_info" | "/asset_utxos" => json!([]),
-            "/address_utxos" => crate::api::koios::listed(
-                url,
-                json!([
+            "/address_utxos" => {
+                let mut outputs = json!([
                     {"address": body["_addresses"][0], "tx_hash": "11".repeat(32), "tx_index": 0,
                         "value": "2000000", "is_spent": false, "asset_list": [asset]},
                     {"address": body["_addresses"][0], "tx_hash": "00".repeat(32), "tx_index": 0,
                         "value": "1170000", "is_spent": false,
+                        "reference_script": null,
                         "asset_list": if live.changed { json!([asset]) } else { json!([]) }},
-                ]),
-            ),
+                ]);
+                if live.reference_script {
+                    outputs.as_array_mut().unwrap().push(json!({
+                        "address": body["_addresses"][0], "tx_hash": "22".repeat(32), "tx_index": 0,
+                        "value": "50000000", "is_spent": false, "asset_list": [asset],
+                        "reference_script": {"hash": "ab".repeat(28), "size": null, "type": "timelock"},
+                    }));
+                }
+                crate::api::koios::listed(url, outputs)
+            }
             other => panic!("unexpected Koios request {other}"),
         })
     })
@@ -72,6 +82,7 @@ async fn wallet(tip: u64) -> (Wallet, wiremock::MockServer, Arc<Mutex<Koios>>) {
         magic: MAINNET,
         tip,
         changed: false,
+        reference_script: false,
     }));
     let server = koios(live.clone()).await;
     let wallet = Wallet::import(
@@ -96,6 +107,45 @@ async fn a_cardano_transaction_lives_7200_slots_past_the_tip() {
         .unwrap();
     let prepared = wallet.service.prepared_json(&built).await;
     assert_eq!(prepared["Cardano"]["ttl"], 8_200);
+}
+
+/// An output that carries a reference script is never selected, since Conway
+/// charges its spend for the script's bytes: a send the others fund leaves it,
+/// and one they do not says how much ADA, or that the token, is in it. An
+/// NFT's or a token's output beside it is spent as ever.
+#[tokio::test]
+async fn an_output_with_a_reference_script_is_held_back_and_named() {
+    let (wallet, _server, live) = wallet(1_000).await;
+    live.lock().unwrap().reference_script = true;
+    let built = wallet
+        .build(wallet.request(&recipient(), "1"))
+        .await
+        .unwrap();
+    let prepared = wallet.service.prepared_json(&built).await;
+    let inputs = prepared["Cardano"]["inputs"].as_array().unwrap();
+    assert!(!inputs.is_empty());
+    assert!(
+        inputs
+            .iter()
+            .all(|input| input["tx_hash"] != "22".repeat(32)),
+        "{inputs:?}"
+    );
+    let error = wallet
+        .build(wallet.request(&recipient(), "5"))
+        .await
+        .unwrap_err();
+    assert_eq!(
+        error.to_string(),
+        "Not enough ADA can be sent: 50 ADA is in outputs that carry a reference script, which Spectra does not spend."
+    );
+    let token = format!("{}.01", "a".repeat(56));
+    let mut request = wallet.request(&recipient(), "3");
+    request.contract_address = Some(token.clone());
+    let error = wallet.build(request).await.unwrap_err();
+    assert_eq!(
+        error.to_string(),
+        "Not enough of this token can be sent: some is in an output that carries a reference script, which Spectra does not spend."
+    );
 }
 
 /// A quote prices the transaction the build makes of the recipient, amount

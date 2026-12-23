@@ -29,6 +29,9 @@ struct Node {
     balance: AtomicU64,
     /// Milligas a simulation adds to every transfer it runs.
     extra_milligas: AtomicU64,
+    /// The one amount, in mutez, a contract's code spends another 1,000 gas
+    /// on, or 0 for none.
+    costly_amount: AtomicU64,
     /// Whether a simulation answers that the network would not apply it.
     fails: AtomicBool,
     /// The keys the simulated reveals named.
@@ -49,6 +52,7 @@ impl Node {
             revealed: AtomicBool::new(revealed),
             balance: AtomicU64::new(5_000_000),
             extra_milligas: AtomicU64::new(0),
+            costly_amount: AtomicU64::new(0),
             fails: AtomicBool::new(false),
             revealed_keys: Mutex::new(Vec::new()),
             found: Mutex::new(None),
@@ -77,8 +81,14 @@ impl Node {
                     json!({"status": "applied", "consumed_milligas": "171000"})
                 } else {
                     // The first operation of a batch bears its signature check.
+                    let costly = self.costly_amount.load(Ordering::SeqCst).to_string();
                     let milligas = if index == 0 { 2_168_788 } else { 2_101_000 }
-                        + self.extra_milligas.load(Ordering::SeqCst);
+                        + self.extra_milligas.load(Ordering::SeqCst)
+                        + if content["amount"] == costly {
+                            1_000_000
+                        } else {
+                            0
+                        };
                     json!({
                         "status": "applied",
                         "consumed_milligas": milligas.to_string(),
@@ -146,6 +156,9 @@ async fn mock(node: Arc<Node>) -> wiremock::MockServer {
             _ if path == format!("{contracts}{EMPTY}") => {
                 json!({"balance": "0", "counter": "246598707", "revealed": false})
             }
+            // What a quote asks about the recipient: an unused address.
+            _ if path.starts_with(contracts) && path.ends_with("/balance") => json!("0"),
+            _ if path.starts_with("/v1/accounts/") => json!([]),
             other => panic!("unexpected request {other}"),
         })
     })
@@ -369,6 +382,61 @@ async fn a_quote_says_whether_it_priced_the_recipient() {
     assert_eq!(
         basis(None).await,
         "Gas at the network's minimal fee, and the storage burn of creating an empty tz recipient; a contract is priced once entered"
+    );
+}
+
+/// A transfer is built at no more than its quote said: where the network
+/// asks for more gas than it did, the build is refused and nothing is left
+/// to sign; at the quoted gas, or less, it is built, and its review states
+/// what it costs.
+#[tokio::test]
+async fn a_transfer_dearer_than_its_quote_is_refused() {
+    let node = Node::new(true);
+    let (wallet, _server) = wallet(&node).await;
+    let holding = wallet.service.hold_coin(&wallet.id, "5").await;
+    let units = |amount: &str| crate::amount::decimal::to_units(amount, 6).unwrap();
+    node.extra_milligas.store(100_000, Ordering::SeqCst);
+    let request = wallet
+        .service
+        .quoted_request(&wallet.id, &holding, "1", RECIPIENT)
+        .await
+        .unwrap();
+    let quoted = units(request.fee_amount.as_deref().unwrap());
+
+    node.extra_milligas.store(300_000, Ordering::SeqCst);
+    let refused = refusal(wallet.build(request.clone()).await);
+    assert!(refused.contains("Network fee changed"), "{refused}");
+    assert!(wallet.built_nothing().await);
+
+    for extra in [100_000, 0] {
+        node.extra_milligas.store(extra, Ordering::SeqCst);
+        let built = wallet.build(request.clone()).await.unwrap();
+        let (prepared, fee_amount) = prepared(&wallet, &built.id).await;
+        assert!(prepared.total_fee() <= quoted, "{extra}");
+        assert_eq!(units(&fee_amount.unwrap()), prepared.total_fee());
+    }
+}
+
+/// What a contract's code costs can turn on the amount it is paid, so its
+/// quote prices that amount beside the least and the most, and the build of
+/// it is within the quote.
+#[tokio::test]
+async fn a_contract_is_quoted_at_the_amount_it_is_paid() {
+    let node = Node::new(true);
+    let (wallet, _server) = wallet(&node).await;
+    let holding = wallet.service.hold_coin(&wallet.id, "5").await;
+    node.costly_amount.store(1_000_000, Ordering::SeqCst);
+    let request = wallet
+        .service
+        .quoted_request(&wallet.id, &holding, "1", CONTRACT)
+        .await
+        .unwrap();
+    let built = wallet.build(request.clone()).await.unwrap();
+    let (prepared, _) = prepared(&wallet, &built.id).await;
+    assert_eq!(prepared.transaction.gas_limit, 3_269);
+    assert_eq!(
+        crate::amount::decimal::to_units(request.fee_amount.as_deref().unwrap(), 6),
+        Some(prepared.total_fee())
     );
 }
 

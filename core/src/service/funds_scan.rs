@@ -49,12 +49,16 @@ impl WalletService {
     /// Begin a scan of `request`'s phrase: on one network, its derivation
     /// profiles at the first accounts — the network page's "find used
     /// accounts" — or with no network, every mainnet that restores BIP-39 —
-    /// Funds Finder. Derives the candidates and contacts nothing.
+    /// Funds Finder. Derives the candidates and contacts nothing. Refused
+    /// until a store has opened: a front end begins a scan without waiting for
+    /// one, and only the store says whether to use Tor and which endpoints the
+    /// user allows.
     pub fn begin_funds_scan(
         &self,
         request: FundsFinderRequest,
         chain_id: Option<crate::registry::Chain>,
     ) -> Result<Arc<FundsScan>, SpectraBridgeError> {
+        crate::api::tor::require_known_policy()?;
         let candidates = match chain_id {
             Some(chain) => {
                 // One account per phrase has nothing to find among: a

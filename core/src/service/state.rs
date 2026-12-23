@@ -78,11 +78,13 @@ impl WalletService {
                     .await
                     .err();
                 let source = database.clone();
-                let (loaded, keypool, owned, discovered) = tokio::task::spawn_blocking(move || {
-                    let loaded = crate::wallet_db::app_state_load(&source)?;
-                    let keypool = crate::wallet_db::keypool_load_all(&source)?;
-                    let owned = crate::wallet_db::address_load_all_chains(&source)?;
-                    let discovered = crate::wallet_db::discovery_load_all(&source)?;
+                let StoredState {
+                    state: loaded,
+                    keypool,
+                    owned,
+                    discovered,
+                } = tokio::task::spawn_blocking(move || {
+                    let stored = read_store(&source)?;
                     let is_new = source.with_connection(|conn| {
                         conn.query_row(
                             "SELECT NOT EXISTS(SELECT 1 FROM app_state_meta)",
@@ -92,9 +94,9 @@ impl WalletService {
                         .map_err(crate::wallet_db::error::DbError::from)
                     })?;
                     if is_new {
-                        crate::wallet_db::app_state_save(&source, &loaded)?;
+                        crate::wallet_db::app_state_save(&source, &stored.state)?;
                     }
-                    Ok::<_, crate::wallet_db::error::DbError>((loaded, keypool, owned, discovered))
+                    Ok::<_, crate::wallet_db::error::DbError>(stored)
                 })
                 .await
                 .map_err(|e| SpectraBridgeError::failure(format!("spawn_blocking: {e}")))?
@@ -160,36 +162,46 @@ impl WalletService {
     /// place. Keychain items outlive the app, so leaving them would strand
     /// keys no wallet can reach.
     ///
-    /// Refused for the store this service has open: that one reads, and
-    /// `reset_data` is how it is cleared.
+    /// Refused, with nothing deleted, for any other store: one that reads or
+    /// that this service has open, which `reset_data` clears; a path with no
+    /// store; and one that fails to open for a reason that may pass — locked
+    /// by another process, or a file the platform withholds. The store is read
+    /// again here as `open_state` reads it, so the refusal rests on the file
+    /// as it is now and not on what the caller was told before.
     pub async fn discard_state(&self, database_path: String) -> Result<(), SpectraBridgeError> {
         let this = self.clone();
         let path = database_path.clone();
         crate::service::worker::run(async move {
-            if this.state_binding.is_bound_to(&path).await {
-                return Err(SpectraBridgeError::failure(
-                    "the store is open and readable: reset it with reset_data",
-                ));
-            }
-            let store = this.secrets()?;
-            let source = path.clone();
-            let wallet_ids =
-                tokio::task::spawn_blocking(move || crate::wallet_db::stored_wallet_ids(&source))
-                    .await
-                    .map_err(SpectraBridgeError::failure)??;
-            let database = crate::wallet_db::WalletDatabase::new(&path);
-            for id in &wallet_ids {
-                crate::secrets::wallet::delete(&*store, id)?;
-                if let Ok(shielded) = crate::wallet_db::zcash::zcash_db_path(&database, id) {
-                    crate::wallet_db::delete_sqlite_files(&shielded)?;
+            // Under the state writer from the check to the last deletion: no
+            // open or other discard puts a sound store at the path between
+            // them, and a caller that goes away leaves nothing half deleted.
+            this.write_persisted(move |service| async move {
+                if service.state_binding.is_bound_to(&path).await {
+                    return Err(readable_store());
                 }
-            }
-            tokio::task::spawn_blocking(move || {
-                crate::wallet_db::delete_sqlite_files(std::path::Path::new(&path))
+                let store = service.secrets()?;
+                let source = path.clone();
+                let wallet_ids = tokio::task::spawn_blocking(move || {
+                    require_unreadable(&source)?;
+                    crate::wallet_db::stored_wallet_ids(&source).map_err(SpectraBridgeError::from)
+                })
+                .await
+                .map_err(SpectraBridgeError::failure)??;
+                let database = crate::wallet_db::WalletDatabase::new(&path);
+                for id in &wallet_ids {
+                    crate::secrets::wallet::delete(&*store, id)?;
+                    if let Ok(shielded) = crate::wallet_db::zcash::zcash_db_path(&database, id) {
+                        crate::wallet_db::delete_sqlite_files(&shielded)?;
+                    }
+                }
+                tokio::task::spawn_blocking(move || {
+                    crate::wallet_db::delete_sqlite_files(std::path::Path::new(&path))
+                })
+                .await
+                .map_err(SpectraBridgeError::failure)??;
+                Ok(())
             })
             .await
-            .map_err(SpectraBridgeError::failure)??;
-            Ok::<_, SpectraBridgeError>(())
         })
         .await?;
         self.open_state(database_path).await.map(|_| ())
@@ -200,7 +212,8 @@ impl WalletService {
     /// The returned `StateTransition` carries the new state and the events the
     /// reducer produced, so a front end can both re-render and react without a
     /// second call. When no command applied — setting a value to what it
-    /// already is — `events` is empty and nothing is written.
+    /// already is — `events` is empty and nothing is written. A setting core
+    /// cannot store is an error with the reason, and writes nothing either.
     pub async fn apply_state_command(
         &self,
         command: StateCommand,
@@ -231,12 +244,17 @@ impl WalletService {
                     }
                 }
             }
-            this.mutate_persisted_state(move |state| reduce_state_in_place(state, command))
-                .await
-                .map(|commit| StateTransition {
-                    state: commit.state.committed(),
-                    events: commit.events,
-                })
+            this.try_mutate_persisted_state(move |state| match command {
+                StateCommand::SetAppSetting { update } => {
+                    crate::store::settings::set_app_setting(state, update)
+                }
+                command => Ok(reduce_state_in_place(state, command)),
+            })
+            .await
+            .map(|commit| StateTransition {
+                state: commit.state.committed(),
+                events: commit.events,
+            })
         })
         .await
     }
@@ -453,12 +471,27 @@ impl WalletService {
     where
         F: FnOnce(&mut ResidentState) -> Vec<crate::store::state::StateEvent> + Send + 'static,
     {
+        self.try_mutate_persisted_state(move |state| Ok(mutate(state)))
+            .await
+    }
+
+    /// [`Self::mutate_persisted_state`] for a mutation that may be refused:
+    /// an error writes and publishes nothing.
+    async fn try_mutate_persisted_state<F>(&self, mutate: F) -> Result<Commit, SpectraBridgeError>
+    where
+        F: FnOnce(
+                &mut ResidentState,
+            ) -> Result<Vec<crate::store::state::StateEvent>, SpectraBridgeError>
+            + Send
+            + 'static,
+    {
         self.write_persisted(move |service| async move {
             let database = service.state_binding.connection().await;
+            let is_stored = database.is_some();
             let (mut snapshot, mut events, mut changes, removed, esplora_changed) = {
                 let before = service.wallet_state.read().await;
                 let mut state = before.clone();
-                let events = mutate(&mut state);
+                let events = mutate(&mut state)?;
                 let changes = if database.is_some() && !events.is_empty() {
                     Some(crate::wallet_db::AppStateChanges::between(
                         Some(&before),
@@ -561,8 +594,12 @@ impl WalletService {
             }
             let snapshot = service.publish_state(snapshot).await;
             // The HTTP layer reads the Tor policy per request rather than the
-            // store, so a change to either flag is pushed as it lands.
-            service.reconcile_transport(&snapshot.settings, false);
+            // store, so a change to either flag is pushed as it lands. Without
+            // a store the settings are defaults nobody chose, and pushing them
+            // would let requests out before the stored policy is known.
+            if is_stored {
+                service.reconcile_transport(&snapshot.settings, false);
+            }
             Ok(Commit {
                 state: snapshot,
                 events,
@@ -671,6 +708,55 @@ impl WalletService {
     ) -> Result<Arc<crate::wallet_db::WalletDatabase>, SpectraBridgeError> {
         self.state_binding.required_connection().await
     }
+}
+
+/// What `open_state` reads of a store before anything runs on it.
+struct StoredState {
+    state: ResidentState,
+    keypool: HashMap<crate::registry::Chain, HashMap<String, crate::wallet_db::KeypoolState>>,
+    owned: Vec<crate::wallet_db::OwnedAddressRecord>,
+    discovered: Vec<(String, crate::registry::Chain)>,
+}
+
+/// Read a store whole. Deletes and changes no row; opening adds the tables a
+/// store of an older build lacks.
+fn read_store(
+    database: &crate::wallet_db::WalletDatabase,
+) -> Result<StoredState, crate::wallet_db::error::DbError> {
+    Ok(StoredState {
+        state: crate::wallet_db::app_state_load(database)?,
+        keypool: crate::wallet_db::keypool_load_all(database)?,
+        owned: crate::wallet_db::address_load_all_chains(database)?,
+        discovered: crate::wallet_db::discovery_load_all(database)?,
+    })
+}
+
+/// Refuse unless opening the store at `path` fails as `open_state` reports a
+/// store unreadable, by reading everything it reads.
+fn require_unreadable(path: &str) -> Result<(), SpectraBridgeError> {
+    // Opening a path with no file would create one.
+    match std::path::Path::new(path).try_exists() {
+        Ok(true) => {}
+        Ok(false) => {
+            return Err(SpectraBridgeError::invalid(
+                "There is no stored data to delete.",
+            ));
+        }
+        Err(error) => return Err(SpectraBridgeError::failure(error)),
+    }
+    let database = crate::wallet_db::WalletDatabase::new(path);
+    let read = read_store(&database)
+        .and_then(|_| crate::wallet_db::history_pagination_load(&database))
+        .map_err(unreadable_on_open);
+    match read {
+        Err(SpectraBridgeError::StoreUnreadable { .. }) => Ok(()),
+        Err(other) => Err(other),
+        Ok(_) => Err(readable_store()),
+    }
+}
+
+fn readable_store() -> SpectraBridgeError {
+    SpectraBridgeError::invalid("The stored data can be read, so nothing was deleted.")
 }
 
 /// Opening reads every stored row, so one this build cannot decode — or a

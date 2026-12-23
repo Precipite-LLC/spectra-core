@@ -159,11 +159,16 @@ impl SolanaClient {
     }
 }
 
+/// The bytes a stake account holds (`StakeStateV2::size_of()`).
+pub(crate) const STAKE_ACCOUNT_LEN: u64 = 200;
+
+/// A stake account's own state. Its `Meta` also states a rent reserve, which
+/// the stake program ignores since 5.0.0: it holds back what the Rent sysvar
+/// says today ([`StakeClock::rent`]), and writes a fixed figure into `Meta`.
 #[derive(Debug, Clone)]
 pub(crate) struct SolanaStakeAccount {
     pub address: String,
     pub lamports: u64,
-    pub rent_reserve: u64,
     pub staker: String,
     pub withdrawer: String,
     pub vote: Option<String>,
@@ -172,6 +177,13 @@ pub(crate) struct SolanaStakeAccount {
     pub deactivation_epoch: Option<u64>,
     pub lockup_epoch: u64,
     pub lockup_time: i64,
+}
+
+fn stake_unit(v: &Value) -> Result<u64, ApiError> {
+    v.as_str()
+        .and_then(|s| s.parse::<u64>().ok())
+        .or_else(|| v.as_u64())
+        .or_decode("Solana stake: invalid integer")
 }
 
 fn parse_stake_account(address: &str, account: &Value) -> Result<SolanaStakeAccount, ApiError> {
@@ -187,18 +199,12 @@ fn parse_stake_account(address: &str, account: &Value) -> Result<SolanaStakeAcco
     }
     let info = &account["data"]["parsed"]["info"];
     let meta = &info["meta"];
-    let unit = |v: &Value| {
-        v.as_str()
-            .and_then(|s| s.parse::<u64>().ok())
-            .or_else(|| v.as_u64())
-            .or_decode("Solana stake: invalid integer")
-    };
+    let unit = stake_unit;
     let delegation = &info["stake"]["delegation"];
     let delegated = account["data"]["parsed"]["type"] == "delegated";
     Ok(SolanaStakeAccount {
         address: address.into(),
         lamports: unit(&account["lamports"])?,
-        rent_reserve: unit(&meta["rentExemptReserve"])?,
         staker: meta["authorized"]["staker"]
             .as_str()
             .or_decode("Solana stake: missing staker")?
@@ -239,6 +245,120 @@ fn parse_stake_account(address: &str, account: &Value) -> Result<SolanaStakeAcco
     })
 }
 
+/// The cluster's stake at one epoch, from the StakeHistory sysvar.
+#[derive(Debug, Clone, Copy, Default)]
+pub(crate) struct ClusterStake {
+    pub effective: u64,
+    pub activating: u64,
+    pub deactivating: u64,
+}
+
+/// What the stake program judges a withdrawal by besides the stake account:
+/// the Clock and StakeHistory sysvars, and a stake account's rent today.
+#[derive(Debug, Clone)]
+pub(crate) struct StakeClock {
+    pub epoch: u64,
+    pub unix_timestamp: i64,
+    pub history: std::collections::BTreeMap<u64, ClusterStake>,
+    /// The lamports a stake account must keep while it stays open.
+    pub rent: u64,
+}
+
+/// The stake that starts or stops counting in one epoch: the account's share
+/// of the 9% of the cluster's effective stake that may change, and at least a
+/// lamport. The stake program holds every epoch to that rate, those before
+/// the rate was lowered included.
+fn stake_change(account: u64, cluster: u64, effective: u64) -> u64 {
+    let share = u128::from(account)
+        .saturating_mul(u128::from(effective))
+        .saturating_mul(900)
+        .checked_div(u128::from(cluster).saturating_mul(10_000))
+        .unwrap_or(0);
+    u64::try_from(share).unwrap_or(u64::MAX).min(account).max(1)
+}
+
+impl StakeClock {
+    /// A stake moving from `from` to this epoch: `whole` lamports of which
+    /// some change each epoch, at the rate the cluster's stake `moving` the
+    /// same way leaves it, until `stop` or the history's end. The lamports
+    /// that have changed, or `None` when the history no longer holds `from`.
+    fn changed(
+        &self,
+        whole: u64,
+        from: u64,
+        stop: u64,
+        moving: impl Fn(&ClusterStake) -> u64,
+    ) -> Option<u64> {
+        let mut cluster = self.history.get(&from)?;
+        let mut changed = 0u64;
+        let mut epoch = from;
+        while moving(cluster) > 0 && changed < whole {
+            epoch += 1;
+            changed += stake_change(whole - changed, moving(cluster), cluster.effective);
+            if epoch >= self.epoch || epoch >= stop {
+                break;
+            }
+            match self.history.get(&epoch) {
+                Some(next) => cluster = next,
+                None => break,
+            }
+        }
+        Some(changed.min(whole))
+    }
+}
+
+impl SolanaStakeAccount {
+    /// The lamports the stake program holds back from a withdrawal as stake
+    /// (`process_withdraw`, `Delegation::stake_v2`): the whole delegation
+    /// until it is deactivated, then what is still cooling down.
+    pub(crate) fn staked(&self, clock: &StakeClock) -> u64 {
+        let (Some(activation), Some(deactivation)) =
+            (self.activation_epoch, self.deactivation_epoch)
+        else {
+            return 0;
+        };
+        if clock.epoch < deactivation {
+            return self.delegated;
+        }
+        // A genesis stake counts at once, and one deactivated in the epoch
+        // it was activated never does.
+        let effective = if activation == u64::MAX {
+            self.delegated
+        } else if activation == deactivation || clock.epoch <= activation {
+            0
+        } else {
+            clock
+                .changed(self.delegated, activation, deactivation, |c| c.activating)
+                .unwrap_or(self.delegated)
+        };
+        if clock.epoch == deactivation {
+            return effective;
+        }
+        clock
+            .changed(effective, deactivation, u64::MAX, |c| c.deactivating)
+            .map_or(0, |cooled| effective - cooled)
+    }
+
+    /// Whether the account's lockup refuses a withdrawal its custodian does
+    /// not sign.
+    pub(crate) fn locked(&self, clock: &StakeClock) -> bool {
+        self.lockup_time > clock.unix_timestamp || self.lockup_epoch > clock.epoch
+    }
+
+    /// The most a withdrawal may take once no lockup holds: every lamport of
+    /// an account with nothing staked, which closes it, or what an account
+    /// holds beyond its stake and its rent.
+    pub(crate) fn releasable(&self, clock: &StakeClock) -> u64 {
+        match self.staked(clock) {
+            0 => self.lamports,
+            staked => self
+                .lamports
+                .saturating_sub(staked)
+                .saturating_sub(clock.rent),
+        }
+    }
+}
+
 impl SolanaClient {
     pub(crate) async fn fetch_stake_accounts(
         &self,
@@ -247,7 +367,7 @@ impl SolanaClient {
         let mut accounts = std::collections::BTreeMap::new();
         // Bincode enum(4), rent reserve(8), then the two authority pubkeys.
         for offset in [12, 44] {
-            let result=self.call("getProgramAccounts",json!([crate::registry::Chain::Solana.solana_stake_program()?,{"encoding":"jsonParsed","commitment":"confirmed","filters":[{"dataSize":200},{"memcmp":{"offset":offset,"bytes":owner}}]}])).await?;
+            let result=self.call("getProgramAccounts",json!([crate::registry::Chain::Solana.solana_stake_program()?,{"encoding":"jsonParsed","commitment":"confirmed","filters":[{"dataSize":STAKE_ACCOUNT_LEN},{"memcmp":{"offset":offset,"bytes":owner}}]}])).await?;
             for row in result
                 .as_array()
                 .or_decode("Solana stake: missing accounts")?
@@ -278,13 +398,49 @@ impl SolanaClient {
         parse_stake_account(address, &result["value"])
     }
 
-    pub(crate) async fn fetch_staking_epoch(&self) -> Result<u64, ApiError> {
+    pub(crate) async fn fetch_stake_clock(&self) -> Result<StakeClock, ApiError> {
         let result = self
-            .call("getEpochInfo", json!([{"commitment":"confirmed"}]))
+            .call(
+                "getMultipleAccounts",
+                json!([
+                    [
+                        "SysvarC1ock11111111111111111111111111111111",
+                        "SysvarStakeHistory1111111111111111111111111"
+                    ],
+                    {"encoding":"jsonParsed","commitment":"confirmed"}
+                ]),
+            )
             .await?;
-        result["epoch"]
-            .as_u64()
-            .or_decode("Solana stake: missing current epoch")
+        let sysvar = |index: usize, name: &str| {
+            let data = &result["value"][index]["data"]["parsed"];
+            (data["type"] == name)
+                .then(|| &data["info"])
+                .or_decode(&format!("Solana stake: missing {name} sysvar"))
+        };
+        let clock = sysvar(0, "clock")?;
+        let mut history = std::collections::BTreeMap::new();
+        for row in sysvar(1, "stakeHistory")?
+            .as_array()
+            .or_decode("Solana stake: missing stake history")?
+        {
+            let stake = &row["stakeHistory"];
+            history.insert(
+                stake_unit(&row["epoch"])?,
+                ClusterStake {
+                    effective: stake_unit(&stake["effective"])?,
+                    activating: stake_unit(&stake["activating"])?,
+                    deactivating: stake_unit(&stake["deactivating"])?,
+                },
+            );
+        }
+        Ok(StakeClock {
+            epoch: stake_unit(&clock["epoch"])?,
+            unix_timestamp: clock["unixTimestamp"]
+                .as_i64()
+                .or_decode("Solana stake: missing cluster time")?,
+            history,
+            rent: self.fetch_stake_rent().await?,
+        })
     }
 
     pub(crate) async fn fetch_stake_minimum(&self) -> Result<u64, ApiError> {
@@ -299,9 +455,9 @@ impl SolanaClient {
             .or_decode("Solana stake: missing minimum delegation")
     }
 
-    /// The rent exemption of a stake account, which holds 200 bytes.
+    /// The rent exemption of a stake account.
     pub(crate) async fn fetch_stake_rent(&self) -> Result<u64, ApiError> {
-        self.fetch_rent_exemption(200).await
+        self.fetch_rent_exemption(STAKE_ACCOUNT_LEN).await
     }
 
     /// The lamports an account holding `space` bytes must keep to stay open.
@@ -888,6 +1044,96 @@ impl SolanaClient {
             .or_decode("sendTransaction: expected string")?
             .to_string();
         Ok(signature)
+    }
+}
+
+#[cfg(test)]
+mod stake_tests {
+    use super::*;
+
+    /// What the stake program holds back as stake, against
+    /// `Delegation::stake_v2` of `solana-stake-interface` 4.0.0, the crate
+    /// the deployed program 5.1.0 is built with, over the same history.
+    #[test]
+    fn a_stake_warms_up_and_cools_down_as_the_stake_program_counts_it() {
+        // Effective, activating and deactivating from epoch 100 on.
+        let history = [
+            (
+                413_000_000_000_000_000,
+                1_300_000_000_000_000,
+                800_000_000_000_000,
+            ),
+            (1_000_000_000_000, 900_000_000_000, 700_000_000_000),
+            (1_100_000_000_000, 850_000_000_000, 650_000_000_000),
+            (1_200_000_000_000, 0, 600_000_000_000),
+            (1_150_000_000_000, 500_000_000_000, 580_000_000_000),
+            (1_120_000_000_000, 450_000_000_000, 560_000_000_001),
+            (1_090_000_000_000, 400_000_000_000, 540_000_000_000),
+            (1_060_000_000_000, 390_000_000_000, 0),
+            (1_050_000_000_000, 380_000_000_000, 510_000_000_000),
+            (1_040_000_000_000, 370_000_000_000, 500_000_000_000),
+        ];
+        let history = (100..)
+            .zip(history)
+            .map(|(epoch, (effective, activating, deactivating))| {
+                (
+                    epoch,
+                    ClusterStake {
+                        effective,
+                        activating,
+                        deactivating,
+                    },
+                )
+            })
+            .collect::<std::collections::BTreeMap<_, _>>();
+        // The stake, its activation and deactivation epochs, the epoch it is
+        // read in, and what is held back.
+        for (delegated, activation, deactivation, epoch, staked) in [
+            (2_000_000_000u64, 90, u64::MAX, 110, 2_000_000_000),
+            (2_000_000_000, 110, u64::MAX, 110, 2_000_000_000),
+            (2_000_000_000, 90, 110, 110, 2_000_000_000),
+            (2_000_000_000, 90, 109, 110, 1_625_600_000),
+            (2_000_000_000, 90, 100, 110, 0),
+            (333_333_333_333, 90, 104, 106, 224_557_471_265),
+            (333_333_333_333, 90, 104, 110, 183_762_863_986),
+            (333_333_333_333, 90, 108, 110, 220_730_980_393),
+            (333_333_333_333, 101, 102, 110, 12_773_498_034),
+            (333_333_333_333, 101, 104, 105, 56_091_041_244),
+            (333_333_333_333, 101, 110, 110, 68_274_509_803),
+            (333_333_333_333, 104, 110, 110, 267_697_086_185),
+            (333_333_333_333, 104, 108, 110, 143_290_246_867),
+            (333_333_333_333, 105, 105, 110, 0),
+            (333_333_333_333, 109, 109, 110, 0),
+            (333_333_333_333, u64::MAX, 109, 110, 270_933_333_334),
+            (333_333_333_333, 80, 90, 110, 0),
+            (3, 101, 109, 110, 1),
+            (3, 90, 109, 110, 2),
+            (333_333_333_333, 103, 109, 110, 0),
+        ] {
+            let account = SolanaStakeAccount {
+                address: String::new(),
+                lamports: 0,
+                staker: String::new(),
+                withdrawer: String::new(),
+                vote: None,
+                delegated,
+                activation_epoch: Some(activation),
+                deactivation_epoch: Some(deactivation),
+                lockup_epoch: 0,
+                lockup_time: 0,
+            };
+            let clock = StakeClock {
+                epoch,
+                unix_timestamp: 0,
+                history: history.clone(),
+                rent: 0,
+            };
+            assert_eq!(
+                account.staked(&clock),
+                staked,
+                "{delegated} from {activation} to {deactivation} at {epoch}"
+            );
+        }
     }
 }
 

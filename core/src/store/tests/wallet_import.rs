@@ -1245,6 +1245,106 @@ async fn a_refused_key_import_seals_nothing() {
     assert!(service.app_state().await.wallets.is_empty());
 }
 
+/// A Filecoin message names no network, so a payment one key signs on the
+/// test network is as valid on mainnet: one key signs on one of the two. The
+/// second is refused whichever comes first and whether it is typed as a key,
+/// copied, or derived along the other network's path, naming the wallet that
+/// signs with it; nothing is sealed. A phrase's own key on each network is
+/// another one, and a watched address signs nothing until it is given the key.
+#[tokio::test]
+async fn one_filecoin_key_signs_on_one_network() {
+    use crate::registry::Chain;
+    let raw_key = |chain, name: &str| {
+        let mut input = commit(chain);
+        input.request.wallet_name = name.into();
+        input.request.kind = WalletImportKind::PrivateKey;
+        input.seed_phrase = None;
+        input.private_key =
+            Some("4c0883a69102937d6231471b5dbb6204fe5129617082792ae468d01a3f362318".into());
+        input
+    };
+    for (first, second) in [
+        (Chain::Filecoin, Chain::FilecoinCalibration),
+        (Chain::FilecoinCalibration, Chain::Filecoin),
+    ] {
+        // Two raw keys.
+        let secrets = std::sync::Arc::new(crate::secrets::backends::InMemorySecretStore::new());
+        let (service, _database) = fresh_service(secrets.clone()).await;
+        service
+            .import_wallets(raw_key(first, "Holder"))
+            .await
+            .unwrap();
+        let sealed = secrets.len();
+        for refused in [
+            service
+                .preview_wallet_import(raw_key(second, ""))
+                .await
+                .map(|_| ())
+                .unwrap_err(),
+            service
+                .import_wallets(raw_key(second, ""))
+                .await
+                .map(|_| ())
+                .unwrap_err(),
+        ] {
+            assert_eq!(
+                refused.to_string(),
+                format!(
+                    "The wallet “Holder” already signs with this key on {}. A signed Filecoin \
+                     payment names no network, so one made on either network could be repeated on \
+                     the other. Use a different key here.",
+                    first.chain_display_name()
+                )
+            );
+        }
+        assert_eq!(secrets.len(), sealed, "{second} sealed a refused key");
+
+        // The key's account on the second network, which differs in the
+        // network's letter alone, can be watched and is refused the key.
+        let held = service.app_state().await.wallets[0].address.clone();
+        let letter = if second.is_testnet() { "t" } else { "f" };
+        let address = format!("{letter}{}", &held.unwrap()[1..]);
+        let watched = service
+            .import_wallets(watch(second, "Watched", &[&address]))
+            .await
+            .unwrap()
+            .wallets
+            .remove(0);
+        assert!(service.import_wallets(raw_key(second, "")).await.is_err());
+        let wallets = service.app_state().await.wallets;
+        assert_eq!(wallets.len(), 2);
+        assert!(
+            wallets
+                .iter()
+                .any(|w| w.id == watched.id && w.is_watch_only())
+        );
+
+        // A watched holder keeps no key from the other network.
+        let secrets = std::sync::Arc::new(crate::secrets::backends::InMemorySecretStore::new());
+        let (service, _database) = fresh_service(secrets).await;
+        service
+            .import_wallets(watch(second, "Watched", &[&address]))
+            .await
+            .unwrap();
+        service.import_wallets(raw_key(first, "")).await.unwrap();
+
+        // One phrase, on its own path of each network and then on the
+        // other's.
+        let secrets = std::sync::Arc::new(crate::secrets::backends::InMemorySecretStore::new());
+        let (service, _database) = fresh_service(secrets).await;
+        service.import_wallets(commit(first)).await.unwrap();
+        let mut same = commit(second);
+        same.derivation_path =
+            Some(crate::derivation::path::default_path_from_catalog(first).unwrap());
+        let refused = service.import_wallets(same).await.unwrap_err();
+        assert!(
+            refused.to_string().contains("already signs with this key"),
+            "{refused}"
+        );
+        service.import_wallets(commit(second)).await.unwrap();
+    }
+}
+
 /// A passphrase is sealed beside the phrase: neither the wallet's stored row
 /// nor the state a front end reads carries it, only that the wallet has one.
 #[tokio::test]

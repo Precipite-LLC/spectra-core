@@ -7,6 +7,7 @@ use super::*;
 use crate::api::utxo::{Txid, UtxoInput};
 use crate::send::account_utxo::{AccountProtocol, PreparedAccountTransfer};
 use crate::send::payload::PreparedSubmission;
+use crate::send::reservation::Reservation;
 use crate::send::stages::{PreparedPayload, StoredSend, UtxoPreparedInput, UtxoSendSource};
 use std::collections::{BTreeMap, BTreeSet};
 use zeroize::Zeroizing;
@@ -124,6 +125,31 @@ impl OutputReader {
             }
         })
     }
+}
+
+/// Outpoints signed sends already spend, each with the id of the send.
+pub(in crate::service) type HeldOutpoints = BTreeMap<(Txid, u32), String>;
+
+/// What a selection refused with, naming a signed send that holds some of
+/// the wallet's coins when it was short of funds without them.
+pub(super) fn short_of_held(error: SpectraBridgeError, held: &HeldOutpoints) -> SpectraBridgeError {
+    let short: SpectraBridgeError = crate::send::error::SendError::insufficient_funds().into();
+    if error.to_string() == short.to_string() {
+        spent_by_signed(held).unwrap_or(error)
+    } else {
+        error
+    }
+}
+
+/// The refusal of a transaction short of what the wallet's free coins hold,
+/// where a signed send already spends others of them.
+pub(super) fn spent_by_signed(held: &HeldOutpoints) -> Option<SpectraBridgeError> {
+    held.values().next().map(|id| {
+        SpectraBridgeError::refused(
+            "Insufficient funds for the amount plus the network fee: the signed transaction %@ already spends some of this wallet's coins.",
+            [id],
+        )
+    })
 }
 
 /// How an account transfer's fee follows from its inputs and outputs.
@@ -486,19 +512,62 @@ fn most_sendable(
 impl WalletService {
     /// Every confirmed output of the wallet's account on `chain` that a
     /// send may spend, each with the source address whose key spends it:
-    /// none the user froze.
+    /// none the user froze, and none a signed send already spends.
     pub(in crate::service) async fn account_inputs(
         &self,
         chain: Chain,
         wallet_id: &str,
     ) -> Result<Vec<UtxoPreparedInput>, SpectraBridgeError> {
+        Ok(self.free_and_held_inputs(chain, wallet_id).await?.0)
+    }
+
+    /// [`Self::account_inputs`], and beside them the outputs left out for
+    /// the signed send that spends each, by its id.
+    pub(super) async fn free_and_held_inputs(
+        &self,
+        chain: Chain,
+        wallet_id: &str,
+    ) -> Result<(Vec<UtxoPreparedInput>, HeldOutpoints), SpectraBridgeError> {
         let sources = self.account_utxo_send_sources(wallet_id, chain).await?;
         let frozen = self.frozen_outpoints(wallet_id, chain).await?;
-        Ok(self
-            .inputs_paying(chain, sources)
-            .await?
+        let mut inputs = self.inputs_paying(chain, sources).await?;
+        inputs.retain(|input| !frozen.contains(&(input.utxo.txid.to_string(), input.utxo.vout)));
+        let held = self
+            .held_outpoints(
+                chain,
+                inputs
+                    .iter()
+                    .map(|input| (input.utxo.txid, input.utxo.vout)),
+            )
+            .await?;
+        inputs.retain(|input| !held.contains_key(&(input.utxo.txid, input.utxo.vout)));
+        Ok((inputs, held))
+    }
+
+    /// Those of `outpoints` that a signed send already spends, each with
+    /// that send's id. Another send takes other coins; only a replacement of
+    /// that send spends them again, and it reads them from the send it
+    /// replaces.
+    pub(in crate::service) async fn held_outpoints(
+        &self,
+        chain: Chain,
+        outpoints: impl IntoIterator<Item = (Txid, u32)>,
+    ) -> Result<HeldOutpoints, SpectraBridgeError> {
+        let outpoints: Vec<(Txid, u32)> = outpoints.into_iter().collect();
+        let reservations: Vec<Reservation> = outpoints
+            .iter()
+            .map(|(txid, index)| Reservation::Outpoint {
+                txid: *txid,
+                index: *index,
+            })
+            .collect();
+        let held = self.reserved_by(chain, &reservations).await?;
+        Ok(outpoints
             .into_iter()
-            .filter(|input| !frozen.contains(&(input.utxo.txid.to_string(), input.utxo.vout)))
+            .zip(&reservations)
+            .filter_map(|(outpoint, reservation)| {
+                Some((outpoint, held.get(&reservation.key(chain))?.clone()))
+            })
             .collect())
     }
 
@@ -737,7 +806,7 @@ impl WalletService {
         let policy = self
             .account_fee_policy(chain, request.fee_rate_svb.as_deref())
             .await?;
-        let mut inputs = self.account_inputs(chain, &request.wallet_id).await?;
+        let (mut inputs, held) = self.free_and_held_inputs(chain, &request.wallet_id).await?;
         let mut forced = Vec::new();
         if !chosen.is_empty() {
             let frozen = self.frozen_outpoints(&request.wallet_id, chain).await?;
@@ -747,6 +816,12 @@ impl WalletService {
             {
                 return Err(SpectraBridgeError::invalid(
                     "A chosen coin is frozen; thaw it to spend it",
+                ));
+            }
+            if let Some(id) = chosen.iter().find_map(|outpoint| held.get(outpoint)) {
+                return Err(SpectraBridgeError::refused(
+                    "The signed transaction %@ already spends a chosen coin.",
+                    [id],
                 ));
             }
             forced = std::mem::take(&mut inputs);
@@ -775,7 +850,8 @@ impl WalletService {
             &change_script,
             dust,
             request.fee_sat,
-        )?;
+        )
+        .map_err(|error| short_of_held(error, &held))?;
         let mut outputs = payments;
         if selection.change > 0 {
             outputs.push((change_script, selection.change));

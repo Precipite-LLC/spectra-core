@@ -2086,3 +2086,476 @@ mod transfer_binding_tests {
         );
     }
 }
+
+mod high_fee_tests {
+    use super::*;
+    use crate::registry::Chain;
+    use crate::send::{SendExecutionRequest, SendPayment};
+    use crate::store::state::FiatCurrency;
+
+    const OWNER: &str = "0x1111111111111111111111111111111111111111";
+    const RECIPIENT: &str = "0x2222222222222222222222222222222222222222";
+    const TOKEN: &str = "0x3333333333333333333333333333333333333333";
+
+    fn request(chain: Chain, amount: &str, token: Option<(&str, u32)>) -> SendExecutionRequest {
+        SendExecutionRequest {
+            chain_id: chain,
+            wallet_id: "wallet".into(),
+            password: None,
+            to_address: RECIPIENT.into(),
+            amount_str: amount.into(),
+            contract_address: token.map(|(contract, _)| contract.into()),
+            token_standard: None,
+            token_decimals: token.map(|(_, places)| places),
+            fee_rate_svb: None,
+            fee_sat: None,
+            gas_budget: None,
+            fee_amount: None,
+            evm_overrides: None,
+            memo: None,
+            coins: Vec::new(),
+            additional_payments: Vec::new(),
+            fee_priority: None,
+        }
+    }
+
+    /// A fee worth `fee` dollars and an amount worth `amount`, at half a
+    /// unit of the display currency to the dollar.
+    fn worth(fee: Option<f64>, amount: Option<f64>) -> ReviewValues {
+        let worth = |usd: Option<f64>| Worth {
+            usd,
+            display: usd.map(|usd| usd / 2.0),
+        };
+        ReviewValues {
+            fee: worth(fee),
+            amount: worth(amount),
+            currency: FiatCurrency::Eur,
+        }
+    }
+
+    fn is_high(request: &SendExecutionRequest, fee: &str, values: ReviewValues) -> bool {
+        ReviewWarning::high_fee(request, fee, &values).is_some()
+    }
+
+    /// A tenth of the amount is high and one unit less is not. Where a tenth
+    /// is no whole unit, the first unit above it is high.
+    #[test]
+    fn a_fee_is_high_from_a_tenth_of_the_amount() {
+        let unpriced = ReviewValues::default();
+        for (chain, amount, high, low) in [
+            (Chain::Ethereum, "1", "0.1", "0.099999999999999999"),
+            (Chain::Bitcoin, "0.00000011", "0.00000002", "0.00000001"),
+            (Chain::Bitcoin, "0.0001", "0.00001", "0.00000999"),
+            // Many times the amount.
+            (Chain::Bitcoin, "0.0001", "0.05", "0"),
+        ] {
+            let request = request(chain, amount, None);
+            assert!(is_high(&request, high, unpriced), "{chain} {high}");
+            assert!(!is_high(&request, low, unpriced), "{chain} {low}");
+        }
+        assert_eq!(
+            ReviewWarning::high_fee(
+                &request(Chain::Ethereum, "1.0", None),
+                "0.2",
+                &worth(Some(400.0), Some(2_000.0)),
+            ),
+            Some(ReviewWarning::HighFee {
+                fee: "0.2".into(),
+                amount: "1".into(),
+                fee_value: Some(200.0),
+                amount_value: Some(1_000.0),
+                currency: FiatCurrency::Eur,
+            })
+        );
+        // Nothing is sent, so nothing is out of proportion.
+        assert!(!is_high(
+            &request(Chain::Ethereum, "0", None),
+            "0.1",
+            unpriced
+        ));
+    }
+
+    /// The comparison is of units. As floating-point numbers the fee one
+    /// unit below a tenth and the tenth are one number.
+    #[test]
+    fn the_largest_amounts_compare_exactly() {
+        let units = |units: u128| crate::amount::decimal::from_units(units, 18);
+        let tenth = u128::MAX.div_ceil(10);
+        assert_eq!((tenth - 1) as f64, tenth as f64);
+        let request = request(Chain::Ethereum, &units(u128::MAX), None);
+        assert!(is_high(&request, &units(tenth), ReviewValues::default()));
+        assert!(!is_high(
+            &request,
+            &units(tenth - 1),
+            ReviewValues::default()
+        ));
+    }
+
+    /// Every payment of a send counts, not the first alone.
+    #[test]
+    fn a_fee_is_compared_with_everything_sent() {
+        let mut several = request(Chain::Bitcoin, "0.0001", None);
+        assert!(is_high(&several, "0.00001", ReviewValues::default()));
+        several.additional_payments = vec![SendPayment {
+            address: "bc1qcr8te4kr609gcawutmrza0j4xv80jy8z306fyu".into(),
+            amount: "0.0002".into(),
+            memo: None,
+        }];
+        assert!(!is_high(&several, "0.00001", ReviewValues::default()));
+        assert!(!is_high(&several, "0.00002999", ReviewValues::default()));
+        let Some(ReviewWarning::HighFee { amount, .. }) =
+            ReviewWarning::high_fee(&several, "0.00003", &ReviewValues::default())
+        else {
+            panic!("a tenth of everything sent is high");
+        };
+        assert_eq!(amount, "0.0003");
+    }
+
+    /// Whatever the send path reads as an amount is compared: one with spaces
+    /// around it, which builds, has a high fee as the same without them does.
+    #[test]
+    fn every_amount_that_builds_is_compared() {
+        for amount in ["0.1", " 0.1", "0.1 ", "00.100", ".1", "\t0.1\n"] {
+            crate::amount::input::parse_raw_amount(amount, 18).unwrap();
+            let mut request = request(Chain::Ethereum, amount, None);
+            let Some(ReviewWarning::HighFee { amount: sent, .. }) =
+                ReviewWarning::high_fee(&request, "0.02", &ReviewValues::default())
+            else {
+                panic!("{amount:?} is compared");
+            };
+            assert_eq!(sent, "0.1");
+            request.additional_payments = vec![SendPayment {
+                address: RECIPIENT.into(),
+                amount: amount.into(),
+                memo: None,
+            }];
+            assert_eq!(sent_amount(&request).as_deref(), Some("0.2"), "{amount:?}");
+        }
+    }
+
+    /// A token's fee is in another asset: what the two are worth decides,
+    /// and without a price for both nothing does.
+    #[test]
+    fn a_fee_in_another_asset_is_compared_by_value() {
+        let token = request(Chain::Ethereum, "20", Some((TOKEN, 6)));
+        assert!(is_high(&token, "0.001", worth(Some(2.0), Some(20.0))));
+        assert!(!is_high(&token, "0.001", worth(Some(1.99), Some(20.0))));
+        for unpriced in [
+            worth(None, Some(20.0)),
+            worth(Some(20.0), None),
+            worth(None, None),
+        ] {
+            // The fee is a tenth of the amount as a number, which says nothing.
+            assert!(!is_high(&token, "2", unpriced));
+        }
+        // VET pays its fee in VTHO, and VTHO in itself.
+        let vet = request(Chain::Vechain, "20", None);
+        assert!(!is_high(&vet, "2", ReviewValues::default()));
+        assert!(is_high(&vet, "0.001", worth(Some(2.0), Some(20.0))));
+        let energy = Chain::Vechain.fee_token_contract().unwrap();
+        let vtho = request(Chain::Vechain, "20", Some((energy, 18)));
+        assert!(is_high(&vtho, "2", ReviewValues::default()));
+        assert!(!is_high(&vtho, "1.9", ReviewValues::default()));
+    }
+
+    /// A fee known to be worth less than a dollar is nothing to stop for,
+    /// whatever its share; one of unknown worth is judged by its share.
+    #[test]
+    fn a_fee_worth_less_than_a_dollar_is_never_high() {
+        let coin = request(Chain::Ethereum, "0.0005", None);
+        assert!(!is_high(&coin, "0.0004", worth(Some(0.99), Some(1.2))));
+        assert!(is_high(&coin, "0.0004", worth(Some(1.0), Some(1.2))));
+        assert!(is_high(&coin, "0.0004", worth(None, None)));
+        let token = request(Chain::Ethereum, "1", Some((TOKEN, 6)));
+        assert!(!is_high(&token, "0.0004", worth(Some(0.99), Some(1.0))));
+        assert!(is_high(&token, "0.0004", worth(Some(1.0), Some(1.0))));
+    }
+
+    #[test]
+    fn a_test_network_fee_is_never_high() {
+        for chain in [Chain::EthereumSepolia, Chain::BitcoinTestnet] {
+            let request = request(chain, "0.0001", None);
+            assert!(!is_high(&request, "0.05", ReviewValues::default()));
+            assert!(!is_high(&request, "0.05", worth(Some(100.0), Some(1.0))));
+        }
+    }
+
+    /// An ether or token transfer whose gas costs at most a hundredth of an
+    /// ether, as its build hands it over: `review` as it stands then.
+    fn artifact(
+        amount: &str,
+        token: Option<(&str, u32)>,
+        review: SendArtifactReview,
+        values: ReviewValues,
+    ) -> StoredSend {
+        let request = request(Chain::Ethereum, amount, token);
+        let call =
+            crate::send::evm::transfer_call(Chain::Ethereum, RECIPIENT, amount, token).unwrap();
+        StoredSend::prepared(
+            NewArtifact {
+                request,
+                prepared: PreparedPayload::Evm(crate::send::evm::PreparedEvmTransaction {
+                    chain_id: 1,
+                    nonce: 7,
+                    max_fee_per_gas: 100_000_000_000,
+                    max_priority_fee_per_gas: 1,
+                    gas_limit: 100_000,
+                    to: call.to,
+                    value_wei: call.value,
+                    data: call.data,
+                    access_list: vec![],
+                    additional_fee_wei: 0,
+                }),
+                sender: OWNER.into(),
+                asset: token.map_or("ETH", |(contract, _)| contract).into(),
+                symbol: "SYM".into(),
+                staking: None,
+                operation: None,
+                review,
+                signing_payload_hex: String::new(),
+            },
+            |_, _| values,
+        )
+        .unwrap()
+    }
+
+    fn quoted(fee: &str) -> SendArtifactReview {
+        SendArtifactReview {
+            network_fee: Some(NetworkFee {
+                amount: fee.into(),
+                bound: FeeBound::Estimate,
+                value: None,
+            }),
+            ..SendArtifactReview::default()
+        }
+    }
+
+    /// A review that states no fee, as a build without a quote makes, states
+    /// the most the built transaction can cost, and the total with it where
+    /// the fee is paid in the asset sent. One that states a fee keeps it.
+    #[test]
+    fn a_transfer_built_without_a_quote_states_its_own_fee() {
+        let values = worth(Some(30.0), None);
+        let coin = artifact("1", None, SendArtifactReview::default(), values).view;
+        assert_eq!(
+            coin.review.network_fee,
+            Some(NetworkFee {
+                amount: "0.01".into(),
+                bound: FeeBound::AtMost,
+                value: Some(15.0),
+            })
+        );
+        assert_eq!(coin.review.total.as_deref(), Some("1.01"));
+        let token = artifact("1", Some((TOKEN, 6)), SendArtifactReview::default(), values).view;
+        assert_eq!(token.review.network_fee.unwrap().amount, "0.01");
+        assert_eq!(token.review.total, None);
+        let kept = artifact("1", None, quoted("0.02"), values).view.review;
+        let fee = kept.network_fee.unwrap();
+        assert_eq!(
+            (fee.amount.as_str(), fee.bound, fee.value),
+            ("0.02", FeeBound::Estimate, Some(15.0))
+        );
+        assert_eq!(kept.total, None);
+    }
+
+    /// The artifact's review carries the warning of the fee it states, once,
+    /// and its digest binds it: a row it was taken out of is refused.
+    #[test]
+    fn an_artifact_warns_of_the_fee_its_review_states() {
+        for review in [SendArtifactReview::default(), quoted("0.01")] {
+            let quiet = artifact("0.11", None, review.clone(), ReviewValues::default());
+            assert!(quiet.view.review.warnings.is_empty());
+            let warned = artifact("0.1", None, review, ReviewValues::default());
+            assert_eq!(
+                warned.view.review.warnings,
+                [ReviewWarning::HighFee {
+                    fee: "0.01".into(),
+                    amount: "0.1".into(),
+                    fee_value: None,
+                    amount_value: None,
+                    currency: FiatCurrency::Usd,
+                }]
+            );
+            warned.validate().unwrap();
+            let mut silenced = warned.clone();
+            silenced.view.review.warnings.clear();
+            assert!(silenced.validate().is_err());
+            // It survives the row it is stored in.
+            let row = serde_json::to_string(&warned).unwrap();
+            let loaded = StoredSend::decode(&row).unwrap();
+            assert_eq!(loaded.view.review.warnings, warned.view.review.warnings);
+            loaded.validate().unwrap();
+        }
+        let token = |fee, amount| {
+            artifact(
+                "20",
+                Some((TOKEN, 6)),
+                quoted("0.01"),
+                worth(Some(fee), Some(amount)),
+            )
+            .view
+            .review
+            .warnings
+            .len()
+        };
+        assert_eq!((token(2.0, 20.0), token(2.0, 20.1)), (1, 0));
+    }
+
+    /// Only an amount the transaction moves can make its fee high: a
+    /// payment, a replacement or a stake, not a call, a closing account's
+    /// balance, a token's count or a claim.
+    #[test]
+    fn only_what_moves_an_amount_has_a_high_fee() {
+        use crate::staking::{StakingAction, StakingRequest};
+        let sends = |operation: Option<WalletOperation>| {
+            let mut stored = artifact("0.1", None, quoted("0.01"), ReviewValues::default());
+            stored.view.operation = operation;
+            stored.sends_an_amount()
+        };
+        let text = String::new;
+        assert!(sends(None));
+        for moves in [
+            WalletOperation::ShieldTransparent { amount: text() },
+            WalletOperation::ShieldedPayment { memo: None },
+            WalletOperation::ReplaceTransaction {
+                replaced: text(),
+                cancel: false,
+            },
+            WalletOperation::ReplaceTransaction {
+                replaced: text(),
+                cancel: true,
+            },
+            WalletOperation::ChildPaysForParent {
+                parent: text(),
+                vout: 0,
+                package_fee_rate: text(),
+            },
+        ] {
+            assert!(sends(Some(moves.clone())), "{moves:?}");
+        }
+        for moves_none in [
+            WalletOperation::RevokeApproval {
+                token: text(),
+                spender: text(),
+            },
+            WalletOperation::CloseAccount {
+                destination: text(),
+                reserve: text(),
+                removed_objects: 0,
+            },
+            WalletOperation::CloseTokenAccounts {
+                accounts: vec![],
+                rent: text(),
+            },
+            WalletOperation::MergeCoins {
+                coin_type: text(),
+                objects: 2,
+            },
+            WalletOperation::TrustAsset {
+                asset: text(),
+                reserve: text(),
+            },
+            WalletOperation::RemoveTrustLine {
+                asset: text(),
+                reserve: text(),
+            },
+            WalletOperation::TransferNft {
+                contract: text(),
+                standard: crate::registry::NftStandard::Erc721,
+                token_id: text(),
+                quantity: text(),
+                collection: text(),
+            },
+            WalletOperation::DeleteAccessKey {
+                public_key: text(),
+                receiver: text(),
+            },
+            WalletOperation::RefundTokenStorage {
+                contract: text(),
+                refund: text(),
+            },
+        ] {
+            assert!(!sends(Some(moves_none.clone())), "{moves_none:?}");
+        }
+        let stakes = |chain: Chain, action: StakingAction| {
+            let mut stored = artifact("0.1", None, quoted("0.01"), ReviewValues::default());
+            stored.view.chain_id = chain;
+            stored.view.staking = Some(StakingRequest {
+                chain_id: chain,
+                wallet_id: "wallet".into(),
+                action,
+                amount: None,
+                validator_id: None,
+                position_id: None,
+                lockup_seconds: None,
+                registration_wallet_id: None,
+            });
+            stored.sends_an_amount()
+        };
+        assert!(stakes(Chain::Solana, StakingAction::Stake));
+        assert!(stakes(Chain::Bitcoin, StakingAction::Withdraw));
+        assert!(!stakes(Chain::Solana, StakingAction::ClaimRewards));
+        // Its amount is everything the stake key holds, which stays.
+        assert!(!stakes(Chain::Cardano, StakingAction::Stake));
+        assert!(!stakes(Chain::Cardano, StakingAction::DelegateVote));
+    }
+
+    /// The payloads whose stage writes no fee into the request say it
+    /// themselves, and the rest state the fee their stage wrote there.
+    #[test]
+    fn each_payload_states_the_fee_it_carries() {
+        let mut stored = artifact("0.1", None, quoted("0.01"), ReviewValues::default());
+        let transfer = PreparedAccountUtxoTransaction {
+            inputs: vec![],
+            amount: 40_000,
+            fee: 1_234,
+            recipient_script: vec![],
+        };
+        for (chain, prepared, amount) in [
+            (
+                Chain::Litecoin,
+                PreparedPayload::Litecoin(transfer.clone()),
+                "0.00001234",
+            ),
+            (
+                Chain::Peercoin,
+                PreparedPayload::Peercoin(transfer),
+                "0.001234",
+            ),
+            (
+                Chain::Icp,
+                PreparedPayload::Icp(crate::send::icp_stages::PreparedIcpTransaction {
+                    sender: "cd".repeat(32),
+                    recipient: "ab".repeat(32),
+                    amount: 150_000_000,
+                    fee: 10_000,
+                    memo: 0,
+                    created_at_time_ns: 1,
+                    ingress_expiry_ns: 2,
+                    ledger_canister: Chain::Icp.icp_ledger_id().unwrap().into(),
+                    argument_hex: String::new(),
+                }),
+                "0.0001",
+            ),
+        ] {
+            stored.view.chain_id = chain;
+            stored.prepared = prepared;
+            // What a caller may have asked for is not what the payload pays.
+            stored.request.fee_amount = Some("9".into());
+            let fee = stored.transfer_fee().unwrap().unwrap();
+            assert_eq!((fee.amount.as_str(), fee.bound), (amount, FeeBound::Exact));
+        }
+        stored.view.chain_id = Chain::Xrp;
+        stored.prepared = PreparedPayload::Xrp {
+            sequence: 3,
+            fee_drops: 12,
+            amount_drops: 1_000_000,
+        };
+        stored.request.fee_amount = Some("0.000012".into());
+        let fee = stored.transfer_fee().unwrap().unwrap();
+        assert_eq!(
+            (fee.amount.as_str(), fee.bound),
+            ("0.000012", FeeBound::Estimate)
+        );
+    }
+}

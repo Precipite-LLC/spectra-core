@@ -354,6 +354,36 @@ async fn a_nonce_used_outside_the_wallet_closes_every_send_at_it() {
     assert_eq!(account.status(&replacement).await, used_elsewhere());
 }
 
+/// The nonce is used at the one node that answers while the wallet's other
+/// node is unreachable: nothing is closed on that node's word, which stands
+/// only where the network has no other.
+#[tokio::test]
+async fn one_node_of_two_does_not_close_a_send_whose_nonce_is_used() {
+    let account = Account::new().await;
+    let (_, replacement) = account.replaced().await;
+    {
+        let mut view = account.view.lock().unwrap();
+        (view.latest, view.finalized) = (NONCE + 1, Some(NONCE + 1));
+    }
+    let refusing = MockServer::start().await;
+    for (nodes, closed) in [
+        (vec![&account.server, &refusing], false),
+        (vec![&account.server], true),
+    ] {
+        let service = Account::open(&account.database, &nodes).await;
+        service
+            .poll_pending_transactions(Chain::Ethereum)
+            .await
+            .unwrap();
+        assert_eq!(
+            account.status(&replacement).await == used_elsewhere(),
+            closed,
+            "{} nodes",
+            nodes.len()
+        );
+    }
+}
+
 /// What settles the sends is all in the store: a service opened again on
 /// it, after the replaced send was mined, confirms that send and fails its
 /// replacement on a recheck of either.

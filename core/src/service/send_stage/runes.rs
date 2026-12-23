@@ -9,10 +9,12 @@
 //! go with the first output's satoshis. Nor is one mined above what the
 //! indexer has indexed, whose inscriptions it does not list yet.
 
-use super::utxo::{change_dust, select};
+use super::protocols::require_reviewed_fee;
+use super::utxo::{FeePolicy, change_dust, select};
 use super::*;
 use crate::api::utxo::{Txid, UtxoInput};
 use crate::send::account_utxo::PreparedAccountTransfer;
+use crate::send::preview_types::{SendFeeTerms, SendPreview};
 use crate::send::runes::{RuneId, transfer_runestone};
 use crate::send::stages::{PreparedPayload, StoredSend, UtxoPreparedInput};
 use std::collections::{BTreeMap, BTreeSet};
@@ -22,20 +24,33 @@ const RECIPIENT_OUTPUT: u32 = 0;
 /// The runestone's pointer: the wallet's own output, after the recipient's.
 const RETURN_OUTPUT: u32 = 1;
 
+/// A rune's send before it is signed: what it spends and pays, and the rate
+/// that priced it.
+struct RunePlan {
+    transfer: PreparedAccountTransfer,
+    policy: FeePolicy,
+}
+
 impl WalletService {
-    /// Build the send of `amount` (in the rune's smallest unit) of the
-    /// request's rune to its recipient: the wallet's outputs holding the
-    /// rune, largest first, until they cover it; the recipient's output,
-    /// the wallet's, the runestone; any change of coin back to `sender`.
-    pub(super) async fn prepare_rune_transfer(
+    /// Plan the send of `amount` (in the rune's smallest unit) of `contract`
+    /// to `recipient`, at `rate` or, without one, the network's: the
+    /// wallet's outputs holding the rune, largest first, until they cover
+    /// it; the recipient's output, the wallet's, the runestone; any change of
+    /// coin back to `sender`. The quote and the build both plan here, so
+    /// from the same coins and rate they come to the same fee.
+    #[allow(clippy::too_many_arguments)]
+    async fn plan_rune_transfer(
         &self,
         chain: Chain,
-        request: &crate::send::SendExecutionRequest,
+        wallet_id: &str,
+        contract: Option<&str>,
+        recipient: &str,
         sender: &str,
         amount: u128,
-    ) -> Result<PreparedPayload, SpectraBridgeError> {
+        rate: Option<&str>,
+    ) -> Result<RunePlan, SpectraBridgeError> {
         if self
-            .stored_wallet(&request.wallet_id)
+            .stored_wallet(wallet_id)
             .await?
             .multisig_policy
             .is_some()
@@ -44,26 +59,14 @@ impl WalletService {
                 "A multisig wallet spends from its Multisig page, where its signers sign.",
             ));
         }
-        if request.memo.is_some()
-            || !request.additional_payments.is_empty()
-            || !request.coins.is_empty()
-            || request.fee_sat.is_some()
-        {
-            return Err(SpectraBridgeError::invalid(
-                "A rune is sent alone, to one recipient, from the coins that hold it",
-            ));
-        }
-        let rune = request
-            .contract_address
-            .as_deref()
+        let rune = contract
             .and_then(RuneId::parse)
             .ok_or_else(|| SpectraBridgeError::invalid("invalid rune ID"))?;
         if amount == 0 {
             return Err(SpectraBridgeError::invalid("amount must be positive"));
         }
         // Every script before any provider read.
-        let (recipient, silent) =
-            crate::send::account_utxo::payment_script(chain, &request.to_address)?;
+        let (recipient, silent) = crate::send::account_utxo::payment_script(chain, recipient)?;
         if silent.is_some() {
             return Err(SpectraBridgeError::invalid(
                 "A rune is not sent to a silent payment address",
@@ -79,15 +82,11 @@ impl WalletService {
                 0,
             ),
         ];
-        let forced = self
-            .rune_inputs(&request.wallet_id, chain, rune, amount)
-            .await?;
-        let policy = self
-            .account_fee_policy(chain, request.fee_rate_svb.as_deref())
-            .await?;
+        let forced = self.rune_inputs(wallet_id, chain, rune, amount).await?;
+        let policy = self.account_fee_policy(chain, rate).await?;
         let selection = select(
             forced,
-            self.account_inputs(chain, &request.wallet_id).await?,
+            self.account_inputs(chain, wallet_id).await?,
             &payments,
             &policy,
             &own,
@@ -106,7 +105,102 @@ impl WalletService {
             silent_payments: Vec::new(),
         };
         prepared.validate()?;
-        Ok(PreparedPayload::AccountTransfer(prepared))
+        Ok(RunePlan {
+            transfer: prepared,
+            policy,
+        })
+    }
+
+    /// Build the send of `amount` (in the rune's smallest unit) of the
+    /// request's rune to its recipient. Beside the rune it costs the network
+    /// fee and the recipient's output; the quote states the two together,
+    /// and the review the fee, with the output among the transfer's terms.
+    pub(super) async fn prepare_rune_transfer(
+        &self,
+        chain: Chain,
+        request: &mut crate::send::SendExecutionRequest,
+        sender: &str,
+        amount: u128,
+    ) -> Result<PreparedPayload, SpectraBridgeError> {
+        if request.memo.is_some()
+            || !request.additional_payments.is_empty()
+            || !request.coins.is_empty()
+            || request.fee_sat.is_some()
+        {
+            return Err(SpectraBridgeError::invalid(
+                "A rune is sent alone, to one recipient, from the coins that hold it",
+            ));
+        }
+        let RunePlan { transfer, .. } = self
+            .plan_rune_transfer(
+                chain,
+                &request.wallet_id,
+                request.contract_address.as_deref(),
+                &request.to_address,
+                sender,
+                amount,
+                request.fee_rate_svb.as_deref(),
+            )
+            .await?;
+        let fee = u128::from(transfer.fee);
+        require_reviewed_fee(chain, request, fee + u128::from(change_dust(chain)?))?;
+        request.fee_amount = Some(crate::amount::decimal::from_units(
+            fee,
+            u32::from(chain.native_decimals()),
+        ));
+        Ok(PreparedPayload::AccountTransfer(transfer))
+    }
+
+    /// A rune send's quote: the fee of the transaction the build makes from
+    /// the wallet's coins as they stand, and the least output that carries
+    /// the rune, which leaves the wallet with it. With no recipient entered
+    /// it is priced to `address`, the wallet's own. The rune's balance is
+    /// the caller's to fill in.
+    pub(in crate::service) async fn preview_rune_send(
+        &self,
+        chain: Chain,
+        wallet_id: &str,
+        address: &str,
+        contract: &str,
+        amount: u128,
+        destination: &str,
+    ) -> Result<SendPreview, SpectraBridgeError> {
+        let recipient = if destination.is_empty() {
+            address
+        } else {
+            destination
+        };
+        let RunePlan { transfer, policy } = self
+            .plan_rune_transfer(
+                chain,
+                wallet_id,
+                Some(contract),
+                recipient,
+                address,
+                amount,
+                None,
+            )
+            .await?;
+        let FeePolicy::Rate(rate) = &policy else {
+            return Err(SpectraBridgeError::failure("Invalid fee rate"));
+        };
+        Ok(SendPreview {
+            estimated_network_fee: crate::amount::decimal::from_units(
+                u128::from(transfer.fee) + u128::from(change_dust(chain)?),
+                u32::from(chain.native_decimals()),
+            ),
+            fee_basis: Some(crate::error::LocalizableMessage::sentence(
+                "Network fee and the least output that carries the rune",
+            )),
+            terms: SendFeeTerms::Utxo {
+                fee_rate_sat_vb: crate::amount::decimal::to_f64(rate).ceil() as u64,
+                selected_input_count: i64::try_from(transfer.inputs.len()).unwrap_or(i64::MAX),
+                // The recipient's output, the wallet's and the runestone
+                // come before any change.
+                uses_change_output: transfer.outputs.len() > 3,
+            },
+            ..Default::default()
+        })
     }
 
     /// Before signing a rune's send: the Ordinals indexer lists each output
@@ -203,6 +297,16 @@ impl WalletService {
                 ));
             }
         }
+        // One a signed send already spends is not this send's to take.
+        let taken = self
+            .held_outpoints(
+                chain,
+                holding
+                    .iter()
+                    .map(|(_, input)| (input.utxo.txid, input.utxo.vout)),
+            )
+            .await?;
+        holding.retain(|(_, input)| !taken.contains_key(&(input.utxo.txid, input.utxo.vout)));
         holding.sort_by_key(|(held, _)| std::cmp::Reverse(*held));
         let mut covered = 0u128;
         let mut inputs = Vec::new();
@@ -240,3 +344,7 @@ async fn inscribed_outpoints(
         .map(|output| (output.txid, output.vout))
         .collect())
 }
+
+#[cfg(test)]
+#[path = "../tests/send_stage_runes.rs"]
+mod tests;

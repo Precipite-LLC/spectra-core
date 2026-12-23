@@ -1,5 +1,162 @@
 # Changelog
 
+## Beta 298: Hold builds to their quotes; discard unsent sends; bind sealed secrets
+
+- **A build is refused when it costs more than its quote on every network that
+  prices one** (`send_stage/{protocols,tezos,ton,solana,runes}.rs`,
+  `service/owned_send.rs`)
+  - Solana, TON, Tezos, Monero, rune, Bitcoin, Dogecoin, Zcash, Litecoin and
+    Peercoin builds are compared with their quotes, a token account's rent,
+    burned storage, attached TON and a rune's output included.
+  - Options applied after a quote drop its fee, which priced another
+    transaction (`SendOptions::apply`).
+- **A quote states what its build pays** (`service/owned_send.rs`,
+  `send_stage/{tezos,ton,runes}.rs`)
+  - A rune is quoted from the transaction its build makes (before: every rune
+    quote failed).
+  - A TON payment to a masterchain account counts the masterchain's
+    forwarding prices.
+  - A Tezos contract is priced at the amount entered.
+  - A Solana token quote fails when the recipient's rent cannot be read
+    (before: the rent was left out), and the review states that rent once.
+- **A VTHO or EVM fee above about 18.4 coins is read** (`wide_fee_units`;
+  before: refused as past a `u64`).
+- **A review warns of a fee out of proportion to the amount**
+  (`ReviewWarning::HighFee`, `send/stages.rs`)
+  - It warns at a tenth or more of everything sent, compared by value when the
+    fee is in another asset; not on a test network, of a fee under one US
+    dollar, or where a price is missing.
+  - A transfer built without a quote states its network fee and total (before:
+    neither).
+- **A send no server found is closed as expired on two servers' word**
+  (`race_agreed`, `UnlandedSend::prove`; before: the first server's)
+  - A server that finds it landed still answers alone, and a network whose
+    endpoints are on one server is proved by that one.
+  - An EVM nonce counts as used by another transaction on the same terms
+    (`nonce_used_by_another`).
+- **A signed send that will not be sent can be discarded** (`discard_send`,
+  `SendProgress.can_discard`, `spectra send discard`)
+  - It deletes the send and frees the coins, nonce or sequence it reserved; a
+    submitted one is refused unless it failed and provably can no longer land.
+  - A discarded replacement's coins go back to the send it replaced.
+  - Coin selection leaves out coins a signed send spends (before: picked, then
+    refused at signing), and says so when that leaves too little.
+  - A stored send this build cannot read keeps its reservations only when it
+    may have been submitted.
+- **A send is on disk before it is broadcast** (`wallet_db/connection.rs`,
+  `send_begin_submission`)
+  - The database commits with `synchronous=FULL` and `fullfsync` (before:
+    `NORMAL`).
+  - The attempts and the history record are one commit (before: three).
+- **A failed one-call send names its transaction, or leaves none**
+  (`service/send_execution.rs`): the same payment is not signed again while an
+  earlier one is unresolved.
+- **A sealed secret opens only for the wallet and use it was sealed for**
+  (`secrets/seed_envelope.rs`, `secrets/wallet.rs`)
+  - Both seals authenticate their layer, the secret's class, its item and the
+    wallet id, so an entry moved elsewhere is corrupt (before: it opened).
+  - The envelope is version 2; a wallet sealed before does not open and is
+    imported again.
+- **One device key is minted across processes** (`secrets/device_key.rs`,
+  `secrets/backends.rs`): core seals with the key it reads back after storing
+  it, and the file store keeps the first one written.
+- **Secrets are wiped and not printed** (`derivation/import.rs`,
+  `derivation/funds_finder.rs`, `service/wallet_{import,copy,keys}.rs`)
+  - An import's secrets are wiped when it ends, and `bip39` wipes its own.
+  - Seven types that hold a secret redact it in `Debug`.
+- **Diagnostics redact every key and phrase form core reads or writes**
+  (`diagnostics/sanitizer.rs`, `diagnostics/export.rs`)
+  - Phrases are found in every format and word list, one mistyped word
+    included.
+  - Each value is sanitized on its own, and the address a run looked at stays.
+- **The CLI's data directory is its owner's alone** (`cli/src/ctx.rs`): mode
+  0700, its databases 0600, existing ones included.
+- **One Filecoin key signs on one network** (`service/wallet_import.rs`,
+  `service/wallet_copy.rs`): a signed payment names none, so one made on
+  either could be repeated on the other.
+- **The CLI labels a fee with the coin that pays it** (`cmd/send/`): VTHO on
+  VeChainThor (before: VET).
+- **No request leaves the device before a store says whether to use Tor**
+  (`api/tor.rs`; before: Tor counted as off, so a funds scan begun then, or
+  after a store failed to open, went out directly)
+  - `begin_funds_scan` and `await_network_ready` are refused with the reason,
+    and `dapp_browser_opens` is false.
+  - A service with no store open no longer sets the process's policy.
+- **The embedded Tor client carries one destination host on a circuit**
+  (before: no isolation was set).
+- **`discard_state` deletes only a store that cannot be read**
+  (`service/state.rs`; before: any path but the open store's).
+- **A refused setting is an error that gives its reason**
+  (`store/settings.rs`; before: an `AppSettingRejected` event, now removed).
+- **Solana stakes are read without a simulation** (`api/solana_json_rpc.rs`,
+  `service/staking_protocols.rs`)
+  - A position no longer depends on the payer's SOL (before: a wallet with
+    little of it could not see its stakes).
+  - What lies beyond the stake and today's rent is withdrawable, and a cooling
+    stake is split between unbonding and withdrawable.
+- **An Aptos unlock or withdrawal may move an octa less than entered**
+  (`api/aptos_rest.rs`), and a refusal names the amount the pool would move.
+- **A Cardano output that carries a reference script is never spent**
+  (`send_stage/cardano.rs`), and a send short of it says so.
+- **A jetton or Koios list is read to its end or refused**
+  (`api/toncenter_v3.rs`, `api/koios.rs`)
+  - A jetton row that does not parse fails the read (before: dropped), and
+    pages overlap by one wallet to catch a list that moves.
+  - A Koios request is split to fit the node's body limit, and a key left
+    unanswered is asked for again.
+- **A node's refusal is marked as the node's** in a Cosmos simulation and a
+  Chronik broadcast, and a Starknet answer is held to its request's `id`.
+- **Seventeen dependencies move past their advisories or yanked versions**
+  (`Cargo.lock`): `rustls` 0.23.49, `rustls-webpki` 0.103.17, `webpki-roots`
+  1.0.12, `serde_json` 1.0.157, `h2` 0.4.21, `tokio` 1.54.2, `url` 2.5.9 and
+  ten more. Four other crates have no compatible fix: `curve25519-dalek`, whose
+  flaw is in code no build here holds, and the three in `OPEN-ITEMS.md`.
+- **The CryptoNight crate is pinned to 0.1.0** (`core/Cargo.toml`; before: a
+  caret range).
+
+Measured:
+
+- 2026-12-23, read-only: on three public Solana stake accounts the network
+  accepts a withdrawal of exactly the computed amount and refuses one lamport
+  more ([audits/staking](../audits/staking/README.md)).
+- 2026-12-23, read-only: Koios answers a 4,864-byte body and refuses a
+  5,140-byte one ([audits/endpoints](../audits/endpoints/notes.md)).
+- 2026-12-23, read-only: on eight kinds of network, the built-in endpoints of
+  those with more than one server answer what an expired send's proof reads,
+  but for one of Dymension's and one of Kusama's; NEAR's own refuse a run of
+  about nine requests ([audits/endpoints](../audits/endpoints/notes.md)).
+- 2026-12-23, OSV database: locked crates with an advisory 23 → 9, five of them
+  for a notice of no maintenance
+  ([audits/security](../audits/security/notes.md)).
+
+Tests: 73 new, 6 removed
+
+- Fees 24: a build dearer than its quote, a quote off its build, a fee out of
+  proportion left unwarned or a small one warned of, a wide fee refused.
+- Reads 12: a jetton, Koios or stake read cut short; a stake counted
+  otherwise than the stake program does; a node's words shown as the
+  wallet's; a reference script's output spent.
+- Secrets 10: an entry opening in another place, a second device key, a
+  secret printed or left in memory, a data directory others can read, one
+  Filecoin key on two networks.
+- Diagnostics 9: a phrase or key left in an export, a public value redacted.
+- Discarded and unresolved sends 9: coins or a nonce kept or freed wrongly, a
+  payment signed twice, a commit lost at a crash.
+- Startup 7: a request before the store opens, two destinations on one
+  circuit, a sound store deleted.
+- Expiry 2: a send closed on one server's word where two answer.
+
+Docs: `CHAIN-SUPPORT.md` (send review; Solana, Aptos, Cardano, TON and
+  Filecoin), `ARCHITECTURE.md` (staged sends, sealed secrets, Tor transports,
+  errors), `OPEN-ITEMS.md`, `tests/README.md`, `audits/security` (67 rows
+  changed), `audits/endpoints` (what an expired send's proof reads, request
+  and page limits), `audits/staking` (Solana positions).
+
+Total: 105 .rs files changed (3 new), +7,980 −1,452 lines; data:
+  `core/Cargo.toml`, `Cargo.lock`, one acceptance file, three string tables (18
+  sentences added, 2 removed); dependencies: 18 updated, `rand_pcg` added and
+  `concurrent-queue` removed with them; `cargo test` passing 2307 → 2374.
+
 ## Beta 297: Read payment codes by their standards; harden transport; decode multisig reviews
 
 - **A scanned code is read as its scheme's standard states, or refused**

@@ -36,6 +36,8 @@ struct Live {
     native: u128,
     token: u128,
     master_names: u8,
+    /// Whether the jetton wallet the master names is in the masterchain.
+    in_masterchain: bool,
     wrong_owner: bool,
     wrong_jetton: bool,
     exit_code: i64,
@@ -52,6 +54,7 @@ impl Default for Live {
             native: 10_000_000_000,
             token: TOKEN_BALANCE,
             master_names: 0x33,
+            in_masterchain: false,
             wrong_owner: false,
             wrong_jetton: false,
             exit_code: 0,
@@ -91,7 +94,11 @@ fn ton_argument(stack: &Value) -> String {
 /// TON Center v2's `runGetMethod`: the wallet's seqno, the master's
 /// `get_wallet_address` and the jetton wallet's `get_wallet_data`.
 fn ton_get_method(live: &mut Live, contract: &str, body: &Value) -> Value {
-    let wallet = format!("0:{}", format!("{:02x}", live.master_names).repeat(32));
+    let wallet = format!(
+        "{}:{}",
+        if live.in_masterchain { -1 } else { 0 },
+        format!("{:02x}", live.master_names).repeat(32)
+    );
     let (exit_code, stack) = match body["method"].as_str().unwrap() {
         "seqno" => (0, json!([["num", format!("0x{:x}", live.seqno)]])),
         "get_wallet_address" => {
@@ -221,12 +228,18 @@ async fn nodes(contract: String, live: Arc<Mutex<Live>>) -> wiremock::MockServer
             }
             "/getAddressInformation" => json!({"ok": true, "result": {"state": "active"}}),
             "/runGetMethod" => ton_get_method(&mut live, &contract, body),
+            "/getTransactions" => json!({"ok": true, "result": []}),
             "/v3/masterchainInfo" => json!({"first": {"workchain": -1,
                 "shard": "8000000000000000", "seqno": 1, "global_id": -239,
                 "root_hash": "8GYhhrigd8CwZGrRT59iulLDcgiTYuvOAzFJxugc0Ts=",
                 "file_hash": "V+XzykEwun4yePZhAEPZk77RbMfMOgS/S4GiJkSKY6s="}}),
+            "/v3/jetton/transfers" => json!({"jetton_transfers": []}),
             "/v3/jetton/masters" => json!({"jetton_masters":
                 [{"jetton_content": {"decimals": live.decimals.to_string()}}]}),
+            // The list ends at a page with nothing on it.
+            "/v3/jetton/wallets" if query("offset").is_some_and(|offset| offset != "0") => {
+                json!({"jetton_wallets": [], "metadata": {}})
+            }
             "/v3/jetton/wallets" => {
                 json!({"jetton_wallets": [{"address": format!("0:{}", "66".repeat(32)),
                     "owner": query("owner_address").unwrap(), "jetton": contract,
@@ -474,6 +487,93 @@ async fn a_jetton_send_moves_from_the_wallet_its_master_names() {
     assert_eq!(indexed().await, listed, "the indexer's row is not read");
 }
 
+/// A jetton send is built at no more than its quote said, the network's fee
+/// and the 0.1 TON attached: where the master now names a jetton wallet in
+/// the masterchain, which a message costs more to reach, it is refused.
+#[tokio::test]
+async fn a_jetton_send_dearer_than_its_quote_is_refused() {
+    let contract = format!("0:{}", "44".repeat(32));
+    let (wallet, _server, live) = token_wallet(Chain::Ton, &contract).await;
+    let holding = wallet
+        .hold_token("TEP-74", &contract, 6, "223.456789")
+        .await;
+    wallet.service.hold_coin(&wallet.id, "10").await;
+    let request = wallet
+        .service
+        .quoted_request(&wallet.id, &holding, AMOUNT, &destination(Chain::Ton))
+        .await
+        .unwrap();
+    assert_eq!(request.fee_amount.as_deref(), Some("0.107"));
+    live.lock().unwrap().in_masterchain = true;
+    let refused = refusal(wallet.build(request.clone()).await);
+    assert!(refused.contains("Network fee changed"), "{refused}");
+    assert!(wallet.built_nothing().await);
+    live.lock().unwrap().in_masterchain = false;
+    let built = wallet.build(request).await.unwrap();
+    assert_eq!(built.review.network_fee.unwrap().amount, "0.107");
+}
+
+/// A payment to a masterchain account is forwarded at the masterchain's
+/// prices, 0.01 TON for a message and more for a comment, so its quote, its
+/// maximum and the TON it needs all count them, and a build reviewed at the
+/// basechain's fee is refused.
+#[tokio::test]
+async fn a_ton_payment_into_the_masterchain_is_quoted_at_its_prices() {
+    let (wallet, _server, live) = token_wallet(Chain::Ton, &format!("0:{}", "44".repeat(32))).await;
+    let holding = wallet.service.hold_coin(&wallet.id, "10").await;
+    let masterchain = format!("-1:{}", "22".repeat(32));
+    let comment = PaymentMemo {
+        kind: PaymentMemoKind::Comment,
+        value: "hello".into(),
+    };
+    for (to, memo, fee, most) in [
+        (destination(Chain::Ton), None, "0.007", "9.993"),
+        (
+            destination(Chain::Ton),
+            Some(comment.clone()),
+            "0.007",
+            "9.993",
+        ),
+        (masterchain.clone(), None, "0.017", "9.983"),
+        // A cell and its 9 bytes: 1,000,000 and 72 × 10,000 nanotons.
+        (masterchain.clone(), Some(comment), "0.01872", "9.98128"),
+    ] {
+        let quote = wallet
+            .service
+            .quote_owned_send(
+                wallet.id.clone(),
+                holding.clone(),
+                "1".into(),
+                to.clone(),
+                None,
+                memo,
+            )
+            .await
+            .unwrap();
+        let preview = quote.preview.unwrap();
+        assert_eq!(
+            (
+                preview.estimated_network_fee.as_str(),
+                preview.max_sendable.as_str()
+            ),
+            (fee, most),
+            "{to}"
+        );
+        let built = wallet.build(quote.request).await.unwrap();
+        assert_eq!(built.review.network_fee.unwrap().amount, fee, "{to}");
+    }
+    let built = wallet.service.list_sends().await.unwrap().len();
+    let mut request = wallet.request(&masterchain, "1");
+    request.fee_amount = Some("0.007".into());
+    let refused = refusal(wallet.build(request.clone()).await);
+    assert!(refused.contains("Network fee changed"), "{refused}");
+    request.fee_amount = None;
+    live.lock().unwrap().native = 1_016_999_999;
+    let refused = refusal(wallet.build(request).await);
+    assert!(refused.contains("Insufficient TON"), "{refused}");
+    assert_eq!(wallet.service.list_sends().await.unwrap().len(), built);
+}
+
 /// An ERC-20 send reads the contract's precision, and is signed only at the
 /// reviewed nonce while the account holds the token and the gas for it.
 #[tokio::test]
@@ -540,6 +640,8 @@ struct Token2022 {
     basis_points: u64,
     recipient_account: bool,
     rent_per_byte: u64,
+    /// Whether the node answers no rent for a token account's size.
+    token_rent_unread: bool,
     sol: u64,
 }
 
@@ -549,6 +651,7 @@ impl Default for Token2022 {
             basis_points: 50,
             recipient_account: false,
             rent_per_byte: 6_960,
+            token_rent_unread: false,
             sol: 1_000_000_000,
         }
     }
@@ -621,9 +724,10 @@ async fn token_2022_payment(
             }
             "getSignaturesForAddress" => json!([]),
             "getBalance" => json!({"context": {"slot": 1}, "value": live.sol}),
-            "getMinimumBalanceForRentExemption" => {
-                json!((params[0].as_u64().unwrap() + 128) * live.rent_per_byte)
-            }
+            "getMinimumBalanceForRentExemption" => match params[0].as_u64().unwrap() {
+                size if size > 0 && live.token_rent_unread => Value::Null,
+                size => json!((size + 128) * live.rent_per_byte),
+            },
             "getEpochInfo" => json!({"epoch": 700, "slotIndex": 1_000, "slotsInEpoch": 432_000,
                 "absoluteSlot": 1}),
             "getLatestBlockhash" => {
@@ -776,6 +880,76 @@ async fn a_quote_to_a_recipient_without_a_token_account_states_its_rent() {
         quote(&request.to_address).await,
         ("0.000005".to_string(), None)
     );
+}
+
+/// A token payment is built at no more than its quote said, the fee and the
+/// rent of the account it opens: a dearer rent, or an account the quote
+/// found and the build does not, is refused; at the quoted rent or a lower
+/// one it is built, its review stating the fee, and the rent with the
+/// transfer's terms. A quote that cannot read the rent fails.
+#[tokio::test]
+async fn a_token_payment_dearer_than_its_quote_is_refused() {
+    let live = Arc::new(Mutex::new(Token2022::default()));
+    let (wallet, _server, request) = token_2022_payment(live.clone()).await;
+    let mint = request.contract_address.clone().unwrap();
+    let holding = wallet.hold_token("SPL", &mint, 6, "5").await;
+    wallet.service.hold_coin(&wallet.id, "1").await;
+    let quote = || {
+        wallet
+            .service
+            .quoted_request(&wallet.id, &holding, "1", &request.to_address)
+    };
+    let change = |change: fn(&mut Token2022)| {
+        *live.lock().unwrap() = Token2022::default();
+        change(&mut live.lock().unwrap());
+    };
+
+    change(|live| live.token_rent_unread = true);
+    assert!(quote().await.is_err());
+
+    // The rent of 182 bytes, (182 + 128) × 6,960 lamports, and the fee.
+    change(|_| {});
+    let opening = quote().await.unwrap();
+    assert_eq!(opening.fee_amount.as_deref(), Some("0.0021626"));
+    change(|live| live.recipient_account = true);
+    let holding_already = quote().await.unwrap();
+    assert_eq!(holding_already.fee_amount.as_deref(), Some("0.000005"));
+
+    change(|live| live.rent_per_byte = 6_961);
+    let refused = refusal(wallet.build(opening.clone()).await);
+    assert!(refused.contains("Network fee changed"), "{refused}");
+    change(|_| {});
+    let refused = refusal(wallet.build(holding_already).await);
+    assert!(refused.contains("Network fee changed"), "{refused}");
+    assert!(wallet.built_nothing().await);
+
+    for (rent_per_byte, carried) in [(6_960, "0.0021576"), (2_575, "0.00079825")] {
+        live.lock().unwrap().rent_per_byte = rent_per_byte;
+        let review = wallet.build(opening.clone()).await.unwrap().review;
+        assert_eq!(review.network_fee.unwrap().amount, "0.000005");
+        assert_eq!(
+            review.transfer_terms.unwrap().carried_native.as_deref(),
+            Some(carried)
+        );
+    }
+
+    // So does the review made with the quote, whose own figure is the two
+    // together.
+    change(|_| {});
+    let built = wallet
+        .service
+        .build_owned_send(crate::service::send_review::SendReviewInput {
+            wallet_id: wallet.id.clone(),
+            holding_key: holding.clone(),
+            amount: "1".into(),
+            destination: request.to_address.clone(),
+            overrides: None,
+            memo: None,
+            options: None,
+        })
+        .await
+        .unwrap();
+    assert_eq!(built.review.network_fee.unwrap().amount, "0.000005");
 }
 
 /// A TRC-20 amount is a 256-bit word on the wire, not one `u64`: 100 of a
@@ -1289,4 +1463,185 @@ async fn a_stellar_payment_is_not_sent_past_its_time_bounds() {
             .await,
     );
     assert!(error.contains("expired"), "{error}");
+}
+
+/// A Monero payment whose fee is above its quote's is refused, and one at it
+/// or below is built.
+#[test]
+fn a_monero_payment_dearer_than_its_quote_is_refused() {
+    let fixture: Value =
+        serde_json::from_str(include_str!("../../../tests/fixtures/monero-local.json")).unwrap();
+    let transaction: crate::send::monero_local::PreparedMoneroTransaction =
+        serde_json::from_value(fixture["prepared"].clone()).unwrap();
+    let fee = u128::from(transaction.fee);
+    let paid = transaction.payments[0].address.clone();
+    let prepared = PreparedPayload::Monero(transaction);
+    let quoted = |fee: u128| crate::send::SendExecutionRequest {
+        chain_id: Chain::Monero,
+        wallet_id: "w".into(),
+        password: None,
+        to_address: paid.clone(),
+        amount_str: "1".into(),
+        contract_address: None,
+        token_standard: None,
+        token_decimals: None,
+        fee_rate_svb: None,
+        fee_sat: None,
+        gas_budget: None,
+        fee_amount: Some(crate::amount::decimal::from_units(fee, 12)),
+        evm_overrides: None,
+        memo: None,
+        coins: Vec::new(),
+        additional_payments: Vec::new(),
+        fee_priority: None,
+    };
+    let held = |request| require_quoted_spend(Chain::Monero, &request, &prepared);
+    let refused = refusal(held(quoted(fee - 1)));
+    assert!(refused.contains("Network fee changed"), "{refused}");
+    held(quoted(fee)).unwrap();
+    held(quoted(fee + 1)).unwrap();
+}
+
+/// The Dogecoin or Zcash indexer, listing the outputs of `address` that
+/// `held` names, all of one transaction: its first of 100 coins and seven of
+/// 5 each.
+async fn utxo_wallet(chain: Chain, held: Arc<Mutex<Vec<u32>>>) -> (Wallet, wiremock::MockServer) {
+    const COIN: u64 = 100_000_000;
+    // The key's address, which only an import tells: every output pays it.
+    let address = {
+        let wallet = Wallet::import(chain, "http://127.0.0.1:9", Secret::Key(KEY)).await;
+        wallet.address.clone()
+    };
+    let script = crate::send::account_utxo::source_script(chain, &address).unwrap();
+    let value = |vout: u32| if vout == 0 { 100 * COIN } else { 5 * COIN };
+    let transaction = bitcoin::Transaction {
+        version: bitcoin::transaction::Version::TWO,
+        lock_time: bitcoin::absolute::LockTime::ZERO,
+        input: vec![bitcoin::TxIn::default()],
+        output: (0..8)
+            .map(|vout| bitcoin::TxOut {
+                value: bitcoin::Amount::from_sat(value(vout)),
+                script_pubkey: bitcoin::ScriptBuf::from_bytes(script.clone()),
+            })
+            .collect(),
+    };
+    let txid = transaction.compute_txid().to_string();
+    let raw = bitcoin::consensus::encode::serialize_hex(&transaction);
+    let server = node_at(move |url, _| {
+        let path = url.path().trim_matches('/').to_string();
+        let parts: Vec<&str> = path.split('/').collect();
+        let held = held.lock().unwrap();
+        Some(match parts.as_slice() {
+            ["addrs", _] => json!({"txrefs": held.iter().map(|vout| json!({
+                "tx_hash": txid, "tx_output_n": vout, "value": value(*vout),
+                "block_height": 1, "confirmations": 6})).collect::<Vec<_>>()}),
+            ["txs", asked] if *asked == txid => json!({"hash": txid, "hex": raw}),
+            // What the quote asks about the recipient: an unused address.
+            ["addrs", _, "balance"] => {
+                json!({"balance": 0, "n_tx": 0, "unconfirmed_n_tx": 0})
+            }
+            ["api", "v2", "address", _] => {
+                json!({"balance": "0", "txs": 0, "unconfirmedTxs": 0})
+            }
+            ["api", "v2", "block-index", "0"] => {
+                json!({"blockHash": chain.zcash_genesis().unwrap()})
+            }
+            ["api", "v2"] => {
+                let branch =
+                    |height| format!("{:08x}", chain.zcash_consensus_branch(height).unwrap());
+                json!({
+                    "blockbook": {"coin": chain.chain_display_name(), "decimals": 8,
+                        "bestHeight": 3_620_000},
+                    "backend": {"blocks": 3_620_000, "consensus":
+                        {"chaintip": branch(3_620_000), "nextblock": branch(3_620_001)}},
+                })
+            }
+            ["api", "v2", "utxo", _] => json!(
+                held.iter()
+                    .map(|vout| json!({
+                "txid": txid, "vout": vout, "value": value(*vout).to_string(),
+                "confirmations": 6, "height": 3_619_995}))
+                    .collect::<Vec<_>>()
+            ),
+            other => panic!("unexpected {chain} request {other:?}"),
+        })
+    })
+    .await;
+    let wallet = Wallet::import(chain, &server.uri(), Secret::Key(KEY)).await;
+    assert_eq!(wallet.address, address);
+    (wallet, server)
+}
+
+/// The fee of a payment from coins core picks follows what it spends. One
+/// quoted from a coin since spent, now made of many small ones, costs more
+/// and is refused, by the staged build and by the send that builds, signs
+/// and broadcasts in one call; from coins that cost no more it is built.
+#[tokio::test]
+async fn a_payment_from_coins_dearer_than_its_quote_is_refused() {
+    // Dogecoin's 0.01 is per started kilobyte, which seven inputs pass;
+    // Zcash's ZIP-317 fee is 5,000 for each input past the second.
+    for (chain, to, fee) in [
+        (
+            Chain::Dogecoin,
+            "DH5yaieqoZN36fDVciNyRueRGvGLR3mr7L",
+            "0.01",
+        ),
+        (
+            Chain::Zcash,
+            "t1Hsc1LR8yKnbbe3twRp88p6vFfC5t7DLbs",
+            "0.0001",
+        ),
+    ] {
+        let held = Arc::new(Mutex::new(vec![0]));
+        let (wallet, server) = utxo_wallet(chain, held.clone()).await;
+        let holding = wallet.service.hold_coin(&wallet.id, "135").await;
+        let request = wallet
+            .service
+            .quoted_request(&wallet.id, &holding, "32", to)
+            .await
+            .unwrap();
+        assert_eq!(request.fee_amount.as_deref(), Some(fee), "{chain}");
+        let input = crate::service::send_review::SendReviewInput {
+            wallet_id: wallet.id.clone(),
+            holding_key: holding,
+            amount: "32".into(),
+            destination: to.into(),
+            overrides: None,
+            memo: None,
+            options: None,
+        };
+        let review = wallet
+            .service
+            .review_owned_send(input.clone())
+            .await
+            .unwrap();
+
+        *held.lock().unwrap() = (1..8).collect();
+        for refused in [
+            refusal(wallet.build(request.clone()).await),
+            refusal(
+                wallet
+                    .service
+                    .execute_owned_send(review.id, input, None)
+                    .await
+                    .map(|sent| sent.transaction_hash),
+            ),
+        ] {
+            assert!(
+                refused.contains("Network fee changed"),
+                "{chain}: {refused}"
+            );
+        }
+        assert!(wallet.built_nothing().await, "{chain}");
+        assert!(
+            !paths(&server)
+                .await
+                .iter()
+                .any(|path| path.contains("push") || path.contains("sendtx"))
+        );
+
+        *held.lock().unwrap() = vec![0, 1];
+        let built = wallet.build(request).await.unwrap();
+        assert_eq!(built.review.network_fee.unwrap().amount, fee, "{chain}");
+    }
 }

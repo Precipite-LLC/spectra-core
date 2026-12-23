@@ -12,11 +12,12 @@ use crate::derivation::import::{
     WalletImportCommit, WalletImportKind, WalletImportOutcome, WalletImportPreview,
     WalletImportRequest,
 };
+use crate::secrets::Redacted;
 use crate::store::state::{WalletSigning, WalletState};
 
 /// A request to add a stored wallet's secret, or watched address, to
 /// another network.
-#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+#[derive(uniffi::Record)]
 pub struct WalletCopyCommit {
     /// The wallet whose secret or address is added.
     pub source_wallet_id: String,
@@ -37,11 +38,36 @@ pub struct WalletCopyCommit {
     pub ton_wallet_version: Option<crate::derivation::ton::TonWalletVersion>,
 }
 
+/// Without the password.
+impl std::fmt::Debug for WalletCopyCommit {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let Self {
+            source_wallet_id,
+            chain,
+            wallet_name,
+            password,
+            derivation_path,
+            restore_height,
+            ton_wallet_version,
+        } = self;
+        f.debug_struct("WalletCopyCommit")
+            .field("source_wallet_id", source_wallet_id)
+            .field("chain", chain)
+            .field("wallet_name", wallet_name)
+            .field("password", &password.as_ref().map(|_| Redacted))
+            .field("derivation_path", derivation_path)
+            .field("restore_height", restore_height)
+            .field("ton_wallet_version", ton_wallet_version)
+            .finish()
+    }
+}
+
 /// The networks `wallet`'s secret, or watched address, can be added to as
 /// it is: every other network that reads the same secret. A phrase goes to
 /// the networks that restore its format with the wallet's derivation
 /// overrides, a raw key to those whose key is of the same signature scheme,
-/// and a watched address or account key to the networks where it names the
+/// but not to a network that would take what the source signs (Filecoin's
+/// two), and a watched address or account key to the networks where it names the
 /// same account and validates.
 pub(crate) fn copy_targets(wallet: &WalletState) -> Vec<Chain> {
     let source = wallet.chain_id;
@@ -53,7 +79,9 @@ pub(crate) fn copy_targets(wallet: &WalletState) -> Vec<Chain> {
                     && wallet.derivation_flags.validate_for_chain(*chain).is_ok()
             }
             WalletSigning::PrivateKey { .. } => {
-                source.key_scheme().is_some() && chain.key_scheme() == source.key_scheme()
+                source.key_scheme().is_some()
+                    && chain.key_scheme() == source.key_scheme()
+                    && !wallet_import::signs_for_both(source, *chain)
             }
             // The same text on another family can be a valid address of an
             // unrelated account (an EVM address reads as a short Aptos one),
@@ -62,8 +90,9 @@ pub(crate) fn copy_targets(wallet: &WalletState) -> Vec<Chain> {
             WalletSigning::WatchOnly => {
                 (chain.address_slot() == source.address_slot()
                     || chain.mainnet_counterpart() == source.mainnet_counterpart())
-                    && watch_commit(wallet, *chain)
-                        .is_some_and(|commit| wallet_import::plan_import(commit).is_ok())
+                    && watch_commit(wallet, *chain).is_some_and(|commit| {
+                        wallet_import::plan_import(wallet_import::SecretCommit(commit)).is_ok()
+                    })
             }
         })
         .collect()

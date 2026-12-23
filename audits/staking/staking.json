@@ -513,5 +513,20 @@
    }
   ],
   "checked": "2026-10-04"
+ },
+ "solana_positions": {
+  "observed_at": "2026-12-23",
+  "no_private_key": true,
+  "no_broadcast": true,
+  "program": "Stake program v5.1.0, the version live on mainnet",
+  "rule": "With nothing staked, every lamport; else lamports - staked - the rent-exempt minimum for the account's 200 bytes, read from the network. A deactivated stake stays staked until StakeHistory's rate has cooled it. Meta.rent_exempt_reserve is not used.",
+  "rent_exempt_minimum": {
+   "observed_at": "2026-12-22",
+   "0_bytes": 329600,
+   "165_bytes": 754475,
+   "200_bytes": 844600
+  },
+  "meta_rent_exempt_reserve_seen": 2282880,
+  "simulations": "On three public accounts the network accepted a withdrawal of exactly the computed amount and refused one lamport more."
  }
 }

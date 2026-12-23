@@ -377,3 +377,96 @@ async fn a_substrate_import_refuses_paths_it_cannot_read_one_way() {
     assert!(service.import_wallets(commit).await.is_err());
     assert!(service.app_state().await.wallets.is_empty());
 }
+
+/// A record that carries a password, a phrase or a key names itself and
+/// what it is for in a log line or a failed assertion, and not that.
+#[test]
+fn a_record_that_carries_a_secret_does_not_print_it() {
+    use crate::derivation::funds_finder::FundsFinderRequest;
+    use crate::service::{SeedPhraseReveal, WalletCopyCommit};
+    use crate::store::wallet_domain::WalletDerivationOverrides;
+    const SECRET: &str = "what no log may hold";
+    let secret = || Some(SECRET.to_string());
+    let commit = |kind| WalletImportCommit {
+        password: secret(),
+        request: WalletImportRequest {
+            wallet_name: "Savings".into(),
+            chain: Chain::Zcash,
+            kind,
+        },
+        derivation_path: None,
+        derivation_overrides: WalletDerivationOverrides {
+            passphrase: secret(),
+            hmac_key: secret(),
+        },
+        seed_phrase: secret(),
+        private_key: secret(),
+        restore_height: None,
+        named_account: None,
+        ton_wallet_version: None,
+        upgrade_wallet_id: None,
+        created: false,
+    };
+    let watched = WalletImportKind::WatchViewKey {
+        address: Some("a public address".into()),
+        view_key: SECRET.into(),
+    };
+    let printed = [
+        (format!("{:?}", commit(WalletImportKind::Phrase)), "Savings"),
+        (format!("{:?}", commit(watched)), "a public address"),
+        (
+            format!(
+                "{:?}",
+                FundsFinderRequest {
+                    seed_phrase: SECRET.into(),
+                    passphrase: secret(),
+                }
+            ),
+            "FundsFinderRequest",
+        ),
+        (
+            format!(
+                "{:?}",
+                WalletCopyCommit {
+                    source_wallet_id: "the source".into(),
+                    chain: Chain::Zcash,
+                    wallet_name: String::new(),
+                    password: secret(),
+                    derivation_path: None,
+                    restore_height: None,
+                    ton_wallet_version: None,
+                }
+            ),
+            "the source",
+        ),
+        (
+            format!(
+                "{:?}",
+                WalletKeyExport {
+                    kind: WalletKeyKind::PrivateKey,
+                    format: WalletSecretFormat::Wif.into(),
+                    value: SECRET.into(),
+                }
+            ),
+            "Wif",
+        ),
+        (
+            format!(
+                "{:?}",
+                SeedPhraseReveal::Phrase {
+                    phrase: SECRET.into()
+                }
+            ),
+            "Phrase",
+        ),
+    ];
+    let telling: Vec<&str> = printed
+        .iter()
+        .filter(|(printed, _)| printed.contains(SECRET))
+        .map(|(_, named)| *named)
+        .collect();
+    assert_eq!(telling, [""; 0], "these are printed with their secret");
+    for (printed, named) in printed {
+        assert!(printed.contains(named) && printed.contains("[REDACTED]"));
+    }
+}

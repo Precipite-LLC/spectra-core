@@ -30,12 +30,20 @@ struct Node {
     foreign: bool,
     simulation: bool,
     unlocked: bool,
-    /// Lamports in the stake account beyond its delegation and rent.
+    /// Lamports in the stake account beyond its delegation and the
+    /// 2,282,880 its `Meta` calls its rent.
     surplus: u64,
+    /// What Solana asks of 200 bytes today.
+    rent: u64,
+    /// The deactivated Solana stake is half of all that deactivates, and the
+    /// network has released 9% of it so far.
+    cooling: bool,
+    /// The Solana stake's lockup ends then; the cluster is at 1,000.
+    lockup_time: i64,
     /// The node cannot run a Solana simulation at all.
     simulation_unavailable: bool,
-    /// Aptos reports an amount other than the one asked for.
-    adjusted: bool,
+    /// What an Aptos delegation pool moves of the amount asked for.
+    moved: fn(u64) -> u64,
     /// The gas units an Aptos simulation reports it used.
     gas_used: u64,
     /// NEAR's protocol charges twice for a function call's execution.
@@ -73,11 +81,12 @@ fn solana(node: &Node, method: &str, params: &Value) -> Value {
     } else {
         u64::MAX.to_string()
     };
-    let stake = json!({"lamports": 2_002_282_880 + node.surplus, "owner": STAKE_PROGRAM,
+    let lamports = 2_002_282_880 + node.surplus;
+    let stake = json!({"lamports": lamports, "owner": STAKE_PROGRAM,
         "data": {"parsed": {"type": "delegated", "info": {
             "meta": {"rentExemptReserve": "2282880",
                 "authorized": {"staker": authority, "withdrawer": authority},
-                "lockup": {"epoch": 0, "unixTimestamp": 0}},
+                "lockup": {"epoch": 0, "unixTimestamp": node.lockup_time}},
             "stake": {"delegation": {"voter": target(Chain::Solana), "stake": "2000000000",
                 "activationEpoch": "8", "deactivationEpoch": deactivation}}}}}});
     match method {
@@ -87,13 +96,20 @@ fn solana(node: &Node, method: &str, params: &Value) -> Value {
                 "value": {"blockhash": b58(0x33), "lastValidBlockHeight": 1000}})
         }
         "isBlockhashValid" => json!({"value": true}),
-        "getEpochInfo" => json!({"epoch": 10}),
+        // Of the 2 SOL deactivated in epoch 9, epoch 10 may release 9% of the
+        // cluster's effective stake.
+        "getMultipleAccounts" => json!({"value": [
+            {"data": {"parsed": {"type": "clock", "info": {"epoch": 10, "unixTimestamp": 1_000}}}},
+            {"data": {"parsed": {"type": "stakeHistory", "info": [{"epoch": 9, "stakeHistory": {
+                "effective": if node.cooling { 4_000_000_000u64 } else { 200_000_000_000 },
+                "activating": 0,
+                "deactivating": if node.cooling { 4_000_000_000u64 } else { 2_000_000_000 }}}]}}}]}),
         "getVoteAccounts" => json!({"current": [{"votePubkey": target(Chain::Solana),
             "commission": 5, "activatedStake": 2_000_000_000u64}], "delinquent": []}),
         "getStakeMinimumDelegation" => json!({"value": 1_000_000_000u64}),
         // A stake account's 200 bytes, and an empty account's none.
         "getMinimumBalanceForRentExemption" => match params[0].as_u64() {
-            Some(200) => json!(2_282_880),
+            Some(200) => json!(node.rent),
             Some(0) => json!(890_880),
             other => panic!("unexpected Solana account size {other:?}"),
         },
@@ -105,14 +121,17 @@ fn solana(node: &Node, method: &str, params: &Value) -> Value {
             }
             let raw = STANDARD.decode(params[0].as_str().unwrap()).unwrap();
             // A Withdraw (instruction 4) ends the message with its lamports.
-            let (rest, lamports) = raw.split_at(raw.len() - 8);
+            let (rest, amount) = raw.split_at(raw.len() - 8);
             let withdrawn = if rest.ends_with(&4u32.to_le_bytes()) {
-                u64::from_le_bytes(lamports.try_into().unwrap())
+                u64::from_le_bytes(amount.try_into().unwrap())
             } else {
                 0
             };
-            let allowed =
-                node.simulation && (withdrawn == 0 || node.unlocked || withdrawn <= node.surplus);
+            let staked = if node.unlocked { 0 } else { 2_000_000_000 };
+            let allowed = node.simulation
+                && (withdrawn == 0
+                    || (node.unlocked && withdrawn == lamports)
+                    || withdrawn + node.rent + staked <= lamports);
             json!({"value": {"err": if allowed {
                 Value::Null
             } else {
@@ -219,12 +238,15 @@ fn aptos(node: &Node, request: &Request, body: &Value) -> Value {
                 _ => ("WithdrawStake", "amount_withdrawn"),
             };
             let asked = u64::from_le_bytes(simulated.arguments[1].clone().try_into().unwrap());
-            let moved = asked + u64::from(node.adjusted);
+            let moved = (node.moved)(asked);
             json!([{"success": node.simulation,
                 "vm_status": if node.simulation { "Executed" } else { "ABORT" },
                 "gas_used": node.gas_used.to_string(),
                 "max_gas_amount": simulated.max_gas.to_string(),
-                "events": [{"type": format!("0x1::delegation_pool::{event}"),
+                // Another module's event of the same name says nothing.
+                "events": [{"type": format!("0xbad::delegation_pool::{event}"),
+                    "data": {field: "1"}},
+                    {"type": format!("0x1::delegation_pool::{event}"),
                     "data": {field: moved.to_string()}}]}])
         }
         other => panic!("unexpected Aptos request {other:?}"),
@@ -316,8 +338,11 @@ impl Staking {
             simulation: true,
             unlocked: false,
             surplus: 0,
+            rent: 2_282_880,
+            cooling: false,
+            lockup_time: 0,
             simulation_unavailable: false,
-            adjusted: false,
+            moved: |asked| asked,
             gas_used: 10_000,
             fee_schedule_doubled: false,
         }));
@@ -514,18 +539,101 @@ async fn a_solana_stakes_surplus_is_withdrawable_while_it_stays_active() {
     );
 }
 
-/// A simulation the node could not run says nothing about whether a stake
-/// is locked, so reading positions fails rather than reporting none
-/// withdrawable.
+/// A position is read from the stake account and the cluster, not from a
+/// simulation: a node that cannot run one, as when the payer is short of its
+/// fee, changes nothing.
 #[tokio::test]
-async fn a_solana_simulation_the_node_cannot_run_fails_the_positions_read() {
+async fn a_solana_position_is_read_whatever_its_payer_holds() {
     let staking = Staking::new(Chain::Solana).await;
-    staking.set(|node| node.simulation_unavailable = true);
-    let error = staking.positions(vec![]).await.unwrap_err().to_string();
-    assert!(
-        error.contains("Unable to determine Solana staking execution"),
-        "{error}"
-    );
+    for unlocked in [false, true] {
+        staking.set(|node| node.unlocked = unlocked);
+        let read = json_of(&staking.positions(vec![]).await.unwrap());
+        staking.set(|node| {
+            node.balance = 0;
+            node.simulation_unavailable = true;
+        });
+        assert_eq!(json_of(&staking.positions(vec![]).await.unwrap()), read);
+        staking.set(|node| node.simulation_unavailable = false);
+    }
+}
+
+/// The stake program holds back today's rent, whatever the account's `Meta`
+/// says: what an account made at a higher one holds beyond it is
+/// withdrawable while the stake stays active, and leaves with the rest once
+/// the stake is inactive. Where the two agree there is nothing beyond it.
+#[tokio::test]
+async fn a_solana_stake_keeps_the_rent_the_network_asks_today() {
+    use crate::staking::StakingPositionStatus::{Active, Withdrawable};
+    for (rent, beyond, partial) in [(844_600, "1438280", "2.00143828"), (2_282_880, "0", "2")] {
+        let staking = Staking::new(Chain::Solana).await;
+        staking.set(|node| node.rent = rent);
+        let [active] = <[_; 1]>::try_from(staking.positions(vec![]).await.unwrap()).unwrap();
+        assert_eq!(active.status, Active);
+        assert_eq!(active.staked_amount_smallest_unit, "2000000000");
+        assert_eq!(active.unbonding_amount_smallest_unit, "0");
+        assert_eq!(active.withdrawable_amount_smallest_unit, beyond);
+
+        staking.set(|node| node.unlocked = true);
+        let [inactive] = <[_; 1]>::try_from(staking.positions(vec![]).await.unwrap()).unwrap();
+        assert_eq!(inactive.status, Withdrawable);
+        assert_eq!(inactive.staked_amount_smallest_unit, "0");
+        assert_eq!(inactive.unbonding_amount_smallest_unit, "0");
+        assert_eq!(inactive.withdrawable_amount_smallest_unit, "2002282880");
+        // The whole account, and all but its rent; not into its rent.
+        for amount in ["2.00228288", partial] {
+            staking
+                .build(StakingAction::Withdraw, amount)
+                .await
+                .unwrap();
+        }
+        let staking = Staking::new(Chain::Solana).await;
+        staking.set(|node| {
+            node.rent = rent;
+            node.unlocked = true;
+        });
+        staking
+            .refused(
+                StakingAction::Withdraw,
+                &format!(
+                    "{partial}{}",
+                    if beyond == "0" { ".000000001" } else { "1" }
+                ),
+                "Solana withdrawal authority or amount is invalid",
+            )
+            .await;
+    }
+}
+
+/// A deactivated stake cools down over epochs: what still counts is
+/// unbonding, what does not is withdrawable at once, and a lockup keeps both
+/// back until it ends.
+#[tokio::test]
+async fn a_cooling_solana_stake_is_split_between_unbonding_and_withdrawable() {
+    use crate::staking::StakingPositionStatus::Unbonding;
+    let staking = Staking::new(Chain::Solana).await;
+    staking.set(|node| {
+        node.unlocked = true;
+        node.cooling = true;
+        node.rent = 844_600;
+    });
+    for (lockup_time, unbonding, withdrawable, actions) in [
+        // 2 of the 4 SOL deactivating, of which 0.36 have cooled down.
+        (
+            1_000,
+            "1820000000",
+            "181438280",
+            vec![StakingAction::Withdraw],
+        ),
+        (1_001, "2001438280", "0", vec![]),
+    ] {
+        staking.set(|node| node.lockup_time = lockup_time);
+        let [position] = <[_; 1]>::try_from(staking.positions(vec![]).await.unwrap()).unwrap();
+        assert_eq!(position.status, Unbonding);
+        assert_eq!(position.staked_amount_smallest_unit, "0");
+        assert_eq!(position.unbonding_amount_smallest_unit, unbonding);
+        assert_eq!(position.withdrawable_amount_smallest_unit, withdrawable);
+        assert_eq!(position.available_actions, actions);
+    }
 }
 
 /// A stake the balance cannot cover with its fee is refused, and nothing
@@ -681,18 +789,51 @@ async fn locked_stake_cannot_be_withdrawn() {
     }
 }
 
-/// Aptos rounds delegation amounts to shares; a simulation that would move
-/// another amount than the one reviewed is refused.
+/// A delegation pool counts in shares, which cost an unlock or a withdrawal
+/// of part of a balance an octa: it is built and signed all the same.
+#[tokio::test]
+async fn an_octa_lost_to_a_pools_shares_does_not_refuse_an_unlock() {
+    for action in [StakingAction::Unstake, StakingAction::Withdraw] {
+        let staking = Staking::new(Chain::Aptos).await;
+        staking.set(|node| {
+            node.unlocked = true;
+            node.moved = |asked| asked - 1;
+        });
+        let built = staking.build(action, "10").await.unwrap();
+        staking.sign(&built).await.unwrap();
+    }
+}
+
+/// A simulation that would move another amount than the one reviewed is
+/// refused with the amount the pool would move, at the build and at the
+/// signature, and a stake that would add less by even an octa is refused.
 #[tokio::test]
 async fn an_aptos_delegation_that_would_move_another_amount_is_refused() {
+    for (action, words) in [
+        (
+            StakingAction::Unstake,
+            "This delegation pool would unlock 12.5 APT instead: it keeps nothing or at least 10 APT staked, and the same unlocking. Enter 12.5 APT to unlock that.",
+        ),
+        (
+            StakingAction::Withdraw,
+            "This delegation pool would withdraw 12.5 APT instead: it keeps nothing or at least 10 APT unlocking. Enter 12.5 APT to withdraw that.",
+        ),
+    ] {
+        let staking = Staking::new(Chain::Aptos).await;
+        staking.set(|node| {
+            node.unlocked = true;
+            node.moved = |_| 1_250_000_000;
+        });
+        staking.refused(action, "10", words).await;
+        staking.set(|node| node.moved = |asked| asked);
+        let built = staking.build(action, "10").await.unwrap();
+        staking.set(|node| node.moved = |_| 1_250_000_000);
+        staking.sign_refused(&built, words).await;
+    }
     let staking = Staking::new(Chain::Aptos).await;
-    staking.set(|node| node.adjusted = true);
+    staking.set(|node| node.moved = |asked| asked - 1);
     staking
-        .refused(
-            StakingAction::Stake,
-            "20",
-            "Aptos delegation would adjust the reviewed amount",
-        )
+        .refused(StakingAction::Stake, "20", "added another amount")
         .await;
 }
 

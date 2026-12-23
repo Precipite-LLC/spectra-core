@@ -3,6 +3,7 @@ use crate::derivation::error::DerivationError;
 use serde::{Deserialize, Serialize};
 
 use crate::registry::Chain;
+use crate::secrets::Redacted;
 use crate::validation::address::validate_address;
 
 /// How an import supplies its wallet: from a secret the commit carries, or by
@@ -11,7 +12,7 @@ use crate::validation::address::validate_address;
 /// One enum rather than a watch-only flag beside a private-key flag: the two
 /// flags admitted an import that was both, which every caller then had to
 /// refuse, and watched addresses travelled on every import whatever its kind.
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, uniffi::Enum)]
+#[derive(Clone, Serialize, Deserialize, PartialEq, Eq, uniffi::Enum)]
 #[serde(rename_all = "camelCase", rename_all_fields = "camelCase")]
 pub enum WalletImportKind {
     /// From the commit's `seed_phrase`, typed or created.
@@ -37,6 +38,36 @@ pub enum WalletImportKind {
     /// a cosigner's phrase imported bound to it gives it that cosigner's
     /// signature; elsewhere its members sign from wallets of their own.
     WatchMultisig { policy: String },
+}
+
+/// Without the viewing key, which reads everything the wallet receives.
+impl std::fmt::Debug for WalletImportKind {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Phrase => f.write_str("Phrase"),
+            Self::PrivateKey => f.write_str("PrivateKey"),
+            Self::WatchAddresses { addresses } => f
+                .debug_struct("WatchAddresses")
+                .field("addresses", addresses)
+                .finish(),
+            Self::WatchAccountXpub { xpub } => f
+                .debug_struct("WatchAccountXpub")
+                .field("xpub", xpub)
+                .finish(),
+            Self::WatchViewKey {
+                address,
+                view_key: _,
+            } => f
+                .debug_struct("WatchViewKey")
+                .field("address", address)
+                .field("view_key", &Redacted)
+                .finish(),
+            Self::WatchMultisig { policy } => f
+                .debug_struct("WatchMultisig")
+                .field("policy", policy)
+                .finish(),
+        }
+    }
 }
 
 impl WalletImportKind {
@@ -71,7 +102,8 @@ pub struct WalletImportRequest {
 /// The draft fields stay in Swift — they are an in-progress form. What crosses
 /// is the resolved outcome: which chain, which secret or addresses, and the
 /// derivation settings the wallet is created with.
-#[derive(Debug, Clone, uniffi::Record)]
+#[derive(uniffi::Record)]
+#[cfg_attr(test, derive(Clone))]
 pub struct WalletImportCommit {
     pub password: Option<String>,
     pub request: WalletImportRequest,
@@ -112,6 +144,39 @@ pub struct WalletImportCommit {
     /// can have paid it.
     #[uniffi(default = false)]
     pub created: bool,
+}
+
+/// Without the password, the phrase, the key and the overrides they derive
+/// with.
+impl std::fmt::Debug for WalletImportCommit {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let Self {
+            password,
+            request,
+            derivation_path,
+            derivation_overrides,
+            seed_phrase,
+            private_key,
+            restore_height,
+            named_account,
+            ton_wallet_version,
+            upgrade_wallet_id,
+            created,
+        } = self;
+        f.debug_struct("WalletImportCommit")
+            .field("password", &password.as_ref().map(|_| Redacted))
+            .field("request", request)
+            .field("derivation_path", derivation_path)
+            .field("derivation_overrides", &derivation_overrides.flags())
+            .field("seed_phrase", &seed_phrase.as_ref().map(|_| Redacted))
+            .field("private_key", &private_key.as_ref().map(|_| Redacted))
+            .field("restore_height", restore_height)
+            .field("named_account", named_account)
+            .field("ton_wallet_version", ton_wallet_version)
+            .field("upgrade_wallet_id", upgrade_wallet_id)
+            .field("created", created)
+            .finish()
+    }
 }
 
 impl WalletImportCommit {

@@ -1,4 +1,5 @@
-//! Send eligibility, asset routing and recipient warnings from owned state.
+//! Send eligibility, asset routing, recipient warnings and what a review's
+//! figures are worth, from owned state.
 use crate::error::SpectraBridgeError;
 use crate::service::WalletService;
 
@@ -181,8 +182,61 @@ fn supported_evm_token(
         .map(|entry| (entry.token.symbol.clone(), entry.token.contract.clone()))
 }
 
+/// What `fee` and everything `request` sends are worth now, by the prices the
+/// portfolio is valued with: core's catalog and the user's own token list
+/// say which market each asset is priced by, and a test coin has none. The
+/// amount is worth nothing known while its token is not in that list.
+pub(super) fn review_values(
+    state: &crate::store::state::ResidentState,
+    request: &crate::send::SendExecutionRequest,
+    fee: &str,
+) -> crate::send::stages::ReviewValues {
+    use crate::catalog::tokens::normalize_token_identifier;
+    use crate::send::stages::{ReviewValues, Worth};
+    let chain = request.chain_id;
+    let worth = |asset: Option<crate::store::wallet_domain::AssetHolding>, amount: String| {
+        let usd = asset.and_then(|mut asset| {
+            asset.amount = amount;
+            super::valuation::value(state, &asset)
+        });
+        Worth {
+            usd,
+            display: usd.and_then(|usd| super::valuation::to_display(state, usd)),
+        }
+    };
+    let sent = match &request.contract_address {
+        None => Some(chain.native_holding_template()),
+        Some(contract) => {
+            let wanted = normalize_token_identifier(Some(contract.clone()), chain);
+            state
+                .token_preferences
+                .iter()
+                .map(|entry| &entry.token)
+                .find(|token| {
+                    token.chain_id == chain
+                        && !token.is_native()
+                        && normalize_token_identifier(Some(token.contract.clone()), chain) == wanted
+                })
+                .map(|token| token.holding_template())
+        }
+    };
+    ReviewValues {
+        fee: worth(Some(chain.fee_holding_template()), fee.to_string()),
+        amount: worth(
+            sent,
+            crate::send::stages::sent_amount(request).unwrap_or_default(),
+        ),
+        currency: state.settings.fiat_currency,
+    }
+}
+
 impl WalletService {
-    /// Direct CLI builds get the same durable advisories even without a tracked holding.
+    /// The review of a send built without a quote (`build_send`, and the
+    /// shielded payments): the same durable advisories as a quoted one's,
+    /// even without a tracked holding. It states no network fee, which only
+    /// the built transaction knows here: the fee, the total and a warning of
+    /// a high fee join it when the artifact is made
+    /// ([`crate::send::stages::StoredSend::prepared`]).
     pub(super) async fn staged_send_review(
         &self,
         request: &crate::send::SendExecutionRequest,
@@ -555,5 +609,103 @@ mod preflight_tests {
         assert_eq!(plan.chain, Chain::Bitcoin);
         assert_eq!(plan.symbol, "BTC");
         assert_eq!(plan.amount, "1");
+    }
+}
+
+#[cfg(test)]
+mod review_value_tests {
+    use super::review_values;
+    use crate::registry::Chain;
+    use crate::send::SendExecutionRequest;
+    use crate::store::state::{FiatCurrency, ResidentState};
+
+    const USDC: &str = "0xA0b86991c6218b36c1d19D4a2e9Eb0cE3606eB48";
+
+    fn request(chain: Chain, amount: &str, contract: Option<&str>) -> SendExecutionRequest {
+        SendExecutionRequest {
+            chain_id: chain,
+            wallet_id: "w".into(),
+            password: None,
+            to_address: String::new(),
+            amount_str: amount.into(),
+            contract_address: contract.map(str::to_string),
+            token_standard: None,
+            token_decimals: None,
+            fee_rate_svb: None,
+            fee_sat: None,
+            gas_budget: None,
+            fee_amount: None,
+            evm_overrides: None,
+            memo: None,
+            coins: Vec::new(),
+            additional_payments: Vec::new(),
+            fee_priority: None,
+        }
+    }
+
+    /// The fee is priced as the asset fees are paid in and the amount as the
+    /// asset sent, in US dollars whatever the display currency is, and in
+    /// that currency where its rate is known.
+    #[test]
+    fn a_reviews_figures_are_worth_what_the_portfolio_prices_them_at() {
+        let mut state = ResidentState::default();
+        let usdc = crate::catalog::tokens::deployment_id_for(Chain::Ethereum, Some(USDC)).unwrap();
+        state
+            .token_preferences
+            .push(crate::store::wallet_domain::TokenPreferenceEntry {
+                is_built_in: true,
+                token: crate::catalog::tokens::deployment(&usdc).unwrap().clone(),
+            });
+        for (asset, price) in [
+            ("ethereum:native", 3_000.0),
+            ("ethereum-sepolia:native", 3_000.0),
+            (usdc.as_str(), 1.0),
+            ("vechain:native", 0.02),
+        ] {
+            state.quotes.prices.insert(asset.into(), price);
+        }
+        let vtho = Chain::Vechain.fee_holding_template().deployment_id();
+        state.quotes.prices.insert(vtho, 0.001);
+        let usd = |state: &ResidentState, chain, contract: Option<&str>| {
+            let values = review_values(state, &request(chain, "20", contract), "2");
+            (values.fee.usd, values.amount.usd)
+        };
+        assert_eq!(
+            usd(&state, Chain::Ethereum, None),
+            (Some(6_000.0), Some(60_000.0))
+        );
+        // However the contract is written.
+        for contract in [USDC.to_string(), USDC.to_lowercase()] {
+            assert_eq!(
+                usd(&state, Chain::Ethereum, Some(&contract)),
+                (Some(6_000.0), Some(20.0))
+            );
+        }
+        // VET pays in VTHO.
+        assert_eq!(usd(&state, Chain::Vechain, None), (Some(0.002), Some(0.4)));
+        // A token no list has, a test coin and a network without a price.
+        let unknown = "0x00000000000000000000000000000000000000aa";
+        assert_eq!(
+            usd(&state, Chain::Ethereum, Some(unknown)),
+            (Some(6_000.0), None)
+        );
+        assert_eq!(usd(&state, Chain::EthereumSepolia, None), (None, None));
+        assert_eq!(usd(&state, Chain::Bitcoin, None), (None, None));
+
+        state.settings.fiat_currency = FiatCurrency::Eur;
+        let send = request(Chain::Ethereum, "20", Some(USDC));
+        let values = review_values(&state, &send, "2");
+        assert_eq!(values.currency, FiatCurrency::Eur);
+        assert_eq!((values.fee.usd, values.fee.display), (Some(6_000.0), None));
+        state.fiat_rates_from_usd.insert("EUR".into(), 0.5);
+        let values = review_values(&state, &send, "2");
+        assert_eq!(
+            (values.fee.usd, values.fee.display),
+            (Some(6_000.0), Some(3_000.0))
+        );
+        assert_eq!(
+            (values.amount.usd, values.amount.display),
+            (Some(20.0), Some(10.0))
+        );
     }
 }

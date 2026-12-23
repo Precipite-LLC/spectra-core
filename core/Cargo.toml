@@ -9,7 +9,7 @@ publish = false
 doctest = false
 
 [dependencies]
-bip39 = { version = "2", features = ["all-languages"] }
+bip39 = { version = "2", features = ["all-languages", "zeroize"] }
 unicode-normalization = "0.1"
 p256 = { version = "0.13", default-features = false, features = ["ecdsa", "std"] }
 secp256k1 = { version = "0.29", features = ["alloc", "global-context", "hashes", "recovery", "rand"] }
@@ -45,9 +45,10 @@ monero-wallet = "0.2"
 monero-daemon-rpc = "0.2"
 # A Monero key image file is ChaCha20 (64-bit nonce) under the CryptoNight
 # hash of the view key. The CryptoNight crate republishes Cuprate's source
-# until Cuprate publishes its own.
+# until Cuprate publishes its own. It runs over view keys, so it is pinned to
+# the version whose source was compared with Cuprate's.
 chacha20 = { version = "0.10", features = ["legacy"] }
-cuprate-cryptonight = { package = "cuprate-cryptonight-mirror", version = "0.1.0" }
+cuprate-cryptonight = { package = "cuprate-cryptonight-mirror", version = "=0.1.0" }
 aes-gcm = "0.10"
 zeroize = { version = "1", features = ["alloc", "derive"] }
 uniffi = { version = "0.31.2", features = ["tokio"] }

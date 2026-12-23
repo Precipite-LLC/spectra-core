@@ -19,6 +19,7 @@ use spectra_core::send::payment_memo::PaymentMemo;
 use spectra_core::send::stages::{
     FeeBound, ReviewWarning, SendArtifact, SendStage, SubmissionOutcome, WalletOperation,
 };
+use spectra_core::store::state::FiatCurrency;
 
 use crate::ctx::Ctx;
 use crate::error::CliResult;
@@ -81,6 +82,15 @@ pub enum SendCommand {
     Sign(stages::SignArgs),
     /// Broadcast the same saved signed payload to explicitly selected endpoints.
     BroadcastSigned(stages::BroadcastArgs),
+    /// Delete a transaction that will not be sent and give back the coins or
+    /// nonce it reserved. One that was submitted is refused while it may be
+    /// on the network. A copy of a signed transaction held elsewhere stays
+    /// valid: discarding it here does not cancel it.
+    Discard {
+        transaction_id: String,
+        #[arg(long)]
+        yes: bool,
+    },
     /// Resubmit the signed payload of a stored transaction.
     Rebroadcast {
         transaction_id: String,
@@ -144,6 +154,10 @@ pub fn run(ctx: &Ctx, out: Out, command: SendCommand) -> CliResult<()> {
         SendCommand::Inspect { transaction_id } => stages::inspect(ctx, out, transaction_id),
         SendCommand::Sign(args) => stages::sign(ctx, out, args),
         SendCommand::BroadcastSigned(args) => stages::broadcast(ctx, out, args),
+        SendCommand::Discard {
+            transaction_id,
+            yes,
+        } => stages::discard(ctx, out, transaction_id, yes),
         SendCommand::Rebroadcast {
             transaction_id,
             yes,
@@ -250,7 +264,7 @@ fn render_artifact(artifact: &SendArtifact) {
             FeeBound::Exact => "",
             FeeBound::AtMost => "at most ",
         };
-        let coin = artifact.chain_id.coin_symbol();
+        let coin = &artifact.chain_id.entry().fee_symbol;
         out::wide_field(9, "fee", &format!("{bound}{} {coin}", fee.amount));
     }
     if let Some(total) = &artifact.review.total {
@@ -303,7 +317,28 @@ fn review_warning_text(artifact: &SendArtifact, warning: &ReviewWarning) -> Stri
         ReviewWarning::TexHop { amount } => format!(
             "pays the TEX address in two transactions through a one-time address of yours, where {amount} {coin} waits to be shielded back if the second is never mined"
         ),
+        ReviewWarning::HighFee {
+            fee_value,
+            amount_value,
+            currency,
+            ..
+        } => high_fee_text(*fee_value, *amount_value, *currency),
     }
+}
+
+/// Core's warning of a fee out of proportion to what is sent, both of which
+/// a review shows above it, with what core values the two at.
+fn high_fee_text(fee: Option<f64>, amount: Option<f64>, currency: FiatCurrency) -> String {
+    let text = "the network fee is a tenth or more of what is sent";
+    if fee.is_none() || amount.is_none() {
+        return text.into();
+    }
+    format!(
+        "{text}: {} against {} {}",
+        out::fiat(fee, currency),
+        out::fiat(amount, currency),
+        currency.code()
+    )
 }
 
 /// Core's warning about a send, worded for the terminal.

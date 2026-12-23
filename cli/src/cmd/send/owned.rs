@@ -6,6 +6,7 @@ use colored::Colorize as _;
 use serde::Serialize;
 use spectra_core::registry::Chain;
 use spectra_core::send::preview_types::SendFeeTerms;
+use spectra_core::send::stages::ReviewWarning;
 use spectra_core::send::{CoinOutpoint, FeePriority, SendOptions, SendPayment, SendPreflight};
 use spectra_core::service::send_review::{OwnedSendReview, SendReviewInput};
 use spectra_core::service::{MoneroSyncStatus, OwnedSendPreview};
@@ -217,7 +218,7 @@ impl Report for PreviewReport {
             println!("  {}", out::hint("no quote for this amount"));
             return;
         };
-        let symbol = quote.chain_id.coin_symbol();
+        let symbol = &quote.chain_id.entry().fee_symbol;
         let preview = &quote.preview;
         out::wide_field(12, "amount", &quote.amount.bold().to_string());
         out::wide_field(
@@ -290,7 +291,7 @@ impl Report for QuoteReport {
                 &format!(
                     "{} {}",
                     preview.estimated_network_fee,
-                    request.chain_id.coin_symbol()
+                    request.chain_id.entry().fee_symbol
                 ),
             );
         }
@@ -299,6 +300,18 @@ impl Report for QuoteReport {
         }
         for warning in &quote.recipient_warnings {
             out::field("warning", &super::recipient_warning_text(warning));
+        }
+        if let Some(ReviewWarning::HighFee {
+            fee_value,
+            amount_value,
+            currency,
+            ..
+        }) = &quote.fee_warning
+        {
+            out::field(
+                "warning",
+                &super::high_fee_text(*fee_value, *amount_value, *currency),
+            );
         }
         if quote.requires_self_send_confirmation {
             out::field("confirm", "the recipient is one of your own addresses");

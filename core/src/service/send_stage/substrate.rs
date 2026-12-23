@@ -162,7 +162,8 @@ impl WalletService {
         let endpoints = self
             .endpoints_for(chain, &[EndpointCapability::Verification])
             .await?;
-        let nonce = crate::api::http::race(&endpoints, |endpoint| async move {
+        let unused = |nonce: &Option<_>| nonce.is_some_and(|nonce| nonce <= prepared.nonce);
+        let nonce = crate::api::http::race_agreed(&endpoints, unused, |endpoint| async move {
             SubstrateClient::new(Arc::new(vec![endpoint]))
                 .finalized_nonce_at(chain, &prepared.sender, last)
                 .await

@@ -30,13 +30,13 @@ impl CustomEndpoint {
     ) -> Result<Self, SpectraBridgeError> {
         let catalog = crate::catalog::endpoints::catalog();
         if !chain.compatible_endpoint_apis().contains(&api) {
-            return Err(SpectraBridgeError::failure(
+            return Err(SpectraBridgeError::invalid(
                 "API type is not supported by this network",
             ));
         }
         let supported = crate::api::endpoint::endpoint_capability_options(chain, api);
         if capabilities.is_empty() || capabilities.iter().any(|c| !supported.contains(c)) {
-            return Err(SpectraBridgeError::failure(
+            return Err(SpectraBridgeError::invalid(
                 "Select at least one capability supported by this adapter",
             ));
         }
@@ -47,12 +47,12 @@ impl CustomEndpoint {
             .chars()
             .any(|c| c.is_whitespace() || c == ',')
         {
-            return Err(SpectraBridgeError::failure("Enter one endpoint URL"));
+            return Err(SpectraBridgeError::invalid("Enter one endpoint URL"));
         }
         // A Litecoin node is reached peer to peer, at `tcp://host:port`.
         let peer_to_peer = api == EndpointApi::LitecoinP2p;
         let parsed = reqwest::Url::parse(endpoint.trim()).map_err(|_| {
-            SpectraBridgeError::failure(if peer_to_peer {
+            SpectraBridgeError::invalid(if peer_to_peer {
                 "Enter a node as tcp://host:port"
             } else {
                 "Enter a valid HTTP or HTTPS URL"
@@ -71,7 +71,7 @@ impl CustomEndpoint {
             || parsed.password().is_some()
             || parsed.fragment().is_some()
         {
-            return Err(SpectraBridgeError::failure(if peer_to_peer {
+            return Err(SpectraBridgeError::invalid(if peer_to_peer {
                 "Enter a node as tcp://host:port"
             } else {
                 "Enter an HTTP or HTTPS URL without credentials or a fragment"
@@ -83,7 +83,7 @@ impl CustomEndpoint {
             .iter()
             .any(|r| r.endpoint.trim_end_matches('/') == endpoint)
         {
-            return Err(SpectraBridgeError::failure(
+            return Err(SpectraBridgeError::invalid(
                 "This URL is already in the built-in directory",
             ));
         }
@@ -568,6 +568,27 @@ mod tests {
     use wiremock::matchers::{body_partial_json, method, path};
     use wiremock::{Mock, MockServer, ResponseTemplate};
 
+    fn add_command(chain: Chain, api: EndpointApi, url: &str) -> StateCommand {
+        StateCommand::SetAppSetting {
+            update: AppSettingUpdate::AddCustomEndpoint {
+                capabilities: match api {
+                    EndpointApi::Blockscout => vec![
+                        EndpointCapability::History,
+                        EndpointCapability::TokenHistory,
+                    ],
+                    EndpointApi::TrongridV1 => vec![EndpointCapability::TokenDiscovery],
+                    EndpointApi::MoneroDaemonRpc => {
+                        vec![EndpointCapability::Fee, EndpointCapability::Broadcast]
+                    }
+                    _ => vec![EndpointCapability::Balance, EndpointCapability::Broadcast],
+                },
+                chain_id: chain,
+                api,
+                endpoint: url.into(),
+            },
+        }
+    }
+
     async fn add(
         service: &WalletService,
         chain: Chain,
@@ -575,26 +596,23 @@ mod tests {
         url: &str,
     ) -> crate::store::state::StateTransition {
         service
-            .apply_state_command(StateCommand::SetAppSetting {
-                update: AppSettingUpdate::AddCustomEndpoint {
-                    capabilities: match api {
-                        EndpointApi::Blockscout => vec![
-                            EndpointCapability::History,
-                            EndpointCapability::TokenHistory,
-                        ],
-                        EndpointApi::TrongridV1 => vec![EndpointCapability::TokenDiscovery],
-                        EndpointApi::MoneroDaemonRpc => {
-                            vec![EndpointCapability::Fee, EndpointCapability::Broadcast]
-                        }
-                        _ => vec![EndpointCapability::Balance, EndpointCapability::Broadcast],
-                    },
-                    chain_id: chain,
-                    api,
-                    endpoint: url.into(),
-                },
-            })
+            .apply_state_command(add_command(chain, api, url))
             .await
             .unwrap()
+    }
+
+    /// What adding the endpoint is refused with, having changed nothing.
+    async fn refused(service: &WalletService, chain: Chain, api: EndpointApi, url: &str) -> String {
+        let before = service.app_state().await;
+        let error = service
+            .apply_state_command(add_command(chain, api, url))
+            .await
+            .unwrap_err();
+        assert_eq!(service.app_state().await, before);
+        let SpectraBridgeError::InvalidInput { reason } = error else {
+            panic!("{url}: {error:?}");
+        };
+        reason.to_string()
     }
 
     /// Every network and API the catalog serves takes a custom endpoint of
@@ -888,39 +906,41 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn invalid_and_duplicate_endpoints_leave_state_unchanged() {
+    async fn invalid_and_duplicate_endpoints_are_refused_with_the_reason() {
         let service = WalletService::new_catalog().unwrap();
-        for (chain, api, url) in [
+        for (chain, api, url, reason) in [
             (
                 crate::registry::Chain::Solana,
                 EndpointApi::Esplora,
                 "https://node.example",
+                "API type is not supported by this network",
             ),
             (
                 crate::registry::Chain::Bitcoin,
                 EndpointApi::Esplora,
                 "file:///tmp/node",
+                "Enter an HTTP or HTTPS URL without credentials or a fragment",
             ),
             (
                 crate::registry::Chain::Bitcoin,
                 EndpointApi::Esplora,
                 "https://a.example,nope",
+                "Enter one endpoint URL",
             ),
             (
                 crate::registry::Chain::Bitcoin,
                 EndpointApi::Esplora,
                 "https://user:secret@node.example",
+                "Enter an HTTP or HTTPS URL without credentials or a fragment",
             ),
             (
                 crate::registry::Chain::Bitcoin,
                 EndpointApi::Esplora,
                 "https://blockstream.info/api/",
+                "This URL is already in the built-in directory",
             ),
         ] {
-            assert_eq!(
-                add(&service, chain, api, url).await.events,
-                vec![StateEvent::AppSettingRejected]
-            );
+            assert_eq!(refused(&service, chain, api, url).await, reason, "{url}");
         }
         assert!(
             service
@@ -942,15 +962,14 @@ mod tests {
             vec![StateEvent::AppSettingChanged]
         );
         assert_eq!(
-            add(
+            refused(
                 &service,
                 crate::registry::Chain::Bitcoin,
                 EndpointApi::Esplora,
                 "https://node.example/api"
             )
-            .await
-            .events,
-            vec![StateEvent::AppSettingRejected]
+            .await,
+            "This URL is already saved for this API type"
         );
         assert_eq!(
             add(
@@ -989,15 +1008,15 @@ mod tests {
             "http://node.local:38081",
         ] {
             assert_eq!(
-                add(&service, chain, api, url).await.events,
-                vec![StateEvent::AppSettingRejected],
+                refused(&service, chain, api, url).await,
+                crate::api::http::PLAIN_HTTP_MESSAGE,
                 "{url}"
             );
-            let refused = service
+            let error = service
                 .use_only_endpoints(chain, vec![url.into()])
                 .await
                 .unwrap_err();
-            assert_eq!(refused.to_string(), crate::api::http::PLAIN_HTTP_MESSAGE);
+            assert_eq!(error.to_string(), crate::api::http::PLAIN_HTTP_MESSAGE);
         }
         for url in [
             "http://127.0.0.1:38081",

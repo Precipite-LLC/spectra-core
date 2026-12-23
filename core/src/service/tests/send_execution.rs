@@ -697,7 +697,7 @@ async fn nonce_journal_survives_response_loss_restart_and_concurrent_sends() {
         service.transactions().await.unwrap().is_empty(),
         "no placeholder for signing failures"
     );
-    assert!(service.execute_send(request.clone()).await.is_err());
+    let lost = service.execute_send(request.clone()).await.unwrap_err();
     assert!(
         !lose_response.load(Ordering::SeqCst),
         "the failed send must reach the simulated lost broadcast response"
@@ -705,6 +705,11 @@ async fn nonce_journal_survives_response_loss_restart_and_concurrent_sends() {
     let first = service.transactions().await.unwrap().remove(0);
     assert_eq!(first.nonce, Some(7));
     assert!(first.failure_reason.is_some());
+    let unresolved = format!(
+        "Submission not accepted or uncertain; inspect transaction {} before retrying.",
+        first.id
+    );
+    assert_eq!(lost.to_string(), unresolved);
     drop(service);
     let reopened = WalletService::serving(vec![ChainEndpoints {
         capabilities: EndpointCapability::ALL.to_vec(),
@@ -714,8 +719,21 @@ async fn nonce_journal_survives_response_loss_restart_and_concurrent_sends() {
     .unwrap();
     reopened.opened(db.clone()).await.unwrap();
     reopened.set_secret_store(secrets);
-    let next = reopened.execute_send(request.clone()).await.unwrap();
+    // The same payment again would take the next nonce, and both could be
+    // mined: it is refused, and leaves nothing signed, until the first one's
+    // fate is known. Another payment is not held up.
+    let repeated = reopened.execute_send(request.clone()).await.unwrap_err();
+    assert_eq!(repeated.to_string(), unresolved);
+    assert_eq!(reopened.transactions().await.unwrap().len(), 1);
+    let mut other = request.clone();
+    other.amount_str = "1.25".into();
+    let next = reopened.execute_send(other).await.unwrap();
     assert_eq!(next.evm.unwrap().nonce, 8);
+    let hash = reopened
+        .rebroadcast_transaction(first.id.clone())
+        .await
+        .unwrap();
+    assert_eq!(Some(hash), first.transaction_hash.clone());
     let (a, b) = tokio::join!(
         reopened.execute_send(request.clone()),
         reopened.execute_send(request.clone())
@@ -723,11 +741,6 @@ async fn nonce_journal_survives_response_loss_restart_and_concurrent_sends() {
     let mut nonces = vec![a.unwrap().evm.unwrap().nonce, b.unwrap().evm.unwrap().nonce];
     nonces.sort();
     assert_eq!(nonces, vec![9, 10]);
-    let hash = reopened
-        .rebroadcast_transaction(first.id.clone())
-        .await
-        .unwrap();
-    assert_eq!(Some(hash), first.transaction_hash.clone());
     assert_eq!(
         reopened.transactions().await.unwrap().len(),
         4,
@@ -769,11 +782,24 @@ async fn nonce_journal_survives_response_loss_restart_and_concurrent_sends() {
         .filter(|r| r.body_json::<Value>().unwrap()["method"] == "eth_sendRawTransaction")
         .count();
     rusqlite::Connection::open(&db).unwrap().execute_batch("CREATE TRIGGER reject_send BEFORE INSERT ON history_records BEGIN SELECT RAISE(ABORT, 'simulated disk failure'); END;").unwrap();
-    let error = reopened.execute_send(request).await.unwrap_err();
+    let signed = reopened.list_sends().await.unwrap().len();
+    let error = reopened.execute_send(request.clone()).await.unwrap_err();
     assert!(
         error.to_string().contains("simulated disk failure"),
         "{error}"
     );
+    assert_eq!(
+        reopened
+            .list_sends()
+            .await
+            .unwrap()
+            .iter()
+            .filter(|send| send.stage == crate::send::stages::SendStage::Signed)
+            .count(),
+        4,
+        "what was signed and never submitted is discarded"
+    );
+    assert_eq!(reopened.list_sends().await.unwrap().len(), signed);
     let after = server
         .received_requests()
         .await
@@ -785,6 +811,123 @@ async fn nonce_journal_survives_response_loss_restart_and_concurrent_sends() {
         after, broadcasts,
         "a failed journal write must prevent submission"
     );
+
+    // The discarded send gave nonce 11 back. The next fails once its node
+    // has answered: the transaction is out, so the error names it, and what
+    // it reserves stays reserved.
+    rusqlite::Connection::open(&db).unwrap().execute_batch("DROP TRIGGER reject_send;
+        CREATE TRIGGER reject_outcome BEFORE UPDATE ON send_artifacts
+        WHEN json_extract(NEW.payload, '$.view.attempts[0].outcome') = 'Accepted' AND json_extract(OLD.payload, '$.view.attempts[0].outcome') = 'Uncertain'
+        BEGIN SELECT RAISE(ABORT, 'simulated disk failure'); END;").unwrap();
+    let error = reopened.execute_send(request.clone()).await.unwrap_err();
+    let last = reopened.list_sends().await.unwrap().remove(0);
+    assert_eq!(
+        error.to_string(),
+        format!(
+            "Submission not accepted or uncertain; inspect transaction {} before retrying.",
+            last.id
+        )
+    );
+    assert_eq!(
+        reopened
+            .history_record(&last.id)
+            .await
+            .unwrap()
+            .unwrap()
+            .nonce,
+        Some(11)
+    );
+    assert_eq!(
+        reopened
+            .next_send_nonce(
+                Chain::Ethereum,
+                "0x9858EfFD232B4033E47d90003D41EC34EcaEda94"
+            )
+            .await
+            .unwrap(),
+        12
+    );
+    assert!(reopened.discard_send(last.id).await.is_err());
+}
+
+/// A signed EVM send holds its nonce until it is discarded, and the next
+/// send then takes that nonce: nothing is left to fill the gap with.
+#[tokio::test]
+async fn a_discarded_send_gives_its_nonce_back() {
+    use sha3::Digest;
+    let server = MockServer::start().await;
+    Mock::given(any())
+        .respond_with(|request: &Request| {
+            let body: Value = request.body_json().unwrap();
+            let result = match body["method"].as_str().unwrap() {
+                "eth_chainId" => json!("0x1"),
+                "eth_getBalance" => json!("0x56bc75e2d63100000"),
+                "eth_getCode" => json!("0x"),
+                "eth_getTransactionCount" => json!("0x7"),
+                "eth_sendRawTransaction" => {
+                    let raw = body["params"][0].as_str().unwrap();
+                    json!(format!(
+                        "0x{}",
+                        hex::encode(sha3::Keccak256::digest(hex::decode(&raw[2..]).unwrap()))
+                    ))
+                }
+                other => panic!("unexpected RPC {other}"),
+            };
+            ResponseTemplate::new(200)
+                .set_body_json(json!({"jsonrpc":"2.0", "id":body["id"], "result":result}))
+        })
+        .mount(&server)
+        .await;
+    let scratch = crate::test_support::temp_path("discarded-nonce.sqlite");
+    let service = WalletService::serving(vec![ChainEndpoints {
+        capabilities: EndpointCapability::ALL.to_vec(),
+        chain_id: Chain::Ethereum,
+        endpoints: vec![server.uri()],
+    }])
+    .unwrap();
+    service.opened(scratch.string()).await.unwrap();
+    let secrets = Arc::new(InMemorySecretStore::new());
+    let sender = "0x9858EfFD232B4033E47d90003D41EC34EcaEda94";
+    store_seed_phrase(&*secrets, "w", "abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon about", &Default::default(), None).unwrap();
+    service.set_secret_store(secrets);
+    service
+        .upsert_wallet(WalletState::single_address(
+            "w",
+            "W",
+            Chain::Ethereum,
+            sender,
+            Some("m/44'/60'/0'/0/0".into()),
+            false,
+        ))
+        .await
+        .unwrap();
+    let mut request = request_fixture::req(Chain::Ethereum);
+    request.to_address = "0x1111111111111111111111111111111111111111".into();
+    request.evm_overrides = Some(crate::send::ethereum::EvmSendOverridesInput {
+        gas_limit: Some(21_000),
+        custom_fees: Some(crate::send::ethereum::EvmCustomFeeConfiguration {
+            max_fee_per_gas_gwei: "2".into(),
+            max_priority_fee_per_gas_gwei: "1".into(),
+        }),
+        ..Default::default()
+    });
+    let next = async || {
+        service
+            .next_send_nonce(Chain::Ethereum, sender)
+            .await
+            .unwrap()
+    };
+    let built = service.build_send(request.clone()).await.unwrap();
+    let signed = service
+        .sign_send(built.id, built.review_digest, None, None)
+        .await
+        .unwrap();
+    assert_eq!(next().await, 8);
+    service.discard_send(signed.id.clone()).await.unwrap();
+    assert_eq!(next().await, 7);
+    assert!(service.inspect_send(signed.id).await.is_err());
+    let sent = service.execute_send(request).await.unwrap();
+    assert_eq!(sent.evm.unwrap().nonce, 7);
 }
 
 #[cfg(test)]

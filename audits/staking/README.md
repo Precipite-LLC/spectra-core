@@ -10,7 +10,7 @@ names.
 
 | Network | Evidence in staking.json | Checked |
 |---|---|---|
-| Solana (`solana`) | `account_staking`, `solana_simulation` | 2026-10-04 |
+| Solana (`solana`) | `account_staking`, `solana_simulation` (2026-10-04), `solana_positions` | 2026-12-23 |
 | Sui (`sui`) | `account_staking` | 2026-10-04 |
 | Aptos (`aptos`) | `account_staking` | 2026-10-04 |
 | NEAR (`near`) | `account_staking` | 2026-10-04 |

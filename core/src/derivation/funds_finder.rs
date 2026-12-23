@@ -9,15 +9,30 @@
 use crate::catalog::chains::DerivationProfile;
 use crate::error::SpectraBridgeError;
 use crate::registry::Chain;
+use crate::secrets::Redacted;
 
 /// How many accounts of each profile a scan derives: 0, 1 and 2.
 pub const SCANNED_ACCOUNTS: u32 = 3;
 
 /// Input to the candidate generation step.
-#[derive(Debug, Clone, uniffi::Record)]
+#[derive(uniffi::Record)]
 pub struct FundsFinderRequest {
     pub seed_phrase: String,
     pub passphrase: Option<String>,
+}
+
+/// Without the phrase and its passphrase, which are all it holds.
+impl std::fmt::Debug for FundsFinderRequest {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let Self {
+            seed_phrase: _,
+            passphrase,
+        } = self;
+        f.debug_struct("FundsFinderRequest")
+            .field("seed_phrase", &Redacted)
+            .field("passphrase", &passphrase.as_ref().map(|_| Redacted))
+            .finish()
+    }
 }
 
 /// A single (chain, profile, account, address) derived from the phrase.

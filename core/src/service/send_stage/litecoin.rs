@@ -42,11 +42,19 @@ impl WalletService {
             ));
         }
         let mweb_fee = recipient.mweb_fee()?;
-        let inputs = self
-            .collect_litecoin_inputs(chain, &request.wallet_id)
-            .await?;
+        let (inputs, held) = self.free_and_held_inputs(chain, &request.wallet_id).await?;
+        crate::send::litecoin::validate_ltc_values(
+            chain,
+            inputs.iter().map(|input| input.utxo.value),
+        )?;
         if inputs.is_empty() {
-            return Err(SpectraBridgeError::failure("No spendable inputs"));
+            return Err(match held.is_empty() {
+                true => SpectraBridgeError::failure("No spendable inputs"),
+                false => utxo::short_of_held(
+                    crate::send::error::SendError::insufficient_funds().into(),
+                    &held,
+                ),
+            });
         }
         let change_script =
             crate::derivation::utxo_address::parse_utxo_address(chain, sender)?.script_pubkey();
@@ -69,7 +77,8 @@ impl WalletService {
                         .ok_or_else(|| SpectraBridgeError::invalid("Invalid fee"))
                 })
                 .transpose()?,
-        )?;
+        )
+        .map_err(|error| utxo::short_of_held(error, &held))?;
         Ok(match recipient {
             CanonicalRecipient::Script(recipient_script) => {
                 PreparedPayload::Litecoin(PreparedAccountUtxoTransaction {

@@ -359,15 +359,16 @@ pub fn dapp_provider_script(chain: Chain) -> Option<String> {
     ))
 }
 
-/// Whether a front end's dapp browser may open now: not while Tor is on. A
-/// web view makes its own connections, past the routing core gives its own
-/// requests, and its WebRTC reaches the network over UDP, which no proxy
-/// carries; no web view offers a switch for it, so a page could learn the
-/// device's IP address around Tor. A front end asks again whenever Tor's
-/// status changes and closes a browser that may no longer be open.
+/// Whether a front end's dapp browser may open now: only while Tor is known
+/// to be off, so not before a store has opened. A web view makes its own
+/// connections, past the routing core gives its own requests, and its WebRTC
+/// reaches the network over UDP, which no proxy carries; no web view offers a
+/// switch for it, so a page could learn the device's IP address around Tor. A
+/// front end asks again whenever Tor's status changes and closes a browser
+/// that may no longer be open.
 #[uniffi::export]
 pub fn dapp_browser_opens() -> bool {
-    !crate::api::tor::tor_wanted()
+    crate::api::tor::is_known_off()
 }
 
 // ── Formatting

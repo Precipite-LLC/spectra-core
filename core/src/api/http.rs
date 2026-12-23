@@ -106,13 +106,8 @@ fn try_build_client(proxy_url: Option<&str>) -> reqwest::Result<Client> {
     builder.build()
 }
 
-/// The blocked client, built once — the kill switch reaches for it per request.
+/// The blocked client, built once — a request held back reaches for it.
 static BLOCKED_CLIENT: LazyLock<Client> = LazyLock::new(build_blocked_client);
-
-/// The message a caller sees when Tor was asked for and is not carrying
-/// traffic yet, so the request was held back rather than sent in the clear.
-pub(crate) const KILL_SWITCH_MESSAGE: &str =
-    "Tor is not connected yet, so the request was not sent.";
 
 /// A proxy nothing listens on, so whatever is routed to it cannot connect.
 const DEAD_PROXY: &str = "socks5h://127.0.0.1:1";
@@ -282,9 +277,9 @@ impl HttpClient {
     fn get_client(&self) -> Client {
         // The one choke point every request passes through, so a caller that
         // reaches for a client without checking the guards below still cannot
-        // send in the clear.
-        crate::api::tor::with_routing_guard(|blocked| {
-            if blocked {
+        // send in the clear, or before the stored Tor setting is known.
+        crate::api::tor::with_routing_guard(|held| {
+            if held.is_some() {
                 BLOCKED_CLIENT.clone()
             } else {
                 self.inner.read().clone()
@@ -308,8 +303,8 @@ impl HttpClient {
         build: impl Fn(&Client) -> reqwest::RequestBuilder,
         profile: RetryProfile,
     ) -> Result<reqwest::Response, ApiError> {
-        if crate::api::tor::kill_switch_engaged() {
-            return Err(ApiError::Transport(KILL_SWITCH_MESSAGE.to_string()));
+        if let Some(held) = crate::api::tor::held_back() {
+            return Err(ApiError::Transport(held.into()));
         }
         let max_attempts = profile.max_attempts();
         let mut last_err = String::new();
@@ -687,11 +682,126 @@ where
     Err(last_err.unwrap_or_else(|| ApiError::NoEndpoint.into()))
 }
 
+/// How many servers `endpoints` name: two URLs of one host and port are one.
+pub(crate) fn servers(endpoints: &[String]) -> usize {
+    endpoints
+        .iter()
+        .map(|endpoint| server(endpoint))
+        .collect::<std::collections::BTreeSet<_>>()
+        .len()
+}
+
+/// The host and port `endpoint` names.
+pub(crate) fn server(endpoint: &str) -> String {
+    let url = reqwest::Url::parse(endpoint).ok();
+    url.as_ref()
+        .and_then(|url| {
+            Some(format!(
+                "{}:{}",
+                url.host_str()?,
+                url.port_or_known_default()?
+            ))
+        })
+        .unwrap_or_else(|| endpoint.to_string())
+}
+
+/// [`race`] where one answer is worth less than waiting: an answer `doubted`
+/// names is taken only once two servers gave one, or the only server there
+/// is. Any other answer still wins at once. With one such answer and no
+/// second, the read fails as the last of the others did.
+pub(crate) async fn race_agreed<F, Fut, T, E>(
+    endpoints: &[String],
+    doubted: impl Fn(&T) -> bool,
+    f: F,
+) -> Result<T, E>
+where
+    F: Fn(String) -> Fut,
+    Fut: std::future::Future<Output = Result<T, E>>,
+    E: From<ApiError>,
+{
+    use futures::StreamExt;
+    let needed = servers(endpoints).min(2);
+    let mut pending: futures::stream::FuturesUnordered<_> = endpoints
+        .iter()
+        .map(|endpoint| {
+            let answer = f(endpoint.clone());
+            async move { (server(endpoint), answer.await) }
+        })
+        .collect();
+    let mut agreed = std::collections::BTreeSet::new();
+    let mut last_err = None;
+    while let Some((server, answer)) = pending.next().await {
+        match answer {
+            Ok(value) if doubted(&value) => {
+                agreed.insert(server);
+                if agreed.len() >= needed {
+                    return Ok(value);
+                }
+            }
+            Ok(value) => return Ok(value),
+            Err(error) => last_err = Some(error),
+        }
+    }
+    Err(last_err.unwrap_or_else(|| ApiError::NoEndpoint.into()))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use wiremock::matchers::{method, path};
     use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    /// A doubted answer takes two servers, or the only one there is; any
+    /// other wins alone, whatever the order they come in.
+    #[tokio::test]
+    async fn a_doubted_answer_takes_two_servers() {
+        async fn read(endpoints: &[&str]) -> Result<char, ApiError> {
+            let endpoints: Vec<String> = endpoints.iter().map(|e| e.to_string()).collect();
+            race_agreed(
+                &endpoints,
+                |answer| *answer == 'x',
+                |endpoint| async move {
+                    // The last letter is what the endpoint answers.
+                    match endpoint.chars().last().unwrap() {
+                        '!' => Err(ApiError::rejected("cannot say")),
+                        answer => Ok(answer),
+                    }
+                },
+            )
+            .await
+        }
+        let (a, b, c) = (
+            "https://a.example/",
+            "https://b.example/",
+            "https://c.example/",
+        );
+        let of = |host: &str, answer: char| format!("{host}{answer}");
+        for (endpoints, expected) in [
+            (vec![of(a, 'x')], Some('x')),
+            (vec![of(a, 'x'), of(b, 'x')], Some('x')),
+            (vec![of(a, 'x'), of(b, '!')], None),
+            (vec![of(a, 'x'), of(b, '!'), of(c, 'x')], Some('x')),
+            (vec![of(a, 'x'), of(b, 'l')], Some('l')),
+            (vec![of(a, '!'), of(b, 'l')], Some('l')),
+            // One host twice is one server, whether or not it names its port.
+            (
+                vec![of(a, 'x'), of("https://a.example:443/v2/", 'x'), of(b, '!')],
+                None,
+            ),
+            (
+                vec![of(a, 'x'), of("https://a.example/v2/", 'x')],
+                Some('x'),
+            ),
+            (
+                vec![of(a, 'x'), of("https://a.example:8443/", 'x')],
+                Some('x'),
+            ),
+        ] {
+            let asked: Vec<&str> = endpoints.iter().map(String::as_str).collect();
+            assert_eq!(read(&asked).await.ok(), expected, "{asked:?}");
+        }
+        assert!(read(&[]).await.is_err());
+    }
 
     #[test]
     fn loopback_hosts_are_only_the_local_machine() {

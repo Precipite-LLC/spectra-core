@@ -135,7 +135,7 @@ impl WalletService {
         let endpoints = self
             .endpoints_for(chain, &[EndpointCapability::Verification])
             .await?;
-        Ok(crate::api::http::race(&endpoints, |endpoint| async move {
+        Ok(UnlandedSend::prove(&endpoints, |endpoint| async move {
             let rosetta = IcpClient::new(Arc::new(vec![endpoint]));
             if rosetta.fetch_whole_ledger_time().await? < closes {
                 return Err(ApiError::rejected(

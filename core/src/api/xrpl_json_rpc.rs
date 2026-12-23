@@ -469,11 +469,13 @@ impl XrplClient {
         sequence: u32,
         last: u32,
     ) -> Result<XrpExpiry, ApiError> {
-        use crate::api::http::{RetryProfile, race};
+        use crate::api::http::{RetryProfile, race_agreed};
         if id.len() != 64 || !id.bytes().all(|b| b.is_ascii_hexdigit()) {
             return Err(ApiError::invalid("Invalid XRP transaction hash"));
         }
-        race(&self.endpoints, |endpoint| async move {
+        // Two servers have to say that it never landed.
+        let expired = |found: &XrpExpiry| *found == XrpExpiry::Expired;
+        race_agreed(&self.endpoints, expired, |endpoint| async move {
             let node = Self::new(std::sync::Arc::new(vec![endpoint.clone()]));
             let info = node
                 .call(

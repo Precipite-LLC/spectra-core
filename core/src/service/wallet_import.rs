@@ -1,7 +1,8 @@
 //! Import and secret-store adapters.
 use super::*;
-use crate::derivation::import::{ImportedAddress, WalletImportKind};
-use zeroize::Zeroizing;
+use crate::derivation::import::{ImportedAddress, WalletImportCommit, WalletImportKind};
+use crate::secrets::Redacted;
+use zeroize::{Zeroize, Zeroizing};
 
 #[uniffi::export(async_runtime = "tokio")]
 impl WalletService {
@@ -60,9 +61,10 @@ impl WalletService {
     /// the preview's.
     pub async fn preview_wallet_import(
         &self,
-        commit: crate::derivation::import::WalletImportCommit,
+        commit: WalletImportCommit,
     ) -> Result<crate::derivation::import::WalletImportPreview, SpectraBridgeError> {
         let this = self.clone();
+        let commit = SecretCommit(commit);
         crate::service::worker::run(async move {
             let mut plan = plan_import(commit)?;
             this.resolve_key_account(&mut plan).await?;
@@ -92,9 +94,10 @@ impl WalletService {
     /// the sealed secrets again if the commit fails.
     pub async fn import_wallets(
         &self,
-        commit: crate::derivation::import::WalletImportCommit,
+        commit: WalletImportCommit,
     ) -> Result<crate::derivation::import::WalletImportOutcome, SpectraBridgeError> {
         let this = self.clone();
+        let commit = SecretCommit(commit);
         crate::service::worker::run(async move {
             let this = &this;
             // `None` is the choice of no password; a `Some` shorter than the
@@ -284,12 +287,43 @@ impl WalletService {
     }
 }
 
+/// An import's commit, its secrets wiped wherever it is dropped: a plan that
+/// is refused, a preview, a stored import. The record a front end fills has
+/// no `Drop` of its own, which UniFFI's lowering cannot move fields out of.
+pub(super) struct SecretCommit(pub(super) WalletImportCommit);
+
+impl std::ops::Deref for SecretCommit {
+    type Target = WalletImportCommit;
+
+    fn deref(&self) -> &WalletImportCommit {
+        &self.0
+    }
+}
+
+impl std::ops::DerefMut for SecretCommit {
+    fn deref_mut(&mut self) -> &mut WalletImportCommit {
+        &mut self.0
+    }
+}
+
+impl Drop for SecretCommit {
+    fn drop(&mut self) {
+        self.password.zeroize();
+        self.seed_phrase.zeroize();
+        self.private_key.zeroize();
+        self.derivation_overrides.zeroize_sensitive_fields();
+        if let WalletImportKind::WatchViewKey { view_key, .. } = &mut self.request.kind {
+            view_key.zeroize();
+        }
+    }
+}
+
 /// An import worked out without storing anything: the commit as core reads
 /// it — the phrase canonical, the key in hex, the path resolved — the wallets
 /// it builds and the typed addresses it refused. The preview and the import
 /// both start here, so the address a page shows is the one the import stores.
 pub(super) struct ImportPlan {
-    commit: crate::derivation::import::WalletImportCommit,
+    commit: SecretCommit,
     wallets: Vec<crate::store::state::WalletState>,
     rejected_addresses: Vec<String>,
     /// The named account the wallet holds and the public key (hex) the
@@ -310,9 +344,7 @@ pub(super) struct KeyAccountClaim {
     keys: Vec<crate::derivation::hedera::HederaPrivateKey>,
 }
 
-pub(super) fn plan_import(
-    mut commit: crate::derivation::import::WalletImportCommit,
-) -> Result<ImportPlan, SpectraBridgeError> {
+pub(super) fn plan_import(mut commit: SecretCommit) -> Result<ImportPlan, SpectraBridgeError> {
     // One validation rule for every address, derived or typed, applied
     // before anything is built so a malformed address cannot reach
     // storage.
@@ -328,13 +360,10 @@ pub(super) fn plan_import(
         .into());
     }
     // Canonicalize before both derivation and storage, regardless of caller.
-    commit.seed_phrase = commit.seed_phrase.map(|phrase| {
-        phrase
-            .split_whitespace()
-            .map(str::to_lowercase)
-            .collect::<Vec<_>>()
-            .join(" ")
-    });
+    if let Some(typed) = commit.seed_phrase.take().map(Zeroizing::new) {
+        let lowered = Zeroizing::new(typed.to_lowercase());
+        commit.seed_phrase = Some(lowered.split_whitespace().collect::<Vec<_>>().join(" "));
+    }
     // The secret the kind names, and no other: a watch import that
     // carried a phrase, or a phrase import that carried a key, would
     // seal or drop material the caller did not mean to hand over.
@@ -814,6 +843,48 @@ struct Placed {
     upgrade: Option<crate::store::state::WalletState>,
 }
 
+/// Whether a transaction one key signs on `chain` is as valid on `other`, at
+/// the same nonce: Filecoin's networks, whose message names none. A node
+/// checks a secp256k1 signature over the message's CID alone (Lotus's
+/// `AuthenticateMessage`), and neither its version, always 0, nor its
+/// addresses' bytes tell the networks apart.
+pub(super) fn signs_for_both(chain: Chain, other: Chain) -> bool {
+    chain != other
+        && chain.mainnet_counterpart() == Chain::Filecoin
+        && other.mainnet_counterpart() == Chain::Filecoin
+}
+
+/// Refuse a key a stored wallet signs with on another network that would take
+/// the same signed transaction (`signs_for_both`): spending test funds would
+/// hand anyone who reads that network a payment to repeat with real ones. A
+/// phrase derives another key on each network and meets this only along a
+/// path chosen to give the same one; a watch-only wallet signs nothing.
+fn refuse_key_of_another_network(
+    chain: Chain,
+    wallet: &crate::store::state::WalletState,
+    stored: &[crate::store::state::WalletState],
+) -> Result<(), SpectraBridgeError> {
+    // The account a key holds, without the network's letter.
+    let account = |wallet: &crate::store::state::WalletState| {
+        crate::derivation::filecoin::decode_address(wallet.chain_id, wallet.address.as_deref()?)
+            .ok()
+            .map(|address| address.bytes().to_vec())
+    };
+    let holder = stored.iter().find(|held| {
+        signs_for_both(chain, held.chain_id)
+            && !held.is_watch_only()
+            && account(held).is_some_and(|held| account(wallet) == Some(held))
+    });
+    match holder {
+        None => Ok(()),
+        Some(held) => Err(crate::derivation::error::DerivationError::refused(
+            "The wallet “%@” already signs with this key on %@. A signed Filecoin payment names no network, so one made on either network could be repeated on the other. Use a different key here.",
+            [held.name.as_str(), held.chain_id.chain_display_name()],
+        )
+        .into()),
+    }
+}
+
 /// Where an import meets the stored wallets. A wallet holds its address,
 /// and a watched account holds its key and the key's first receive address;
 /// no two wallets on one network hold the same one.
@@ -822,7 +893,9 @@ struct Placed {
 ///   watch-only wallet holds gives that wallet its keys: the wallet keeps its
 ///   id, name, settings and balances — so its history and labels, which hang
 ///   off the id — and is otherwise what the import would have stored.
-/// - One a wallet already signs for is refused, naming that wallet.
+/// - One a wallet already signs for is refused, naming that wallet, and so is
+///   a key another network's wallet signs with where a signed transaction is
+///   valid on both (`refuse_key_of_another_network`).
 /// - A watched line already held, or typed twice, joins the refused lines;
 ///   a watch with no line left, and an account key watched again, is refused
 ///   naming the wallet that holds it.
@@ -943,6 +1016,7 @@ fn place_import(
     }
     match plan.commit.request.kind {
         WalletImportKind::Phrase | WalletImportKind::PrivateKey => {
+            refuse_key_of_another_network(chain, &plan.wallets[0], stored)?;
             let holds_bound = |existing: Option<&crate::store::state::WalletState>| {
                 bound.is_none_or(|bound| existing.is_some_and(|e| e.id == bound.id))
             };
@@ -1153,7 +1227,7 @@ impl WalletService {
 }
 
 /// The answer to a seed-phrase reveal.
-#[derive(Debug, Clone, PartialEq, Eq, uniffi::Enum)]
+#[derive(PartialEq, Eq, uniffi::Enum)]
 pub enum SeedPhraseReveal {
     Phrase {
         phrase: String,
@@ -1165,4 +1239,19 @@ pub enum SeedPhraseReveal {
     IncorrectPassword,
     /// A password was given for a phrase that has none.
     PasswordNotRequired,
+}
+
+/// Without the phrase.
+impl std::fmt::Debug for SeedPhraseReveal {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Phrase { phrase: _ } => {
+                f.debug_struct("Phrase").field("phrase", &Redacted).finish()
+            }
+            Self::NotStored => f.write_str("NotStored"),
+            Self::PasswordRequired => f.write_str("PasswordRequired"),
+            Self::IncorrectPassword => f.write_str("IncorrectPassword"),
+            Self::PasswordNotRequired => f.write_str("PasswordNotRequired"),
+        }
+    }
 }

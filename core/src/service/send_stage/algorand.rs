@@ -402,7 +402,7 @@ impl WalletService {
                 &[EndpointCapability::History],
             )
             .await?;
-        crate::api::http::race(&indexers, |endpoint| async move {
+        UnlandedSend::prove(&indexers, |endpoint| async move {
             let client = AlgorandIndexerClient::new(Arc::new(vec![endpoint]));
             if client.fetch_round().await? < closes {
                 return Err(SpectraBridgeError::failure(

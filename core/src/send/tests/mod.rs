@@ -902,8 +902,13 @@ fn send_options_carry_where_the_network_offers_them() {
         }],
     };
     let mut bitcoin = request(Chain::BitcoinSignet);
+    bitcoin.fee_amount = Some("0.00001".into());
+    SendOptions::default().apply(&mut bitcoin).unwrap();
+    assert_eq!(bitcoin.fee_amount.as_deref(), Some("0.00001"));
     options.apply(&mut bitcoin).unwrap();
     assert_eq!(bitcoin.fee_rate_svb.as_deref(), Some("2.5"));
+    // The quote's fee was for the send without them.
+    assert_eq!(bitcoin.fee_amount, None);
     assert_eq!(
         (bitcoin.coins, bitcoin.additional_payments),
         (options.coins.clone(), options.additional_payments.clone())

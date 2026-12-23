@@ -6,6 +6,7 @@ use base64::{Engine as _, engine::general_purpose::STANDARD};
 use rand::RngCore;
 use zeroize::Zeroizing;
 
+use super::seed_envelope::{Binding, Layer};
 use super::store::{SecretClass, SecretStore, SecretStoreError};
 use crate::store::wallet_domain::{SensitiveOverrides, WalletDerivationOverrides};
 
@@ -92,7 +93,8 @@ impl From<SecretStoreError> for WalletSecretError {
 
 /// What is stored for a wallet, split by bucket so the seed and key sit in the
 /// platform's strongest one. Every blob is sealed under the device key on the
-/// way to the store, so what comes back is what was written.
+/// way to the store, bound to the wallet and the entry it is stored under, so
+/// what comes back is what was written there.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Blob {
     /// The seed phrase. Sealed wallets hold an AES-GCM envelope here;
@@ -140,6 +142,17 @@ impl Blob {
         format!("{wallet_id}.{}", self.suffix())
     }
 
+    /// What an envelope of this blob is sealed for, so one found under
+    /// another wallet, class or item does not open.
+    fn binding(self, wallet_id: &str, layer: Layer) -> Binding<'_> {
+        Binding {
+            layer,
+            class: self.class(),
+            item: self.suffix(),
+            wallet_id,
+        }
+    }
+
     const ALL: [Blob; 5] = [
         Blob::Seed,
         Blob::PrivateKey,
@@ -156,7 +169,8 @@ fn write_blob(
     value: &[u8],
 ) -> Result<(), WalletSecretError> {
     let encoded = Zeroizing::new(STANDARD.encode(value));
-    let stored = super::device_key::seal(store, encoded.as_bytes())?;
+    let binding = blob.binding(wallet_id, Layer::Device);
+    let stored = super::device_key::seal(store, encoded.as_bytes(), &binding)?;
     store
         .save_secret(blob.class(), blob.key(wallet_id), stored)
         .map_err(WalletSecretError::from)
@@ -168,7 +182,7 @@ fn read_blob(
     blob: Blob,
 ) -> Result<Vec<u8>, WalletSecretError> {
     let sealed = Zeroizing::new(store.load_secret(blob.class(), blob.key(wallet_id))?);
-    let raw = super::device_key::open(store, &sealed)?;
+    let raw = super::device_key::open(store, &sealed, &blob.binding(wallet_id, Layer::Device))?;
     STANDARD
         .decode(raw.trim())
         .map_err(|e| WalletSecretError::Corrupt {
@@ -231,7 +245,13 @@ fn write_material(
         .iter()
         .map(|(blob, text)| {
             let envelope = text
-                .map(|text| super::seed_envelope::encrypt(text.as_bytes(), &*master_key))
+                .map(|text| {
+                    super::seed_envelope::seal(
+                        text.as_bytes(),
+                        &*master_key,
+                        &blob.binding(wallet_id, Layer::Password),
+                    )
+                })
                 .transpose()?;
             Ok((*blob, envelope))
         })
@@ -282,11 +302,12 @@ fn read_material<T>(
     let master_key = derive_master_key(password, &salt);
     read(&|blob| {
         let envelope = read_blob(store, wallet_id, blob)?;
-        match super::seed_envelope::decrypt(&envelope, &*master_key) {
+        let binding = blob.binding(wallet_id, Layer::Password);
+        match super::seed_envelope::open(&envelope, &*master_key, &binding) {
             Ok(material) => Ok(Zeroizing::new(material)),
-            // The device seal opened the blob, so it is as written: an
-            // envelope that does not open under this key was sealed under
-            // another password.
+            // The device seal opened the blob, so it is as written, and for
+            // this wallet: an envelope that does not open under this key was
+            // sealed under another password.
             Err(super::seed_envelope::EnvelopeError::Decrypt) => {
                 Err(WalletSecretError::IncorrectPassword)
             }
@@ -835,6 +856,82 @@ mod tests {
         );
     }
 
+    /// Every way to put one stored entry in another's place: the same entry of
+    /// another wallet, a wallet's under a new id, and another entry of the
+    /// same wallet, in its class or across classes. Each reads as corrupt,
+    /// with a password and without, and never as the other's secret.
+    #[test]
+    fn an_entry_moved_to_another_place_is_corrupt() {
+        const OTHER: &str = "test test test test test test test test test test test junk";
+        const KEY: &str = "4c0883a69102937d6231471b5dbb6204fe5129617082792ae468d01a3f362318";
+        let overrides = WalletDerivationOverrides {
+            passphrase: Some("extra words".into()),
+            hmac_key: None,
+        };
+        for password in [None, Some("hunter2")] {
+            let store = InMemorySecretStore::new();
+            store_seed_phrase(&store, "W1", PHRASE, &overrides, password).unwrap();
+            store_seed_phrase(&store, "W2", OTHER, &NONE, password).unwrap();
+            store_private_key(&store, "K", KEY, password).unwrap();
+            let raw = |blob: Blob, id: &str| store.load_secret(blob.class(), blob.key(id)).unwrap();
+            let put = |blob: Blob, id: &str, value: &str| {
+                store
+                    .save_secret(blob.class(), blob.key(id), value.to_string())
+                    .unwrap()
+            };
+            let corrupt = |id: &str| {
+                assert!(
+                    matches!(
+                        load_seed_phrase(&store, id, password),
+                        Err(WalletSecretError::Corrupt { .. })
+                    ),
+                    "{id}"
+                );
+            };
+            let (first, second) = (raw(Blob::Seed, "W1"), raw(Blob::Seed, "W2"));
+            put(Blob::Seed, "W1", &second);
+            put(Blob::Seed, "W2", &first);
+            corrupt("W1");
+            corrupt("W2");
+            put(Blob::Seed, "W1", &first);
+            put(Blob::Seed, "W2", &second);
+
+            // Every entry of a wallet, under a new id.
+            for blob in [Blob::Seed, Blob::Overrides, Blob::Salt] {
+                if let Ok(value) = store.load_secret(blob.class(), blob.key("W1")) {
+                    put(blob, "W3", &value);
+                }
+            }
+            corrupt("W3");
+
+            put(Blob::Seed, "W1", &raw(Blob::Overrides, "W1"));
+            corrupt("W1");
+            put(Blob::Seed, "K", &raw(Blob::PrivateKey, "K"));
+            corrupt("K");
+            put(Blob::Seed, "W1", &first);
+            assert!(load_seed_phrase(&store, "W1", password).is_ok());
+            assert!(load_seed_phrase(&store, "W2", password).is_ok());
+        }
+    }
+
+    /// The password seal is bound too. Whoever holds the device key — it lies
+    /// beside the CLI's secrets — can seal one wallet's password envelope and
+    /// salt again as another's; its password still does not open them there.
+    #[test]
+    fn a_password_envelope_sealed_again_for_another_wallet_does_not_open() {
+        let store = InMemorySecretStore::new();
+        seal(&store, "W1", PHRASE, "hunter2").unwrap();
+        for blob in [Blob::Salt, Blob::Seed] {
+            let inner = read_blob(&store, "W1", blob).unwrap();
+            write_blob(&store, "W2", blob, &inner).unwrap();
+        }
+        assert!(load_seed_phrase(&store, "W1", Some("hunter2")).is_ok());
+        assert!(matches!(
+            load_seed_phrase(&store, "W2", Some("hunter2")),
+            Err(WalletSecretError::IncorrectPassword)
+        ));
+    }
+
     #[test]
     fn a_corrupt_blob_is_not_reported_as_a_wrong_password() {
         let store = InMemorySecretStore::new();
@@ -847,6 +944,7 @@ mod tests {
             WalletSecretError::Corrupt { .. }
         ));
     }
+
     /// A private-key wallet's key is sealed exactly like a seed.
     ///
     /// It matters most where there is no Keychain: the CLI's store is files on

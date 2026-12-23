@@ -680,3 +680,22 @@ async fn a_babylon_list_past_its_bound_is_refused() {
     ));
     assert_eq!(repeating.received_requests().await.unwrap().len(), 2);
 }
+
+/// What a node says of a transaction it would not simulate is shown as the
+/// node's words, not as Spectra's.
+#[tokio::test]
+async fn a_refused_simulation_is_the_nodes_refusal() {
+    let server = wiremock::MockServer::start().await;
+    wiremock::Mock::given(wiremock::matchers::path("/cosmos/tx/v1beta1/simulate"))
+        .respond_with(refusal(2, "spendable balance is smaller than 5uatom"))
+        .mount(&server)
+        .await;
+    let client = CosmosClient::new(std::sync::Arc::new(vec![server.uri()]));
+    match client.simulate(&[1, 2, 3]).await {
+        Err(ApiError::Rejected(message)) => assert_eq!(
+            message,
+            "Cosmos node refused the simulation: spendable balance is smaller than 5uatom"
+        ),
+        other => panic!("{other:?}"),
+    }
+}

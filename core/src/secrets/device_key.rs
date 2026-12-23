@@ -16,13 +16,17 @@
 //! - A key is minted only when the store reports none, and one process mints
 //!   at most one: two first seals racing would otherwise each write a key and
 //!   strand whichever seed was sealed under the loser.
+//! - The key sealed with is the one the store holds after the write, not the
+//!   one minted. Two processes on first use can both find no key and both
+//!   write one; a store that keeps the first device key it is given
+//!   ([`SecretStore::save_secret`]) leaves both sealing under that one.
 //! - Failing to seal is failing to store. Nothing falls back to plaintext.
 
 use base64::Engine as _;
 use rand::RngCore as _;
 use zeroize::Zeroizing;
 
-use super::seed_envelope::{self, MASTER_KEY_LEN};
+use super::seed_envelope::{self, Binding, MASTER_KEY_LEN};
 use super::store::{SecretClass, SecretStore, SecretStoreError};
 use super::wallet::WalletSecretError;
 
@@ -59,9 +63,10 @@ fn stored(store: &dyn SecretStore) -> Result<Option<Zeroizing<Vec<u8>>>, WalletS
     Ok(Some(key))
 }
 
-/// The key to seal with, minted and stored on first use. A key that was not
-/// stored is never returned: a seed sealed under it could not be opened after
-/// a relaunch.
+/// The key to seal with, minted and stored on first use, then read back as
+/// every later seal reads it. A key the store does not hold is never returned:
+/// a seed sealed under it could not be opened after a relaunch, or beside
+/// another process that stored its own first.
 fn for_sealing(store: &dyn SecretStore) -> Result<Zeroizing<Vec<u8>>, WalletSecretError> {
     let _minting = MINTING
         .lock()
@@ -81,31 +86,37 @@ fn for_sealing(store: &dyn SecretStore) -> Result<Zeroizing<Vec<u8>>, WalletSecr
             base64::engine::general_purpose::STANDARD.encode(wrapped),
         )
         .map_err(unavailable)?;
-    Ok(key)
+    stored(store)?.ok_or_else(|| unavailable("the store did not keep the one it was given"))
 }
 
-/// Seal `material` for the store.
-pub(super) fn seal(store: &dyn SecretStore, material: &[u8]) -> Result<String, WalletSecretError> {
+/// Seal `material` for the store, as what `binding` says it is.
+pub(super) fn seal(
+    store: &dyn SecretStore,
+    material: &[u8],
+    binding: &Binding<'_>,
+) -> Result<String, WalletSecretError> {
     let key = for_sealing(store)?;
     let envelope =
-        seed_envelope::encrypt(material, &key).map_err(|e| WalletSecretError::Backend {
+        seed_envelope::seal(material, &key, binding).map_err(|e| WalletSecretError::Backend {
             message: format!("signing material could not be sealed: {e}"),
         })?;
     Ok(String::from_utf8(envelope).expect("an envelope is JSON"))
 }
 
-/// Open what [`seal`] stored. Never mints a key: sealed material with no key
-/// to open it is unreadable, not absent.
+/// Open what [`seal`] stored for the same `binding`. Never mints a key:
+/// sealed material with no key to open it is unreadable, not absent.
 pub(super) fn open(
     store: &dyn SecretStore,
     sealed: &str,
+    binding: &Binding<'_>,
 ) -> Result<Zeroizing<String>, WalletSecretError> {
     let key = stored(store)?.ok_or_else(|| unavailable("none is stored for sealed material"))?;
-    seed_envelope::decrypt(sealed.as_bytes(), &key)
+    seed_envelope::open(sealed.as_bytes(), &key, binding)
         .map(Zeroizing::new)
         .map_err(|e| match e {
             // What the store returned is not what was sealed under this
-            // device's key: changed, or never sealed here.
+            // device's key for this entry: changed, moved here from another
+            // entry, or never sealed here.
             seed_envelope::EnvelopeError::Malformed(_) | seed_envelope::EnvelopeError::Decrypt => {
                 WalletSecretError::Corrupt {
                     message: format!("sealed material could not be opened: {e}"),
@@ -121,6 +132,14 @@ pub(super) fn open(
 mod tests {
     use super::*;
     use crate::secrets::backends::InMemorySecretStore;
+    use crate::secrets::seed_envelope::Layer;
+
+    const BINDING: Binding<'static> = Binding {
+        layer: Layer::Device,
+        class: SecretClass::Seed,
+        item: "seed",
+        wallet_id: "w",
+    };
 
     /// The key is stored only as the backend wrapped it, and reused after.
     #[test]
@@ -149,11 +168,11 @@ mod tests {
             }
         }
         let store = Xor(InMemorySecretStore::new());
-        let first = seal(&store, b"secret").unwrap();
+        let first = seal(&store, b"secret", &BINDING).unwrap();
         let wrapped = store
             .load_secret(SecretClass::DeviceKey, ACCOUNT.into())
             .unwrap();
-        let second = seal(&store, b"secret").unwrap();
+        let second = seal(&store, b"secret", &BINDING).unwrap();
         assert_eq!(
             store
                 .load_secret(SecretClass::DeviceKey, ACCOUNT.into())
@@ -169,8 +188,8 @@ mod tests {
             *key,
             "the raw key is never stored"
         );
-        assert_eq!(&*open(&store, &first).unwrap(), "secret");
-        assert_eq!(&*open(&store, &second).unwrap(), "secret");
+        assert_eq!(&*open(&store, &first, &BINDING).unwrap(), "secret");
+        assert_eq!(&*open(&store, &second, &BINDING).unwrap(), "secret");
     }
 
     /// A key that cannot be read or unwrapped is an error, and is left in
@@ -208,7 +227,7 @@ mod tests {
             .save_secret(SecretClass::DeviceKey, ACCOUNT.into(), wrapped.clone())
             .unwrap();
         assert!(matches!(
-            seal(&store, b"secret"),
+            seal(&store, b"secret", &BINDING),
             Err(WalletSecretError::Backend { .. })
         ));
         assert_eq!(
@@ -228,19 +247,58 @@ mod tests {
             )
             .unwrap();
         assert!(matches!(
-            seal(&short, b"secret"),
+            seal(&short, b"secret", &BINDING),
             Err(WalletSecretError::Backend { .. })
         ));
+    }
+
+    /// Another process stores its own key between this one finding none and
+    /// writing one, and the store keeps the first: what is sealed here is
+    /// sealed under the key that is stored, and opens.
+    #[test]
+    fn a_key_another_process_stored_first_is_the_one_sealed_with() {
+        struct Raced {
+            inner: InMemorySecretStore,
+            others: String,
+        }
+        impl SecretStore for Raced {
+            fn load_secret(&self, k: SecretClass, key: String) -> Result<String, SecretStoreError> {
+                self.inner.load_secret(k, key)
+            }
+            fn save_secret(
+                &self,
+                k: SecretClass,
+                key: String,
+                _: String,
+            ) -> Result<(), SecretStoreError> {
+                self.inner.save_secret(k, key, self.others.clone())
+            }
+            fn delete_secret(&self, k: SecretClass, key: String) -> Result<(), SecretStoreError> {
+                self.inner.delete_secret(k, key)
+            }
+            fn wrap_device_key(&self, key: Vec<u8>) -> Result<Vec<u8>, SecretStoreError> {
+                Ok(key)
+            }
+            fn unwrap_device_key(&self, wrapped: Vec<u8>) -> Result<Vec<u8>, SecretStoreError> {
+                Ok(wrapped)
+            }
+        }
+        let store = Raced {
+            inner: InMemorySecretStore::new(),
+            others: base64::engine::general_purpose::STANDARD.encode([9u8; MASTER_KEY_LEN]),
+        };
+        let sealed = seal(&store, b"secret", &BINDING).unwrap();
+        assert!(open(&store, &sealed, &BINDING).is_ok());
     }
 
     /// Opening never mints: with no key stored, sealed material is unreadable.
     #[test]
     fn opening_without_a_key_does_not_mint_one() {
         let sealing = InMemorySecretStore::new();
-        let sealed = seal(&sealing, b"secret").unwrap();
+        let sealed = seal(&sealing, b"secret", &BINDING).unwrap();
         let empty = InMemorySecretStore::new();
         assert!(matches!(
-            open(&empty, &sealed),
+            open(&empty, &sealed, &BINDING),
             Err(WalletSecretError::Backend { .. })
         ));
         assert!(empty.is_empty());

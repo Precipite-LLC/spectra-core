@@ -212,7 +212,6 @@ pub enum StateEvent {
         reason: AddressBookRejection,
     },
     AppSettingChanged,
-    AppSettingRejected,
     /// `symbol` names the one token changed, when one was.
     TokenPreferencesChanged {
         symbol: Option<String>,

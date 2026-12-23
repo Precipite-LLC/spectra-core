@@ -2,21 +2,28 @@
 //!
 //! ## Lifecycle
 //!
+//! A process starts without knowing what the user chose: until a store opens
+//! and names the policy, no request leaves the device ([`Policy`]).
 //! WalletService reconciles committed settings after runtime registration.
 //! Front ends provide a cache directory, render status and request reconnects.
 //! Superseded bootstrap completions cannot reinstall a stopped proxy.
 //!
 //! ## Stream isolation
 //!
-//! Every SOCKS5 connection receives its own Tor circuit via Arti's default
-//! isolation policy (one stream per TCP connection). This means balance
-//! checks for different wallets cannot be correlated by a Tor exit node.
+//! The embedded client never carries two destinations on one circuit
+//! ([`Destination`]). An exit then sees the traffic of one provider, and two
+//! providers do not see one address at one time, which would tell them that
+//! the wallets they serve belong together. Requests to the same provider may
+//! share a circuit, and share a connection while it is kept open: a provider
+//! can still tell that the addresses it is asked for belong together. A proxy
+//! the user runs isolates, or does not, by its own rules.
 
 use arti_client::config::CfgPath;
-use arti_client::{TorClient, TorClientConfig};
+use arti_client::isolation::IsolationHelper;
+use arti_client::{StreamPrefs, TorClient, TorClientConfig};
 use parking_lot::Mutex;
 use std::io;
-use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
+use std::sync::atomic::{AtomicU8, Ordering};
 use std::sync::{Arc, LazyLock};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
@@ -62,51 +69,94 @@ static TOR_STATE: LazyLock<Mutex<TorInternalState>> =
 // ── Policy ───────────────────────────────────────────────────────────────────
 //
 // What the user asked for, as opposed to what Tor is currently doing.
-// `AppSettings::tor_enabled` is core state; the service pushes it here
-// whenever it changes, so the HTTP layer can consult it without reading the
-// store on every request.
+// `AppSettings::tor_enabled` is core state; the service pushes it here when it
+// opens a store and whenever the setting changes, so the HTTP layer can
+// consult it without reading the store on every request.
 //
 // Tor on means nothing goes out in the clear. There is no setting that lets a
 // request fall back to a direct connection while Tor connects or is down: the
 // kill switch is what asking for Tor means, not an option beside it.
+//
+// The policy is the process's, not a service's: a `WalletService` with no
+// store has none to state, and changing its settings states none either.
 
-static TOR_WANTED: AtomicBool = AtomicBool::new(false);
+/// What the stored settings say about Tor.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Policy {
+    /// No store has been opened, or the one there is failed to open: the
+    /// user may have asked for Tor, so nothing leaves the device.
+    Unknown,
+    Off,
+    On,
+}
 
-/// Adopt the stored Tor policy. Called by the service on load and on change.
+/// The policy a process starts with. Core's own unit tests start with Tor
+/// off, stated here for all of them: most ask a loopback server and open no
+/// store. `core/tests/` links the crate as the apps and the CLI do.
+const INITIAL_POLICY: Policy = if cfg!(test) {
+    Policy::Off
+} else {
+    Policy::Unknown
+};
+
+static POLICY: Mutex<Policy> = Mutex::new(INITIAL_POLICY);
+
+/// What a request is refused with while the policy is unknown.
+pub(crate) const UNKNOWN_POLICY_MESSAGE: &str = "Nothing was sent: Spectra has not read its stored settings, so it does not know whether to use Tor. Reopen Spectra and try again.";
+
+/// What a request is refused with while Tor was asked for and is not carrying
+/// traffic, rather than sent in the clear.
+pub(crate) const KILL_SWITCH_MESSAGE: &str =
+    "Tor is not connected yet, so the request was not sent.";
+
+/// Adopt the policy of the store a service has open, on opening it and on
+/// change.
 pub(crate) fn apply_policy(tor_enabled: bool) {
-    TOR_WANTED.store(tor_enabled, Ordering::Relaxed);
+    *POLICY.lock() = if tor_enabled { Policy::On } else { Policy::Off };
 }
 
-/// Whether the user asked for Tor, whatever Tor is doing.
-pub(crate) fn tor_wanted() -> bool {
-    TOR_WANTED.load(Ordering::Relaxed)
+/// Whether the stored settings are known to say Tor is off, which is what a
+/// connection core cannot route waits for.
+pub(crate) fn is_known_off() -> bool {
+    *POLICY.lock() == Policy::Off
 }
 
-/// True when the user asked for Tor and Tor is not carrying traffic — the
-/// moment a request would otherwise go out in the clear.
-pub(crate) fn kill_switch_engaged() -> bool {
-    // The load short-circuits before the status lock, so a request pays only
-    // an atomic read while Tor is off.
-    TOR_WANTED.load(Ordering::Relaxed) && kill_switch_verdict(true, &tor_status())
+/// Refuse while the policy is unknown.
+pub(crate) fn require_known_policy() -> Result<(), crate::error::SpectraBridgeError> {
+    match *POLICY.lock() {
+        Policy::Unknown => Err(crate::error::SpectraBridgeError::failure(
+            UNKNOWN_POLICY_MESSAGE,
+        )),
+        Policy::Off | Policy::On => Ok(()),
+    }
+}
+
+/// Why no request may leave the device now, or `None` when one may.
+pub(crate) fn held_back() -> Option<&'static str> {
+    with_routing_guard(|held| held)
 }
 
 /// Keep routing policy and the HTTP client snapshot in the same critical
 /// section as transport switches. Otherwise a request can observe Ready,
 /// then clone the direct client installed by a concurrent stop.
-pub(crate) fn with_routing_guard<T>(read: impl FnOnce(bool) -> T) -> T {
+pub(crate) fn with_routing_guard<T>(read: impl FnOnce(Option<&'static str>) -> T) -> T {
     let state = TOR_STATE.lock();
-    let blocked = TOR_WANTED.load(Ordering::Relaxed)
-        && !matches!(
-            *state,
-            TorInternalState::Running { .. } | TorInternalState::CustomProxy
-        );
-    read(blocked)
+    let carrying = matches!(
+        *state,
+        TorInternalState::Running { .. } | TorInternalState::CustomProxy
+    );
+    let policy = *POLICY.lock();
+    read(verdict(policy, carrying))
 }
 
 /// The rule itself, over values rather than globals, so it can be asserted
 /// without engaging a process-wide switch other tests share.
-pub(crate) fn kill_switch_verdict(tor_wanted: bool, status: &TorStatus) -> bool {
-    tor_wanted && !matches!(status, TorStatus::Ready)
+fn verdict(policy: Policy, carrying: bool) -> Option<&'static str> {
+    match policy {
+        Policy::Unknown => Some(UNKNOWN_POLICY_MESSAGE),
+        Policy::On if !carrying => Some(KILL_SWITCH_MESSAGE),
+        Policy::On | Policy::Off => None,
+    }
 }
 
 // ── FFI surface ──────────────────────────────────────────────────────────────
@@ -309,6 +359,29 @@ async fn try_bootstrap(
 // HTTPS targets; we parse the target address and open a Tor circuit to it,
 // then relay bytes bidirectionally.
 
+/// The host a stream goes to: streams to one may share a circuit, streams to
+/// two never do. By host rather than by connection: a circuit each is what
+/// Arti warns against, since it loads the network for no more privacy.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Destination(String);
+
+impl IsolationHelper for Destination {
+    fn compatible_same_type(&self, other: &Self) -> bool {
+        self == other
+    }
+    fn join_same_type(&self, other: &Self) -> Option<Self> {
+        (self == other).then(|| self.clone())
+    }
+}
+
+/// The preferences of a stream to `host`. A host name is the same one in any
+/// case and with or without its root's dot.
+fn prefs_for(host: &str) -> StreamPrefs {
+    let mut prefs = StreamPrefs::new();
+    prefs.set_isolation(Destination(host.trim_end_matches('.').to_ascii_lowercase()));
+    prefs
+}
+
 async fn run_socks5_proxy(tor: Arc<TorClient<PreferredRuntime>>, listener: TcpListener) {
     while let Ok((stream, _)) = listener.accept().await {
         let tor = tor.clone();
@@ -385,7 +458,7 @@ async fn handle_socks5(
 
     // ── 3. Open Tor circuit to target ────────────────────────────────────────
     let tor_stream = tor
-        .connect((host.as_str(), port))
+        .connect_with_prefs((host.as_str(), port), &prefs_for(&host))
         .await
         .map_err(|e| io::Error::new(io::ErrorKind::ConnectionRefused, e.to_string()))?;
 
@@ -405,11 +478,44 @@ async fn handle_socks5(
 
 #[cfg(test)]
 mod tests {
-    use super::force_remote_dns;
+    use super::*;
+
+    /// Nothing leaves while the policy is unknown, whatever transport is up,
+    /// nor while Tor was asked for and carries no traffic: there is no setting
+    /// to fall back to a direct connection.
+    #[test]
+    fn requests_are_held_back_until_the_policy_allows_them() {
+        for (policy, carrying, held) in [
+            (Policy::Unknown, false, Some(UNKNOWN_POLICY_MESSAGE)),
+            (Policy::Unknown, true, Some(UNKNOWN_POLICY_MESSAGE)),
+            (Policy::On, false, Some(KILL_SWITCH_MESSAGE)),
+            (Policy::On, true, None),
+            (Policy::Off, false, None),
+            (Policy::Off, true, None),
+        ] {
+            assert_eq!(verdict(policy, carrying), held, "{policy:?} {carrying}");
+        }
+    }
+
+    /// Streams to one host may share a circuit and streams to two may not,
+    /// and a stream's preferences carry its host.
+    #[test]
+    fn a_circuit_carries_one_destination() {
+        use arti_client::isolation::Isolation;
+        let to = |host: &str| Destination(host.into());
+        let (one, two) = (to("one.example"), to("two.example"));
+        assert!(one.compatible(&to("one.example")));
+        assert!(one.join(&to("one.example")).is_some());
+        assert!(!one.compatible(&two));
+        assert!(one.join(&two).is_none());
+        for host in ["one.example", "ONE.example", "one.example."] {
+            let prefs = format!("{:?}", prefs_for(host));
+            assert!(prefs.contains(&format!("{one:?}")), "{prefs}");
+        }
+    }
 
     #[tokio::test]
     async fn stopped_or_replaced_bootstrap_cannot_publish_a_late_completion() {
-        use super::*;
         let old = Arc::new(AtomicU8::new(0));
         let task = tokio::spawn(std::future::pending());
         let abort = task.abort_handle();

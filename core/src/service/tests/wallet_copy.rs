@@ -43,6 +43,7 @@ async fn every_listed_network_takes_the_copy_and_every_other_refuses_it() {
         (Chain::Solana, WalletSetupMethod::ImportPrivateKey),
         (Chain::Polkadot, WalletSetupMethod::ImportPrivateKey),
         (Chain::Cardano, WalletSetupMethod::ImportPrivateKey),
+        (Chain::Filecoin, WalletSetupMethod::ImportPrivateKey),
         (Chain::Ethereum, WalletSetupMethod::WatchAddresses),
         (Chain::BitcoinTestnet, WalletSetupMethod::WatchAccountXpub),
     ];
@@ -103,6 +104,19 @@ async fn the_lists_follow_the_secret() {
     let secp = targets(Chain::Ethereum, WalletSetupMethod::ImportPrivateKey).await;
     assert!(secp.contains(&Chain::Arbitrum) && secp.contains(&Chain::Bitcoin));
     assert!(!secp.contains(&Chain::Solana) && !secp.contains(&Chain::Polkadot));
+    // But not to the network that would take what the source signs.
+    for (chain, other) in [
+        (Chain::Filecoin, Chain::FilecoinCalibration),
+        (Chain::FilecoinCalibration, Chain::Filecoin),
+    ] {
+        let key = targets(chain, WalletSetupMethod::ImportPrivateKey).await;
+        assert!(
+            key.contains(&Chain::Bitcoin) && !key.contains(&other),
+            "{chain}"
+        );
+        let phrase = targets(chain, WalletSetupMethod::ImportPhrase).await;
+        assert!(phrase.contains(&other), "{chain}");
+    }
     // An EVM address is watched on the other EVM networks only.
     let watched = targets(Chain::Ethereum, WalletSetupMethod::WatchAddresses).await;
     assert!(watched.contains(&Chain::Base));

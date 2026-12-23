@@ -358,6 +358,7 @@ impl WalletService {
                 )
             })?;
         let utxos = self.cardano_inputs(chain, owner).await?;
+        let (utxos, spent) = self.unheld_cardano_inputs(chain, utxos).await?;
         let ttl = client
             .fetch_latest_slot()
             .await?
@@ -375,7 +376,8 @@ impl WalletService {
             ttl,
             None,
             &[],
-        )?;
+        )
+        .map_err(|error| crate::service::send_stage::cardano::short_of_spent(error, &spent))?;
         let review = SendArtifactReview {
             transfer_terms: prepared.terms(0),
             ..SendArtifactReview::default()

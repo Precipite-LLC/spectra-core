@@ -166,6 +166,31 @@ fn a_record_does_not_speak_for_an_unsubmitted_rebuild() {
     }
 }
 
+/// What was never submitted can be deleted, built or signed. What was may be
+/// on the network, whatever became of it, and so is the funding a rebuilt
+/// staking action completes, which its record speaks for.
+#[test]
+fn only_what_was_never_submitted_is_offered_to_be_discarded() {
+    use SubmissionOutcome::*;
+    let can = |stage: &SendStage, outcomes: &[SubmissionOutcome], record| {
+        SendProgress::of(artifact(stage.clone(), outcomes), record).can_discard
+    };
+    for stage in [SendStage::Prepared, SendStage::Signed] {
+        assert!(can(&stage, &[], None));
+        assert!(can(&stage, &[], Some(record("other", "confirmed", true))));
+        assert!(!can(&stage, &[], Some(record("send", "failed", true))));
+    }
+    for outcome in [Rejected, Uncertain, Accepted] {
+        for record in [None, Some(record("send", "failed", true))] {
+            assert!(!can(
+                &SendStage::Signed,
+                std::slice::from_ref(&outcome),
+                record
+            ));
+        }
+    }
+}
+
 /// Another transaction's record says nothing about this one.
 #[test]
 fn only_the_artifacts_own_record_counts() {

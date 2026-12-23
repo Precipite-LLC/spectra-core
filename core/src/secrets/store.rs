@@ -84,7 +84,11 @@ pub trait SecretStore: Send + Sync {
     fn load_secret(&self, kind: SecretClass, key: String) -> Result<String, SecretStoreError>;
 
     /// Write `value` under `key` within the `kind` bucket, replacing any
-    /// existing entry.
+    /// existing entry — but for a [`SecretClass::DeviceKey`], where a backend
+    /// more than one process can write to keeps the entry it has and still
+    /// succeeds. Core writes one only when it found none and seals under what
+    /// it reads back, so a second process on first use takes the first's key
+    /// instead of replacing it under seeds already sealed.
     fn save_secret(
         &self,
         kind: SecretClass,

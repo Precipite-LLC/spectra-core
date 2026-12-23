@@ -5,7 +5,7 @@
 //! `ResidentState` are core's, using the same SQLite schema as the app.
 
 use std::io::{IsTerminal, Read};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use spectra_core::registry::Chain;
@@ -161,6 +161,47 @@ fn read_secret_file(path: &str) -> CliResult<String> {
     Ok(raw.trim().to_string())
 }
 
+/// Create the data directory and keep it, and the databases in it, to their
+/// owner: `0700` and `0600` on Unix, applied to what is already there too. A
+/// database names every address and payment, and a Zcash one holds a viewing
+/// key. The directory is what keeps others out; a database written during a
+/// command (a wallet's Zcash one) takes its own mode at the next.
+fn protect_data_dir(data_dir: &Path) -> std::io::Result<()> {
+    let mut directory = std::fs::DirBuilder::new();
+    directory.recursive(true);
+    #[cfg(unix)]
+    std::os::unix::fs::DirBuilderExt::mode(&mut directory, 0o700);
+    directory.create(data_dir)?;
+    #[cfg(unix)]
+    {
+        use std::io::ErrorKind::NotFound;
+        use std::os::unix::fs::PermissionsExt;
+        let only_owner = |mode| std::fs::Permissions::from_mode(mode);
+        std::fs::set_permissions(data_dir, only_owner(0o700))?;
+        for directory in [data_dir.to_path_buf(), data_dir.join("zcash")] {
+            let entries = match std::fs::read_dir(&directory) {
+                Err(e) if e.kind() == NotFound => continue,
+                entries => entries?,
+            };
+            for entry in entries {
+                let entry = entry?;
+                // SQLite's `-wal` and `-shm` files carry the name too.
+                if !entry.file_type()?.is_file()
+                    || !entry.file_name().to_string_lossy().contains(".sqlite")
+                {
+                    continue;
+                }
+                match std::fs::set_permissions(entry.path(), only_owner(0o600)) {
+                    // Another process closed its database: the file is gone.
+                    Err(e) if e.kind() == NotFound => {}
+                    result => result?,
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
 pub struct Ctx {
     pub rt: tokio::runtime::Runtime,
     pub data_dir: PathBuf,
@@ -178,8 +219,12 @@ impl Ctx {
 
         // SQLite needs the parent directory before the first read, so a fresh
         // install must not fail on `list`.
-        std::fs::create_dir_all(&data_dir)
-            .map_err(|e| CliError::failure(format!("cannot create {}: {e}", data_dir.display())))?;
+        protect_data_dir(&data_dir).map_err(|e| {
+            CliError::failure(format!(
+                "cannot create {} for this user alone: {e}",
+                data_dir.display()
+            ))
+        })?;
         let secrets = FileSecretStore::new(data_dir.join("secrets"))
             .map_err(|e| CliError::failure(format!("cannot open secret store: {e}")))?;
 
@@ -233,8 +278,25 @@ impl Ctx {
     /// work offline, including turning Tor off after a failed bootstrap.
     pub fn offline_service(&self) -> CliResult<Arc<WalletService>> {
         let service = self.unopened_service()?;
+        self.create_database()?;
         self.rt.block_on(service.open_state(self.db_path()))?;
         Ok(service)
+    }
+
+    /// Create the database `open_state` is about to, empty as SQLite would,
+    /// so that it is its owner's alone from the start: SQLite gives the files
+    /// it keeps beside a database that database's mode.
+    fn create_database(&self) -> CliResult<()> {
+        let mut options = std::fs::OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+        match options.open(self.db_path()) {
+            Err(e) if e.kind() != std::io::ErrorKind::AlreadyExists => Err(CliError::failure(
+                format!("cannot create {}: {e}", self.db_path()),
+            )),
+            _ => Ok(()),
+        }
     }
 
     /// The service with its secret store but no database: for discarding a
@@ -246,8 +308,7 @@ impl Ctx {
     }
 
     pub fn state(&self) -> CliResult<ResidentState> {
-        let service = self.unopened_service()?;
-        self.rt.block_on(service.open_state(self.db_path()))?;
+        let service = self.offline_service()?;
         Ok(self.rt.block_on(service.app_state()))
     }
 
@@ -293,4 +354,79 @@ fn wallet_matches(wallet: &WalletState, needle: &str) -> bool {
 /// record printable rather than panicking mid-listing.
 pub fn wallet_address(wallet: &WalletState) -> &str {
     wallet.address.as_deref().unwrap_or("")
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+    use std::os::unix::fs::{DirBuilderExt as _, PermissionsExt as _};
+
+    /// A directory under the system's temporary one, removed when dropped.
+    struct Scratch(PathBuf);
+
+    impl Scratch {
+        fn new(name: &str) -> Self {
+            Self(std::env::temp_dir().join(format!("spectra-cli-{name}-{}", std::process::id())))
+        }
+    }
+
+    impl Drop for Scratch {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn mode(path: impl AsRef<Path>) -> u32 {
+        std::fs::metadata(path).unwrap().permissions().mode() & 0o777
+    }
+
+    /// The data directory and the databases in it are their owner's alone:
+    /// from the start, and once an older one others could read is opened
+    /// again. SQLite's own files beside an open database are too.
+    #[test]
+    fn only_the_owner_reads_the_data_directory_and_its_databases() {
+        let scratch = Scratch::new("owner-only");
+        let data = scratch.0.join("nested").join("data");
+        let database = data.join("spectra.sqlite");
+        let wal = data.join("spectra.sqlite-wal");
+
+        let ctx = Ctx::new(Some(data.clone())).unwrap();
+        let service = ctx.offline_service().unwrap();
+        assert_eq!(mode(&data), 0o700, "a new data directory");
+        assert_eq!(mode(&database), 0o600, "a new database");
+        assert_eq!(mode(&wal), 0o600, "a new database's log");
+        drop((service, ctx));
+
+        let readable = |path: &Path| {
+            std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o644)).unwrap();
+        };
+        std::fs::set_permissions(&data, std::fs::Permissions::from_mode(0o755)).unwrap();
+        readable(&database);
+        let shielded = data.join("zcash");
+        std::fs::DirBuilder::new()
+            .mode(0o755)
+            .create(&shielded)
+            .unwrap();
+        let notes = data.join("notes.txt");
+        for file in [
+            &wal,
+            &shielded.join("w.sqlite"),
+            &shielded.join("w.sqlite-wal"),
+            &notes,
+        ] {
+            std::fs::write(file, []).unwrap();
+            readable(file);
+        }
+        Ctx::new(Some(data.clone())).unwrap();
+        assert_eq!(mode(&data), 0o700, "an older data directory");
+        for file in [
+            &database,
+            &wal,
+            &shielded.join("w.sqlite"),
+            &shielded.join("w.sqlite-wal"),
+        ] {
+            assert_eq!(mode(file), 0o600, "{}", file.display());
+        }
+        assert_eq!(mode(&notes), 0o644, "a file that is no database");
+    }
 }

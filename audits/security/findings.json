@@ -10,7 +10,7 @@
   {
    "id": "CORE-1",
    "area": "Secrets, derivation, amounts and the send flow",
-   "finding": "A signed artifact's reservations were deleted only with its wallet, so a signed send that never landed blocked the account's later sends or locked its coins; an expired holder's are now freed when the next send asks for the same resource, and a signed send with no expiry that is never broadcast still holds what it reserved, with no operation to discard it.",
+   "finding": "A signed artifact's reservations were deleted only with its wallet, so a signed send that never landed blocked the account's later sends or locked its coins; an expired holder's are now freed when the next send asks for the same resource, and `discard_send` frees what one that was never broadcast holds.",
    "where": [
     "core/src/wallet_db/sends.rs",
     "core/src/wallet_db/state.rs",
@@ -19,9 +19,9 @@
     "core/src/service/monero_wallet.rs"
    ],
    "severity": "availability",
-   "state": "fixed-in-part",
-   "open_item": "Release what a signed send that will not be sent reserves",
-   "checked": "2026-12-12"
+   "state": "fixed",
+   "open_item": null,
+   "checked": "2026-12-23"
   },
   {
    "id": "CORE-2",
@@ -54,29 +54,29 @@
   {
    "id": "CORE-4",
    "area": "Secrets, derivation, amounts and the send flow",
-   "finding": "`Cargo.lock` holds `webpki-roots` 1.0.7, `rustls-webpki` 0.103.11 and `rustls` 0.23.38, versions with published advisories (RUSTSEC-2026-0381 accepts paths through distrusted intermediates), so a network attacker holding such a key could answer for any endpoint; no audit gate is among the checks.",
+   "finding": "`Cargo.lock` held `webpki-roots` 1.0.7, `rustls-webpki` 0.103.11 and `rustls` 0.23.38, versions with published advisories (RUSTSEC-2026-0381 accepts paths through distrusted intermediates), so a network attacker holding such a key could answer for any endpoint; all three are now past their fixes, and no audit gate is among the checks.",
    "where": [
     "Cargo.lock",
     "core/Cargo.toml"
    ],
    "severity": "information",
-   "state": "open",
-   "open_item": "Dependencies with advisories",
-   "checked": "2026-12-12"
+   "state": "fixed-in-part",
+   "open_item": "Dependencies no compatible version fixes",
+   "checked": "2026-12-23"
   },
   {
    "id": "CORE-5",
    "area": "Secrets, derivation, amounts and the send flow",
-   "finding": "`discard_state` deletes the seeds of every wallet a store names, refusing only the bound store's path and never checking that the store cannot be read, and core exports no list of an unreadable store's wallets, so a phrase cannot be revealed before it is deleted.",
+   "finding": "`discard_state` deletes the seeds of every wallet a store names, refusing only the bound store's path and never checking that the store cannot be read, and core exports no list of an unreadable store's wallets, so a phrase cannot be revealed before it is deleted. `discard_state` now deletes only a store that fails to open as unreadable.",
    "where": [
     "core/src/service/state.rs",
     "core/src/wallet_db/connection.rs",
     "cli/src/error.rs"
    ],
    "severity": "funds",
-   "state": "open",
-   "open_item": "A store that cannot be read",
-   "checked": "2026-12-12"
+   "state": "fixed-in-part",
+   "open_item": "Reveal a phrase from a store that cannot be read",
+   "checked": "2026-12-23"
   },
   {
    "id": "CORE-6",
@@ -86,9 +86,9 @@
     "core/src/service/send_records.rs"
    ],
    "severity": "availability",
-   "state": "open",
-   "open_item": "Release what a signed send that will not be sent reserves",
-   "checked": "2026-12-12"
+   "state": "fixed",
+   "open_item": null,
+   "checked": "2026-12-23"
   },
   {
    "id": "CORE-7",
@@ -259,70 +259,70 @@
   {
    "id": "CORE-19",
    "area": "Secrets, derivation, amounts and the send flow",
-   "finding": "A request made before the store opens ignores the stored Tor setting (the flag starts as off), so a funds scan started then sends a seed's candidate addresses over a direct connection.",
+   "finding": "A request made before the store opens ignores the stored Tor setting (the flag starts as off), so a funds scan started then sends a seed's candidate addresses over a direct connection. The policy now starts as unknown, and nothing leaves the device until a store says.",
    "where": [
     "core/src/api/tor.rs",
     "core/src/service/funds_scan.rs",
     "core/src/service/network_balance.rs"
    ],
    "severity": "privacy",
-   "state": "open",
-   "open_item": "Hold requests to the stored Tor setting before the store opens",
-   "checked": "2026-12-12"
+   "state": "fixed",
+   "open_item": null,
+   "checked": "2026-12-23"
   },
   {
    "id": "CORE-20",
    "area": "Secrets, derivation, amounts and the send flow",
-   "finding": "`cuprate-cryptonight-mirror` runs over the Monero view key and is required by a caret range, so a later 0.1.x release would enter a build at the next `cargo update`; the lock file holds its checksum until then.",
+   "finding": "`cuprate-cryptonight-mirror` runs over the Monero view key and is required by a caret range, so a later 0.1.x release would enter a build at the next `cargo update`; it is now required at exactly 0.1.0, whose `src/` is Cuprate's at the commit it names, file for file (compared 2026-12-23).",
    "where": [
     "core/Cargo.toml",
     "Cargo.lock",
     "core/src/send/monero_proof.rs"
    ],
    "severity": "privacy",
-   "state": "open",
-   "open_item": "Pin the CryptoNight crate",
-   "checked": "2026-12-12"
+   "state": "fixed",
+   "open_item": null,
+   "checked": "2026-12-23"
   },
   {
    "id": "CORE-21",
    "area": "Secrets, derivation, amounts and the send flow",
-   "finding": "`serde_json` 1.0.149 overflows the stack on deeply nested input parsed as a `Value` (RUSTSEC-2026-0650), which any endpoint's answer reaches, so one endpoint can crash the app on every refresh.",
+   "finding": "`serde_json` 1.0.149 overflowed the stack on deeply nested input parsed as a `Value` (RUSTSEC-2026-0650), which any endpoint's answer reaches, so one endpoint could crash the app on every refresh; it is now 1.0.157.",
    "where": [
     "Cargo.lock",
     "core/src/api/http.rs",
     "core/src/api/json_rpc.rs"
    ],
    "severity": "availability",
-   "state": "open",
-   "open_item": "Dependencies with advisories",
-   "checked": "2026-12-12"
+   "state": "fixed",
+   "open_item": null,
+   "checked": "2026-12-23"
   },
   {
    "id": "CORE-22",
    "area": "Secrets, derivation, amounts and the send flow",
-   "finding": "A Zcash unified full viewing key sits in plain SQLite beside encrypted Monero and MWEB scan caches, and the CLI's data directory is created with default permissions, so another local user or a backup reads every address, balance and shielded history.",
+   "finding": "A Zcash unified full viewing key sits in plain SQLite beside encrypted Monero and MWEB scan caches, and the CLI's data directory was created with default permissions (now its owner's alone), so a backup reads every address, balance and shielded history.",
    "where": [
     "core/src/wallet_db/zcash.rs",
     "cli/src/ctx.rs"
    ],
    "severity": "privacy",
-   "state": "open",
+   "state": "fixed-in-part",
    "open_item": "Protect what the wallet database tells",
-   "checked": "2026-12-12"
+   "checked": "2026-12-23"
   },
   {
    "id": "CORE-23",
    "area": "Secrets, derivation, amounts and the send flow",
-   "finding": "An endpoint's response has no size limit, with gzip on, and an error body passes as written into the error the person sees, so an endpoint can exhaust memory or have its own text shown as the wallet's. A response body is now read up to 32 MiB and an error body up to 64 KiB, and what is shown of one is a single bounded line in quotes; a Cosmos SDK simulation's refusal and a Chronik broadcast's are still shown as the node's bare words.",
+   "finding": "An endpoint's response has no size limit, with gzip on, and an error body passes as written into the error the person sees, so an endpoint can exhaust memory or have its own text shown as the wallet's. A response body is now read up to 32 MiB and an error body up to 64 KiB, and what is shown of one is a single bounded line in quotes; a Cosmos SDK simulation's refusal and a Chronik broadcast's are now marked as the node's words too.",
    "where": [
     "core/src/api/http.rs",
     "core/src/api/error.rs"
    ],
    "severity": "availability",
-   "state": "fixed-in-part",
-   "open_item": "Compare a Starknet answer's `id` with its request's",
-   "checked": "2026-12-22"
+   "state": "fixed",
+   "open_item": null,
+   "checked": "2026-12-23"
   },
   {
    "id": "CORE-24",
@@ -332,9 +332,9 @@
     "core/src/secrets/seed_envelope.rs"
    ],
    "severity": "information",
-   "state": "open",
-   "open_item": "Bind a sealed seed to its wallet",
-   "checked": "2026-12-12"
+   "state": "fixed",
+   "open_item": null,
+   "checked": "2026-12-23"
   },
   {
    "id": "CORE-25",
@@ -344,14 +344,14 @@
     "core/src/secrets/device_key.rs"
    ],
    "severity": "funds",
-   "state": "open",
-   "open_item": "Mint the device key once across processes",
-   "checked": "2026-12-12"
+   "state": "fixed",
+   "open_item": null,
+   "checked": "2026-12-23"
   },
   {
    "id": "CORE-26",
    "area": "Secrets, derivation, amounts and the send flow",
-   "finding": "Secret-bearing values are not wiped: `bip39` is built without `zeroize`, the import, funds-finder, copy and send request records derive `Debug` and `Clone` over a plain `String` phrase, key or password, and a decrypted seed is returned as a plain `String`.",
+   "finding": "Secret-bearing values are not wiped: the send request records derive `Debug` and `Clone` over a plain `String` phrase, key or password; `bip39` is now built with `zeroize`, and the import, funds-finder and copy records redact theirs, and a decrypted seed is returned as a plain `String`.",
    "where": [
     "core/Cargo.toml",
     "core/src/derivation/import.rs",
@@ -363,9 +363,9 @@
     "core/src/secrets/seed_envelope.rs"
    ],
    "severity": "funds",
-   "state": "open",
+   "state": "fixed-in-part",
    "open_item": "Clear secrets from memory",
-   "checked": "2026-12-12"
+   "checked": "2026-12-23"
   },
   {
    "id": "CORE-27",
@@ -375,21 +375,21 @@
     "core/src/diagnostics/sanitizer.rs"
    ],
    "severity": "funds",
-   "state": "open",
-   "open_item": "Redact more key forms in diagnostics",
-   "checked": "2026-12-12"
+   "state": "fixed",
+   "open_item": null,
+   "checked": "2026-12-23"
   },
   {
    "id": "CORE-28",
    "area": "Secrets, derivation, amounts and the send flow",
-   "finding": "The module comment says every SOCKS5 connection gets its own Tor circuit, while connections are made on one shared client with no isolation set, so balance reads for different wallets can share a circuit.",
+   "finding": "The module comment says every SOCKS5 connection gets its own Tor circuit, while connections are made on one shared client with no isolation set, so balance reads for different wallets can share a circuit. A circuit now carries one destination host, and the comment says so.",
    "where": [
     "core/src/api/tor.rs"
    ],
    "severity": "privacy",
-   "state": "open",
-   "open_item": "Hold requests to the stored Tor setting before the store opens",
-   "checked": "2026-12-12"
+   "state": "fixed",
+   "open_item": null,
+   "checked": "2026-12-23"
   },
   {
    "id": "CORE-29",
@@ -416,9 +416,9 @@
     "core/src/service/send_stage/mod.rs"
    ],
    "severity": "information",
-   "state": "open",
-   "open_item": "Make the signed stage durable before broadcast",
-   "checked": "2026-12-12"
+   "state": "fixed",
+   "open_item": null,
+   "checked": "2026-12-23"
   },
   {
    "id": "CORE-31",
@@ -436,14 +436,14 @@
   {
    "id": "CORE-32",
    "area": "Secrets, derivation, amounts and the send flow",
-   "finding": "`Cargo.lock` holds further versions with advisories (`h2`, `tokio`, `url`, `libsqlite3-sys`, `anyhow`, `event-listener`, `memmap2`, `rustix`, `crypto-bigint`) and three yanked ones (`spin` 0.9.8, `sha2` 0.11.2, `pin-project-lite` 0.2.17); whether core reaches the affected code was not analysed.",
+   "finding": "`Cargo.lock` holds further versions with advisories (`h2`, `tokio`, `url`, `libsqlite3-sys`, `anyhow`, `event-listener`, `memmap2`, `rustix`, `crypto-bigint`) and three yanked ones (`spin` 0.9.8, `sha2` 0.11.2, `pin-project-lite` 0.2.17); all but `libsqlite3-sys` and `crypto-bigint` are now past their fixes, and whether core reaches the affected code of those two was not analysed.",
    "where": [
     "Cargo.lock"
    ],
    "severity": "availability",
-   "state": "open",
-   "open_item": "Dependencies with advisories",
-   "checked": "2026-12-12"
+   "state": "fixed-in-part",
+   "open_item": "Dependencies no compatible version fixes",
+   "checked": "2026-12-23"
   },
   {
    "id": "CORE-33",
@@ -586,8 +586,8 @@
    ],
    "severity": "debt",
    "state": "open",
-   "open_item": "Release what a signed send that will not be sent reserves",
-   "checked": "2026-12-12"
+   "open_item": "Prune finished send artifacts",
+   "checked": "2026-12-23"
   },
   {
    "id": "CORE-TD7",
@@ -693,7 +693,7 @@
   {
    "id": "SEND-1",
    "area": "Staged send pipeline",
-   "finding": "A signed artifact's reservations were deleted only with its wallet, so one signed send that could not land blocked every later send from the account on a network that counts sequences, and its coins on a UTXO network or Monero; an expired holder's are now freed when the next send asks for the same resource, and a signed send with no expiry that is never broadcast still holds what it reserved, with no operation to discard it.",
+   "finding": "A signed artifact's reservations were deleted only with its wallet, so one signed send that could not land blocked every later send from the account on a network that counts sequences, and its coins on a UTXO network or Monero; an expired holder's are now freed when the next send asks for the same resource, and `discard_send` frees what one that was never broadcast holds.",
    "where": [
     "core/src/wallet_db/sends.rs",
     "core/src/service/send_stage/mod.rs",
@@ -701,14 +701,14 @@
     "core/src/service/monero_wallet.rs"
    ],
    "severity": "availability",
-   "state": "fixed-in-part",
-   "open_item": "Release what a signed send that will not be sent reserves",
-   "checked": "2026-12-12"
+   "state": "fixed",
+   "open_item": null,
+   "checked": "2026-12-23"
   },
   {
    "id": "SEND-2",
    "area": "Staged send pipeline",
-   "finding": "The automatic EVM nonce counts past every signed artifact, one never broadcast included, so the next send is signed with a nonce gap and cannot be mined, and broadcasting the first to recover pays the recipient twice; the replacement draft reads the old transaction from a node and fails when the node does not hold it.",
+   "finding": "The automatic EVM nonce counts past every signed artifact, one never broadcast included, so the next send is signed with a nonce gap and cannot be mined, and broadcasting the first to recover pays the recipient twice; a send that was never broadcast can now be discarded, which frees its nonce, and the replacement draft still reads the old transaction from a node and fails when the node does not hold it.",
    "where": [
     "core/src/service/send_records.rs",
     "core/src/service/send_stage/evm.rs",
@@ -716,9 +716,9 @@
     "core/src/service/owned_send.rs"
    ],
    "severity": "availability",
-   "state": "open",
-   "open_item": "Release what a signed send that will not be sent reserves",
-   "checked": "2026-12-12"
+   "state": "fixed-in-part",
+   "open_item": "Free what a send the network refused reserves",
+   "checked": "2026-12-23"
   },
   {
    "id": "SEND-3",
@@ -789,9 +789,9 @@
     "core/src/wallet_db/connection.rs"
    ],
    "severity": "information",
-   "state": "open",
-   "open_item": "Make the signed stage durable before broadcast",
-   "checked": "2026-12-12"
+   "state": "fixed",
+   "open_item": null,
+   "checked": "2026-12-23"
   },
   {
    "id": "SEND-8",
@@ -828,8 +828,8 @@
    ],
    "severity": "debt",
    "state": "open",
-   "open_item": "Release what a signed send that will not be sent reserves",
-   "checked": "2026-12-12"
+   "open_item": "Prune finished send artifacts",
+   "checked": "2026-12-23"
   },
   {
    "id": "SEND-TD3",
@@ -1152,16 +1152,16 @@
   {
    "id": "NET-A1",
    "area": "Network trust and dependencies",
-   "finding": "The Tor policy is loaded when the store opens (`TOR_WANTED` in `core/src/api/tor.rs`), and `begin_funds_scan` (`core/src/service/funds_scan.rs`) and `fetch_native_balance_summary` (`core/src/service/network_balance.rs`) need no open store, so a scan started before the store opens, or after it fails to open, sends a seed's candidate addresses directly although the stored setting says Tor; whether an app screen reaches a scan that early was not traced.",
+   "finding": "The Tor policy is loaded when the store opens (`TOR_WANTED` in `core/src/api/tor.rs`), and `begin_funds_scan` (`core/src/service/funds_scan.rs`) and `fetch_native_balance_summary` (`core/src/service/network_balance.rs`) need no open store, so a scan started before the store opens, or after it fails to open, sends a seed's candidate addresses directly although the stored setting says Tor; both apps' scans took the service without waiting for the store. Both requests are now refused until a store opens, and the apps wait for it.",
    "where": [
     "core/src/api/tor.rs",
     "core/src/service/funds_scan.rs",
     "core/src/service/network_balance.rs"
    ],
    "severity": "privacy",
-   "state": "open",
-   "open_item": "Hold requests to the stored Tor setting before the store opens",
-   "checked": "2026-12-12"
+   "state": "fixed",
+   "open_item": null,
+   "checked": "2026-12-23"
   },
   {
    "id": "NET-A2",
@@ -1268,14 +1268,14 @@
   {
    "id": "NET-5",
    "area": "Network trust and dependencies",
-   "finding": "`core/src/api/tor.rs` states that every SOCKS connection gets its own circuit, and the stream is opened with no isolation setting, so balance reads for different wallets may share a circuit.",
+   "finding": "`core/src/api/tor.rs` states that every SOCKS connection gets its own circuit, and the stream is opened with no isolation setting, so balance reads for different wallets may share a circuit. A circuit now carries one destination host, and the comment says so.",
    "where": [
     "core/src/api/tor.rs"
    ],
    "severity": "privacy",
-   "state": "open",
-   "open_item": "Hold requests to the stored Tor setting before the store opens",
-   "checked": "2026-12-12"
+   "state": "fixed",
+   "open_item": null,
+   "checked": "2026-12-23"
   },
   {
    "id": "NET-8",
@@ -1292,15 +1292,15 @@
   {
    "id": "NET-9",
    "area": "Network trust and dependencies",
-   "finding": "A JSON-RPC response's `id` is never compared with the request's (`core/src/api/json_rpc.rs`), and an EVM batch's answers are sorted by id without checking that the ids are the ones asked (`core/src/api/evm_json_rpc.rs`), so a node can pair an answer with another call of the batch. An EVM batch's ids are now checked to be the ones asked. A single call's answer is now refused unless its `id` is the request's; Starknet's own requests are not checked.",
+   "finding": "A JSON-RPC response's `id` is never compared with the request's (`core/src/api/json_rpc.rs`), and an EVM batch's answers are sorted by id without checking that the ids are the ones asked (`core/src/api/evm_json_rpc.rs`), so a node can pair an answer with another call of the batch. An EVM batch's ids are now checked to be the ones asked. A single call's answer is now refused unless its `id` is the request's; Starknet's own requests are now checked the same way.",
    "where": [
     "core/src/api/json_rpc.rs",
     "core/src/api/evm_json_rpc.rs"
    ],
    "severity": "information",
-   "state": "fixed-in-part",
-   "open_item": "Compare a Starknet answer's `id` with its request's",
-   "checked": "2026-12-22"
+   "state": "fixed",
+   "open_item": null,
+   "checked": "2026-12-23"
   },
   {
    "id": "NET-10",
@@ -1355,19 +1355,19 @@
   {
    "id": "NET-S6",
    "area": "Network trust and dependencies",
-   "finding": "`Cargo.lock` holds versions with RustSec advisories that a later version patches: `rustls-webpki` 0.103.11, `serde_json` 1.0.149, `h2` 0.4.13, `tokio` 1.51.1, `url` 2.5.8, `libsqlite3-sys` 0.35.0, `anyhow` 1.0.102, `event-listener` 5.4.1, `memmap2` 0.9.10 and `rustix` 1.1.4, and `pin-project-lite` 0.2.17 is yanked; `rustls`, `rsa`, `paste`, `humantime` and `quinn-proto` were not confirmed in this check. Each crate is a row of the dependency advisories record of 2026-12-11.",
+   "finding": "`Cargo.lock` held versions with RustSec advisories that a later version patches: `rustls-webpki` 0.103.11, `serde_json` 1.0.149, `h2` 0.4.13, `tokio` 1.51.1, `url` 2.5.8, `libsqlite3-sys` 0.35.0, `anyhow` 1.0.102, `event-listener` 5.4.1, `memmap2` 0.9.10 and `rustix` 1.1.4, and `pin-project-lite` 0.2.17 was yanked; `rustls`, `rsa`, `paste`, `humantime` and `quinn-proto` were not confirmed in this check. All but `libsqlite3-sys` were updated on 2026-12-23. Each crate is a row of the dependency advisories record of 2026-12-11.",
    "where": [
     "Cargo.lock"
    ],
    "severity": "availability",
-   "state": "open",
-   "open_item": "Dependencies with advisories",
-   "checked": "2026-12-12"
+   "state": "fixed-in-part",
+   "open_item": "Dependencies no compatible version fixes",
+   "checked": "2026-12-23"
   },
   {
    "id": "NET-TD1",
    "area": "Network trust and dependencies",
-   "finding": "Comments state what the code does not keep: `core/src/api/http.rs` (a catalog that is HTTPS-only, a blocked client that fails closed, one choke point for every request), `core/src/api/grpc.rs` (plaintext for a loopback fixture), `core/src/api/tor.rs` (stream isolation), `core/src/api/network.rs` (every endpoint asked before any request), `core/src/service/send_stage/protocols.rs` (a network checked when the endpoint joined the catalog), `core/src/service/send_broadcast.rs` (a node that names no id), `core/src/service/funds_scan.rs` (endpoints named before the first batch) and `core/src/store/settings.rs` (9150 as Orbot's port).",
+   "finding": "Comments state what the code does not keep: `core/src/api/http.rs` (a catalog that is HTTPS-only, a blocked client that fails closed, one choke point for every request), `core/src/api/grpc.rs` (plaintext for a loopback fixture), `core/src/api/network.rs` (every endpoint asked before any request), `core/src/service/send_stage/protocols.rs` (a network checked when the endpoint joined the catalog), `core/src/service/send_broadcast.rs` (a node that names no id), `core/src/service/funds_scan.rs` (endpoints named before the first batch) and `core/src/store/settings.rs` (9150 as Orbot's port).",
    "where": [
     "core/src/api/http.rs",
     "core/src/api/grpc.rs",
@@ -1381,7 +1381,7 @@
    "severity": "debt",
    "state": "open",
    "open_item": "Comments the code does not keep",
-   "checked": "2026-12-12"
+   "checked": "2026-12-23"
   },
   {
    "id": "NET-TD2",
@@ -1414,7 +1414,7 @@
   {
    "id": "BTC-1",
    "area": "Bitcoin send path and Babylon staking",
-   "finding": "No ceiling held a fee rate on the UTXO path, whether one indexer's first answer or a typed rate, so an inflated estimate became the fee of a send, a multisig spend or a Babylon stake or withdrawal; a rate is now refused above 10,000 per virtual byte, and nothing yet weighs the fee against the amount.",
+   "finding": "No ceiling held a fee rate on the UTXO path, whether one indexer's first answer or a typed rate, so an inflated estimate became the fee of a send, a multisig spend or a Babylon stake or withdrawal; a rate is now refused above 10,000 per virtual byte, and a review warns of a fee of a tenth or more of the amount (`ReviewWarning::high_fee`).",
    "where": [
     "core/src/service/send_stage/utxo.rs",
     "core/src/service/send_stage/litecoin.rs",
@@ -1424,8 +1424,8 @@
    ],
    "severity": "funds",
    "state": "fixed-in-part",
-   "open_item": "Warn of a fee out of proportion to the amount",
-   "checked": "2026-12-12"
+   "open_item": "Warn of a high fee on a multisig spend",
+   "checked": "2026-12-23"
   },
   {
    "id": "BTC-2",
@@ -1707,7 +1707,7 @@
   {
    "id": "UTXO-2",
    "area": "UTXO networks other than Bitcoin",
-   "finding": "No ceiling held an indexer's fee rate on Litecoin, DigiByte and Fractal Bitcoin, so an inflated estimate became the fee; a rate is now refused above 10,000 per virtual byte, and nothing yet weighs the fee against the amount.",
+   "finding": "No ceiling held an indexer's fee rate on Litecoin, DigiByte and Fractal Bitcoin, so an inflated estimate became the fee; a rate is now refused above 10,000 per virtual byte, and a review warns of a fee of a tenth or more of the amount (`ReviewWarning::high_fee`).",
    "where": [
     "core/src/service/send_stage/utxo.rs",
     "core/src/service/send_stage/litecoin.rs",
@@ -1715,9 +1715,9 @@
     "core/src/api/blockbook.rs"
    ],
    "severity": "funds",
-   "state": "fixed-in-part",
-   "open_item": "Warn of a fee out of proportion to the amount",
-   "checked": "2026-12-12"
+   "state": "fixed",
+   "open_item": null,
+   "checked": "2026-12-23"
   },
   {
    "id": "UTXO-3",
@@ -1925,16 +1925,16 @@
   {
    "id": "PRIV-4",
    "area": "Monero and Zcash shielded",
-   "finding": "Every output whose key image is in a stored signed Monero send counts as spent, and nothing releases one that was refused, abandoned or dropped from the pool, so those funds cannot be sent short of removing the wallet and importing it again.",
+   "finding": "Every output whose key image is in a stored signed Monero send counts as spent, and nothing released one that was refused, abandoned or dropped from the pool, so those funds could not be sent short of removing the wallet and importing it again; discarding now releases one that was never broadcast, and one a node refused is still held.",
    "where": [
     "core/src/service/monero_wallet.rs",
     "core/src/wallet_db/sends.rs",
     "core/src/send/stages.rs"
    ],
    "severity": "availability",
-   "state": "open",
-   "open_item": "Release what a signed send that will not be sent reserves",
-   "checked": "2026-12-12"
+   "state": "fixed-in-part",
+   "open_item": "Free what a send the network refused reserves",
+   "checked": "2026-12-23"
   },
   {
    "id": "PRIV-5",
@@ -2011,8 +2011,8 @@
    ],
    "severity": "debt",
    "state": "open",
-   "open_item": "Release what a signed send that will not be sent reserves",
-   "checked": "2026-12-12"
+   "open_item": "One model of a Monero output in use",
+   "checked": "2026-12-23"
   },
   {
    "id": "PRIV-TD5, PRIV-TD6",
@@ -2189,8 +2189,8 @@
    ],
    "severity": "availability",
    "state": "open",
-   "open_item": "Release what a signed send that will not be sent reserves",
-   "checked": "2026-12-12"
+   "open_item": "Free what a send the network refused reserves",
+   "checked": "2026-12-23"
   },
   {
    "id": "EVM-TD2",
@@ -2369,15 +2369,15 @@
   {
    "id": "EVM-12",
    "area": "EVM networks, Safe multisig and ENS",
-   "finding": "That another transaction used an EVM send's nonce is taken from one endpoint where the others fail, at a block 64 below its latest where it refuses the `finalized` tag, and a send closed so is read again only by a recheck or a history refresh.",
+   "finding": "That another transaction used an EVM send's nonce was taken from one endpoint where the others failed, and is now from two servers or the only one there is, at a block 64 below its latest where it refuses the `finalized` tag, and a send closed so is read again only by a recheck or a history refresh.",
    "where": [
     "core/src/api/evm_json_rpc.rs",
     "core/src/service/send_stage/evm_replacement.rs"
    ],
    "severity": "information",
-   "state": "open",
-   "open_item": "Do not close a send's status on one endpoint's word",
-   "checked": "2026-12-22"
+   "state": "fixed-in-part",
+   "open_item": "Prove an expired send on networks with one server",
+   "checked": "2026-12-23"
   },
   {
    "id": "ACCT-1",
@@ -2474,14 +2474,14 @@
   {
    "id": "ACCT-8",
    "area": "Solana, Sui, Aptos and NEAR",
-   "finding": "An Aptos partial unlock or withdrawal is refused unless the simulated event's amount equals the reviewed one, which share rounding usually prevents, and the message names no amount that works.",
+   "finding": "An Aptos partial unlock or withdrawal is refused unless the simulated event's amount equals the reviewed one, which share rounding usually prevents, and the message names no amount that works. A part may now move an octa less than entered, and a refusal names the amount the pool would move.",
    "where": [
     "core/src/api/aptos_rest.rs"
    ],
    "severity": "availability",
-   "state": "open",
-   "open_item": "Say which Aptos amount can be unlocked",
-   "checked": "2026-12-12"
+   "state": "fixed",
+   "open_item": null,
+   "checked": "2026-12-23"
   },
   {
    "id": "ACCT-9",
@@ -2584,14 +2584,14 @@
   {
    "id": "ACCT-TD7",
    "area": "Solana, Sui, Aptos and NEAR",
-   "finding": "Aptos delegation events are matched by the suffix of their type and not by the whole 0x1::delegation_pool name.",
+   "finding": "Aptos delegation events were matched by the suffix of their type; they are now matched by the whole 0x1::delegation_pool name.",
    "where": [
     "core/src/api/aptos_rest.rs"
    ],
    "severity": "debt",
-   "state": "open",
-   "open_item": "Say which Aptos amount can be unlocked",
-   "checked": "2026-12-12"
+   "state": "fixed",
+   "open_item": null,
+   "checked": "2026-12-23"
   },
   {
    "id": "ACCT-TD8",
@@ -2636,15 +2636,15 @@
   {
    "id": "ACCT-13",
    "area": "Solana, Sui, Aptos and NEAR",
-   "finding": "The Solana positions read simulates a withdrawal from each stake account and fails whole when the payer cannot pay the fee or would be left below the rent-exempt minimum, so a wallet with little SOL cannot see its stakes; a token-account closure does not read again before signing whether each account can still be closed.",
+   "finding": "The Solana positions read simulates a withdrawal from each stake account and fails whole when the payer cannot pay the fee or would be left below the rent-exempt minimum, so a wallet with little SOL cannot see its stakes; positions are now computed from the stake account, two sysvars and today's rent, with no simulation. A token-account closure does not read again before signing whether each account can still be closed.",
    "where": [
     "core/src/service/staking_protocols.rs",
     "core/src/service/send_stage/solana.rs"
    ],
    "severity": "availability",
-   "state": "open",
-   "open_item": "Read Solana stakes for a payer short of SOL",
-   "checked": "2026-12-16"
+   "state": "fixed-in-part",
+   "open_item": "Read a Solana token account again before closing it",
+   "checked": "2026-12-23"
   },
   {
    "id": "ACCT-14",
@@ -2728,7 +2728,7 @@
   {
    "id": "MISC-5",
    "area": "Tron, XRP Ledger and Stellar",
-   "finding": "Outside EVM and Substrate a built fee is not bounded by the reviewed one, and the review stated the quote's fee; Stellar's base fee was read with no ceiling, defaulted when absent and cut to 32 bits. Stellar's fee now has a ceiling and each review states the built fee. The XRP Ledger, Stellar, Tron, Cardano, Algorand, Hedera, VeChainThor and Aptos (APT) now refuse a build priced above the review; Cosmos SDK, Filecoin, Starknet and Aptos token builds are not held to it. Cosmos SDK, Filecoin, Starknet and Aptos token builds are now held to it; Tezos, TON, Solana, rune and Monero builds are not.",
+   "finding": "Outside EVM and Substrate a built fee is not bounded by the reviewed one, and the review stated the quote's fee; Stellar's base fee was read with no ceiling, defaulted when absent and cut to 32 bits. Stellar's fee now has a ceiling and each review states the built fee. The XRP Ledger, Stellar, Tron, Cardano, Algorand, Hedera, VeChainThor and Aptos (APT) now refuse a build priced above the review; Cosmos SDK, Filecoin, Starknet and Aptos token builds are not held to it. Every network's build is now held to its quote; a one-call send with options of its own, whose quote does not price them, is not.",
    "where": [
     "core/src/service/send_stage/mod.rs",
     "core/src/api/horizon.rs",
@@ -2737,8 +2737,8 @@
    ],
    "severity": "information",
    "state": "fixed-in-part",
-   "open_item": "Hold the remaining builds to their reviews",
-   "checked": "2026-12-22"
+   "open_item": "Quote a send with its options",
+   "checked": "2026-12-23"
   },
   {
    "id": "MISC-7",
@@ -2855,14 +2855,14 @@
   {
    "id": "MISC-TD2",
    "area": "Tron, XRP Ledger and Stellar",
-   "finding": "The check that a built fee has not passed the reviewed one is written per family, for EVM and Substrate alone. Eight more stages now share one check (`require_reviewed_fee` in `core/src/service/send_stage/protocols.rs`); the earlier ones keep their own. Four more stages are now held to their reviews, Cosmos SDK through `fee_within_review` beside it.",
+   "finding": "The check that a built fee has not passed the reviewed one is written per family, for EVM and Substrate alone. Eight more stages now share one check (`require_reviewed_fee` in `core/src/service/send_stage/protocols.rs`); the earlier ones keep their own. Every stage is now held to its review, the UTXO networks and Monero through `require_quoted_spend`, and Cosmos SDK through `fee_within_review` beside it.",
    "where": [
     "core/src/service/send_stage/mod.rs"
    ],
    "severity": "debt",
-   "state": "open",
-   "open_item": "Hold the remaining builds to their reviews",
-   "checked": "2026-12-22"
+   "state": "fixed",
+   "open_item": null,
+   "checked": "2026-12-23"
   },
   {
    "id": "MISC-TD3",
@@ -3074,14 +3074,14 @@
   {
    "id": "CTIS-6",
    "area": "Cardano, TON, Internet Computer and Starknet",
-   "finding": "Koios's /address_utxos and /account_addresses are read as one page, so past 1,000 rows token balances and the spendable set are cut short without notice. `/address_utxos` and `/asset_utxos` are now read page by page and refused past 10,000 rows; `/account_addresses` answers one row per stake address and was never cut short. A page under 1,000 rows is still taken as the last. Every Koios list now ends only on an empty page; its lookups by key are not paged.",
+   "finding": "Koios's /address_utxos and /account_addresses are read as one page, so past 1,000 rows token balances and the spendable set are cut short without notice. `/address_utxos` and `/asset_utxos` are now read page by page and refused past 10,000 rows; `/account_addresses` answers one row per stake address and was never cut short. A page under 1,000 rows is still taken as the last. Every Koios list now ends only on an empty page; its lookups by key are split to fit the request limit and asked again for a key left unanswered.",
    "where": [
     "core/src/api/koios.rs"
    ],
    "severity": "information",
-   "state": "fixed-in-part",
-   "open_item": "Read every list to its end",
-   "checked": "2026-12-21"
+   "state": "fixed",
+   "open_item": null,
+   "checked": "2026-12-23"
   },
   {
    "id": "CTIS-7",
@@ -3559,16 +3559,16 @@
   {
    "id": "TVF-F2",
    "area": "Tezos, VeChainThor and Filecoin",
-   "finding": "The fee a Tezos, VeChainThor or Filecoin transaction is built with was not compared with the reviewed fee and the review kept the quote's figure, so a node could raise a VeChainThor tip to the whole VTHO balance unseen; the review now states the built fee, a built fee above the quote is still not refused, and VeChainThor's tip is under \"Bound the fees that have no ceiling\" (`prepare_vechain`, `prepare_tezos`, `prepare_filecoin` in `core/src/service/send_stage/`). VeChainThor now refuses a build above the reviewed fee, which states the signed ceiling; Tezos and Filecoin builds are not held to theirs. A Filecoin build now lowers its fee cap by up to a quarter to stay within the reviewed fee and is refused past that; a Tezos build is not held to its review.",
+   "finding": "The fee a Tezos, VeChainThor or Filecoin transaction is built with was not compared with the reviewed fee and the review kept the quote's figure, so a node could raise a VeChainThor tip to the whole VTHO balance unseen; the review now states the built fee, a built fee above the quote is still not refused, and VeChainThor's tip is under \"Bound the fees that have no ceiling\" (`prepare_vechain`, `prepare_tezos`, `prepare_filecoin` in `core/src/service/send_stage/`). VeChainThor now refuses a build above the reviewed fee, which states the signed ceiling; Tezos and Filecoin builds are not held to theirs. A Filecoin build now lowers its fee cap by up to a quarter to stay within the reviewed fee and is refused past that, and a Tezos build above its quote is refused.",
    "where": [
     "core/src/service/send_stage/vechain.rs",
     "core/src/service/send_stage/tezos.rs",
     "core/src/service/send_stage/filecoin.rs"
    ],
    "severity": "funds",
-   "state": "fixed-in-part",
-   "open_item": "Hold the remaining builds to their reviews",
-   "checked": "2026-12-22"
+   "state": "fixed",
+   "open_item": null,
+   "checked": "2026-12-23"
   },
   {
    "id": "TVF-F3",
@@ -3629,9 +3629,9 @@
     "core/src/send/filecoin.rs"
    ],
    "severity": "funds",
-   "state": "open",
-   "open_item": "Keep one raw Filecoin key off both networks",
-   "checked": "2026-12-22"
+   "state": "fixed",
+   "open_item": null,
+   "checked": "2026-12-23"
   },
   {
    "id": "TVF-F8",
@@ -3852,136 +3852,136 @@
   {
    "id": "ALH-F8",
    "area": "Algorand and Hedera",
-   "finding": "An Algorand payment is closed as failed once one node states a round at its last valid round and one indexer, 20 rounds past it, has no record of it, with no bound from the device's clock, so the two together can close a payment that can still land. The closure now waits for the device's clock to pass the earliest the window can end, 2.5 seconds a round; past it a stalled chain leaves the two servers' word deciding.",
+   "finding": "An Algorand payment is closed as failed once one node states a round at its last valid round and one indexer, 20 rounds past it, has no record of it, with no bound from the device's clock, so the two together could close a payment that can still land. The closure now waits for the device's clock to pass the earliest the window can end, 2.5 seconds a round; past it two indexers have to agree, or the only one there is, once one node's round allows it.",
    "where": [
     "core/src/service/send_stage/algorand.rs",
     "core/src/service/pending_status.rs"
    ],
    "severity": "funds",
    "state": "fixed-in-part",
-   "open_item": "Do not close a send's status on one endpoint's word",
-   "checked": "2026-12-20"
+   "open_item": "Prove an expired send on networks with one server",
+   "checked": "2026-12-23"
   },
   {
    "id": "DEP-rustls",
    "area": "Dependency advisories",
-   "finding": "`rustls` 0.23.38: RUSTSEC-2026-0285, -0346, -0348, -0349 (TLS 1.3 handshake messages accepted across encryption levels, session secrets in `Debug` output, a 1 GiB allocation before authentication, a key-exchange downgrade). Compatible fix: 0.23.46. Compiled.",
+   "finding": "`rustls` 0.23.38: RUSTSEC-2026-0285, -0346, -0348, -0349 (TLS 1.3 handshake messages accepted across encryption levels, session secrets in `Debug` output, a 1 GiB allocation before authentication, a key-exchange downgrade). Compatible fix: 0.23.46; now 0.23.49. Compiled.",
    "where": [
     "Cargo.lock"
    ],
    "severity": "information",
-   "state": "open",
-   "open_item": "Dependencies with advisories",
-   "checked": "2026-12-11"
+   "state": "fixed",
+   "open_item": null,
+   "checked": "2026-12-23"
   },
   {
    "id": "DEP-rustls-webpki",
    "area": "Dependency advisories",
-   "finding": "`rustls-webpki` 0.103.11: RUSTSEC-2026-0098, -0099, -0104, -0382 (name constraints wrongly accepted, a panic in CRL parsing, distrusted intermediates accepted). Compatible fix: 0.103.16. Compiled.",
+   "finding": "`rustls-webpki` 0.103.11: RUSTSEC-2026-0098, -0099, -0104, -0382 (name constraints wrongly accepted, a panic in CRL parsing, distrusted intermediates accepted). Compatible fix: 0.103.16; now 0.103.17. Compiled.",
    "where": [
     "Cargo.lock"
    ],
    "severity": "information",
-   "state": "open",
-   "open_item": "Dependencies with advisories",
-   "checked": "2026-12-11"
+   "state": "fixed",
+   "open_item": null,
+   "checked": "2026-12-23"
   },
   {
    "id": "DEP-webpki-roots",
    "area": "Dependency advisories",
-   "finding": "`webpki-roots` 1.0.7: RUSTSEC-2026-0381 (bundled roots allow trust in distrusted intermediates). Compatible fix: 1.0.10. Compiled.",
+   "finding": "`webpki-roots` 1.0.7: RUSTSEC-2026-0381 (bundled roots allow trust in distrusted intermediates). Compatible fix: 1.0.10; now 1.0.12. Compiled.",
    "where": [
     "Cargo.lock"
    ],
    "severity": "information",
-   "state": "open",
-   "open_item": "Dependencies with advisories",
-   "checked": "2026-12-11"
+   "state": "fixed",
+   "open_item": null,
+   "checked": "2026-12-23"
   },
   {
    "id": "DEP-serde_json",
    "area": "Dependency advisories",
-   "finding": "`serde_json` 1.0.149: RUSTSEC-2026-0649, -0650, -0659 (a `RawValue` from a map skips validation, a stack overflow parsing untrusted input, a non-UTF-8 error message). Compatible fix: 1.0.157. Compiled.",
+   "finding": "`serde_json` 1.0.149: RUSTSEC-2026-0649, -0650, -0659 (a `RawValue` from a map skips validation, a stack overflow parsing untrusted input, a non-UTF-8 error message). Compatible fix: 1.0.157; now 1.0.157. Compiled.",
    "where": [
     "Cargo.lock"
    ],
    "severity": "availability",
-   "state": "open",
-   "open_item": "Dependencies with advisories",
-   "checked": "2026-12-11"
+   "state": "fixed",
+   "open_item": null,
+   "checked": "2026-12-23"
   },
   {
    "id": "DEP-h2",
    "area": "Dependency advisories",
-   "finding": "`h2` 0.4.13: RUSTSEC-2026-0258 (unbounded empty DATA frames, denial of service). Compatible fix: 0.4.16. Compiled.",
+   "finding": "`h2` 0.4.13: RUSTSEC-2026-0258 (unbounded empty DATA frames, denial of service). Compatible fix: 0.4.16; now 0.4.21. Compiled.",
    "where": [
     "Cargo.lock"
    ],
    "severity": "availability",
-   "state": "open",
-   "open_item": "Dependencies with advisories",
-   "checked": "2026-12-11"
+   "state": "fixed",
+   "open_item": null,
+   "checked": "2026-12-23"
   },
   {
    "id": "DEP-tokio",
    "area": "Dependency advisories",
-   "finding": "`tokio` 1.51.1: RUSTSEC-2026-0386 (unsound `AsyncFd` constructors). Compatible fix: 1.51.6. Compiled.",
+   "finding": "`tokio` 1.51.1: RUSTSEC-2026-0386 (unsound `AsyncFd` constructors). Compatible fix: 1.51.6; now 1.54.2. Compiled.",
    "where": [
     "Cargo.lock"
    ],
    "severity": "availability",
-   "state": "open",
-   "open_item": "Dependencies with advisories",
-   "checked": "2026-12-11"
+   "state": "fixed",
+   "open_item": null,
+   "checked": "2026-12-23"
   },
   {
    "id": "DEP-url",
    "area": "Dependency advisories",
-   "finding": "`url` 2.5.8: RUSTSEC-2026-0592 (stack overflow in `Url::origin` on nested `blob:` URLs). Compatible fix: 2.5.9. Compiled.",
+   "finding": "`url` 2.5.8: RUSTSEC-2026-0592 (stack overflow in `Url::origin` on nested `blob:` URLs). Compatible fix: 2.5.9; now 2.5.9. Compiled.",
    "where": [
     "Cargo.lock"
    ],
    "severity": "availability",
-   "state": "open",
-   "open_item": "Dependencies with advisories",
-   "checked": "2026-12-11"
+   "state": "fixed",
+   "open_item": null,
+   "checked": "2026-12-23"
   },
   {
    "id": "DEP-libsqlite3-sys",
    "area": "Dependency advisories",
-   "finding": "`libsqlite3-sys` 0.35.0: RUSTSEC-2026-0459 (a C SQLite flaw reached by opening a database an attacker can write; bundled builds, which `core/Cargo.toml` selects). No compatible fix: 0.39.0 comes with `rusqlite` 0.41. Compiled.",
+   "finding": "`libsqlite3-sys` 0.35.0: RUSTSEC-2026-0459 (a C SQLite flaw reached by opening a database an attacker can write; bundled builds, which `core/Cargo.toml` selects). No compatible fix: 0.39.0 comes with `rusqlite` 0.41, which the locked `zcash_client_sqlite` and Arti do not take. The database and its log are files only the app, or on a computer the owner, writes. Compiled.",
    "where": [
     "Cargo.lock",
     "core/Cargo.toml"
    ],
    "severity": "availability",
    "state": "open",
-   "open_item": "Dependencies with advisories",
-   "checked": "2026-12-11"
+   "open_item": "Dependencies no compatible version fixes",
+   "checked": "2026-12-23"
   },
   {
    "id": "DEP-curve25519-dalek",
    "area": "Dependency advisories",
-   "finding": "`curve25519-dalek` 4.1.3: RUSTSEC-2026-0620 (wrong scalar multiplication in the AVX-512 backend, which 4.1.3 enables only on a nightly compiler for x86_64 processors with that extension). No compatible fix: patched in 5.1.0. Compiled.",
+   "finding": "`curve25519-dalek` 4.1.3: RUSTSEC-2026-0620 (wrong scalar multiplication in the AVX-512 backend, which 4.1.3 enables only on a nightly compiler for x86_64 processors with that extension). No compatible fix: patched in 5.1.0. Every build is made with a stable compiler, where that backend does not exist. Compiled.",
    "where": [
     "Cargo.lock"
    ],
    "severity": "funds",
-   "state": "open",
-   "open_item": "Dependencies with advisories",
-   "checked": "2026-12-11"
+   "state": "not-a-defect",
+   "open_item": null,
+   "checked": "2026-12-23"
   },
   {
    "id": "DEP-crypto-bigint",
    "area": "Dependency advisories",
-   "finding": "`crypto-bigint` 0.5.5: RUSTSEC-2026-0387 (timing variation in operations meant to be constant-time). No compatible fix: patched in 0.7.6, with 0.7.9 advised. Compiled.",
+   "finding": "`crypto-bigint` 0.5.5: RUSTSEC-2026-0387 (timing variation in operations meant to be constant-time). No compatible fix: patched in 0.7.6, with 0.7.9 advised. It is under `p256`, which core uses only to verify a Sui multisig signature, and under the Monero crates. Compiled.",
    "where": [
     "Cargo.lock"
    ],
    "severity": "funds",
    "state": "open",
-   "open_item": "Dependencies with advisories",
-   "checked": "2026-12-11"
+   "open_item": "Dependencies no compatible version fixes",
+   "checked": "2026-12-23"
   },
   {
    "id": "DEP-rsa",
@@ -3992,189 +3992,189 @@
    ],
    "severity": "privacy",
    "state": "open",
-   "open_item": "Dependencies with advisories",
-   "checked": "2026-12-11"
+   "open_item": "Dependencies no compatible version fixes",
+   "checked": "2026-12-23"
   },
   {
    "id": "DEP-rand",
    "area": "Dependency advisories",
-   "finding": "`rand` 0.8.5: RUSTSEC-2026-0097 (unsound when a custom logger draws from the thread generator, with the `log` feature). Compatible fix: 0.8.6. Compiled.",
+   "finding": "`rand` 0.8.5: RUSTSEC-2026-0097 (unsound when a custom logger draws from the thread generator, with the `log` feature). Compatible fix: 0.8.6; now 0.8.8. Compiled.",
    "where": [
     "Cargo.lock"
    ],
    "severity": "debt",
-   "state": "open",
-   "open_item": "Dependencies with advisories",
-   "checked": "2026-12-11"
+   "state": "fixed",
+   "open_item": null,
+   "checked": "2026-12-23"
   },
   {
    "id": "DEP-anyhow",
    "area": "Dependency advisories",
-   "finding": "`anyhow` 1.0.102: RUSTSEC-2026-0190 (unsound `Error::downcast_mut`). Compatible fix: 1.0.103. Compiled.",
+   "finding": "`anyhow` 1.0.102: RUSTSEC-2026-0190 (unsound `Error::downcast_mut`). Compatible fix: 1.0.103; now 1.0.105. Compiled.",
    "where": [
     "Cargo.lock"
    ],
    "severity": "debt",
-   "state": "open",
-   "open_item": "Dependencies with advisories",
-   "checked": "2026-12-11"
+   "state": "fixed",
+   "open_item": null,
+   "checked": "2026-12-23"
   },
   {
    "id": "DEP-event-listener",
    "area": "Dependency advisories",
-   "finding": "`event-listener` 5.4.1: RUSTSEC-2026-0221 (a `!Send` tag can cross threads). Compatible fix: 5.4.2. Compiled.",
+   "finding": "`event-listener` 5.4.1: RUSTSEC-2026-0221 (a `!Send` tag can cross threads). Compatible fix: 5.4.2; now 5.4.2. Compiled.",
    "where": [
     "Cargo.lock"
    ],
    "severity": "debt",
-   "state": "open",
-   "open_item": "Dependencies with advisories",
-   "checked": "2026-12-11"
+   "state": "fixed",
+   "open_item": null,
+   "checked": "2026-12-23"
   },
   {
    "id": "DEP-memmap2",
    "area": "Dependency advisories",
-   "finding": "`memmap2` 0.9.10: RUSTSEC-2026-0186 (unchecked pointer offset in the range functions). Compatible fix: 0.9.11. Compiled.",
+   "finding": "`memmap2` 0.9.10: RUSTSEC-2026-0186 (unchecked pointer offset in the range functions). Compatible fix: 0.9.11; now 0.9.12. Compiled.",
    "where": [
     "Cargo.lock"
    ],
    "severity": "debt",
-   "state": "open",
-   "open_item": "Dependencies with advisories",
-   "checked": "2026-12-11"
+   "state": "fixed",
+   "open_item": null,
+   "checked": "2026-12-23"
   },
   {
    "id": "DEP-rustix",
    "area": "Dependency advisories",
-   "finding": "`rustix` 1.1.4: RUSTSEC-2026-0486 (the extended-attribute readers mark unwritten bytes initialized). Compatible fix: 1.1.6. Compiled.",
+   "finding": "`rustix` 1.1.4: RUSTSEC-2026-0486 (the extended-attribute readers mark unwritten bytes initialized). Compatible fix: 1.1.6; now 1.1.6. Compiled.",
    "where": [
     "Cargo.lock"
    ],
    "severity": "debt",
-   "state": "open",
-   "open_item": "Dependencies with advisories",
-   "checked": "2026-12-11"
+   "state": "fixed",
+   "open_item": null,
+   "checked": "2026-12-23"
   },
   {
    "id": "DEP-quinn-proto",
    "area": "Dependency advisories",
-   "finding": "`quinn-proto` 0.11.14: RUSTSEC-2026-0185, -0338, -0339, -0340, -0342, -0523, -0524 (remote memory exhaustion and panics in QUIC). Compatible fix: 0.11.19. In the lock file only, not compiled.",
+   "finding": "`quinn-proto` 0.11.14: RUSTSEC-2026-0185, -0338, -0339, -0340, -0342, -0523, -0524 (remote memory exhaustion and panics in QUIC). Compatible fix: 0.11.19; now 0.11.19. In the lock file only, not compiled.",
    "where": [
     "Cargo.lock"
    ],
    "severity": "availability",
-   "state": "open",
-   "open_item": "Dependencies with advisories",
-   "checked": "2026-12-11"
+   "state": "fixed",
+   "open_item": null,
+   "checked": "2026-12-23"
   },
   {
    "id": "DEP-quinn-udp",
    "area": "Dependency advisories",
-   "finding": "`quinn-udp` 0.5.14: RUSTSEC-2026-0538 (the receive loop can spin after a truncated datagram). Compatible fix: 0.5.16. In the lock file only, not compiled.",
+   "finding": "`quinn-udp` 0.5.14: RUSTSEC-2026-0538 (the receive loop can spin after a truncated datagram). Compatible fix: 0.5.16; now 0.5.16. In the lock file only, not compiled.",
    "where": [
     "Cargo.lock"
    ],
    "severity": "availability",
-   "state": "open",
-   "open_item": "Dependencies with advisories",
-   "checked": "2026-12-11"
+   "state": "fixed",
+   "open_item": null,
+   "checked": "2026-12-23"
   },
   {
    "id": "DEP-chrono",
    "area": "Dependency advisories",
-   "finding": "`chrono` 0.4.44: RUSTSEC-2026-0543 (unmaintained). No patched version. In the lock file only, not compiled.",
+   "finding": "`chrono` 0.4.44: RUSTSEC-2026-0543 (unmaintained). No patched version; the notice names no flaw. In the lock file only, not compiled.",
    "where": [
     "Cargo.lock"
    ],
    "severity": "debt",
-   "state": "open",
-   "open_item": "Dependencies with advisories",
-   "checked": "2026-12-11"
+   "state": "not-a-defect",
+   "open_item": null,
+   "checked": "2026-12-23"
   },
   {
    "id": "DEP-bincode",
    "area": "Dependency advisories",
-   "finding": "`bincode` 2.0.1: RUSTSEC-2025-0141 (unmaintained). No patched version. In the lock file only, not compiled.",
+   "finding": "`bincode` 2.0.1: RUSTSEC-2025-0141 (unmaintained). No patched version; the notice names no flaw. In the lock file only, not compiled.",
    "where": [
     "Cargo.lock"
    ],
    "severity": "debt",
-   "state": "open",
-   "open_item": "Dependencies with advisories",
-   "checked": "2026-12-11"
+   "state": "not-a-defect",
+   "open_item": null,
+   "checked": "2026-12-23"
   },
   {
    "id": "DEP-paste",
    "area": "Dependency advisories",
-   "finding": "`paste` 1.0.15: RUSTSEC-2024-0436 (unmaintained). No patched version. Compiled.",
+   "finding": "`paste` 1.0.15: RUSTSEC-2024-0436 (unmaintained). No patched version; the notice names no flaw. Compiled.",
    "where": [
     "Cargo.lock"
    ],
    "severity": "debt",
-   "state": "open",
-   "open_item": "Dependencies with advisories",
-   "checked": "2026-12-11"
+   "state": "not-a-defect",
+   "open_item": null,
+   "checked": "2026-12-23"
   },
   {
    "id": "DEP-humantime",
    "area": "Dependency advisories",
-   "finding": "`humantime` 2.3.0: RUSTSEC-2026-0542 (unmaintained). No patched version. Compiled, under Arti.",
+   "finding": "`humantime` 2.3.0: RUSTSEC-2026-0542 (unmaintained). No patched version; the notice names no flaw. Compiled, under Arti.",
    "where": [
     "Cargo.lock"
    ],
    "severity": "debt",
-   "state": "open",
-   "open_item": "Dependencies with advisories",
-   "checked": "2026-12-11"
+   "state": "not-a-defect",
+   "open_item": null,
+   "checked": "2026-12-23"
   },
   {
    "id": "DEP-basic-toml",
    "area": "Dependency advisories",
-   "finding": "`basic-toml` 0.1.10: RUSTSEC-2026-0374 (unmaintained). No patched version. Not in core's resolved tree: the lock file reaches it through `askama_derive` alone, under the binding generator (`tools/uniffi-bindgen`).",
+   "finding": "`basic-toml` 0.1.10: RUSTSEC-2026-0374 (unmaintained). No patched version; the notice names no flaw. Not in core's resolved tree: the lock file reaches it through `askama_derive` alone, under the binding generator (`tools/uniffi-bindgen`).",
    "where": [
     "Cargo.lock",
     "tools/uniffi-bindgen/Cargo.toml"
    ],
    "severity": "debt",
-   "state": "open",
-   "open_item": "Dependencies with advisories",
-   "checked": "2026-12-11"
+   "state": "not-a-defect",
+   "open_item": null,
+   "checked": "2026-12-23"
   },
   {
    "id": "DEP-spin",
    "area": "Dependency advisories",
-   "finding": "`spin` 0.9.8: yanked on crates.io; no advisory applies to it. No replacement was looked up. Compiled.",
+   "finding": "`spin` 0.9.8: yanked on crates.io; no advisory applies to it. Now 0.9.9, which is not. Compiled.",
    "where": [
     "Cargo.lock"
    ],
    "severity": "debt",
-   "state": "open",
-   "open_item": "Dependencies with advisories",
-   "checked": "2026-12-11"
+   "state": "fixed",
+   "open_item": null,
+   "checked": "2026-12-23"
   },
   {
    "id": "DEP-sha2",
    "area": "Dependency advisories",
-   "finding": "`sha2` 0.11.2: yanked on crates.io; no advisory applies to it (`sha2` 0.10.9, also locked, is not yanked). No replacement was looked up. Compiled, under `bip32`.",
+   "finding": "`sha2` 0.11.2: yanked on crates.io; no advisory applies to it (`sha2` 0.10.9, also locked, is not yanked). Now 0.11.3, which is not. Compiled, under `bip32`.",
    "where": [
     "Cargo.lock"
    ],
    "severity": "debt",
-   "state": "open",
-   "open_item": "Dependencies with advisories",
-   "checked": "2026-12-11"
+   "state": "fixed",
+   "open_item": null,
+   "checked": "2026-12-23"
   },
   {
    "id": "DEP-pin-project-lite",
    "area": "Dependency advisories",
-   "finding": "`pin-project-lite` 0.2.17: yanked on crates.io, with no message; no advisory. No replacement was looked up. Compiled.",
+   "finding": "`pin-project-lite` 0.2.17: yanked on crates.io, with no message; no advisory. Now 0.2.19, which is not. Compiled.",
    "where": [
     "Cargo.lock"
    ],
    "severity": "debt",
-   "state": "open",
-   "open_item": "Dependencies with advisories",
-   "checked": "2026-12-11"
+   "state": "fixed",
+   "open_item": null,
+   "checked": "2026-12-23"
   }
  ]
 }

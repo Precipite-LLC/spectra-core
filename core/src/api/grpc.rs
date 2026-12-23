@@ -95,10 +95,8 @@ pub(crate) async fn pinned_channel(
 }
 
 async fn open(endpoint: &str, target: Target) -> Result<tonic::transport::Channel, ApiError> {
-    if crate::api::tor::kill_switch_engaged() {
-        return Err(ApiError::Transport(
-            crate::api::http::KILL_SWITCH_MESSAGE.into(),
-        ));
+    if let Some(held) = crate::api::tor::held_back() {
+        return Err(ApiError::Transport(held.into()));
     }
     if !crate::api::http::may_contact(endpoint) {
         crate::api::http::refuse_non_loopback(endpoint);
@@ -143,6 +141,9 @@ async fn connect(target: &Target) -> Result<Box<dyn Io>, ApiError> {
     if !target.tls {
         return Ok(Box::new(stream));
     }
+    // Deprecated for offering no post-quantum key exchange. It is the provider
+    // reqwest and Arti use, and the one built for both phones.
+    #[expect(deprecated)]
     let provider = Arc::new(rustls::crypto::ring::default_provider());
     let builder = rustls::ClientConfig::builder_with_provider(provider.clone())
         .with_safe_default_protocol_versions()

@@ -8,9 +8,29 @@ use std::collections::{BTreeMap, BTreeSet};
 use zeroize::Zeroizing;
 
 impl WalletService {
+    /// The outputs a build and its preview spend: those of
+    /// [`Self::collect_peercoin_inputs`] that no signed send already spends.
+    async fn free_peercoin_inputs(
+        &self,
+        chain: Chain,
+        wallet_id: &str,
+    ) -> Result<Vec<UtxoPreparedInput>, SpectraBridgeError> {
+        let mut inputs = self.collect_peercoin_inputs(chain, wallet_id).await?;
+        let held = self
+            .held_outpoints(
+                chain,
+                inputs
+                    .iter()
+                    .map(|input| (input.utxo.txid, input.utxo.vout)),
+            )
+            .await?;
+        inputs.retain(|input| !held.contains_key(&(input.utxo.txid, input.utxo.vout)));
+        Ok(inputs)
+    }
+
     /// Every confirmed, mature output of the wallet's account, read from its
-    /// transaction: what a build, its preview and the check before signing
-    /// spend. An unconfirmed output is not spent, as on every account network.
+    /// transaction: what the check before signing holds a build to. An
+    /// unconfirmed output is not spent, as on every account network.
     pub(super) async fn collect_peercoin_inputs(
         &self,
         chain: Chain,
@@ -60,9 +80,7 @@ impl WalletService {
                 .script_pubkey();
         let sender_script =
             crate::derivation::utxo_address::parse_utxo_address(chain, sender)?.script_pubkey();
-        let inputs = self
-            .collect_peercoin_inputs(chain, &request.wallet_id)
-            .await?;
+        let inputs = self.free_peercoin_inputs(chain, &request.wallet_id).await?;
         let utxos: Vec<_> = inputs.iter().map(|input| input.utxo.clone()).collect();
         let selection = crate::send::peercoin::select_peercoin_inputs(
             chain,
@@ -191,7 +209,7 @@ impl WalletService {
         };
         let recipient_script =
             crate::derivation::utxo_address::parse_utxo_address(chain, recipient)?.script_pubkey();
-        let inputs = self.collect_peercoin_inputs(chain, wallet_id).await?;
+        let inputs = self.free_peercoin_inputs(chain, wallet_id).await?;
         let total = inputs
             .iter()
             .try_fold(0u64, |total, input| total.checked_add(input.utxo.value))

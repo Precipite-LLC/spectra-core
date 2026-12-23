@@ -302,7 +302,10 @@ impl CosmosClient {
         {
             Ok(response) => response,
             Err(ApiError::Status { body, .. }) => {
-                return Err(ApiError::rejected(node_message(&body)));
+                return Err(ApiError::rejected(format!(
+                    "Cosmos node refused the simulation: {}",
+                    node_message(&body)
+                )));
             }
             Err(error) => return Err(error),
         };

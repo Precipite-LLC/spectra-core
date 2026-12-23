@@ -269,11 +269,20 @@ impl AssetHolding {
 /// An import commit carries these; a stored wallet does not. They are sealed
 /// in the `SecretStore` beside the phrase they derive with, under its
 /// password, and the wallet record keeps only [`WalletDerivationFlags`].
-#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, uniffi::Record)]
+#[derive(Clone, Default, Serialize, Deserialize, PartialEq, uniffi::Record)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct WalletDerivationOverrides {
     pub passphrase: Option<String>,
     pub hmac_key: Option<String>,
+}
+
+/// Which overrides these are, not what they say.
+impl std::fmt::Debug for WalletDerivationOverrides {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_tuple("WalletDerivationOverrides")
+            .field(&self.flags())
+            .finish()
+    }
 }
 
 /// Which derivation overrides a wallet was imported with, without what they

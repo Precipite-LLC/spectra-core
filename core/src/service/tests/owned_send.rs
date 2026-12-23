@@ -1007,3 +1007,41 @@ async fn an_account_is_offered_at_its_reserved_receive_address() {
         })
     );
 }
+
+impl WalletService {
+    /// Give the wallet `amount` of its network's coin beside what it holds,
+    /// as a refresh would have: what a quote pays the fee from. Returns the
+    /// holding's key.
+    pub(crate) async fn hold_coin(&self, wallet_id: &str, amount: &str) -> String {
+        let mut wallet = self.stored_wallet(wallet_id).await.unwrap();
+        let mut coin = wallet.chain_id.native_holding_template();
+        coin.amount = amount.into();
+        let key = coin.deployment_id();
+        wallet.holdings.retain(|held| held.deployment_id() != key);
+        wallet.holdings.push(coin);
+        self.upsert_wallet(wallet).await.unwrap();
+        key
+    }
+
+    /// The request a quote of `amount` to `to` ends in: what a build made
+    /// from it is held to.
+    pub(crate) async fn quoted_request(
+        &self,
+        wallet_id: &str,
+        holding: &str,
+        amount: &str,
+        to: &str,
+    ) -> Result<crate::send::SendExecutionRequest, SpectraBridgeError> {
+        Ok(self
+            .quote_owned_send(
+                wallet_id.into(),
+                holding.into(),
+                amount.into(),
+                to.into(),
+                None,
+                None,
+            )
+            .await?
+            .request)
+    }
+}

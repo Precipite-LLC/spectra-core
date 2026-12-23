@@ -127,3 +127,24 @@ fn a_history_row_without_a_text_id_or_with_an_unknown_status_is_refused() {
         })
         .unwrap();
 }
+
+/// A commit is on the disk when it returns: the log is synced at each one
+/// (`synchronous` FULL), past the drive's own cache where that takes a call
+/// of its own (`fullfsync`). A broadcast follows the commit that records it.
+#[test]
+fn a_commit_is_on_the_disk_when_it_returns() {
+    let scratch = path();
+    let database = WalletDatabase::new(&scratch.string());
+    database
+        .with_connection(|conn| {
+            let pragma = |name: &str| {
+                conn.pragma_query_value(None, name, |row| row.get::<_, rusqlite::types::Value>(0))
+                    .unwrap()
+            };
+            assert_eq!(pragma("journal_mode"), "wal".to_string().into());
+            assert_eq!(pragma("synchronous"), 2.into());
+            assert_eq!(pragma("fullfsync"), 1.into());
+            Ok::<_, DbError>(())
+        })
+        .unwrap();
+}

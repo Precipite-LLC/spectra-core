@@ -638,6 +638,7 @@ impl WalletService {
             crate::amount::decimal::from_units(lovelace, u32::from(chain.native_decimals()))
         };
         let utxos = self.cardano_inputs(chain, address).await?;
+        let (utxos, _) = self.unheld_cardano_inputs(chain, utxos).await?;
         let params = KoiosClient::new(
             self.endpoints_for(chain, &[EndpointCapability::Fee])
                 .await?,

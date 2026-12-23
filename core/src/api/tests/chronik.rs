@@ -275,24 +275,36 @@ async fn a_broadcast_posts_protobuf_and_reads_the_txid() {
         format!("{}ab", "00".repeat(31))
     );
 
-    let (refusing, client) = chronik().await;
-    Mock::given(method("POST"))
-        .and(path("/broadcast-tx"))
-        .respond_with(
-            ResponseTemplate::new(400).set_body_bytes(
-                ErrorMessage {
-                    msg: "400: Broadcast failed: bad-txns-inputs-missingorspent".into(),
-                }
-                .encode_to_vec(),
-            ),
-        )
-        .mount(&refusing)
-        .await;
-    match client.broadcast_raw_tx("010203").await {
-        Err(ApiError::Rejected(message)) => {
-            assert!(message.contains("missingorspent"), "{message}")
+    // As Chronik writes its error: field 2, the message's length, the
+    // message. A length past 127 takes two bytes, the first no text.
+    let short = "400: Broadcast failed: bad-txns-inputs-missingorspent".to_string();
+    let long = format!(
+        "400: Broadcast failed: {}",
+        "mempool min fee not met ".repeat(8)
+    );
+    for (message, length) in [(short, vec![53]), (long, vec![0xd7, 0x01])] {
+        assert_eq!(
+            message.len(),
+            prost::decode_length_delimiter(length.as_slice()).unwrap()
+        );
+        let (refusing, client) = chronik().await;
+        Mock::given(method("POST"))
+            .and(path("/broadcast-tx"))
+            .respond_with(
+                ResponseTemplate::new(400)
+                    .set_body_bytes([&[0x12], length.as_slice(), message.as_bytes()].concat()),
+            )
+            .mount(&refusing)
+            .await;
+        match client.broadcast_raw_tx("010203").await {
+            Err(ApiError::Rejected(refusal)) => {
+                assert_eq!(
+                    refusal,
+                    format!("Chronik refused the transaction: {message}")
+                )
+            }
+            other => panic!("{other:?}"),
         }
-        other => panic!("{other:?}"),
     }
 }
 

@@ -597,7 +597,8 @@ impl HorizonClient {
     /// ledger it has read closed at or after `closes` (Unix seconds), past
     /// the transaction's `maxTime`: stellar-core applies a transaction only
     /// in a ledger whose close time is at most its `maxTime`. The first node
-    /// that proves either outcome answers; a node that cannot is an error:
+    /// that finds it answers, and two that prove it never was; a node that
+    /// can do neither is an error:
     /// - the last ledger it has read closed before `closes`;
     /// - the account is not on the network, or its sequence has reached
     ///   `sequence` with no such transaction found: another transaction
@@ -614,7 +615,9 @@ impl HorizonClient {
         closes: u64,
     ) -> Result<StellarExpiry, ApiError> {
         use crate::api::transaction_status::TransactionStatus;
-        crate::api::http::race(&self.endpoints, |endpoint| async move {
+        // Two servers have to say that it never landed.
+        let expired = |found: &StellarExpiry| *found == StellarExpiry::Expired;
+        crate::api::http::race_agreed(&self.endpoints, expired, |endpoint| async move {
             let node = Self::new(std::sync::Arc::new(vec![endpoint]));
             let root: serde_json::Value = node.get("/").await?;
             let latest = root

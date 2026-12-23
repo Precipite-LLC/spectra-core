@@ -12,10 +12,34 @@ use super::types::*;
 use crate::diagnostics::sanitizer::sanitize_diagnostics_string;
 use crate::service::EndpointProbe;
 
-fn pretty_sanitized(value: Value) -> Option<String> {
-    let bytes = serde_json::to_vec_pretty(&value).ok()?;
-    let s = String::from_utf8(bytes).ok()?;
-    Some(sanitize_diagnostics_string(&s))
+/// The key of the one value kept as given: the address or account public key
+/// a history run looked at. On several networks an address is as many hex
+/// digits as a private key.
+const IDENTIFIER: &str = "identifier";
+
+/// `value` rendered, with every string in it sanitized on its own: a redaction
+/// that ran across quotes could consume JSON structure, and the words of two
+/// values are not one phrase. A string that is itself a JSON object — the
+/// bundle's chain documents — is sanitized the same way inside.
+fn pretty_sanitized(mut value: Value) -> Option<String> {
+    fn sanitize(value: &mut Value) {
+        match value {
+            Value::String(text) => {
+                *text = match serde_json::from_str(text) {
+                    Ok(inner @ Value::Object(_)) => pretty_sanitized(inner).unwrap_or_default(),
+                    _ => sanitize_diagnostics_string(text),
+                }
+            }
+            Value::Array(items) => items.iter_mut().for_each(sanitize),
+            Value::Object(map) => map
+                .iter_mut()
+                .filter(|(key, _)| *key != IDENTIFIER)
+                .for_each(|(_, value)| sanitize(value)),
+            _ => {}
+        }
+    }
+    sanitize(&mut value);
+    serde_json::to_string_pretty(&value).ok()
 }
 
 /// One endpoint row. `checked` false means nothing knows how to probe it,
@@ -63,7 +87,7 @@ pub(crate) fn chain_diagnostics_document(
 fn history_row_value(row: &HistoryDiagnostics) -> Value {
     let mut out = Map::new();
     out.insert("walletID".into(), json!(row.wallet_id));
-    out.insert("identifier".into(), json!(row.identifier));
+    out.insert(IDENTIFIER.into(), json!(row.identifier));
     out.insert("sourceUsed".into(), json!(row.source_used));
     out.insert("transactionCount".into(), json!(row.transaction_count));
     out.insert("error".into(), json!(row.error.clone().unwrap_or_default()));
@@ -122,19 +146,7 @@ pub struct DiagnosticsBundlePayload {
 /// Serialize a bundle payload to pretty-printed, sanitized JSON. Returns `None`
 /// only on the extremely unlikely serialization failure path.
 pub fn diagnostics_bundle_to_json(payload: DiagnosticsBundlePayload) -> Option<String> {
-    // Redact inside each string value rather than over the rendered text: a
-    // redaction that ran across quotes could consume JSON structure.
-    fn sanitize(value: &mut serde_json::Value) {
-        match value {
-            serde_json::Value::String(s) => *s = sanitize_diagnostics_string(s),
-            serde_json::Value::Array(items) => items.iter_mut().for_each(sanitize),
-            serde_json::Value::Object(map) => map.values_mut().for_each(sanitize),
-            _ => {}
-        }
-    }
-    let mut value = serde_json::to_value(&payload).ok()?;
-    sanitize(&mut value);
-    serde_json::to_string_pretty(&value).ok()
+    pretty_sanitized(serde_json::to_value(&payload).ok()?)
 }
 
 #[cfg(test)]
@@ -178,6 +190,47 @@ mod tests {
         assert!(v["endpoints"].as_array().unwrap().is_empty());
         assert_eq!(v["history"][0]["walletID"], "w1");
         assert_eq!(v["history"][0]["transactionCount"], 5);
+    }
+
+    /// Every value of a document and of the bundle that carries it is
+    /// sanitized but the address a run looked at, whatever its shape, and
+    /// both stay the JSON they were.
+    #[test]
+    fn a_document_keeps_its_address_and_loses_a_key() {
+        let hash = "4c0883a69102937d6231471b5dbb6204fe5129617082792ae468d01a3f362318";
+        let mut watched = row("w1");
+        watched.identifier = format!("0x{hash}");
+        watched.error = Some(format!("refused \"{hash}\""));
+        let document =
+            chain_diagnostics_document("sui", "sui", &recorded(vec![watched])).expect("builds");
+        let bundle = diagnostics_bundle_to_json(DiagnosticsBundlePayload {
+            generated_at: 1.0,
+            environment: DiagnosticsEnvironmentMetadata {
+                app_version: "1".into(),
+                build_number: "1".into(),
+                os_version: "1".into(),
+                locale_identifier: "en".into(),
+                time_zone_identifier: "UTC".into(),
+                selected_fiat_currency: "USD".into(),
+                wallet_count: 1,
+                transaction_count: 0,
+            },
+            chain_degraded: HashMap::new(),
+            chain_diagnostics_json: HashMap::from([("sui".into(), document.clone())]),
+        })
+        .expect("builds");
+        let bundle: Value = serde_json::from_str(&bundle).unwrap();
+        for document in [
+            document.as_str(),
+            bundle["chainDiagnosticsJson"]["sui"].as_str().unwrap(),
+        ] {
+            let read: Value = serde_json::from_str(document).unwrap();
+            assert_eq!(read["history"][0]["identifier"], format!("0x{hash}"));
+            assert_eq!(
+                read["history"][0]["error"],
+                "refused \"[REDACTED_PRIVATE_KEY]\""
+            );
+        }
     }
 
     /// Optional keys are absent rather than empty, so a reader can tell "this

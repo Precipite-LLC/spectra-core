@@ -8,7 +8,10 @@ use crate::send::payload::PreparedSubmission;
 use crate::send::stages::{
     PreparedAccountUtxoTransaction, SendArtifact, SendArtifactReview, SendStage, UtxoSendSource,
 };
-use crate::wallet_db::{WalletDatabase, send_exists, send_save};
+use crate::wallet_db::{
+    WalletDatabase, history_fetch_all, send_begin_submission, send_discard, send_exists,
+    send_held_sequences, send_reservation_holders, send_save,
+};
 
 const TXID: &str = "00ab11cd22ef33aa44bb55cc66dd77ee88ff99aabbccddeeff00112233445566";
 
@@ -232,4 +235,126 @@ fn an_account_sequence_is_keyed_on_the_normalized_sender() {
         reservation(stellar).key(Chain::Stellar),
         reservation(&stellar.to_ascii_lowercase()).key(Chain::Stellar)
     );
+}
+
+/// A signed Bitcoin send of the outpoint `TXID:3`.
+fn bitcoin(id: &str) -> StoredSend {
+    signed(
+        id,
+        Chain::Bitcoin,
+        PreparedPayload::AccountTransfer(PreparedAccountTransfer {
+            inputs: spending(TXID),
+            outputs: vec![(script(Chain::Bitcoin), 40_000)],
+            fee: 10_000,
+            protocol: AccountProtocol::Bitcoin,
+            silent_payments: Vec::new(),
+        }),
+    )
+}
+
+fn execute(db: &WalletDatabase, sql: &str) {
+    db.with_connection(|conn| {
+        conn.execute_batch(sql).unwrap();
+        Ok::<_, crate::wallet_db::error::DbError>(())
+    })
+    .unwrap();
+}
+
+/// A broadcast stores its attempts over the revision it read before it sends
+/// anything, and a discard deletes only the revision it read: whichever
+/// commits first, the other is refused, in another process too. A send that
+/// was submitted is deleted only on proof that it cannot land.
+#[test]
+fn a_discard_and_a_submission_of_one_send_exclude_each_other() {
+    let db = WalletDatabase::new(":memory:");
+    execute(
+        &db,
+        "INSERT INTO wallets(id, name, sort_index, payload, updated_at)
+         VALUES ('wallet', 'W', 0, '{}', 0)",
+    );
+    let first = bitcoin("first");
+    let reservations = first.reservations().unwrap();
+    let held = keys(&first);
+    let holders = || send_reservation_holders(&db, &held).unwrap();
+    let mut submitting = first.clone();
+    submitting.view.revision = 1;
+    submitting
+        .view
+        .attempts
+        .push(crate::send::stages::BroadcastAttempt {
+            endpoint: "https://node".into(),
+            attempted_at: 1.0,
+            outcome: crate::send::stages::SubmissionOutcome::Uncertain,
+            transaction_hash: None,
+            detail: String::new(),
+        });
+    let record = serde_json::from_value(serde_json::json!({
+        "id": "first", "walletId": "wallet", "walletName": "W", "kind": "send",
+        "chainId": "bitcoin", "symbol": "BTC", "assetDisplayName": "Bitcoin",
+        "status": "pending", "amount": "1", "address": "recipient", "createdAtUnix": 1.0,
+    }))
+    .unwrap();
+
+    send_save(&db, &first, &reservations).unwrap();
+    send_discard(&db, "first", 0, false).unwrap();
+    assert!(!send_exists(&db, "first").unwrap());
+    assert!(holders().is_empty());
+    let refused = send_begin_submission(&db, &submitting, &record).unwrap_err();
+    assert!(
+        refused.to_string().contains("changed concurrently"),
+        "{refused}"
+    );
+    assert!(history_fetch_all(&db).unwrap().is_empty());
+
+    send_save(&db, &first, &reservations).unwrap();
+    send_begin_submission(&db, &submitting, &record).unwrap();
+    for revision in [0, 1] {
+        assert!(send_discard(&db, "first", revision, false).is_err());
+    }
+    assert_eq!(holders().get(&held[0]).unwrap(), "first");
+    assert_eq!(history_fetch_all(&db).unwrap().len(), 1);
+    send_discard(&db, "first", 1, true).unwrap();
+    assert!(!send_exists(&db, "first").unwrap());
+    assert!(holders().is_empty());
+}
+
+/// A row this build cannot read can never be sent from here. It keeps what
+/// it reserves when it was submitted, or does not say, and gives it back
+/// when it says it was not.
+#[test]
+fn an_unreadable_send_keeps_what_it_reserves_only_when_it_may_be_on_the_network() {
+    let sender = "0x52908400098527886E0F7030069857D2E4169EE7";
+    let nonce = Reservation::AccountSequence {
+        sender: sender.into(),
+        sequence: 7,
+    }
+    .key(Chain::Ethereum);
+    for (attempts, holds) in [("[]", false), ("[{}]", true), ("null", true)] {
+        let db = WalletDatabase::new(":memory:");
+        let first = bitcoin("first");
+        send_save(&db, &first, &first.reservations().unwrap()).unwrap();
+        execute(
+            &db,
+            &format!(
+                "UPDATE send_artifacts SET payload = json_set(payload,
+                     '$.view.amount', '2', '$.view.attempts', json('{attempts}'));
+                 INSERT INTO send_artifacts VALUES
+                     ('unreadable', 0, '{{\"view\":{{\"attempts\":{attempts}}}}}');
+                 INSERT INTO send_reservations VALUES ('{nonce}', 'unreadable');"
+            ),
+        );
+        let held = |from| send_held_sequences(&db, Chain::Ethereum, sender, from).unwrap();
+        assert_eq!(held(8), Vec::<u64>::new(), "{attempts}");
+        assert_eq!(held(7), if holds { vec![7] } else { vec![] }, "{attempts}");
+
+        let second = bitcoin("second");
+        let saved = send_save(&db, &second, &second.reservations().unwrap());
+        assert_eq!(saved.is_err(), holds, "{attempts}: {saved:?}");
+        let holders = send_reservation_holders(&db, &keys(&second)).unwrap();
+        assert_eq!(
+            holders.get(&keys(&second)[0]).unwrap(),
+            if holds { "first" } else { "second" },
+            "{attempts}"
+        );
+    }
 }

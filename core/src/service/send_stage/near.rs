@@ -506,7 +506,7 @@ impl WalletService {
         let endpoints = self
             .endpoints_for(chain, &[EndpointCapability::Verification])
             .await?;
-        Ok(crate::api::http::race(&endpoints, |endpoint| {
+        Ok(UnlandedSend::prove(&endpoints, |endpoint| {
             let key = &key;
             async move {
                 let node = NearClient::new(Arc::new(vec![endpoint]));

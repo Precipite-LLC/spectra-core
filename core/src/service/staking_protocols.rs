@@ -224,14 +224,14 @@ async fn prepare_aptos_staking(
     // Measured with no account paying its gas, as a transfer's is, so what
     // the owner holds does not limit it, and signed for half as much again
     // within the ceiling a transfer is.
-    let used = client
+    let (used, moved) = client
         .simulate_staking(
             &delegation(MAX_GAS)?.sponsored_simulation()?,
             function,
             MAX_GAS,
-            amount,
         )
         .await?;
+    delegation_moves_the_amount(request.chain_id, request.action, amount, moved)?;
     let gas = signed_gas(used);
     require_balance(
         u128::from(client.fetch_balance(owner).await?.octas),
@@ -243,11 +243,58 @@ async fn prepare_aptos_staking(
         u128::from(price) * u128::from(gas),
     )?;
     let mut prepared = delegation(gas)?;
-    client
-        .simulate_staking(&prepared.simulation(&public)?, function, gas, amount)
+    let (_, moved) = client
+        .simulate_staking(&prepared.simulation(&public)?, function, gas)
         .await?;
+    delegation_moves_the_amount(request.chain_id, request.action, amount, moved)?;
     prepared.staking_public_key = Some(public);
     Ok(PreparedPayload::Aptos(prepared))
+}
+
+/// Refuse a delegation-pool action whose simulation moved another amount
+/// than the one reviewed, naming the one it would move.
+///
+/// A pool counts in shares, and an amount turned into shares and back is up
+/// to an octa less (`delegation_pool.move`,
+/// `coins_to_transfer_to_ensure_min_stake`), which stays staked: every part
+/// of a balance that is not all of it comes out so. Past that octa, the pool
+/// raised the amount, since a delegator keeps nothing or the minimum in each
+/// of its staked and its unlocking balance. The amount it raised it to is one
+/// it moves as entered.
+fn delegation_moves_the_amount(
+    chain: Chain,
+    action: StakingAction,
+    amount: u64,
+    moved: u64,
+) -> Result<(), SpectraBridgeError> {
+    let shares_round = action != StakingAction::Stake;
+    if moved == amount || (shares_round && moved.checked_add(1) == Some(amount)) {
+        return Ok(());
+    }
+    let apt = |octas: u64| {
+        format!(
+            "{} {}",
+            crate::amount::decimal::from_units(
+                u128::from(octas),
+                u32::from(chain.native_decimals())
+            ),
+            chain.coin_symbol()
+        )
+    };
+    let (moved, minimum) = (apt(moved), apt(chain.aptos_delegation_minimum()?));
+    match action {
+        StakingAction::Unstake => Err(SpectraBridgeError::refused(
+            "This delegation pool would unlock %@ instead: it keeps nothing or at least %@ staked, and the same unlocking. Enter %@ to unlock that.",
+            [&moved, &minimum, &moved],
+        )),
+        StakingAction::Withdraw => Err(SpectraBridgeError::refused(
+            "This delegation pool would withdraw %@ instead: it keeps nothing or at least %@ unlocking. Enter %@ to withdraw that.",
+            [&moved, &minimum, &moved],
+        )),
+        _ => Err(SpectraBridgeError::invalid(
+            "Aptos simulation: the delegation pool added another amount",
+        )),
+    }
 }
 
 async fn prepare_near_staking(
@@ -432,94 +479,12 @@ impl WalletService {
                 match chain {
                     Chain::Solana => {
                         let client = SolanaClient::new(endpoints);
-                        let epoch = client.fetch_staking_epoch().await?;
-                        let blockhash = client.fetch_recent_blockhash().await?;
-                        let mut positions = Vec::new();
-                        for account in client.fetch_stake_accounts(&owner).await? {
-                            let can_unstake = account.staker == owner
-                                && account.deactivation_epoch == Some(u64::MAX);
-                            let withdrawal = crate::send::solana::prepare_staking_data(
-                                &owner,
-                                &account.address,
-                                account.lamports,
-                                0,
-                                &blockhash,
-                                None,
-                                StakingAction::Withdraw,
-                            )?;
-                            let fully_withdrawable = account.withdrawer == owner
-                                && client.simulate_staking_message(&withdrawal.message).await?;
-                            let mut withdrawable = if fully_withdrawable {
-                                account.lamports
-                            } else {
-                                0
-                            };
-                            // Uncommitted lamports can leave an active stake account
-                            // without removing its delegated principal or rent reserve.
-                            let surplus = account.lamports.saturating_sub(
-                                account.rent_reserve.saturating_add(account.delegated),
-                            );
-                            if !fully_withdrawable && surplus > 0 && account.withdrawer == owner {
-                                let partial = crate::send::solana::prepare_staking_data(
-                                    &owner,
-                                    &account.address,
-                                    surplus,
-                                    0,
-                                    &blockhash,
-                                    None,
-                                    StakingAction::Withdraw,
-                                )?;
-                                if client.simulate_staking_message(&partial.message).await? {
-                                    withdrawable = surplus;
-                                }
-                            }
-                            let unbonding =
-                                account.deactivation_epoch.is_some_and(|v| v != u64::MAX)
-                                    && !fully_withdrawable;
-                            let mut actions = Vec::new();
-                            if can_unstake {
-                                actions.push(StakingAction::Unstake);
-                            }
-                            if withdrawable > 0 {
-                                actions.push(StakingAction::Withdraw);
-                            }
-                            positions.push(StakingPosition {
-                                id: account.address,
-                                owner: owner.clone(),
-                                validator_identifier: account.vote.unwrap_or_default(),
-                                vote_delegate_identifier: None,
-                                status: if fully_withdrawable {
-                                    StakingPositionStatus::Withdrawable
-                                } else if unbonding {
-                                    StakingPositionStatus::Unbonding
-                                } else if account.activation_epoch.is_some_and(|v| v >= epoch) {
-                                    StakingPositionStatus::Activating
-                                } else {
-                                    StakingPositionStatus::Active
-                                },
-                                staked_amount_smallest_unit: if unbonding || fully_withdrawable {
-                                    "0".into()
-                                } else {
-                                    account.delegated.to_string()
-                                },
-                                unbonding_amount_smallest_unit: if unbonding {
-                                    account.delegated.to_string()
-                                } else {
-                                    "0".into()
-                                },
-                                withdrawable_amount_smallest_unit: withdrawable.to_string(),
-                                claimable_rewards_smallest_unit: None,
-                                pending_rewards_smallest_unit: None,
-                                rewards_unlock_time_unix: None,
-                                unlock_epoch: (account.lockup_epoch > 0)
-                                    .then_some(account.lockup_epoch),
-                                unlock_time_unix: u64::try_from(account.lockup_time)
-                                    .ok()
-                                    .filter(|v| *v > 0),
-                                available_actions: actions,
-                            });
-                        }
-                        Ok(positions)
+                        let clock = client.fetch_stake_clock().await?;
+                        let accounts = client.fetch_stake_accounts(&owner).await?;
+                        Ok(accounts
+                            .into_iter()
+                            .map(|account| solana_position(account, &owner, &clock))
+                            .collect())
                     }
                     Chain::Sui => Ok(SuiClient::new(endpoints)
                         .fetch_stakes(&owner)
@@ -878,7 +843,7 @@ impl WalletService {
                             "Aptos staking data differs from reviewed intent",
                         ));
                     }
-                    client
+                    let (_, moved) = client
                         .simulate_staking(
                             &prepared.simulation(
                                 prepared.staking_public_key.as_ref().ok_or_else(|| {
@@ -887,9 +852,9 @@ impl WalletService {
                             )?,
                             crate::send::aptos::delegation_function(request.action)?,
                             gas,
-                            amount,
                         )
                         .await?;
+                    delegation_moves_the_amount(chain, request.action, amount, moved)?;
                     require_balance(
                         u128::from(client.fetch_balance(owner).await?.octas),
                         if request.action == StakingAction::Stake {
@@ -958,6 +923,66 @@ impl WalletService {
     }
 }
 
+/// A stake account as the stake program would treat it now, from its own
+/// state and the cluster's: no simulation, whose fee payer's balance would
+/// decide whether the position can be read at all. Every lamport the owner
+/// can withdraw, now or later, is in one of the three amounts, but for the
+/// rent, which leaves with the last of the rest.
+fn solana_position(
+    account: crate::api::solana_json_rpc::SolanaStakeAccount,
+    owner: &str,
+    clock: &crate::api::solana_json_rpc::StakeClock,
+) -> StakingPosition {
+    let delegated = account.deactivation_epoch == Some(u64::MAX);
+    let staked = account.staked(clock);
+    let releasable = if account.withdrawer == owner {
+        account.releasable(clock)
+    } else {
+        0
+    };
+    // A lockup keeps back what the stake program would otherwise release.
+    let (withdrawable, locked) = if account.locked(clock) {
+        (0, releasable)
+    } else {
+        (releasable, 0)
+    };
+    let mut actions = Vec::new();
+    if delegated && account.staker == owner {
+        actions.push(StakingAction::Unstake);
+    }
+    if withdrawable > 0 {
+        actions.push(StakingAction::Withdraw);
+    }
+    StakingPosition {
+        id: account.address,
+        owner: owner.into(),
+        validator_identifier: account.vote.unwrap_or_default(),
+        vote_delegate_identifier: None,
+        status: if withdrawable > 0 && staked == 0 {
+            StakingPositionStatus::Withdrawable
+        } else if staked == 0 && locked == 0 {
+            StakingPositionStatus::Inactive
+        } else if !delegated {
+            StakingPositionStatus::Unbonding
+        } else if account.activation_epoch.is_some_and(|v| v >= clock.epoch) {
+            StakingPositionStatus::Activating
+        } else {
+            StakingPositionStatus::Active
+        },
+        staked_amount_smallest_unit: if delegated { staked } else { 0 }.to_string(),
+        unbonding_amount_smallest_unit: if delegated { 0 } else { staked }
+            .saturating_add(locked)
+            .to_string(),
+        withdrawable_amount_smallest_unit: withdrawable.to_string(),
+        claimable_rewards_smallest_unit: None,
+        pending_rewards_smallest_unit: None,
+        rewards_unlock_time_unix: None,
+        unlock_epoch: (account.lockup_epoch > 0).then_some(account.lockup_epoch),
+        unlock_time_unix: u64::try_from(account.lockup_time).ok().filter(|v| *v > 0),
+        available_actions: actions,
+    }
+}
+
 async fn validate_sol_position(
     client: &SolanaClient,
     owner: &str,
@@ -976,9 +1001,11 @@ async fn validate_sol_position(
             ));
         }
     } else if account.withdrawer != owner
-        || amount > account.lamports
         || (amount != account.lamports
-            && amount > account.lamports.saturating_sub(account.rent_reserve))
+            && amount
+                > account
+                    .lamports
+                    .saturating_sub(client.fetch_stake_rent().await?))
     {
         return Err(SpectraBridgeError::invalid(
             "Solana withdrawal authority or amount is invalid",

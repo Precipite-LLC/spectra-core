@@ -93,33 +93,66 @@ impl ToncenterV3Client {
     /// balance, keyed by its master's raw address (`0:HEX`), with the master's
     /// decimals when the indexer has its metadata.
     ///
-    /// The list is paged. A holder with more pages than this reads is refused
-    /// rather than truncated, since a caller reads a jetton missing from the
-    /// list as a zero balance.
+    /// A caller reads a jetton missing from the list as a zero balance, so a
+    /// list that cannot be read whole is refused rather than truncated. It is
+    /// read from one indexer to the first page shorter than asked for, which
+    /// is the last: TON Center's indexer refuses a limit above its own
+    /// (`limitQuery` in `ton-index-go`) and never answers fewer rows than it
+    /// has. It lists an owner's wallets in the order it first saw them, a new
+    /// one last, and each page after the first starts at the last wallet
+    /// read: one gone from before it, or put there, would leave another
+    /// unread or read twice.
     pub async fn fetch_jetton_balances(
         &self,
         address: &str,
     ) -> Result<Vec<crate::api::HeldToken>, ApiError> {
         const PAGE_SIZE: usize = 1000;
-        const MAX_PAGES: usize = 10;
-        let mut held = Vec::new();
-        for page in 0..MAX_PAGES {
-            let offset = page * PAGE_SIZE;
-            let response: serde_json::Value = self
-                .get(&format!(
-                    "/jetton/wallets?owner_address={address}&limit={PAGE_SIZE}&offset={offset}"
-                ))
-                .await?;
-            let (rows, count) = parse_jetton_wallets(&response)?;
-            held.extend(rows);
-            if count < PAGE_SIZE {
-                return Ok(held);
-            }
+        const MAX_WALLETS: usize = 10_000;
+        if self.endpoints.is_empty() {
+            return Err(ApiError::NoEndpoint);
         }
-        Err(ApiError::Rejected(format!(
-            "holds more than {} jetton wallets; the list cannot be read whole",
-            PAGE_SIZE * MAX_PAGES
-        )))
+        race(&self.endpoints, |base| async move {
+            let base = base.trim_end_matches('/');
+            let mut held = Vec::new();
+            let mut listed = std::collections::HashSet::new();
+            let mut last: Option<String> = None;
+            while listed.len() <= MAX_WALLETS {
+                let response: serde_json::Value = self
+                    .client
+                    .get_json(
+                        &format!(
+                            "{base}/jetton/wallets?owner_address={address}&limit={PAGE_SIZE}&offset={}",
+                            listed.len().saturating_sub(1)
+                        ),
+                        RetryProfile::ChainRead,
+                    )
+                    .await?;
+                let mut rows = parse_jetton_wallets(&response)?.into_iter();
+                let whole = rows.len() < PAGE_SIZE;
+                if last.is_some() && rows.next().map(|(wallet, _)| wallet) != last {
+                    return Err(ApiError::decode(
+                        "Jetton wallets: the list changed while it was read",
+                    ));
+                }
+                for (wallet, holding) in rows {
+                    last = Some(wallet.clone());
+                    if !listed.insert(wallet) {
+                        return Err(ApiError::decode(
+                            "Jetton wallets: the indexer listed one wallet twice",
+                        ));
+                    }
+                    held.extend(holding);
+                }
+                if whole {
+                    return Ok(held);
+                }
+            }
+            Err(ApiError::Rejected(format!(
+                "The TON indexer listed {} jetton wallets without reaching the end; the list cannot be read whole",
+                listed.len()
+            )))
+        })
+        .await
     }
 
     /// Indexed TEP-74 transfers between owners. The cursor advances over the
@@ -728,17 +761,14 @@ fn jetton_precision(response: &serde_json::Value, master: &str) -> Option<Result
     )
 }
 
-/// The holdings in one `/jetton/wallets` page, and how many wallets the page
-/// listed. `jetton` is the master's raw address; its decimals ride in the
-/// response's `metadata` when the indexer has read the master.
+/// One `/jetton/wallets` page: each jetton wallet's address and, unless it is
+/// empty, what it holds. `jetton` is the master's raw address; its decimals
+/// ride in the response's `metadata` when the indexer has read the master. A
+/// row that does not say what it holds fails the page.
 fn parse_jetton_wallets(
     response: &serde_json::Value,
-) -> Result<(Vec<crate::api::HeldToken>, usize), ApiError> {
+) -> Result<Vec<(String, Option<crate::api::HeldToken>)>, ApiError> {
     use crate::api::error::OrDecode;
-    let wallets = response
-        .get("jetton_wallets")
-        .and_then(serde_json::Value::as_array)
-        .or_decode("jetton wallets: missing list")?;
     let decimals = |master: &str| {
         response
             .pointer(&format!("/metadata/{master}/token_info"))?
@@ -753,20 +783,30 @@ fn parse_jetton_wallets(
             })
             .and_then(|d| crate::api::checked_token_decimals(u128::from(d)).ok())
     };
-    let held = wallets
+    response["jetton_wallets"]
+        .as_array()
+        .or_decode("jetton wallets: missing list")?
         .iter()
-        .filter_map(|wallet| {
-            let master = wallet.get("jetton")?.as_str()?;
-            let balance_raw: u128 = wallet.get("balance")?.as_str()?.parse().ok()?;
-            (balance_raw > 0).then(|| crate::api::HeldToken {
+        .map(|wallet| {
+            let address = wallet["address"]
+                .as_str()
+                .or_decode("jetton wallets: a wallet without an address")?;
+            let master = wallet["jetton"]
+                .as_str()
+                .or_decode("jetton wallets: a wallet without its jetton")?;
+            let balance_raw: u128 = wallet["balance"]
+                .as_str()
+                .and_then(|balance| balance.parse().ok())
+                .or_decode("jetton wallets: a wallet without a balance")?;
+            let held = (balance_raw > 0).then(|| crate::api::HeldToken {
                 standard: None,
                 contract: master.to_string(),
                 balance_raw,
                 decimals: decimals(master),
-            })
+            });
+            Ok((address.to_string(), held))
         })
-        .collect();
-    Ok((held, wallets.len()))
+        .collect()
 }
 
 #[cfg(test)]
@@ -780,7 +820,7 @@ mod jetton_wallets {
     fn a_page_names_each_master_and_its_decimals() {
         let usdt = "0:B113A994B5024A16719F69139328EB759596C38A25F59028B146FECDC3621DFE";
         let other = "0:52E0FE119C45BE79C25E2E7EDA3F7C6E90167036D5B390A2290C986C774A2EE1";
-        let (held, count) = parse_jetton_wallets(&json!({
+        let page = parse_jetton_wallets(&json!({
             "jetton_wallets": [
                 {"address": "0:2626", "balance": "879187990649145", "jetton": usdt},
                 {"address": "0:07FE", "balance": "500000000000", "jetton": other},
@@ -791,11 +831,100 @@ mod jetton_wallets {
             }
         }))
         .expect("a page");
-        assert_eq!(count, 3, "the page size counts every wallet listed");
+        assert_eq!(page.len(), 3, "every wallet listed moves the offset");
+        let held: Vec<_> = page.into_iter().filter_map(|(_, held)| held).collect();
         assert_eq!(held.len(), 2, "an empty jetton wallet is not a holding");
         assert_eq!(held[0].contract, usdt);
         assert_eq!(held[0].decimals, Some(6));
         assert_eq!(held[1].decimals, None, "no metadata, no decimals");
+    }
+
+    /// The owner's jetton wallet number `index`, holding as many units.
+    fn wallet(index: u128) -> serde_json::Value {
+        json!({"address": format!("0:{index}"), "balance": index.to_string(), "jetton": "0:BB"})
+    }
+
+    /// Balances from an indexer that lists `wallets` as TON Center does, and
+    /// whose list undergoes `change` once it has answered a page; and how
+    /// many pages it was asked for.
+    async fn listed(
+        wallets: Vec<serde_json::Value>,
+        change: fn(&mut Vec<serde_json::Value>),
+    ) -> Result<(Vec<u128>, usize), crate::api::error::ApiError> {
+        let server = wiremock::MockServer::start().await;
+        let wallets = std::sync::Mutex::new((wallets, Some(change)));
+        wiremock::Mock::given(wiremock::matchers::any())
+            .respond_with(move |request: &wiremock::Request| {
+                let mut live = wallets.lock().unwrap();
+                let asked = |key: &str| -> usize {
+                    let mut pairs = request.url.query_pairs();
+                    let (_, value) = pairs.find(|(name, _)| name == key).unwrap();
+                    value.parse().unwrap()
+                };
+                let (limit, offset) = (asked("limit"), asked("offset"));
+                if limit > 1000 {
+                    return wiremock::ResponseTemplate::new(422);
+                }
+                let page: Vec<_> = live.0.iter().skip(offset).take(limit).cloned().collect();
+                if let Some(change) = live.1.take() {
+                    change(&mut live.0);
+                }
+                wiremock::ResponseTemplate::new(200)
+                    .set_body_json(json!({"jetton_wallets": page, "metadata": {}}))
+            })
+            .mount(&server)
+            .await;
+        let held = super::ToncenterV3Client::new(std::sync::Arc::new(vec![server.uri()]))
+            .fetch_jetton_balances("0:AA")
+            .await?;
+        let pages = server.received_requests().await.unwrap().len();
+        let held = held.into_iter().map(|token| token.balance_raw).collect();
+        Ok((held, pages))
+    }
+
+    /// A list is read page after page to its first short one, which is the
+    /// only one of an owner with fewer wallets than a page holds. A list that
+    /// changes behind the read or repeats a wallet is an error, never a
+    /// shorter list; a wallet added at the end is read with the rest.
+    #[tokio::test]
+    async fn the_jetton_list_is_read_to_its_end_or_refused() {
+        let wallets = |count: u128| -> Vec<_> { (1..=count).map(wallet).collect() };
+        for (count, pages) in [(0, 1), (5, 1), (1000, 2), (2500, 3)] {
+            let read = listed(wallets(count), |_| {}).await.unwrap();
+            assert_eq!(read, ((1..=count).collect(), pages));
+        }
+        let (added, _) = listed(wallets(2500), |live| {
+            live.push(wallet(2501));
+        })
+        .await
+        .unwrap();
+        assert_eq!(added, (1..=2501).collect::<Vec<_>>());
+        let changes: [fn(&mut Vec<serde_json::Value>); 2] = [
+            |live| drop(live.remove(0)),
+            |live| live.insert(0, live[2000].clone()),
+        ];
+        for change in changes {
+            let changed = listed(wallets(2500), change).await.unwrap_err();
+            assert!(changed.to_string().contains("changed"), "{changed}");
+        }
+        let mut repeated = wallets(2500);
+        repeated.push(wallet(1));
+        let repeated = listed(repeated, |_| {}).await.unwrap_err();
+        assert!(repeated.to_string().contains("twice"), "{repeated}");
+        let endless = listed(wallets(12_000), |_| {}).await.unwrap_err();
+        assert!(endless.to_string().contains("whole"), "{endless}");
+    }
+
+    /// A wallet that does not say what it holds fails the list: left out, it
+    /// would read as a balance of zero.
+    #[tokio::test]
+    async fn a_jetton_wallet_that_does_not_parse_fails_the_list() {
+        for field in ["address", "balance", "jetton"] {
+            let mut broken: Vec<_> = (1..=5).map(wallet).collect();
+            broken[1][field] = serde_json::Value::Null;
+            let error = listed(broken, |_| {}).await.unwrap_err();
+            assert!(error.to_string().contains("without"), "{field}: {error}");
+        }
     }
 }
 

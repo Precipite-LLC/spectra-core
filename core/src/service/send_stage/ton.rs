@@ -1,10 +1,11 @@
 //! TON: building, revalidating, signing and expiring its staged
 //! transactions.
-use super::protocols::{StagedAmount, protocol_u64};
+use super::protocols::{StagedAmount, protocol_u64, require_reviewed_fee};
 use super::*;
 use crate::api::error::ApiError;
 use crate::send::payload::SignedPayload;
 use crate::send::payment_memo::PaymentMemo;
+use crate::send::preview_types::SendPreview;
 use base64::{Engine, engine::general_purpose::STANDARD};
 
 /// How many seconds past a message's `valid_until` both this device's clock
@@ -12,6 +13,41 @@ use base64::{Engine, engine::general_purpose::STANDARD};
 /// taken as never applied: time for the indexer, asked next, to list one
 /// that ran in the last blocks that could take it.
 const UNLANDED_MARGIN_SECS: u64 = 60;
+
+/// The nanotons a jetton transfer attaches for the jetton wallets it runs
+/// through. What they do not use comes back, so this is the most they cost.
+const JETTON_ATTACHED_NANOTONS: u64 = 100_000_000;
+
+/// The masterchain's message prices, config param 24, in nanotons: for a
+/// message, and for each cell and bit of it past its root cell. A message to
+/// a masterchain account is forwarded at them, whichever chain it is sent
+/// from (`prepare_action_phase` in `ton-blockchain/ton`).
+const MASTERCHAIN_LUMP_PRICE: u128 = 10_000_000;
+const MASTERCHAIN_CELL_PRICE: u128 = 1_000_000;
+const MASTERCHAIN_BIT_PRICE: u128 = 10_000;
+
+/// The most the network takes for a message from the wallet to `paid`, the
+/// recipient or the sender's jetton wallet, beside the value it carries: the
+/// registry's fee, which covers a message within the basechain and the
+/// wallet's own deployment with its first, and for a masterchain account the
+/// forwarding of that message at the masterchain's prices.
+fn network_fee(
+    chain: Chain,
+    paid: &str,
+    comment: Option<&str>,
+) -> Result<u128, SpectraBridgeError> {
+    let base = chain
+        .static_fee_units()
+        .ok_or_else(|| SpectraBridgeError::failure("TON fee unavailable"))?;
+    if crate::derivation::ton::parse_ton_address(paid)?.workchain == 0 {
+        return Ok(base);
+    }
+    // A comment may be in a cell of its own: its op and its text.
+    let comment = comment.map_or(0, |text| {
+        MASTERCHAIN_CELL_PRICE + (32 + 8 * text.len() as u128) * MASTERCHAIN_BIT_PRICE
+    });
+    Ok(base + MASTERCHAIN_LUMP_PRICE + comment)
+}
 
 /// The seqno a wallet account in `state` takes next: 0 before it is
 /// deployed, and after that the one its data holds, in the layout of the two
@@ -105,15 +141,63 @@ impl WalletService {
         } else {
             *amount
         };
-        let fee = chain
-            .static_fee_units()
-            .ok_or_else(|| SpectraBridgeError::failure("TON fee unavailable"))?;
+        let fee = network_fee(
+            chain,
+            jetton
+                .as_ref()
+                .map_or(&stored.view.recipient, |plan| &plan.source_wallet),
+            PaymentMemo::ton_comment(stored.request.memo.as_ref())?,
+        )?;
         if u128::from(client.fetch_balance(&stored.view.sender).await?.nanotons) < value + fee {
             return Err(SpectraBridgeError::failure(
                 "Insufficient TON for the reviewed transfer and network fee",
             ));
         }
         Ok(())
+    }
+
+    /// A TON or jetton send's quote: what the network takes for the message
+    /// ([`network_fee`]) and, for a jetton, what it attaches for the jetton
+    /// wallets. `destination` is the resolved recipient, or empty when none
+    /// is entered yet, priced as one in the basechain. A jetton's is priced
+    /// as a message to a jetton wallet there, where the reference contracts
+    /// put them.
+    pub(in crate::service) async fn preview_ton_send(
+        &self,
+        chain: Chain,
+        address: &str,
+        destination: &str,
+        jetton: bool,
+        memo: Option<&PaymentMemo>,
+    ) -> Result<SendPreview, SpectraBridgeError> {
+        let mut preview = self
+            .fetch_shared_send_preview(chain, address.to_string())
+            .await?;
+        // A memo the build refuses is priced as none.
+        let comment = PaymentMemo::ton_comment(memo).unwrap_or_default();
+        let paid = if jetton || destination.is_empty() {
+            address
+        } else {
+            destination
+        };
+        let fee = network_fee(chain, paid, comment)?;
+        let units =
+            |value: u128| crate::amount::decimal::from_units(value, chain.native_decimals().into());
+        if jetton {
+            preview.estimated_network_fee = units(fee + u128::from(JETTON_ATTACHED_NANOTONS));
+            preview.fee_basis = Some(crate::error::LocalizableMessage::sentence(
+                "Network estimate and 0.1 TON attached to the jetton wallet",
+            ));
+        } else {
+            let balance = crate::amount::decimal::to_units(
+                &preview.spendable_balance,
+                chain.native_decimals().into(),
+            )
+            .ok_or_else(|| SpectraBridgeError::failure("Invalid fee estimate"))?;
+            preview.estimated_network_fee = units(fee);
+            preview.max_sendable = units(balance.saturating_sub(fee));
+        }
+        Ok(preview)
     }
 
     pub(super) async fn prepare_ton(
@@ -138,7 +222,7 @@ impl WalletService {
                     Some(crate::send::ton::PreparedJettonTransfer {
                         master: master.clone(),
                         source_wallet,
-                        attached_nanotons: 100_000_000,
+                        attached_nanotons: JETTON_ATTACHED_NANOTONS,
                     })
                 } else {
                     None
@@ -147,22 +231,25 @@ impl WalletService {
                     Some(jetton) => jetton.attached_nanotons,
                     None => protocol_u64(amount)?,
                 };
-                let network_fee = chain
-                    .static_fee_units()
-                    .ok_or_else(|| SpectraBridgeError::failure("TON fee unavailable"))?;
-                let required = u128::from(value) + network_fee;
+                let fee = network_fee(
+                    chain,
+                    jetton
+                        .as_ref()
+                        .map_or(&request.to_address, |plan| &plan.source_wallet),
+                    PaymentMemo::ton_comment(request.memo.as_ref())?,
+                )?;
+                let required = u128::from(value) + fee;
                 if u128::from(client.fetch_balance(sender).await?.nanotons) < required {
                     return Err(SpectraBridgeError::failure(
                         "Insufficient TON for transfer and network fee",
                     ));
                 }
-                request.fee_amount = Some(crate::amount::decimal::from_units(
-                    network_fee
-                        + jetton
-                            .as_ref()
-                            .map_or(0, |j| u128::from(j.attached_nanotons)),
-                    9,
-                ));
+                let cost = fee
+                    + jetton
+                        .as_ref()
+                        .map_or(0, |plan| u128::from(plan.attached_nanotons));
+                require_reviewed_fee(chain, request, cost)?;
+                request.fee_amount = Some(crate::amount::decimal::from_units(cost, 9));
                 let seqno = client.fetch_seqno(sender).await?;
                 PreparedPayload::Ton {
                     seqno,
@@ -281,7 +368,8 @@ impl WalletService {
         let nodes = self
             .endpoints_for(chain, &[EndpointCapability::Verification])
             .await?;
-        crate::api::http::race(&nodes, |endpoint| async move {
+        let proved = |_: &()| true;
+        crate::api::http::race_agreed(&nodes, proved, |endpoint| async move {
             let (state, time) = ToncenterV2Client::new(Arc::new(vec![endpoint]))
                 .fetch_dated_account_state(&stored.view.sender)
                 .await?;

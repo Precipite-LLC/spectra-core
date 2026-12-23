@@ -499,15 +499,15 @@ impl AptosClient {
     /// No usable signature is sent. The node executes this exact
     /// transaction, a `delegation_pool::{function}` call carrying `max_gas`,
     /// at its current ledger state with the gas terms it carries, and reports
-    /// the gas it used and the events it emitted. An answer that used more
-    /// than `max_gas` is not this transaction's.
+    /// the gas it used and the events it emitted: the first of the answer is
+    /// that gas, the second the octas the pool's own event says it moved. An
+    /// answer that used more than `max_gas` is not this transaction's.
     pub(crate) async fn simulate_staking(
         &self,
         simulation: &[u8],
         function: &str,
         max_gas: u64,
-        amount: u64,
-    ) -> Result<u64, ApiError> {
+    ) -> Result<(u64, u64), ApiError> {
         let result = self
             .post_signed_bcs("/transactions/simulate", simulation)
             .await?;
@@ -532,36 +532,32 @@ impl AptosClient {
             ));
         }
         let (event, field) = match function {
-            "add_stake" => ("AddStake", "amount_added"),
-            "unlock" => ("UnlockStake", "amount_unlocked"),
-            "withdraw" => ("WithdrawStake", "amount_withdrawn"),
+            "add_stake" => ("0x1::delegation_pool::AddStake", "amount_added"),
+            "unlock" => ("0x1::delegation_pool::UnlockStake", "amount_unlocked"),
+            "withdraw" => ("0x1::delegation_pool::WithdrawStake", "amount_withdrawn"),
             other => {
                 return Err(ApiError::invalid(format!(
                     "not a delegation entry function: {other}"
                 )));
             }
         };
-        let matches = tx["events"]
+        // An unlock also withdraws what an earlier one released, and says so
+        // in an event of its own, which is not this one.
+        let mut moves = tx["events"]
             .as_array()
             .or_decode("Aptos staking simulation: missing events")?
             .iter()
-            .filter(|e| {
-                e["type"]
-                    .as_str()
-                    .is_some_and(|s| s.ends_with(&format!("::delegation_pool::{event}")))
-            })
-            .collect::<Vec<_>>();
-        if matches.len() != 1
-            || matches[0]["data"][field]
-                .as_str()
-                .and_then(|s| s.parse::<u64>().ok())
-                != Some(amount)
-        {
-            return Err(ApiError::invalid(
-                "Aptos delegation would adjust the reviewed amount; select an exact supported amount",
-            ));
-        }
-        Ok(gas)
+            .filter(|moved| moved["type"].as_str() == Some(event));
+        let (Some(moved), None) = (moves.next(), moves.next()) else {
+            return Err(ApiError::decode(format!(
+                "Aptos staking simulation: not one {event} event"
+            )));
+        };
+        let moved = moved["data"][field]
+            .as_str()
+            .and_then(|octas| octas.parse().ok())
+            .or_decode("Aptos staking simulation: invalid event amount")?;
+        Ok((gas, moved))
     }
 
     pub(crate) async fn fetch_delegation(

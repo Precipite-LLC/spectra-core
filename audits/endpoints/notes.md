@@ -2,6 +2,36 @@
 
 What each endpoint check found, newest first. The per-endpoint table is in [README.md](README.md).
 
+## Request and page limits of Koios and TON Center, 2026-12-23
+
+Read-only, no key. TON Center's page limit was asked for on 2026-12-22.
+
+| Endpoint | Asked | Answer |
+|---|---|---|
+| Koios (`api.koios.rest`) | bodies of 2,104 to 4,864 bytes | answered; Koios documents a limit of 1 kB |
+| Koios (`api.koios.rest`) | bodies of 5,140 bytes and more | HTTP 413, naming 5,120 bytes as the limit |
+| TON Center v3, jetton wallets | `limit=1000` | answered, in the order asked for |
+| TON Center v3, jetton wallets | `limit=1001` | refused |
+| TON Center v2 and v3 | three wallets refreshed at once, twice | one of the three failed with HTTP 429 each time |
+
+## What each server answers for an expired send's proof, 2026-12-23
+
+Checked: 2026-12-23, read-only and without credentials: every built-in
+endpoint of the Substrate, NEAR, Tron, Solana, Cardano, Stellar, VeChainThor
+and Cosmos SDK networks that have more than one, asked what the proof that a
+send never landed reads, since two servers now have to give it.
+
+- **All answer it but three.** `dymension-api.polkachu.com` answered 502
+  (Dymension's two others answer). `ksm-rpc.stakeworld.io` holds no state
+  5,000 blocks back, where Kusama's two others do. `rpc.mainnet.near.org` and
+  `rpc.testnet.near.org` answered 429 after about nine requests in a row, so
+  a NEAR proof can take a later poll.
+- **How far back.** Both NEAR networks' endpoints hold a block 100,000 back
+  and none 200,000 back; the network's validity period is 86,400. The
+  finalized slot was 88,552 slots above the ledger's start at one Solana
+  endpoint and 427,388 at the other. Both Tron endpoints serve a receipt
+  30,000 solidified blocks back.
+
 ## Redirected explorers, receipts at depth and unconfirmed heights, 2026-12-22
 
 Checked: 2026-12-22, read-only and without credentials.

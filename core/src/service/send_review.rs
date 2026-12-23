@@ -26,6 +26,9 @@ pub struct OwnedSendReview {
     pub preview: Option<crate::send::preview_types::SendPreview>,
     pub warnings: Vec<crate::send::flow::HighRiskSendWarning>,
     pub recipient_warnings: Vec<crate::send::flow::EvmRecipientPreflightWarning>,
+    /// The quoted fee is out of proportion to what is sent: the warning a
+    /// build of this send carries too, by the same rule.
+    pub fee_warning: Option<crate::send::stages::ReviewWarning>,
     pub requires_self_send_confirmation: bool,
     pub requires_wallet_password: bool,
 }
@@ -141,6 +144,14 @@ impl WalletService {
                 .ok_or_else(|| SpectraBridgeError::failure("Wallet has no sending address"))?
                 .to_owned();
             let requires_wallet_password = wallet.signing.requires_password();
+            let fee_warning = quote.preview.as_ref().and_then(|preview| {
+                let fee = &preview.estimated_network_fee;
+                crate::send::stages::ReviewWarning::high_fee(
+                    &quote.request,
+                    fee,
+                    &super::send_preflight::review_values(&state, &quote.request, fee),
+                )
+            });
             let id = hex::encode(rand::random::<[u8; 32]>());
             let mut reviews = this.send_reviews.lock().await;
             reviews.retain(|_, r| r.created.elapsed().as_secs() < 120);
@@ -162,6 +173,7 @@ impl WalletService {
                 preview: quote.preview,
                 warnings,
                 recipient_warnings,
+                fee_warning,
                 requires_self_send_confirmation,
                 requires_wallet_password,
             })
@@ -518,6 +530,108 @@ mod tests {
                 .count();
             assert_eq!(broadcasts, 1);
             assert_eq!(service.transactions().await.unwrap().len(), 1);
+        }
+    }
+
+    /// The quote's review and the built transaction's say the same of one
+    /// fee, by the coin's price as much as by its share of the amount, and
+    /// so does the review of a build made without a quote.
+    #[tokio::test]
+    async fn both_reviews_warn_of_the_same_high_fee() {
+        use crate::send::stages::{FeeBound, ReviewWarning};
+        use crate::store::state::WalletState;
+        use serde_json::{Value, json};
+        use wiremock::{Mock, MockServer, Request, ResponseTemplate, matchers::any};
+        let server = MockServer::start().await;
+        Mock::given(any())
+            .respond_with(|r: &Request| {
+                let body: Value = r.body_json().unwrap();
+                let result = match body["method"].as_str().unwrap() {
+                    "eth_chainId" => json!("0x1"),
+                    "eth_getTransactionCount" => json!("0x7"),
+                    "eth_getBalance" => json!("0x8ac7230489e80000"),
+                    "eth_estimateGas" => json!("0x5208"),
+                    "eth_getCode" => json!("0x"),
+                    "eth_feeHistory" => {
+                        json!({"baseFeePerGas":["0x3b9aca00"], "reward":[["0x77359400"]]})
+                    }
+                    other => panic!("Unexpected RPC {other}"),
+                };
+                ResponseTemplate::new(200)
+                    .set_body_json(json!({"jsonrpc":"2.0", "id":body["id"], "result":result}))
+            })
+            .mount(&server)
+            .await;
+        let service = WalletService::serving(vec![ChainEndpoints {
+            capabilities: EndpointCapability::ALL.to_vec(),
+            chain_id: crate::registry::Chain::Ethereum,
+            endpoints: vec![server.uri()],
+        }])
+        .unwrap();
+        let database = crate::test_support::temp_path("high-fee.sqlite");
+        service.opened(database.string()).await.unwrap();
+        let mut wallet = WalletState::single_address(
+            "w",
+            "W",
+            crate::registry::Chain::Ethereum,
+            "0x9858EfFD232B4033E47d90003D41EC34EcaEda94",
+            None,
+            true,
+        );
+        let mut holding = crate::registry::Chain::Ethereum.native_holding_template();
+        holding.amount = "10".into();
+        wallet.holdings.push(holding);
+        service.upsert_wallet(wallet).await.unwrap();
+        let of_fee = |warnings: &[ReviewWarning]| {
+            warnings
+                .iter()
+                .find(|warning| matches!(warning, ReviewWarning::HighFee { .. }))
+                .cloned()
+        };
+        // The fee is well under a thousandth of an ether: a large share of
+        // the first amount and nothing of the second, and worth more than a
+        // dollar at the second price alone.
+        for (amount, price, is_high) in [
+            ("0.0002", None, true),
+            ("0.0002", Some(100_000.0), true),
+            ("0.0002", Some(100.0), false),
+            ("1", None, false),
+        ] {
+            {
+                let mut state = service.wallet_state.write().await;
+                state.quotes.prices.clear();
+                if let Some(price) = price {
+                    state.quotes.prices.insert("ethereum:native".into(), price);
+                }
+            }
+            let input = SendReviewInput {
+                amount: amount.into(),
+                ..input()
+            };
+            let quote = service.review_owned_send(input.clone()).await.unwrap();
+            let built = service.build_owned_send(input).await.unwrap();
+            assert_eq!(quote.fee_warning.is_some(), is_high, "{amount} {price:?}");
+            assert_eq!(quote.fee_warning, of_fee(&built.review.warnings));
+            let fee = quote.preview.unwrap().estimated_network_fee;
+            assert_eq!(built.review.network_fee.as_ref().unwrap().amount, fee);
+            if let Some(ReviewWarning::HighFee {
+                fee: warned,
+                fee_value,
+                ..
+            }) = &quote.fee_warning
+            {
+                assert_eq!(*warned, fee);
+                assert_eq!(*fee_value, built.review.network_fee.unwrap().value);
+                assert_eq!(fee_value.is_some(), price.is_some());
+            }
+            let mut request = quote.request;
+            request.fee_amount = None;
+            request.evm_overrides = None;
+            let unquoted = service.build_send(request).await.unwrap().review;
+            let stated = unquoted.network_fee.unwrap();
+            assert_eq!((stated.amount, stated.bound), (fee, FeeBound::AtMost));
+            assert_eq!(unquoted.total, built.review.total);
+            assert_eq!(quote.fee_warning, of_fee(&unquoted.warnings));
         }
     }
 }

@@ -157,6 +157,32 @@ pub fn broadcast(ctx: &Ctx, out: Out, args: BroadcastArgs) -> CliResult<()> {
     out.report(&ArtifactReport { artifact })
 }
 
+/// A staged transaction deleted here.
+#[derive(Serialize)]
+struct DiscardReport {
+    discarded: String,
+}
+
+impl Report for DiscardReport {
+    fn render(&self) {
+        println!();
+        out::wide_field(9, "discarded", &self.discarded);
+    }
+}
+
+pub fn discard(ctx: &Ctx, out: Out, transaction_id: String, yes: bool) -> CliResult<()> {
+    if !yes {
+        return Err(CliError::unconfirmed(
+            "deletes the transaction and frees what it reserves; a copy of the signed transaction held elsewhere stays valid and can still be sent",
+        ));
+    }
+    ctx.rt
+        .block_on(ctx.service()?.discard_send(transaction_id.clone()))?;
+    out.report(&DiscardReport {
+        discarded: transaction_id,
+    })
+}
+
 pub fn rebroadcast(ctx: &Ctx, out: Out, transaction_id: String, yes: bool) -> CliResult<()> {
     if !yes {
         return Err(CliError::unconfirmed("broadcasts the transaction again"));

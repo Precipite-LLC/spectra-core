@@ -303,28 +303,29 @@ async fn editing_a_custom_endpoint_keeps_it_and_using_only_custom_ones() {
     );
     assert_eq!(state.settings.custom_endpoints_only, vec![chain]);
 
-    let refused = service
-        .apply_state_command(replace(
+    let before = service.app_state().await;
+    for (from, to, reason) in [
+        (
             "https://three.example/api",
             "https://one.example/api",
-        ))
-        .await
-        .unwrap();
-    assert!(
-        refused
-            .events
-            .contains(&crate::store::state::StateEvent::AppSettingRejected)
-    );
-    let unknown = service
-        .apply_state_command(replace(
+            "This URL is already saved for this API type",
+        ),
+        (
             "https://nowhere.example/api",
             "https://four.example/api",
-        ))
-        .await
-        .unwrap();
-    assert!(
-        unknown
-            .events
-            .contains(&crate::store::state::StateEvent::AppSettingRejected)
-    );
+            "The endpoint being edited is no longer saved",
+        ),
+        (
+            "https://three.example/api",
+            "four.example",
+            "Enter a valid HTTP or HTTPS URL",
+        ),
+    ] {
+        let error = service
+            .apply_state_command(replace(from, to))
+            .await
+            .unwrap_err();
+        assert_eq!(error.to_string(), reason);
+        assert_eq!(service.app_state().await, before);
+    }
 }

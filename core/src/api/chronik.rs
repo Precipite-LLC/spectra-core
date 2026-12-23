@@ -143,13 +143,6 @@ struct BroadcastTxResponse {
     txid: Vec<u8>,
 }
 
-/// What Chronik answers a request it refuses with.
-#[derive(Clone, PartialEq, Message)]
-struct ErrorMessage {
-    #[prost(string, tag = "2")]
-    msg: String,
-}
-
 /// A 32-byte hash in wire order, written as explorers write it.
 fn display_hash(bytes: &[u8]) -> Result<String, ApiError> {
     let mut hash: [u8; 32] = bytes
@@ -178,17 +171,25 @@ fn listed(utxo: ScriptUtxo) -> Result<Utxo, ApiError> {
     })
 }
 
-/// A refusal's message, where the body is Chronik's error message.
-fn refusal(error: ApiError) -> ApiError {
+/// The text of Chronik's `Error` (its `msg` is field 2, the one it sets),
+/// from a body read as text: the field's key, its length, then the message.
+/// A length past 127 takes bytes that are no text, each read as U+FFFD but
+/// the last.
+fn error_message(body: &str) -> Option<&str> {
+    let field = body.strip_prefix('\u{12}')?;
+    let mut length = field.trim_start_matches('\u{fffd}').chars();
+    length.next()?;
+    Some(length.as_str()).filter(|message| !message.is_empty())
+}
+
+/// Chronik's refusal of `what`, in its own words where the body carries
+/// them.
+fn refusal(what: &str, error: ApiError) -> ApiError {
     match error {
         ApiError::Status { status, body } => {
-            let message = ErrorMessage::decode(body.as_bytes())
-                .ok()
-                .map(|error| error.msg)
-                .filter(|msg| !msg.is_empty())
-                .unwrap_or(body);
+            let message = error_message(&body).unwrap_or(&body).to_string();
             if status == 400 {
-                ApiError::Rejected(message)
+                ApiError::Rejected(format!("Chronik refused {what}: {message}"))
             } else {
                 ApiError::Status {
                     status,
@@ -223,7 +224,7 @@ impl ChronikClient {
                 let bytes = client
                     .get_bytes(&url, MAX_ANSWER_BYTES)
                     .await
-                    .map_err(refusal)?;
+                    .map_err(|error| refusal("the request", error))?;
                 T::decode(bytes.as_slice())
                     .map_err(|e| ApiError::Decode(format!("Chronik answer: {e}")))
             }
@@ -467,7 +468,7 @@ impl ChronikClient {
                         RetryProfile::ChainWrite,
                     )
                     .await
-                    .map_err(refusal)?;
+                    .map_err(|error| refusal("the transaction", error))?;
                 let answer = BroadcastTxResponse::decode(answer.as_slice())
                     .map_err(|e| ApiError::Decode(format!("Chronik broadcast answer: {e}")))?;
                 display_hash(&answer.txid)

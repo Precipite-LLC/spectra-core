@@ -1,27 +1,25 @@
 //! A TCP connection, dialled under the same rules as every HTTP request.
 //!
-//! The Tor kill switch refuses before anything is dialled; a SOCKS5 proxy in
-//! force (Tor's, or one the user set) carries the connection with the host
-//! named, so it resolves at the far end; the loopback-only guard the
-//! acceptance suite sets refuses and journals any other host. gRPC
-//! (`api::grpc`) and Litecoin's peer-to-peer protocol (`api::litecoin_p2p`)
-//! speak over it.
+//! While `api::tor` holds requests back nothing is dialled and no name is
+//! resolved; a SOCKS5 proxy in force (Tor's, or one the user set) carries the
+//! connection with the host named, so it resolves at the far end; the
+//! loopback-only guard the acceptance suite sets refuses and journals any
+//! other host. gRPC (`api::grpc`) and Litecoin's peer-to-peer protocol
+//! (`api::litecoin_p2p`) speak over it.
 
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 use crate::api::error::ApiError;
 
-/// A connection to `host:port` for `endpoint`: refused under the kill
-/// switch, and outside loopback while the loopback-only guard is set.
+/// A connection to `host:port` for `endpoint`: refused while `api::tor` holds
+/// requests back, and outside loopback while the loopback-only guard is set.
 pub(crate) async fn connect(
     endpoint: &str,
     host: &str,
     port: u16,
 ) -> Result<tokio::net::TcpStream, ApiError> {
-    if crate::api::tor::kill_switch_engaged() {
-        return Err(ApiError::Transport(
-            crate::api::http::KILL_SWITCH_MESSAGE.into(),
-        ));
+    if let Some(held) = crate::api::tor::held_back() {
+        return Err(ApiError::Transport(held.into()));
     }
     if !crate::api::http::may_contact(endpoint) {
         crate::api::http::refuse_non_loopback(endpoint);
@@ -36,17 +34,15 @@ pub(crate) async fn connect(
 /// in force resolves at the far end. Refused as `connect` refuses, before
 /// anything is resolved.
 pub(crate) async fn peers(endpoint: &str, host: &str, port: u16) -> Result<Vec<String>, ApiError> {
-    if crate::api::tor::kill_switch_engaged() {
-        return Err(ApiError::Transport(
-            crate::api::http::KILL_SWITCH_MESSAGE.into(),
-        ));
+    if let Some(held) = crate::api::tor::held_back() {
+        return Err(ApiError::Transport(held.into()));
     }
     if !crate::api::http::may_contact(endpoint) {
         crate::api::http::refuse_non_loopback(endpoint);
         return Err(ApiError::Transport("non-loopback endpoint refused".into()));
     }
-    let direct = crate::api::tor::with_routing_guard(|blocked| {
-        !blocked && crate::api::http::current_proxy().is_none()
+    let direct = crate::api::tor::with_routing_guard(|held| {
+        held.is_none() && crate::api::http::current_proxy().is_none()
     });
     if !direct || host.parse::<std::net::IpAddr>().is_ok() {
         return Ok(vec![host.to_string()]);
@@ -68,14 +64,10 @@ pub(crate) async fn peers(endpoint: &str, host: &str, port: u16) -> Result<Vec<S
 pub(crate) async fn dial(host: &str, port: u16) -> Result<tokio::net::TcpStream, ApiError> {
     // The routing decision and the proxy it names are read together, so a
     // concurrent Tor stop cannot leave a direct dial behind a blocked one.
-    let route = crate::api::tor::with_routing_guard(|blocked| {
-        (!blocked).then(crate::api::http::current_proxy)
-    });
-    let Some(proxy) = route else {
-        return Err(ApiError::Transport(
-            crate::api::http::KILL_SWITCH_MESSAGE.into(),
-        ));
-    };
+    let proxy = crate::api::tor::with_routing_guard(|held| match held {
+        Some(held) => Err(ApiError::Transport(held.into())),
+        None => Ok(crate::api::http::current_proxy()),
+    })?;
     dial_within(
         crate::api::http::CONNECT_TIMEOUT,
         proxy.as_deref(),

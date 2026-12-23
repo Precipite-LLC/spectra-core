@@ -18,6 +18,10 @@ under the system temp directory, removed with everything in it (a database's
 a failing test included. A helper that opens a database returns the
 `TempPath` with it. `core/tests/` uses `tempfile` directly.
 
+`core/tests/transport_before_open.rs` checks that nothing leaves the device
+until a store says whether to use Tor. The policy is unknown only once in a
+process, and core's unit tests start with Tor stated off.
+
 ## CLI acceptance
 
 These tests exercise the `spectra` command-line program using temporary databases.
@@ -50,7 +54,7 @@ to load under `python -O` or `PYTHONOPTIMIZE`.
 |---|---|
 | `send.py` | A password-protected owned send: `send owned-broadcast` is refused without `--yes`; with it and the password from the environment it broadcasts exactly once. |
 | `endpoints.py` | The listing's built-in/custom source filter, the health verdict the CLI aggregates (networks without APIs, unreachable endpoints, an API that cannot name its network); a network with no endpoint told apart from one whose only endpoint fails, by the probe and by a balance read (refused as served by no endpoint, exit 3, against the provider's HTTP 500, a failure with exit 1), staking and a Monero scan with no endpoint refused the same way, and its balance read from that endpoint once it answers, against a loopback Blockbook node; a probe that fails a node on another network; a custom endpoint on another network answering no read, alone or beside the network's own; `--endpoint` reading through the named node alone, and a broadcast to a node on another network refused with nothing submitted. |
-| `send_stages.py` | An EVM send built, signed and broadcast in separate processes: nothing submitted before `broadcast-signed --yes`, an identical retry, and two processes racing to sign at one nonce, one refused as reserved. |
+| `send_stages.py` | An EVM send built, signed and broadcast in separate processes: nothing submitted before `broadcast-signed --yes`, an identical retry, and two processes racing to sign at one nonce, one refused as reserved until the winner is discarded; a submitted send is not discarded. |
 | `send_polkadot.py` | A Polkadot Asset Hub send across processes: a fee changed at broadcast submits nothing, one broadcast, an unchanged rebroadcast, polled finality, recovery after a lost status write, and a failed outcome with its cursor kept; then a USDT `Assets.transfer` built, signed and broadcast in separate processes. |
 | `send_cardano.py` | A Cardano phrase wallet's balance summed over its account's used addresses, an address naming its stake key under another payment key left out, and a send drawing on two of them with a memo built, signed for each and broadcast once, exactly as signed, carrying the memo as its CIP-20 message. |
 | `cip113.py` | A CIP-113 token at a phrase wallet's smart wallet listed and refreshed under its standard, in history, its issuer's terms read from the registry, a send of it refused, and the phrase restored into a fresh data directory finding it again; a policy the registry does not list is neither listed nor given terms. |

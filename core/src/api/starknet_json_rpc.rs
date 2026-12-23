@@ -287,7 +287,7 @@ impl StarknetClient {
                     }
                     Err(error) => return Err(error),
                 };
-                decode(method, response)
+                decode(method, &body["id"], response)
             }
         })
         .await
@@ -560,9 +560,22 @@ impl StarknetClient {
     }
 }
 
-/// A node's answer as its result or its error object.
-fn decode(method: &str, response: Value) -> Result<Result<Value, RpcError>, ApiError> {
-    if let Some(error) = response.get("error").filter(|error| !error.is_null()) {
+/// A node's answer as its result or its error object, held to the id it was
+/// `asked` under as `json_rpc` holds every other network's: an error object
+/// may carry null instead, where the node could not read the request's.
+fn decode(
+    method: &str,
+    asked: &Value,
+    response: Value,
+) -> Result<Result<Value, RpcError>, ApiError> {
+    let answered = response.get("id").unwrap_or(&Value::Null);
+    let error = response.get("error").filter(|error| !error.is_null());
+    if answered != asked && !(error.is_some() && answered.is_null()) {
+        return Err(ApiError::decode(format!(
+            "Starknet {method}: the answer is to another request"
+        )));
+    }
+    if let Some(error) = error {
         return Ok(Err(RpcError {
             code: error["code"].as_i64().unwrap_or_default(),
             message: match &error["data"] {

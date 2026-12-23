@@ -250,6 +250,28 @@ async fn a_vet_transfer_is_priced_in_vtho_signed_and_accepted() {
     sign_and_broadcast(&wallet, &ledger, &built).await;
 }
 
+/// VTHO has 18 places, so a fee past about 18.4 of it does not fit a `u64`,
+/// which no VeChainThor rule holds it to: a transfer reviewed at one is
+/// built, and one that costs more than its review is refused there too.
+#[tokio::test]
+async fn a_fee_past_a_u64_of_vtho_is_held_to_its_review() {
+    let ledger = Arc::new(Mutex::new(Ledger {
+        // 21,000 gas at twice this and the tip: 21 VTHO.
+        base_fee: Some(499_750_000_000_000),
+        vtho: 100 * VTHO,
+        ..Default::default()
+    }));
+    let (wallet, _server) = imported(&ledger).await;
+    let mut request = wallet.request(RECIPIENT, "1");
+    request.fee_amount = Some("20.9".into());
+    let refused = refusal(wallet.build(request.clone()).await);
+    assert!(refused.contains("Network fee changed"), "{refused}");
+    assert!(wallet.built_nothing().await);
+    request.fee_amount = Some("21".into());
+    let built = wallet.build(request).await.unwrap();
+    assert_eq!(built.review.network_fee.unwrap().amount, "21");
+}
+
 #[tokio::test]
 async fn vtho_and_another_vip180_token_are_sent_with_a_transfer_clause() {
     let ledger = Arc::new(Mutex::new(Ledger::default()));

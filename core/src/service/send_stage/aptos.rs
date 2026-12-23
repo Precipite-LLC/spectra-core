@@ -304,7 +304,7 @@ impl WalletService {
         let endpoints = self
             .endpoints_for(chain, &[EndpointCapability::Verification])
             .await?;
-        Ok(crate::api::http::race(&endpoints, |endpoint| {
+        Ok(UnlandedSend::prove(&endpoints, |endpoint| {
             let sender = &sender;
             async move {
                 let node = AptosClient::new(Arc::new(vec![endpoint]));

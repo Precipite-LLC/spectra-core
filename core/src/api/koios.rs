@@ -23,6 +23,8 @@ pub struct CardanoUtxo {
     pub tx_index: u32,
     pub lovelace: u64,
     pub assets: Vec<CardanoAsset>,
+    /// Whether it carries a script for other transactions to refer to.
+    pub reference_script: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -139,12 +141,15 @@ pub(crate) struct KoiosUtxo {
     pub(crate) value: String,
     pub(crate) asset_list: Vec<CardanoAsset>,
     #[serde(default)]
+    pub(crate) reference_script: Option<serde_json::Value>,
+    #[serde(default)]
     pub(crate) is_spent: bool,
 }
 
 #[derive(Debug, Deserialize)]
 pub(crate) struct KoiosTxRef {
     pub(crate) tx_hash: String,
+    pub(crate) block_height: u64,
 }
 
 #[derive(Debug, Deserialize)]
@@ -520,63 +525,103 @@ impl KoiosClient {
         .await
     }
 
-    /// Every row the POST list `path` answers `body` with, read from one
-    /// node a page at a time in the order `order` names, to the first empty
-    /// page (see [`PAGE`]). Each page after the first asks for the rows
-    /// after the last one read, by the filter `after` writes for its `key`,
-    /// so a row added or spent between pages moves no other out of reach.
-    /// A list of more than [`LIST_ROWS`] rows, or one not ended in
+    /// `read` from the first node to answer it whole, given the most bytes a
+    /// request body to it may take: what the public instances take, and once
+    /// a node refuses that as too large (413), what Koios's documentation
+    /// allows.
+    async fn within_body_limit<T, F, Fut>(&self, read: F) -> Result<T, ApiError>
+    where
+        F: Fn(Self, usize) -> Fut,
+        Fut: std::future::Future<Output = Result<T, ApiError>>,
+    {
+        let read = &read;
+        self.on_one_node(|node| async move {
+            let again = Self {
+                endpoints: node.endpoints.clone(),
+                client: node.client.clone(),
+            };
+            match read(node, BODY_BYTES).await {
+                Err(ApiError::Status { status: 413, .. }) => {
+                    read(again, DOCUMENTED_BODY_BYTES).await
+                }
+                read => read,
+            }
+        })
+        .await
+    }
+
+    /// Every row the POST list `question` answers about `keys` with, read
+    /// from one node in the order `order` names. Each batch of keys (see
+    /// [`Question::batches`]) is a list of its own, read a page at a time to
+    /// the first empty page (see [`PAGE`]). Each page after the first asks
+    /// for the rows after the last one read, by the filter `after` writes for
+    /// its `key`, so a row added or spent between pages moves no other out of
+    /// reach. A read of more than [`LIST_ROWS`] rows, or a batch not ended in
     /// [`LIST_REQUESTS`] requests, is refused rather than answered short.
-    async fn post_all<K: Ord>(
+    async fn post_all<Q: Serialize + Ord + Clone, K: Ord>(
         &self,
-        path: &str,
+        question: &Question,
+        keys: &[Q],
         order: &str,
-        body: &serde_json::Value,
         key: fn(&serde_json::Value) -> Result<K, ApiError>,
         after: fn(&K) -> String,
         what: &str,
     ) -> Result<Vec<serde_json::Value>, ApiError> {
-        self.on_one_node(|node| async move {
-            let mut rows = Vec::new();
-            let mut last: Option<K> = None;
-            for _ in 0..LIST_REQUESTS {
-                let from = last.as_ref().map(after).unwrap_or_default();
-                let answer: Vec<serde_json::Value> = node
-                    .post(&format!("{path}?order={order}&limit={PAGE}{from}"), body)
-                    .await?;
-                if answer.is_empty() {
-                    return Ok(rows);
-                }
-                // The next page starts after this one's last row, which
-                // holds only while the rows come in the order asked.
-                for row in &answer {
-                    let row_key = key(row)?;
-                    if last.as_ref().is_some_and(|last| row_key <= *last) {
-                        return Err(ApiError::decode(format!("Koios: {what} out of order")));
+        let path = question.path;
+        self.within_body_limit(|node, bytes| async move {
+            let node = &node;
+            let list = |batch: Vec<Q>| async move {
+                let body = question.body(&batch)?;
+                let mut rows = Vec::new();
+                let mut last: Option<K> = None;
+                for _ in 0..LIST_REQUESTS {
+                    let from = last.as_ref().map(after).unwrap_or_default();
+                    let answer: Vec<serde_json::Value> = node
+                        .post(&format!("{path}?order={order}&limit={PAGE}{from}"), &body)
+                        .await?;
+                    if answer.is_empty() {
+                        return Ok(rows);
                     }
-                    last = Some(row_key);
+                    // The next page starts after this one's last row, which
+                    // holds only while the rows come in the order asked.
+                    for row in &answer {
+                        let row_key = key(row)?;
+                        if last.as_ref().is_some_and(|last| row_key <= *last) {
+                            return Err(ApiError::decode(format!("Koios: {what} out of order")));
+                        }
+                        last = Some(row_key);
+                    }
+                    rows.extend(answer);
+                    if rows.len() > LIST_ROWS {
+                        break;
+                    }
                 }
-                rows.extend(answer);
+                Err(longer_than_read(what))
+            };
+            let mut rows = Vec::new();
+            for batches in question.batches(keys, bytes)?.chunks(BATCHES_AT_ONCE) {
+                let lists = futures::future::try_join_all(batches.iter().cloned().map(list));
+                rows.extend(lists.await?.into_iter().flatten());
                 if rows.len() > LIST_ROWS {
-                    break;
+                    return Err(longer_than_read(what));
                 }
             }
-            Err(longer_than_read(what))
+            Ok(rows)
         })
         .await
     }
 
     /// Every output a Koios UTXO list (`/address_utxos`, `/asset_utxos`)
-    /// answers `body` with, ordered by `tx_hash` and `tx_index`.
-    async fn post_outputs(
+    /// answers about `keys`, a batch's ordered by `tx_hash` and `tx_index`.
+    async fn post_outputs<Q: Serialize + Ord + Clone>(
         &self,
-        path: &str,
-        body: &serde_json::Value,
+        question: &Question,
+        keys: &[Q],
     ) -> Result<Vec<serde_json::Value>, ApiError> {
         self.post_all(
-            path,
+            question,
+            keys,
             "tx_hash.asc,tx_index.asc",
-            body,
             output_key,
             |(hash, index)| {
                 format!("&or=(tx_hash.gt.{hash},and(tx_hash.eq.{hash},tx_index.gt.{index}))")
@@ -584,6 +629,96 @@ impl KoiosClient {
             "outputs",
         )
         .await
+    }
+
+    /// The one row `question` has for each of `keys`, from one node, by the
+    /// key `key` reads from it. A node caps the rows of an answer and says
+    /// nothing of those it left out, so the keys an answer lacks are asked
+    /// for again, until the node answers none of them: a key absent from
+    /// what this returns is one the node does not know.
+    async fn post_each<Q: Serialize + Ord + Clone>(
+        &self,
+        question: &Question,
+        keys: &[Q],
+        key: fn(&serde_json::Value) -> Result<Q, ApiError>,
+        what: &str,
+    ) -> Result<std::collections::BTreeMap<Q, serde_json::Value>, ApiError> {
+        self.within_body_limit(|node, bytes| async move {
+            let node = &node;
+            let rows = |batch: Vec<Q>| async move {
+                let mut found = std::collections::BTreeMap::new();
+                let mut open = batch.clone();
+                while !open.is_empty() {
+                    let answer: Vec<serde_json::Value> =
+                        node.post(question.path, &question.body(&open)?).await?;
+                    let known = found.len();
+                    for row in answer {
+                        let row_key = key(&row)?;
+                        if !batch.contains(&row_key) {
+                            return Err(ApiError::decode(format!("Koios: {what} not asked for")));
+                        }
+                        found.entry(row_key).or_insert(row);
+                    }
+                    if found.len() == known {
+                        break;
+                    }
+                    open.retain(|asked| !found.contains_key(asked));
+                }
+                Ok(found)
+            };
+            let mut found = std::collections::BTreeMap::new();
+            for batches in question.batches(keys, bytes)?.chunks(BATCHES_AT_ONCE) {
+                let answers = futures::future::try_join_all(batches.iter().cloned().map(rows));
+                found.extend(answers.await?.into_iter().flatten());
+            }
+            Ok(found)
+        })
+        .await
+    }
+}
+
+/// A POST that asks Koios about keys: its `body` names them in `field`,
+/// beside what it says of them all.
+struct Question {
+    path: &'static str,
+    field: &'static str,
+    rest: serde_json::Value,
+}
+
+impl Question {
+    fn body<Q: Serialize>(&self, keys: &[Q]) -> Result<serde_json::Value, ApiError> {
+        let mut body = self.rest.clone();
+        body[self.field] = serde_json::to_value(keys)?;
+        Ok(body)
+    }
+
+    /// `keys`, each once, split so that a body naming a batch takes at most
+    /// `bytes`, in the order given.
+    fn batches<Q: Serialize + Ord + Clone>(
+        &self,
+        keys: &[Q],
+        bytes: usize,
+    ) -> Result<Vec<Vec<Q>>, ApiError> {
+        let empty = self.body::<Q>(&[])?.to_string().len();
+        let mut seen = std::collections::BTreeSet::new();
+        let mut batches: Vec<Vec<Q>> = Vec::new();
+        let mut room = 0;
+        for key in keys {
+            if !seen.insert(key) {
+                continue;
+            }
+            // The key and the comma before the next.
+            let taken = serde_json::to_string(key)?.len() + 1;
+            match batches.last_mut() {
+                Some(batch) if taken <= room => batch.push(key.clone()),
+                _ => {
+                    batches.push(vec![key.clone()]);
+                    room = bytes.saturating_sub(empty);
+                }
+            }
+            room = room.saturating_sub(taken);
+        }
+        Ok(batches)
     }
 }
 
@@ -621,6 +756,39 @@ fn address_key(row: &serde_json::Value) -> Result<String, ApiError> {
         .or_decode("Koios: invalid address")
 }
 
+/// A `utxo_info` row's output, as the request names it.
+fn reference_key(row: &serde_json::Value) -> Result<String, ApiError> {
+    output_key(row).map(|(hash, index)| format!("{hash}#{index}"))
+}
+
+/// A `tx_info` row's transaction.
+fn transaction_key(row: &serde_json::Value) -> Result<String, ApiError> {
+    row["tx_hash"]
+        .as_str()
+        .map(str::to_string)
+        .or_decode("Koios: invalid transaction hash")
+}
+
+/// An `asset_info` row's policy and name, as the request names them.
+fn asset_key(row: &serde_json::Value) -> Result<[String; 2], ApiError> {
+    let id = CardanoAssetId::new(
+        row["policy_id"]
+            .as_str()
+            .or_decode("asset_info: missing policy")?,
+        row["asset_name"].as_str().unwrap_or_default(),
+    )
+    .map_err(|_| ApiError::decode("asset_info: invalid asset"))?;
+    Ok([hex::encode(id.policy), hex::encode(id.name)])
+}
+
+/// A `drep_info` or `drep_metadata` row's DRep.
+fn drep_key(row: &serde_json::Value) -> Result<String, ApiError> {
+    row["drep_id"]
+        .as_str()
+        .map(str::to_string)
+        .or_decode("Koios DRep: invalid id")
+}
+
 impl KoiosClient {
     pub(crate) async fn fetch_transaction_status(
         &self,
@@ -646,9 +814,13 @@ impl KoiosClient {
         }
         let rows = self
             .post_all(
-                "/address_info",
+                &Question {
+                    path: "/address_info",
+                    field: "_addresses",
+                    rest: serde_json::json!({}),
+                },
+                addresses,
                 "address.asc",
-                &serde_json::json!({ "_addresses": addresses }),
                 address_key,
                 |address| format!("&address=gt.{address}"),
                 "addresses",
@@ -676,8 +848,12 @@ impl KoiosClient {
     pub async fn fetch_utxos(&self, addresses: &[String]) -> Result<Vec<CardanoUtxo>, ApiError> {
         let utxos = self
             .post_outputs(
-                "/address_utxos",
-                &serde_json::json!({ "_addresses": addresses, "_extended": true }),
+                &Question {
+                    path: "/address_utxos",
+                    field: "_addresses",
+                    rest: serde_json::json!({ "_extended": true }),
+                },
+                addresses,
             )
             .await?
             .into_iter()
@@ -698,6 +874,7 @@ impl KoiosClient {
                     tx_index: u.tx_index,
                     lovelace: u.value.parse().map_err(ApiError::decode)?,
                     assets: u.asset_list,
+                    reference_script: u.reference_script.is_some(),
                 })
             })
             .collect::<Result<Vec<_>, ApiError>>()
@@ -709,32 +886,33 @@ impl KoiosClient {
         &self,
         references: &[String],
     ) -> Result<Vec<(CardanoUtxo, bool)>, ApiError> {
-        if references.is_empty() {
-            return Ok(vec![]);
-        }
-        let rows: Vec<KoiosUtxo> = self
-            .post(
-                "/utxo_info",
-                &serde_json::json!({ "_utxo_refs": references, "_extended": true }),
-            )
-            .await?;
-        rows.into_iter()
-            .map(|row| {
-                if !references.contains(&format!("{}#{}", row.tx_hash, row.tx_index)) {
-                    return Err(ApiError::decode("Koios: an output not asked for"));
-                }
-                Ok((
-                    CardanoUtxo {
-                        address: row.address,
-                        tx_hash: row.tx_hash,
-                        tx_index: row.tx_index,
-                        lovelace: row.value.parse().map_err(ApiError::decode)?,
-                        assets: row.asset_list,
-                    },
-                    row.is_spent,
-                ))
-            })
-            .collect()
+        self.post_each(
+            &Question {
+                path: "/utxo_info",
+                field: "_utxo_refs",
+                rest: serde_json::json!({ "_extended": true }),
+            },
+            references,
+            reference_key,
+            "an output",
+        )
+        .await?
+        .into_values()
+        .map(|row| {
+            let row: KoiosUtxo = serde_json::from_value(row)?;
+            Ok((
+                CardanoUtxo {
+                    address: row.address,
+                    tx_hash: row.tx_hash,
+                    tx_index: row.tx_index,
+                    lovelace: row.value.parse().map_err(ApiError::decode)?,
+                    assets: row.asset_list,
+                    reference_script: row.reference_script.is_some(),
+                },
+                row.is_spent,
+            ))
+        })
+        .collect()
     }
 
     /// Refuse a node whose genesis is another network's.
@@ -782,7 +960,7 @@ impl KoiosClient {
             .or_decode("Koios: missing key deposit")
     }
 
-    /// Each asset's decimals, read in one request.
+    /// Each asset's decimals (see [`Self::fetch_asset_info`]).
     pub(crate) async fn fetch_asset_decimals(
         &self,
         assets: &[CardanoAssetId],
@@ -795,52 +973,39 @@ impl KoiosClient {
             .collect())
     }
 
-    /// Each asset's decimals, and whether it is an NFT, from its metadata,
-    /// asked of Koios a hundred at a time.
+    /// Each asset's decimals, and whether it is an NFT, from its metadata.
+    /// An asset the node does not know has none: no decimals, and nothing
+    /// says it is an NFT, unless its name's label does.
     pub(crate) async fn fetch_asset_info(
         &self,
         assets: &[CardanoAssetId],
     ) -> Result<std::collections::HashMap<CardanoAssetId, CardanoAssetInfo>, ApiError> {
-        let mut info = std::collections::HashMap::new();
-        for chunk in assets.chunks(100) {
-            let list: Vec<[String; 2]> = chunk
-                .iter()
-                .map(|asset| [hex::encode(asset.policy), hex::encode(&asset.name)])
-                .collect();
-            let rows: Vec<serde_json::Value> = self
-                .post("/asset_info", &serde_json::json!({"_asset_list": list}))
-                .await?;
-            for row in rows {
-                let id = CardanoAssetId::new(
-                    row["policy_id"]
-                        .as_str()
-                        .or_decode("asset_info: missing policy")?,
-                    row["asset_name"].as_str().unwrap_or_default(),
-                )
-                .map_err(|_| ApiError::decode("asset_info: invalid asset"))?;
-                if !chunk.contains(&id) {
-                    return Err(ApiError::decode("asset_info: an asset not asked for"));
-                }
-                let nft = cardano_nft(&row, &id);
-                info.insert(
-                    id,
+        let named = |asset: &CardanoAssetId| [hex::encode(asset.policy), hex::encode(&asset.name)];
+        let rows = self
+            .post_each(
+                &Question {
+                    path: "/asset_info",
+                    field: "_asset_list",
+                    rest: serde_json::json!({}),
+                },
+                &assets.iter().map(named).collect::<Vec<_>>(),
+                asset_key,
+                "an asset",
+            )
+            .await?;
+        assets
+            .iter()
+            .map(|asset| {
+                let row = rows.get(&named(asset));
+                Ok((
+                    asset.clone(),
                     CardanoAssetInfo {
-                        decimals: asset_decimals(&row)?,
-                        nft,
+                        decimals: row.map_or(Ok(0), asset_decimals)?,
+                        nft: cardano_nft(row.unwrap_or(&serde_json::Value::Null), asset),
                     },
-                );
-            }
-        }
-        // An asset the node does not know has no metadata: no decimals, and
-        // nothing says it is an NFT, unless its name's label does.
-        for asset in assets {
-            info.entry(asset.clone())
-                .or_insert_with(|| CardanoAssetInfo {
-                    decimals: 0,
-                    nft: cardano_nft(&serde_json::Value::Null, asset),
-                });
-        }
-        Ok(info)
+                ))
+            })
+            .collect()
     }
 
     /// What `addresses`' unspent outputs hold of each native asset.
@@ -881,8 +1046,8 @@ impl KoiosClient {
         Ok(held)
     }
 
-    /// The registry nodes `deployment` holds for `policies`, from one read
-    /// of the outputs holding their node NFTs. A policy with no node is not
+    /// The registry nodes `deployment` holds for `policies`, from the outputs
+    /// holding their node NFTs. A policy with no node is not
     /// programmable and is absent from the answer.
     pub(crate) async fn fetch_registry_nodes(
         &self,
@@ -900,8 +1065,12 @@ impl KoiosClient {
             .collect();
         let rows = self
             .post_outputs(
-                "/asset_utxos",
-                &serde_json::json!({"_asset_list": list, "_extended": true}),
+                &Question {
+                    path: "/asset_utxos",
+                    field: "_asset_list",
+                    rest: serde_json::json!({"_extended": true}),
+                },
+                &list,
             )
             .await?;
         let registry_address = deployment
@@ -918,16 +1087,6 @@ impl KoiosClient {
         owned: &[String],
         cursor: Option<&str>,
     ) -> Result<crate::api::HistoryPage<CardanoHistoryEntry>, ApiError> {
-        #[derive(Serialize)]
-        struct TxReq {
-            #[serde(rename = "_tx_hashes")]
-            tx_hashes: Vec<String>,
-            #[serde(rename = "_inputs")]
-            inputs: bool,
-            #[serde(rename = "_assets")]
-            assets: bool,
-        }
-
         let address = owned
             .first()
             .ok_or_else(|| ApiError::invalid("Cardano history names no address"))?;
@@ -935,36 +1094,31 @@ impl KoiosClient {
         let mut addresses = owned.to_vec();
         addresses.extend(smart_wallet.as_ref().map(|(_, smart)| smart.clone()));
         let number = crate::api::history_page::page_number(cursor)?;
-        let offset = u64::from(number - 1) * 20;
-        let tx_refs: Vec<KoiosTxRef> = self
-            .post(
-                &format!(
-                    "/address_txs?order=block_height.desc,tx_hash.desc&limit=20&offset={offset}"
-                ),
-                &serde_json::json!({ "_addresses": addresses }),
-            )
+        let hashes = self
+            .fetch_transaction_page(&addresses, (number - 1) as usize * HISTORY_PAGE)
             .await?;
-
-        let next_cursor = (tx_refs.len() == 20).then(|| (number + 1).to_string());
-        let hashes: Vec<String> = tx_refs.iter().map(|r| r.tx_hash.clone()).collect();
-        if hashes.is_empty() {
-            return Ok(crate::api::HistoryPage {
-                items: vec![],
-                next_cursor: None,
-                truncated_before: None,
-            });
-        }
-
-        let tx_infos: Vec<KoiosTxInfo> = self
-            .post(
-                "/tx_info",
-                &TxReq {
-                    tx_hashes: hashes,
-                    inputs: true,
-                    assets: true,
+        let next_cursor = (hashes.len() == HISTORY_PAGE).then(|| (number + 1).to_string());
+        let mut details = self
+            .post_each(
+                &Question {
+                    path: "/tx_info",
+                    field: "_tx_hashes",
+                    rest: serde_json::json!({"_inputs": true, "_assets": true}),
                 },
+                &hashes,
+                transaction_key,
+                "a transaction",
             )
             .await?;
+        let tx_infos: Vec<KoiosTxInfo> = hashes
+            .iter()
+            .map(|hash| {
+                let row = details
+                    .remove(hash)
+                    .or_decode("Koios: a listed transaction without its details")?;
+                Ok(serde_json::from_value(row)?)
+            })
+            .collect::<Result<_, ApiError>>()?;
         let mut assets = std::collections::BTreeSet::new();
         for io in tx_infos
             .iter()
@@ -1006,6 +1160,59 @@ impl KoiosClient {
             next_cursor,
             truncated_before: None,
         })
+    }
+
+    /// The hashes of `addresses`' newest transactions, [`HISTORY_PAGE`] of
+    /// them past the first `offset`, from one node. Addresses past one body's
+    /// room are listed a batch at a time, each to the end of the page asked
+    /// for, and the page is taken from the lists merged.
+    async fn fetch_transaction_page(
+        &self,
+        addresses: &[String],
+        offset: usize,
+    ) -> Result<Vec<String>, ApiError> {
+        let question = &Question {
+            path: "/address_txs?order=block_height.desc,tx_hash.desc",
+            field: "_addresses",
+            rest: serde_json::json!({}),
+        };
+        let path = question.path;
+        self.within_body_limit(|node, bytes| async move {
+            let batches = question.batches(addresses, bytes)?;
+            // One batch's list is the wallet's, so its page is asked for
+            // alone.
+            let (first, end) = match batches.len() {
+                0 | 1 => (offset, offset + HISTORY_PAGE),
+                _ => (0, offset + HISTORY_PAGE),
+            };
+            let mut listed = std::collections::BTreeSet::new();
+            for batch in batches {
+                let body = question.body(&batch)?;
+                let mut next = first;
+                while next < end {
+                    let asked = PAGE.min(end - next);
+                    let rows: Vec<KoiosTxRef> = node
+                        .post(&format!("{path}&limit={asked}&offset={next}"), &body)
+                        .await?;
+                    let read = rows.len();
+                    next += read;
+                    listed.extend(rows.into_iter().map(|row| (row.block_height, row.tx_hash)));
+                    // No node caps an answer below a page of history, so a
+                    // shorter one ends the list.
+                    if read < asked.min(HISTORY_PAGE) {
+                        break;
+                    }
+                }
+            }
+            Ok(listed
+                .into_iter()
+                .rev()
+                .skip(offset - first)
+                .take(HISTORY_PAGE)
+                .map(|(_, hash)| hash)
+                .collect())
+        })
+        .await
     }
 
     /// Every address that has held funds under `stake_address`, spent out
@@ -1132,36 +1339,32 @@ impl KoiosClient {
 
     /// The registered DReps, with each one's voting power and whether it
     /// votes, and the name its metadata gives the `named` with the most
-    /// power.
+    /// power, all from one node.
     pub(crate) async fn fetch_dreps(&self, named: usize) -> Result<Vec<CardanoDrepInfo>, ApiError> {
-        let ids = self
-            .get_all(
-                "/drep_list?select=drep_id&registered=eq.true&order=drep_id.asc",
-                "DReps",
-            )
-            .await?
-            .iter()
-            .map(|row| {
-                row["drep_id"]
-                    .as_str()
-                    .map(str::to_string)
-                    .or_decode("Koios DRep: invalid id")
-            })
-            .collect::<Result<Vec<_>, _>>()?;
-        let mut dreps = Vec::new();
-        for chunk in ids.chunks(500) {
-            let rows: Vec<serde_json::Value> = self
-                .post("/drep_info", &serde_json::json!({"_drep_ids": chunk}))
+        let about = |path| Question {
+            path,
+            field: "_drep_ids",
+            rest: serde_json::json!({}),
+        };
+        self.on_one_node(|node| async move {
+            let ids = node
+                .get_all(
+                    "/drep_list?select=drep_id&registered=eq.true&order=drep_id.asc",
+                    "DReps",
+                )
+                .await?
+                .iter()
+                .map(drep_key)
+                .collect::<Result<Vec<_>, _>>()?;
+            let rows = node
+                .post_each(&about("/drep_info"), &ids, drep_key, "a DRep")
                 .await?;
-            for row in rows {
-                let id = row["drep_id"]
-                    .as_str()
-                    .or_decode("Koios DRep: invalid id")?;
-                if !chunk.iter().any(|asked| asked == id) {
-                    return Err(ApiError::decode("Koios DRep: one not asked for"));
-                }
+            let mut dreps = Vec::new();
+            for id in ids {
+                let row = rows
+                    .get(&id)
+                    .or_decode("Koios DRep: a listed one without its details")?;
                 dreps.push(CardanoDrepInfo {
-                    id: id.to_string(),
                     active: row["active"]
                         .as_bool()
                         .or_decode("Koios DRep: invalid status")?,
@@ -1170,40 +1373,31 @@ impl KoiosClient {
                         .and_then(|text| text.parse().ok())
                         .or_decode("Koios DRep: invalid voting power")?,
                     name: None,
+                    id,
                 });
             }
-        }
-        dreps.sort_by(|a, b| {
-            (b.active, b.voting_power, &a.id).cmp(&(a.active, a.voting_power, &b.id))
-        });
-        let top: Vec<&str> = dreps
-            .iter()
-            .take(named)
-            .map(|drep| drep.id.as_str())
-            .collect();
-        if !top.is_empty() {
-            let rows: Vec<serde_json::Value> = self
-                .post("/drep_metadata", &serde_json::json!({"_drep_ids": top}))
+            dreps.sort_by(|a, b| {
+                (b.active, b.voting_power, &a.id).cmp(&(a.active, a.voting_power, &b.id))
+            });
+            let top = &mut dreps[..named.min(rows.len())];
+            let ids: Vec<String> = top.iter().map(|drep| drep.id.clone()).collect();
+            let metadata = node
+                .post_each(&about("/drep_metadata"), &ids, drep_key, "a DRep")
                 .await?;
-            for row in rows {
+            for drep in top {
                 // CIP-119's `givenName`, a string or a JSON-LD `@value`.
-                let name = &row["meta_json"]["body"]["givenName"];
-                let name = name
-                    .as_str()
-                    .or_else(|| name["@value"].as_str())
-                    .map(str::trim)
-                    .filter(|name| !name.is_empty());
-                if let (Some(name), Some(drep)) = (
-                    name,
-                    dreps
-                        .iter_mut()
-                        .find(|drep| row["drep_id"].as_str() == Some(drep.id.as_str())),
-                ) {
-                    drep.name = Some(name.chars().take(80).collect());
-                }
+                drep.name = metadata.get(&drep.id).and_then(|row| {
+                    let name = &row["meta_json"]["body"]["givenName"];
+                    name.as_str()
+                        .or_else(|| name["@value"].as_str())
+                        .map(str::trim)
+                        .filter(|name| !name.is_empty())
+                        .map(|name| name.chars().take(80).collect())
+                });
             }
-        }
-        Ok(dreps)
+            Ok(dreps)
+        })
+        .await
     }
 
     /// Fetch current slot from the latest block.
@@ -1228,6 +1422,16 @@ const PAGE: usize = 1000;
 /// rather than answered short.
 const LIST_ROWS: usize = 10_000;
 const LIST_REQUESTS: usize = 100;
+/// Transactions in a page of history.
+const HISTORY_PAGE: usize = 20;
+/// The most bytes a request body takes: under the 5,120 the public instances
+/// refuse a keyless body at, and the 1 kB Koios documents for one, which a
+/// node that refuses the first is held to.
+const BODY_BYTES: usize = 5_000;
+const DOCUMENTED_BODY_BYTES: usize = 1_000;
+/// Batches of keys asked about at once: a public instance takes 100 requests
+/// in ten seconds.
+const BATCHES_AT_ONCE: usize = 4;
 
 /// A registered stake pool, as Koios lists it.
 #[derive(Debug, Clone, PartialEq)]
@@ -2041,6 +2245,171 @@ mod paging_tests {
                 .unwrap();
             assert_eq!(balance.lovelace, 1_500, "{max_rows}");
         }
+    }
+
+    /// An address of `n`, as long as a base address.
+    fn long_address(n: usize) -> String {
+        format!("addrx{n:098}")
+    }
+
+    /// The transaction of address `n` alone, in block `n`; and the one every
+    /// address is in, in block 500.
+    fn transaction(n: usize) -> String {
+        format!("{n:064x}")
+    }
+    const SHARED: usize = 500;
+
+    /// A Koios node that refuses a body past `body_limit` as the public
+    /// instances do and answers at most `max_rows` rows, a row for each key
+    /// asked but those in `unknown`.
+    async fn keyed_node(
+        body_limit: usize,
+        max_rows: usize,
+        unknown: Vec<serde_json::Value>,
+    ) -> MockServer {
+        use serde_json::{Value, json};
+        let server = MockServer::start().await;
+        Mock::given(any())
+            .respond_with(move |request: &Request| {
+                if request.body.len() > body_limit {
+                    return ResponseTemplate::new(413).set_body_string("Payload too large");
+                }
+                let body: Value = request.body_json().unwrap();
+                let keys = |field: &str| -> Vec<Value> {
+                    let asked = body[field].as_array().unwrap();
+                    let mut keys = asked.clone();
+                    keys.retain(|key| !unknown.contains(key));
+                    keys
+                };
+                let number = |address: &Value| -> Option<usize> {
+                    address.as_str()?.strip_prefix("addrx")?.parse().ok()
+                };
+                let details = |hash: &Value| {
+                    let n = usize::from_str_radix(hash.as_str().unwrap(), 16).unwrap();
+                    json!({"tx_hash": hash, "block_height": n, "tx_timestamp": n, "fee": "1",
+                        "outputs": [{"value": "1", "payment_addr": {"bech32": long_address(1)}}]})
+                };
+                let mut rows: Vec<Value> = match request.url.path() {
+                    "/address_info" => (keys("_addresses").iter())
+                        .map(|address| json!({"address": address, "balance": "1"}))
+                        .collect(),
+                    "/address_utxos" => (keys("_addresses").iter())
+                        .map(|address| {
+                            let mut row = output(&transaction(number(address).unwrap()), 0);
+                            row["address"] = address.clone();
+                            row
+                        })
+                        .collect(),
+                    "/address_txs" => {
+                        let mut listed: Vec<usize> =
+                            keys("_addresses").iter().filter_map(number).collect();
+                        listed.push(SHARED);
+                        listed.sort_by_key(|n| std::cmp::Reverse(*n));
+                        (listed.into_iter())
+                            .map(|n| json!({"tx_hash": transaction(n), "block_height": n}))
+                            .collect()
+                    }
+                    "/utxo_info" => (keys("_utxo_refs").iter())
+                        .map(|reference| output(&reference.as_str().unwrap()[..64], 0))
+                        .collect(),
+                    "/asset_info" => (keys("_asset_list").iter())
+                        .map(|asset| {
+                            json!({"policy_id": asset[0], "asset_name": asset[1],
+                                "token_registry_metadata": {"decimals": 6}})
+                        })
+                        .collect(),
+                    "/tx_info" => keys("_tx_hashes").iter().map(details).collect(),
+                    other => panic!("unexpected {other}"),
+                };
+                if request.url.path() != "/address_txs" {
+                    rows.dedup();
+                }
+                let page = listed(&request.url, rows.into());
+                let page: Vec<_> = page.as_array().unwrap().iter().take(max_rows).collect();
+                ResponseTemplate::new(200).set_body_json(page)
+            })
+            .mount(&server)
+            .await;
+        server
+    }
+
+    /// More keys than one body holds are asked about in several, smaller
+    /// still where a node takes only what Koios documents, and a node that
+    /// answers fewer rows than it was asked for is asked for the rest: only
+    /// what a node does not know is absent.
+    #[tokio::test]
+    async fn every_key_is_answered_whatever_a_node_takes_at_once() {
+        let addresses: Vec<String> = (0..120).map(long_address).collect();
+        let mut references: Vec<String> =
+            (0..120).map(|n| format!("{}#0", transaction(n))).collect();
+        references.push(references[0].clone());
+        let assets: Vec<CardanoAssetId> = (0..120)
+            .map(|n| CardanoAssetId::new(&format!("{n:056x}"), "01").unwrap())
+            .collect();
+        let unknown = vec![
+            serde_json::json!(references[7]),
+            serde_json::json!([format!("{:056x}", 7), "01"]),
+        ];
+        for (body_limit, max_rows) in [(5_120, 1000), (1_024, 1000), (5_120, 30)] {
+            let server = keyed_node(body_limit, max_rows, unknown.clone()).await;
+            let client = KoiosClient::new(Arc::new(vec![server.uri()]));
+            let mut twice = addresses.clone();
+            twice.extend(addresses.clone());
+            assert_eq!(client.fetch_balance(&twice).await.unwrap().lovelace, 120);
+            assert_eq!(client.fetch_utxos(&twice).await.unwrap().len(), 120);
+            let outputs = client.fetch_outputs(&references).await.unwrap();
+            assert_eq!(outputs.len(), 119, "{body_limit} {max_rows}");
+            let decimals = client.fetch_asset_decimals(&assets).await.unwrap();
+            assert_eq!(decimals.len(), 120);
+            for (n, asset) in assets.iter().enumerate() {
+                assert_eq!(decimals[asset], if n == 7 { 0 } else { 6 }, "{n}");
+            }
+        }
+        // A node that refuses even the documented size answers nothing.
+        let server = keyed_node(500, 1000, vec![]).await;
+        let client = KoiosClient::new(Arc::new(vec![server.uri()]));
+        assert!(client.fetch_outputs(&references).await.is_err());
+    }
+
+    /// The history of more addresses than one body holds is one list, newest
+    /// first and each transaction once, and a transaction listed without its
+    /// details is an error rather than a gap.
+    #[tokio::test]
+    async fn a_history_of_many_addresses_is_one_list() {
+        let addresses: Vec<String> = (1..=120).map(long_address).collect();
+        let page = async |unknown: Vec<serde_json::Value>, cursor: Option<&str>| {
+            let server = keyed_node(5_120, 1000, unknown).await;
+            KoiosClient::new(Arc::new(vec![server.uri()]))
+                .fetch_history_page(crate::registry::Chain::CardanoPreprod, &addresses, cursor)
+                .await
+                .map(|page| {
+                    let txids: Vec<_> = page.items.into_iter().map(|item| item.txid).collect();
+                    (txids, page.next_cursor)
+                })
+        };
+        let (first, next) = page(vec![], None).await.unwrap();
+        let expected: Vec<_> = std::iter::once(SHARED).chain((102..=120).rev()).collect();
+        assert_eq!(
+            first,
+            expected.into_iter().map(transaction).collect::<Vec<_>>()
+        );
+        assert_eq!(next.as_deref(), Some("2"));
+        let (second, _) = page(vec![], next.as_deref()).await.unwrap();
+        assert_eq!(
+            second,
+            (82..=101).rev().map(transaction).collect::<Vec<_>>()
+        );
+        let (last, end) = page(vec![], Some("7")).await.unwrap();
+        assert_eq!(last, [transaction(1)]);
+        assert_eq!(end, None);
+
+        let missing = page(vec![serde_json::json!(transaction(110))], None)
+            .await
+            .unwrap_err();
+        assert!(
+            missing.to_string().contains("without its details"),
+            "{missing}"
+        );
     }
 
     /// The stake pools are read past a page shorter than the 1,000 rows

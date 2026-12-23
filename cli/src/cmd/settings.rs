@@ -9,9 +9,7 @@ use colored::Colorize as _;
 use serde::Serialize;
 use spectra_core::api::tor::TorStatus;
 use spectra_core::service::ResetPlan;
-use spectra_core::store::state::{
-    AppSettingUpdate, AppSettings, ResetScope, StateCommand, StateEvent,
-};
+use spectra_core::store::state::{AppSettingUpdate, AppSettings, ResetScope, StateCommand};
 
 use crate::ctx::Ctx;
 use crate::error::{CliError, CliResult};
@@ -216,19 +214,6 @@ fn set(ctx: &Ctx, out: Out, args: SetArgs) -> CliResult<()> {
     let update = (field.update)(&args.value)
         .map_err(|reason| CliError::rejected(format!("{key}: {reason}")))?;
     let transition = ctx.apply(StateCommand::SetAppSetting { update })?;
-    // Core refuses a value it cannot store — an unknown chain, an address that
-    // is not a SOCKS5 URL — and says so rather than leaving the caller to
-    // notice that the read-back is the old value.
-    if transition
-        .events
-        .iter()
-        .any(|event| matches!(event, StateEvent::AppSettingRejected))
-    {
-        return Err(CliError::rejected(format!(
-            "{key}: core refused {:?}",
-            args.value
-        )));
-    }
     // Report what core stored, not what was asked for: it trims strings and
     // bounds numbers, so the two differ often enough to be worth showing.
     out.report(&SettingReport {

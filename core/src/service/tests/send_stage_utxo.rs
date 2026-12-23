@@ -1600,6 +1600,215 @@ async fn a_frozen_coin_is_not_spent() {
         .unwrap();
 }
 
+/// Sign `built`, sending nothing.
+async fn sign_only(
+    account: &Account,
+    built: crate::send::stages::SendArtifact,
+) -> Result<crate::send::stages::SendArtifact, SpectraBridgeError> {
+    account
+        .service
+        .sign_send(built.id, built.review_digest, None, None)
+        .await
+}
+
+/// The outpoints the stored send `id` spends.
+async fn spent_by(account: &Account, id: &str) -> Vec<(Txid, u32)> {
+    prepared_transfer(account, id)
+        .await
+        .inputs
+        .iter()
+        .map(|input| (input.utxo.txid, input.utxo.vout))
+        .collect()
+}
+
+/// The coins a signed send spends are left out of the next one, which takes
+/// others; naming one, or needing it, is refused by the signed send's id.
+/// Discarded, the send is gone: broadcasting it is refused before anything
+/// leaves the device, and its coins are spent again.
+#[tokio::test]
+async fn a_signed_send_keeps_its_coins_from_the_next_until_it_is_discarded() {
+    let chain = Chain::BitcoinTestnet;
+    let account = Account::new(chain).await;
+    account.fund(&account.root, 1, 100_000);
+    account.fund(&account.receive.0, 2, 900_000);
+    let build = |units| account.service.build_send(account.request(chain, units));
+    let signed = sign_only(&account, build(500_000).await.unwrap())
+        .await
+        .unwrap();
+    let held = spent_by(&account, &signed.id).await;
+    assert_eq!(held.len(), 1);
+
+    let short = build(200_000).await.unwrap_err().to_string();
+    assert!(
+        short.contains("Insufficient funds") && short.contains(&signed.id),
+        "{short}"
+    );
+    let other = build(50_000).await.unwrap();
+    assert!(!spent_by(&account, &other.id).await.contains(&held[0]));
+    sign_only(&account, other).await.unwrap();
+    let mut chosen = account.request(chain, 200_000);
+    chosen.coins = vec![crate::send::CoinOutpoint {
+        txid: held[0].0.to_string(),
+        vout: held[0].1,
+    }];
+    let refused = account
+        .service
+        .build_send(chosen.clone())
+        .await
+        .unwrap_err()
+        .to_string();
+    assert_eq!(
+        refused,
+        format!(
+            "The signed transaction {} already spends a chosen coin.",
+            signed.id
+        )
+    );
+
+    account
+        .service
+        .discard_send(signed.id.clone())
+        .await
+        .unwrap();
+    let gone = account
+        .service
+        .broadcast_send(signed.id, vec![account.server.uri()])
+        .await
+        .unwrap_err();
+    assert!(gone.to_string().contains("not found"), "{gone}");
+    assert!(account.ledger.lock().unwrap().submitted.is_empty());
+    let again = account.service.build_send(chosen).await.unwrap();
+    sign_only(&account, again).await.unwrap();
+}
+
+/// A send that was submitted is discarded only once it has failed and its
+/// expiry has passed: until then it may be on the network, whatever the
+/// node said. What it spent is free with it.
+#[tokio::test]
+async fn a_submitted_send_is_discarded_only_once_it_failed_and_expired() {
+    use crate::store::wallet_domain::TransactionStatus;
+    let chain = Chain::Zcash;
+    let account = Account::new(chain).await;
+    account.fund(&account.root, 1, 1_000_000);
+    let built = account
+        .service
+        .build_send(account.request(chain, 100_000))
+        .await
+        .unwrap();
+    let signed = sign_only(&account, built).await.unwrap();
+    // The node answers with another id: what became of it is not known.
+    let sent = account
+        .service
+        .broadcast_send(signed.id.clone(), vec![account.server.uri()])
+        .await
+        .unwrap();
+    assert_eq!(sent.attempts[0].outcome, SubmissionOutcome::Uncertain);
+    let discard = || account.service.discard_send(signed.id.clone());
+    let refused = |result: Result<(), SpectraBridgeError>| {
+        let refused = result.unwrap_err().to_string();
+        assert!(refused.contains("cannot be discarded"), "{refused}");
+    };
+    refused(discard().await);
+    let settle = async |status, height| {
+        let mut record = account
+            .service
+            .history_record(&signed.id)
+            .await
+            .unwrap()
+            .unwrap();
+        record.status = status;
+        account.service.save_send_record(record).await.unwrap();
+        account.ledger.lock().unwrap().height = height;
+    };
+    settle(TransactionStatus::Pending, 3_620_121).await;
+    refused(discard().await);
+    settle(TransactionStatus::Failed, 3_620_000).await;
+    refused(discard().await);
+    assert_eq!(holders(&account), [&*signed.id]);
+    settle(TransactionStatus::Failed, 3_620_121).await;
+    discard().await.unwrap();
+    assert!(holders(&account).is_empty());
+    assert!(
+        account
+            .service
+            .history_record(&signed.id)
+            .await
+            .unwrap()
+            .is_some()
+    );
+}
+
+/// A signed replacement took over the coins of the send it replaces. When it
+/// is discarded they go back to that send, which may still confirm, and only
+/// the coin it added is free.
+#[tokio::test]
+async fn a_discarded_replacement_gives_the_coins_back_to_what_it_replaces() {
+    let chain = Chain::BitcoinTestnet;
+    let account = Account::new(chain).await;
+    let (original, replacement, added) = a_speed_up_adding_a_coin(&account).await;
+    assert_eq!(holders(&account), [&*replacement.id, &*replacement.id]);
+    account
+        .service
+        .discard_send(replacement.id.clone())
+        .await
+        .unwrap();
+    assert_eq!(holders(&account), [&*original.id]);
+    // The original is still replaced, spending again what it holds.
+    let bumped = account
+        .service
+        .build_bitcoin_replacement(original.id.clone(), "50".into(), false)
+        .await
+        .unwrap();
+    let bumped = sign_only(&account, bumped).await.unwrap();
+    assert!(spent_by(&account, &bumped.id).await.contains(&added));
+    assert_eq!(holders(&account), [&*bumped.id, &*bumped.id]);
+}
+
+/// A payment whose broadcast left nobody knowing what became of it is not
+/// signed again from other coins: both could confirm. Another payment is,
+/// and so is the same one once a node has taken the first.
+#[tokio::test]
+async fn a_payment_is_not_signed_again_while_the_first_is_unresolved() {
+    let chain = Chain::BitcoinTestnet;
+    let account = Account::new(chain).await;
+    account.fund(&account.root, 1, 100_000);
+    account.fund(&account.receive.0, 2, 90_000);
+    account.fund(&account.change.0, 3, 80_000);
+    let build = async |units| {
+        account
+            .service
+            .build_send(account.request(chain, units))
+            .await
+            .unwrap()
+    };
+    let first = sign_only(&account, build(50_000).await).await.unwrap();
+    let endpoints = || vec![account.server.uri()];
+    let sent = account
+        .service
+        .broadcast_send(first.id.clone(), endpoints())
+        .await
+        .unwrap();
+    assert_eq!(sent.attempts[0].outcome, SubmissionOutcome::Uncertain);
+
+    let refused = sign_only(&account, build(50_000).await).await.unwrap_err();
+    assert_eq!(
+        refused.to_string(),
+        format!(
+            "Submission not accepted or uncertain; inspect transaction {} before retrying.",
+            first.id
+        )
+    );
+    sign_only(&account, build(50_001).await).await.unwrap();
+
+    account.ledger.lock().unwrap().accepted_hash = first.transaction_hash.clone().unwrap();
+    account
+        .service
+        .broadcast_send(first.id, endpoints())
+        .await
+        .unwrap();
+    sign_only(&account, build(50_000).await).await.unwrap();
+}
+
 /// A Bitcoin send pays each recipient in order, then its memo in an
 /// `OP_RETURN` output, then its change; spends exactly the coins chosen, at
 /// the rate asked; and its review states the exact fee and everything that

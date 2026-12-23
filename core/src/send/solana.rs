@@ -200,7 +200,7 @@ pub(crate) fn prepare_staking_data(
                     .ok_or_else(|| SendError::invalid("Solana stake plus rent overflow"))?
                     .to_le_bytes(),
             );
-            create.extend(200u64.to_le_bytes());
+            create.extend(crate::api::solana_json_rpc::STAKE_ACCOUNT_LEN.to_le_bytes());
             create.extend(program);
             let mut initialize = 0u32.to_le_bytes().to_vec();
             initialize.extend(payer);

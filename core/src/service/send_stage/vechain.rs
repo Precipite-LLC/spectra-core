@@ -297,7 +297,7 @@ impl WalletService {
         let endpoints = self
             .endpoints_for(chain, &[EndpointCapability::Verification])
             .await?;
-        Ok(crate::api::http::race(&endpoints, |endpoint| async move {
+        Ok(UnlandedSend::prove(&endpoints, |endpoint| async move {
             let node = ThorClient::new(Arc::new(vec![endpoint]));
             let finalized = node.fetch_finalized_block().await?;
             if u64::from(finalized.number) < last {

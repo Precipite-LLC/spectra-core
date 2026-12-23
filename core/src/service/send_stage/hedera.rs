@@ -404,7 +404,7 @@ impl WalletService {
         let eps = self
             .hedera_mirrors(chain, &[EndpointCapability::Verification])
             .await?;
-        crate::api::http::race(&eps, |endpoint| async move {
+        UnlandedSend::prove(&eps, |endpoint| async move {
             let client = HederaMirrorClient::new(Arc::new(vec![endpoint]));
             if client.fetch_network_time().await?.seconds < closes {
                 return Err(SpectraBridgeError::failure(

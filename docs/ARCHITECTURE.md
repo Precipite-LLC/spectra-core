@@ -98,18 +98,22 @@ the quote's own `amount` says what it priced.
 A staged transaction's review is one ordered list of `ReviewWarning`s and one
 `NetworkFee` marked as an estimate, exactly what is paid, or the most it can
 cost; a wallet operation's fee is read from, and validated against, its
-prepared payload. Every page that reviews an artifact words that list and that
-fee the same way. What may be done next is `send_progress`: the next step
-(sign, broadcast, rebroadcast or done) and whether a rebroadcast, a staking
-repair or a status recheck applies, read from the artifact and its history
-record together. Front ends adopt it with every artifact they take and never
-derive a step from the stage.
+prepared payload. A transfer built without a quote states the fee its prepared
+payload carries. A fee of a tenth or more of everything sent is one of the
+warnings, decided by `ReviewWarning::high_fee`. Every page that reviews an
+artifact words that list and that fee the same way. What may be done next is
+`send_progress`: the next step (sign, broadcast, rebroadcast or done) and
+whether a rebroadcast, a staking repair or a status recheck applies, read from
+the artifact and its history record together. Front ends adopt it with every
+artifact they take and never derive a step from the stage.
 
 The platform registers a cache directory with `configure_network_runtime`.
-Thereafter core reconciles Tor transports on committed settings changes and reset;
-clients render status or request reconnect. CLI network services also register
-and await transport readiness. Settings editing remains usable offline. Stopping
-or changing transport cancels bootstrap and invalidates obsolete completions.
+Thereafter core reconciles Tor transports on committed settings changes and
+reset; clients render status or request reconnect. CLI network services also
+register and await transport readiness. Until a store opens the policy is
+unknown and no request leaves the device. Settings editing remains usable
+offline. Stopping or changing transport cancels bootstrap and invalidates
+obsolete completions.
 
 Settings forms may display optimistic edits. Runtime effects (Tor, notification
 permission/delivery and refresh cadence) read only the last committed projection;
@@ -122,27 +126,33 @@ The platform implements storage; native file and in-memory backends let the CLI
 and tests use the same domain operations. A phrase wallet's derivation
 overrides — a BIP-39 passphrase, a custom HMAC key — are sealed beside its
 phrase and opened with it; the wallet record, stored and sent to the front
-ends, keeps only which ones it has (`WalletDerivationFlags`).
+ends, keeps only which ones it has (`WalletDerivationFlags`). Each sealed entry
+is bound to its wallet, class and item, so one moved to another place does not
+open. A store keeps the first device key it is given, and core seals with the
+one it reads back.
 
 ## Persistent send stages
 
 `WalletService.build_send`, `sign_send` and `broadcast_send` own immutable
-prepared content, signed bytes, and per-endpoint submission attempts.
-The owned flow's confirmed send composes these operations. SQLite stores secret-free typed
-artifacts with revision checks and atomic nonce/input reservations; wallet
-removal also removes its artifacts. A signed artifact derives its reservations
-from its own prepared content (`StoredSend::reservations`), each spelled one
-way per resource, so two artifacts consuming one input or nonce cannot both be
-stored. A reviewed digest commits to the exact
-prepared content. Signing may validate freshness but never changes that content;
-broadcast never rebuilds or signs. Unknown submission outcomes retain the same
-payload for inspection and explicit retry. On-chain status remains history's
-responsibility. A front end displays these records and forwards explicit
-actions; its selected checkboxes and navigation are view state.
+prepared content, signed bytes, and per-endpoint submission attempts. The owned
+flow's confirmed send composes these operations. SQLite stores secret-free
+typed artifacts with revision checks and atomic nonce/input reservations;
+wallet removal also removes its artifacts. A signed artifact derives its
+reservations from its own prepared content (`StoredSend::reservations`), each
+spelled one way per resource, so two artifacts consuming one input or nonce
+cannot both be stored. `discard_send` deletes one that was never submitted, or
+that failed and provably expired, and gives back what it held. A reviewed
+digest commits to the exact prepared content. Signing may validate freshness
+but never changes that content; broadcast never rebuilds or signs. An attempt
+and its history record are on disk before the first request leaves. Unknown
+submission outcomes retain the same payload for inspection and explicit retry.
+On-chain status remains history's responsibility. A front end displays these
+records and forwards explicit actions; its selected checkboxes and navigation
+are view state.
 
-The CLI exposes `send build`, `sign`, `inspect`, `list`, `broadcast-signed` and
-`configured-endpoints`. Unsupported protocol stages are refused according to
-registry capabilities.
+The CLI exposes `send build`, `sign`, `inspect`, `list`, `broadcast-signed`,
+`discard` and `configured-endpoints`. Unsupported protocol stages are refused
+according to registry capabilities.
 
 Build-time send advisories are stored with each artifact and covered by its
 review digest. `build_owned_send` accepts user edits and owns quote/build
@@ -261,7 +271,8 @@ mutations still use the same writer rather than creating per-file owners.
 
 The send service is split into `send_execution` (stored identity and exact
 amount conversion), `send_destination` (fresh resolution and review binding),
-`send_preflight` (eligibility and recipient warnings), `send_preview` (quotes),
+`send_preflight` (eligibility, recipient warnings and what a review's figures
+are worth), `send_preview` (quotes),
 `send_stage` (durable build/sign/broadcast) and `send_broadcast`
 (rebroadcast). `send_stage::protocols` dispatches an account protocol's
 preparation, revalidation, signing and expiry to that protocol's own module
@@ -346,7 +357,8 @@ invalid input), `derivation::error::DerivationError`, `send::error::SendError`
 converts into `SpectraBridgeError` at the FFI, choosing `Network`, `Decode`,
 `InvalidInput` or `Failure` where the error is raised, so the front end branches
 on a variant rather than a message. `StoreUnreadable`, the fifth variant, comes only
-from `open_state`, so a front end can offer `discard_state`. There is no
+from `open_state`, so a front end can offer `discard_state`, which refuses any
+store that does not fail so. There is no
 conversion from a bare string: a new error names its category. Functions that
 take a caller's closure, such as `WalletDatabase::with_connection`, are generic
 over the caller's error type (`E: From<DbError>`). Embedded catalogs are
@@ -472,7 +484,8 @@ build defect.
   `service/dapp/btc.rs` each call of the Bitcoin providers, and together they
   own the provider scripts the front ends inject (`service/dapp_provider.js`,
   `service/dapp_bitcoin_provider.js`),
-  whether their browser opens (`dapp_browser_opens`: not while Tor is on)
+  whether their browser opens (`dapp_browser_opens`: only while Tor is
+  known to be off)
   and the connected origins (`wallet_db/dapp.rs`), and reviews a request
   again before signing it. The front ends hold the browser and nothing the
   page asks.

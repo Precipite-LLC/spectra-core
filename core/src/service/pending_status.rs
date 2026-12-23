@@ -109,6 +109,21 @@ pub(super) enum UnlandedSend {
     Landed(crate::api::transaction_status::TransactionStatus),
 }
 
+impl UnlandedSend {
+    /// What `read` proves at one of `endpoints`: the first that finds the
+    /// send has landed answers, and that it never did, which says a payment
+    /// can be made again, takes two servers
+    /// ([`race_agreed`](crate::api::http::race_agreed)).
+    pub(super) async fn prove<F, Fut, E>(endpoints: &[String], read: F) -> Result<Self, E>
+    where
+        F: Fn(String) -> Fut,
+        Fut: std::future::Future<Output = Result<Self, E>>,
+        E: From<crate::api::error::ApiError>,
+    {
+        crate::api::http::race_agreed(endpoints, |sent| *sent == Self::Expired, read).await
+    }
+}
+
 #[derive(Debug, Clone, serde::Serialize, uniffi::Record)]
 pub struct PendingMaintenanceFailure {
     pub chain_id: crate::registry::Chain,
@@ -462,7 +477,8 @@ impl WalletService {
     /// transaction's `ttl`, a transparent Zcash transaction's expiry height,
     /// a Tron transaction's expiration, a VeChainThor transaction's block
     /// reference and expiration, an Internet Computer transfer's ingress
-    /// expiry.
+    /// expiry. Two servers have to prove it, where the network's endpoints
+    /// are on two; one that finds the send is enough.
     /// Open for every other send, and for a record whose artifact is gone or
     /// names another transaction.
     async fn unlanded_send(

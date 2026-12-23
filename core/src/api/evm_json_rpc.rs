@@ -556,13 +556,14 @@ impl EvmClient {
     /// for good: every endpoint that answers, on this network, counts the
     /// nonce used in a block that no longer changes, and has no receipt for
     /// any of them. One that does not agree makes it `false`; an error means
-    /// that none answered.
+    /// that fewer than two servers answered, or not the only one there is.
     pub(crate) async fn nonce_used_by_another(
         &self,
         address: &str,
         nonce: u64,
         hashes: &[String],
     ) -> Result<bool, ApiError> {
+        use crate::api::http::{server, servers};
         let answers = futures::future::join_all(self.endpoints.iter().map(|url| async move {
             let node = Self {
                 endpoints: std::sync::Arc::new(vec![url.clone()]),
@@ -584,16 +585,20 @@ impl EvmClient {
             Ok(true)
         }))
         .await;
-        let mut agreed = false;
+        let mut agreed = std::collections::BTreeSet::new();
         let mut failure = ApiError::NoEndpoint;
-        for answer in answers {
+        for (url, answer) in self.endpoints.iter().zip(answers) {
             match answer {
-                Ok(true) => agreed = true,
+                Ok(true) => _ = agreed.insert(server(url)),
                 Ok(false) => return Ok(false),
                 Err(error) => failure = error,
             }
         }
-        if agreed { Ok(true) } else { Err(failure) }
+        if agreed.len() >= servers(&self.endpoints).clamp(1, 2) {
+            Ok(true)
+        } else {
+            Err(failure)
+        }
     }
 
     /// The next nonce counting only transactions in the `finalized` block,

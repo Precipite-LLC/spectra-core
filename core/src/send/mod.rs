@@ -219,7 +219,9 @@ impl SendOptions {
 
     /// Carry these options into `request`, each refused where the network
     /// or a token send does not take it. A fee rate below the network's
-    /// minimum is refused when the transaction is built.
+    /// minimum is refused when the transaction is built. The fee `request`
+    /// carries was quoted for the send without them, so it goes: the build
+    /// states what these cost.
     pub(crate) fn apply(&self, request: &mut SendExecutionRequest) -> Result<(), error::SendError> {
         let offered = if request.contract_address.is_some() {
             crate::registry::SendOptionsOffered::default()
@@ -249,6 +251,9 @@ impl SendOptions {
         request.fee_priority = self.fee_priority;
         request.coins = self.coins.clone();
         request.additional_payments = self.additional_payments.clone();
+        if !self.is_empty() {
+            request.fee_amount = None;
+        }
         Ok(())
     }
 }

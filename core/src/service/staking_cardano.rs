@@ -244,13 +244,17 @@ impl WalletService {
             .await?
             .checked_add(TTL_SLOTS)
             .ok_or_else(|| SpectraBridgeError::failure("Slot overflow"))?;
+        // The wallet's holdings count what a signed send still spends; its
+        // coins are not this transaction's to pay with.
+        let (utxos, spent) = self.unheld_cardano_inputs(chain, utxos).await?;
         let prepared = PreparedCardanoTransaction::plan_staking(
             &utxos,
             &client.fetch_protocol_params().await?,
             owner,
             ttl,
             staking,
-        )?;
+        )
+        .map_err(|error| crate::service::send_stage::cardano::short_of_spent(error, &spent))?;
         Ok((PreparedPayload::Cardano(prepared), amount))
     }
 

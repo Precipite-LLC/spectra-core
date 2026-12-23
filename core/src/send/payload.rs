@@ -1,15 +1,31 @@
 //! Exact fee units and durable signed-submission journaling.
 
+fn invalid_fee() -> crate::error::SpectraBridgeError {
+    crate::error::SpectraBridgeError::InvalidInput {
+        reason: "fee must be a positive decimal that fits its precision and integer range".into(),
+    }
+}
+
 /// Interpret the shortest decimal representation of a UI fee exactly. Floats
 /// remain at the existing boundary; no rounding or saturating cast crosses it.
+///
+/// For a network whose transaction carries its fee as a `u64` of smallest
+/// units, or none; a fee that does not fit is refused. One whose protocol
+/// sets no such bound is read by [`wide_fee_units`].
 pub fn fee_units(amount: &str, decimals: u32) -> Result<u64, crate::error::SpectraBridgeError> {
-    let invalid = || crate::error::SpectraBridgeError::InvalidInput {
-        reason: "fee must be a positive decimal that fits its precision and integer range".into(),
-    };
+    u64::try_from(wide_fee_units(amount, decimals)?).map_err(|_| invalid_fee())
+}
+
+/// [`fee_units`] for a fee no protocol holds to a `u64`: gas priced in an
+/// 18-decimal coin, as VTHO on VeChainThor and an EVM network's coin are,
+/// whose `u64` ends at about 18.4 of it.
+pub fn wide_fee_units(
+    amount: &str,
+    decimals: u32,
+) -> Result<u128, crate::error::SpectraBridgeError> {
     crate::amount::decimal::to_units(amount, decimals)
         .filter(|&units| units > 0)
-        .and_then(|units| u64::try_from(units).ok())
-        .ok_or_else(invalid)
+        .ok_or_else(invalid_fee)
 }
 
 #[cfg(test)]
@@ -31,6 +47,19 @@ mod fee_tests {
             assert!(fee_units(value, 9).is_err(), "{value}");
         }
         assert!(fee_units("18446744073710", 6).is_err());
+    }
+
+    /// 20 VTHO is 2 × 10^19 of its smallest unit, past a `u64`, and a fee the
+    /// network can charge. What no fee is stays refused.
+    #[test]
+    fn a_fee_past_u64_is_read_where_no_protocol_bounds_it() {
+        assert!(fee_units("20", 18).is_err());
+        assert_eq!(wide_fee_units("20", 18).unwrap(), 20 * 10u128.pow(18));
+        assert_eq!(wide_fee_units("0.17", 6).unwrap(), 170_000);
+        for value in ["", "NaN", "-1", "0", "0.0000000000000000001"] {
+            assert!(wide_fee_units(value, 18).is_err(), "{value}");
+        }
+        assert!(wide_fee_units("340282366920938463464", 18).is_err());
     }
 }
 

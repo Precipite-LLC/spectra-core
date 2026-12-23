@@ -408,9 +408,8 @@ mod tor_and_rates {
     /// `tor_enabled` is never turned on here. The policy is process-wide — the
     /// HTTP layer reads it per request — and Tor on with no transport refuses
     /// every request, so a test that held it would refuse every other test's
-    /// HTTP call. What the policy does is
-    /// `the_kill_switch_engages_only_while_tor_is_wanted_and_not_ready`, over
-    /// values rather than globals.
+    /// HTTP call. What the policy does is asserted in `api::tor`, over values
+    /// rather than globals, and in `core/tests/`, in processes of their own.
     #[tokio::test]
     async fn tor_settings_persist_and_refuse_an_address_that_is_not_socks5() {
         let s = service();
@@ -434,21 +433,18 @@ mod tor_and_rates {
             "socks5://127.0.0.1:0",
             "socks5://127.0.0.1:notaport",
         ] {
-            let transition = s
+            let refused = s
                 .apply_state_command(setting(AppSettingUpdate::TorCustomProxyAddress {
                     value: bad.into(),
                 }))
-                .await
-                .unwrap();
+                .await;
             assert!(
-                transition.events.iter().any(|event| matches!(
-                    event,
-                    crate::store::state::StateEvent::AppSettingRejected
-                )),
-                "{bad} was not refused"
+                matches!(&refused, Err(SpectraBridgeError::InvalidInput { reason })
+                    if reason.to_string() == "Enter a SOCKS5 proxy as socks5://host:port"),
+                "{bad}: {refused:?}"
             );
             assert_eq!(
-                transition.state.settings.tor_custom_proxy_address,
+                s.app_state().await.settings.tor_custom_proxy_address,
                 "socks5h://10.0.0.2:9050"
             );
         }
@@ -465,7 +461,7 @@ mod tor_and_rates {
             "socks5://127.0.0.1:9150"
         );
 
-        assert!(!crate::api::tor::kill_switch_engaged());
+        assert!(crate::api::tor::held_back().is_none());
 
         let reopened = service();
         let state = reopened.opened(db).await.unwrap();
@@ -475,44 +471,7 @@ mod tor_and_rates {
             state.settings.tor_custom_proxy_address,
             "socks5://127.0.0.1:9150"
         );
-        assert!(!crate::api::tor::kill_switch_engaged());
-    }
-
-    /// Requests are held back exactly when the user asked for Tor and Tor is
-    /// not carrying traffic: asking for Tor is asking never to go out in the
-    /// clear, with no setting to fall back to a direct connection.
-    #[test]
-    fn the_kill_switch_engages_only_while_tor_is_wanted_and_not_ready() {
-        use crate::api::tor::TorStatus;
-        use crate::api::tor::kill_switch_verdict;
-        for (wanted, ready, expected) in [
-            (true, false, true),
-            (true, true, false),
-            (false, false, false),
-            (false, true, false),
-        ] {
-            let status = if ready {
-                TorStatus::Ready
-            } else {
-                TorStatus::Stopped
-            };
-            assert_eq!(
-                kill_switch_verdict(wanted, &status),
-                expected,
-                "wanted={wanted} ready={ready}"
-            );
-        }
-        // Bootstrapping is not ready: the window a direct fallback would leak.
-        assert!(kill_switch_verdict(
-            true,
-            &TorStatus::Bootstrapping { percent: 90 }
-        ));
-        assert!(kill_switch_verdict(
-            true,
-            &TorStatus::Error {
-                message: "down".into()
-            }
-        ));
+        assert!(crate::api::tor::held_back().is_none());
     }
 
     /// Rates are stored where the state is, so a reopened service quotes the
@@ -1204,6 +1163,155 @@ async fn a_store_with_an_undecodable_row_opens_as_unreadable_and_discards_with_i
     // The new store is the open one, so discarding it again is refused.
     assert!(service.discard_state(path.clone()).await.is_err());
     assert!(service.app_state().await.wallets.is_empty());
+}
+
+/// A store that reads keeps its wallets and their seeds, whether or not the
+/// service asked to discard it has opened it: a call before the store opens
+/// is no more reason to delete it than one after.
+#[tokio::test]
+async fn a_store_that_reads_is_not_discarded() {
+    let scratch = path();
+    let path = scratch.string();
+    let writer = WalletService::new(vec![]).unwrap();
+    let secrets = Arc::new(InMemorySecretStore::new());
+    writer.set_secret_store(secrets.clone());
+    writer.opened(path.clone()).await.unwrap();
+    let id = imported_wallet(&writer, None).await;
+    let has_phrase = |service: &WalletService| {
+        matches!(
+            service.reveal_seed_phrase(id.clone(), None),
+            Ok(SeedPhraseReveal::Phrase { .. })
+        )
+    };
+
+    let unopened = WalletService::new(vec![]).unwrap();
+    unopened.set_secret_store(secrets.clone());
+    for service in [&writer, &unopened] {
+        let refused = service.discard_state(path.clone()).await.unwrap_err();
+        assert!(
+            matches!(refused, SpectraBridgeError::InvalidInput { .. }),
+            "{refused:?}"
+        );
+        assert!(has_phrase(service));
+    }
+    assert_eq!(unopened.opened(path).await.unwrap().wallets.len(), 1);
+}
+
+/// A store that cannot be opened for a reason that may pass keeps its seeds,
+/// one this build could not decode included: missing, withheld by the
+/// platform, or locked by another process. Once it can be read again it is
+/// discarded for what it holds.
+#[tokio::test]
+async fn a_store_missing_withheld_or_locked_is_not_discarded() {
+    use std::os::unix::fs::PermissionsExt;
+    let scratch = path();
+    let path = scratch.string();
+    let writer = WalletService::new(vec![]).unwrap();
+    let secrets = Arc::new(InMemorySecretStore::new());
+    writer.set_secret_store(secrets.clone());
+    writer.opened(path.clone()).await.unwrap();
+    let id = imported_wallet(&writer, None).await;
+    drop(writer);
+    sql(
+        &path,
+        "UPDATE wallets SET payload = json_remove(payload, '$.hiddenHoldings')",
+    );
+    let service = WalletService::new(vec![]).unwrap();
+    service.set_secret_store(secrets.clone());
+    let kept = || {
+        assert!(crate::secrets::wallet::load_seed_phrase(&*secrets, &id, None).is_ok());
+    };
+
+    let missing = format!("{path}.missing");
+    assert!(service.discard_state(missing.clone()).await.is_err());
+    assert!(!std::path::Path::new(&missing).exists());
+
+    let mode = |mode| {
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(mode)).unwrap();
+    };
+    mode(0o000);
+    // Root reads it whatever its mode.
+    if std::fs::File::open(&path).is_err() {
+        let refused = service.discard_state(path.clone()).await.unwrap_err();
+        assert!(
+            matches!(refused, SpectraBridgeError::Failure { .. }),
+            "{refused:?}"
+        );
+        kept();
+    }
+    mode(0o600);
+
+    let other = rusqlite::Connection::open(&path).unwrap();
+    other
+        .execute_batch("PRAGMA locking_mode = EXCLUSIVE; BEGIN EXCLUSIVE; COMMIT;")
+        .unwrap();
+    let refused = service.discard_state(path.clone()).await.unwrap_err();
+    assert!(refused.to_string().contains("locked"), "{refused:?}");
+    kept();
+    drop(other);
+
+    service.discard_state(path).await.unwrap();
+    assert!(crate::secrets::wallet::load_seed_phrase(&*secrets, &id, None).is_err());
+}
+
+/// Only a damaged database and one this build cannot decode are unreadable;
+/// every other failure to open is one that may pass.
+#[test]
+fn a_store_is_unreadable_only_when_it_is_damaged_or_undecodable() {
+    use crate::wallet_db::error::DbError;
+    use rusqlite::ffi;
+    let failed = |code| rusqlite::Error::SqliteFailure(ffi::Error::new(code), None);
+    let unreadable = |error| {
+        matches!(
+            unreadable_on_open(error),
+            SpectraBridgeError::StoreUnreadable { .. }
+        )
+    };
+    for code in [ffi::SQLITE_NOTADB, ffi::SQLITE_CORRUPT] {
+        assert!(unreadable(DbError::Sqlite(failed(code))), "{code}");
+    }
+    assert!(unreadable(DbError::Corrupt("row".into())));
+    for code in [
+        ffi::SQLITE_ERROR,
+        ffi::SQLITE_PERM,
+        ffi::SQLITE_BUSY,
+        ffi::SQLITE_LOCKED,
+        ffi::SQLITE_NOMEM,
+        ffi::SQLITE_READONLY,
+        ffi::SQLITE_IOERR,
+        ffi::SQLITE_IOERR_READ,
+        ffi::SQLITE_IOERR_CORRUPTFS,
+        ffi::SQLITE_FULL,
+        ffi::SQLITE_CANTOPEN,
+        ffi::SQLITE_PROTOCOL,
+        ffi::SQLITE_AUTH,
+    ] {
+        assert!(!unreadable(DbError::Sqlite(failed(code))), "{code}");
+        assert!(
+            !unreadable(DbError::Open {
+                path: "p".into(),
+                source: failed(code)
+            }),
+            "{code}"
+        );
+    }
+}
+
+/// Of two calls to discard one store, one discards it; the other finds the
+/// new store, or none yet, and leaves it alone.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_store_is_discarded_once() {
+    let scratch = path();
+    let path = scratch.string();
+    std::fs::write(&path, b"not a database").unwrap();
+    let service = WalletService::new(vec![]).unwrap();
+    service.set_secret_store(Arc::new(InMemorySecretStore::new()));
+    let (one, two) = tokio::join!(
+        service.discard_state(path.clone()),
+        service.discard_state(path.clone())
+    );
+    assert_ne!(one.is_ok(), two.is_ok(), "{one:?} {two:?}");
+    assert!(service.opened(path).await.unwrap().wallets.is_empty());
 }
 
 #[tokio::test]

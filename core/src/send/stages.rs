@@ -255,6 +255,101 @@ pub enum ReviewWarning {
     /// first is accepted. `amount` waits at that address, to be shielded
     /// back, should the second never be mined.
     TexHop { amount: String },
+    /// The network fee is out of proportion to what is sent: a tenth of it or
+    /// more ([`ReviewWarning::high_fee`]). A quote and the build it leads to
+    /// can be two reads of one server, so where that server is wrong in both,
+    /// only the person reading the fee can tell.
+    HighFee {
+        /// The fee as the review states it, an exact decimal of the asset
+        /// the network's fees are paid in.
+        fee: String,
+        /// Everything sent, an exact decimal of the asset sent.
+        amount: String,
+        /// `fee` in `currency`, where its asset has a price.
+        fee_value: Option<f64>,
+        /// `amount` in `currency`, where the asset has a price.
+        amount_value: Option<f64>,
+        /// The display currency when the review was made.
+        currency: crate::store::state::FiatCurrency,
+    },
+}
+
+/// The part of what is sent, one in this many, a fee is high from.
+const HIGH_FEE_SHARE: u128 = 10;
+
+/// What a fee is worth, in US dollars, before it can be high: below it, a
+/// large share of a small payment is still nothing to stop for.
+const HIGH_FEE_LEAST_USD: f64 = 1.0;
+
+impl ReviewWarning {
+    /// The warning that `fee`, what a review of `request` states the network
+    /// takes, is out of proportion to everything the request sends, or
+    /// `None`. Both reviews of a send ask here: the quote's and the built
+    /// transaction's.
+    ///
+    /// A fee paid in the asset sent is compared with the amount itself, unit
+    /// for unit; any other by what `values` says the two are worth, and not
+    /// at all where either has no price. A fee known to be worth less than
+    /// [`HIGH_FEE_LEAST_USD`] is never high, nor is one on a test network,
+    /// whose coins are worth nothing.
+    pub(crate) fn high_fee(
+        request: &super::SendExecutionRequest,
+        fee: &str,
+        values: &ReviewValues,
+    ) -> Option<Self> {
+        let chain = request.chain_id;
+        if chain.is_testnet() || values.fee.usd.is_some_and(|usd| usd < HIGH_FEE_LEAST_USD) {
+            return None;
+        }
+        let amount = sent_amount(request)?;
+        let is_high = if chain.pays_own_fee(request.contract_address.as_deref()) {
+            // An asset that pays the network's fees has the coin's decimals.
+            let units = |text: &str| {
+                crate::amount::decimal::to_units(text, u32::from(chain.native_decimals()))
+            };
+            let (fee, amount) = (units(fee)?, units(&amount)?);
+            amount > 0 && fee >= amount.div_ceil(HIGH_FEE_SHARE)
+        } else {
+            let (fee, amount) = (values.fee.usd?, values.amount.usd?);
+            amount > 0.0 && fee * HIGH_FEE_SHARE as f64 >= amount
+        };
+        is_high.then(|| Self::HighFee {
+            fee: fee.to_string(),
+            amount,
+            fee_value: values.fee.display,
+            amount_value: values.amount.display,
+            currency: values.currency,
+        })
+    }
+}
+
+/// Everything `request` sends, its amount and each further payment's, as an
+/// exact decimal of the asset. `None` when one is not a decimal, which no
+/// amount that builds is: the send reads the same spellings
+/// ([`crate::amount::input::parse_raw_amount`]).
+pub(crate) fn sent_amount(request: &super::SendExecutionRequest) -> Option<String> {
+    request.additional_payments.iter().try_fold(
+        crate::amount::decimal::canonical(&request.amount_str)?,
+        |sum, payment| crate::amount::decimal::add(&sum, &payment.amount),
+    )
+}
+
+/// What an amount is worth, where its asset has a price.
+#[derive(Debug, Clone, Copy, Default)]
+pub(crate) struct Worth {
+    /// In US dollars, which prices are read in.
+    pub usd: Option<f64>,
+    /// In the display currency, where its rate is known.
+    pub display: Option<f64>,
+}
+
+/// What a review's network fee and everything it sends are worth.
+#[derive(Debug, Clone, Copy, Default)]
+pub(crate) struct ReviewValues {
+    pub fee: Worth,
+    pub amount: Worth,
+    /// The display currency.
+    pub currency: crate::store::state::FiatCurrency,
 }
 
 /// What a reviewed transaction pays the network, in its own coin.
@@ -559,11 +654,13 @@ impl StoredSend {
 
     /// A prepared artifact nothing has signed or sent yet, its review digest
     /// committing to everything it holds. A wallet operation's fee is read
-    /// from its prepared payload; `value_fee` prices the fee in the display
-    /// currency where the review has not.
+    /// from its prepared payload, and so is a transfer's whose review states
+    /// none, as one built without a quote. `values` says what the request
+    /// and a fee are worth: the review gives the fee's value, and warns where
+    /// the fee is out of proportion to what it sends.
     pub fn prepared(
         new: NewArtifact,
-        value_fee: impl FnOnce(&str) -> Option<f64>,
+        values: impl FnOnce(&super::SendExecutionRequest, &str) -> ReviewValues,
     ) -> Result<Self, SendError> {
         let NewArtifact {
             request,
@@ -615,11 +712,31 @@ impl StoredSend {
                 .ok_or_else(|| SendError::invalid("The wallet operation was altered"))?;
             stored.view.review.network_fee =
                 Some(NetworkFee::of_units(stored.view.chain_id, units, bound));
-        }
-        if let Some(fee) = &mut stored.view.review.network_fee
-            && fee.value.is_none()
+        } else if stored.view.staking.is_none()
+            && stored.view.review.network_fee.is_none()
+            && let Some(fee) = stored.transfer_fee()?
         {
-            fee.value = value_fee(&fee.amount);
+            if stored
+                .view
+                .chain_id
+                .pays_own_fee(stored.request.contract_address.as_deref())
+            {
+                stored.view.review.total = sent_amount(&stored.request)
+                    .and_then(|sent| crate::amount::decimal::add(&sent, &fee.amount));
+            }
+            stored.view.review.network_fee = Some(fee);
+        }
+        let sends_an_amount = stored.sends_an_amount();
+        if let Some(fee) = &mut stored.view.review.network_fee {
+            let values = values(&stored.request, &fee.amount);
+            fee.value = fee.value.or(values.fee.display);
+            if sends_an_amount {
+                stored.view.review.warnings.extend(ReviewWarning::high_fee(
+                    &stored.request,
+                    &fee.amount,
+                    &values,
+                ));
+            }
         }
         stored.view.review_digest = stored.digest()?;
         Ok(stored)
@@ -736,6 +853,81 @@ impl StoredSend {
 }
 
 impl StoredSend {
+    /// Whether the artifact's `amount` is money the transaction moves, which
+    /// a fee can be out of proportion to: a payment, the wallet's own funds
+    /// moved, or a stake put in or taken out. The rest state another figure
+    /// there, as a token's count, a deposit that returns or a whole balance
+    /// that stays, or none.
+    fn sends_an_amount(&self) -> bool {
+        use crate::registry::StakingModel;
+        use crate::staking::StakingAction;
+        if let Some(staking) = &self.view.staking {
+            return match staking.action {
+                // A stake key delegates all its addresses hold, moving none.
+                StakingAction::Stake | StakingAction::Unstake | StakingAction::Withdraw => {
+                    self.view.chain_id.staking_model() != Some(StakingModel::StakeKey)
+                }
+                StakingAction::ClaimRewards | StakingAction::DelegateVote => false,
+            };
+        }
+        match &self.view.operation {
+            None => true,
+            Some(
+                WalletOperation::ShieldTransparent { .. }
+                | WalletOperation::ShieldedPayment { .. }
+                | WalletOperation::ReplaceTransaction { .. }
+                | WalletOperation::ChildPaysForParent { .. },
+            ) => true,
+            Some(
+                WalletOperation::RevokeApproval { .. }
+                | WalletOperation::CloseAccount { .. }
+                | WalletOperation::CloseTokenAccounts { .. }
+                | WalletOperation::MergeCoins { .. }
+                | WalletOperation::TrustAsset { .. }
+                | WalletOperation::RemoveTrustLine { .. }
+                | WalletOperation::TransferNft { .. }
+                | WalletOperation::DeleteAccessKey { .. }
+                | WalletOperation::RefundTokenStorage { .. },
+            ) => false,
+        }
+    }
+
+    /// What a transfer pays the network, as its prepared payload says it.
+    /// `None` where neither the payload nor the stage that built it does.
+    fn transfer_fee(&self) -> Result<Option<NetworkFee>, SendError> {
+        use FeeBound::{AtMost, Estimate, Exact};
+        let (units, bound) = match &self.prepared {
+            PreparedPayload::Evm(prepared) => (prepared.maximum_fee_wei()?, AtMost),
+            PreparedPayload::Sui(prepared) => (u128::from(prepared.gas_budget), AtMost),
+            // The rent that opens a recipient's token account is stated with
+            // the transfer's terms.
+            PreparedPayload::Solana(prepared) => {
+                match super::solana::message_fee_at_most(&prepared.message) {
+                    Some(fee) => (u128::from(fee), AtMost),
+                    None => return Ok(None),
+                }
+            }
+            PreparedPayload::Icp(prepared) => (u128::from(prepared.fee), Exact),
+            PreparedPayload::Litecoin(prepared) | PreparedPayload::Peercoin(prepared) => {
+                (u128::from(prepared.fee), Exact)
+            }
+            PreparedPayload::LitecoinPegIn(prepared) => (
+                u128::from(prepared.mweb_fee) + u128::from(prepared.canonical_fee),
+                Exact,
+            ),
+            // Every other stage writes the fee it priced its payload at into
+            // the request, as a quoted build's review states it.
+            _ => {
+                return Ok(self.request.fee_amount.clone().map(|amount| NetworkFee {
+                    amount,
+                    bound: Estimate,
+                    value: None,
+                }));
+            }
+        };
+        Ok(Some(NetworkFee::of_units(self.view.chain_id, units, bound)))
+    }
+
     /// An MWEB payment or peg-in pays the reviewed recipient the reviewed
     /// amount, and is one Litecoin Core relays.
     fn validate_litecoin_mweb(&self) -> Result<(), SendError> {

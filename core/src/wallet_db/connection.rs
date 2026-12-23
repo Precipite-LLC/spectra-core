@@ -113,10 +113,19 @@ fn open_new(database_path: &str) -> Result<Connection, DbError> {
     .map_err(DbError::from)?;
     conn.busy_timeout(std::time::Duration::from_secs(5))
         .map_err(DbError::from)?;
+    // A commit is on the disk when it returns. A broadcast follows the commit
+    // that records it, and a transaction on the network whose record a power
+    // cut took back would leave its coins and nonce free to be spent again. In
+    // WAL mode only FULL syncs the log at each commit, and on Apple's systems
+    // `fsync` hands the data to the drive without having it written down:
+    // F_FULLFSYNC does. Elsewhere `fullfsync` changes nothing.
+    // https://www.sqlite.org/pragma.html#pragma_synchronous
+    // https://www.sqlite.org/pragma.html#pragma_fullfsync
     conn.execute_batch(
         concat!(
         "PRAGMA journal_mode = WAL;
-         PRAGMA synchronous = NORMAL;
+         PRAGMA synchronous = FULL;
+         PRAGMA fullfsync = ON;
          PRAGMA temp_store = MEMORY;
          CREATE TABLE IF NOT EXISTS scan_caches (wallet_id TEXT NOT NULL, chain_id TEXT NOT NULL, revision INTEGER NOT NULL, payload TEXT NOT NULL, PRIMARY KEY(wallet_id, chain_id));
          CREATE TABLE IF NOT EXISTS send_artifacts (
@@ -124,8 +133,6 @@ fn open_new(database_path: &str) -> Result<Connection, DbError> {
              revision INTEGER NOT NULL,
              payload TEXT NOT NULL CHECK(json_valid(payload))
          );
-         CREATE INDEX IF NOT EXISTS idx_send_sender ON send_artifacts
-             (json_extract(payload, '$.view.chain_id'), lower(json_extract(payload, '$.view.sender')), json_extract(payload, '$.view.stage'));
          CREATE INDEX IF NOT EXISTS idx_send_wallet ON send_artifacts
              (json_extract(payload, '$.view.wallet_id'), json_extract(payload, '$.view.chain_id'), json_extract(payload, '$.view.stage'));
          CREATE TABLE IF NOT EXISTS send_reservations (

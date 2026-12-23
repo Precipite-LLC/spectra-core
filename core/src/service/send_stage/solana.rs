@@ -1,6 +1,6 @@
 //! Solana: building, revalidating, signing and expiring its staged
 //! transactions.
-use super::protocols::{StagedAmount, protocol_u64};
+use super::protocols::{StagedAmount, protocol_u64, require_reviewed_fee};
 use super::*;
 use crate::send::payload::SignedPayload;
 use base64::{Engine, engine::general_purpose::STANDARD};
@@ -116,6 +116,10 @@ impl WalletService {
         Ok(())
     }
 
+    /// Build a transfer of SOL or of a token. What it costs beside the amount
+    /// is its fee and, for a recipient with no account for the token, that
+    /// account's rent; the quote states the two together, and the review the
+    /// fee, with the rent among the transfer's terms.
     pub(super) async fn prepare_solana(
         &self,
         chain: Chain,
@@ -128,8 +132,8 @@ impl WalletService {
         } = staged;
         let amount_u64 = protocol_u64(amount)?;
         let to = request.to_address.as_str();
-        Ok(match chain.mainnet_counterpart() {
-            Chain::Solana => PreparedPayload::Solana(
+        let prepared = match chain.mainnet_counterpart() {
+            Chain::Solana => {
                 crate::send::solana::prepare_transfer(
                     &SolanaClient::new(
                         self.endpoints_for(
@@ -153,12 +157,25 @@ impl WalletService {
                         .as_deref()
                         .map(|mint| (mint, decimals as u8)),
                 )
-                .await?,
-            ),
+                .await?
+            }
             _ => {
                 return Err(SpectraBridgeError::failure("Not a Solana network"));
             }
-        })
+        };
+        let fee = crate::send::solana::message_fee_at_most(&prepared.message)
+            .ok_or_else(|| SpectraBridgeError::failure("Solana transaction fee unavailable"))?;
+        let rent = prepared
+            .token
+            .as_ref()
+            .and_then(|token| token.account_rent)
+            .unwrap_or(0);
+        require_reviewed_fee(chain, request, u128::from(fee) + u128::from(rent))?;
+        request.fee_amount = Some(crate::amount::decimal::from_units(
+            u128::from(fee),
+            u32::from(chain.native_decimals()),
+        ));
+        Ok(PreparedPayload::Solana(prepared))
     }
 
     pub(super) async fn sign_staged_solana(
@@ -260,7 +277,7 @@ impl WalletService {
         let endpoints = self
             .endpoints_for(chain, &[EndpointCapability::Verification])
             .await?;
-        Ok(crate::api::http::race(&endpoints, |endpoint| async move {
+        Ok(UnlandedSend::prove(&endpoints, |endpoint| async move {
             let node = SolanaClient::new(Arc::new(vec![endpoint]));
             let finalized = node.fetch_finalized_block().await?;
             if finalized.height

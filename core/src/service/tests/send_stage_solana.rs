@@ -127,6 +127,120 @@ async fn a_sol_transfer_the_fee_strands_is_not_built() {
     assert!(wallet.built_nothing().await);
 }
 
+/// A closure is signed only while each account in it can still be closed:
+/// tokens received since the review, a close authority given away, withheld
+/// fees, a confidential balance, extensions the node cannot read and an
+/// account closed elsewhere each refuse signing with what the build of it
+/// would say. A freeze does not.
+#[tokio::test]
+async fn a_closure_is_signed_only_while_every_account_can_be_closed() {
+    let [spl, token_2022] = crate::api::solana_json_rpc::TOKEN_PROGRAMS;
+    let address = |byte: u8| bs58::encode([byte; 32]).into_string();
+    let owner = "AKnL4NNf3DGWZJS6cPknBuEGnVsV4A4m5tgebLHaRSZ9";
+    // What the node reads of the Token-2022 account; `null` once it is gone.
+    let empty = json!({"mint": address(0x23), "owner": owner, "state": "initialized",
+        "tokenAmount": {"amount": "0", "decimals": 6},
+        "extensions": [{"extension": "immutableOwner"}]});
+    let live = Arc::new(Mutex::new(empty.clone()));
+    let reads = live.clone();
+    let server = node(move |_, body| {
+        let params = &body["params"];
+        let account = |byte: u8, info: Value| {
+            json!({"pubkey": bs58::encode([byte; 32]).into_string(), "account":
+                {"lamports": 2_039_280, "data": {"parsed": {"info": info}, "space": 170}}})
+        };
+        let result = match body["method"].as_str().unwrap() {
+            "getGenesisHash" => json!(Chain::Solana.solana_genesis_hash().unwrap()),
+            "getTokenAccountsByOwner" => {
+                assert_eq!(params[0], owner);
+                let info = reads.lock().unwrap().clone();
+                json!({"value": if params[1]["programId"] == spl {
+                    vec![account(0x11, json!({"mint": bs58::encode([0x12; 32]).into_string(),
+                        "owner": owner, "state": "initialized",
+                        "tokenAmount": {"amount": "0", "decimals": 6}}))]
+                } else if info.is_null() {
+                    vec![]
+                } else {
+                    vec![account(0x22, info)]
+                }})
+            }
+            "getFeeForMessage" => json!({"value": FEE}),
+            "getBalance" => json!({"value": 1_000_000_000}),
+            "getMinimumBalanceForRentExemption" => json!(KEPT),
+            "getLatestBlockhash" => json!({"context": {"slot": READ_AT}, "value":
+                {"blockhash": bs58::encode([5u8; 32]).into_string(),
+                    "lastValidBlockHeight": LAST_VALID}}),
+            "isBlockhashValid" => json!({"value": true}),
+            other => panic!("unexpected Solana request {other}"),
+        };
+        Some(json!({"jsonrpc": "2.0", "id": body["id"], "result": result}))
+    })
+    .await;
+    let wallet = Wallet::import(Chain::Solana, &server.uri(), Secret::Key(KEY)).await;
+    let built = wallet
+        .service
+        .build_token_account_closure(wallet.id.clone(), vec![])
+        .await
+        .unwrap();
+    let stored = wallet.service.load_send_artifact(built.id.clone()).await;
+    let PreparedPayload::SolanaAccountClosure(closure) = stored.unwrap().prepared else {
+        panic!("not a closure")
+    };
+    assert_eq!(
+        closure.accounts,
+        [
+            (address(0x11), spl.to_string()),
+            (address(0x22), token_2022.to_string())
+        ]
+    );
+    let with = |field: &str, value: Value| {
+        let mut info = empty.clone();
+        info[field] = value;
+        info
+    };
+    for (now, words) in [
+        (
+            with("tokenAmount", json!({"amount": "1", "decimals": 6})),
+            "The account still holds tokens.".to_string(),
+        ),
+        (
+            with("closeAuthority", json!(address(9))),
+            "Another address holds this account's close authority.".into(),
+        ),
+        (
+            with(
+                "extensions",
+                json!([{"extension": "transferFeeAmount", "state": {"withheldAmount": 5}}]),
+            ),
+            "Transfer fees are withheld in this account until the issuer collects them.".into(),
+        ),
+        (
+            with(
+                "extensions",
+                json!([{"extension": "confidentialTransferAccount", "state": {
+                    "pendingBalanceLo": format!("{}==", "A".repeat(86)),
+                    "pendingBalanceHi": format!("{}==", "A".repeat(86)),
+                    "availableBalance": format!("B{}==", "A".repeat(85))}}]),
+            ),
+            "The account's confidential balance has not been emptied.".into(),
+        ),
+        (
+            with("extensions", json!([])),
+            "This account has token extensions that cannot be read, so Spectra cannot tell whether it can be closed.".into(),
+        ),
+        (
+            Value::Null,
+            format!("{} is not a token account of this wallet.", address(0x22)),
+        ),
+    ] {
+        *live.lock().unwrap() = now;
+        assert_eq!(refusal(wallet.sign(&built).await), words);
+        assert_eq!(wallet.stored(&built).await.stage, SendStage::Prepared);
+    }
+    *live.lock().unwrap() = with("state", json!("frozen"));
+    assert_eq!(wallet.sign(&built).await.unwrap().stage, SendStage::Signed);
+}
+
 /// What the node says of a transfer's window: whether it takes the
 /// blockhash, its finalized block's height, the first slot its ledger holds,
 /// the slot its history reaches, and the transfer's outcome once

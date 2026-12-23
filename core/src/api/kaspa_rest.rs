@@ -5,6 +5,7 @@ use crate::api::error::{ApiError, OrDecode};
 use serde::{Deserialize, Serialize};
 
 use crate::api::http::{HttpClient, RetryProfile, race};
+use crate::registry::Chain;
 
 #[derive(Debug, Deserialize)]
 struct ApiBalance {
@@ -197,6 +198,37 @@ impl KaspaClient {
         path: &str,
     ) -> Result<T, ApiError> {
         self.client.get_path(&self.endpoints, path).await
+    }
+
+    /// Whether every server named `chain`'s network
+    /// ([`named_as`](crate::api::network::named_as)): `GET /info/blockdag`'s
+    /// `networkName`, `kaspa-` and the node's network id.
+    pub(crate) async fn verify_network(&self, chain: Chain) -> Result<bool, ApiError> {
+        #[derive(Deserialize)]
+        #[serde(rename_all = "camelCase")]
+        struct BlockDag {
+            network_name: Option<String>,
+            #[serde(rename = "blockCount")]
+            _block_count: serde::de::IgnoredAny,
+        }
+        let expected = if chain.is_testnet() {
+            "kaspa-testnet-10"
+        } else {
+            "kaspa-mainnet"
+        };
+        if self.endpoints.is_empty() {
+            return Err(ApiError::NoEndpoint);
+        }
+        let mut all = true;
+        for url in self.endpoints.iter() {
+            let named = self
+                .client
+                .get_path(std::slice::from_ref(url), "/info/blockdag")
+                .await
+                .map(|dag: BlockDag| dag.network_name);
+            all &= crate::api::network::named_as(chain, url, named, expected)?;
+        }
+        Ok(all)
     }
 
     pub async fn fetch_balance(&self, address: &str) -> Result<KasBalance, ApiError> {

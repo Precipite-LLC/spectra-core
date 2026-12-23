@@ -612,6 +612,10 @@ fn utxo_address_parser_refuses_wrong_network_and_malformed_cashaddr() {
 #[test]
 fn fixed_utxo_witness_refuses_unsupported_versions_and_lengths() {
     for chain in [
+        Chain::Bitcoin,
+        Chain::BitcoinTestnet,
+        Chain::BitcoinTestnet4,
+        Chain::BitcoinSignet,
         Chain::Litecoin,
         Chain::LitecoinTestnet,
         Chain::BitcoinGold,
@@ -632,6 +636,19 @@ fn fixed_utxo_witness_refuses_unsupported_versions_and_lengths() {
             assert!(!flow::is_valid_send_address(chain, to.clone()));
             assert!(parse_utxo_address(chain, &to).is_err());
         }
+    }
+    // A regtest address (BIP-173's program) is on no network core has.
+    let regtest = bech32::segwit::encode(
+        bech32::Hrp::parse("bcrt").unwrap(),
+        bech32::segwit::VERSION_0,
+        &[0x33; 20],
+    )
+    .unwrap();
+    for chain in Chain::all().filter(|chain| chain.fixed_utxo_segwit_hrp().is_some()) {
+        assert!(
+            !flow::is_valid_send_address(chain, regtest.clone()),
+            "{chain}"
+        );
     }
 }
 
@@ -705,24 +722,136 @@ fn a_destination_with_a_broken_checksum_is_refused_on_every_evm_chain() {
     ));
 }
 
-/// And a chain whose addresses are case-significant is left alone. Folding
-/// a Bitcoin or Solana address destroys it.
+/// A silent payment address is bech32m, read in either one case and kept in
+/// lowercase: two spellings of one recipient are one to the check for a
+/// repeated payment.
 #[test]
-fn case_significant_chains_are_untouched() {
-    use crate::registry::{AddressNormalization, Chain};
-    use crate::send::flow::normalize_address;
+fn a_silent_payment_address_is_kept_in_lowercase() {
+    let address = "sp1qqgste7k9hx0qftg6qmwlkqtwuy6cycyavzmzj85c6qdfhjdpdjtdgqjuexzk6murw56suy3e0rd2cgqvycxttddwsvgxe2usfpxumr70xc9pkqwv";
+    let typed = address.to_ascii_uppercase();
+    assert!(flow::is_valid_send_address(Chain::Bitcoin, typed.clone()));
+    assert_eq!(flow::normalize_address(Chain::Bitcoin, &typed), address);
+}
 
+/// What a network's own rules or documents say no one can spend from is
+/// refused in every spelling, and listed as the address it is: a typo in the
+/// list would guard nothing.
+#[test]
+fn a_recipient_no_one_can_hold_is_refused() {
+    let mut networks = 0;
     for chain in Chain::all() {
-        if chain.address_normalization() != AddressNormalization::None {
-            continue;
+        networks += usize::from(!chain.unspendable_addresses().is_empty());
+        for burned in chain.unspendable_addresses() {
+            assert!(
+                flow::is_valid_send_address(chain, burned.to_string()),
+                "{chain}: {burned}"
+            );
+            assert_eq!(flow::normalize_address(chain, burned), *burned, "{chain}");
+            let error = flow::refuse_lost_payment(chain, &format!(" {burned} "), None)
+                .unwrap_err()
+                .to_string();
+            assert!(error.contains("belongs to no one"), "{chain}: {error}");
         }
-        let sample = "1BvBMSEYstWetqTFn5Au4m4GFg7xJaNVN2";
-        assert_eq!(
-            normalize_address(chain, sample),
-            sample,
-            "{} altered an address whose case is significant",
-            chain.str_id()
-        );
+    }
+    assert!(networks >= 40, "only {networks} networks list any");
+    for (chain, spelled) in [
+        (Chain::Xdc, "xdc0000000000000000000000000000000000000000"),
+        (Chain::Near, "SYSTEM"),
+        (Chain::Filecoin, "F099"),
+        // As TON's documentation writes its zero address, bounceable or not.
+        (
+            Chain::Ton,
+            "EQAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAM9c",
+        ),
+        (
+            Chain::Ton,
+            "UQAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAJKZ",
+        ),
+    ] {
+        assert!(flow::refuse_unspendable(chain, spelled).is_err(), "{chain}");
+    }
+    // XRPL's genesis account has a known key: it is anyone's, not no one's.
+    let genesis = "rHb9CJAWyB4rj91VRWn96DkukG4bwdtyTh";
+    assert!(flow::refuse_unspendable(Chain::Xrp, genesis).is_ok());
+}
+
+/// A token sent to itself is refused on every network whose tokens have an
+/// address of their own, however either is spelled. An issuer, a policy or a
+/// publisher is another account, and is not.
+#[test]
+fn a_token_is_not_sent_to_itself() {
+    let evm = "0xdac17f958d2ee523a2206206994597c13d831ec7";
+    let package = "0x02a212de6a9dfa3a69e22387acfbafbb1a9e591bd9d636e7895dcfc8de05f331";
+    let refused = |chain: Chain, to: &str, token: Option<&str>| {
+        assert!(flow::is_valid_send_address(chain, to.into()), "{chain}");
+        flow::refuse_lost_payment(chain, to, token).is_err()
+    };
+    let strk = Chain::Starknet.starknet_network().unwrap().fee_token;
+    for (chain, to, token) in [
+        (
+            Chain::Ethereum,
+            "0xdAC17F958D2ee523a2206206994597C13D831ec7",
+            Some(evm),
+        ),
+        (
+            Chain::Xdc,
+            "xdcdac17f958d2ee523a2206206994597c13d831ec7",
+            Some(evm),
+        ),
+        (Chain::Vechain, evm, Some(evm)),
+        (Chain::Starknet, strk, Some(strk)),
+        (Chain::Starknet, strk, None),
+        (
+            Chain::Solana,
+            "EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v",
+            Some("EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v"),
+        ),
+        (
+            Chain::Tron,
+            "TR7NHqjeKQxGTCi8q8ZY4pL8otSzgjLj6t",
+            Some("TR7NHqjeKQxGTCi8q8ZY4pL8otSzgjLj6t"),
+        ),
+        // One jetton master, friendly and raw.
+        (
+            Chain::Ton,
+            "EQCxE6mUtQJKFnGfaROTKOt1lZbDiiX1kCixRv7Nw2Id_sDs",
+            Some("0:b113a994b5024a16719f69139328eb759596c38a25f59028b146fecdc3621dfe"),
+        ),
+        (
+            Chain::Near,
+            "USDT.tether-token.near",
+            Some("usdt.tether-token.near"),
+        ),
+        // A package written without its leading zero.
+        (
+            Chain::Sui,
+            package,
+            Some("0x2a212de6a9dfa3a69e22387acfbafbb1a9e591bd9d636e7895dcfc8de05f331::navx::NAVX"),
+        ),
+        (Chain::Aptos, package, Some(package)),
+    ] {
+        assert!(refused(chain, to, token), "{chain} {to}");
+    }
+    for (chain, to, token) in [
+        // The coin sent to a token's contract, as wrapping one is.
+        (Chain::Ethereum, evm, None),
+        (
+            Chain::Xrp,
+            "rMxCKbEDwqr76QuheSUMdEGf4B9xJ8m5De",
+            Some("524C555344000000000000000000000000000000.rMxCKbEDwqr76QuheSUMdEGf4B9xJ8m5De"),
+        ),
+        (
+            Chain::Stellar,
+            "GA5ZSEJYB37JRC5AVCIA5MOP4RHTM335X2KGX3IHOJAPP5RE34K4KZVN",
+            Some("USDC:GA5ZSEJYB37JRC5AVCIA5MOP4RHTM335X2KGX3IHOJAPP5RE34K4KZVN"),
+        ),
+        (
+            Chain::Aptos,
+            package,
+            Some("0x2a212de6a9dfa3a69e22387acfbafbb1a9e591bd9d636e7895dcfc8de05f331::coin::T"),
+        ),
+    ] {
+        assert!(!refused(chain, to, token), "{chain} {to}");
     }
 }
 
@@ -838,31 +967,6 @@ fn an_untracked_token_is_refused() {
     assert_eq!(error.to_string(), "USDT transfers are not enabled yet.");
 }
 
-#[test]
-fn send_execution_request_scrubs_secret_fields() {
-    let mut request = SendExecutionRequest {
-        token_standard: None,
-        chain_id: crate::registry::Chain::Ethereum,
-        wallet_id: "w".into(),
-        password: Some("password".into()),
-        to_address: "0xto".into(),
-        amount_str: "1".into(),
-        contract_address: None,
-        token_decimals: None,
-        fee_rate_svb: None,
-        fee_sat: None,
-        gas_budget: None,
-        fee_amount: None,
-        evm_overrides: None,
-        memo: None,
-        coins: Vec::new(),
-        additional_payments: Vec::new(),
-        fee_priority: None,
-    };
-    request.zeroize_sensitive_fields();
-    assert_eq!(request.password.as_deref(), Some(""));
-}
-
 /// A send's options carry into its request where its network offers them,
 /// a Bitcoin fee rate written exactly: Bitcoin takes a fee rate, coins and
 /// recipients, Monero a priority and recipients, another network or a
@@ -873,7 +977,6 @@ fn send_options_carry_where_the_network_offers_them() {
         token_standard: None,
         chain_id: chain,
         wallet_id: "w".into(),
-        password: None,
         to_address: "to".into(),
         amount_str: "1".into(),
         contract_address: None,

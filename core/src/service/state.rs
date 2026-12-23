@@ -158,9 +158,14 @@ impl WalletService {
     }
 
     /// Delete a store `open_state` reported unreadable, with the secrets and
-    /// shielded databases of every wallet it names, and open a new one in its
-    /// place. Keychain items outlive the app, so leaving them would strand
-    /// keys no wallet can reach.
+    /// shielded databases of every wallet `unreadable_store` lists, and open
+    /// a new one in its place. Keychain items outlive the app, so leaving
+    /// them would strand keys no wallet can reach.
+    ///
+    /// Where that list is not complete, the secrets of a wallet it lacks
+    /// stay sealed in the secret store under an id nothing knows any more:
+    /// refused, with nothing deleted, unless `accept_unlisted` says the
+    /// person was told so.
     ///
     /// Refused, with nothing deleted, for any other store: one that reads or
     /// that this service has open, which `reset_data` clears; a path with no
@@ -168,7 +173,11 @@ impl WalletService {
     /// by another process, or a file the platform withholds. The store is read
     /// again here as `open_state` reads it, so the refusal rests on the file
     /// as it is now and not on what the caller was told before.
-    pub async fn discard_state(&self, database_path: String) -> Result<(), SpectraBridgeError> {
+    pub async fn discard_state(
+        &self,
+        database_path: String,
+        accept_unlisted: bool,
+    ) -> Result<(), SpectraBridgeError> {
         let this = self.clone();
         let path = database_path.clone();
         crate::service::worker::run(async move {
@@ -181,12 +190,20 @@ impl WalletService {
                 }
                 let store = service.secrets()?;
                 let source = path.clone();
-                let wallet_ids = tokio::task::spawn_blocking(move || {
+                let secrets = store.clone();
+                let named = tokio::task::spawn_blocking(move || {
                     require_unreadable(&source)?;
-                    crate::wallet_db::stored_wallet_ids(&source).map_err(SpectraBridgeError::from)
+                    super::unreadable_store::named_wallets(&*secrets, &source)
                 })
                 .await
                 .map_err(SpectraBridgeError::failure)??;
+                if !named.store.complete && !accept_unlisted {
+                    return Err(SpectraBridgeError::invalid(
+                        "The stored data may hold wallets that could not be listed, so nothing was deleted.",
+                    ));
+                }
+                let listed = named.store.wallets.into_iter().map(|wallet| wallet.id);
+                let wallet_ids: Vec<String> = listed.chain(named.removed).collect();
                 let database = crate::wallet_db::WalletDatabase::new(&path);
                 for id in &wallet_ids {
                     crate::secrets::wallet::delete(&*store, id)?;
@@ -759,26 +776,19 @@ fn readable_store() -> SpectraBridgeError {
     SpectraBridgeError::invalid("The stored data can be read, so nothing was deleted.")
 }
 
-/// Opening reads every stored row, so one this build cannot decode — or a
-/// file SQLite cannot read as a database at all — makes the whole store
-/// unreadable, not a failure of whatever asks next.
+/// Opening reads every stored row, so one this build cannot decode, a table
+/// in another build's shape, or a file SQLite cannot read as a database at
+/// all makes the whole store unreadable, not a failure of whatever asks next.
 fn unreadable_on_open(error: crate::wallet_db::error::DbError) -> SpectraBridgeError {
-    use crate::wallet_db::error::DbError;
-    use rusqlite::ErrorCode::{DatabaseCorrupt, NotADatabase};
-    let damaged = |source: &rusqlite::Error| {
-        matches!(
-            source.sqlite_error_code(),
-            Some(NotADatabase | DatabaseCorrupt)
-        )
+    use crate::wallet_db::{content_fault, error::DbError};
+    let fault = match &error {
+        DbError::Corrupt(message) => Some(message.clone()),
+        DbError::Sqlite(source) | DbError::Open { source, .. } => content_fault(source),
+        DbError::Invalid(_) => None,
     };
-    match error {
-        DbError::Corrupt(message) => SpectraBridgeError::StoreUnreadable { reason: message },
-        DbError::Sqlite(ref source) | DbError::Open { ref source, .. } if damaged(source) => {
-            SpectraBridgeError::StoreUnreadable {
-                reason: error.to_string(),
-            }
-        }
-        other => other.into(),
+    match fault {
+        Some(reason) => SpectraBridgeError::StoreUnreadable { reason },
+        None => error.into(),
     }
 }
 

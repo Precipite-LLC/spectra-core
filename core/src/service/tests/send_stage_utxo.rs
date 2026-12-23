@@ -413,6 +413,9 @@ struct Ledger {
     /// What a submission is answered with, and every one received.
     accepted_hash: String,
     submitted: Vec<String>,
+    /// Whether Esplora refuses every submission, as a node does one whose
+    /// fee is under its floor.
+    refuses: bool,
     /// The raw transactions behind the outputs, where a send reads each
     /// output from its transaction: txid to hex and confirmations.
     transactions: HashMap<String, (String, u64)>,
@@ -495,6 +498,11 @@ fn indexer_response(chain: Chain, ledger: &mut Ledger, request: &Request) -> Res
             ledger
                 .submitted
                 .push(String::from_utf8(request.body.clone()).unwrap());
+            if ledger.refuses {
+                return ResponseTemplate::new(400).set_body_string(
+                    r#"sendrawtransaction RPC error: {"code":-26,"message":"min relay fee not met, 282 < 1410"}"#,
+                );
+            }
             ResponseTemplate::new(200).set_body_string(ledger.accepted_hash.clone())
         }
         (EndpointApi::Chronik, ["block", height]) => {
@@ -763,6 +771,11 @@ fn indexer_answer(chain: Chain, ledger: &mut Ledger, request: &Request) -> Value
                 })
                 .collect::<Vec<_>>()
         ),
+        // A review reads its destination's balance and history, which is none.
+        (EndpointApi::Blockbook, ["api", "v2", "address", address]) => {
+            let held: u64 = ledger.held(chain, address).iter().map(|o| o.2).sum();
+            json!({"page": 1, "totalPages": 1, "transactions": [], "balance": held.to_string()})
+        }
         (EndpointApi::Blockbook, ["api", "v2", "sendtx", ..]) => {
             ledger
                 .submitted
@@ -771,6 +784,14 @@ fn indexer_answer(chain: Chain, ledger: &mut Ledger, request: &Request) -> Value
         }
         (EndpointApi::Esplora, ["fee-estimates"]) => {
             json!({"1": 3.0, "6": 2.0, "144": 1.0})
+        }
+        (EndpointApi::Esplora, ["address", _, "txs"]) => json!([]),
+        (EndpointApi::Esplora, ["address", address]) => {
+            let held: u64 = ledger.held(chain, address).iter().map(|o| o.2).sum();
+            json!({
+                "chain_stats": {"funded_txo_sum": held, "spent_txo_sum": 0, "tx_count": 0},
+                "mempool_stats": {"funded_txo_sum": 0, "spent_txo_sum": 0, "tx_count": 0},
+            })
         }
         (EndpointApi::Esplora, ["address", address, "utxo"]) => json!(
             ledger
@@ -1136,7 +1157,6 @@ impl Account {
             token_standard: None,
             chain_id: chain,
             wallet_id: "w".into(),
-            password: None,
             to_address: self.context.derive(9).unwrap().0,
             amount_str: crate::amount::decimal::from_units(
                 u128::from(units),
@@ -2925,6 +2945,63 @@ async fn a_send_the_indexer_no_longer_knows_is_replaced_against_itself() {
     );
 }
 
+/// A send every node refused is replaced from its own signed bytes, with no
+/// verdict on it: the indexer knows nothing of it and lists its coins
+/// unspent. A speed-up spends each of them once beside the coin it adds;
+/// refused too, it is cancelled in turn, everything back to the wallet. The
+/// cancel, once a node takes it, has replaced both.
+#[tokio::test]
+async fn a_send_every_node_refused_is_sped_up_and_cancelled() {
+    use crate::store::persistence_models::TransactionFailure;
+    let chain = Chain::BitcoinTestnet;
+    let account = Account::new(chain).await;
+    account.fund(&account.root, 1, 100_000);
+    account.fund(&account.receive.0, 2, 30_000);
+    let own = crate::send::account_utxo::source_script(chain, &account.root).unwrap();
+    let refused = async |built| {
+        let signed = sign_only(&account, built).await.unwrap();
+        {
+            let mut ledger = account.ledger.lock().unwrap();
+            ledger.refuses = true;
+            ledger.gone.insert(signed.transaction_hash.clone().unwrap());
+        }
+        let sent = account
+            .service
+            .broadcast_send(signed.id, vec![account.server.uri()])
+            .await
+            .unwrap();
+        assert_eq!(sent.attempts[0].outcome, SubmissionOutcome::Uncertain);
+        sent
+    };
+    let mut request = account.request(chain, 95_000);
+    request.fee_rate_svb = Some("2".into());
+    let original = refused(account.service.build_send(request).await.unwrap()).await;
+    let held = spent_by(&account, &original.id).await;
+    let replacement = |id: &str, rate: &str, cancel| {
+        account
+            .service
+            .build_bitcoin_replacement(id.to_string(), rate.into(), cancel)
+    };
+    let sped_up = refused(replacement(&original.id, "50", false).await.unwrap()).await;
+    let spent = spent_by(&account, &sped_up.id).await;
+    assert_eq!(spent.len(), 2);
+    assert!(held.iter().all(|coin| spent.contains(coin)));
+
+    let cancel = replacement(&sped_up.id, "60", true).await.unwrap();
+    let prepared = prepared_transfer(&account, &cancel.id).await;
+    assert_eq!(prepared.inputs.len(), 2);
+    assert_eq!(prepared.outputs, [(own, 130_000 - prepared.fee)]);
+    account.ledger.lock().unwrap().refuses = false;
+    let cancelled = sign_and_broadcast(&account, cancel).await;
+    let replaced = TransactionFailure::Replaced {
+        transaction_hash: cancelled.transaction_hash.unwrap(),
+    };
+    for send in [&original, &sped_up] {
+        let record = account.service.history_record(&send.id).await.unwrap();
+        assert_eq!(record.unwrap().failure_reason.as_ref(), Some(&replaced));
+    }
+}
+
 /// A child the wallet built to speed up its own pending send, spending
 /// that send's change, is evicted by a replacement of the send: its fee is
 /// paid again though the indexer does not list it yet, and once the
@@ -3505,10 +3582,9 @@ async fn a_replacement_that_confirms_leaves_the_send_it_replaced_failed() {
 
 /// While neither a replaced send nor its replacement confirms, the send
 /// reads replaced and only the replacement counts as sent: a recheck of
-/// the send reads both pending and leaves it so, and a history merge from
-/// an indexer that lists the send unconfirmed, not having seen the
-/// replacement, is settled back. A merge that lists the send confirmed
-/// fails the replacement.
+/// the send reads both pending and leaves it so, and so does a history
+/// merge from an indexer that lists the send unconfirmed, not having seen
+/// the replacement, or confirmed: one indexer's page settles no conflict.
 #[tokio::test]
 async fn a_replaced_send_reads_replaced_until_its_conflict_confirms() {
     use crate::store::persistence_models::TransactionFailure;
@@ -3516,12 +3592,17 @@ async fn a_replaced_send_reads_replaced_until_its_conflict_confirms() {
     let chain = Chain::BitcoinTestnet;
     let account = Account::new(chain).await;
     let (original, child, replacement) = a_replaced_send(&account).await;
-    let hash = original.transaction_hash.clone().unwrap();
     let by = replacement.transaction_hash.clone().unwrap();
     let replaced = (
         TransactionStatus::Failed,
         Some(TransactionFailure::Replaced {
             transaction_hash: by.clone(),
+        }),
+    );
+    let child_replaced = (
+        TransactionStatus::Failed,
+        Some(TransactionFailure::AncestorReplaced {
+            transaction_hash: by,
         }),
     );
     let change = account
@@ -3546,54 +3627,28 @@ async fn a_replaced_send_reads_replaced_until_its_conflict_confirms() {
         row.as_object_mut().unwrap().remove("failureReason");
         serde_json::from_value::<crate::store::persistence_models::TransactionRecord>(row).unwrap()
     };
-    account
-        .service
-        .merge_fetched_history(vec![listed(false)])
-        .await
-        .unwrap();
-    assert_eq!(
-        status(&account, &original.id).await.0,
-        TransactionStatus::Pending
-    );
-    assert!(
+    for confirmed in [false, true] {
         account
             .service
-            .settle_replacements(chain, None)
+            .merge_fetched_history(vec![listed(confirmed)])
             .await
-            .unwrap()
-            .is_empty()
-    );
-    assert_eq!(status(&account, &original.id).await, replaced);
-    assert_eq!(sent(&account, &original, &replacement).await, 1);
-
-    account
-        .service
-        .merge_fetched_history(vec![listed(true)])
-        .await
-        .unwrap();
-    account
-        .service
-        .settle_replacements(chain, None)
-        .await
-        .unwrap();
-    assert_eq!(
-        status(&account, &original.id).await,
-        (TransactionStatus::Confirmed, None)
-    );
-    assert_eq!(
-        status(&account, &replacement.id).await,
-        (
-            TransactionStatus::Failed,
-            Some(TransactionFailure::Replaced {
-                transaction_hash: hash
-            })
-        )
-    );
-    assert_eq!(
-        status(&account, &child.id).await,
-        (TransactionStatus::Pending, None)
-    );
-    assert_eq!(sent(&account, &original, &replacement).await, 1);
+            .unwrap();
+        assert!(
+            account
+                .service
+                .settle_replacements(chain, None)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        assert_eq!(status(&account, &original.id).await, replaced);
+        assert_eq!(status(&account, &child.id).await, child_replaced);
+        assert_eq!(
+            status(&account, &replacement.id).await,
+            (TransactionStatus::Pending, None)
+        );
+        assert_eq!(sent(&account, &original, &replacement).await, 1);
+    }
 }
 
 /// What settles a replaced send is all in the store: a service opened
@@ -5409,6 +5464,244 @@ async fn a_quoted_maximum_signs_to_the_unit_on_each_script_type() {
             "{purpose}: {refused}"
         );
     }
+}
+
+/// What the composer hands a review: `amount` of the coin `holding` to the
+/// address [`Account::request`] pays, with `options`.
+fn with_options(
+    account: &Account,
+    holding: &str,
+    amount: u64,
+    options: crate::send::SendOptions,
+) -> crate::service::send_review::SendReviewInput {
+    let request = account.request(account.chain, amount);
+    crate::service::send_review::SendReviewInput {
+        wallet_id: "w".into(),
+        holding_key: holding.into(),
+        amount: request.amount_str,
+        destination: request.to_address,
+        overrides: None,
+        memo: None,
+        options: Some(options),
+    }
+}
+
+/// A send with a rate, coins and further recipients of its own is reviewed
+/// at the fee of the transaction they make: the fee stated, the one the
+/// warning goes by and the one the build is held to are that transaction's.
+/// Without them each is the default's.
+#[tokio::test]
+async fn a_send_with_options_is_reviewed_at_the_fee_they_cost() {
+    use crate::send::preview_types::SendFeeTerms;
+    use crate::send::stages::ReviewWarning;
+    use crate::send::{CoinOutpoint, SendOptions, SendPayment};
+    let units = |sats: u64| crate::amount::decimal::from_units(u128::from(sats), 8);
+    let account = Account::new(Chain::Bitcoin).await;
+    account.fund(&account.root, 1, 100_000);
+    account.fund(&account.receive.0, 2, 900_000);
+    let holding = account.service.hold_coin("w", "0.01").await;
+    let (txid, vout, _) = account
+        .ledger
+        .lock()
+        .unwrap()
+        .held(account.chain, &account.root)[0]
+        .clone();
+    let options = |rate: &str| SendOptions {
+        fee_rate: Some(rate.into()),
+        coins: vec![CoinOutpoint {
+            txid: txid.clone(),
+            vout,
+        }],
+        additional_payments: vec![SendPayment {
+            address: account.context.derive(10).unwrap().0,
+            amount: "0.0001".into(),
+            memo: None,
+        }],
+        ..Default::default()
+    };
+    let review = |options| {
+        account
+            .service
+            .review_owned_send(with_options(&account, &holding, 20_000, options))
+    };
+    let plain = review(SendOptions::default()).await.unwrap();
+    assert_eq!(plain.fee_warning, None);
+    let priced = review(options("20.5")).await.unwrap();
+    let built = account
+        .service
+        .build_owned_send(with_options(&account, &holding, 20_000, options("20.5")))
+        .await
+        .unwrap();
+    let prepared = prepared_transfer(&account, &built.id).await;
+    assert_eq!((prepared.inputs.len(), prepared.outputs.len()), (1, 3));
+    let size = crate::send::bitcoin::estimate_vsize(
+        prepared
+            .inputs
+            .iter()
+            .map(|input| input.utxo.script_pubkey.as_slice()),
+        prepared.outputs.iter().map(|(script, _)| script.len()),
+    )
+    .unwrap();
+    assert_eq!(prepared.fee, (size * 41).div_ceil(2));
+    let fee = units(prepared.fee);
+    assert_ne!(plain.preview.unwrap().estimated_network_fee, fee);
+    let preview = priced.preview.unwrap();
+    assert_eq!(preview.estimated_network_fee, fee);
+    assert_eq!(
+        preview.fee_basis,
+        Some(crate::error::LocalizableMessage::new("%@ sat/vB", ["20.5"]))
+    );
+    assert_eq!(
+        preview.estimated_transaction_bytes,
+        Some(i64::try_from(size).unwrap())
+    );
+    assert_eq!(
+        preview.terms,
+        SendFeeTerms::Utxo {
+            fee_rate_sat_vb: 21,
+            selected_input_count: 1,
+            uses_change_output: true,
+        }
+    );
+    assert_eq!(priced.request.fee_amount.as_ref(), Some(&fee));
+    assert!(
+        matches!(&priced.fee_warning, Some(ReviewWarning::HighFee { fee: high, amount, .. })
+            if *high == fee && *amount == units(30_000)),
+        "{:?}",
+        priced.fee_warning
+    );
+    assert_eq!(built.review.network_fee.unwrap().amount, fee);
+
+    // What the build refuses, the review does.
+    let refused = review(SendOptions {
+        fee_rate: Some("0".into()),
+        ..Default::default()
+    })
+    .await
+    .unwrap_err()
+    .to_string();
+    assert!(refused.contains("Invalid fee rate"), "{refused}");
+    let refused = review(options("600")).await.unwrap_err().to_string();
+    assert!(refused.contains("Insufficient"), "{refused}");
+}
+
+/// ZIP-317 charges for each output past the second: a Zcash send with
+/// further recipients is reviewed at the fee for all of them.
+#[tokio::test]
+async fn a_zcash_send_with_further_recipients_is_reviewed_at_the_fee_for_all() {
+    use crate::send::{SendOptions, SendPayment};
+    let account = Account::new(Chain::Zcash).await;
+    account.fund(&account.root, 1, 1_000_000);
+    let holding = account.service.hold_coin("w", "0.01").await;
+    for (further, fee) in [(0, "0.0001"), (2, "0.0002")] {
+        let options = SendOptions {
+            additional_payments: vec![
+                SendPayment {
+                    address: account.context.derive(10).unwrap().0,
+                    amount: "0.0005".into(),
+                    memo: None,
+                };
+                further
+            ],
+            ..Default::default()
+        };
+        let input = with_options(&account, &holding, 100_000, options);
+        let review = account
+            .service
+            .review_owned_send(input.clone())
+            .await
+            .unwrap();
+        assert_eq!(review.preview.unwrap().estimated_network_fee, fee);
+        assert_eq!(review.request.fee_amount.as_deref(), Some(fee));
+        let built = account.service.build_owned_send(input).await.unwrap();
+        assert_eq!(built.review.network_fee.unwrap().amount, fee);
+    }
+}
+
+/// The balance is checked against the fee the options cost and everything
+/// they pay: a rate below the network's current one sends what that one
+/// leaves no fee for, and further recipients past the balance are refused.
+#[tokio::test]
+async fn a_send_with_options_is_afforded_at_what_they_cost() {
+    use crate::send::{SendOptions, SendPayment};
+    let account = Account::new(Chain::Bitcoin).await;
+    account.fund(&account.root, 1, 100_000);
+    let holding = account.service.hold_coin("w", "0.001").await;
+    let review = |amount, options| {
+        account
+            .service
+            .review_owned_send(with_options(&account, &holding, amount, options))
+    };
+    // One input and one output are 110 vB: 220 at the network's 2 sat/vB.
+    let refused = review(99_850, SendOptions::default()).await.unwrap_err();
+    assert!(refused.to_string().contains("Insufficient BTC"));
+    let slower = review(
+        99_850,
+        SendOptions {
+            fee_rate: Some("1".into()),
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        slower.preview.unwrap().estimated_network_fee,
+        slower.request.fee_amount.unwrap()
+    );
+    let refused = review(
+        60_000,
+        SendOptions {
+            additional_payments: vec![SendPayment {
+                address: account.context.derive(10).unwrap().0,
+                amount: "0.0005".into(),
+                memo: None,
+            }],
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap_err();
+    assert!(refused.to_string().contains("Insufficient"), "{refused}");
+}
+
+/// The one-call send signs a transaction its review priced: coins that
+/// changed since, which make it dearer at the same rate, refuse it, and
+/// nothing is built or sent.
+#[tokio::test]
+async fn a_reviewed_send_with_options_is_refused_above_its_fee() {
+    let account = Account::new(Chain::Bitcoin).await;
+    account.fund(&account.root, 1, 1_000_000);
+    let holding = account.service.hold_coin("w", "0.01").await;
+    let input = with_options(
+        &account,
+        &holding,
+        900_000,
+        crate::send::SendOptions {
+            fee_rate: Some("3".into()),
+            ..Default::default()
+        },
+    );
+    let review = account
+        .service
+        .review_owned_send(input.clone())
+        .await
+        .unwrap();
+    // The coin comes back as ten.
+    account.ledger.lock().unwrap().outputs.insert(
+        account.root.clone(),
+        (0..10)
+            .map(|vout| (format!("{:064x}", 9), vout, 100_000))
+            .collect(),
+    );
+    let refused = account
+        .service
+        .execute_owned_send(review.id, input, None)
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(refused.contains("Network fee changed"), "{refused}");
+    assert!(account.service.list_sends().await.unwrap().is_empty());
+    assert!(account.ledger.lock().unwrap().submitted.is_empty());
 }
 
 /// A Bitcoin quote counts the `OP_RETURN` output the memo entered adds, so

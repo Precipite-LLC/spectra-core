@@ -81,6 +81,15 @@ fn wallet_seqno(state: &crate::api::toncenter_v2::TonAccountState) -> Result<u32
 }
 
 impl WalletService {
+    /// [`network_fee`], for a multisig order's transfer.
+    pub(in crate::service) fn ton_network_fee(
+        chain: Chain,
+        paid: &str,
+        comment: Option<&str>,
+    ) -> Result<u128, SpectraBridgeError> {
+        network_fee(chain, paid, comment)
+    }
+
     /// Recheck a prepared TON transaction against the chain.
     pub(super) async fn validate_ton_state(
         &self,

@@ -543,3 +543,25 @@ fn a_peg_in_pays_its_kernel_script() {
     cheap.mweb_fee -= 1;
     assert!(cheap.check(chain).is_err());
 }
+
+/// What the wallet can spend an output with stays out of a log line or a
+/// failed assertion that names the output.
+#[test]
+fn an_owned_output_does_not_print_its_shared_secret() {
+    let coin = OwnedOutput {
+        output_id: [1; 32],
+        address_index: 2,
+        value: 70_000_000,
+        commitment: [3; 33],
+        output_key: [4; 33],
+        shared_secret: [0xab; 32],
+    };
+    let printed = format!("{coin:?}");
+    assert!(printed.contains("70000000"), "{printed}");
+    for secret in [
+        format!("{:?}", coin.shared_secret),
+        hex::encode(coin.shared_secret),
+    ] {
+        assert!(!printed.contains(&secret));
+    }
+}

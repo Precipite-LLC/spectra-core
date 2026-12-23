@@ -2,7 +2,7 @@ use super::*;
 use crate::api::endpoint::{EndpointApi, endpoint_capability_options};
 use crate::secrets::backends::InMemorySecretStore;
 use crate::secrets::store::{SecretClass, SecretStoreError};
-use crate::store::state::WalletState;
+use crate::store::state::{WalletSigning, WalletState};
 use std::sync::atomic::{AtomicBool, Ordering};
 
 fn database() -> crate::test_support::TempPath {
@@ -1157,11 +1157,11 @@ async fn a_store_with_an_undecodable_row_opens_as_unreadable_and_discards_with_i
         Err(SpectraBridgeError::StoreUnreadable { .. })
     ));
 
-    service.discard_state(path.clone()).await.unwrap();
+    service.discard_state(path.clone(), false).await.unwrap();
     assert!(service.app_state().await.wallets.is_empty());
     assert!(crate::secrets::wallet::load_seed_phrase(&*secrets, &id, None).is_err());
     // The new store is the open one, so discarding it again is refused.
-    assert!(service.discard_state(path.clone()).await.is_err());
+    assert!(service.discard_state(path.clone(), false).await.is_err());
     assert!(service.app_state().await.wallets.is_empty());
 }
 
@@ -1187,7 +1187,10 @@ async fn a_store_that_reads_is_not_discarded() {
     let unopened = WalletService::new(vec![]).unwrap();
     unopened.set_secret_store(secrets.clone());
     for service in [&writer, &unopened] {
-        let refused = service.discard_state(path.clone()).await.unwrap_err();
+        let refused = service
+            .discard_state(path.clone(), false)
+            .await
+            .unwrap_err();
         assert!(
             matches!(refused, SpectraBridgeError::InvalidInput { .. }),
             "{refused:?}"
@@ -1223,7 +1226,7 @@ async fn a_store_missing_withheld_or_locked_is_not_discarded() {
     };
 
     let missing = format!("{path}.missing");
-    assert!(service.discard_state(missing.clone()).await.is_err());
+    assert!(service.discard_state(missing.clone(), false).await.is_err());
     assert!(!std::path::Path::new(&missing).exists());
 
     let mode = |mode| {
@@ -1232,7 +1235,10 @@ async fn a_store_missing_withheld_or_locked_is_not_discarded() {
     mode(0o000);
     // Root reads it whatever its mode.
     if std::fs::File::open(&path).is_err() {
-        let refused = service.discard_state(path.clone()).await.unwrap_err();
+        let refused = service
+            .discard_state(path.clone(), false)
+            .await
+            .unwrap_err();
         assert!(
             matches!(refused, SpectraBridgeError::Failure { .. }),
             "{refused:?}"
@@ -1245,12 +1251,18 @@ async fn a_store_missing_withheld_or_locked_is_not_discarded() {
     other
         .execute_batch("PRAGMA locking_mode = EXCLUSIVE; BEGIN EXCLUSIVE; COMMIT;")
         .unwrap();
-    let refused = service.discard_state(path.clone()).await.unwrap_err();
+    let refused = service
+        .discard_state(path.clone(), false)
+        .await
+        .unwrap_err();
     assert!(refused.to_string().contains("locked"), "{refused:?}");
     kept();
+    // Nor is it listed as holding fewer wallets than it does.
+    let refused = service.unreadable_store(path.clone()).await.unwrap_err();
+    assert!(refused.to_string().contains("locked"), "{refused:?}");
     drop(other);
 
-    service.discard_state(path).await.unwrap();
+    service.discard_state(path, false).await.unwrap();
     assert!(crate::secrets::wallet::load_seed_phrase(&*secrets, &id, None).is_err());
 }
 
@@ -1267,12 +1279,16 @@ fn a_store_is_unreadable_only_when_it_is_damaged_or_undecodable() {
             SpectraBridgeError::StoreUnreadable { .. }
         )
     };
-    for code in [ffi::SQLITE_NOTADB, ffi::SQLITE_CORRUPT] {
+    // `SQLITE_ERROR` is how SQLite refuses core's own statement: for a table
+    // or column the file lacks.
+    for code in [ffi::SQLITE_NOTADB, ffi::SQLITE_CORRUPT, ffi::SQLITE_ERROR] {
         assert!(unreadable(DbError::Sqlite(failed(code))), "{code}");
     }
     assert!(unreadable(DbError::Corrupt("row".into())));
+    assert!(unreadable(DbError::Sqlite(
+        rusqlite::Error::IntegralValueOutOfRange(0, -1)
+    )));
     for code in [
-        ffi::SQLITE_ERROR,
         ffi::SQLITE_PERM,
         ffi::SQLITE_BUSY,
         ffi::SQLITE_LOCKED,
@@ -1307,8 +1323,8 @@ async fn a_store_is_discarded_once() {
     let service = WalletService::new(vec![]).unwrap();
     service.set_secret_store(Arc::new(InMemorySecretStore::new()));
     let (one, two) = tokio::join!(
-        service.discard_state(path.clone()),
-        service.discard_state(path.clone())
+        service.discard_state(path.clone(), true),
+        service.discard_state(path.clone(), true)
     );
     assert_ne!(one.is_ok(), two.is_ok(), "{one:?} {two:?}");
     assert!(service.opened(path).await.unwrap().wallets.is_empty());
@@ -1325,8 +1341,310 @@ async fn discarding_a_file_that_is_no_database_names_no_wallets_and_replaces_it(
         service.opened(path.clone()).await,
         Err(SpectraBridgeError::StoreUnreadable { .. })
     ));
-    service.discard_state(path.clone()).await.unwrap();
+    // It names none, which is not to say that it held none.
+    let store = service.unreadable_store(path.clone()).await.unwrap();
+    assert!(store.wallets.is_empty() && !store.complete);
+    assert!(service.discard_state(path.clone(), false).await.is_err());
+    service.discard_state(path.clone(), true).await.unwrap();
     assert!(service.app_state().await.wallets.is_empty());
+}
+
+/// A store holding a phrase wallet with a password, a passphrase and a path
+/// of its own (`CUSTOM_PATH`), a key wallet with a password, and a watched
+/// address.
+struct Held {
+    phrase: String,
+    key: String,
+    watched: String,
+}
+
+const PASSWORD: &str = "right password";
+/// On no profile of its network, so nothing but the store says it.
+const CUSTOM_PATH: &str = "m/44'/60'/7'/1/9";
+
+async fn held_store(path: &str, secrets: &Arc<InMemorySecretStore>) -> Held {
+    use crate::derivation::setup::{WalletSetupMethod as Method, tests::fixture};
+    let writer = WalletService::new(vec![]).unwrap();
+    writer.set_secret_store(secrets.clone());
+    writer.opened(path.to_string()).await.unwrap();
+    let mut ids = Vec::new();
+    for (chain, method, name) in [
+        (Chain::Ethereum, Method::ImportPhrase, "Savings"),
+        (Chain::Bitcoin, Method::ImportPrivateKey, "Paper"),
+        (Chain::Solana, Method::WatchAddresses, "Watched"),
+    ] {
+        let mut commit = fixture(chain, method);
+        commit.request.wallet_name = name.into();
+        if method != Method::WatchAddresses {
+            commit.password = Some(PASSWORD.into());
+        }
+        if method == Method::ImportPhrase {
+            commit.derivation_overrides.passphrase = Some("extra".into());
+            commit.derivation_path = Some(CUSTOM_PATH.into());
+        }
+        let outcome = writer.import_wallets(commit).await.unwrap();
+        ids.push(outcome.wallets[0].id.clone());
+    }
+    let mut ids = ids.into_iter();
+    let mut next = || ids.next().unwrap();
+    Held {
+        phrase: next(),
+        key: next(),
+        watched: next(),
+    }
+}
+
+/// A service that has the secrets and has opened no store.
+fn unopened(secrets: &Arc<InMemorySecretStore>) -> Arc<WalletService> {
+    let service = WalletService::new(vec![]).unwrap();
+    service.set_secret_store(secrets.clone());
+    service
+}
+
+/// Overwrite the first page of a table or index, as damage to the disk would.
+fn damage(path: &str, name: &str) {
+    use std::io::{Seek, SeekFrom, Write};
+    let (page, size): (u64, u64) = {
+        let conn = rusqlite::Connection::open(path).unwrap();
+        conn.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |_| Ok(()))
+            .unwrap();
+        let page = conn
+            .query_row(
+                "SELECT rootpage FROM sqlite_schema WHERE name = ?1",
+                [name],
+                |row| row.get(0),
+            )
+            .unwrap();
+        let size = conn
+            .query_row("PRAGMA page_size", [], |row| row.get(0))
+            .unwrap();
+        (page, size)
+    };
+    let mut file = std::fs::OpenOptions::new().write(true).open(path).unwrap();
+    file.seek(SeekFrom::Start((page - 1) * size)).unwrap();
+    file.write_all(&vec![0xff; size as usize]).unwrap();
+}
+
+/// A store this build cannot decode still says which wallets it holds and the
+/// path a phrase restores each on, and each one's phrase or key comes out
+/// under the same password as before, without the file being changed.
+#[tokio::test]
+async fn an_unreadable_store_lists_its_wallets_and_gives_up_their_secrets() {
+    let scratch = path();
+    let path = scratch.string();
+    let secrets = Arc::new(InMemorySecretStore::new());
+    let held = held_store(&path, &secrets).await;
+    sql(
+        &path,
+        "UPDATE wallets SET payload = json_remove(payload, '$.hiddenHoldings');
+         PRAGMA wal_checkpoint(TRUNCATE);",
+    );
+    let service = unopened(&secrets);
+    assert!(matches!(
+        service.opened(path.clone()).await,
+        Err(SpectraBridgeError::StoreUnreadable { .. })
+    ));
+    let before = std::fs::read(&path).unwrap();
+
+    let store = service.unreadable_store(path.clone()).await.unwrap();
+    assert!(store.complete);
+    let said: Vec<_> = store
+        .wallets
+        .iter()
+        .map(|w| {
+            assert!(w.address.is_some(), "{w:?}");
+            (
+                w.id.clone(),
+                w.name.as_deref(),
+                w.chain_id,
+                w.derivation_path.as_deref(),
+                w.signing,
+                w.has_passphrase,
+            )
+        })
+        .collect();
+    assert_eq!(
+        said,
+        [
+            (
+                held.phrase.clone(),
+                Some("Savings"),
+                Some(Chain::Ethereum),
+                Some(CUSTOM_PATH),
+                WalletSigning::SeedPhrase {
+                    password_protected: true
+                },
+                true
+            ),
+            (
+                held.key.clone(),
+                Some("Paper"),
+                Some(Chain::Bitcoin),
+                None,
+                WalletSigning::PrivateKey {
+                    password_protected: true
+                },
+                false
+            ),
+            (
+                held.watched.clone(),
+                Some("Watched"),
+                Some(Chain::Solana),
+                None,
+                WalletSigning::WatchOnly,
+                false
+            ),
+        ]
+    );
+
+    let reveal = |password: Option<&str>| {
+        service
+            .reveal_seed_phrase(held.phrase.clone(), password.map(str::to_owned))
+            .unwrap()
+    };
+    assert_eq!(reveal(None), SeedPhraseReveal::PasswordRequired);
+    assert_eq!(reveal(Some("wrong")), SeedPhraseReveal::IncorrectPassword);
+    assert!(matches!(
+        reveal(Some(PASSWORD)),
+        SeedPhraseReveal::Phrase { .. }
+    ));
+    let export = |id: &str, password: Option<&str>| {
+        service.export_unreadable_wallet_key(
+            path.clone(),
+            id.to_string(),
+            password.map(str::to_owned),
+        )
+    };
+    assert!(export(&held.key, None).await.is_err());
+    assert!(export(&held.key, Some("wrong")).await.is_err());
+    // A phrase wallet has no imported key, nor has a watched address.
+    assert!(export(&held.phrase, Some(PASSWORD)).await.is_err());
+    assert!(export(&held.watched, None).await.is_err());
+    let key = export(&held.key, Some(PASSWORD)).await.unwrap();
+    assert_eq!(
+        key.format.format,
+        crate::derivation::setup::WalletSecretFormat::Wif
+    );
+    assert_eq!(std::fs::read(&path).unwrap(), before);
+
+    // The network gone from the row, the key is the hex the WIF holds.
+    sql(
+        &path,
+        "UPDATE wallets SET payload = json_remove(payload, '$.chainId')",
+    );
+    let hex = export(&held.key, Some(PASSWORD)).await.unwrap();
+    assert_eq!(
+        crate::derivation::key_formats::parse_private_key(Chain::Bitcoin, &key.value)
+            .unwrap()
+            .as_str(),
+        hex.value
+    );
+}
+
+/// An older build's `history_records` table refuses the indexes this build
+/// adds: the store is unreadable rather than failing every open and every
+/// discard, and its wallets are listed and deleted in full.
+#[tokio::test]
+async fn a_store_with_an_older_history_table_is_listed_and_discarded() {
+    let scratch = path();
+    let path = scratch.string();
+    let secrets = Arc::new(InMemorySecretStore::new());
+    let held = held_store(&path, &secrets).await;
+    sql(
+        &path,
+        "DROP TABLE history_records;
+         CREATE TABLE history_records (id TEXT PRIMARY KEY NOT NULL, payload TEXT NOT NULL);",
+    );
+    let service = unopened(&secrets);
+    let error = service.opened(path.clone()).await.unwrap_err();
+    // The reason a person is shown names what is missing, not the statement.
+    let SpectraBridgeError::StoreUnreadable { reason } = error else {
+        panic!("{error:?}");
+    };
+    assert_eq!(reason, "no such column: wallet_id");
+    let store = service.unreadable_store(path.clone()).await.unwrap();
+    assert!(store.complete);
+    assert_eq!(store.wallets.len(), 3);
+    service.discard_state(path, false).await.unwrap();
+    for id in [held.phrase, held.key] {
+        assert_eq!(
+            crate::secrets::wallet::stored_signing(&*secrets, &id).unwrap(),
+            WalletSigning::WatchOnly
+        );
+    }
+}
+
+/// Damage to `wallets` lists what is left of it and says that it may not be
+/// all: the ids its index still holds, or the rows the index has lost, or
+/// with neither, the ids other tables name whose secrets are there. Such a
+/// store is discarded only once the caller accepts that, and until then
+/// every secret stays.
+#[tokio::test]
+async fn a_damaged_wallets_table_is_listed_in_part_and_discarded_only_when_accepted() {
+    const INDEX: &str = "sqlite_autoindex_wallets_1";
+    for (parts, named, listed) in [
+        (&["wallets"][..], false, 3),
+        (&[INDEX][..], true, 3),
+        (&["wallets", INDEX][..], false, 1),
+    ] {
+        let scratch = path();
+        let path = scratch.string();
+        let secrets = Arc::new(InMemorySecretStore::new());
+        let held = held_store(&path, &secrets).await;
+        sql(
+            &path,
+            &format!(
+                "UPDATE wallets SET payload = json_remove(payload, '$.hiddenHoldings');
+                 DELETE FROM wallet_owned_addresses;
+                 INSERT INTO dapp_connections VALUES
+                     ('{}', 'https://app.example', 1), ('removed-wallet', 'https://app.example', 1);",
+                held.key
+            ),
+        );
+        for part in parts {
+            damage(&path, part);
+        }
+        let service = unopened(&secrets);
+        let error = service.opened(path.clone()).await.unwrap_err();
+        assert!(
+            matches!(error, SpectraBridgeError::StoreUnreadable { .. }),
+            "{parts:?} {error:?}"
+        );
+
+        let store = service.unreadable_store(path.clone()).await.unwrap();
+        assert!(!store.complete, "{parts:?}");
+        assert_eq!(store.wallets.len(), listed, "{parts:?} {store:?}");
+        let key = store.wallets.iter().find(|w| w.id == held.key).unwrap();
+        assert_eq!(key.name.is_some(), named, "{parts:?}");
+        assert_eq!(key.chain_id.is_some(), named, "{parts:?}");
+        // A lost path is told from none by the network, which goes with it.
+        if let Some(phrase) = store.wallets.iter().find(|w| w.id == held.phrase) {
+            assert_eq!(phrase.derivation_path.is_some(), named, "{parts:?}");
+            assert_eq!(phrase.chain_id.is_some(), named, "{parts:?}");
+        }
+        assert!(matches!(key.signing, WalletSigning::PrivateKey { .. }));
+        service
+            .export_unreadable_wallet_key(path.clone(), held.key.clone(), Some(PASSWORD.into()))
+            .await
+            .unwrap();
+
+        let sealed = secrets.len();
+        let refused = service
+            .discard_state(path.clone(), false)
+            .await
+            .unwrap_err();
+        assert_eq!(
+            refused.to_string(),
+            "The stored data may hold wallets that could not be listed, so nothing was deleted."
+        );
+        assert_eq!(secrets.len(), sealed);
+        service.discard_state(path, true).await.unwrap();
+        assert!(service.app_state().await.wallets.is_empty());
+        assert_eq!(
+            crate::secrets::wallet::stored_signing(&*secrets, &held.key).unwrap(),
+            WalletSigning::WatchOnly
+        );
+    }
 }
 
 #[tokio::test]

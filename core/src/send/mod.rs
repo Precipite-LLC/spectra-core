@@ -78,7 +78,6 @@ pub(crate) mod zcash_shielded;
 pub(crate) mod zcash_stages;
 
 use serde::{Deserialize, Serialize};
-use zeroize::Zeroize;
 
 pub use transfer::{SendAsset, SendAssetKind};
 
@@ -104,8 +103,6 @@ pub struct SendExecutionRequest {
     pub chain_id: crate::registry::Chain,
     /// Core-owned wallet whose stored signing identity is used.
     pub wallet_id: String,
-    /// Required only for a password-sealed wallet. No seed or raw key crosses here.
-    pub password: Option<String>,
     /// Destination/recipient address.
     pub to_address: String,
     /// Exact decimal input, validated and converted to integer units in core.
@@ -220,8 +217,9 @@ impl SendOptions {
     /// Carry these options into `request`, each refused where the network
     /// or a token send does not take it. A fee rate below the network's
     /// minimum is refused when the transaction is built. The fee `request`
-    /// carries was quoted for the send without them, so it goes: the build
-    /// states what these cost.
+    /// carries was quoted for the send without them, so it goes: an owned
+    /// send's quote puts in what these cost
+    /// (`WalletService::quote_owned_send`).
     pub(crate) fn apply(&self, request: &mut SendExecutionRequest) -> Result<(), error::SendError> {
         let offered = if request.contract_address.is_some() {
             crate::registry::SendOptionsOffered::default()
@@ -255,14 +253,6 @@ impl SendOptions {
             request.fee_amount = None;
         }
         Ok(())
-    }
-}
-
-impl SendExecutionRequest {
-    pub(crate) fn zeroize_sensitive_fields(&mut self) {
-        if let Some(password) = &mut self.password {
-            password.zeroize();
-        }
     }
 }
 

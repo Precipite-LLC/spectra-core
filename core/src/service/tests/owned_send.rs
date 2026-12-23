@@ -1033,14 +1033,11 @@ impl WalletService {
         to: &str,
     ) -> Result<crate::send::SendExecutionRequest, SpectraBridgeError> {
         Ok(self
-            .quote_owned_send(
-                wallet_id.into(),
-                holding.into(),
-                amount.into(),
-                to.into(),
-                None,
-                None,
-            )
+            .quote_owned_send(super::super::send_review::SendReviewInput {
+                wallet_id: wallet_id.into(),
+                holding_key: holding.into(),
+                ..input(to, amount)
+            })
             .await?
             .request)
     }

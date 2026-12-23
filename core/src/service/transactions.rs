@@ -752,11 +752,45 @@ impl TransactionChange {
     }
 }
 
+/// `merged`, what a history page's row made of `stored`, with the status
+/// `stored` had where a page is not to give it one. A page is one server's
+/// word: it may say that a transaction the pending poll reads has confirmed,
+/// but not that it failed, which the poll closes on two servers' word, nor
+/// anything of a `contested` one, which settles the sends it conflicts with.
+fn keeping_status(
+    stored: &crate::store::persistence_models::TransactionRecord,
+    merged: crate::store::persistence_models::TransactionRecord,
+    contested: bool,
+) -> crate::store::persistence_models::TransactionRecord {
+    use crate::store::wallet_domain::TransactionStatus;
+    let polled = super::pending_status::needs_status_poll(
+        stored.kind,
+        TransactionStatus::Pending,
+        stored.transaction_hash.as_deref(),
+        stored.chain_id.pending_status_poll(),
+    );
+    let fails =
+        merged.status == TransactionStatus::Failed && stored.status != TransactionStatus::Failed;
+    if !polled || !(fails || contested) {
+        return merged;
+    }
+    crate::store::persistence_models::TransactionRecord {
+        status: stored.status,
+        failure_reason: stored.failure_reason.clone(),
+        receipt_block_number: stored.receipt_block_number,
+        confirmation_count: stored.confirmation_count,
+        ..merged
+    }
+}
+
+/// `contested` names, by wallet and hash, the sends of which a block can
+/// include one alone ([`super::pending_status::contested_hashes`]).
 fn merge_history_rows(
     existing: Vec<crate::store::persistence_models::TransactionRecord>,
     incoming: Vec<crate::store::persistence_models::TransactionRecord>,
     chain: Chain,
     preserve_created_at_sentinel_unix: Option<f64>,
+    contested: &std::collections::HashSet<(String, String)>,
 ) -> Result<
     (
         Vec<crate::store::persistence_models::TransactionRecord>,
@@ -764,9 +798,12 @@ fn merge_history_rows(
     ),
     SpectraBridgeError,
 > {
-    let before: std::collections::HashMap<String, String> = existing
+    let before: std::collections::HashMap<
+        String,
+        (String, crate::store::persistence_models::TransactionRecord),
+    > = existing
         .iter()
-        .map(|record| (record.id.clone(), fingerprint(record)))
+        .map(|record| (record.id.clone(), (fingerprint(record), record.clone())))
         .collect();
 
     let merged = crate::store::transaction_merge::merge_transactions(
@@ -784,11 +821,23 @@ fn merge_history_rows(
     let mut added = Vec::new();
     let mut updated = Vec::new();
     let mut rows = Vec::new();
-    for record in merged {
+    for mut record in merged {
         let id = record.id.clone();
         match before.get(&id) {
-            Some(previous) if *previous == fingerprint(&record) => continue,
-            Some(_) => updated.push(id),
+            Some((previous, stored)) => {
+                let contested = stored
+                    .wallet_id
+                    .clone()
+                    .zip(stored.transaction_hash.as_deref())
+                    .is_some_and(|(wallet, hash)| {
+                        contested.contains(&(wallet, super::pending_status::folded(hash)))
+                    });
+                record = keeping_status(stored, record, contested);
+                if *previous == fingerprint(&record) {
+                    continue;
+                }
+                updated.push(id);
+            }
             None => added.push(id),
         }
         rows.push(record);
@@ -835,11 +884,22 @@ impl WalletService {
                             record.wallet_name = wallet_name;
                             accepted.push(record);
                         }
+                        let wallets: std::collections::BTreeSet<String> = accepted
+                            .iter()
+                            .filter_map(|record| record.wallet_id.clone())
+                            .collect();
+                        let mut contested = std::collections::HashSet::new();
+                        for wallet in wallets {
+                            let hashes =
+                                super::pending_status::contested_hashes(conn, chain, &wallet)?;
+                            contested.extend(hashes.into_iter().map(|hash| (wallet.clone(), hash)));
+                        }
                         merge_history_rows(
                             existing,
                             accepted,
                             chain,
                             Some(super::history_refresh::SENTINEL_CREATED_AT_UNIX),
+                            &contested,
                         )
                     },
                 )?;

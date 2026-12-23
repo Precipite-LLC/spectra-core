@@ -22,8 +22,10 @@ impl WalletService {
         password: Option<String>,
     ) -> Result<SeedPhraseReveal, SpectraBridgeError> {
         use crate::secrets::wallet::WalletSecretError as E;
+        let password = password.map(Zeroizing::new);
+        let password = password.as_deref().map(String::as_str);
         let store = self.secrets()?;
-        match crate::secrets::wallet::load_seed_phrase(&*store, &wallet_id, password.as_deref()) {
+        match crate::secrets::wallet::load_seed_phrase(&*store, &wallet_id, password) {
             Ok(phrase) if !phrase.trim().is_empty() => Ok(SeedPhraseReveal::Phrase {
                 phrase: phrase.to_string(),
             }),

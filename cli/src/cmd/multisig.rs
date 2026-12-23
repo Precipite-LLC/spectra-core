@@ -1,11 +1,13 @@
 //! A multisig account: its signers, and its spends — create one, read one
 //! a signer or another coordinator wrote (joining its signatures to an
 //! open session of the same transaction), sign it as one of the signers,
-//! finalize and submit it. Core reviews every session against the
-//! account's policy; this only forwards.
+//! finalize and submit it, or build the transaction in which a Safe's owner
+//! executes it. Core reviews every session against the account's policy;
+//! this only forwards.
 
 use clap::{Args, Subcommand};
 use serde::Serialize;
+use spectra_core::send::stages::ReviewWarning;
 use spectra_core::service::{MultisigAccount, MultisigSession, MultisigSigner, MultisigSpend};
 
 use crate::ctx::{Ctx, PasswordArgs, WalletArg};
@@ -30,7 +32,15 @@ pub enum MultisigCommand {
     /// The finished transaction, once enough signers signed.
     Finalize { id: String },
     /// Submit a session's transaction to its network.
-    Submit(SubmitArgs),
+    Submit {
+        id: String,
+        #[arg(long)]
+        yes: bool,
+    },
+    /// Build the transaction in which one of a Safe's owners executes a
+    /// session, paying its gas: review it, then `send sign` and
+    /// `send broadcast-signed`.
+    Execute(ExecuteArgs),
     /// Forget a session.
     Discard {
         id: String,
@@ -86,16 +96,11 @@ pub struct SignArgs {
 }
 
 #[derive(Args)]
-pub struct SubmitArgs {
+pub struct ExecuteArgs {
     id: String,
-    /// The signer whose own transaction carries the session, where the
-    /// network submits through one.
+    /// The owner's wallet that executes the session and pays its gas.
     #[arg(long)]
-    executor: Option<String>,
-    #[command(flatten)]
-    password: PasswordArgs,
-    #[arg(long)]
-    yes: bool,
+    executor: String,
 }
 
 fn signer_line(signer: &MultisigSigner) -> String {
@@ -219,6 +224,29 @@ impl Report for SessionReport {
             }
         }
         println!("  fee  {}", session.fee);
+        for warning in &session.warnings {
+            if let ReviewWarning::HighFee {
+                amount,
+                symbol,
+                fee_value,
+                amount_value,
+                currency,
+                ..
+            } = warning
+            {
+                println!(
+                    "  {} {}",
+                    out::accent("!"),
+                    super::send::high_fee_text(
+                        amount,
+                        symbol,
+                        *fee_value,
+                        *amount_value,
+                        *currency
+                    )
+                );
+            }
+        }
         if let Some(sequence) = &session.sequence {
             println!("  sequence  {sequence}");
         }
@@ -348,20 +376,18 @@ pub fn run(ctx: &Ctx, out: Out, command: MultisigCommand) -> CliResult<()> {
             let raw = ctx.rt.block_on(service.finalize_multisig(id))?;
             return out.report(&RawReport { raw });
         }
-        MultisigCommand::Submit(args) => {
-            if !args.yes {
+        MultisigCommand::Submit { id, yes } => {
+            if !yes {
                 return Err(CliError::unconfirmed("submits the spend to the network"));
             }
-            let (executor, password) = match &args.executor {
-                Some(executor) => {
-                    let executor = ctx.find_wallet(executor)?;
-                    let password = args.password.for_wallet(&executor)?;
-                    (Some(executor.id), password)
-                }
-                None => (None, None),
-            };
-            ctx.rt
-                .block_on(service.submit_multisig(args.id, executor, password))?
+            ctx.rt.block_on(service.submit_multisig(id))?
+        }
+        MultisigCommand::Execute(args) => {
+            let executor = ctx.find_wallet(&args.executor)?;
+            let artifact = ctx
+                .rt
+                .block_on(service.build_safe_execution(args.id, executor.id))?;
+            return out.report(&super::send::ArtifactReport { artifact });
         }
         MultisigCommand::Discard { id, yes } => {
             if !yes {

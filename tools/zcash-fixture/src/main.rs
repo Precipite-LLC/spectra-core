@@ -36,6 +36,10 @@ use zcash_transparent::builder::TransparentSigningSet;
 use zcash_transparent::bundle::{OutPoint, TxOut};
 use zcash_transparent::keys::{IncomingViewingKey, NonHardenedChildIndex};
 
+/// How many empty blocks lie below `--start`: as many as a wallet reads up to
+/// an expired transaction's expiry height, which is at least `--start`.
+const EARLIER_BLOCKS: u32 = 240;
+
 /// What the fixture funds the wallet with, in zatoshis, one transaction each.
 const FUND_SHIELDED: u64 = 150_000_000;
 const FUND_SAPLING: u64 = 25_000_000;
@@ -253,7 +257,10 @@ async fn main() {
     };
     let ironwood = network.is_nu_active(NetworkUpgrade::Nu6_3, BlockHeight::from_u32(args.start));
 
-    let mut chain = chain::Chain::new(network, args.start);
+    let mut chain = chain::Chain::new(network, args.start - EARLIER_BLOCKS);
+    for _ in 0..EARLIER_BLOCKS {
+        chain.mine(vec![]);
+    }
     let mut faucet = Faucet::new();
     chain.mine(vec![]);
     let memo = MemoBytes::from_bytes(b"fixture funding").expect("a memo");
@@ -296,7 +303,7 @@ async fn main() {
         },
     );
     chain.mine(vec![funding]);
-    while chain.blocks.len() < args.blocks as usize {
+    while chain.blocks.len() < (EARLIER_BLOCKS + args.blocks) as usize {
         chain.mine(vec![]);
     }
 

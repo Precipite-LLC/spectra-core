@@ -16,6 +16,7 @@ use serde::{Deserialize, Serialize};
 use super::keys::{StealthAddress, ViewKeys};
 use super::primitives::{self, hashed, tag};
 use crate::api::litecoin_p2p::wire::{Output, OutputMessage, RangeProof, StandardFields};
+use crate::secrets::Redacted;
 use crate::send::error::SendError;
 
 /// The masks a shared secret gives an output's blinding, value and nonce.
@@ -97,7 +98,7 @@ pub(crate) fn create_output(
 }
 
 /// An output the wallet owns: what spending it needs, and what it holds.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct OwnedOutput {
     #[serde(with = "hex::serde")]
     pub output_id: [u8; 32],
@@ -113,6 +114,28 @@ pub(crate) struct OwnedOutput {
     /// derive from it.
     #[serde(with = "hex::serde")]
     pub shared_secret: [u8; 32],
+}
+
+/// Without the shared secret.
+impl std::fmt::Debug for OwnedOutput {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let Self {
+            output_id,
+            address_index,
+            value,
+            commitment,
+            output_key,
+            shared_secret: _,
+        } = self;
+        f.debug_struct("OwnedOutput")
+            .field("output_id", &hex::encode(output_id))
+            .field("address_index", address_index)
+            .field("value", value)
+            .field("commitment", &hex::encode(commitment))
+            .field("output_key", &hex::encode(output_key))
+            .field("shared_secret", &Redacted)
+            .finish()
+    }
 }
 
 impl OwnedOutput {

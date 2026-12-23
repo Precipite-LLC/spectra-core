@@ -105,10 +105,11 @@ pub enum SpectraBridgeError {
     /// changed underneath the request.
     #[error("{reason}")]
     Failure { reason: LocalizableMessage },
-    /// The stored database holds a row this build cannot decode — written by
-    /// an older build, or damaged. Only `open_state` raises it: nothing runs
-    /// without the store, so a front end offers `discard_state` instead of
-    /// letting every later call fail on its own.
+    /// The stored database is damaged, or holds a row or table of another
+    /// build's this one cannot read. Only `open_state` raises it: nothing runs
+    /// without the store, so a front end offers `unreadable_store`, which lists
+    /// its wallets for their phrases and keys to be revealed, and then
+    /// `discard_state`, instead of letting every later call fail on its own.
     #[error("{reason}")]
     StoreUnreadable { reason: String },
 }

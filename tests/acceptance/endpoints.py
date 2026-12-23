@@ -83,7 +83,7 @@ if __name__ == '__main__':
         spectra.run("endpoints", "custom-only", "--chain", "monero", "true")
         watched = json.loads((ROOT / "core/tests/fixtures/monero-proofs.json").read_text())["b"]
         spectra.run("wallet", "watch", "--chain", "monero", "--name", "Custom XMR", "--address", watched["address"],
-                    "--view-key", watched["private_view_key"])
+                    "--view-key-env", "SPECTRA_KEY", env={"SPECTRA_KEY": watched["private_view_key"]})
         for words in (("staking", "endpoints", "--chain", "near"), ("staking", "validators", "--chain", "near"),
                       ("send", "sync-monero", "Custom XMR")):
             unconfigured = spectra.fail(*words, code=3)

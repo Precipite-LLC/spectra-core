@@ -16,7 +16,7 @@ use zcash_client_backend::proto::compact_formats::CompactBlock;
 use zcash_client_backend::proto::service::{
     BlockId, BlockRange, ChainSpec, Empty, GetAddressUtxosArg, GetAddressUtxosReply,
     GetAddressUtxosReplyList, GetSubtreeRootsArg, LightdInfo, RawTransaction, SendResponse,
-    SubtreeRoot, TreeState, TxFilter,
+    SubtreeRoot, TransparentAddressBlockFilter, TreeState, TxFilter,
 };
 use zcash_keys::keys::UnifiedFullViewingKey;
 use zcash_protocol::consensus::{NetworkType, NetworkUpgrade, Parameters};
@@ -212,6 +212,28 @@ impl Streamer {
         })
     }
 
+    /// The transactions of the asked blocks that pay the address or spend
+    /// what it held.
+    fn moved(&self, filter: TransparentAddressBlockFilter) -> Result<Vec<RawTransaction>, Status> {
+        let state = self.0.lock().unwrap();
+        let range = filter
+            .range
+            .ok_or_else(|| Status::invalid_argument("range"))?;
+        let blocks = range.start.map_or(0, |b| b.height)..=range.end.map_or(0, |b| b.height);
+        Ok(state
+            .chain
+            .moved
+            .iter()
+            .filter(|(address, _)| *address == filter.address)
+            .filter_map(|(_, txid)| state.chain.transactions.get(txid))
+            .map(|(data, height)| RawTransaction {
+                data: data.clone(),
+                height: u64::from(*height),
+            })
+            .filter(|transaction| blocks.contains(&transaction.height))
+            .collect())
+    }
+
     fn transaction(&self, filter: TxFilter) -> Result<RawTransaction, Status> {
         let state = self.0.lock().unwrap();
         let txid: [u8; 32] = filter
@@ -335,6 +357,15 @@ impl tower::Service<http::Request<Body>> for Streamer {
                     let s = this.clone();
                     Grpc::new(tonic_prost::ProstCodec::default())
                         .unary(Unary(move |arg: GetAddressUtxosArg| s.utxos(arg)), request)
+                        .await
+                }
+                "GetTaddressTxids" => {
+                    let s = this.clone();
+                    Grpc::new(tonic_prost::ProstCodec::default())
+                        .server_streaming(
+                            Streaming(move |filter: TransparentAddressBlockFilter| s.moved(filter)),
+                            request,
+                        )
                         .await
                 }
                 "GetTransaction" => {

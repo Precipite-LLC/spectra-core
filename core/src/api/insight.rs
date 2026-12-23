@@ -7,6 +7,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::api::http::{HttpClient, RetryProfile, race};
 use crate::api::utxo::{Txid, UtxoInput, VerifiedOutput};
+use crate::registry::Chain;
 
 #[derive(Debug, Deserialize)]
 struct InsightAddress {
@@ -156,6 +157,43 @@ impl InsightClient {
         path: &str,
     ) -> Result<T, ApiError> {
         self.client.get_path(&self.endpoints, path).await
+    }
+
+    /// Whether every server named `chain`'s network
+    /// ([`named_as`](crate::api::network::named_as)): `GET /status` says
+    /// whether the node is on the testnet, dcrdata's at the top of its answer
+    /// and BitPay's Insight under `info`.
+    pub(crate) async fn verify_network(&self, chain: Chain) -> Result<bool, ApiError> {
+        #[derive(Deserialize)]
+        struct Status {
+            testnet: Option<bool>,
+            #[serde(rename = "blocks")]
+            _blocks: serde::de::IgnoredAny,
+        }
+        #[derive(Deserialize)]
+        #[serde(untagged)]
+        enum Answer {
+            Top(Status),
+            Under { info: Status },
+        }
+        let name = |testnet: bool| if testnet { "testnet" } else { "mainnet" };
+        let expected = name(chain.is_testnet());
+        if self.endpoints.is_empty() {
+            return Err(ApiError::NoEndpoint);
+        }
+        let mut all = true;
+        for url in self.endpoints.iter() {
+            let named = self
+                .client
+                .get_path(std::slice::from_ref(url), "/status")
+                .await
+                .map(|answer: Answer| {
+                    let (Answer::Top(status) | Answer::Under { info: status }) = answer;
+                    status.testnet.map(|testnet| name(testnet).to_string())
+                });
+            all &= crate::api::network::named_as(chain, url, named, expected)?;
+        }
+        Ok(all)
     }
 
     pub async fn fetch_balance(&self, address: &str) -> Result<DcrBalance, ApiError> {

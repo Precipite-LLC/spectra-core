@@ -422,11 +422,11 @@ if __name__ == '__main__':
         view = vectors['private_view_key']
         other = view[:-2] + ('00' if view[-2:] != '00' else '01')
         watch.fail('wallet', 'watch', '--chain', 'monero', '--name', 'ViewXmr', '--address', address,
-                      '--view-key', other)
+                      '--view-key-env', 'SPECTRA_KEY', env={'SPECTRA_KEY': other})
         watch.fail('wallet', 'watch', '--chain', 'monero', '--name', 'ViewXmr', '--address', subaddress[(0, 1)],
-                      '--view-key', view)
+                      '--view-key-env', 'SPECTRA_KEY', env={'SPECTRA_KEY': view})
         watch.run('wallet', 'watch', '--chain', 'monero', '--name', 'ViewXmr', '--address', address,
-                     '--view-key', view)
+                     '--view-key-env', 'SPECTRA_KEY', env={'SPECTRA_KEY': view})
         watch.run('endpoints','add','--chain','monero','--api','monero-daemon-rpc','--capabilities','fee,broadcast,verification',endpoint)
         watched = watch.run('send', 'sync-monero', 'ViewXmr')['sync']
         assert watched['complete'] and not watched['spends_known'], watched

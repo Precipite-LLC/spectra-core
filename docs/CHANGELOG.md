@@ -1,5 +1,161 @@
 # Changelog
 
+## Beta 299: Quote sends with options; fail sends on two servers' word; salvage unreadable stores
+
+- **A send with options is quoted at what it costs**
+  (`service/owned_send.rs`; before: the default transaction's fee, with none
+  shown or held to once an option was applied)
+  - A fee rate, chosen coins, further recipients and a Monero priority price
+    the quote, and a build above it is refused in the one-call path too.
+- **A NEAR token payment's quote holds the deposit that registers its
+  recipient** (`send_stage/near.rs`; before: the gas budget alone): a build
+  above it is refused, and so is a deposit above 0.1 NEAR.
+- **A TON multisig order states what forwarding it costs**
+  (`multisig/ton.rs`; before: 0), and is refused when the multisig's balance
+  does not cover the amount and that fee, since it would execute and send
+  nothing.
+- **A multisig session warns of a high network fee** by a send's rule
+  (`MultisigSession.warnings`), and the warning names the asset it compares
+  (`ReviewWarning::HighFee.symbol`).
+- **A Safe transaction is executed in a send of its owner's own**
+  (`build_safe_execution`, `spectra multisig execute`; before: signed and
+  broadcast in one call, at a fee no review showed)
+  - It is reviewed, signed, stored, polled and cancelled as any send, and is
+    refused where the Safe would no longer run it.
+  - `submit_multisig` takes the session alone, and refuses a Safe's.
+- **An XRP Ledger or Aptos MultiKey session's submission has a history
+  record** that is polled and closed as a send's is
+  (`multisig/{mod,xrp,aptos}.rs`)
+  - Until it settles the session takes no signatures and is not discarded; one
+    whose transaction failed can be.
+  - An XRP Ledger session stored before does not open: it now holds the ledger
+    it was read at.
+- **Every pending EVM transaction the wallet submitted can be cancelled**
+  (`service/history_derived.rs`, `service/owned_send.rs`)
+  - A replacement is built from the stored send (before: read from a node, so
+    refused once none knew it).
+  - A speed-up is offered only for a plain payment of the coin.
+- **An accepted Bitcoin replacement marks every send it replaced**
+  (`send_stage/fee_bump.rs`; before: only the one it was built from, so a
+  payment sped up without success and then cancelled stayed pending).
+- **A Bitcoin stake is called unregistrable only once two servers show it**
+  (`service/staking_babylon.rs`), and the refusal says that no bitcoin was sent
+  and to discard it.
+- **The rejected submission outcome and send status are gone**
+  (`send/stages.rs`): nothing assigned them, and a node's refusal does not
+  prove that a transaction can never be valid.
+- **A send is recorded as failed on two servers' word**
+  (`service/pending_status.rs`; before: the first to answer), or the only one
+  the network has
+  - So is any outcome of a send that shares a nonce or coins with another.
+  - A history page confirms a pending send and never fails one
+    (`service/transactions.rs`).
+  - Two endpoints on one server count once where a UTXO transaction's
+    confirmation takes two (`api/utxo.rs`; before: twice).
+- **WhatsOnChain, BCH REST, Insight and Kaspa REST servers are asked their
+  network** (`api/network.rs`; before: read unasked)
+  - One that names another network is not used. One that names none is read
+    from, counts towards no proof and takes a broadcast only when built in.
+- **An expired shielded Zcash send closes as failed**
+  (`send_stage/zcash_unlanded.rs`; before: pending for good)
+  - Two lightwalletd servers must be 1,000 blocks past its expiry, not know it
+    and list it in no block it could be in.
+  - A TEX payment is judged by what moved at its one-time address
+    (`GetTaddressTxids`).
+- **An expired Tron send closes where its reference block is empty**
+  (`send_stage/tron.rs`): the nearest block before it that is not, at most 20
+  back, stands in for it.
+- **What a Filecoin `f2` recipient is takes two servers**
+  (`send_stage/filecoin.rs`; before: one, whose omission turned a contract's
+  call into a bare transfer).
+- **A Hedera send is judged by the submission that ran**
+  (`api/hedera_mirror.rs`; before: by the first row listed, a duplicate's
+  included).
+- **A Solana token account is closed by the token programs' own rule**
+  (`api/solana_json_rpc.rs`, `send_stage/solana.rs`)
+  - An empty frozen account closes; one with a confidential balance, a
+    confidential withheld fee or an extension that cannot be read does not.
+  - Each account is read again before signing.
+- **A payment no one can return is refused on every network**
+  (`Chain::unspendable_addresses`, `refuse_lost_payment`; before: on EVM
+  alone)
+  - It covers the addresses no one can spend from, and a token or NFT sent to
+    its own contract, mint, jetton master, package, metadata object or
+    collection.
+  - It holds for sends, account closings, and multisig sessions built, imported
+    or signed.
+- **One rule says what an address is and how it is spelled**
+  (`validation/address.rs`): `normalize_address` answers the validator's own
+  form (before: a second list's), so an uppercase silent payment address is
+  kept in lowercase; and `parse_bitcoin_address`, which passed `bcrt` and any
+  witness version, is deleted.
+- **A Cardano dApp transaction lists what it takes from scripts**
+  (`DappTransactionReview.script_spends`), whose funds the wallet's signature
+  may unlock.
+- **USDC and USDT say where their issuer does not issue them**
+  (`data/tokens.toml`): USDC on Scroll, Mantle and BNB Smart Chain, USDT on BNB
+  Smart Chain and opBNB.
+- **A store that cannot be read gives up its secrets before it is deleted**
+  (`service/unreadable_store.rs`, `wallet_db/unreadable.rs`, `spectra wallet
+  salvage`)
+  - `unreadable_store` lists its wallets and says whether the list is complete;
+    `reveal_seed_phrase` and `export_unreadable_wallet_key` give each secret.
+  - `discard_state` refuses a store whose list is not complete unless
+    `accept_unlisted` is set (`--accept-unlisted`).
+  - A damaged `wallets` table is listed in part, and an older build's
+    `history_records` table is reported as unreadable (before: neither could be
+    deleted).
+- **A send request carries no password** (`SendExecutionRequest`): a send
+  stored before fails its digest, so it no longer loads and is not polled, and
+  a submitted one keeps what it reserves.
+- **A funds scan's phrase and a multisig signature's password are wiped**
+  (`service/funds_scan.rs`, `service/multisig/`), and an MWEB output's shared
+  secret is redacted in `Debug`.
+- **The CLI takes no passphrase or viewing key as an argument**
+  (`rescan --passphrase-file/-env`, `wallet watch --view-key-file/-env`;
+  before: `--passphrase` and `--view-key`, which other processes can read), and
+  one that is named and empty is refused.
+- **A test does not wait for the drive at each commit**
+  (`wallet_db/connection.rs`): the app's commits do, and one test holds them
+  to it.
+
+Measured:
+
+- 2026-12-23, read-only: the built-in WhatsOnChain, BCH REST, Insight and
+  Kaspa REST endpoints name their networks, and the three built-in Zcash
+  servers answer `GetTaddressTxids`
+  ([audits/security](../audits/security/notes.md)).
+- 2026-12-23, development machine: core's unit tests run in 366 s → 50 s once
+  a test no longer waits for the drive.
+
+Tests: 59 new, 3 removed
+
+- Status and expiry 13: a send failed or closed on one server's word, a
+  server of an unknown network counted, a shielded Zcash send closed while it
+  could land, a duplicate Hedera row read as the outcome.
+- Multisig 17: a Safe executed twice, unreviewed or altered; a submission that
+  is lost or closed on another's proof; an order that sends nothing; a high
+  fee unwarned.
+- Quotes 8: options, a Monero priority or a NEAR deposit left out of the fee.
+- Recipients 7: an address no one can spend from, a token sent to itself, an
+  `f2` recipient on one server's word.
+- Replacements 4: a stuck send that cannot be cancelled, a speed-up offered
+  for a call.
+- Unreadable store and secrets 6: a wallet deleted before its secret is shown
+  or its loss accepted, a secret printed or left in memory.
+- Solana 2, Bitcoin staking 1 and Cardano 1: an account closed against its
+  program's rule, a landed registration called lost, a script's funds not
+  shown.
+
+Docs: `CHAIN-SUPPORT.md` (send review, multisig, endpoints, and the sections
+  of the networks above), `ARCHITECTURE.md` (errors), `tests/README.md`,
+  `OPEN-ITEMS.md`, `audits/security/`.
+
+Total: 154 .rs files changed (3 new), +8,427 −1,815 lines; data:
+  `core/data/tokens.toml`, six acceptance files, three string tables (31
+  sentences added, 13 removed, one reworded); dependencies unchanged;
+  `cargo test` passing 2374 → 2430.
+
 ## Beta 298: Hold builds to their quotes; discard unsent sends; bind sealed secrets
 
 - **A build is refused when it costs more than its quote on every network that

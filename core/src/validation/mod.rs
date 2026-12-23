@@ -10,6 +10,8 @@ pub mod address;
 use crate::derivation::phrase::{PhraseProblem, PhraseWordlist};
 use crate::derivation::setup::WalletSecretFormat;
 use crate::registry::Chain;
+use crate::secrets::Redacted;
+use zeroize::{Zeroize, Zeroizing};
 
 /// A phrase length a network takes, the format phrases of that length are
 /// read in, and the secret such a phrase carries.
@@ -77,7 +79,7 @@ pub(crate) const STANDARD_SEED_PHRASE_WORD_COUNTS: [u32; 5] = [12, 15, 18, 21, 2
 /// rather than deciding when to ask. `language` and `word_count` are the
 /// user's overrides; `None` asks core to read each from the words, which is
 /// what both the import page and a file-fed import want.
-#[derive(uniffi::Record, Debug, Clone, PartialEq)]
+#[derive(uniffi::Record, Clone, PartialEq)]
 pub struct SeedPhraseCheck {
     pub words: Vec<String>,
     /// A code from [`seed_phrase_languages`], or `None` to detect it.
@@ -87,6 +89,30 @@ pub struct SeedPhraseCheck {
     /// The network the phrase is for, whose formats it is judged in, or
     /// `None` for BIP-39 on no network.
     pub chain: Option<Chain>,
+}
+
+/// Without the words.
+impl std::fmt::Debug for SeedPhraseCheck {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let Self {
+            words: _,
+            language,
+            word_count,
+            chain,
+        } = self;
+        f.debug_struct("SeedPhraseCheck")
+            .field("words", &Redacted)
+            .field("language", language)
+            .field("word_count", word_count)
+            .field("chain", chain)
+            .finish()
+    }
+}
+
+impl Zeroize for SeedPhraseCheck {
+    fn zeroize(&mut self) {
+        self.words.zeroize();
+    }
 }
 
 /// A wordlist, as a picker offers it or a verdict names it.
@@ -103,7 +129,7 @@ pub struct SeedPhraseLanguage {
 /// `problem` is the one thing to say under the field; the rest is what a UI
 /// needs to size its grid, colour individual words and enable its button, and
 /// is derived from the same pass so the parts can never disagree.
-#[derive(uniffi::Record, Debug, Clone)]
+#[derive(uniffi::Record, Clone)]
 pub struct SeedPhraseVerdict {
     /// The entries normalized: trimmed, lowercased, blanks dropped.
     pub words: Vec<String>,
@@ -129,6 +155,43 @@ pub struct SeedPhraseVerdict {
     /// What is wrong with the entry, or `None` while it is unfinished or
     /// already valid. A front end words it.
     pub problem: Option<SeedPhraseProblem>,
+}
+
+/// Without the words, the misspelled ones included.
+impl std::fmt::Debug for SeedPhraseVerdict {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let Self {
+            words: _,
+            word_count,
+            word_count_inferred,
+            language,
+            language_detected,
+            format,
+            invalid_words: _,
+            is_complete,
+            is_valid,
+            problem,
+        } = self;
+        f.debug_struct("SeedPhraseVerdict")
+            .field("words", &Redacted)
+            .field("word_count", word_count)
+            .field("word_count_inferred", word_count_inferred)
+            .field("language", language)
+            .field("language_detected", language_detected)
+            .field("format", format)
+            .field("invalid_words", &Redacted)
+            .field("is_complete", is_complete)
+            .field("is_valid", is_valid)
+            .field("problem", problem)
+            .finish()
+    }
+}
+
+impl Zeroize for SeedPhraseVerdict {
+    fn zeroize(&mut self) {
+        self.words.zeroize();
+        self.invalid_words.zeroize();
+    }
 }
 
 /// Why a seed-phrase entry is not a phrase, once there is something to say.
@@ -199,14 +262,16 @@ pub(crate) fn bip39_code_and_name(language: bip39::Language) -> (&'static str, &
 #[uniffi::export]
 pub fn seed_word_suggestions(check: SeedPhraseCheck, prefix: String, limit: u32) -> Vec<String> {
     use crate::derivation::phrase::wordlists;
-    let prefix = prefix.trim().to_lowercase();
+    let check = Zeroizing::new(check);
+    let prefix = Zeroizing::new(prefix);
+    let prefix = Zeroizing::new(prefix.trim().to_lowercase());
     if prefix.is_empty() || limit == 0 {
         return Vec::new();
     }
-    let language = check
-        .language
-        .clone()
-        .or_else(|| check_seed_phrase(check.clone()).language.map(|l| l.code));
+    let language = check.language.clone().or_else(|| {
+        let verdict = Zeroizing::new(check_seed_phrase((*check).clone()));
+        verdict.language.as_ref().map(|list| list.code.clone())
+    });
     let mut suggestions: Vec<String> = Vec::new();
     for list in formats_for(check.chain).into_iter().flat_map(wordlists) {
         if language
@@ -233,6 +298,7 @@ pub fn seed_word_suggestions(check: SeedPhraseCheck, prefix: String, limit: u32)
 /// the slots in order.
 #[uniffi::export]
 pub fn seed_phrase_words_from_text(text: String) -> Vec<String> {
+    let text = Zeroizing::new(text);
     text.split(|c: char| c.is_whitespace() || matches!(c, ',' | ';' | '|' | '·' | '、' | '，'))
         .map(|token| token.trim_matches(|c: char| c.is_ascii_punctuation() || c.is_ascii_digit()))
         .filter(|token| !token.is_empty() && !token.chars().all(|c| c.is_ascii_digit()))
@@ -252,6 +318,7 @@ pub fn seed_phrase_words_from_text(text: String) -> Vec<String> {
 #[uniffi::export]
 pub fn check_seed_phrase(check: SeedPhraseCheck) -> SeedPhraseVerdict {
     use crate::derivation::phrase::{reads, word_counts, wordlists};
+    let check = Zeroizing::new(check);
     let formats = formats_for(check.chain);
     let mut allowed: Vec<u32> = formats
         .iter()
@@ -483,6 +550,7 @@ pub fn validate_wallet_password(
     password: String,
     confirmation: String,
 ) -> Option<WalletPasswordRejection> {
+    let (password, confirmation) = (Zeroizing::new(password), Zeroizing::new(confirmation));
     if password.is_empty() && confirmation.is_empty() {
         return None;
     }

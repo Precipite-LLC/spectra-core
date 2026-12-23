@@ -5426,7 +5426,7 @@ coinpaprika_id = "usdc-usd-coin"
 color = "blue"
 artwork_name = "usdc"
 tags = ["stablecoin"]
-description = "Circle-issued U.S. dollar stablecoin, designed to be fully reserved and redeemable 1:1 for dollars."
+description = "Circle-issued U.S. dollar stablecoin, designed to be fully reserved and redeemable 1:1 for dollars. Circle does not issue it on three networks: on Scroll and Mantle it is Ethereum's USDC held by the network's own bridge, and on BNB Smart Chain a token Binance pegs to it."
 
 [[deployments]]
 token_id = "usd-coin"
@@ -6042,7 +6042,7 @@ coinpaprika_id = "usdt-tether"
 color = "green"
 artwork_name = "usdt"
 tags = ["stablecoin"]
-description = "Tether USD stablecoin, a widely used dollar-pegged token for trading, payments, and on-chain settlement."
+description = "Tether USD stablecoin, a widely used dollar-pegged token for trading, payments, and on-chain settlement. Tether does not issue it on two networks: on BNB Smart Chain it is a token Binance pegs to it, and on opBNB that token bridged from BNB Smart Chain."
 
 [[deployments]]
 token_id = "tether"

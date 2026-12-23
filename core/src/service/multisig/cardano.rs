@@ -402,7 +402,7 @@ impl WalletService {
         wallet: &WalletState,
         stored: &mut StoredSession,
         signer_wallet_id: Option<String>,
-        password: Option<String>,
+        password: Option<zeroize::Zeroizing<String>>,
     ) -> Result<(), SpectraBridgeError> {
         let SessionBody::Cardano(session) = &stored.body else {
             return Err(SpectraBridgeError::failure("not a Cardano session"));
@@ -428,7 +428,7 @@ impl WalletService {
         let mnemonic = crate::secrets::wallet::load_mnemonic(
             &*self.secrets()?,
             &signer.id,
-            password.as_deref(),
+            password.as_deref().map(String::as_str),
         )?;
         let named = script.key_hashes();
         let keys = crate::derivation::cardano::cosigner_keys(

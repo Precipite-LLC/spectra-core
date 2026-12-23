@@ -339,6 +339,24 @@ async fn an_order_is_built_only_within_what_the_multisig_holds_and_awaits_its_pr
         .unwrap_err()
         .to_string();
     assert!(refusal.contains("cannot pay this"), "{refusal}");
+    // The multisig itself is no recipient, whichever way it is written.
+    let (workchain, id) = account(fixture()["multisig"]["raw"].as_str().unwrap());
+    for own in [
+        format!("{workchain}:{}", hex::encode(id)),
+        friendly_address(workchain, &id, false),
+        friendly_address(workchain, &id, true),
+    ] {
+        let itself = MultisigSpend {
+            to_address: own,
+            ..spend(1)
+        };
+        let refusal = service
+            .create_multisig("vault".into(), itself)
+            .await
+            .unwrap_err()
+            .to_string();
+        assert_eq!(refusal, "The recipient is this wallet's own address.");
+    }
     let brief = MultisigSpend {
         expires_in_secs: Some(60),
         ..spend(1)
@@ -476,7 +494,7 @@ async fn a_signer_proposes_and_approves_only_what_the_contract_would_take() {
     assert!(refusal.contains("already approved"), "{refusal}");
     for refusal in [
         service
-            .submit_multisig(created.id.clone(), None, None)
+            .submit_multisig(created.id.clone())
             .await
             .unwrap_err(),
         service
@@ -512,4 +530,62 @@ async fn a_signer_proposes_and_approves_only_what_the_contract_would_take() {
             .as_str()
             .unwrap()
     );
+}
+
+/// The multisig forwards an order's transfer at its own expense, at the
+/// masterchain's prices where that is the recipient's: the review states
+/// that fee, and an order the multisig cannot pay with it, which the
+/// contract would execute while sending nothing, is neither built nor given
+/// its last approval.
+#[tokio::test]
+async fn an_order_states_and_must_afford_what_forwarding_it_costs() {
+    use crate::registry::PaymentMemoKind;
+    use crate::send::payment_memo::PaymentMemo;
+    let (service, _server, live, _database) = wallets().await;
+    let flat = Chain::Ton.static_fee_units().unwrap();
+    let to = |workchain, comment: Option<&str>| MultisigSpend {
+        to_address: friendly_address(workchain, &destination().1, false),
+        memo: comment.map(|value| PaymentMemo {
+            kind: PaymentMemoKind::Comment,
+            value: value.into(),
+        }),
+        ..spend(1)
+    };
+    // Config param 24: 0.01 TON a message, and for each cell past its root
+    // 0.001 TON and 0.00001 TON a bit.
+    for (spend, fee) in [
+        (to(0, Some("rent")), flat),
+        (to(-1, None), flat + 10_000_000),
+        (
+            to(-1, Some("rent")),
+            flat + 10_000_000 + 1_000_000 + 64 * 10_000,
+        ),
+    ] {
+        let create = |balance: u128| {
+            live.lock().unwrap().balance = balance as u64;
+            service.create_multisig("vault".into(), spend.clone())
+        };
+        let whole = u128::from(TON) + fee;
+        let refusal = create(whole - 1).await.unwrap_err().to_string();
+        assert!(refusal.contains("cannot pay this"), "{refusal}");
+        assert_eq!(create(whole).await.unwrap().fee, fee.to_string());
+    }
+
+    let created = service
+        .create_multisig("vault".into(), to(-1, Some("rent")))
+        .await
+        .unwrap();
+    let proposed = sign(&service, &created, "t0").await.unwrap();
+    let shared: Value = serde_json::from_str(&proposed.data).unwrap();
+    live.lock().unwrap().order = Some(Order {
+        approvals: vec![0],
+        sent: false,
+        expiration: proposed.expires_at.unwrap(),
+        order: cell_from_boc(&STANDARD.decode(shared["order"].as_str().unwrap()).unwrap()).unwrap(),
+    });
+    live.lock().unwrap().balance -= 1;
+    let refusal = sign(&service, &created, "t2").await.unwrap_err();
+    assert!(refusal.contains("cannot pay this"), "{refusal}");
+    live.lock().unwrap().balance += 1;
+    assert!(sign(&service, &created, "t2").await.unwrap().complete);
 }

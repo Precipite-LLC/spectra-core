@@ -620,6 +620,16 @@ pub(crate) struct DappPlan {
     pub asset_changes: BTreeMap<CardanoAssetId, i128>,
     /// The outputs to addresses that are not the wallet's.
     pub outputs: Vec<DappOutput>,
+    /// What the transaction takes from scripts, by address: each input a
+    /// script locks, and each reward a script's account pays out.
+    ///
+    /// The wallet's signature can be what unlocks one. The ledger runs a
+    /// native script on the keys that witness the transaction, and a Plutus
+    /// script is told its required signers and inputs. Neither the
+    /// transaction nor the chain says whose the funds are, so they are in no
+    /// change above, and all are listed: the script that decides may lie in
+    /// a reference input.
+    pub script_spends: Vec<DappOutput>,
     /// The ADA that the collateral inputs the wallet signs for lose if a
     /// script fails; `None` when it signs for none.
     pub collateral: Option<u64>,
@@ -689,9 +699,14 @@ impl DappTransaction {
         };
         let mut ada_change: i128 = 0;
         let mut asset_changes: BTreeMap<CardanoAssetId, i128> = BTreeMap::new();
+        let mut script_spends = vec![];
         for reference in &self.inputs {
             let input = resolve(reference)?;
-            if signs(payment_credential(&input.address)) {
+            let credential = payment_credential(&input.address);
+            if matches!(credential, Some(Credential::Script(_))) {
+                script_spends.push(input.clone());
+            }
+            if signs(credential) {
                 ada_change -= i128::from(input.lovelace);
                 for (asset, quantity) in &input.assets {
                     *asset_changes.entry(asset.clone()).or_default() -= i128::from(*quantity);
@@ -762,6 +777,14 @@ impl DappTransaction {
         let mut withdrawal = 0u64;
         for (account, amount) in &self.withdrawals {
             let credential = payment_credential(account);
+            // A withdrawal of nothing only runs its script.
+            if matches!(credential, Some(Credential::Script(_))) && *amount > 0 {
+                script_spends.push(DappOutput {
+                    address: account.clone(),
+                    lovelace: *amount,
+                    assets: BTreeMap::new(),
+                });
+            }
             // Rewards the wallet's key withdraws are the wallet's ADA.
             if signs(credential) {
                 ada_change -= i128::from(*amount);
@@ -791,6 +814,7 @@ impl DappTransaction {
             ada_change,
             asset_changes,
             outputs,
+            script_spends,
             collateral,
             stake_changes,
             withdrawal,

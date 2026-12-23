@@ -26,7 +26,6 @@ use crate::send::stages::{
 };
 
 const NFT_REFUSAL: &str = "Only an EVM, Cardano or Bitcoin wallet holds NFTs.";
-const ZERO_ADDRESS: &str = "0x0000000000000000000000000000000000000000";
 
 /// One NFT a wallet holds.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, uniffi::Record)]
@@ -171,11 +170,7 @@ impl WalletService {
                     "The recipient is this wallet's own address.",
                 ));
             }
-            if recipient == ZERO_ADDRESS {
-                return Err(SpectraBridgeError::invalid(
-                    "An NFT cannot be sent to the zero address.",
-                ));
-            }
+            crate::send::flow::refuse_lost_payment(chain, &recipient, Some(&contract))?;
             let token_id = crate::api::evm_nft::canonical_uint256(&token_id)
                 .ok_or_else(|| SpectraBridgeError::invalid("Invalid token id"))?;
             let quantity = crate::api::evm_nft::canonical_uint256(&quantity)
@@ -231,7 +226,6 @@ impl WalletService {
             let request = crate::send::SendExecutionRequest {
                 chain_id: chain,
                 wallet_id: wallet_id.clone(),
-                password: None,
                 to_address: recipient.clone(),
                 amount_str: quantity.clone(),
                 contract_address: None,
@@ -385,7 +379,6 @@ impl WalletService {
         let request = crate::send::SendExecutionRequest {
             chain_id: chain,
             wallet_id: wallet_id.to_string(),
-            password: None,
             to_address: recipient.to_string(),
             amount_str: quantity.to_string(),
             contract_address: Some(asset.identifier()),

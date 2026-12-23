@@ -102,6 +102,9 @@ struct Ledger {
     /// The registered stake, where it stands and whether the committee
     /// has signed it.
     delegation: Option<(MsgCreateBtcDelegation, &'static str, bool)>,
+    /// How many more reads of it Babylon answers that it holds none, as
+    /// before the registration's block.
+    unseen: usize,
 }
 
 impl Ledger {
@@ -355,9 +358,12 @@ impl Ledger {
                     "voting_power": "1000", "jailed": self.provider_jailed}]
             })),
             ["babylon", "btcstaking", "v1", "btc_delegation", _] => match self.delegation() {
-                Some(delegation) => json(json!({"btc_delegation": delegation})),
-                None => ResponseTemplate::new(500).set_body_json(json!({"code": 2,
-                    "message": "codespace btcstaking code 1102: the BTC delegation is not found"})),
+                Some(delegation) if self.unseen == 0 => json(json!({"btc_delegation": delegation})),
+                held => {
+                    self.unseen -= usize::from(held.is_some());
+                    ResponseTemplate::new(500).set_body_json(json!({"code": 2,
+                    "message": "codespace btcstaking code 1102: the BTC delegation is not found"}))
+                }
             },
             ["cosmos", "auth", "v1beta1", "accounts", address] => json(json!({"account": {
                 "@type": "/cosmos.auth.v1beta1.BaseAccount", "address": address,
@@ -454,6 +460,7 @@ impl Staking {
             gas_used: 1_000_000,
             registrations: 0,
             delegation: None,
+            unseen: 0,
         }));
         let reads = ledger.clone();
         let server = MockServer::start().await;
@@ -928,8 +935,11 @@ async fn a_sealed_registering_wallet_signs_only_with_its_own_password() {
     assert!(staking.sent().is_empty());
 }
 
+/// A registration whose sequence another transaction used can never land,
+/// and its stake's bitcoin transaction never left the device: the refusal
+/// says to discard it, which gives its coins back to the next stake.
 #[tokio::test]
-async fn a_registration_overtaken_on_babylon_is_refused_and_nothing_reaches_bitcoin() {
+async fn a_stake_whose_registration_was_overtaken_is_discarded() {
     let staking = Staking::new().await;
     let built = staking.build(staking.stake()).await.unwrap();
     // The registering wallet sends something else after the review.
@@ -950,9 +960,40 @@ async fn a_registration_overtaken_on_babylon_is_refused_and_nothing_reaches_bitc
         overtaken.contains("can no longer reach Babylon Genesis"),
         "{overtaken}"
     );
+    assert_eq!(staking.ledger.lock().unwrap().registrations, 0);
+    assert!(staking.sent().is_empty());
+
+    let held = refusal(staking.build(staking.stake()).await);
+    assert!(held.contains("Insufficient funds"), "{held}");
+    let progress = staking.service.send_progress(signed.id.clone()).await;
+    assert!(progress.unwrap().can_discard);
+    staking.service.discard_send(signed.id).await.unwrap();
+    let again = staking.build(staking.stake()).await.unwrap();
+    let again = staking.sign(&again).await;
+    let registered = refusal(staking.broadcast(&again).await);
+    assert!(
+        registered.contains("took the stake's registration"),
+        "{registered}"
+    );
+}
+
+/// A registration that lands between the reads of the stake and of its
+/// wallet's sequence is what used the sequence: the stake waits for its
+/// committee, and is not told that it can never register.
+#[tokio::test]
+async fn a_registration_landing_while_it_is_read_is_not_overtaken() {
+    let staking = Staking::new().await;
+    let built = staking.build(staking.stake()).await.unwrap();
+    let signed = staking.sign(&built).await;
+    refusal(staking.broadcast(&signed).await);
+    staking.ledger.lock().unwrap().unseen = 1;
+    let pending = refusal(staking.broadcast(&signed).await);
+    assert!(
+        pending.contains("has not signed the stake yet"),
+        "{pending}"
+    );
     let ledger = staking.ledger.lock().unwrap();
-    assert_eq!(ledger.registrations, 0);
-    assert!(ledger.sent.is_empty());
+    assert_eq!((ledger.unseen, ledger.registrations), (0, 1));
 }
 
 #[tokio::test]

@@ -279,7 +279,6 @@ fn render_artifact(artifact: &SendArtifact) {
     for attempt in &artifact.attempts {
         let outcome = match attempt.outcome {
             SubmissionOutcome::Accepted => out::up("accepted"),
-            SubmissionOutcome::Rejected => out::down("rejected"),
             SubmissionOutcome::Uncertain => out::hint("uncertain"),
         };
         out::wide_field(9, "sent to", &format!("{}  {outcome}", attempt.endpoint));
@@ -318,20 +317,28 @@ fn review_warning_text(artifact: &SendArtifact, warning: &ReviewWarning) -> Stri
             "pays the TEX address in two transactions through a one-time address of yours, where {amount} {coin} waits to be shielded back if the second is never mined"
         ),
         ReviewWarning::HighFee {
+            amount,
+            symbol,
             fee_value,
             amount_value,
             currency,
             ..
-        } => high_fee_text(*fee_value, *amount_value, *currency),
+        } => high_fee_text(amount, symbol, *fee_value, *amount_value, *currency),
     }
 }
 
-/// Core's warning of a fee out of proportion to what is sent, both of which
-/// a review shows above it, with what core values the two at.
-fn high_fee_text(fee: Option<f64>, amount: Option<f64>, currency: FiatCurrency) -> String {
-    let text = "the network fee is a tenth or more of what is sent";
+/// Core's warning of a fee out of proportion to what is sent, with what core
+/// values the two at. The fee is shown above it.
+pub(super) fn high_fee_text(
+    sent: &str,
+    symbol: &str,
+    fee: Option<f64>,
+    amount: Option<f64>,
+    currency: FiatCurrency,
+) -> String {
+    let text = format!("the network fee is a tenth or more of the {sent} {symbol} sent");
     if fee.is_none() || amount.is_none() {
-        return text.into();
+        return text;
     }
     format!(
         "{text}: {} against {} {}",
@@ -384,6 +391,16 @@ fn render_operation(artifact: &SendArtifact, operation: &WalletOperation) {
         WalletOperation::RevokeApproval { token, spender } => {
             field("revokes", token);
             field("spender", spender);
+        }
+        WalletOperation::ExecuteSafe {
+            safe,
+            transaction,
+            nonce,
+            ..
+        } => {
+            field("executes", transaction);
+            field("safe", safe);
+            field("nonce", &nonce.to_string());
         }
         WalletOperation::CloseAccount {
             destination,

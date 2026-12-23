@@ -174,9 +174,51 @@ def checks(run):
             store.execute('UPDATE wallets SET payload = REPLACE(payload, ?, ?)', (fresh, stale))
         run.check('an unreadable store names the way out', FAILED,
                   'wallet', 'list', data=copy, contains='settings discard --yes')
+        solana = wallet_id(run, 'Acceptance SOL')
+        run.check('its wallets are listed', OK,
+                  '--json', 'wallet', 'salvage', data=copy, contains='"name":"Acceptance SOL"')
+        run.check('printing one\'s phrase asks for --yes', USAGE, 'wallet', 'salvage', solana, data=copy)
+        run.check('and prints it', OK,
+                  '--json', 'wallet', 'salvage', solana, '--yes', data=copy, contains=f'"seedPhrase":"{LEGAL}"')
         run.check('discarding it asks for --yes', USAGE, 'settings', 'discard', data=copy)
         run.check('discards it', OK, 'settings', 'discard', '--yes', data=copy)
         run.check('and starts an empty store', OK, 'wallet', 'list', data=copy, contains='no wallets yet')
+    with tempfile.TemporaryDirectory() as copy:
+        shutil.copytree(run.data, copy, dirs_exist_ok=True)
+        database = pathlib.Path(copy) / 'spectra.sqlite'
+        store = sqlite3.connect(database)
+        store.execute('PRAGMA wal_checkpoint(TRUNCATE)')
+        (root,), = store.execute("SELECT rootpage FROM sqlite_schema WHERE name = 'wallets'")
+        (size,), = store.execute('PRAGMA page_size')
+        store.close()
+        with open(database, 'r+b') as file:
+            file.seek((root - 1) * size)
+            file.write(b'\xff' * size)
+        run.check('one that may hold more than is listed names the flag that accepts it', REJECTED,
+                  'settings', 'discard', '--yes', data=copy, contains='--accept-unlisted')
+        run.check('and goes once that is accepted', OK,
+                  'settings', 'discard', '--yes', '--accept-unlisted', data=copy)
+
+    # The phrase is all most scans have. A passphrase is read as it is
+    # written: its spaces count, the file's line ending does not.
+    run.section('a scan\'s passphrase')
+
+    def scanned(*args, **env):
+        status, output = run.spectra('--json', 'rescan', '--dry-run', '--chain', 'Ethereum', *args,
+                                     SPECTRA_SEED=LEGAL, **env)
+        return [row['address'] for row in json.loads(output)['candidates']] if status == OK else output
+
+    passphrase = run.data / 'passphrase'
+    passphrase.write_text(' two words \n')
+    plain, spaced = scanned(), scanned('--passphrase-file', str(passphrase))
+    run.holds('a phrase alone is asked for none', isinstance(plain, list) and plain, plain)
+    run.holds('a file and a variable give the same one',
+              isinstance(spaced, list) and spaced == scanned('--passphrase-env', 'EXTRA', EXTRA=' two words '), spaced)
+    run.holds('which derives other addresses than none, or than one without its spaces',
+              spaced not in (plain, scanned('--passphrase-env', 'EXTRA', EXTRA='two words')), spaced)
+    run.check('an empty one is not taken for none', USAGE,
+              'rescan', '--dry-run', '--chain', 'Ethereum', '--passphrase-file', '/dev/null', SPECTRA_SEED=LEGAL,
+              contains='the passphrase is empty')
 
     run.section('sealed secrets')
     run.check('export returns the phrase it sealed', OK,
@@ -220,9 +262,11 @@ def checks(run):
     run.section('monero keys and proofs')
     vectors = json.loads((ROOT / 'core/tests/fixtures/monero-proofs.json').read_text())
     official = vectors['b']
+    view_key = run.data / 'view.hex'
+    view_key.write_text(official['private_view_key'] + '\n')
     run.check('watches a wallet by its view key', OK,
               'wallet', 'watch', '--chain', 'Monero', '--name', 'Watch B', '--address', official['address'],
-              '--view-key', official['private_view_key'])
+              '--view-key-file', str(view_key))
     run.check('its spend key upgrades it', OK,
               'wallet', 'import', '--chain', 'Monero', '--name', 'Spend B', '--private-key-env', 'SPECTRA_KEY',
               SPECTRA_KEY=official['private_spend_key'], contains='Watch B')
@@ -249,7 +293,7 @@ def checks(run):
     other = json.loads((ROOT / 'core/tests/fixtures/monero-subaddresses.json').read_text())['networks'][0]
     run.check('watches another wallet', OK,
               'wallet', 'watch', '--chain', 'Monero', '--name', 'Watch XMR', '--address', other['primary'],
-              '--view-key', other['private_view_key'])
+              '--view-key-env', 'SPECTRA_KEY', SPECTRA_KEY=other['private_view_key'])
     run.check('which refuses another wallet\'s key images', REJECTED,
               'wallet', 'import-key-images', 'Watch XMR', '--file', str(images))
     run.check('and a file that is not key images', REJECTED,

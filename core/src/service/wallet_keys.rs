@@ -192,26 +192,10 @@ impl WalletService {
                 };
                 (format, zeroize::Zeroizing::new(key))
             }
-            (
-                WalletSigning::PrivateKey { .. },
-                WalletKeyKind::MoneroSpendKey | WalletKeyKind::MoneroViewKey,
-            ) => {
+            (WalletSigning::PrivateKey { .. }, kind) => {
                 let key =
                     crate::secrets::wallet::load_private_key(&*store()?, &wallet.id, password)?;
-                let keys = crate::derivation::dispatch::derive_from_private_key(
-                    chain,
-                    key.to_string(),
-                    false,
-                    false,
-                )?
-                .private_key_hex
-                .unwrap_or_default();
-                monero_key(kind, &keys)
-            }
-            (WalletSigning::PrivateKey { .. }, _) => {
-                let key =
-                    crate::secrets::wallet::load_private_key(&*store()?, &wallet.id, password)?;
-                export_private_key(chain, &key)?
+                imported_key(chain, kind, &key)?
             }
             (WalletSigning::SeedPhrase { .. }, kind) => {
                 let crate::secrets::wallet::Mnemonic { phrase, overrides } =
@@ -325,6 +309,63 @@ fn monero_key(kind: WalletKeyKind, keys: &str) -> (WalletSecretFormat, zeroize::
         format,
         zeroize::Zeroizing::new(half.unwrap_or_default().to_string()),
     )
+}
+
+/// The key a wallet was imported from, in hex as it is stored, written as
+/// `kind` on `chain`.
+fn imported_key(
+    chain: Chain,
+    kind: WalletKeyKind,
+    key: &str,
+) -> Result<(WalletSecretFormat, zeroize::Zeroizing<String>), SpectraBridgeError> {
+    match kind {
+        WalletKeyKind::MoneroSpendKey | WalletKeyKind::MoneroViewKey => {
+            let keys = crate::derivation::dispatch::derive_from_private_key(
+                chain,
+                key.to_string(),
+                false,
+                false,
+            )?
+            .private_key_hex
+            .unwrap_or_default();
+            Ok(monero_key(kind, &keys))
+        }
+        _ => export_private_key(chain, key),
+    }
+}
+
+/// The key the wallet `wallet_id` was imported from, read without its row:
+/// as `chain`'s wallets import it, or in the hex it is stored in where no
+/// row says which network it is for.
+pub(super) fn export_stored_key(
+    store: &dyn SecretStore,
+    wallet_id: &str,
+    chain: Option<Chain>,
+    password: Option<&str>,
+) -> Result<WalletKeyExport, SpectraBridgeError> {
+    let key = crate::secrets::wallet::load_private_key(store, wallet_id, password)?;
+    let kind = match chain {
+        Some(chain) if chain.scans_for_balance() => WalletKeyKind::MoneroSpendKey,
+        _ => WalletKeyKind::PrivateKey,
+    };
+    let (format, value) = match chain {
+        Some(chain) => imported_key(chain, kind, &key)?,
+        // Cardano's extended key and Hedera's DER are stored as they are;
+        // every other key is 32 bytes.
+        None => (
+            match key.len() {
+                64 => WalletSecretFormat::HexSecret32,
+                128 => WalletSecretFormat::CardanoExtendedKey,
+                _ => WalletSecretFormat::HederaPrivateKey,
+            },
+            key,
+        ),
+    };
+    Ok(WalletKeyExport {
+        kind,
+        format: format.into(),
+        value: value.to_string(),
+    })
 }
 
 /// A key in hex, written in its network's export encoding.

@@ -73,7 +73,6 @@ mod nft_tests {
             request: crate::send::SendExecutionRequest {
                 chain_id: crate::registry::Chain::Ethereum,
                 wallet_id: "wallet".into(),
-                password: None,
                 to_address: RECIPIENT.into(),
                 amount_str: quantity.into(),
                 contract_address: None,
@@ -428,7 +427,6 @@ mod zcash_shielded_tests {
             request: crate::send::SendExecutionRequest {
                 chain_id: crate::registry::Chain::Zcash,
                 wallet_id: "wallet".into(),
-                password: None,
                 to_address: recipient.into(),
                 amount_str: amount.into(),
                 contract_address: None,
@@ -649,7 +647,6 @@ mod near_storage_refund_tests {
             request: crate::send::SendExecutionRequest {
                 chain_id: crate::registry::Chain::Near,
                 wallet_id: "wallet".into(),
-                password: None,
                 to_address: ACCOUNT.into(),
                 amount_str: "0.00125".into(),
                 contract_address: None,
@@ -829,7 +826,6 @@ mod monero_tests {
             request: crate::send::SendExecutionRequest {
                 chain_id: crate::registry::Chain::Monero,
                 wallet_id: "wallet".into(),
-                password: None,
                 to_address: FIRST.into(),
                 amount_str: "0.3".into(),
                 contract_address: None,
@@ -985,7 +981,6 @@ mod transfer_binding_tests {
             request: SendExecutionRequest {
                 chain_id: chain,
                 wallet_id: "wallet".into(),
-                password: None,
                 to_address: recipient.into(),
                 amount_str: amount.into(),
                 contract_address: token.map(|(contract, _)| contract.into()),
@@ -2101,7 +2096,6 @@ mod high_fee_tests {
         SendExecutionRequest {
             chain_id: chain,
             wallet_id: "wallet".into(),
-            password: None,
             to_address: RECIPIENT.into(),
             amount_str: amount.into(),
             contract_address: token.map(|(contract, _)| contract.into()),
@@ -2134,7 +2128,7 @@ mod high_fee_tests {
     }
 
     fn is_high(request: &SendExecutionRequest, fee: &str, values: ReviewValues) -> bool {
-        ReviewWarning::high_fee(request, fee, &values).is_some()
+        ReviewWarning::high_fee(request, "SYM", fee, &values).is_some()
     }
 
     /// A tenth of the amount is high and one unit less is not. Where a tenth
@@ -2156,12 +2150,14 @@ mod high_fee_tests {
         assert_eq!(
             ReviewWarning::high_fee(
                 &request(Chain::Ethereum, "1.0", None),
+                "SYM",
                 "0.2",
                 &worth(Some(400.0), Some(2_000.0)),
             ),
             Some(ReviewWarning::HighFee {
                 fee: "0.2".into(),
                 amount: "1".into(),
+                symbol: "SYM".into(),
                 fee_value: Some(200.0),
                 amount_value: Some(1_000.0),
                 currency: FiatCurrency::Eur,
@@ -2204,7 +2200,7 @@ mod high_fee_tests {
         assert!(!is_high(&several, "0.00001", ReviewValues::default()));
         assert!(!is_high(&several, "0.00002999", ReviewValues::default()));
         let Some(ReviewWarning::HighFee { amount, .. }) =
-            ReviewWarning::high_fee(&several, "0.00003", &ReviewValues::default())
+            ReviewWarning::high_fee(&several, "SYM", "0.00003", &ReviewValues::default())
         else {
             panic!("a tenth of everything sent is high");
         };
@@ -2219,7 +2215,7 @@ mod high_fee_tests {
             crate::amount::input::parse_raw_amount(amount, 18).unwrap();
             let mut request = request(Chain::Ethereum, amount, None);
             let Some(ReviewWarning::HighFee { amount: sent, .. }) =
-                ReviewWarning::high_fee(&request, "0.02", &ReviewValues::default())
+                ReviewWarning::high_fee(&request, "SYM", "0.02", &ReviewValues::default())
             else {
                 panic!("{amount:?} is compared");
             };
@@ -2371,6 +2367,7 @@ mod high_fee_tests {
                 [ReviewWarning::HighFee {
                     fee: "0.01".into(),
                     amount: "0.1".into(),
+                    symbol: "SYM".into(),
                     fee_value: None,
                     amount_value: None,
                     currency: FiatCurrency::Usd,

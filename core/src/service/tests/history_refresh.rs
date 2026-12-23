@@ -644,7 +644,7 @@ async fn history_identity_merges_sends_on_the_exact_network_and_rejects_deleted_
     service.upsert_wallet(w).await.unwrap();
     let page = EvmHistoryPageDecoded {
         native: vec![EvmNativeTransferItem {
-            status: crate::store::wallet_domain::TransactionStatus::Failed,
+            status: crate::store::wallet_domain::TransactionStatus::Confirmed,
             from_address: "0x1111111111111111111111111111111111111111".into(),
             to_address: "0x2222222222222222222222222222222222222222".into(),
             amount_decimal: "1".into(),
@@ -667,7 +667,7 @@ async fn history_identity_merges_sends_on_the_exact_network_and_rejects_deleted_
     .remove(0);
     assert_eq!(
         fetched.status,
-        crate::store::wallet_domain::TransactionStatus::Failed
+        crate::store::wallet_domain::TransactionStatus::Confirmed
     );
     assert_eq!(fetched.asset_display_name, "Test Ethereum");
     assert_eq!(fetched.symbol, "tETH");
@@ -689,7 +689,7 @@ async fn history_identity_merges_sends_on_the_exact_network_and_rejects_deleted_
     assert_eq!(stored.len(), 1);
     assert_eq!(
         stored[0].status,
-        crate::store::wallet_domain::TransactionStatus::Failed
+        crate::store::wallet_domain::TransactionStatus::Confirmed
     );
     assert_eq!(stored[0].chain_id, Chain::EthereumSepolia);
     let mut wrong_network = fetched.clone();

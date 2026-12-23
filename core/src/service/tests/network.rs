@@ -43,7 +43,7 @@ async fn rollup_actual_cost_uses_mined_block_oracle_for_success_and_revert() {
         .await;
         let receipt = service(&server)
             .await
-            .evm_transaction_status(Chain::WorldChain, "0x11".into())
+            .evm_send_status(Chain::WorldChain, None, "0x11")
             .await
             .unwrap()
             .unwrap();
@@ -78,7 +78,7 @@ async fn historical_pre_operator_receipt_has_zero_operator_charge() {
     .await;
     let receipt = service(&server)
         .await
-        .evm_transaction_status(Chain::WorldChain, "0x11".into())
+        .evm_send_status(Chain::WorldChain, None, "0x11")
         .await
         .unwrap()
         .unwrap();
@@ -103,7 +103,7 @@ async fn wrong_block_cannot_establish_a_historical_zero_charge() {
         .await;
     let receipt = service(&server)
         .await
-        .evm_transaction_status(Chain::WorldChain, "0x11".into())
+        .evm_send_status(Chain::WorldChain, None, "0x11")
         .await
         .unwrap()
         .unwrap();
@@ -122,7 +122,7 @@ async fn fee_model_without_operator_charge_needs_no_operator_oracle() {
     }])
     .unwrap();
     let receipt = service
-        .evm_transaction_status(Chain::CeloSepolia, "0x11".into())
+        .evm_send_status(Chain::CeloSepolia, None, "0x11")
         .await
         .unwrap()
         .unwrap();
@@ -152,7 +152,7 @@ async fn missing_or_malformed_rollup_components_remain_unknown() {
             .await;
         let receipt = service(&server)
             .await
-            .evm_transaction_status(Chain::WorldChain, "0x11".into())
+            .evm_send_status(Chain::WorldChain, None, "0x11")
             .await
             .unwrap()
             .unwrap();
@@ -226,7 +226,7 @@ mod receipt_cost_completeness {
                 }])
                 .unwrap();
                 let receipt = service
-                    .evm_transaction_status(chain, format!("0x{}", "11".repeat(32)))
+                    .evm_send_status(chain, None, &format!("0x{}", "11".repeat(32)))
                     .await
                     .unwrap()
                     .unwrap();

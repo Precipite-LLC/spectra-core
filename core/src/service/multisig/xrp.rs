@@ -20,7 +20,10 @@ use super::{
 use crate::api::xrpl_json_rpc::XrpAccountPolicy;
 use crate::api::xrpl_json_rpc::XrpSignerList;
 use crate::api::xrpl_json_rpc::{MAX_FEE_DROPS, XrpPaymentState};
+use crate::send::payload::SignedPayload;
 use crate::send::xrp_multisig::{self as xrp, XrpPayment};
+use crate::service::pending_status::UnlandedSend;
+use crate::service::send_stage::xrp::SubmittedXrp;
 use crate::store::state::WalletState;
 
 /// How long a session gathers signatures unless asked otherwise.
@@ -29,12 +32,14 @@ const DEFAULT_LIFETIME_SECS: u64 = 60 * 60;
 /// becomes a `LastLedgerSequence`.
 const LEDGER_SECONDS: u64 = 4;
 
-/// A session's content: the signer list as the account held it, and the
-/// payment with the signatures gathered, as a blob.
+/// A session's content: the signer list as the account held it, the ledger
+/// open when it was read, and the payment with the signatures gathered, as a
+/// blob.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct XrpSession {
     pub list: XrpSignerList,
+    pub ledger: u32,
     pub blob: String,
 }
 
@@ -263,7 +268,7 @@ impl WalletService {
         let chain = wallet.chain_id;
         let address = account_address(wallet)?;
         let to = spend.to_address.trim();
-        if !crate::send::flow::is_valid_send_address(chain, to.to_string()) || to == address {
+        if !crate::send::flow::is_valid_send_address(chain, to.to_string()) {
             return Err(SpectraBridgeError::refused(
                 "Not an address on %@: %@",
                 [chain.chain_display_name(), to],
@@ -330,6 +335,7 @@ impl WalletService {
         };
         Ok(SessionBody::Xrp(XrpSession {
             list,
+            ledger: ledger(&policy)?,
             blob: hex::encode_upper(payment.blob(&[])?),
         }))
     }
@@ -350,6 +356,7 @@ impl WalletService {
         let policy = self
             .xrp_policy(wallet.chain_id, &account_address(wallet)?)
             .await?;
+        let read_at = ledger(&policy)?;
         let list = policy.signer_list.ok_or_else(|| {
             SpectraBridgeError::invalid(
                 "This account has no signer list: its own key signs for it alone.",
@@ -357,6 +364,7 @@ impl WalletService {
         })?;
         let incoming = XrpSession {
             list,
+            ledger: read_at,
             blob: hex::encode_upper(&blob),
         };
         review(wallet, &incoming)?;
@@ -376,6 +384,7 @@ impl WalletService {
             }
             let merged = XrpSession {
                 list: held.list.clone(),
+                ledger: held.ledger,
                 blob: hex::encode_upper(payment.blob(&signers)?),
             };
             review(wallet, &merged)?;
@@ -421,7 +430,7 @@ impl WalletService {
         wallet: &WalletState,
         stored: &mut StoredSession,
         signer_wallet_id: Option<String>,
-        password: Option<String>,
+        password: Option<zeroize::Zeroizing<String>>,
     ) -> Result<(), SpectraBridgeError> {
         let SessionBody::Xrp(session) = &stored.body else {
             return Err(SpectraBridgeError::failure("not an XRP session"));
@@ -439,7 +448,11 @@ impl WalletService {
         let (payment, mut signers) = decoded(session)?;
         self.xrp_payable(wallet, &payment).await?;
         let identity = self
-            .resolve_send_identity(wallet.chain_id, &signer_wallet_id, password.as_deref())
+            .resolve_send_identity(
+                wallet.chain_id,
+                &signer_wallet_id,
+                password.as_deref().map(String::as_str),
+            )
             .await?;
         if session.list.weight_of(&identity.from_address) == 0 {
             return Err(SpectraBridgeError::refused(
@@ -471,20 +484,21 @@ impl WalletService {
         signers.push(signed);
         stored.body = SessionBody::Xrp(XrpSession {
             list: session.list.clone(),
+            ledger: session.ledger,
             blob: hex::encode_upper(payment.blob(&signers)?),
         });
         Ok(())
     }
 
-    /// Submit the session once its signers' weights meet the quorum, its
-    /// list unchanged, its sequence unused, its ledger not passed, the
-    /// ledger now taking its payment, and no signer's master key disabled
-    /// since it signed. The transaction id.
-    pub(super) async fn submit_xrp(
+    /// The session's transaction and its id, once its signers' weights meet
+    /// the quorum, its list unchanged, its sequence unused, its ledger not
+    /// passed, the ledger now taking its payment, and no signer's master key
+    /// disabled since it signed.
+    pub(super) async fn finished_xrp(
         &self,
         wallet: &WalletState,
         session: &XrpSession,
-    ) -> Result<String, SpectraBridgeError> {
+    ) -> Result<(SignedPayload, String), SpectraBridgeError> {
         self.xrp_unchanged(wallet, session).await?;
         self.xrp_payable(wallet, &decoded(session)?.0).await?;
         let reviewed = review(wallet, session)?;
@@ -505,18 +519,34 @@ impl WalletService {
                 ));
             }
         }
-        let txid = self
-            .broadcast_raw(
-                wallet.chain_id,
-                crate::send::payload::SignedPayload::Hex(reviewed.data),
-            )
-            .await?;
-        if !txid.eq_ignore_ascii_case(&reviewed.transaction_id) {
-            return Err(SpectraBridgeError::failure(
-                "The network accepted another transaction id than the session's",
-            ));
+        Ok((SignedPayload::Hex(reviewed.data), reviewed.transaction_id))
+    }
+
+    /// Whether the session's transaction, submitted as `id`, can no longer
+    /// land ([`Self::xrp_expired`]).
+    pub(super) async fn xrp_session_unlanded(
+        &self,
+        wallet: &WalletState,
+        created_at: f64,
+        session: &XrpSession,
+        id: &str,
+    ) -> Result<UnlandedSend, SpectraBridgeError> {
+        if review(wallet, session)?.transaction_id != id {
+            return Ok(UnlandedSend::Open);
         }
-        Ok(reviewed.transaction_id)
+        let (payment, _) = decoded(session)?;
+        self.xrp_expired(
+            wallet.chain_id,
+            SubmittedXrp {
+                account: &account_address(wallet)?,
+                id,
+                sequence: payment.sequence,
+                created_at,
+                first: session.ledger,
+                last: payment.last_ledger_sequence,
+            },
+        )
+        .await
     }
 }
 

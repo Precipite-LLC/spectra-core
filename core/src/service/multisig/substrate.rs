@@ -763,7 +763,7 @@ impl WalletService {
         wallet: &WalletState,
         stored: &mut StoredSession,
         signer_wallet_id: Option<String>,
-        password: Option<String>,
+        password: Option<zeroize::Zeroizing<String>>,
     ) -> Result<(), SpectraBridgeError> {
         let SessionBody::Substrate(session) = &stored.body else {
             return Err(SpectraBridgeError::failure("not a Substrate session"));
@@ -799,7 +799,11 @@ impl WalletService {
             ));
         }
         let identity = self
-            .resolve_send_identity(chain, &signer_wallet_id, password.as_deref())
+            .resolve_send_identity(
+                chain,
+                &signer_wallet_id,
+                password.as_deref().map(String::as_str),
+            )
             .await?;
         let hash = substrate::call_hash(&call);
         let account = policy.account_id();

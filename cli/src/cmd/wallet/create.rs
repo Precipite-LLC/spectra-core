@@ -124,6 +124,22 @@ pub struct ImportArgs {
     private_key_env: Option<String>,
 }
 
+/// Where a viewing key comes from: either makes the watch one of a viewing
+/// key, so the other arguments name the two as `view_key`.
+#[derive(Args)]
+#[group(id = "view_key", multiple = false)]
+struct ViewKeyArgs {
+    /// Watch with a viewing key, which scans what the wallet receives and
+    /// spends nothing, read from this file; `-` means stdin. It is a Monero
+    /// wallet's private view key, with its primary address as `--address`, or
+    /// a Zcash account's unified full viewing key (`uview1…`), alone.
+    #[arg(long, value_name = "PATH", conflicts_with = "xpub")]
+    view_key_file: Option<String>,
+    /// Watch with a viewing key, from this environment variable.
+    #[arg(long, value_name = "VAR", conflicts_with = "xpub")]
+    view_key_env: Option<String>,
+}
+
 #[derive(Args)]
 pub struct WatchArgs {
     /// Chain display name or registry id.
@@ -140,12 +156,8 @@ pub struct WatchArgs {
     /// is watched only so.
     #[arg(long, required_unless_present_any = ["address", "multisig", "view_key"], conflicts_with = "address")]
     xpub: Option<String>,
-    /// A viewing key, which scans what the wallet receives and spends
-    /// nothing: a Monero wallet's private view key, with its primary address
-    /// as `--address`, or a Zcash account's unified full viewing key
-    /// (`uview1…`), alone.
-    #[arg(long, conflicts_with = "xpub")]
-    view_key: Option<String>,
+    #[command(flatten)]
+    view_key: ViewKeyArgs,
     /// A multisig account's policy, in its network's form (`wallet methods
     /// --chain` names it): a UTXO network's sortedmulti descriptor, keys
     /// with their origins, whose cosigner phrase imported with `--upgrade`
@@ -407,10 +419,15 @@ fn preview(ctx: &Ctx, out: Out, commit: WalletImportCommit) -> CliResult<()> {
 
 pub fn watch(ctx: &Ctx, out: Out, args: WatchArgs) -> CliResult<()> {
     let chain = resolve_chain(&args.chain)?;
+    let view_key = SecretSource {
+        file: args.view_key.view_key_file,
+        env: args.view_key.view_key_env,
+    }
+    .resolve_named("viewing key", "view-key-file")?;
     // Refused here with the flag the app's watch-addresses picker is built
     // from, so the two answer alike, and as a refusal (exit 3) rather than
     // the failure an error escaping the planner would be.
-    if args.view_key.is_none()
+    if view_key.is_none()
         && args.xpub.is_none()
         && args.multisig.is_none()
         && !chain.supports_watch_only_import()
@@ -423,7 +440,7 @@ pub fn watch(ctx: &Ctx, out: Out, args: WatchArgs) -> CliResult<()> {
     let name = args.name.clone().unwrap_or_default();
     // Core mints one id per wallet it plans, which for a watch-only import is
     // one per address entry.
-    let kind = match (args.xpub, args.view_key) {
+    let kind = match (args.xpub, view_key) {
         _ if args.multisig.is_some() => WalletImportKind::WatchMultisig {
             policy: args.multisig.unwrap_or_default(),
         },

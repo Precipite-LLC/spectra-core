@@ -84,7 +84,6 @@ pub fn build(ctx: &Ctx, out: Out, args: BuildArgs) -> CliResult<()> {
         token_standard: None,
         chain_id: chain,
         wallet_id: wallet.id,
-        password: None,
         to_address: args.to,
         amount_str: args.amount,
         contract_address: args.contract,

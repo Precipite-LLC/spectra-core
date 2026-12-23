@@ -6,6 +6,7 @@
 use super::*;
 use crate::derivation::import::{WalletImportCommit, WalletImportKind, WalletImportRequest};
 use crate::secrets::backends::InMemorySecretStore;
+use crate::send::stages::FeeBound;
 use wiremock::{Mock, MockServer, Request, ResponseTemplate, matchers::any};
 
 const CHAIN: Chain = Chain::EthereumSepolia;
@@ -18,9 +19,12 @@ fn fixture() -> serde_json::Value {
     serde_json::from_str(include_str!("../../../tests/fixtures/safe-multisig.json")).unwrap()
 }
 
-/// What the node says of the Safe, and the transactions sent to it.
+/// What the node says of the Safe, the transactions sent to it, and which
+/// were mined and whether they succeeded, by hash.
 #[derive(Clone)]
 struct Safe {
+    chain: Chain,
+    mined: HashMap<String, bool>,
     owners: Vec<String>,
     threshold: u64,
     nonce: u64,
@@ -51,9 +55,19 @@ fn answer(safe: &mut Safe, address: &str, call: &serde_json::Value) -> serde_jso
             .is_some_and(|value| value.eq_ignore_ascii_case(address))
     };
     let result = match call["method"].as_str().unwrap_or_default() {
-        "eth_chainId" => json!(format!("0x{:x}", CHAIN.evm_chain_id().unwrap())),
+        "eth_chainId" => json!(format!("0x{:x}", safe.chain.evm_chain_id().unwrap())),
+        // Each owner has sent as many as were mined, after its first four.
+        "eth_getTransactionCount" => json!(format!("0x{:x}", 4 + safe.mined.len())),
+        "eth_estimateGas" => json!("0x186a0"),
+        "eth_feeHistory" => json!({"baseFeePerGas": ["0x3b9aca00"], "reward": [["0x77359400"]]}),
+        "eth_blockNumber" => json!("0x100"),
+        "eth_getTransactionReceipt" => match safe.mined.get(params[0].as_str().unwrap()) {
+            Some(succeeded) => json!({"blockNumber": "0x50", "gasUsed": "0x186a0",
+                "status": if *succeeded { "0x1" } else { "0x0" }, "effectiveGasPrice": "0x3b9aca00"}),
+            None => serde_json::Value::Null,
+        },
         "eth_getBalance" => json!(format!("0x{:x}", 10u128 * 10u128.pow(18))),
-        "eth_getCode" if to_safe(&params[0]) => json!(PROXY),
+        "eth_getCode" => json!(if to_safe(&params[0]) { PROXY } else { "0x" }),
         "eth_getStorageAt" if to_safe(&params[0]) => {
             let slot = params[1].as_str().unwrap_or_default();
             json!(match (slot, &safe.guard) {
@@ -91,8 +105,13 @@ fn answer(safe: &mut Safe, address: &str, call: &serde_json::Value) -> serde_jso
             })
         }
         "eth_sendRawTransaction" => {
-            safe.sent.push(params[0].as_str().unwrap().to_string());
-            json!(format!("0x{}", "00".repeat(32)))
+            let raw = params[0].as_str().unwrap();
+            safe.sent.push(raw.to_string());
+            let raw = hex::decode(&raw[2..]).unwrap();
+            json!(format!(
+                "0x{}",
+                hex::encode(crate::derivation::evm::keccak256(&raw))
+            ))
         }
         _ => {
             return json!({"jsonrpc": "2.0", "id": call["id"],
@@ -130,6 +149,8 @@ async fn node(safe: Safe) -> (MockServer, Node) {
 /// sign, at nonce 7.
 fn safe() -> Safe {
     Safe {
+        chain: CHAIN,
+        mined: HashMap::new(),
         owners: fixture()["owners"]
             .as_array()
             .unwrap()
@@ -144,12 +165,12 @@ fn safe() -> Safe {
     }
 }
 
-fn commit(name: &str, kind: WalletImportKind) -> WalletImportCommit {
+fn commit(chain: Chain, name: &str, kind: WalletImportKind) -> WalletImportCommit {
     WalletImportCommit {
         password: None,
         request: WalletImportRequest {
             wallet_name: name.into(),
-            chain: CHAIN,
+            chain,
             kind,
         },
         derivation_path: None,
@@ -175,9 +196,13 @@ struct Wallets {
 }
 
 async fn wallets(server: &MockServer) -> Wallets {
+    wallets_on(server, CHAIN).await
+}
+
+async fn wallets_on(server: &MockServer, chain: Chain) -> Wallets {
     let service = WalletService::serving(vec![ChainEndpoints {
         capabilities: EndpointCapability::ALL.to_vec(),
-        chain_id: CHAIN,
+        chain_id: chain,
         endpoints: vec![server.uri()],
     }])
     .unwrap();
@@ -201,13 +226,14 @@ async fn wallets(server: &MockServer) -> Wallets {
         }
     };
     let key = |name: &str, key: &str| {
-        let mut commit = commit(name, WalletImportKind::PrivateKey);
+        let mut commit = commit(chain, name, WalletImportKind::PrivateKey);
         commit.private_key = Some(key.trim_start_matches("0x").into());
         commit
     };
     let owner = |index: usize| fixture["owners"][index]["private_key"].as_str().unwrap();
     Wallets {
         safe: import(commit(
+            chain,
             "Safe",
             WalletImportKind::WatchAddresses {
                 addresses: vec![fixture["safe"].as_str().unwrap().into()],
@@ -226,12 +252,23 @@ async fn wallets(server: &MockServer) -> Wallets {
 
 impl Wallets {
     async fn create(&self) -> MultisigSession {
+        self.create_paying("0.01").await
+    }
+
+    /// A session paying `amount`, signed by the threshold's owners.
+    async fn complete(&self, amount: &str) -> MultisigSession {
+        let session = self.create_paying(amount).await;
+        self.sign(&session, &self.owners[0]).await.unwrap();
+        self.sign(&session, &self.owners[1]).await.unwrap()
+    }
+
+    async fn create_paying(&self, amount: &str) -> MultisigSession {
         self.service
             .create_multisig(
                 self.safe.clone(),
                 MultisigSpend {
                     to_address: fixture()["transactions"][0]["to"].as_str().unwrap().into(),
-                    amount: "0.01".into(),
+                    amount: amount.into(),
                     fee_rate: None,
                     expires_in_secs: None,
                     memo: None,
@@ -257,12 +294,44 @@ impl Wallets {
             .map_err(|error| error.to_string())
     }
 
-    async fn execute(&self, session: &MultisigSession, executor: &str) -> String {
+    async fn build(
+        &self,
+        session: &MultisigSession,
+        executor: &str,
+    ) -> Result<SendArtifact, String> {
         self.service
-            .submit_multisig(session.id.clone(), Some(executor.into()), None)
+            .build_safe_execution(session.id.clone(), executor.into())
             .await
-            .unwrap_err()
-            .to_string()
+            .map_err(|error| error.to_string())
+    }
+
+    async fn sign_execution(&self, built: &SendArtifact) -> Result<SendArtifact, String> {
+        self.service
+            .sign_send(built.id.clone(), built.review_digest.clone(), None, None)
+            .await
+            .map_err(|error| error.to_string())
+    }
+
+    async fn broadcast(&self, signed: &SendArtifact) -> Result<SendArtifact, String> {
+        let endpoints = self.service.send_endpoints(signed.chain_id).await.unwrap();
+        self.service
+            .broadcast_send(signed.id.clone(), endpoints)
+            .await
+            .map_err(|error| error.to_string())
+    }
+
+    /// `session` built, signed and broadcast as `executor`'s transaction.
+    async fn execute(&self, session: &MultisigSession, executor: &str) -> SendArtifact {
+        let built = self.build(session, executor).await.unwrap();
+        let signed = self.sign_execution(&built).await.unwrap();
+        self.broadcast(&signed).await.unwrap()
+    }
+
+    async fn session(&self, session: &MultisigSession) -> MultisigSession {
+        self.service
+            .multisig_session(session.id.clone())
+            .await
+            .unwrap()
     }
 
     async fn signed_by(&self, session: &MultisigSession) -> usize {
@@ -359,9 +428,9 @@ async fn execution_is_refused_short_of_the_threshold_and_to_a_wallet_that_is_no_
     let wallets = wallets(&server).await;
     let session = wallets.create().await;
     wallets.sign(&session, &wallets.owners[0]).await.unwrap();
-    let short = wallets.execute(&session, &wallets.owners[0]).await;
+    let short = wallets.build(&session, &wallets.owners[0]).await;
     assert_eq!(
-        short,
+        short.unwrap_err(),
         "The session does not yet carry enough owners' signatures."
     );
     assert!(
@@ -371,11 +440,19 @@ async fn execution_is_refused_short_of_the_threshold_and_to_a_wallet_that_is_no_
             .unwrap()
             .complete
     );
-    let outsider = wallets.execute(&session, &wallets.outsider).await;
-    assert_eq!(outsider, "Outsider is not one of the Safe's owners.");
+    let outsider = wallets.build(&session, &wallets.outsider).await;
+    assert_eq!(
+        outsider.unwrap_err(),
+        "Outsider is not one of the Safe's owners."
+    );
+    let as_it_is = wallets.service.submit_multisig(session.id.clone()).await;
+    assert_eq!(
+        as_it_is.unwrap_err().to_string(),
+        "One of the Safe's owners executes this in a transaction of its own; build the execution and review its fee."
+    );
     assert!(node.lock().unwrap().sent.is_empty());
-    let kept = wallets.service.multisig_session(session.id).await.unwrap();
-    assert_eq!(kept.submitted_txid, None);
+    assert!(wallets.service.list_sends().await.unwrap().is_empty());
+    assert_eq!(wallets.session(&session).await.submitted_txid, None);
 }
 
 /// A session is built under the owners and threshold the Safe had then: an
@@ -387,12 +464,10 @@ async fn a_session_is_refused_once_the_safes_owners_or_threshold_change() {
     let wallets = wallets(&server).await;
     let session = wallets.create().await;
     wallets.sign(&session, &wallets.owners[0]).await.unwrap();
-    let changed = "The Safe's owners, threshold or version changed since this session was built; build it again.";
-
     node.lock().unwrap().threshold = 3;
     assert_eq!(
         wallets.sign(&session, &wallets.owners[1]).await,
-        Err(changed.into())
+        Err("The Safe's threshold changed since this session was built; build it again.".into())
     );
     assert_eq!(wallets.signed_by(&session).await, 1);
 
@@ -405,8 +480,453 @@ async fn a_session_is_refused_once_the_safes_owners_or_threshold_change() {
             .complete
     );
     node.lock().unwrap().owners[2] = format!("0x{}", "99".repeat(20));
-    assert_eq!(wallets.execute(&session, &wallets.owners[0]).await, changed);
+    assert_eq!(
+        wallets
+            .build(&session, &wallets.owners[0])
+            .await
+            .unwrap_err(),
+        "The Safe's owners changed since this session was built; build it again."
+    );
     assert!(node.lock().unwrap().sent.is_empty());
+}
+
+/// An execution is its owner's own send: its review states the most its gas
+/// costs, it is what protocol-kit would send, its nonce is held from the
+/// next send, and it is followed to its end. The session it executes is
+/// submitted while it is on its way, its nonce and coins held, and can be
+/// executed again once it failed, but not once it succeeded.
+#[tokio::test]
+async fn an_execution_is_reviewed_and_followed_as_its_owners_send() {
+    use crate::store::wallet_domain::TransactionStatus as Status;
+    let (server, node) = node(safe()).await;
+    let wallets = wallets(&server).await;
+    let owner = &wallets.owners[0];
+    let session = wallets.complete("0.01").await;
+    let built = wallets.build(&session, owner).await.unwrap();
+    let address = fixture()["safe"].as_str().unwrap().to_ascii_lowercase();
+    assert_eq!(
+        (
+            &built.wallet_id,
+            built.recipient.as_str(),
+            built.amount.as_str()
+        ),
+        (owner, address.as_str(), "0")
+    );
+    assert_eq!(built.sender, safe().owners[0]);
+    let stored = wallets
+        .service
+        .load_send_artifact(built.id.clone())
+        .await
+        .unwrap();
+    let PreparedPayload::Evm(prepared) = &stored.prepared else {
+        panic!("{built:?}");
+    };
+    // The most it can cost, in the owner's coin.
+    let fee = built.review.network_fee.as_ref().unwrap();
+    assert_eq!(fee.bound, FeeBound::AtMost);
+    assert_eq!(
+        fee.amount,
+        crate::amount::decimal::from_units(prepared.maximum_fee_wei().unwrap(), 18)
+    );
+    assert_ne!(fee.amount, "0");
+    let transaction = &fixture()["transactions"][0];
+    let chain = &transaction["chains"][0];
+    assert_eq!(
+        format!("0x{}", hex::encode(&prepared.data)),
+        chain["exec_transaction_p0_p1"].as_str().unwrap()
+    );
+    assert_eq!(
+        built.operation,
+        Some(WalletOperation::ExecuteSafe {
+            session_id: session.id.clone(),
+            safe: address,
+            transaction: chain["safe_tx_hash"].as_str().unwrap().into(),
+            nonce: 7,
+        })
+    );
+
+    // Signed, it holds its nonce; not yet sent, it executes nothing.
+    let signed = wallets.sign_execution(&built).await.unwrap();
+    let next = || wallets.service.next_send_nonce(CHAIN, &built.sender);
+    assert_eq!((prepared.nonce, next().await.unwrap()), (4, 5));
+    assert_eq!(wallets.session(&session).await.submitted_txid, None);
+    let sent = wallets.broadcast(&signed).await.unwrap();
+    assert_eq!(node.lock().unwrap().sent.len(), 1);
+    let shown = wallets.session(&session).await;
+    assert_eq!(shown.submitted_txid, sent.transaction_hash);
+    assert!(!shown.takes_signatures);
+    let already = "This session was already submitted.";
+    assert_eq!(wallets.build(&session, owner).await.unwrap_err(), already);
+    // The next session is not built at its nonce, or on its coins.
+    assert_eq!(wallets.create().await.sequence.as_deref(), Some("8"));
+    let short = wallets
+        .service
+        .create_multisig(
+            wallets.safe.clone(),
+            MultisigSpend {
+                to_address: transaction["to"].as_str().unwrap().into(),
+                amount: "9.99".into(),
+                fee_rate: None,
+                expires_in_secs: None,
+                memo: None,
+            },
+        )
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(short.contains("Insufficient funds"), "{short}");
+
+    // The Safe reverts where the call it makes fails: a failed transaction,
+    // after which the Safe can be asked again.
+    let poll = |sent: &SendArtifact, succeeded: bool| {
+        let (service, node) = (wallets.service.clone(), node.clone());
+        let (id, hash) = (sent.id.clone(), sent.transaction_hash.clone().unwrap());
+        async move {
+            node.lock().unwrap().mined.insert(hash, succeeded);
+            service.status_trackers.write().await.clear();
+            service.poll_pending_transactions(CHAIN).await.unwrap();
+            service.history_record(&id).await.unwrap().unwrap().status
+        }
+    };
+    assert_eq!(poll(&sent, false).await, Status::Failed);
+    let shown = wallets.session(&session).await;
+    assert!(shown.submitted_txid.is_none() && shown.complete);
+    let again = wallets.execute(&session, &wallets.owners[1]).await;
+    assert_eq!(poll(&again, true).await, Status::Confirmed);
+    assert_eq!(
+        wallets.session(&session).await.submitted_txid,
+        again.transaction_hash
+    );
+    assert_eq!(wallets.build(&session, owner).await.unwrap_err(), already);
+}
+
+/// The Safe is read again before an execution is signed and before it is
+/// broadcast: other owners, another threshold, a nonce used or not yet
+/// next, or another owner's execution on its way refuses it, naming which.
+#[tokio::test]
+async fn an_execution_the_safe_would_no_longer_run_is_neither_signed_nor_sent() {
+    let (server, node) = node(safe()).await;
+    let wallets = wallets(&server).await;
+    let session = wallets.complete("0.01").await;
+    let built = wallets.build(&session, &wallets.owners[0]).await.unwrap();
+    let changes: [(fn(&mut Safe), &str); 4] = [
+        (
+            |safe| safe.owners[2] = format!("0x{}", "99".repeat(20)),
+            "The Safe's owners changed since this session was built; build it again.",
+        ),
+        (
+            |safe| safe.threshold = 1,
+            "The Safe's threshold changed since this session was built; build it again.",
+        ),
+        (
+            |safe| safe.nonce = 8,
+            "This Safe transaction's nonce was already used.",
+        ),
+        (
+            |safe| safe.nonce = 6,
+            "The Safe runs nonce 6 next; execute its earlier transactions first.",
+        ),
+    ];
+    let now = |change: fn(&mut Safe)| {
+        let mut held = node.lock().unwrap();
+        let sent = held.sent.clone();
+        *held = Safe { sent, ..safe() };
+        change(&mut held);
+    };
+    for (change, refusal) in changes {
+        now(change);
+        assert_eq!(wallets.sign_execution(&built).await.unwrap_err(), refusal);
+    }
+    now(|_| {});
+    let signed = wallets.sign_execution(&built).await.unwrap();
+    for (change, refusal) in changes {
+        now(change);
+        assert_eq!(wallets.broadcast(&signed).await.unwrap_err(), refusal);
+    }
+    now(|_| {});
+    let other = wallets.build(&session, &wallets.owners[1]).await.unwrap();
+    let other = wallets.sign_execution(&other).await.unwrap();
+    wallets.broadcast(&other).await.unwrap();
+    assert_eq!(
+        wallets.broadcast(&signed).await.unwrap_err(),
+        "This session was already submitted."
+    );
+    assert_eq!(node.lock().unwrap().sent.len(), 1);
+}
+
+/// An execution is held to the one transaction it names: a call with
+/// another recipient or amount, one that pays a gas refund, or one with
+/// value of its own is not it, however the artifact is digested.
+#[tokio::test]
+async fn an_execution_altered_from_the_transaction_it_names_is_refused() {
+    let (server, _) = node(safe()).await;
+    let wallets = wallets(&server).await;
+    let session = wallets.complete("0.01").await;
+    let built = wallets.build(&session, &wallets.owners[0]).await.unwrap();
+    let stored = wallets
+        .service
+        .load_send_artifact(built.id.clone())
+        .await
+        .unwrap();
+    stored.validate().unwrap();
+    // `to`, `value`, `gasPrice` and `refundReceiver`, each its word's last
+    // byte, after the selector.
+    let alter = |word: usize| {
+        move |prepared: &mut crate::send::evm::PreparedEvmTransaction| {
+            prepared.data[4 + word * 32 + 31] ^= 1;
+        }
+    };
+    type Alter = Box<dyn Fn(&mut crate::send::evm::PreparedEvmTransaction)>;
+    let alterations: [Alter; 6] = [
+        Box::new(alter(0)),
+        Box::new(alter(1)),
+        Box::new(alter(6)),
+        Box::new(alter(8)),
+        Box::new(|prepared| prepared.value_wei = 1),
+        Box::new(|prepared| prepared.to = SPENDER.into()),
+    ];
+    for (index, alteration) in alterations.iter().enumerate() {
+        let mut altered = stored.clone();
+        let PreparedPayload::Evm(prepared) = &mut altered.prepared else {
+            panic!("{built:?}");
+        };
+        alteration(prepared);
+        altered.view.review_digest = altered.digest().unwrap();
+        assert!(altered.validate().is_err(), "{index}");
+    }
+}
+
+/// An execution is replaced as any EVM send is: not sped up, since it does
+/// more than pay, and cancelled at its nonce, after which the session can
+/// be executed again.
+#[tokio::test]
+async fn an_execution_is_cancelled_and_not_sped_up() {
+    let (server, _) = node(safe()).await;
+    let wallets = wallets(&server).await;
+    let owner = &wallets.owners[0];
+    let mut wallet = wallets.service.stored_wallet(owner).await.unwrap();
+    let mut coin = CHAIN.native_holding_template();
+    coin.amount = "10".into();
+    wallet.holdings = vec![coin];
+    wallets.service.upsert_wallet(wallet).await.unwrap();
+    let session = wallets.complete("0.01").await;
+    let sent = wallets.execute(&session, owner).await;
+    let service = &wallets.service;
+    let refusal = service
+        .replacement_draft(sent.id.clone(), false)
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(refusal.contains("cancel it instead"), "{refusal}");
+    let draft = service
+        .replacement_draft(sent.id.clone(), true)
+        .await
+        .unwrap();
+    assert_eq!((draft.nonce, draft.amount.as_str()), (4, "0"));
+    let mut request = coin_request(owner, CHAIN, draft.destination);
+    request.amount_str = draft.amount;
+    request.evm_overrides = Some(crate::send::ethereum::EvmSendOverridesInput {
+        nonce: Some(draft.nonce),
+        custom_fees: Some(crate::send::ethereum::EvmCustomFeeConfiguration {
+            max_fee_per_gas_gwei: draft.max_fee_gwei,
+            max_priority_fee_per_gas_gwei: draft.priority_fee_gwei,
+        }),
+        ..Default::default()
+    });
+    let cancel = service.build_send(request).await.unwrap();
+    let cancel = wallets.sign_execution(&cancel).await.unwrap();
+    wallets.broadcast(&cancel).await.unwrap();
+    let record = service.history_record(&sent.id).await.unwrap().unwrap();
+    assert_eq!(
+        record.status,
+        crate::store::wallet_domain::TransactionStatus::Failed
+    );
+    assert_eq!(wallets.session(&session).await.submitted_txid, None);
+    // One never sent is discarded, and its nonce is free again.
+    let built = wallets.build(&session, owner).await.unwrap();
+    let signed = wallets.sign_execution(&built).await.unwrap();
+    let next = || service.next_send_nonce(CHAIN, &built.sender);
+    assert_eq!(next().await.unwrap(), 6);
+    service.discard_send(signed.id).await.unwrap();
+    assert_eq!(next().await.unwrap(), 5);
+}
+
+/// The fee the executing owner pays is weighed against what the Safe pays,
+/// by the rule of a single-key send: its own transaction sends nothing.
+#[tokio::test]
+async fn an_execution_warns_of_a_fee_out_of_proportion_to_what_the_safe_pays() {
+    let chain = Chain::Ethereum;
+    let (server, _) = node(Safe { chain, ..safe() }).await;
+    let wallets = wallets_on(&server, chain).await;
+    let session = wallets.complete("0.0001").await;
+    let built = wallets.build(&session, &wallets.owners[0]).await.unwrap();
+    let fee = &built.review.network_fee.as_ref().unwrap().amount;
+    let [
+        ReviewWarning::HighFee {
+            fee: stated,
+            amount,
+            symbol,
+            ..
+        },
+    ] = built.review.warnings.as_slice()
+    else {
+        panic!("{:?}", built.review.warnings);
+    };
+    assert_eq!(
+        (stated, amount.as_str(), symbol.as_str()),
+        (fee, "0.0001", "ETH")
+    );
+    wallets
+        .service
+        .discard_multisig(session.id.clone())
+        .await
+        .unwrap();
+    let session = wallets.complete("1").await;
+    let built = wallets.build(&session, &wallets.owners[0]).await.unwrap();
+    assert!(
+        built.review.warnings.is_empty(),
+        "{:?}",
+        built.review.warnings
+    );
+}
+
+/// What a Safe pays in a token is named by the token, though the transaction
+/// executing it is its owner's, in the network's coin. A token the wallet's
+/// list lacks has no amount or price to compare, and names nothing else.
+#[tokio::test]
+async fn an_execution_paying_a_token_warns_in_that_token() {
+    let chain = Chain::Ethereum;
+    let (server, _) = node(Safe { chain, ..safe() }).await;
+    let wallets = wallets_on(&server, chain).await;
+    let usdc = {
+        let mut state = wallets.service.wallet_state.write().await;
+        let usdc = state
+            .token_preferences
+            .iter()
+            .map(|entry| entry.token.clone())
+            .find(|token| token.chain_id == chain && token.symbol == "USDC")
+            .unwrap();
+        let coin = chain.native_holding_template().deployment_id();
+        state.quotes.prices.insert(coin, 100_000.0);
+        let token = usdc.holding_template().deployment_id();
+        state.quotes.prices.insert(token, 1.0);
+        usdc
+    };
+    assert_eq!(usdc.decimals, 6);
+    for (contract, warned) in [(usdc.contract.as_str(), true), (UNLISTED, false)] {
+        let paid = [address_word(SPENDER), word(5_000_000)];
+        let data = call("transfer(address,uint256)", &paid);
+        let session = wallets.import_call(contract, data).await;
+        for owner in &wallets.owners {
+            wallets.sign(&session, owner).await.unwrap();
+        }
+        let built = wallets.build(&session, &wallets.owners[0]).await.unwrap();
+        assert_eq!((built.symbol.as_str(), built.amount.as_str()), ("ETH", "0"));
+        let named: Vec<_> = built
+            .review
+            .warnings
+            .iter()
+            .map(|warning| match warning {
+                ReviewWarning::HighFee { amount, symbol, .. } => (amount.as_str(), symbol.as_str()),
+                other => panic!("{other:?}"),
+            })
+            .collect();
+        assert_eq!(named, [("5", "USDC")][..usize::from(warned)], "{contract}");
+        wallets.service.discard_multisig(session.id).await.unwrap();
+    }
+}
+
+/// The executions of Safe transactions are found by what their rows store:
+/// each field the query reads is the one a stored send writes. One whose row
+/// no longer decodes still counts, or its transaction would be sent twice.
+#[tokio::test]
+async fn an_execution_is_found_by_what_its_row_stores() {
+    let (server, _) = node(safe()).await;
+    let wallets = wallets(&server).await;
+    let owner = &wallets.owners[0];
+    let session = wallets.complete("0.01").await;
+    let db = wallets.service.bound_database().await.unwrap();
+    let found = || crate::wallet_db::safe_executions(&db).unwrap();
+    let built = wallets.build(&session, owner).await.unwrap();
+    let signed = wallets.sign_execution(&built).await.unwrap();
+    assert_eq!(found(), []);
+    let sent = wallets.broadcast(&signed).await.unwrap();
+    let hash = sent.transaction_hash.unwrap();
+    let execution = crate::wallet_db::SafeExecution {
+        id: sent.id.clone(),
+        executed: session.transaction_id.clone(),
+        hash: hash.clone(),
+    };
+    assert_eq!(found(), [execution]);
+
+    let raw = rusqlite::Connection::open(&*wallets._database).unwrap();
+    let changed = raw
+        .execute(
+            "UPDATE send_artifacts SET payload = json_remove(payload, '$.prepared')",
+            [],
+        )
+        .unwrap();
+    assert_eq!(changed, 1);
+    assert!(crate::wallet_db::send_list(&db).unwrap().is_empty());
+    assert_eq!(found().len(), 1);
+    assert_eq!(wallets.session(&session).await.submitted_txid, Some(hash));
+    assert_eq!(
+        wallets.build(&session, owner).await.unwrap_err(),
+        "This session was already submitted."
+    );
+}
+
+/// What another owner proposes is held to the rule a send of this wallet's
+/// own is: coin or a token to an address no one holds, and a token to its
+/// own contract, is refused on import, and before a key signs it should a
+/// session hold it.
+#[tokio::test]
+async fn an_imported_payment_that_would_be_lost_is_refused() {
+    let (server, _) = node(safe()).await;
+    let wallets = wallets(&server).await;
+    let zero = "0x0000000000000000000000000000000000000000";
+    let no_one = "The recipient's address belongs to no one: what is sent to it is destroyed.";
+    let token = "The recipient is the token's own address, which cannot send the token back.";
+    let transfer = |to: &str| call("transfer(address,uint256)", &[address_word(to), word(5)]);
+    let kept = wallets.create().await;
+    for (to, value, data, why) in [
+        (zero, 5, Vec::new(), no_one),
+        (TOKEN, 0, transfer(zero), no_one),
+        (TOKEN, 0, transfer(TOKEN), token),
+    ] {
+        let proposed = wallets.proposed(to, value, data).await;
+        assert_eq!(wallets.import(&proposed).await.unwrap_err(), why);
+
+        let mut stored = wallets.service.multisig_load(&kept.id).await.unwrap();
+        let SessionBody::Safe(session) = &mut stored.body else {
+            panic!("a Safe's session");
+        };
+        session.data = proposed;
+        wallets.service.multisig_save(&stored).await.unwrap();
+        let shown = wallets.session(&kept).await;
+        assert_eq!(
+            wallets.sign(&shown, &wallets.owners[0]).await.unwrap_err(),
+            why
+        );
+        assert_eq!(wallets.signed_by(&kept).await, 0);
+    }
+    let sessions = wallets.service.multisig_sessions(wallets.safe.clone());
+    assert_eq!(sessions.await.unwrap().len(), 1);
+    // A payment to the Safe itself is no call to it, and is not built.
+    let itself = MultisigSpend {
+        to_address: fixture()["safe"].as_str().unwrap().into(),
+        amount: "0.01".into(),
+        fee_rate: None,
+        expires_in_secs: None,
+        memo: None,
+    };
+    let refused = wallets
+        .service
+        .create_multisig(wallets.safe.clone(), itself)
+        .await
+        .unwrap_err()
+        .to_string();
+    assert_eq!(refused, "The recipient is this wallet's own address.");
 }
 
 /// A Safe transaction another owner hands over that calls the Safe itself,
@@ -539,18 +1059,30 @@ impl Wallets {
 
     /// Read in a call to `to` that another owner wrote.
     async fn import_call(&self, to: &str, data: Vec<u8>) -> MultisigSession {
+        let data = self.proposed(to, 0, data).await;
+        self.import(&data).await.unwrap()
+    }
+
+    async fn import(&self, data: &SafeSessionData) -> Result<MultisigSession, String> {
+        self.service
+            .import_multisig(self.safe.clone(), serde_json::to_string(data).unwrap())
+            .await
+            .map_err(|error| error.to_string())
+    }
+
+    /// The Safe transaction another owner proposes: `value` wei and `data`
+    /// to `to`, at the Safe's next nonce.
+    async fn proposed(&self, to: &str, value: u128, data: Vec<u8>) -> SafeSessionData {
         let address = safe::parse_address(fixture()["safe"].as_str().unwrap()).unwrap();
         let policy = SafePolicy {
             version: "1.4.1".into(),
             owners: safe().owners,
             threshold: 2,
         };
-        let tx = SafeTx::call(safe::parse_address(to).unwrap(), 0, data, 7);
-        let data = safe::session_data(&address, CHAIN.evm_chain_id().unwrap(), &policy, &tx, &[]);
-        self.service
-            .import_multisig(self.safe.clone(), serde_json::to_string(&data).unwrap())
-            .await
-            .unwrap()
+        let tx = SafeTx::call(safe::parse_address(to).unwrap(), value, data, 7);
+        let wallet = self.service.stored_wallet(&self.safe).await.unwrap();
+        let chain_id = wallet.chain_id.evm_chain_id().unwrap();
+        safe::session_data(&address, chain_id, &policy, &tx, &[])
     }
 }
 

@@ -57,7 +57,6 @@ pub(super) mod request_fixture {
             token_standard: None,
             chain_id,
             wallet_id: "w".into(),
-            password: None,
             to_address: "to".to_string(),
             amount_str: "1.5".into(),
             contract_address: None,
@@ -490,7 +489,6 @@ async fn stored_wallets_reach_solana_sui_aptos_and_tron_submission() {
             token_standard: None,
             wallet_id: "w".into(),
             chain_id: chain,
-            password: None,
             to_address: destination,
             amount_str: if token || chain == Chain::Tron {
                 "123.456789".into()
@@ -1256,7 +1254,6 @@ fn request(chain_id: Chain, token_standard: Option<&str>) -> SendExecutionReques
     SendExecutionRequest {
         chain_id,
         wallet_id: "unopened-wallet".into(),
-        password: None,
         to_address: "TD5gsCwxykWsLN9aPrq2TAfNjByuZKYp4E".into(),
         amount_str: "1".into(),
         contract_address: Some("1002000".into()),

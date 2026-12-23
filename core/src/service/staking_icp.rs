@@ -821,7 +821,7 @@ impl WalletService {
     pub(super) async fn repair_icp_staking_owned(
         &self,
         id: String,
-        password: Option<String>,
+        password: Option<zeroize::Zeroizing<String>>,
     ) -> Result<crate::send::stages::SendArtifact, SpectraBridgeError> {
         let initial = self.load_send_artifact(id.clone()).await?;
         let _sender = self.lock_sender(Chain::Icp, &initial.view.sender).await?;
@@ -839,7 +839,6 @@ impl WalletService {
                 "Only a submitted ICP staking artifact can be repaired",
             ));
         }
-        let password = password.map(zeroize::Zeroizing::new);
         let identity = self
             .resolve_send_identity(
                 Chain::Icp,

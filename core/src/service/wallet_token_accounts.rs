@@ -41,30 +41,6 @@ pub struct EmptyTokenAccounts {
     pub reclaimable: String,
 }
 
-/// Why the network would refuse closing `account` for `owner`, or `None`.
-fn closure_blocked(
-    account: &crate::api::solana_json_rpc::SolanaTokenAccount,
-    owner: &str,
-) -> Option<&'static str> {
-    if account.amount != 0 {
-        Some("The account still holds tokens.")
-    } else if account.owner != owner {
-        Some("The wallet does not own this account.")
-    } else if account
-        .close_authority
-        .as_deref()
-        .is_some_and(|authority| authority != owner)
-    {
-        Some("Another address holds this account's close authority.")
-    } else if account.frozen {
-        Some("The token's issuer froze this account.")
-    } else if account.withheld != 0 {
-        Some("Transfer fees are withheld in this account until the issuer collects them.")
-    } else {
-        None
-    }
-}
-
 #[uniffi::export(async_runtime = "tokio")]
 impl WalletService {
     /// The wallet's empty token accounts and the rent each returns, read
@@ -89,7 +65,7 @@ impl WalletService {
                 .into_iter()
                 .filter(|account| account.amount == 0)
                 .map(|account| {
-                    let blocked = closure_blocked(&account, &owner);
+                    let blocked = account.closure_blocked(&owner);
                     if blocked.is_none() {
                         reclaimable += u128::from(account.lamports);
                     }
@@ -145,7 +121,7 @@ impl WalletService {
             let chosen: Vec<_> = if accounts.is_empty() {
                 held.iter()
                     .filter(|account| {
-                        account.amount == 0 && closure_blocked(account, &owner).is_none()
+                        account.amount == 0 && account.closure_blocked(&owner).is_none()
                     })
                     .take(MAX_CLOSED_ACCOUNTS)
                     .collect()
@@ -166,7 +142,7 @@ impl WalletService {
                                 [address],
                             )
                         })?;
-                    if let Some(reason) = closure_blocked(account, &owner) {
+                    if let Some(reason) = account.closure_blocked(&owner) {
                         return Err(SpectraBridgeError::invalid(reason));
                     }
                     if !chosen.contains(&account) {
@@ -210,7 +186,6 @@ impl WalletService {
             let request = crate::send::SendExecutionRequest {
                 chain_id: chain,
                 wallet_id: wallet_id.clone(),
-                password: None,
                 to_address: owner.clone(),
                 amount_str: rent.clone(),
                 contract_address: None,
@@ -279,8 +254,7 @@ mod tests {
             amount: 0,
             lamports: 2_039_280,
             close_authority: None,
-            frozen: false,
-            withheld: 0,
+            blocking_extension: None,
         }
     }
 
@@ -288,15 +262,13 @@ mod tests {
     /// closing its own empty account.
     #[test]
     fn only_what_the_network_closes_is_closable() {
-        assert_eq!(closure_blocked(&empty(), OWNER), None);
+        assert_eq!(empty().closure_blocked(OWNER), None);
         assert_eq!(
-            closure_blocked(
-                &SolanaTokenAccount {
-                    close_authority: Some(OWNER.into()),
-                    ..empty()
-                },
-                OWNER
-            ),
+            SolanaTokenAccount {
+                close_authority: Some(OWNER.into()),
+                ..empty()
+            }
+            .closure_blocked(OWNER),
             None
         );
         for (account, words) in [
@@ -323,21 +295,16 @@ mod tests {
             ),
             (
                 SolanaTokenAccount {
-                    frozen: true,
-                    ..empty()
-                },
-                "froze",
-            ),
-            (
-                SolanaTokenAccount {
-                    withheld: 5,
+                    blocking_extension: Some("withheld"),
                     ..empty()
                 },
                 "withheld",
             ),
         ] {
             assert!(
-                closure_blocked(&account, OWNER).is_some_and(|reason| reason.contains(words)),
+                account
+                    .closure_blocked(OWNER)
+                    .is_some_and(|reason| reason.contains(words)),
                 "{words}"
             );
         }
@@ -422,7 +389,8 @@ mod tests {
         bs58::encode([byte; 32]).into_string()
     }
 
-    /// A token account as `getTokenAccountsByOwner` parses it.
+    /// A token account as `getTokenAccountsByOwner` parses it: 165 bytes, or
+    /// 170 with `ImmutableOwner`, which an associated Token-2022 one has.
     fn parsed(
         byte: u8,
         owner: &str,
@@ -435,15 +403,23 @@ mod tests {
         info.as_object_mut()
             .unwrap()
             .extend(extra.as_object().unwrap().clone());
+        let space = if info["extensions"].is_null() {
+            165
+        } else {
+            170
+        };
         serde_json::json!({"pubkey": address(byte), "account": {"lamports": lamports,
-            "data": {"parsed": {"info": info}}}})
+            "data": {"parsed": {"info": info}, "space": space}}})
     }
 
     fn held(owner: &str) -> Vec<(&'static str, serde_json::Value)> {
         use serde_json::json;
         let [spl, token_2022] = crate::api::solana_json_rpc::TOKEN_PROGRAMS;
         vec![
-            (spl, parsed(0x11, owner, 0, 2_039_280, json!({}))),
+            (
+                spl,
+                parsed(0x11, owner, 0, 2_039_280, json!({"state": "frozen"})),
+            ),
             (spl, parsed(0x44, owner, 7, 2_039_280, json!({}))),
             (
                 spl,
@@ -466,13 +442,23 @@ mod tests {
                         "state": {"withheldAmount": 5}}]}),
                 ),
             ),
-            (token_2022, parsed(0x22, owner, 0, 2_074_080, json!({}))),
+            (
+                token_2022,
+                parsed(
+                    0x22,
+                    owner,
+                    0,
+                    2_074_080,
+                    json!({"state": "frozen", "extensions": [{"extension": "immutableOwner"}]}),
+                ),
+            ),
         ]
     }
 
     /// The wallet's empty token accounts under both programs, each with its
     /// rent and, read from its parsed extensions and authorities, what stops
-    /// the network closing it; only the closable ones' rent is reclaimable.
+    /// the network closing it, which a freeze does not; only the closable
+    /// ones' rent is reclaimable.
     #[tokio::test]
     async fn empty_token_accounts_are_listed_with_their_rent_and_blocks() {
         let (service, _server, wallet, _owner) = wallet(held, 1_000_000).await;

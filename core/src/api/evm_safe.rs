@@ -151,6 +151,35 @@ fn called(answer: &Result<Value, ApiError>) -> Result<Vec<u8>, ApiError> {
     }
 }
 
+/// What a call of `execTransaction` runs, and the signatures it gives for
+/// it. The rest of its arguments are not read: the caller builds the call
+/// again from these and compares.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct ExecutedCall {
+    pub to: EvmAddress,
+    pub value: num_bigint::BigUint,
+    pub data: Vec<u8>,
+    pub signatures: Vec<u8>,
+}
+
+/// `calldata`'s arguments as `execTransaction` names them, or `None` where
+/// they are not all there.
+pub(crate) fn executed_call(calldata: &[u8]) -> Option<ExecutedCall> {
+    let arguments = calldata.get(4..)?;
+    let bytes = |index: usize| {
+        let offset = small(word(arguments, index).ok()?).ok()?;
+        let tail = arguments.get(usize::try_from(offset).ok()?..)?;
+        let length = usize::try_from(small(word(tail, 0).ok()?).ok()?).ok()?;
+        Some(tail[32..].get(..length)?.to_vec())
+    };
+    Some(ExecutedCall {
+        to: address(word(arguments, 0).ok()?).ok()?,
+        value: num_bigint::BigUint::from_bytes_be(word(arguments, 1).ok()?),
+        data: bytes(2)?,
+        signatures: bytes(9)?,
+    })
+}
+
 impl EvmClient {
     /// What `safe`'s proxy and singleton say, at the latest block.
     pub(crate) async fn fetch_safe(&self, safe: &str) -> Result<SafeState, ApiError> {
@@ -231,6 +260,30 @@ impl EvmClient {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Protocol-kit's `execTransaction` calls, whole, and none cut short.
+    #[test]
+    fn an_execution_reads_back_what_it_runs() {
+        let fixture: Value =
+            serde_json::from_str(include_str!("../../tests/fixtures/safe-multisig.json")).unwrap();
+        let bytes = |value: &Value| hex::decode(&value.as_str().unwrap()[2..]).unwrap();
+        // The third, a delegate call, is refused and has no execution.
+        for transaction in &fixture["transactions"].as_array().unwrap()[..2] {
+            let chain = &transaction["chains"][0];
+            let calldata = bytes(&chain["exec_transaction_p0_p1"]);
+            let call = executed_call(&calldata).unwrap();
+            assert_eq!(call.to.to_vec(), bytes(&transaction["to"]));
+            assert_eq!(
+                call.value.to_string(),
+                transaction["value"].as_str().unwrap()
+            );
+            assert_eq!(call.data, bytes(&transaction["data"]));
+            assert_eq!(call.signatures, bytes(&chain["signatures_p0_p1"]));
+            for length in [0, 4, 4 + 9 * 32, calldata.len() - 96] {
+                assert_eq!(executed_call(&calldata[..length]), None, "{length}");
+            }
+        }
+    }
 
     #[test]
     fn abi_answers_decode_strictly() {

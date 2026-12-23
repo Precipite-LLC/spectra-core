@@ -88,6 +88,9 @@ pub enum WalletCommand {
     /// Decrypt and print a wallet's seed phrase or private key, or with
     /// `--key` one of its keys as other wallets import it.
     Export(secrets::ExportArgs),
+    /// List the wallets of stored data this build cannot read, or print
+    /// one's seed phrase or private key.
+    Salvage(secrets::SalvageArgs),
     /// Sign a plain-text message with a wallet's key, in its network's
     /// scheme, to prove it holds its address.
     SignMessage(secrets::SignMessageArgs),
@@ -244,6 +247,7 @@ pub fn run(ctx: &Ctx, out: Out, command: WalletCommand) -> CliResult<()> {
         W::Unhide(args) => change::set_hidden(ctx, out, args, false),
         W::Delete(args) => change::delete(ctx, out, args),
         W::Export(args) => secrets::export(ctx, out, args),
+        W::Salvage(args) => secrets::salvage(ctx, out, args),
         W::SignMessage(args) => secrets::sign_message(ctx, out, args),
         W::Account(args) => account::account(ctx, out, args),
         W::Ens(args) => account::ens(ctx, out, args),

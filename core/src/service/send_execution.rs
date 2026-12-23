@@ -178,7 +178,7 @@ impl WalletService {
         &self,
         request: crate::send::SendExecutionRequest,
     ) -> Result<crate::send::SendExecutionResult, SpectraBridgeError> {
-        self.execute_send_owned(request, None).await
+        self.execute_send_owned(request, None, None).await
     }
 }
 
@@ -186,13 +186,14 @@ impl WalletService {
     pub(super) async fn execute_confirmed_send(
         &self,
         request: crate::send::SendExecutionRequest,
+        password: Option<Zeroizing<String>>,
         sender: String,
         automatic_nonce: bool,
     ) -> Result<crate::send::SendExecutionResult, SpectraBridgeError> {
         let service = self.clone();
         tokio::spawn(async move {
             service
-                .execute_send_owned(request, Some((sender, automatic_nonce)))
+                .execute_send_owned(request, password, Some((sender, automatic_nonce)))
                 .await
         })
         .await
@@ -201,12 +202,12 @@ impl WalletService {
 
     async fn execute_send_owned(
         &self,
-        mut request: crate::send::SendExecutionRequest,
+        request: crate::send::SendExecutionRequest,
+        password: Option<Zeroizing<String>>,
         confirmation: Option<(String, bool)>,
     ) -> Result<crate::send::SendExecutionResult, SpectraBridgeError> {
         // Compose the very same durable operations exposed to CLI and Swift.
         let _execution = self.send_execute_lock.lock().await;
-        let password = request.password.take().map(Zeroizing::new);
         let chain = request.chain_id;
         validate_execution_amount(chain, &request)?;
         if let Some(overrides) = &request.evm_overrides {

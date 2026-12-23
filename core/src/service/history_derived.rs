@@ -1,6 +1,7 @@
 //! Views of the transaction store, derived where the store is.
 
 use crate::error::SpectraBridgeError;
+use crate::send::stages::{PreparedPayload, StoredSend, WalletOperation};
 use crate::service::WalletService;
 use crate::store::wallet_domain::{TransactionKind, TransactionStatus};
 
@@ -21,10 +22,11 @@ impl WalletService {
 /// A pending send that can still be replaced on its chain.
 ///
 /// `can_speed_up` is the part a front end must not decide for itself. On an
-/// EVM chain a replacement re-signs the *same* transfer at the same nonce,
-/// and only a native transfer can be rebuilt from a stored record — a token
-/// transfer's contract is not in it. Cancelling needs none of that: it is a
-/// zero-value self-transfer at the same nonce, so it is offered for every
+/// EVM chain a speed-up pays the same recipient the same amount at the same
+/// nonce, so it is offered only for a transaction that does nothing else:
+/// never for a contract call, as a token or NFT transfer, an approval's
+/// revocation or a Safe's execution is. Cancelling needs none of that: it is
+/// a zero-value self-transfer at the same nonce, so it is offered for every
 /// row here. On Bitcoin a send of the coin Spectra built and signed is
 /// replaced from its reviewed transaction (`build_bitcoin_replacement`):
 /// sped up, or cancelled, and a cancel only cancelled again.
@@ -51,16 +53,21 @@ pub struct ReplaceableSend {
 }
 
 /// The rule: a send still pending, with a hash, belonging to a wallet; on
-/// an EVM chain, whose nonce the hash finds; on Bitcoin, a payment Spectra
-/// signed as `artifact`, the stored send of the same id, or the cancel or
-/// speed-up of one.
+/// an EVM chain, any transaction the wallet submitted, whose nonce the hash
+/// finds; on Bitcoin, a payment Spectra signed, or the cancel or speed-up of
+/// one. `stored` is the stored send of the same id: `None` for one signed
+/// elsewhere, an error for one this build cannot read.
 pub(crate) fn replaceable_send(
     record: &crate::store::persistence_models::TransactionRecord,
-    artifact: Option<&crate::send::stages::StoredSend>,
+    stored: Option<&Result<StoredSend, serde_json::Error>>,
 ) -> Option<ReplaceableSend> {
-    let bitcoin = record.chain_id.takes_utxo_send_options();
-    let kind_replaces = record.kind == TransactionKind::Send
-        || (bitcoin && record.kind == TransactionKind::CancelSend);
+    let chain = record.chain_id;
+    let bitcoin = chain.takes_utxo_send_options();
+    let kind_replaces = match record.kind {
+        TransactionKind::Send => true,
+        TransactionKind::CancelSend => bitcoin,
+        kind => chain.is_evm() && kind.is_submitted(),
+    };
     if !kind_replaces || record.status != TransactionStatus::Pending {
         return None;
     }
@@ -74,19 +81,17 @@ pub(crate) fn replaceable_send(
         .as_deref()
         .map(str::trim)
         .filter(|hash| !hash.is_empty())?;
-    let chain = record.chain_id;
     if bitcoin {
-        let artifact = artifact.filter(|artifact| {
+        let artifact = stored?.as_ref().ok().filter(|artifact| {
             artifact.view.id == record.id
                 && artifact.view.transaction_hash.as_deref() == Some(transaction_hash)
                 && artifact.view.asset == chain.coin_symbol()
                 && matches!(
                     artifact.view.operation,
-                    None | Some(crate::send::stages::WalletOperation::ReplaceTransaction { .. })
+                    None | Some(WalletOperation::ReplaceTransaction { .. })
                 )
         })?;
-        let crate::send::stages::PreparedPayload::AccountTransfer(prepared) = &artifact.prepared
-        else {
+        let PreparedPayload::AccountTransfer(prepared) = &artifact.prepared else {
             return None;
         };
         let raw = hex::decode(artifact.submission.as_ref()?.payload.raw_hex().ok()?).ok()?;
@@ -108,6 +113,19 @@ pub(crate) fn replaceable_send(
     if !chain.is_evm() {
         return None;
     }
+    let can_speed_up = match stored {
+        Some(Ok(stored)) => {
+            matches!(&stored.prepared, PreparedPayload::Evm(call) if call.data.is_empty())
+        }
+        Some(Err(_)) => false,
+        // Its record says only which asset it moves. A speed-up of it reads
+        // the call from a node, and is refused where it does more than pay.
+        None => {
+            record.kind == TransactionKind::Send
+                && record.deployment_id.as_deref()
+                    == Some(chain.entry().native_deployment_id.as_str())
+        }
+    };
     Some(ReplaceableSend {
         transaction_id: record.id.clone(),
         wallet_id: wallet_id.to_owned(),
@@ -117,8 +135,7 @@ pub(crate) fn replaceable_send(
         amount: record.amount.clone(),
         transaction_hash: transaction_hash.to_owned(),
         recorded_nonce: record.nonce,
-        can_speed_up: record.deployment_id.as_deref()
-            == Some(chain.entry().native_deployment_id.as_str()),
+        can_speed_up,
         fee_rate: None,
     })
 }
@@ -333,11 +350,18 @@ mod replaceable_tests {
         }
     }
 
-    /// A token transfer cannot be rebuilt from the record, so it may be
+    /// Where no send is stored, its record says what it is: a token transfer
+    /// or a revocation, whose record names the network's coin, may be
     /// cancelled but not sped up. `ARB` is Arbitrum's own ticker while its gas
     /// is `ETH`, which is exactly the pair that has to come apart here.
     #[test]
     fn only_a_native_transfer_can_be_sped_up() {
+        let revocation = json!({"kind": "revokeApproval"});
+        assert!(
+            !replaceable_send(&record("r", "ethereum", "ETH", revocation), None)
+                .expect("revocation")
+                .can_speed_up
+        );
         let token =
             replaceable_send(&record("a", "arbitrum", "ARB", json!({})), None).expect("token send");
         assert!(!token.can_speed_up);

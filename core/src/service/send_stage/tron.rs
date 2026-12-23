@@ -17,13 +17,48 @@ const BLOCK_INTERVAL_MS: u64 = 3_000;
 
 /// The number of the block `reference` names. It holds only that number's
 /// last two bytes, so of the numbers ending in them this is the one nearest
-/// to where `tip` puts the transaction's time; the block's id then says
-/// whether it is the one.
+/// to where `tip` puts the transaction's time; the block's own time then says
+/// whether it is that one.
 fn reference_number(reference: &crate::send::tron::RawReference, tip: &SolidBlock) -> Option<u64> {
     let slots = tip.timestamp_ms.saturating_sub(reference.timestamp) / BLOCK_INTERVAL_MS;
     let highest = tip.number.saturating_sub(slots).saturating_add(0x7fff);
     let ending = u64::from(u16::from_be_bytes(reference.ref_bytes));
     highest.checked_sub(highest.wrapping_sub(ending) & 0xffff)
+}
+
+/// How many blocks down from one a transaction is looked for in, where it is
+/// empty.
+const INDEX_BLOCKS: usize = 20;
+
+/// Refuse unless `node`'s receipts hold the first transaction of the
+/// solidified `block`, or where it is empty, of the nearest one below it
+/// that is not, dated `not_before_ms` or later.
+async fn require_index_at(
+    node: &TronHttpClient,
+    mut block: SolidBlock,
+    not_before_ms: u64,
+) -> Result<(), ApiError> {
+    for _ in 0..INDEX_BLOCKS {
+        if block.timestamp_ms < not_before_ms {
+            break;
+        }
+        if let Some(first) = &block.first_transaction {
+            return if node.fetch_receipt_block(first).await? == Some(block.number) {
+                Ok(())
+            } else {
+                Err(ApiError::rejected(
+                    "Tron node does not index the blocks the transaction could be in",
+                ))
+            };
+        }
+        let Some(below) = block.number.checked_sub(1) else {
+            break;
+        };
+        block = node.fetch_solid_block(Some(below)).await?;
+    }
+    Err(ApiError::rejected(
+        "Tron node's blocks around the transaction's time are empty",
+    ))
 }
 
 impl WalletService {
@@ -276,11 +311,14 @@ impl WalletService {
     /// [`UNLANDED_MARGIN_MS`] past the expiration, as this device's clock
     /// is, the node that has it and finds the transaction in neither of its
     /// indexes proves it never landed. Those indexes must first find a
-    /// transaction of the block the send references, which every block that
-    /// could hold it is above, and one of that newest block: a node that
-    /// keeps no receipts, dropped them or is still indexing finds neither.
-    /// The node finding the transaction gives its outcome. Open until then,
-    /// and while either block is empty.
+    /// transaction from before every block that could hold it and one from
+    /// after them all ([`require_index_at`]): a node that keeps no receipts,
+    /// dropped them or is still indexing finds neither. Every block that
+    /// could hold it is above the one whose number its reference ends in, or
+    /// there is none: a block takes a transaction only where its reference
+    /// is that block of the block's own chain (`validateTapos`), so one that
+    /// references a block the network dropped never lands. The node finding
+    /// the transaction gives its outcome. Open until then.
     pub(in crate::service) async fn tron_unlanded(
         &self,
         chain: Chain,
@@ -320,22 +358,18 @@ impl WalletService {
                     })?,
                 ))
                 .await?;
-            if reference.id[8..16] != prepared.reference.ref_hash {
+            // The one number of that ending dated within its turn before the
+            // expiration: whatever a block could check the reference against.
+            let turn = u64::from(u16::MAX) * BLOCK_INTERVAL_MS;
+            if reference.timestamp_ms >= prepared.expiration()
+                || reference.timestamp_ms.saturating_add(turn) < prepared.expiration()
+            {
                 return Err(ApiError::rejected(
-                    "Tron node's block is not the transaction's reference",
+                    "Tron node's block is not from the transaction's time",
                 ));
             }
-            for block in [&reference, &tip] {
-                let held = match &block.first_transaction {
-                    Some(first) => node.fetch_receipt_block(first).await?,
-                    None => None,
-                };
-                if held != Some(block.number) {
-                    return Err(ApiError::rejected(
-                        "Tron node does not index the blocks the transaction could be in",
-                    ));
-                }
-            }
+            require_index_at(&node, reference, 0).await?;
+            require_index_at(&node, tip, closes).await?;
             match node.fetch_transaction_status(hash).await? {
                 TransactionStatus::Pending if node.holds_transaction(hash).await? => Err(
                     ApiError::rejected("Tron node holds the transaction without its receipt"),

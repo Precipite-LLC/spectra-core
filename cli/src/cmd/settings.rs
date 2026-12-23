@@ -34,6 +34,10 @@ pub struct DiscardArgs {
     /// Confirm deleting the stored data and the wallet secrets it names.
     #[arg(long)]
     yes: bool,
+    /// Discard it also where `wallet salvage` says it may hold wallets that
+    /// are not listed: their secrets stay sealed where nothing reaches them.
+    #[arg(long)]
+    accept_unlisted: bool,
 }
 
 #[derive(Args)]
@@ -268,11 +272,30 @@ impl Report for ResetReport {
 fn discard(ctx: &Ctx, out: Out, args: DiscardArgs) -> CliResult<()> {
     if !args.yes {
         return Err(CliError::unconfirmed(
-            "deletes the stored data and every wallet secret it names",
+            "deletes the stored data and every wallet secret it names; \
+             `spectra wallet salvage` lists those wallets and prints their secrets first",
         ));
     }
-    ctx.rt
-        .block_on(ctx.unopened_service()?.discard_state(ctx.db_path()))?;
+    let service = ctx.unopened_service()?;
+    let discarded = ctx
+        .rt
+        .block_on(service.discard_state(ctx.db_path(), args.accept_unlisted));
+    if let Err(refused) = discarded {
+        let mut refused = CliError::from(refused);
+        // Core says why; which flag accepts it is the CLI's to say.
+        let unlisted = !args.accept_unlisted
+            && ctx
+                .rt
+                .block_on(service.unreadable_store(ctx.db_path()))
+                .is_ok_and(|store| !store.complete);
+        if unlisted {
+            refused.message.push_str(
+                " `--accept-unlisted` accepts losing those; \
+                 `spectra wallet salvage` prints the secrets of the ones it lists",
+            );
+        }
+        return Err(refused);
+    }
     out.report(&Done::new("discarded the stored data"))
 }
 

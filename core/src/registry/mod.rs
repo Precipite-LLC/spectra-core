@@ -662,22 +662,6 @@ pub enum PendingStatusPoll {
 
 // ── FFI surface ──────────────────────────────────────────────────────────
 
-/// The canonical form an address is folded to before storage or comparison.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum AddressNormalization {
-    /// Case and shape are significant — a Bitcoin or Solana address is used
-    /// exactly as the user typed it.
-    None,
-    Lowercase,
-    /// Stellar StrKey uses canonical uppercase RFC 4648 base32.
-    Uppercase,
-    /// Lowercase, and prefixed with `0x` when the input omitted it.
-    LowercaseHexPrefixed,
-    /// A field element in hex: lowercase, `0x`-prefixed and zero-padded to
-    /// 64 digits, as Starknet wallets and explorers write an address.
-    HexFelt,
-}
-
 /// One encoding of an account public key on a network: its four version
 /// bytes, the prefix they spell, and the script the account's addresses pay.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

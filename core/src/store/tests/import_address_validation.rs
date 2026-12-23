@@ -97,9 +97,8 @@ mod watch_only {
     /// The import path and the send path must agree on what an address
     /// looks like once normalised.
     ///
-    /// They are two separate tables — `validate_address` matches on the
-    /// validation kind, `normalize_address` on the chain display name — so
-    /// this fails if they ever drift apart.
+    /// Both take `validate_address`'s spelling, so this fails if either
+    /// stops.
     #[test]
     fn the_send_normaliser_and_the_import_normaliser_agree() {
         use crate::send::flow::normalize_address;

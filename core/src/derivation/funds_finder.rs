@@ -35,6 +35,17 @@ impl std::fmt::Debug for FundsFinderRequest {
     }
 }
 
+impl zeroize::Zeroize for FundsFinderRequest {
+    fn zeroize(&mut self) {
+        let Self {
+            seed_phrase,
+            passphrase,
+        } = self;
+        seed_phrase.zeroize();
+        passphrase.zeroize();
+    }
+}
+
 /// A single (chain, profile, account, address) derived from the phrase.
 /// The balance is checked by the core FundsScan session.
 #[derive(Debug, Clone, serde::Serialize, uniffi::Record)]
@@ -62,7 +73,7 @@ pub struct FundsFinderCandidate {
 /// Pure computation — no network calls. A network whose accounts no key
 /// derives (Hedera) has no address to check and is left out.
 pub fn generate_funds_finder_candidates(
-    request: FundsFinderRequest,
+    request: &FundsFinderRequest,
 ) -> Result<Vec<FundsFinderCandidate>, SpectraBridgeError> {
     Ok(Chain::all()
         .filter(|chain| {
@@ -171,12 +182,24 @@ mod tests {
         }
     }
 
+    /// A scan wipes the phrase and its passphrase, both of what it was given.
+    #[test]
+    fn a_wiped_request_holds_neither_secret() {
+        use zeroize::Zeroize as _;
+        let mut request = FundsFinderRequest {
+            passphrase: Some("extra".into()),
+            ..request()
+        };
+        request.zeroize();
+        assert!(request.seed_phrase.is_empty() && request.passphrase.is_none());
+    }
+
     /// The scan is the registry's profiles, nothing of its own: every
     /// profile of every BIP-39 mainnet at the first accounts, and the one
     /// address of a pathless chain.
     #[test]
     fn candidates_are_the_registrys_profiles_at_the_first_accounts() {
-        let candidates = generate_funds_finder_candidates(request()).unwrap();
+        let candidates = generate_funds_finder_candidates(&request()).unwrap();
         for chain in Chain::all() {
             let ours: Vec<_> = candidates.iter().filter(|c| c.chain_id == chain).collect();
             let reads_bip39 = chain

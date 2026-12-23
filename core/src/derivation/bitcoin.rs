@@ -1,6 +1,6 @@
-//! Bitcoin: address validation, BIP-32 derivation, P2PKH / P2SH-P2WPKH /
-//! P2WPKH / P2TR encoding, and the full BIP-39 → BIP-32 → secp256k1 →
-//! address pipeline.
+//! Bitcoin: BIP-32 derivation, P2PKH / P2SH-P2WPKH / P2WPKH / P2TR encoding,
+//! and the full BIP-39 → BIP-32 → secp256k1 → address pipeline. An address is
+//! read by `utxo_address`.
 //!
 //! Bitcoin-family chains share the address encoders here and the derivation
 //! primitives in `primitives`; this module also owns extended-key serialization.
@@ -41,6 +41,7 @@ pub(crate) fn base58check_encode(payload: &[u8]) -> String {
 }
 
 // Decode a Base58Check string, verify the 4-byte SHA-256² checksum, and return the payload.
+#[cfg(test)]
 pub(crate) fn base58check_decode(s: &str) -> Result<Vec<u8>, DerivationError> {
     bs58::decode(s)
         .with_check(None)
@@ -191,53 +192,4 @@ pub(crate) fn derive_from_seed_phrase(
         public_key_hex: wants.public_key_hex(&public_key.serialize()),
         private_key_hex: wants.private_key_hex(&private_bytes),
     })
-}
-
-// ── Bitcoin address parsing (structural, for the validator) ──────────────
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) enum BitcoinNetworkKind {
-    Mainnet,
-    Testnet,
-}
-
-#[derive(Debug, Clone)]
-pub(crate) enum ParsedBitcoinAddress {
-    Legacy { network: BitcoinNetworkKind },
-    SegWit { network: BitcoinNetworkKind },
-}
-
-// Parse a Bitcoin address as SegWit (bech32/bech32m) or legacy (base58check) and return its network kind.
-pub(crate) fn parse_bitcoin_address(s: &str) -> Result<ParsedBitcoinAddress, DerivationError> {
-    // SegWit (bech32 / bech32m) — HRP is lowercase "bc" or "tb".
-    if let Ok((hrp, _witver, _program)) = bech32::segwit::decode(s) {
-        let hrp_str = hrp.to_string().to_lowercase();
-        let network = match hrp_str.as_str() {
-            "bc" => BitcoinNetworkKind::Mainnet,
-            "tb" | "bcrt" => BitcoinNetworkKind::Testnet,
-            other => {
-                return Err(DerivationError::Invalid(
-                    format!("unknown bech32 HRP: {other}").into(),
-                ));
-            }
-        };
-        return Ok(ParsedBitcoinAddress::SegWit { network });
-    }
-    // Legacy base58check: 0x00/0x05 mainnet, 0x6f/0xc4 testnet.
-    let payload = base58check_decode(s)?;
-    if payload.len() != 21 {
-        return Err(DerivationError::Invalid(
-            format!("legacy payload must be 21 bytes, got {}", payload.len()).into(),
-        ));
-    }
-    let network = match payload[0] {
-        0x00 | 0x05 => BitcoinNetworkKind::Mainnet,
-        0x6f | 0xc4 => BitcoinNetworkKind::Testnet,
-        other => {
-            return Err(DerivationError::Invalid(
-                format!("unknown legacy version byte: 0x{other:02x}").into(),
-            ));
-        }
-    };
-    Ok(ParsedBitcoinAddress::Legacy { network })
 }

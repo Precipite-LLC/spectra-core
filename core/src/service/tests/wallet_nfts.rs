@@ -396,16 +396,21 @@ mod transfers {
     }
 
     /// An NFT sent to its own wallet would cost a fee to move nothing, and
-    /// one sent to the zero address is gone: both are refused before the
-    /// network is asked anything, and nothing is stored.
+    /// one sent to the zero address or to its own collection's contract is
+    /// gone: each is refused before the network is asked anything, and
+    /// nothing is stored.
     #[tokio::test]
-    async fn an_nft_goes_neither_to_its_own_wallet_nor_to_the_zero_address() {
+    async fn an_nft_goes_neither_to_its_own_wallet_nor_where_it_is_lost() {
         let (wallet, server, _) = collector().await;
         let apes = text(&vectors()["erc721"]["to"]);
         let own = wallet.address.to_ascii_uppercase().replacen("0X", "0x", 1);
         for (to, words) in [
             (own.as_str(), "own address"),
-            (ZERO_ADDRESS, "zero address"),
+            (
+                "0x0000000000000000000000000000000000000000",
+                "belongs to no one",
+            ),
+            (apes.as_str(), "token's own address"),
         ] {
             let error = refusal(send_nft(&wallet, &apes, "1234", "1", to).await);
             assert!(error.contains(words), "{words}: {error}");

@@ -730,7 +730,7 @@ async fn a_spent_input_or_a_passed_last_slot_stops_a_witness_and_a_submission() 
     for (change, restore, expected) in changes {
         change(&mut live.lock().unwrap());
         let refusal = service
-            .submit_multisig(created.id.clone(), None, None)
+            .submit_multisig(created.id.clone())
             .await
             .unwrap_err()
             .to_string();

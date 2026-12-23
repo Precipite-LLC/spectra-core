@@ -68,19 +68,7 @@ impl WalletService {
                     "Owned send review supports fee and nonce edits only",
                 ));
             }
-            let mut quote = this
-                .quote_owned_send(
-                    input.wallet_id.clone(),
-                    input.holding_key.clone(),
-                    input.amount.clone(),
-                    input.destination.clone(),
-                    input.overrides.clone(),
-                    input.memo.clone(),
-                )
-                .await?;
-            if let Some(options) = input.options.as_ref().filter(|options| !options.is_empty()) {
-                options.apply(&mut quote.request)?;
-            }
+            let mut quote = this.quote_owned_send(input.clone()).await?;
             if let Some(crate::send::preview_types::SendPreview {
                 estimated_network_fee,
                 terms: crate::send::preview_types::SendFeeTerms::Evm { terms },
@@ -148,6 +136,12 @@ impl WalletService {
                 let fee = &preview.estimated_network_fee;
                 crate::send::stages::ReviewWarning::high_fee(
                     &quote.request,
+                    &super::send_records::send_asset_names(
+                        &state,
+                        chain,
+                        quote.request.contract_address.as_deref(),
+                    )
+                    .0,
                     fee,
                     &super::send_preflight::review_values(&state, &quote.request, fee),
                 )
@@ -189,10 +183,11 @@ impl WalletService {
         input: SendReviewInput,
         password: Option<String>,
     ) -> Result<crate::send::SendExecutionResult, SpectraBridgeError> {
+        let password = password.map(zeroize::Zeroizing::new);
         let this = self.clone();
         crate::service::worker::run(async move {
             let this = &this;
-            let mut reviewed = this
+            let reviewed = this
                 .send_reviews
                 .lock()
                 .await
@@ -243,9 +238,13 @@ impl WalletService {
                 reviewed.request.to_address.clone(),
             )
             .await?;
-            reviewed.request.password = password;
-            this.execute_confirmed_send(reviewed.request, reviewed.sender, automatic_nonce)
-                .await
+            this.execute_confirmed_send(
+                reviewed.request,
+                password,
+                reviewed.sender,
+                automatic_nonce,
+            )
+            .await
         })
         .await
     }
@@ -274,7 +273,6 @@ mod tests {
                 token_standard: None,
                 chain_id: crate::registry::Chain::Ethereum,
                 wallet_id: input.wallet_id.clone(),
-                password: None,
                 to_address: input.destination.clone(),
                 amount_str: input.amount.clone(),
                 contract_address: None,

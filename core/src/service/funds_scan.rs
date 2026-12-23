@@ -58,6 +58,8 @@ impl WalletService {
         request: FundsFinderRequest,
         chain_id: Option<crate::registry::Chain>,
     ) -> Result<Arc<FundsScan>, SpectraBridgeError> {
+        // Only addresses outlive this call, however it ends.
+        let request = zeroize::Zeroizing::new(request);
         crate::api::tor::require_known_policy()?;
         let candidates = match chain_id {
             Some(chain) => {
@@ -86,7 +88,7 @@ impl WalletService {
                     SCANNED_ACCOUNTS,
                 )
             }
-            None => generate_funds_finder_candidates(request)?,
+            None => generate_funds_finder_candidates(&request)?,
         };
         if candidates.is_empty() {
             return Err(SpectraBridgeError::failure(

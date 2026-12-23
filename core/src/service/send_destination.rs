@@ -272,6 +272,7 @@ where
     let id = chain;
     let typed = input.trim().to_string();
     if crate::send::flow::is_valid_send_address(id, typed.clone()) {
+        crate::send::flow::refuse_unspendable(id, &typed)?;
         return Ok(SendDestinationResolution {
             address: crate::send::flow::normalize_address(id, &typed),
             used_ens: false,
@@ -286,6 +287,7 @@ where
     let address = lookup(typed.clone())
         .await?
         .filter(|a| crate::send::flow::is_valid_send_address(id, a.clone()))
+        .filter(|a| crate::send::flow::refuse_unspendable(id, a).is_ok())
         .ok_or_else(|| {
             SpectraBridgeError::refused("Unable to resolve the ENS name %@.", [&typed])
         })?;
@@ -366,4 +368,32 @@ pub struct OwnWalletRecipient {
     pub wallet_id: String,
     pub name: String,
     pub address: String,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// An address no one can spend from is no destination, typed or as a
+    /// name's answer.
+    #[tokio::test]
+    async fn an_address_no_one_holds_is_no_destination() {
+        let resolve = |chain: Chain, typed: &str, answer: Option<String>| {
+            resolve_destination(chain, typed.into(), |_| async { Ok(answer) })
+        };
+        let zero = format!("0x{}", "00".repeat(20));
+        for (chain, burned) in [
+            (Chain::Ethereum, zero.as_str()),
+            (Chain::Solana, "1nc1nerator11111111111111111111111111111111"),
+            (Chain::Near, "system"),
+        ] {
+            let refusal = resolve(chain, burned, None).await.unwrap_err().to_string();
+            assert!(refusal.contains("belongs to no one"), "{refusal}");
+        }
+        assert!(
+            resolve(Chain::Ethereum, "alice.eth", Some(zero))
+                .await
+                .is_err()
+        );
+    }
 }

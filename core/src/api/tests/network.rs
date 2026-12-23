@@ -269,3 +269,222 @@ async fn an_endpoint_is_checked_for_each_network_it_is_configured_for() {
         Err(ApiError::WrongNetwork(_))
     ));
 }
+
+/// A read that takes two servers' word is refused while one of two could
+/// not be asked its network, rather than taking the other for the only one
+/// there is. A server on another network does not count, and neither does a
+/// second URL of one.
+#[tokio::test]
+async fn two_servers_are_admitted_or_the_only_one_there_is() {
+    let checks = Arc::new(NetworkChecks::default());
+    let (first, second) = (evm_node("0x1", 1).await, evm_node("0x1", 1).await);
+    let sepolia = evm_node("0xaa36a7", 1).await;
+    let silent = Endpoint {
+        api: EndpointApi::EvmJsonRpc,
+        url: "http://127.0.0.1:1".into(),
+    };
+    let admit = |endpoints: Vec<Endpoint>| checks.admit_agreeing(Chain::Ethereum, endpoints);
+    for alone in [
+        vec![evm(&first)],
+        vec![evm(&first), evm(&sepolia)],
+        vec![evm(&first), evm(&second), silent.clone()],
+    ] {
+        let mut admitted = alone.clone();
+        admitted.retain(|endpoint| *endpoint != silent && *endpoint != evm(&sepolia));
+        assert_eq!(admit(alone).await, Ok(admitted));
+    }
+    let refused = admit(vec![evm(&first), silent]).await.unwrap_err();
+    assert!(matches!(refused, ApiError::Transport(_)), "{refused:?}");
+}
+
+/// The APIs that name their network in their own words are asked for it: a
+/// server that names the other network is refused.
+#[tokio::test]
+async fn an_api_is_asked_for_the_name_it_gives_its_network() {
+    use wiremock::matchers::path;
+    let main = json!({"chain": "main", "blocks": 1});
+    let test = json!({"chain": "test", "blocks": 1});
+    for (chain, testnet, api, at, mainnet_answer, testnet_answer) in [
+        (
+            Chain::BitcoinSV,
+            Chain::BitcoinSVTestnet,
+            EndpointApi::Whatsonchain,
+            "/chain/info",
+            &main,
+            &test,
+        ),
+        (
+            Chain::BitcoinCash,
+            Chain::BitcoinCashTestnet,
+            EndpointApi::BchRestV2,
+            "/blockchain/getBlockchainInfo",
+            &main,
+            &test,
+        ),
+        (
+            Chain::Decred,
+            Chain::DecredTestnet,
+            EndpointApi::Insight,
+            "/status",
+            &json!({"testnet": false, "blocks": 1}),
+            &json!({"testnet": true, "blocks": 1}),
+        ),
+        // BitPay's Insight.
+        (
+            Chain::Decred,
+            Chain::DecredTestnet,
+            EndpointApi::Insight,
+            "/status",
+            &json!({"info": {"testnet": false, "blocks": 1}}),
+            &json!({"info": {"testnet": true, "blocks": 1}}),
+        ),
+        (
+            Chain::Kaspa,
+            Chain::KaspaTestnet,
+            EndpointApi::KaspaRest,
+            "/info/blockdag",
+            &json!({"networkName": "kaspa-mainnet", "blockCount": "1"}),
+            &json!({"networkName": "kaspa-testnet-10", "blockCount": "1"}),
+        ),
+    ] {
+        for (asked, answer, other) in [
+            (chain, mainnet_answer, testnet_answer),
+            (testnet, testnet_answer, mainnet_answer),
+        ] {
+            assert!(asks_network(asked, api));
+            for (answer, on_it) in [(answer, true), (other, false)] {
+                let server = MockServer::start().await;
+                Mock::given(path(at))
+                    .respond_with(ResponseTemplate::new(200).set_body_json(answer))
+                    .expect(1)
+                    .mount(&server)
+                    .await;
+                match verify_network(asked, api, &server.uri()).await {
+                    Ok(asked) => assert!(asked && on_it),
+                    Err(ApiError::WrongNetwork(_)) => assert!(!on_it, "{asked}"),
+                    Err(error) => panic!("{asked}: {error}"),
+                }
+            }
+        }
+    }
+}
+
+/// A server of `api` that answers `at` with `answer`, or has no such route.
+async fn naming(
+    api: EndpointApi,
+    at: &str,
+    answer: Option<&serde_json::Value>,
+) -> (MockServer, Endpoint) {
+    let server = MockServer::start().await;
+    if let Some(answer) = answer {
+        Mock::given(wiremock::matchers::path(at))
+            .respond_with(ResponseTemplate::new(200).set_body_json(answer))
+            .expect(1)
+            .mount(&server)
+            .await;
+    }
+    let url = server.uri();
+    (server, Endpoint { api, url })
+}
+
+/// A server that answers without naming a network, as it has no such route
+/// or leaves the name out, is read from, and counts towards nothing that
+/// takes two servers' word: not beside one that named the network, and not
+/// as the only one there is.
+#[tokio::test]
+async fn a_server_that_names_no_network_is_read_and_proves_nothing() {
+    let main = json!({"chain": "main", "blocks": 1});
+    for (chain, api, at, named, nameless) in [
+        (
+            Chain::BitcoinSV,
+            EndpointApi::Whatsonchain,
+            "/chain/info",
+            &main,
+            json!({"blocks": 1}),
+        ),
+        (
+            Chain::BitcoinCash,
+            EndpointApi::BchRestV2,
+            "/blockchain/getBlockchainInfo",
+            &main,
+            json!({"blocks": 1}),
+        ),
+        (
+            Chain::Decred,
+            EndpointApi::Insight,
+            "/status",
+            &json!({"testnet": false, "blocks": 1}),
+            json!({"info": {"blocks": 1}}),
+        ),
+        (
+            Chain::Kaspa,
+            EndpointApi::KaspaRest,
+            "/info/blockdag",
+            &json!({"networkName": "kaspa-mainnet", "blockCount": "1"}),
+            json!({"blockCount": "1"}),
+        ),
+    ] {
+        let checks = Arc::new(NetworkChecks::default());
+        let (_first, first) = naming(api, at, Some(named)).await;
+        let (_second, second) = naming(api, at, Some(named)).await;
+        // Both at once: a server started after another was dropped can take
+        // its address, and what the checks remember of it.
+        let unnamed = [
+            naming(api, at, None).await,
+            naming(api, at, Some(&nameless)).await,
+        ];
+        for (_server, unnamed) in &unnamed {
+            let one = || vec![unnamed.clone()];
+            assert_eq!(checks.admit(chain, one()).await, Ok(one()));
+            assert_eq!(checks.names(chain, unnamed).await, Ok(false));
+            for too_few in [one(), vec![first.clone(), unnamed.clone()]] {
+                let proof = checks.admit_agreeing(chain, too_few).await;
+                assert!(matches!(proof, Err(ApiError::Transport(_))), "{proof:?}");
+            }
+            let two = vec![first.clone(), second.clone()];
+            assert_eq!(
+                checks
+                    .admit_agreeing(chain, [one(), two.clone()].concat())
+                    .await,
+                Ok(two)
+            );
+        }
+        assert_eq!(checks.names(chain, &first).await, Ok(true));
+    }
+}
+
+/// Only a definite answer is remembered as naming no network: a server that
+/// failed, refused the question or answered something else is asked again.
+#[tokio::test]
+async fn a_failed_network_check_is_not_an_answer_without_a_name() {
+    let (chain, api) = (Chain::BitcoinSV, EndpointApi::Whatsonchain);
+    for failure in [
+        ResponseTemplate::new(503),
+        ResponseTemplate::new(403),
+        ResponseTemplate::new(200).set_body_string("<html>Welcome</html>"),
+        ResponseTemplate::new(200).set_body_json(json!({"error": "busy"})),
+    ] {
+        let server = MockServer::start().await;
+        let failing = Mock::given(any())
+            .respond_with(failure)
+            .mount_as_scoped(&server)
+            .await;
+        let checks = Arc::new(NetworkChecks::default());
+        let endpoint = Endpoint {
+            api,
+            url: server.uri(),
+        };
+        let one = || vec![endpoint.clone()];
+        assert!(checks.names(chain, &endpoint).await.is_err());
+        assert!(checks.admit(chain, one()).await.is_err());
+        drop(failing);
+        Mock::given(any())
+            .respond_with(
+                ResponseTemplate::new(200).set_body_json(json!({"chain": "main", "blocks": 1})),
+            )
+            .mount(&server)
+            .await;
+        assert_eq!(checks.admit(chain, one()).await, Ok(one()));
+        assert_eq!(checks.names(chain, &endpoint).await, Ok(true));
+    }
+}

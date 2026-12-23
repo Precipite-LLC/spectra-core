@@ -161,6 +161,21 @@ impl Report for ApprovalReport {
                         );
                     }
                 }
+                // Not the wallet's, and its signature may be what unlocks it.
+                for held in &review.script_spends {
+                    out::wide_field(
+                        12,
+                        "from script",
+                        &format!("{} ADA  {}", held.ada, held.address),
+                    );
+                    for asset in &held.assets {
+                        out::wide_field(
+                            12,
+                            "",
+                            &format!("{} {}", asset.amount, asset_label(asset)),
+                        );
+                    }
+                }
                 if let Some(collateral) = &review.collateral {
                     out::wide_field(12, "collateral", &format!("{collateral} ADA at risk"));
                 }

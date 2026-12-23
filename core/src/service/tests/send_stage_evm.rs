@@ -211,7 +211,6 @@ fn request(to: &str, amount: &str) -> SendExecutionRequest {
         token_standard: None,
         chain_id: Chain::Ethereum,
         wallet_id: "w".into(),
-        password: None,
         to_address: to.into(),
         amount_str: amount.into(),
         contract_address: None,
@@ -867,7 +866,6 @@ mod evm_funds_tests {
         let request = crate::send::SendExecutionRequest {
             chain_id: chain,
             wallet_id: wallet.id.clone(),
-            password: None,
             to_address: format!("0x{}", "22".repeat(20)),
             amount_str: "0.01".into(),
             contract_address: None,

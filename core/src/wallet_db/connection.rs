@@ -57,45 +57,18 @@ pub(crate) fn delete_sqlite_files(path: &std::path::Path) -> Result<(), DbError>
     Ok(())
 }
 
-/// The ids of the wallets stored at `path` and of those whose secrets are
-/// still due for deletion, read from their rows without decoding them: all a
-/// store this build cannot decode still tells. A file that is not a database,
-/// or lacks those tables, names none.
-pub(crate) fn stored_wallet_ids(path: &str) -> Result<Vec<String>, DbError> {
-    if !std::path::Path::new(path).exists() {
-        return Ok(Vec::new());
-    }
-    let conn = Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
-        .map_err(|source| DbError::Open {
-            path: path.to_string(),
-            source,
-        })?;
-    let mut ids = Vec::new();
-    for query in [
-        "SELECT id FROM wallets",
-        "SELECT wallet_id FROM wallet_secret_deletions",
-    ] {
-        let Ok(mut statement) = conn.prepare(query) else {
-            continue;
-        };
-        let rows = statement
-            .query_map([], |row| row.get::<_, String>(0))
-            .map_err(DbError::from)?;
-        for id in rows {
-            let id = id.map_err(DbError::from)?;
-            if !ids.contains(&id) {
-                ids.push(id);
-            }
-        }
-    }
-    Ok(ids)
-}
-
 pub(super) fn with_conn<T, E: From<DbError>>(
     database: &WalletDatabase,
     f: impl FnOnce(&Connection) -> Result<T, E>,
 ) -> Result<T, E> {
     database.with_connection(f)
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Whether a connection this thread opens commits as the app's does; in
+    /// every other test it does not wait for the drive.
+    pub(super) static DURABLE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 fn open_new(database_path: &str) -> Result<Connection, DbError> {
@@ -122,12 +95,22 @@ fn open_new(database_path: &str) -> Result<Connection, DbError> {
     // https://www.sqlite.org/pragma.html#pragma_synchronous
     // https://www.sqlite.org/pragma.html#pragma_fullfsync
     conn.execute_batch(
-        concat!(
         "PRAGMA journal_mode = WAL;
          PRAGMA synchronous = FULL;
          PRAGMA fullfsync = ON;
-         PRAGMA temp_store = MEMORY;
-         CREATE TABLE IF NOT EXISTS scan_caches (wallet_id TEXT NOT NULL, chain_id TEXT NOT NULL, revision INTEGER NOT NULL, payload TEXT NOT NULL, PRIMARY KEY(wallet_id, chain_id));
+         PRAGMA temp_store = MEMORY;",
+    )
+    .map_err(DbError::from)?;
+    // A test's file is deleted when it ends, so waiting for the drive at each
+    // of its commits proves nothing. Creating a table is one.
+    #[cfg(test)]
+    if !DURABLE.get() {
+        conn.pragma_update(None, "synchronous", "OFF")
+            .map_err(DbError::from)?;
+    }
+    conn.execute_batch(
+        concat!(
+        "CREATE TABLE IF NOT EXISTS scan_caches (wallet_id TEXT NOT NULL, chain_id TEXT NOT NULL, revision INTEGER NOT NULL, payload TEXT NOT NULL, PRIMARY KEY(wallet_id, chain_id));
          CREATE TABLE IF NOT EXISTS send_artifacts (
              id TEXT PRIMARY KEY NOT NULL,
              revision INTEGER NOT NULL,

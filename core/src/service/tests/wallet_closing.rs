@@ -279,3 +279,17 @@ async fn other_networks_and_watched_accounts_do_not_close() {
     );
     assert!(service.list_sends().await.unwrap().is_empty());
 }
+
+/// An account is not closed into an address no one can spend from: its whole
+/// balance would be destroyed.
+#[tokio::test]
+async fn an_account_is_not_closed_into_a_burn_address() {
+    let (service, _server, wallet) = xrp_wallet(Default::default()).await;
+    let refused = service
+        .build_account_closing(wallet, "rrrrrrrrrrrrrrrrrrrrrhoLvTp".into(), None)
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(refused.contains("belongs to no one"), "{refused}");
+    assert!(service.list_sends().await.unwrap().is_empty());
+}

@@ -455,17 +455,21 @@ impl WalletService {
         .await?)
     }
 
-    /// A Monero send's quote at the normal priority, from the synced
-    /// wallet. A send spends from one account, the richest, so the most it
-    /// can send is that account's unlocked funds less the most fee spending
-    /// all of them can need; the fee is that bound for the outputs `amount`
-    /// spends there.
+    /// A Monero send's quote at `priority`, from the synced wallet, for its
+    /// recipient and each of `further`. A send spends from one account, the
+    /// richest, so the most it can send is that account's unlocked funds
+    /// less the most fee spending all of them can need, and less what the
+    /// further recipients are paid; the fee is that bound for the outputs
+    /// the payments spend there. The bound asks the daemon for no decoys,
+    /// and the build, which draws its own, pays no more than it.
     pub(super) async fn preview_monero_send(
         &self,
         chain: Chain,
         wallet_id: &str,
         amount: &str,
         destination: &str,
+        priority: crate::send::FeePriority,
+        further: &[crate::send::SendPayment],
     ) -> Result<crate::send::preview_types::SendPreview, SpectraBridgeError> {
         let (wallet, _) = self.monero_spendable(wallet_id).await?;
         if wallet.next_height < wallet.target_height {
@@ -474,20 +478,37 @@ impl WalletService {
             ));
         }
         let decimals = u32::from(chain.native_decimals());
-        let amount = u64::try_from(crate::amount::input::parse_raw_amount(amount, decimals)?)
-            .map_err(|_| SpectraBridgeError::invalid("Amount exceeds protocol range"))?;
+        let units_of = |amount: &str| {
+            u64::try_from(crate::amount::input::parse_raw_amount(amount, decimals)?)
+                .map_err(|_| SpectraBridgeError::invalid("Amount exceeds protocol range"))
+        };
+        let amount = units_of(amount)?;
         let network = crate::derivation::monero::address_network(chain)?;
         // An address not yet typed is priced as the wallet's own: the fee
         // depends on the payment's kind of address, not on its keys.
         let recipient = MoneroAddress::from_str(network, destination)
             .or_else(|_| MoneroAddress::from_str(network, &wallet.sender))
             .map_err(SpectraBridgeError::failure)?;
+        let mut others = Vec::new();
+        let mut further_total = 0_u128;
+        for payment in further {
+            let address = MoneroAddress::from_str(network, &payment.address)
+                .map_err(SpectraBridgeError::invalid)?;
+            let paid = units_of(&payment.amount)?;
+            further_total += u128::from(paid);
+            others.push((address, paid));
+        }
+        let paying = |first: u64| {
+            let mut payments = vec![(recipient, first)];
+            payments.extend_from_slice(&others);
+            payments
+        };
         let pair = self
             .monero_view_keys(wallet_id, chain, &wallet.sender)?
             .ok_or_else(|| SpectraBridgeError::failure("Monero view key missing"))?
             .pair()?;
         let rpc = self.monero_daemon(chain).await?;
-        let rate = monero_local::fee_rate(&rpc, crate::send::FeePriority::Normal).await?;
+        let rate = monero_local::fee_rate(&rpc, priority).await?;
         let accounts = monero_local::accounts(&wallet)?;
         let total = |outputs: &[::monero_wallet::WalletOutput]| {
             outputs
@@ -513,9 +534,9 @@ impl WalletService {
                 // The most one transaction spends: the account's largest
                 // outputs, as many as fit.
                 let (most, all) =
-                    monero_local::most_at_once(rate, outputs, &[(recipient, 1)], &change(account))?;
+                    monero_local::most_at_once(rate, outputs, &paying(1), &change(account))?;
                 let outputs = &outputs[..most];
-                // The fee for the fewest of them that cover the amount and
+                // The fee for the fewest of them that cover the payments and
                 // their own fee, as the build takes them.
                 let mut fee = all;
                 let mut spent = 0_u128;
@@ -524,15 +545,18 @@ impl WalletService {
                     let needed = monero_local::fee_bound(
                         rate,
                         &outputs[..count],
-                        &[(recipient, amount.max(1))],
+                        &paying(amount.max(1)),
                         change(account),
                     )?;
-                    if spent >= u128::from(amount) + u128::from(needed) {
+                    if spent >= u128::from(amount) + further_total + u128::from(needed) {
                         fee = needed;
                         break;
                     }
                 }
-                (total(outputs).saturating_sub(u128::from(all)), fee)
+                (
+                    total(outputs).saturating_sub(u128::from(all) + further_total),
+                    fee,
+                )
             }
         };
         let units = |value: u128| crate::amount::decimal::from_units(value, decimals);
@@ -541,7 +565,11 @@ impl WalletService {
             spendable_balance: units(held),
             max_sendable: units(max),
             fee_basis: Some(crate::error::LocalizableMessage::sentence(
-                "Normal priority, for this transaction's size; a send spends from one account",
+                if priority == crate::send::FeePriority::Normal {
+                    "Normal priority, for this transaction's size; a send spends from one account"
+                } else {
+                    "The chosen priority, for this transaction's size; a send spends from one account"
+                },
             )),
             ..Default::default()
         })

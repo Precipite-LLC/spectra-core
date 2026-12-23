@@ -1041,7 +1041,9 @@ impl WalletService {
 
     /// Whether a signed stake's staking transaction may go to Bitcoin:
     /// Babylon holds it and its committee has signed. One Babylon does not
-    /// hold is registered now, and refused until the committee signs.
+    /// hold is registered now, and refused until the committee signs. Where
+    /// the registration's sequence is used and Babylon still holds no such
+    /// stake, it never will: the transaction can only be discarded.
     async fn registered_stake(
         &self,
         client: &CosmosClient,
@@ -1054,46 +1056,60 @@ impl WalletService {
             ));
         };
         let txid = stake.staking_txid()?.to_string();
-        match client.fetch_btc_delegation(&txid).await? {
-            None => {
-                let fees = self
-                    .babylon_client(&[EndpointCapability::Fee, EndpointCapability::Balance])
-                    .await?;
-                let account =
-                    existing_account(&fees, Chain::Babylon, &stake.registration.sender).await?;
-                if account.sequence != stake.registration.sequence {
-                    return Err(SpectraBridgeError::failed(
-                        "The stake's registration can no longer reach Babylon Genesis: its wallet sent another transaction first.",
-                        Vec::<&str>::new(),
-                    ));
-                }
+        let mut delegation = client.fetch_btc_delegation(&txid).await?;
+        if delegation.is_none() {
+            let fees = self
+                .babylon_client(&[EndpointCapability::Fee, EndpointCapability::Balance])
+                .await?;
+            let account =
+                existing_account(&fees, Chain::Babylon, &stake.registration.sender).await?;
+            if account.sequence <= stake.registration.sequence {
                 CosmosClient::new(
                     self.endpoints_for(Chain::Babylon, &[EndpointCapability::Broadcast])
                         .await?,
                 )
                 .broadcast(registration)
                 .await?;
-                Err(SpectraBridgeError::refused(
+                return Err(SpectraBridgeError::refused(
                     "Babylon Genesis took the stake's registration. Broadcast again once its covenant committee has signed, usually within minutes.",
                     Vec::<&str>::new(),
-                ))
+                ));
             }
-            Some(delegation)
-                if delegation.staking_tx
-                    != bitcoin::consensus::encode::serialize(&stake.staking_transaction()?) =>
-            {
-                Err(SpectraBridgeError::failure(
-                    "Babylon holds another transaction under this stake's id",
-                ))
-            }
-            Some(delegation) if delegation.status == DelegationStatus::Pending => {
-                Err(SpectraBridgeError::refused(
-                    "Babylon Genesis's covenant committee has not signed the stake yet. Broadcast again in a few minutes.",
-                    Vec::<&str>::new(),
-                ))
-            }
-            Some(_) => Ok(()),
+            // The registration itself may be what used the sequence, so the
+            // stake is looked for again now that it is.
+            let nodes = self
+                .endpoints_for(Chain::Babylon, &[EndpointCapability::Staking])
+                .await?;
+            delegation = crate::api::http::race_agreed(&nodes, Option::is_none, |node| {
+                let txid = &txid;
+                async move {
+                    CosmosClient::new(Arc::new(vec![node]))
+                        .fetch_btc_delegation(txid)
+                        .await
+                }
+            })
+            .await?;
         }
+        let Some(delegation) = delegation else {
+            return Err(SpectraBridgeError::failed(
+                "The stake's registration can no longer reach Babylon Genesis: its wallet sent another transaction first. No bitcoin was sent; discard this transaction and stake again.",
+                Vec::<&str>::new(),
+            ));
+        };
+        if delegation.staking_tx
+            != bitcoin::consensus::encode::serialize(&stake.staking_transaction()?)
+        {
+            return Err(SpectraBridgeError::failure(
+                "Babylon holds another transaction under this stake's id",
+            ));
+        }
+        if delegation.status == DelegationStatus::Pending {
+            return Err(SpectraBridgeError::refused(
+                "Babylon Genesis's covenant committee has not signed the stake yet. Broadcast again in a few minutes.",
+                Vec::<&str>::new(),
+            ));
+        }
+        Ok(())
     }
 }
 

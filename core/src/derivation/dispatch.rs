@@ -133,9 +133,10 @@ pub fn derive_from_private_key(
     want_address: bool,
     want_public_key: bool,
 ) -> Result<DerivationResult, SpectraBridgeError> {
+    let private_key_hex = zeroize::Zeroizing::new(private_key_hex);
     if chain.is_evm() || chain.is_vechain() {
         crate::derivation::evm::derive_evm_from_private_key(
-            private_key_hex,
+            &private_key_hex,
             want_address,
             want_public_key,
         )

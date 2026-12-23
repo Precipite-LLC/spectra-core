@@ -844,7 +844,6 @@ mod tests {
             request: crate::send::SendExecutionRequest {
                 chain_id: Chain::Polkadot,
                 wallet_id: request.wallet_id,
-                password: None,
                 to_address: "7".into(),
                 amount_str: "1".into(),
                 contract_address: None,

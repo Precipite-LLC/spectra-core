@@ -5,6 +5,7 @@
 use super::*;
 use crate::secrets::backends::InMemorySecretStore;
 use crate::secrets::wallet::store_seed_phrase;
+use crate::store::wallet_domain::TransactionStatus;
 use serde_json::Value;
 use std::sync::Mutex;
 use wiremock::{Mock, MockServer, Request, ResponseTemplate, matchers::any};
@@ -17,8 +18,10 @@ fn fixture() -> Value {
 
 /// What the loopback node holds: the account's sequence and authentication
 /// key, its gas unit price, what a simulation of a transfer uses and
-/// whether it executes, every request made, as `METHOD path`, and every
-/// simulation asked for, as its BCS.
+/// whether it executes, every request made, as `METHOD path`, every
+/// simulation asked for, as its BCS, the hash a submission is accepted as,
+/// unanswered without one, the hash and success of the transaction it
+/// committed, and its ledger's time.
 struct Node {
     sequence: u64,
     key: String,
@@ -27,6 +30,9 @@ struct Node {
     executes: bool,
     requests: Vec<String>,
     simulations: Vec<Vec<u8>>,
+    accepted: Option<String>,
+    committed: Option<(String, bool)>,
+    ledger_micros: u64,
 }
 
 async fn node() -> (MockServer, Arc<Mutex<Node>>) {
@@ -42,6 +48,9 @@ async fn node() -> (MockServer, Arc<Mutex<Node>>) {
         executes: true,
         requests: Vec::new(),
         simulations: Vec::new(),
+        accepted: None,
+        committed: None,
+        ledger_micros: 0,
     }));
     let state = live.clone();
     let server = MockServer::start().await;
@@ -64,9 +73,23 @@ async fn node() -> (MockServer, Arc<Mutex<Node>>) {
                 path if path.starts_with("/accounts/") => json!({
                     "sequence_number": live.sequence.to_string(),
                     "authentication_key": live.key}),
+                "/transactions" => match &live.accepted {
+                    Some(hash) => json!({"hash": hash}),
+                    None => return ResponseTemplate::new(400),
+                },
+                path if path.starts_with("/transactions/by_hash/") => match &live.committed {
+                    Some((hash, success)) if path.ends_with(hash.as_str()) => json!({"hash": hash,
+                        "type": "user_transaction", "version": "1010", "success": success}),
+                    _ => return ResponseTemplate::new(404),
+                },
                 other => panic!("unexpected {other}"),
             };
-            ResponseTemplate::new(200).set_body_json(body)
+            ResponseTemplate::new(200)
+                .insert_header(
+                    "x-aptos-ledger-timestampusec",
+                    live.ledger_micros.to_string(),
+                )
+                .set_body_json(body)
         })
         .mount(&server)
         .await;
@@ -230,7 +253,7 @@ async fn a_session_is_refused_once_the_key_rotated_or_the_sequence_moved_on() {
 
     live.lock().unwrap().key = rotated;
     let refusal = service
-        .submit_multisig(created.id.clone(), None, None)
+        .submit_multisig(created.id.clone())
         .await
         .unwrap_err()
         .to_string();
@@ -238,7 +261,7 @@ async fn a_session_is_refused_once_the_key_rotated_or_the_sequence_moved_on() {
     live.lock().unwrap().key = authentication_key;
     live.lock().unwrap().sequence = 6;
     let refusal = service
-        .submit_multisig(created.id.clone(), None, None)
+        .submit_multisig(created.id.clone())
         .await
         .unwrap_err()
         .to_string();
@@ -404,7 +427,7 @@ async fn a_transfer_that_would_not_execute_is_neither_made_signed_nor_submitted(
     assert!(sign(&service, &by_p0, "signer1").await.unwrap().complete);
     live.lock().unwrap().executes = false;
     let refusal = service
-        .submit_multisig(created.id.clone(), None, None)
+        .submit_multisig(created.id.clone())
         .await
         .unwrap_err()
         .to_string();
@@ -479,4 +502,133 @@ async fn a_session_from_elsewhere_above_a_gas_ceiling_is_refused() {
         .await
         .unwrap();
     assert_eq!(imported.fee, (20_000u64 * 10_000).to_string());
+}
+
+/// Poll the network's records now, whatever their schedule: the status
+/// changes made.
+async fn poll(service: &WalletService) -> Vec<TransactionStatus> {
+    for tracker in service.status_trackers.write().await.values_mut() {
+        tracker.next_check_at_unix = 0.0;
+    }
+    service
+        .poll_pending_transactions(CHAIN)
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|change| change.new_status)
+        .collect()
+}
+
+/// A submission is recorded before it is sent and followed to its end: its
+/// commitment, or its expiration, once the node's ledger is past it with the
+/// account's sequence number unused. Until a submission nobody took is
+/// known to be out or over, the session takes no more signatures.
+#[tokio::test]
+async fn a_submission_is_recorded_and_followed_to_its_end() {
+    use crate::store::persistence_models::TransactionFailure;
+    for landed in [Some(true), Some(false), None] {
+        let (server, live) = node().await;
+        let (service, _database) = wallets(server.uri()).await;
+        let created = service
+            .create_multisig("vault".into(), spend())
+            .await
+            .unwrap();
+        let by_p0 = sign(&service, &created, "signer0").await.unwrap();
+        let session = sign(&service, &by_p0, "signer1").await.unwrap();
+        let id = session.transaction_id.clone();
+        let record = || async { service.history_record(&session.id).await.unwrap().unwrap() };
+        service
+            .submit_multisig(session.id.clone())
+            .await
+            .unwrap_err();
+        let pending = record().await;
+        assert_eq!(pending.transaction_hash.as_ref(), Some(&id));
+        assert_eq!(
+            pending.failure_reason,
+            Some(TransactionFailure::SubmissionOutcomeUnknown)
+        );
+        let shown = service.multisig_session(session.id.clone()).await.unwrap();
+        assert!(shown.notice.is_some() && !shown.takes_signatures);
+        assert!(poll(&service).await.is_empty());
+
+        let Some(success) = landed else {
+            // Its window passed, by this device's clock and the node's.
+            let mut stored = service.multisig_load(&session.id).await.unwrap();
+            let expiration = crate::store::now_unix() as u64 - 600;
+            resign(&service, &mut stored, expiration).await;
+            let whole = |live: &mut Node| {
+                live.sequence = 5;
+                live.ledger_micros = expiration * 1_000_000;
+            };
+            let gaps: [fn(&mut Node); 2] =
+                [|live| live.ledger_micros -= 1, |live| live.sequence = 6];
+            for gap in gaps {
+                {
+                    let mut live = live.lock().unwrap();
+                    whole(&mut live);
+                    gap(&mut live);
+                }
+                assert!(poll(&service).await.is_empty());
+            }
+            whole(&mut live.lock().unwrap());
+            // A record of another transaction is not this session's to close.
+            let own = record().await;
+            let mut of_another = own.clone();
+            of_another.transaction_hash = Some(format!("0x{}", "ab".repeat(32)));
+            service.save_send_record(of_another).await.unwrap();
+            assert!(poll(&service).await.is_empty());
+            service.save_send_record(own).await.unwrap();
+            assert_eq!(poll(&service).await, [TransactionStatus::Failed]);
+            let closed = record().await;
+            assert_eq!(closed.failure_reason, Some(TransactionFailure::Expired));
+            let shown = service.multisig_session(session.id.clone()).await.unwrap();
+            assert_eq!(shown.submitted_txid, closed.transaction_hash);
+            assert_eq!(shown.notice, Some(failed()));
+            continue;
+        };
+        live.lock().unwrap().accepted = Some(id.clone());
+        let submitted = service.submit_multisig(session.id.clone()).await.unwrap();
+        assert_eq!(submitted.submitted_txid.as_ref(), Some(&id));
+        assert_eq!(service.fetch_all_history_records().await.unwrap().len(), 1);
+        live.lock().unwrap().committed = Some((id, success));
+        let status = if success {
+            TransactionStatus::Confirmed
+        } else {
+            TransactionStatus::Failed
+        };
+        assert_eq!(poll(&service).await, [status]);
+        // What the session says follows its record.
+        let shown = service.multisig_session(session.id.clone()).await.unwrap();
+        assert_eq!(shown.notice, (!success).then(failed));
+        assert!(shown.submitted_txid.is_some() && !shown.takes_signatures);
+    }
+}
+
+/// Store `stored`'s transfer as if it had been built and signed to expire at
+/// `expiration`, and its record as following it.
+async fn resign(service: &WalletService, stored: &mut StoredSession, expiration: u64) {
+    use crate::send::keys::Ed25519Seed;
+    let SessionBody::Aptos(session) = &mut stored.body else {
+        panic!("not an Aptos session");
+    };
+    let transfer = crate::send::aptos_multikey::AptosTransfer {
+        expiration,
+        ..crate::send::aptos_multikey::decode(&hex_bytes(&session.transaction).unwrap()).unwrap()
+    };
+    session.transaction = format!("0x{}", hex::encode(transfer.raw().unwrap()));
+    for (index, id) in ["signer0", "signer1"].into_iter().enumerate() {
+        let identity = service
+            .resolve_send_identity(CHAIN, id, None)
+            .await
+            .unwrap();
+        let seed = Ed25519Seed::from_hex(&identity.private_key_hex).unwrap();
+        let signature = crate::send::aptos_multikey::sign_ed25519(&transfer, &seed).unwrap();
+        session.signatures[index].signature = format!("0x{}", hex::encode(signature));
+    }
+    let wallet = service.stored_wallet("vault").await.unwrap();
+    let signed = WalletService::finalize_aptos(&wallet, session).unwrap();
+    let mut record = service.history_record(&stored.id).await.unwrap().unwrap();
+    record.transaction_hash = Some(crate::send::aptos_multikey::transaction_hash(&signed));
+    service.save_send_record(record).await.unwrap();
+    service.multisig_save(stored).await.unwrap();
 }

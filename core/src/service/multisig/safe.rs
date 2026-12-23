@@ -4,14 +4,27 @@
 //! executes, and a session built under owners or a threshold the Safe no
 //! longer has is refused rather than signed. Executing is an owner's own
 //! transaction calling `execTransaction`, which that owner's wallet pays
-//! the gas for.
+//! the gas for: it is built, reviewed, signed and broadcast through the
+//! ordinary send stages under its own operation
+//! ([`WalletOperation::ExecuteSafe`]), and the session keeps no trace of it.
+//! Which execution of a session is on its way or done is read from those
+//! sends, so one that failed, or that a cancellation replaced, leaves the
+//! session to be executed again.
+//!
+//! An execution whose call fails is a failed transaction. The Safe reverts
+//! with `GS013` when the call fails and both `safeTxGas` and `gasPrice` are
+//! zero, as [`safe::review`] holds every session to; it emits
+//! `ExecutionFailure` in a transaction that succeeds only where one is not.
 use super::*;
 use super::{
     MultisigAccount, MultisigOutput, MultisigPermission, MultisigScheme, MultisigSigner,
     MultisigSpend, SessionBody, SessionReview, StoredSession,
 };
 use crate::api::evm_safe::{EvmAddress, SafeState};
-use crate::send::safe::{self, SafePolicy, SafeSessionData, SafeTx};
+use crate::send::safe::{self, SafePolicy, SafeReview, SafeSessionData, SafeTx};
+use crate::send::stages::{
+    NewArtifact, PreparedPayload, SendArtifact, SendArtifactReview, StoredSend, WalletOperation,
+};
 use crate::store::state::WalletState;
 use zeroize::Zeroizing;
 
@@ -200,7 +213,8 @@ pub(super) fn review(
         signers: signers(&session.policy, &signed),
         inputs: Vec::new(),
         outputs: outputs(&safe, &reviewed.tx),
-        // The executing owner pays the gas, outside the Safe.
+        // The executing owner pays the gas, outside the Safe: its own
+        // transaction's review states it.
         fee: "0".into(),
         sequence: Some(reviewed.tx.nonce.to_string()),
         expires_at: None,
@@ -208,6 +222,19 @@ pub(super) fn review(
         complete: reviewed.complete(&session.policy),
         data: serde_json::to_string(&data)?,
     })
+}
+
+/// The hash `session`'s owners sign, `0x…`, as [`review`] names it.
+pub(super) fn transaction_id(
+    wallet: &WalletState,
+    session: &SafeSession,
+) -> Result<String, SpectraBridgeError> {
+    let hash = session
+        .data
+        .transaction
+        .parse()?
+        .hash(wallet.chain_id.evm_chain_id()?, &safe_address(wallet)?);
+    Ok(format!("0x{}", hex::encode(hash)))
 }
 
 /// The call that executes the session's transaction: `execTransaction`
@@ -272,12 +299,18 @@ impl WalletService {
         let state = self
             .safe_state(wallet.chain_id, &safe_address(wallet)?)
             .await?;
-        if safe::policy(&state)? != session.policy {
-            return Err(SpectraBridgeError::invalid(
-                "The Safe's owners, threshold or version changed since this session was built; build it again.",
-            ));
-        }
-        Ok(state)
+        let now = safe::policy(&state)?;
+        let built = &session.policy;
+        let changed = if now.owners != built.owners {
+            "The Safe's owners changed since this session was built; build it again."
+        } else if now.threshold != built.threshold {
+            "The Safe's threshold changed since this session was built; build it again."
+        } else if now.version != built.version {
+            "The Safe's version changed since this session was built; build it again."
+        } else {
+            return Ok(state);
+        };
+        Err(SpectraBridgeError::invalid(changed))
     }
 
     pub(super) async fn safe_account(
@@ -305,7 +338,7 @@ impl WalletService {
     }
 
     /// A Safe transaction paying `spend` from the Safe at the next nonce no
-    /// open session holds.
+    /// session holds, one whose execution is on its way included.
     pub(super) async fn create_safe(
         &self,
         wallet: &WalletState,
@@ -328,8 +361,8 @@ impl WalletService {
         .ok_or_else(|| SpectraBridgeError::invalid("Invalid amount"))?;
         let state = self.safe_state(chain, &safe).await?;
         let policy = safe::policy(&state)?;
-        let open = self.open_safe_sessions(wallet).await?;
-        let committed: u128 = open
+        let held = self.safe_sessions(wallet).await?;
+        let committed: u128 = held
             .iter()
             .filter_map(|session| session.data.transaction.parse().ok())
             .filter(|tx| tx.nonce >= state.nonce)
@@ -338,7 +371,7 @@ impl WalletService {
         if state.balance_wei < value.saturating_add(committed) {
             return Err(crate::send::error::SendError::insufficient_funds().into());
         }
-        let nonce = open
+        let nonce = held
             .iter()
             .filter_map(|session| session.data.transaction.parse().ok())
             .map(|tx| tx.nonce + 1)
@@ -350,14 +383,15 @@ impl WalletService {
         })))
     }
 
-    async fn open_safe_sessions(
+    async fn safe_sessions(
         &self,
         wallet: &WalletState,
     ) -> Result<Vec<SafeSession>, SpectraBridgeError> {
         Ok(self
-            .multisig_open_sessions(&wallet.id)
+            .multisig_stored_for_wallet(&wallet.id)
             .await?
             .into_iter()
+            .flatten()
             .filter_map(|stored| match stored.body {
                 SessionBody::Safe(session) => Some(*session),
                 _ => None,
@@ -463,7 +497,7 @@ impl WalletService {
         wallet: &WalletState,
         stored: &mut StoredSession,
         signer_wallet_id: Option<String>,
-        password: Option<String>,
+        password: Option<zeroize::Zeroizing<String>>,
     ) -> Result<(), SpectraBridgeError> {
         let SessionBody::Safe(session) = &stored.body else {
             return Err(SpectraBridgeError::failure("not a Safe session"));
@@ -484,7 +518,7 @@ impl WalletService {
                 wallet,
                 &session.policy,
                 &signer_wallet_id,
-                password.as_deref(),
+                password.as_deref().map(String::as_str),
             )
             .await?;
         if reviewed
@@ -510,26 +544,53 @@ impl WalletService {
         Ok(())
     }
 
-    /// Execute the session's transaction: `execTransaction` with the
-    /// threshold's signatures in owner order, sent and paid for by the owner
-    /// `executor_wallet_id`, once the Safe is read again and the
-    /// transaction's nonce is the Safe's next. The executing transaction's
-    /// hash.
-    pub(super) async fn execute_safe(
+    /// The transactions this device submitted to execute Safe transactions,
+    /// each by the hash of what it executes: on their way, or done. One that
+    /// failed, or whose place another took, executed nothing.
+    pub(super) async fn safe_executions(
+        &self,
+    ) -> Result<HashMap<String, String>, SpectraBridgeError> {
+        let db = self.bound_database().await?;
+        let sends =
+            tokio::task::spawn_blocking(move || crate::wallet_db::safe_executions(&db)).await??;
+        let mut executions = HashMap::new();
+        for send in sends {
+            let failed = self.history_record(&send.id).await?.is_some_and(|record| {
+                record.status == crate::store::wallet_domain::TransactionStatus::Failed
+            });
+            if !failed {
+                executions.entry(send.executed).or_insert(send.hash);
+            }
+        }
+        Ok(executions)
+    }
+
+    /// `stored`'s transaction, once the Safe would run it now: refused
+    /// where an execution of it is on its way, where the Safe, read again,
+    /// has other owners, another threshold or another next nonce than it was
+    /// signed for, and short of the owners' signatures.
+    async fn executable_safe(
         &self,
         wallet: &WalletState,
-        session: &SafeSession,
-        executor_wallet_id: Option<String>,
-        password: Option<String>,
-    ) -> Result<String, SpectraBridgeError> {
-        let chain = wallet.chain_id;
-        let executor_wallet_id = executor_wallet_id.ok_or_else(|| {
-            SpectraBridgeError::invalid("Name the owner wallet that executes and pays the gas.")
-        })?;
-        let safe = safe_address(wallet)?;
-        let chain_id = chain.evm_chain_id()?;
+        stored: &StoredSession,
+    ) -> Result<SafeReview, SpectraBridgeError> {
+        let SessionBody::Safe(session) = &stored.body else {
+            return Err(SpectraBridgeError::invalid(
+                "Only a Safe's session is executed by one of its owners; submit this one.",
+            ));
+        };
+        if stored.submitted_txid.is_some() {
+            return Err(SpectraBridgeError::invalid(
+                "This session was already submitted.",
+            ));
+        }
         let state = self.safe_unchanged(wallet, session).await?;
-        let reviewed = safe::review(&session.policy, &safe, chain_id, &session.data)?;
+        let reviewed = safe::review(
+            &session.policy,
+            &safe_address(wallet)?,
+            wallet.chain_id.evm_chain_id()?,
+            &session.data,
+        )?;
         if !reviewed.complete(&session.policy) {
             return Err(SpectraBridgeError::invalid(
                 "The session does not yet carry enough owners' signatures.",
@@ -546,61 +607,143 @@ impl WalletService {
                 [state.nonce],
             ));
         }
-        let (executor, key) = self
-            .safe_owner_key(
-                wallet,
-                &session.policy,
-                &executor_wallet_id,
-                password.as_deref(),
-            )
-            .await?;
-        let executor = safe::address_text(&executor);
+        Ok(reviewed)
+    }
+
+    /// Before an execution is signed, and before it is first broadcast: the
+    /// Safe would still run it ([`Self::executable_safe`]).
+    pub(in crate::service) async fn validate_safe_execution(
+        &self,
+        stored: &StoredSend,
+    ) -> Result<(), SpectraBridgeError> {
+        let Some(WalletOperation::ExecuteSafe { session_id, .. }) = &stored.view.operation else {
+            return Ok(());
+        };
+        let session = self.multisig_load(session_id).await?;
+        let (wallet, _) = self.multisig_wallet(&session.wallet_id).await?;
+        self.executable_safe(&wallet, &session).await?;
+        Ok(())
+    }
+
+    /// The artifact [`Self::build_safe_execution`] answers.
+    async fn build_execution(
+        &self,
+        session_id: &str,
+        executor_wallet_id: &str,
+    ) -> Result<SendArtifact, SpectraBridgeError> {
+        let session = self.multisig_load(session_id).await?;
+        let (wallet, _) = self.multisig_wallet(&session.wallet_id).await?;
+        // One that cannot be reviewed is refused.
+        let shown = self.multisig_view(&wallet, &session).await?;
+        let reviewed = self.executable_safe(&wallet, &session).await?;
+        let chain = wallet.chain_id;
+        let executor = self.stored_wallet(executor_wallet_id).await?;
+        if executor.chain_id != chain {
+            return Err(SpectraBridgeError::refused(
+                "%@ is not on %@.",
+                [executor.name.as_str(), chain.chain_display_name()],
+            ));
+        }
+        if executor.is_watch_only() {
+            return Err(SpectraBridgeError::invalid(
+                "a watch-only wallet cannot send",
+            ));
+        }
+        let sender = safe::address_text(&safe_address(&executor)?);
+        if shown.signers.iter().all(|owner| owner.signer != sender) {
+            return Err(SpectraBridgeError::refused(
+                "%@ is not one of the Safe's owners.",
+                [executor.name.as_str()],
+            ));
+        }
+        let safe = safe::address_text(&safe_address(&wallet)?);
+        let SessionBody::Safe(body) = &session.body else {
+            return Err(SpectraBridgeError::failure("not a Safe session"));
+        };
         let calldata = reviewed
             .tx
-            .exec_calldata(&reviewed.signature_bytes(&session.policy));
+            .exec_calldata(&reviewed.signature_bytes(&body.policy));
         let overrides = crate::send::evm::EvmSendOverrides {
-            nonce: Some(self.next_send_nonce(chain, &executor).await?),
+            nonce: Some(self.next_send_nonce(chain, &sender).await?),
             ..Default::default()
         };
         let endpoints = self
             .endpoints_for(chain, &[EndpointCapability::Fee])
             .await?;
-        let safe_text = safe::address_text(&safe);
         let prepared = crate::api::http::race(&endpoints, |endpoint| {
-            let executor = &executor;
-            let safe_text = &safe_text;
-            let calldata = &calldata;
-            let overrides = &overrides;
+            let (sender, safe, calldata, overrides) = (&sender, &safe, &calldata, &overrides);
             async move {
-                Ok::<_, SpectraBridgeError>(
-                    crate::send::evm::prepare_transfer(
-                        &EvmClient::new(Arc::new(vec![endpoint]), chain_id),
-                        executor,
-                        safe_text,
-                        0,
-                        calldata,
-                        overrides,
-                    )
-                    .await?,
+                crate::send::evm::prepare_transfer(
+                    &EvmClient::new(Arc::new(vec![endpoint]), chain.evm_chain_id()?),
+                    sender,
+                    safe,
+                    0,
+                    calldata,
+                    overrides,
                 )
+                .await
             }
         })
         .await?;
-        self.validate_evm_funds(chain, &executor, &prepared).await?;
-        let raw = prepared.sign(&key)?;
-        let hash = format!("0x{}", hex::encode(crate::derivation::evm::keccak256(&raw)));
-        let accepted = self
-            .broadcast_raw(
-                chain,
-                crate::send::payload::SignedPayload::Hex(format!("0x{}", hex::encode(&raw))),
-            )
-            .await?;
-        if !accepted.eq_ignore_ascii_case(&hash) {
-            return Err(SpectraBridgeError::failure(
-                "The network accepted another transaction hash than the one signed",
-            ));
-        }
-        Ok(hash)
+        self.validate_evm_funds(chain, &sender, &prepared).await?;
+        // What the fee is out of proportion to is what the Safe pays: the
+        // executing transaction itself sends nothing.
+        let warning = super::fee_warning(
+            &*self.wallet_state.read().await,
+            &wallet,
+            &shown.outputs,
+            &prepared.maximum_fee_wei()?.to_string(),
+        );
+        let review = SendArtifactReview {
+            warnings: warning.into_iter().collect(),
+            ..Default::default()
+        };
+        let mut request = super::coin_request(executor_wallet_id, chain, safe.clone());
+        request.amount_str = "0".into();
+        self.save_prepared_send(NewArtifact {
+            sender,
+            asset: chain.coin_symbol().into(),
+            symbol: chain.coin_symbol().into(),
+            staking: None,
+            operation: Some(WalletOperation::ExecuteSafe {
+                session_id: session.id,
+                safe,
+                transaction: shown.transaction_id,
+                nonce: reviewed.tx.nonce,
+            }),
+            review,
+            signing_payload_hex: hex::encode(prepared.signing_payload()?),
+            request,
+            prepared: PreparedPayload::Evm(prepared),
+        })
+        .await
+    }
+}
+
+/// Why a Safe's session is not submitted as it is.
+pub(super) fn refuse_submission() -> SpectraBridgeError {
+    SpectraBridgeError::invalid(
+        "One of the Safe's owners executes this in a transaction of its own; build the execution and review its fee.",
+    )
+}
+
+#[uniffi::export(async_runtime = "tokio")]
+impl WalletService {
+    /// The transaction in which the owner `executor_wallet_id` executes the
+    /// Safe session `session_id`, once enough owners signed and the Safe,
+    /// read again, would run it: prepared and stored like any send, its
+    /// review stating the most its gas costs that owner, to be signed and
+    /// broadcast through the same stages.
+    pub async fn build_safe_execution(
+        &self,
+        session_id: String,
+        executor_wallet_id: String,
+    ) -> Result<SendArtifact, SpectraBridgeError> {
+        let this = self.clone();
+        crate::service::worker::run(async move {
+            this.build_execution(&session_id, &executor_wallet_id).await
+        })
+        .await
     }
 }
 

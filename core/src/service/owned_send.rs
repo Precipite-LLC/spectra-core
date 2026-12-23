@@ -623,8 +623,15 @@ impl WalletService {
                     .await?
             }
             Chain::Monero => {
-                self.preview_monero_send(chain, &wallet_id, &amount, &destination)
-                    .await?
+                self.preview_monero_send(
+                    chain,
+                    &wallet_id,
+                    &amount,
+                    &destination,
+                    crate::send::FeePriority::Normal,
+                    &[],
+                )
+                .await?
             }
             Chain::Tron => {
                 let contract = token.map(|t| t.contract).unwrap_or_default();
@@ -720,16 +727,21 @@ pub struct OwnedSendQuote {
 impl WalletService {
     /// Resolve fees, token identity and affordability using owned state. No signing.
     /// The memo is checked against the network and priced with the
-    /// transfer: the fee the request carries is the one for the memo sent.
+    /// transfer, and so are the options: the fee the request carries is the
+    /// one for the transaction they make.
     pub async fn quote_owned_send(
         &self,
-        wallet_id: String,
-        holding_key: String,
-        amount: String,
-        destination: String,
-        overrides: Option<crate::send::ethereum::EvmSendOverridesInput>,
-        memo: Option<crate::send::payment_memo::PaymentMemo>,
+        input: super::send_review::SendReviewInput,
     ) -> Result<OwnedSendQuote, SpectraBridgeError> {
+        let super::send_review::SendReviewInput {
+            wallet_id,
+            holding_key,
+            amount,
+            destination,
+            overrides,
+            memo,
+            options,
+        } = input;
         let preflight = self
             .send_submit_preflight(
                 wallet_id.clone(),
@@ -762,7 +774,7 @@ impl WalletService {
             .resolve_send_destination(chain, destination)
             .await?
             .address;
-        let preview = self
+        let mut preview = self
             .preview_owned_send(
                 wallet_id.clone(),
                 holding_key.clone(),
@@ -783,8 +795,11 @@ impl WalletService {
                 (shape.fee_field == crate::registry::SendFeeField::None).then(|| "0".into())
             })
             .ok_or_else(|| SpectraBridgeError::failure("Unable to estimate network fee"))?;
-        let fee = crate::amount::decimal::canonical(&fee)
-            .ok_or_else(|| SpectraBridgeError::failure("invalid network fee"))?;
+        let canonical_fee = |fee: &str| {
+            crate::amount::decimal::canonical(fee)
+                .ok_or_else(|| SpectraBridgeError::failure("invalid network fee"))
+        };
+        let mut fee = canonical_fee(&fee)?;
         let latest = self.app_state().await;
         let wallet = latest
             .wallets
@@ -797,23 +812,6 @@ impl WalletService {
             .iter()
             .find(|h| h.deployment_id() == holding_key)
             .ok_or_else(|| SpectraBridgeError::failure("holding was removed"))?;
-        let verdict = crate::send::send_affordability(crate::send::SendAffordabilityInput {
-            pays_own_fee: chain.pays_own_fee(holding.contract_address.as_deref()),
-            chain_id: chain,
-            symbol: holding.symbol.clone(),
-            amount: preflight.amount.clone(),
-            network_fee: fee.clone(),
-            holding_balance: holding.amount.clone(),
-            gas_balance: gas_balance(wallet, &chain.fee_holding_template()),
-        });
-        if verdict == crate::send::SendAffordability::Unavailable {
-            return Err(SpectraBridgeError::failure(
-                "Unable to determine the available gas balance",
-            ));
-        }
-        if let Some(message) = amount_refusal(&verdict) {
-            return Err(SpectraBridgeError::Failure { reason: message });
-        }
         // A rune's send pays the quoted rate over the coins that hold the
         // rune, which it is built from, so it carries no fee of its own.
         let rune = chain.carries_ordinals() && preflight.token_contract_address.is_some();
@@ -835,41 +833,95 @@ impl WalletService {
         // this, all a send costs beside its amount. Sui signs its own budget.
         let holds_fee = (preview.is_some() || shape.fee_field != SendFeeField::None)
             && shape.fee_field != SendFeeField::GasBudget;
-        Ok(OwnedSendQuote {
-            request: crate::send::SendExecutionRequest {
-                token_standard: holding.token_standard,
-                chain_id: chain,
-                wallet_id,
-                password: None,
-                to_address: destination,
-                amount_str: amount,
-                contract_address: preflight.token_contract_address,
-                token_decimals: preflight.token_decimals,
-                fee_rate_svb,
-                // Where a send chooses its coins (Bitcoin, Zcash, a rune's),
-                // its fee follows what it spends and pays: the build prices
-                // it rather than paying the preview's.
-                fee_sat: if shape.fee_field == SendFeeField::FeeSats
-                    && !chain.send_options_offered().coins
-                    && !rune
-                {
-                    Some(crate::send::payload::fee_units(
-                        &fee,
-                        chain.native_decimals().into(),
-                    )?)
-                } else {
-                    None
-                },
-                gas_budget: (shape.fee_field == SendFeeField::GasBudget).then(|| fee.clone()),
-                fee_amount: holds_fee.then(|| fee.clone()),
-                evm_overrides: overrides,
-                memo,
-                coins: Vec::new(),
-                additional_payments: Vec::new(),
-                fee_priority: None,
+        let mut request = crate::send::SendExecutionRequest {
+            token_standard: holding.token_standard,
+            chain_id: chain,
+            wallet_id,
+            to_address: destination,
+            amount_str: amount,
+            contract_address: preflight.token_contract_address,
+            token_decimals: preflight.token_decimals,
+            fee_rate_svb,
+            // Where a send chooses its coins (Bitcoin, Zcash, a rune's),
+            // its fee follows what it spends and pays: the build prices
+            // it rather than paying the preview's.
+            fee_sat: if shape.fee_field == SendFeeField::FeeSats
+                && !chain.send_options_offered().coins
+                && !rune
+            {
+                Some(crate::send::payload::fee_units(
+                    &fee,
+                    chain.native_decimals().into(),
+                )?)
+            } else {
+                None
             },
-            preview,
-        })
+            gas_budget: (shape.fee_field == SendFeeField::GasBudget).then(|| fee.clone()),
+            fee_amount: holds_fee.then(|| fee.clone()),
+            evm_overrides: overrides,
+            memo,
+            coins: Vec::new(),
+            additional_payments: Vec::new(),
+            fee_priority: None,
+        };
+        if let Some(options) = options.filter(|options| !options.is_empty()) {
+            options.apply(&mut request)?;
+            let sender = wallet.address_on(chain).ok_or_else(|| {
+                SpectraBridgeError::failure("wallet has no address on selected network")
+            })?;
+            let quoted = preview
+                .take()
+                .ok_or_else(|| SpectraBridgeError::failure("Unable to estimate network fee"))?;
+            let priced = self.price_options(&request, sender, quoted).await?;
+            fee = canonical_fee(&priced.estimated_network_fee)?;
+            request.fee_amount = Some(fee.clone());
+            preview = Some(priced);
+        }
+        let verdict = crate::send::send_affordability(crate::send::SendAffordabilityInput {
+            pays_own_fee: chain.pays_own_fee(holding.contract_address.as_deref()),
+            chain_id: chain,
+            symbol: holding.symbol.clone(),
+            amount: crate::send::stages::sent_amount(&request)
+                .ok_or_else(|| SpectraBridgeError::failure("Invalid amount"))?,
+            network_fee: fee,
+            holding_balance: holding.amount.clone(),
+            gas_balance: gas_balance(wallet, &chain.fee_holding_template()),
+        });
+        if verdict == crate::send::SendAffordability::Unavailable {
+            return Err(SpectraBridgeError::failure(
+                "Unable to determine the available gas balance",
+            ));
+        }
+        if let Some(message) = amount_refusal(&verdict) {
+            return Err(SpectraBridgeError::Failure { reason: message });
+        }
+        Ok(OwnedSendQuote { request, preview })
+    }
+
+    /// `quoted`, for a send without options, as the one `request`'s options
+    /// make: the fee is what the build of it pays, or on Monero the most it
+    /// can pay.
+    async fn price_options(
+        &self,
+        request: &crate::send::SendExecutionRequest,
+        sender: &str,
+        quoted: SendPreview,
+    ) -> Result<SendPreview, SpectraBridgeError> {
+        let chain = request.chain_id;
+        if chain.mainnet_counterpart() == Chain::Monero {
+            return self
+                .preview_monero_send(
+                    chain,
+                    &request.wallet_id,
+                    &request.amount_str,
+                    &request.to_address,
+                    request.fee_priority.unwrap_or_default(),
+                    &request.additional_payments,
+                )
+                .await;
+        }
+        self.preview_planned_send(chain, request, sender, quoted)
+            .await
     }
 }
 
@@ -909,11 +961,6 @@ impl WalletService {
             if !pending.chain_id.is_evm() {
                 return Err(SpectraBridgeError::invalid(
                     "A Bitcoin send is replaced at a fee rate, with build_bitcoin_replacement",
-                ));
-            }
-            if !cancel && !pending.can_speed_up {
-                return Err(crate::error::SpectraBridgeError::failure(
-                    "This token transfer cannot be reconstructed; cancel it instead",
                 ));
             }
             let state = this.app_state().await;

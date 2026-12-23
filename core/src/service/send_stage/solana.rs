@@ -84,13 +84,31 @@ impl WalletService {
                 }
             }
             PreparedPayload::SolanaAccountClosure(closure) => {
-                // The owner's SOL may have changed since review: the fee is
-                // taken, and what it leaves checked, before the closed
-                // accounts' rent comes back.
                 let client = SolanaClient::new(
                     self.endpoints_for(chain, &[EndpointCapability::Verification])
                         .await?,
                 );
+                // One account that can no longer be closed fails the whole
+                // transaction, so each is held to what its build checked.
+                let owner = &stored.view.sender;
+                let held = client.fetch_token_accounts(owner).await?;
+                for (address, program) in &closure.accounts {
+                    let account = held
+                        .iter()
+                        .find(|held| held.address == *address && held.program == *program)
+                        .ok_or_else(|| {
+                            SpectraBridgeError::refused(
+                                "%@ is not a token account of this wallet.",
+                                [address],
+                            )
+                        })?;
+                    if let Some(reason) = account.closure_blocked(owner) {
+                        return Err(SpectraBridgeError::invalid(reason));
+                    }
+                }
+                // The owner's SOL may have changed since review: the fee is
+                // taken, and what it leaves checked, before the closed
+                // accounts' rent comes back.
                 let fee = client
                     .fetch_staking_message_fee(&closure.transaction.message)
                     .await?;

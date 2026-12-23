@@ -117,11 +117,11 @@ fn decode_privkey_hex(hex_str: &str) -> Result<[u8; 32], SpectraBridgeError> {
 
 /// Derive an EVM address and public key from a raw private key hex string.
 pub fn derive_evm_from_private_key(
-    private_key_hex: String,
+    private_key_hex: &str,
     want_address: bool,
     want_public_key: bool,
 ) -> Result<DerivationResult, SpectraBridgeError> {
-    let key_bytes = decode_privkey_hex(&private_key_hex)?;
+    let key_bytes = decode_privkey_hex(private_key_hex)?;
     let (address, public_key_hex) =
         derive_from_private_key_bytes(&key_bytes, want_address, want_public_key)?;
     Ok(DerivationResult {

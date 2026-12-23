@@ -346,6 +346,22 @@ async fn a_dapps_transaction_is_reviewed_then_signed() {
     assert!(review.outputs[0].is_script);
     assert_eq!(review.outputs[0].address, text(&vectors["script"]));
     assert_eq!(review.outputs[0].ada, "3");
+    // The script's own output, which the wallet's signature may unlock.
+    let locked = vectors["outputs"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|row| row["address"] == vectors["script"])
+        .unwrap();
+    let [spent_from] = review.script_spends.as_slice() else {
+        panic!("{:?}", review.script_spends);
+    };
+    assert_eq!(spent_from.address, text(&vectors["script"]));
+    assert!(spent_from.is_script);
+    assert_eq!(
+        crate::amount::decimal::to_units(&spent_from.ada, 6),
+        text(&locked["value"]).parse().ok()
+    );
     assert_eq!(review.collateral.as_deref(), Some("0.3"));
     assert_eq!(review.mint[0].name.as_deref(), Some("Spectra"));
     assert_eq!(review.mint[0].amount, "1");

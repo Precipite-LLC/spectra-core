@@ -162,22 +162,17 @@ fn run_for_chain(chain: crate::registry::Chain) -> Vec<ChainSelfTestResult> {
         ChainSelfTestOutcome::InvalidAddressUnexpectedlyAccepted,
     ));
 
-    // Where a chain folds addresses to a canonical form, the derived address
-    // must already be in it — otherwise a receive address and the same address
-    // typed back in are two different strings.
-    if chain.address_normalization() != crate::registry::AddressNormalization::None {
-        let normalized = validate_address(chain, &address)
-            .normalized_value
-            .map(|v| v == crate::send::flow::normalize_address(chain, &address))
-            .unwrap_or(false);
-        results.push(result(
-            chain,
-            "Receive Address Normalization",
-            normalized,
-            ChainSelfTestOutcome::NormalizationSuccess,
-            ChainSelfTestOutcome::NormalizationFailure,
-        ));
-    }
+    // The spelling a derived address is stored in is an address, and is its
+    // own spelling — otherwise a receive address and the same address typed
+    // back in are two different strings.
+    let stored = crate::send::flow::normalize_address(chain, &address);
+    results.push(result(
+        chain,
+        "Receive Address Normalization",
+        validate_address(chain, &stored).normalized_value.as_deref() == Some(stored.as_str()),
+        ChainSelfTestOutcome::NormalizationSuccess,
+        ChainSelfTestOutcome::NormalizationFailure,
+    ));
     results
 }
 

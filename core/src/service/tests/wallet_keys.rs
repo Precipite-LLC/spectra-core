@@ -235,6 +235,42 @@ async fn what_cannot_be_exported_is_not_offered_and_is_refused() {
     );
 }
 
+/// On every network that imports a key, a wallet's key read without opening
+/// its store is the one `export_wallet_key` gives.
+#[tokio::test]
+async fn an_unopened_stores_key_is_the_wallets_export() {
+    let (service, database) = service().await;
+    for chain in Chain::all() {
+        if crate::derivation::setup::wallet_setup_descriptor(chain)
+            .option(WalletSetupMethod::ImportPrivateKey)
+            .is_none()
+            // One Filecoin key signs on one network.
+            || chain == Chain::FilecoinCalibration
+        {
+            continue;
+        }
+        let wallet = import(
+            &service,
+            fixture(chain, WalletSetupMethod::ImportPrivateKey),
+        )
+        .await;
+        let kind = service.wallet_key_exports(wallet.id.clone()).await.unwrap()[0];
+        let opened = service
+            .export_wallet_key(wallet.id.clone(), kind, None)
+            .await
+            .unwrap();
+        let unopened = service
+            .export_unreadable_wallet_key(database.string(), wallet.id, None)
+            .await
+            .unwrap();
+        assert_eq!(
+            (unopened.kind, unopened.format.format, unopened.value),
+            (kind, opened.format.format, opened.value),
+            "{chain}"
+        );
+    }
+}
+
 /// The seal opens only with the wallet's password.
 #[tokio::test]
 async fn an_export_needs_the_wallets_password() {
@@ -385,6 +421,7 @@ fn a_record_that_carries_a_secret_does_not_print_it() {
     use crate::derivation::funds_finder::FundsFinderRequest;
     use crate::service::{SeedPhraseReveal, WalletCopyCommit};
     use crate::store::wallet_domain::WalletDerivationOverrides;
+    use crate::validation::{SeedPhraseCheck, check_seed_phrase};
     const SECRET: &str = "what no log may hold";
     let secret = || Some(SECRET.to_string());
     let commit = |kind| WalletImportCommit {
@@ -411,6 +448,12 @@ fn a_record_that_carries_a_secret_does_not_print_it() {
         address: Some("a public address".into()),
         view_key: SECRET.into(),
     };
+    let typed = || SeedPhraseCheck {
+        words: vec![SECRET.into()],
+        language: None,
+        word_count: None,
+        chain: Some(Chain::Zcash),
+    };
     let printed = [
         (format!("{:?}", commit(WalletImportKind::Phrase)), "Savings"),
         (format!("{:?}", commit(watched)), "a public address"),
@@ -424,6 +467,8 @@ fn a_record_that_carries_a_secret_does_not_print_it() {
             ),
             "FundsFinderRequest",
         ),
+        (format!("{:?}", typed()), "Zcash"),
+        (format!("{:?}", check_seed_phrase(typed())), "word_count"),
         (
             format!(
                 "{:?}",

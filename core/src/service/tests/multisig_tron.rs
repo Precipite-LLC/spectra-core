@@ -213,7 +213,7 @@ impl Wallets {
 
     async fn submit(&self, session: &MultisigSession) -> Result<MultisigSession, String> {
         self.service
-            .submit_multisig(session.id.clone(), None, None)
+            .submit_multisig(session.id.clone())
             .await
             .map_err(|error| error.to_string())
     }
@@ -255,7 +255,6 @@ async fn an_ordinary_send_the_accounts_key_cannot_make_alone_is_refused_when_bui
             token_standard: None,
             chain_id: Chain::Tron,
             wallet_id: wallets.account.clone(),
-            password: None,
             to_address: fixture()["recipient"].as_str().unwrap().into(),
             amount_str: "1".into(),
             contract_address: None,
@@ -424,9 +423,7 @@ async fn a_held_session_above_the_fee_limit_is_neither_signed_nor_broadcast() {
         None,
     );
     assert_eq!(signed.await.unwrap_err().to_string(), refused);
-    let submitted = wallets
-        .service
-        .submit_multisig(stored.id.clone(), None, None);
+    let submitted = wallets.service.submit_multisig(stored.id.clone());
     assert_eq!(submitted.await.unwrap_err().to_string(), refused);
     assert!(node.lock().unwrap().broadcasts.is_empty());
 }

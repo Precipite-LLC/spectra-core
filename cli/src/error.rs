@@ -61,6 +61,7 @@ impl From<spectra_core::error::SpectraBridgeError> for CliError {
             Bridge::InvalidInput { reason } => Self::rejected(reason.to_string()),
             Bridge::StoreUnreadable { reason } => Self::failure(format!(
                 "this build cannot read the stored data ({reason}); \
+                 `spectra wallet salvage` lists its wallets and prints their secrets, and \
                  `spectra settings discard --yes` deletes it and starts over"
             )),
             other => Self::failure(other.to_string()),

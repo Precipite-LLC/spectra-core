@@ -202,6 +202,7 @@ impl WalletService {
                     [chain.chain_display_name(), destination.as_str()],
                 ));
             }
+            crate::send::flow::refuse_unspendable(chain, &destination)?;
             if destination == sender {
                 return Err(SpectraBridgeError::invalid(
                     "An account cannot be closed into itself.",
@@ -223,7 +224,6 @@ impl WalletService {
             let request = crate::send::SendExecutionRequest {
                 chain_id: chain,
                 wallet_id: wallet_id.clone(),
-                password: None,
                 to_address: destination.clone(),
                 amount_str: amount.clone(),
                 contract_address: None,

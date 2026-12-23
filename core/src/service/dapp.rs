@@ -104,6 +104,11 @@ pub struct DappTransactionReview {
     pub fee: String,
     /// Its outputs to addresses that are not the wallet's.
     pub outputs: Vec<DappOutputReview>,
+    /// What it takes from scripts: each input a script locks and each reward
+    /// a script's account pays out. This wallet's signature may be what
+    /// unlocks them, and nobody can say whose they are, so neither change
+    /// above counts them.
+    pub script_spends: Vec<DappOutputReview>,
     /// The ADA the collateral the wallet signs for loses if a script fails;
     /// `None` when it signs for none.
     pub collateral: Option<String>,
@@ -133,7 +138,8 @@ pub struct DappAssetAmount {
     pub amount: String,
 }
 
-/// An output to an address that is not the wallet's.
+/// What one address holds or receives: an output that is not the wallet's,
+/// or what a script held.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, uniffi::Record)]
 #[serde(rename_all = "camelCase")]
 pub struct DappOutputReview {
@@ -873,7 +879,10 @@ impl WalletService {
             .asset_changes
             .keys()
             .chain(transaction.mint.keys())
-            .chain(plan.outputs.iter().flat_map(|output| output.assets.keys()))
+            .chain(
+                (plan.outputs.iter().chain(&plan.script_spends))
+                    .flat_map(|output| output.assets.keys()),
+            )
             .cloned()
             .collect();
         assets.sort();
@@ -912,17 +921,8 @@ impl WalletService {
                 amount: ada(plan.withdrawal),
             });
         }
-        let review = DappTransactionReview {
-            transaction_id: hex::encode(transaction.id),
-            ada_change: signed(plan.ada_change, 6),
-            asset_changes: plan
-                .asset_changes
-                .iter()
-                .map(|(asset, change)| asset_amount(asset, *change, &decimals))
-                .collect(),
-            fee: ada(transaction.fee),
-            outputs: plan
-                .outputs
+        let reviewed = |outputs: &[DappOutput]| {
+            outputs
                 .iter()
                 .map(|output| DappOutputReview {
                     address: address_text(&output.address),
@@ -939,7 +939,19 @@ impl WalletService {
                         Some(Credential::Script(_))
                     ),
                 })
+                .collect()
+        };
+        let review = DappTransactionReview {
+            transaction_id: hex::encode(transaction.id),
+            ada_change: signed(plan.ada_change, 6),
+            asset_changes: plan
+                .asset_changes
+                .iter()
+                .map(|(asset, change)| asset_amount(asset, *change, &decimals))
                 .collect(),
+            fee: ada(transaction.fee),
+            outputs: reviewed(&plan.outputs),
+            script_spends: reviewed(&plan.script_spends),
             collateral: plan.collateral.map(ada),
             mint: transaction
                 .mint

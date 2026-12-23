@@ -41,6 +41,7 @@ impl WalletService {
         self.validate_evm_funds(chain, &stored.view.sender, prepared)
             .await?;
         self.validate_nft_transfer_state(stored).await?;
+        self.validate_safe_execution(stored).await?;
         Ok(())
     }
 

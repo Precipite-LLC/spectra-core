@@ -32,8 +32,7 @@ use crate::send::litecoin_mweb::keys::{self, ViewKeys};
 use crate::send::litecoin_mweb::output::{self, OwnedOutput};
 use crate::send::litecoin_mweb::prepared::{self, PreparedMwebSpend};
 use crate::send::stages::{
-    PreparedPayload, SendArtifact, SendArtifactReview, StoredSend, SubmissionOutcome,
-    WalletOperation,
+    PreparedPayload, SendArtifact, SendArtifactReview, StoredSend, WalletOperation,
 };
 use crate::store::state::{WalletSigning, WalletState};
 use crate::store::wallet_domain::{TransactionKind, TransactionStatus};
@@ -370,13 +369,9 @@ impl WalletService {
                 in_flight
                     .locked
                     .extend(inputs.iter().map(|coin| coin.output_id));
-                // What it pays the wallet is on its way once a node may have
-                // taken it: some attempt not refused.
-                let submitted = stored
-                    .view
-                    .attempts
-                    .iter()
-                    .any(|attempt| attempt.outcome != SubmissionOutcome::Rejected);
+                // What it pays the wallet is on its way once it was
+                // submitted: a node may hold it, whatever it answered.
+                let submitted = !stored.view.attempts.is_empty();
                 if let Some(submission) = stored.submission.as_ref().filter(|_| submitted) {
                     let raw = hex::decode(submission.payload.raw_hex()?)?;
                     for paid in crate::send::litecoin_mweb::transaction::mweb_outputs(&raw)? {
@@ -822,7 +817,6 @@ fn mweb_request(
     crate::send::SendExecutionRequest {
         chain_id: wallet.chain_id,
         wallet_id: wallet.id.clone(),
-        password: None,
         to_address: recipient.to_string(),
         amount_str: decimal(amount),
         contract_address: None,

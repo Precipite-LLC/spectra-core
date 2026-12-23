@@ -302,6 +302,8 @@ impl Report for QuoteReport {
             out::field("warning", &super::recipient_warning_text(warning));
         }
         if let Some(ReviewWarning::HighFee {
+            amount,
+            symbol,
             fee_value,
             amount_value,
             currency,
@@ -310,7 +312,7 @@ impl Report for QuoteReport {
         {
             out::field(
                 "warning",
-                &super::high_fee_text(*fee_value, *amount_value, *currency),
+                &super::high_fee_text(amount, symbol, *fee_value, *amount_value, *currency),
             );
         }
         if quote.requires_self_send_confirmation {

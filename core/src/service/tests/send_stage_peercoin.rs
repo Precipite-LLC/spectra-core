@@ -58,7 +58,6 @@ fn request(chain: Chain, recipient: String) -> SendExecutionRequest {
         token_standard: None,
         chain_id: chain,
         wallet_id: "w".into(),
-        password: None,
         to_address: recipient,
         amount_str: "0.5".into(),
         contract_address: None,

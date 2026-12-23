@@ -88,7 +88,6 @@ fn signed(id: &str, chain: Chain, prepared: PreparedPayload) -> StoredSend {
         request: crate::send::SendExecutionRequest {
             chain_id: chain,
             wallet_id: "wallet".into(),
-            password: None,
             to_address: sender.into(),
             amount_str: amount,
             contract_address: None,

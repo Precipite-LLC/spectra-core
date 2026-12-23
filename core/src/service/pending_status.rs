@@ -6,7 +6,8 @@
 //! fetch, so it owns the loop; what comes back is what changed, which is what
 //! a front end needs to write an event and a notification.
 
-use crate::api::endpoint::{EndpointApi, EndpointCapability};
+use crate::api::endpoint::{Endpoint, EndpointApi, EndpointCapability};
+use crate::api::error::ApiError;
 use crate::error::SpectraBridgeError;
 use crate::registry::{Chain, PendingStatusPoll};
 use crate::service::WalletService;
@@ -111,8 +112,9 @@ pub(super) enum UnlandedSend {
 
 impl UnlandedSend {
     /// What `read` proves at one of `endpoints`: the first that finds the
-    /// send has landed answers, and that it never did, which says a payment
-    /// can be made again, takes two servers
+    /// send landed and succeeded answers. That it never landed, or landed
+    /// and failed, says a payment can be made again, so it takes two servers
+    /// that say one or the other
     /// ([`race_agreed`](crate::api::http::race_agreed)).
     pub(super) async fn prove<F, Fut, E>(endpoints: &[String], read: F) -> Result<Self, E>
     where
@@ -120,7 +122,20 @@ impl UnlandedSend {
         Fut: std::future::Future<Output = Result<Self, E>>,
         E: From<crate::api::error::ApiError>,
     {
-        crate::api::http::race_agreed(endpoints, |sent| *sent == Self::Expired, read).await
+        crate::api::http::race_agreed(endpoints, Self::unpaid, read).await
+    }
+
+    /// Whether it says that the payment was not made.
+    fn unpaid(&self) -> bool {
+        use crate::api::transaction_status::TransactionStatus;
+        matches!(
+            self,
+            Self::Expired
+                | Self::Landed(TransactionStatus::Confirmed {
+                    succeeded: false,
+                    ..
+                })
+        )
     }
 }
 
@@ -241,23 +256,39 @@ impl WalletService {
             match poll {
                 PendingStatusPoll::Utxo { .. } => {
                     for record in records.iter().filter(|r| due.contains(&r.id)) {
-                        let Some(hash) = record.transaction_hash.clone() else {
-                            continue;
-                        };
                         let resolved = this
-                            .fetch_utxo_tx_status(chain, hash)
+                            .utxo_send_status(chain, record)
                             .await
                             .and_then(|status| utxo_resolution(record, status));
                         // Not found, or not read: a Zcash send whose expiry
-                        // height has passed may be proved never to land.
-                        if resolved.is_err()
-                            && let Ok(UnlandedSend::Expired) = this
-                                .unlanded_send(chain, EndpointApi::Blockbook, record)
+                        // height has passed may be proved never to land, or
+                        // be found by a server the status read does not ask.
+                        let resolved = match resolved {
+                            Err(error) => match this
+                                .agreed_unlanded(chain, EndpointApi::Blockbook, record)
                                 .await
-                        {
-                            unlanded.push(record.clone());
-                            continue;
-                        }
+                            {
+                                Ok(UnlandedSend::Expired) => {
+                                    unlanded.push(record.clone());
+                                    continue;
+                                }
+                                Ok(UnlandedSend::Landed(
+                                    crate::api::transaction_status::TransactionStatus::Confirmed {
+                                        succeeded: true,
+                                        block,
+                                    },
+                                )) => Ok(ResolvedPendingStatus {
+                                    id: record.id.clone(),
+                                    status: TransactionStatus::Confirmed,
+                                    confirmations: None,
+                                    receipt_block_number: block
+                                        .and_then(|block| i64::try_from(block).ok()),
+                                    evm_receipt_cost: None,
+                                }),
+                                _ => Err(error),
+                            },
+                            resolved => resolved,
+                        };
                         match resolved {
                             Ok(resolution) => {
                                 this.record_status_poll(
@@ -286,17 +317,13 @@ impl WalletService {
                         let Some(hash) = record.transaction_hash.clone() else {
                             continue;
                         };
-                        match this.evm_transaction_status(chain, hash).await {
+                        match this
+                            .evm_send_status(chain, record.wallet_id.as_deref(), &hash)
+                            .await
+                        {
                             // A node that answered "no receipt yet" is a pending
                             // poll, not a failed one.
                             Ok(None) => {
-                                this.record_status_poll(
-                                    record.id.clone(),
-                                    crate::service::StatusPollOutcome::Pending,
-                                )
-                                .await
-                            }
-                            Ok(Some(classification)) if !classification.is_confirmed => {
                                 this.record_status_poll(
                                     record.id.clone(),
                                     crate::service::StatusPollOutcome::Pending,
@@ -364,7 +391,7 @@ impl WalletService {
                             // may be proved never to land.
                             Ok(None) => {
                                 if let Ok(UnlandedSend::Expired) = this
-                                    .unlanded_send(chain, EndpointApi::SubstrateJsonRpc, record)
+                                    .agreed_unlanded(chain, EndpointApi::SubstrateJsonRpc, record)
                                     .await
                                 {
                                     unlanded.push(record.clone());
@@ -396,7 +423,7 @@ impl WalletService {
                             // be proved never to land. A failed proof leaves
                             // it pending, as the read that did succeed says.
                             Ok(crate::api::transaction_status::TransactionStatus::Pending) => {
-                                match this.unlanded_send(chain, api, record).await {
+                                match this.agreed_unlanded(chain, api, record).await {
                                     Ok(UnlandedSend::Expired) => {
                                         unlanded.push(record.clone());
                                         continue;
@@ -508,6 +535,11 @@ impl WalletService {
         {
             return Ok(UnlandedSend::Open);
         }
+        // A multisig session's transaction is the session's own, and no
+        // stored send's.
+        if let Some(found) = self.multisig_unlanded(chain, record).await? {
+            return Ok(found);
+        }
         let stored = self.load_send_artifact(record.id.clone()).await?;
         stored.validate()?;
         if stored.view.chain_id != chain
@@ -576,6 +608,41 @@ impl WalletService {
         }
     }
 
+    /// [`Self::unlanded_send`], where that it was not paid is proved with
+    /// every server of the network that can be asked: a proof made while
+    /// some were not yet known to be on it is made again with them, and
+    /// stands only where two servers can be asked, or the only one there is.
+    async fn agreed_unlanded(
+        &self,
+        chain: Chain,
+        api: EndpointApi,
+        record: &crate::store::persistence_models::TransactionRecord,
+    ) -> Result<UnlandedSend, SpectraBridgeError> {
+        if chain.mainnet_counterpart() == Chain::Zcash
+            && let Some(found) = self.zcash_shielded_unlanded(chain, record).await?
+        {
+            return Ok(found);
+        }
+        let found = self.unlanded_send(chain, api, record).await?;
+        if !found.unpaid() {
+            return Ok(found);
+        }
+        let own = self
+            .configured_chain_endpoints(chain, &[EndpointCapability::Verification])
+            .await;
+        self.network_checks.admit_agreeing(chain, own).await?;
+        // An Algorand payment is proved at the indexers.
+        let (indexer, capability) = match api {
+            EndpointApi::Algod => (EndpointApi::AlgorandIndexer, EndpointCapability::History),
+            _ => (api, EndpointCapability::Verification),
+        };
+        if !chain.endpoint_apis().contains(&indexer) {
+            let indexers = self.api_servers(chain, indexer, capability).await;
+            self.network_checks.admit_agreeing(chain, indexers).await?;
+        }
+        self.unlanded_send(chain, api, record).await
+    }
+
     /// Mark each of `records` failed as expired: a send whose window passed
     /// without it landing. A record that changed since it was read is left
     /// as it now is.
@@ -635,6 +702,388 @@ impl WalletService {
     }
 }
 
+/// What a status read needs to know of a send.
+struct SentTransaction {
+    hash: String,
+    sender: String,
+    /// What a TON transfer's trace has to show.
+    ton: Option<crate::api::toncenter_v3::TonTransferExpectation>,
+}
+
+/// What the one server `endpoint`, speaking `api`, says became of `sent`.
+async fn transaction_status_at(
+    api: EndpointApi,
+    endpoint: String,
+    sent: &SentTransaction,
+) -> Result<crate::api::transaction_status::TransactionStatus, ApiError> {
+    use EndpointApi as Api;
+    let SentTransaction { hash, sender, ton } = sent;
+    let eps = std::sync::Arc::new(vec![endpoint.clone()]);
+    match api {
+        Api::SolanaJsonRpc => {
+            let client = crate::api::solana_json_rpc::SolanaClient::new(eps);
+            client.fetch_transaction_status(hash).await
+        }
+        Api::AptosRest => {
+            let client = crate::api::aptos_rest::AptosClient::new(eps);
+            client.fetch_transaction_status(hash).await
+        }
+        Api::StarknetJsonRpc => {
+            let client = crate::api::starknet_json_rpc::StarknetClient::new(eps);
+            let hash = crate::derivation::starknet::parse_felt(hash)
+                .ok_or_else(|| ApiError::invalid("Invalid transaction hash"))?;
+            client.fetch_transaction_status(&hash).await
+        }
+        Api::SuiGraphql => {
+            let client = crate::api::sui_graphql::SuiClient::new(eps);
+            client.fetch_transaction_status(hash).await
+        }
+        Api::NearJsonRpc => {
+            if sender.is_empty() {
+                return Err(ApiError::decode("NEAR status: missing stored sender"));
+            }
+            let client = crate::api::near_json_rpc::NearClient::new(eps);
+            client.fetch_transaction_status(hash, sender).await
+        }
+        Api::XrplJsonRpc => {
+            let client = crate::api::xrpl_json_rpc::XrplClient::new(eps);
+            client.fetch_transaction_status(hash).await
+        }
+        Api::Horizon => {
+            let client = crate::api::horizon::HorizonClient::new(eps);
+            client.fetch_transaction_status(hash).await
+        }
+        Api::TronHttp => {
+            let client = crate::api::tron_http::TronHttpClient::new(eps);
+            client.fetch_transaction_status(hash).await
+        }
+        Api::Koios => {
+            let client = crate::api::koios::KoiosClient::new(eps);
+            client.fetch_transaction_status(hash).await
+        }
+        Api::CosmosRest => {
+            let client = crate::api::cosmos_rest::CosmosClient::new(eps);
+            client.fetch_transaction_status(hash).await
+        }
+        Api::ThorRest => {
+            let client = crate::api::thor_rest::ThorClient::new(eps);
+            client.fetch_transaction_status(hash).await
+        }
+        Api::LotusJsonRpc => {
+            let client = crate::api::lotus_json_rpc::LotusClient::new(eps);
+            client.fetch_transaction_status(hash).await
+        }
+        Api::IcpRosetta => {
+            let client = crate::api::icp_rosetta::IcpClient::new(eps);
+            client.fetch_transaction_status(hash).await
+        }
+        Api::Tzkt => {
+            let client = crate::api::tzkt::TzktClient::new(eps);
+            client.fetch_transaction_status(hash).await
+        }
+        Api::HederaMirror => {
+            let client = crate::api::hedera_mirror::HederaMirrorClient::new(eps);
+            client.fetch_transaction_status(hash).await
+        }
+        Api::MoneroDaemonRpc => {
+            crate::api::monero_daemon_rpc::fetch_transaction_status(&endpoint, hash).await
+        }
+        Api::ToncenterV3 => {
+            let expected = ton
+                .as_ref()
+                .ok_or_else(|| ApiError::decode("TON status: missing transfer artifact"))?;
+            crate::api::toncenter_v3::ToncenterV3Client::new(eps)
+                .fetch_transaction_status(hash, expected)
+                .await
+        }
+        _ => Err(ApiError::decode(
+            "Registry transaction status API is unsupported",
+        )),
+    }
+}
+
+fn urls(endpoints: Vec<Endpoint>) -> Vec<String> {
+    endpoints.into_iter().map(|endpoint| endpoint.url).collect()
+}
+
+/// An EVM receipt as the store reads one: `status: "0x0"` is a transaction
+/// that was mined and reverted, confirmed *and* failed, where a history
+/// summary can only say that its hash appeared.
+fn evm_receipt_classification(
+    chain: Chain,
+    receipt: crate::api::evm_json_rpc::EvmReceipt,
+) -> crate::send::flow::EvmReceiptClassification {
+    crate::send::flow::EvmReceiptClassification {
+        is_confirmed: receipt.is_confirmed,
+        is_failed: receipt.is_failed,
+        block_number: receipt.block_number.map(|n| n as i64),
+        cost: if chain.evm_rollup_fee_model().is_none() {
+            crate::store::EvmReceiptCost::from_receipt(
+                receipt.gas_used.as_deref(),
+                receipt.effective_gas_price_wei.as_deref(),
+                chain.native_decimals(),
+            )
+        } else {
+            crate::store::EvmReceiptCost::from_rollup_receipt(
+                receipt.gas_used.as_deref(),
+                receipt.effective_gas_price_wei.as_deref(),
+                receipt.l1_fee_wei.as_deref(),
+                receipt.operator_fee_wei.as_deref(),
+                chain.native_decimals(),
+            )
+        },
+    }
+}
+
+/// The hashes of `wallet`'s transactions on `chain` of which a block can
+/// include one alone: the sends a replacement and what it replaces are, and
+/// EVM sends at one nonce of one address. One of them confirmed settles the
+/// others as failed, and frees what they hold.
+pub(super) fn contested_hashes(
+    conn: &rusqlite::Connection,
+    chain: Chain,
+    wallet: &str,
+) -> Result<std::collections::HashSet<String>, crate::wallet_db::error::DbError> {
+    use crate::wallet_db::error::DbError;
+    let mut contested = std::collections::HashSet::new();
+    if !chain.is_evm() && !chain.takes_utxo_send_options() {
+        return Ok(contested);
+    }
+    // Each send's hash, the hash it replaces, its sender and its nonce.
+    type Send = (String, Option<String>, Option<String>, Option<i64>);
+    let read = |sql: &str| -> Result<Vec<Send>, DbError> {
+        Ok(conn
+            .prepare_cached(sql)?
+            .query_map(rusqlite::params![wallet, chain], |row| {
+                Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?))
+            })?
+            .collect::<Result<_, _>>()?)
+    };
+    let mut sends = read(
+        "SELECT json_extract(payload, '$.view.transaction_hash'),
+                json_extract(payload, '$.view.operation.replaced'),
+                json_extract(payload, '$.view.sender'),
+                json_extract(payload, '$.prepared.Evm.nonce')
+         FROM send_artifacts
+         WHERE json_extract(payload, '$.view.wallet_id') = ?1
+           AND json_extract(payload, '$.view.chain_id') = ?2
+           AND json_extract(payload, '$.view.stage') = 'Signed'
+           AND json_extract(payload, '$.view.transaction_hash') IS NOT NULL
+           AND coalesce(json_extract(payload, '$.view.operation.replaced'),
+                        json_extract(payload, '$.prepared.Evm.nonce')) IS NOT NULL",
+    )?;
+    if chain.is_evm() {
+        sends.extend(read(concat!(
+            "SELECT json_extract(payload, '$.transactionHash'), NULL,
+                    json_extract(payload, '$.sourceAddress'),
+                    json_extract(payload, '$.nonce')
+             FROM history_records
+             WHERE wallet_id = ?1 AND chain_id = ?2
+               AND json_extract(payload, '$.transactionHash') IS NOT NULL
+               AND json_extract(payload, '$.nonce') IS NOT NULL
+               AND ",
+            crate::wallet_db::submitted_kind!()
+        ))?);
+    }
+    let mut at_nonce =
+        std::collections::HashMap::<(String, i64), std::collections::HashSet<String>>::new();
+    for (hash, replaced, sender, nonce) in sends {
+        let hash = folded(&hash);
+        if let Some(replaced) = replaced {
+            contested.extend([folded(&replaced), hash.clone()]);
+        }
+        if let (Some(sender), Some(nonce)) = (sender, nonce) {
+            let sends = at_nonce.entry((folded(&sender), nonce)).or_default();
+            sends.insert(hash);
+        }
+    }
+    contested.extend(
+        at_nonce
+            .into_values()
+            .filter(|sends| sends.len() > 1)
+            .flatten(),
+    );
+    Ok(contested)
+}
+
+/// A transaction hash or an EVM address as [`contested_hashes`] compares it.
+pub(super) fn folded(text: &str) -> String {
+    text.trim().to_ascii_lowercase()
+}
+
+impl WalletService {
+    async fn api_servers(
+        &self,
+        chain: Chain,
+        api: EndpointApi,
+        capability: EndpointCapability,
+    ) -> Vec<Endpoint> {
+        self.configured_api_endpoints(chain, api, &[capability])
+            .await
+            .into_iter()
+            .map(|url| Endpoint { api, url })
+            .collect()
+    }
+
+    /// Whether another of `wallet`'s sends on `chain` can be mined only
+    /// where `hash` is not ([`contested_hashes`]).
+    async fn is_contested(
+        &self,
+        chain: Chain,
+        wallet: Option<&str>,
+        hash: &str,
+    ) -> Result<bool, SpectraBridgeError> {
+        let Some(wallet) = wallet.map(str::to_string) else {
+            return Ok(false);
+        };
+        let hash = folded(hash);
+        let database = self.bound_database().await?;
+        Ok(tokio::task::spawn_blocking(move || {
+            database.with_connection(|conn| contested_hashes(conn, chain, &wallet))
+        })
+        .await??
+        .contains(&hash))
+    }
+
+    /// `first`, what one server says became of a send, where that may be
+    /// taken on its word. That the send `failed` may not: nothing polls it
+    /// after, and a person who reads it pays again. Neither may anything
+    /// said of a `contested` one, which settles other sends. Such an outcome
+    /// takes two of `configured`'s servers, or the only one the network has,
+    /// each asked by `read`, which answers `None` where it does not have the
+    /// transaction. That it did not fail is still one server's word where
+    /// the send is not contested. An error while they do not agree: the
+    /// send stays as it was, and is asked again later.
+    async fn agreed_outcome<T, F, Fut>(
+        &self,
+        chain: Chain,
+        configured: Vec<Endpoint>,
+        first: T,
+        contested: bool,
+        failed: impl Fn(&T) -> bool,
+        read: F,
+    ) -> Result<T, SpectraBridgeError>
+    where
+        F: Fn(String) -> Fut,
+        Fut: std::future::Future<Output = Result<Option<T>, ApiError>>,
+    {
+        let first_failed = failed(&first);
+        if !first_failed && !contested {
+            return Ok(first);
+        }
+        let servers = urls(
+            self.network_checks
+                .admit_agreeing(chain, configured)
+                .await?,
+        );
+        if crate::api::http::servers(&servers) == 1 {
+            return Ok(first);
+        }
+        let (failed, read) = (&failed, &read);
+        Ok(crate::api::http::race_agreed(
+            &servers,
+            |outcome| contested || failed(outcome),
+            |endpoint| async move {
+                read(endpoint)
+                    .await?
+                    .filter(|outcome| {
+                        failed(outcome) == first_failed || !contested && !failed(outcome)
+                    })
+                    .ok_or_else(|| ApiError::rejected("Servers do not agree on the transaction"))
+            },
+        )
+        .await?)
+    }
+
+    /// The status of a sent transaction of a network that lists coins:
+    /// confirmed on one server's word, unless the send is contested, which
+    /// takes [`Self::agreed_utxo_status`].
+    async fn utxo_send_status(
+        &self,
+        chain: Chain,
+        record: &crate::store::persistence_models::TransactionRecord,
+    ) -> Result<crate::api::utxo::UtxoTxStatus, SpectraBridgeError> {
+        let hash = record
+            .transaction_hash
+            .clone()
+            .ok_or_else(|| SpectraBridgeError::failure("Missing transaction hash"))?;
+        let first = self.fetch_utxo_tx_status(chain, hash.clone()).await?;
+        if first.confirmed
+            && self
+                .is_contested(chain, record.wallet_id.as_deref(), &hash)
+                .await?
+        {
+            return self.agreed_utxo_status(chain, &hash).await;
+        }
+        Ok(first)
+    }
+
+    /// Whether the transaction `txid` is confirmed, by two of the network's
+    /// servers, or the only one it has
+    /// ([`crate::api::utxo::UtxoClient::fetch_agreed_tx_status`]): what one
+    /// confirms fails the sends it conflicts with, which nothing polls
+    /// after, and frees their coins.
+    pub(super) async fn agreed_utxo_status(
+        &self,
+        chain: Chain,
+        txid: &str,
+    ) -> Result<crate::api::utxo::UtxoTxStatus, SpectraBridgeError> {
+        let configured = self
+            .configured_chain_endpoints(chain, &[EndpointCapability::Verification])
+            .await;
+        let endpoints = self
+            .network_checks
+            .admit_agreeing(chain, configured)
+            .await?;
+        Ok(crate::api::utxo::UtxoClient::new(chain, endpoints)
+            .fetch_agreed_tx_status(txid)
+            .await?)
+    }
+
+    /// Where `wallet`'s EVM send `hash` has got to: `None` while the first
+    /// node to answer has no receipt, which is what pending looks like and
+    /// no error. A receipt that says it reverted, or any of a send that
+    /// shares its nonce with another of the wallet's, is taken as
+    /// [`Self::agreed_outcome`] takes it.
+    pub(super) async fn evm_send_status(
+        &self,
+        chain: Chain,
+        wallet: Option<&str>,
+        hash: &str,
+    ) -> Result<Option<crate::send::flow::EvmReceiptClassification>, SpectraBridgeError> {
+        let chain_id = chain.evm_chain_id()?;
+        let configured = self
+            .configured_chain_endpoints(chain, &[EndpointCapability::Verification])
+            .await;
+        let admitted = urls(self.network_checks.admit(chain, configured.clone()).await?);
+        let node = |endpoints: Vec<String>| {
+            crate::api::evm_json_rpc::EvmClient::new(std::sync::Arc::new(endpoints), chain_id)
+        };
+        let Some(first) = node(admitted)
+            .fetch_receipt(hash)
+            .await?
+            .filter(|receipt| receipt.is_confirmed)
+        else {
+            return Ok(None);
+        };
+        let contested = self.is_contested(chain, wallet, hash).await?;
+        let receipt = self
+            .agreed_outcome(
+                chain,
+                configured,
+                first,
+                contested,
+                |receipt| receipt.is_failed,
+                |endpoint| async move {
+                    let receipt = node(vec![endpoint]).fetch_receipt(hash).await?;
+                    Ok(receipt.filter(|receipt| receipt.is_confirmed))
+                },
+            )
+            .await?;
+        Ok(Some(evm_receipt_classification(chain, receipt)))
+    }
+}
+
 impl WalletService {
     pub(super) async fn fetch_pending_transaction_status(
         &self,
@@ -642,8 +1091,8 @@ impl WalletService {
         api: EndpointApi,
         record: &crate::store::persistence_models::TransactionRecord,
     ) -> Result<crate::api::transaction_status::TransactionStatus, SpectraBridgeError> {
+        use crate::api::transaction_status::TransactionStatus;
         use EndpointApi as Api;
-        use std::sync::Arc;
         if chain == Chain::Icp && record.kind.is_staking() {
             let stored = self.load_send_artifact(record.id.clone()).await?;
             stored.validate()?;
@@ -656,16 +1105,14 @@ impl WalletService {
         if api == Api::Algod {
             return self.algorand_transaction_status(chain, &hash).await;
         }
-        let endpoints = if chain.endpoint_apis().contains(&api) {
-            self.endpoints_for(chain, &[EndpointCapability::Verification])
-                .await?
+        let configured = if chain.endpoint_apis().contains(&api) {
+            self.configured_chain_endpoints(chain, &[EndpointCapability::Verification])
+                .await
         } else {
-            Arc::new(
-                self.api_endpoints(chain, api, &[EndpointCapability::Verification])
-                    .await?,
-            )
+            self.api_servers(chain, api, EndpointCapability::Verification)
+                .await
         };
-        if api == Api::ToncenterV3 {
+        let ton = if api == Api::ToncenterV3 {
             let stored = self.load_send_artifact(record.id.clone()).await?;
             stored.validate()?;
             if stored.view.chain_id != chain
@@ -695,7 +1142,7 @@ impl WalletService {
                     hex::encode(address.account_id)
                 ))
             };
-            let expected = crate::api::toncenter_v3::TonTransferExpectation {
+            Some(crate::api::toncenter_v3::TonTransferExpectation {
                 owner: raw(&stored.view.sender)?,
                 recipient: raw(&stored.request.to_address)?,
                 amount: *amount,
@@ -711,98 +1158,59 @@ impl WalletService {
                         )
                     })
                     .transpose()?,
-            };
-            return Ok(crate::api::toncenter_v3::ToncenterV3Client::new(endpoints)
-                .fetch_transaction_status(&hash, &expected)
-                .await?);
-        }
-        let sender = record.source_address.clone().unwrap_or_default();
-        Ok(crate::api::http::race(&endpoints, |endpoint| {
-            let hash = hash.clone();
-            let sender = sender.clone();
-            async move {
-                let eps = Arc::new(vec![endpoint.clone()]);
-                match api {
-                    Api::SolanaJsonRpc => {
-                        let client = crate::api::solana_json_rpc::SolanaClient::new(eps);
-                        client.fetch_transaction_status(&hash).await
-                    }
-                    Api::AptosRest => {
-                        let client = crate::api::aptos_rest::AptosClient::new(eps);
-                        client.fetch_transaction_status(&hash).await
-                    }
-                    Api::StarknetJsonRpc => {
-                        let client = crate::api::starknet_json_rpc::StarknetClient::new(eps);
-                        let hash =
-                            crate::derivation::starknet::parse_felt(&hash).ok_or_else(|| {
-                                crate::api::error::ApiError::invalid("Invalid transaction hash")
-                            })?;
-                        client.fetch_transaction_status(&hash).await
-                    }
-                    Api::SuiGraphql => {
-                        let client = crate::api::sui_graphql::SuiClient::new(eps);
-                        client.fetch_transaction_status(&hash).await
-                    }
-                    Api::NearJsonRpc => {
-                        if sender.is_empty() {
-                            return Err(crate::api::error::ApiError::decode(
-                                "NEAR status: missing stored sender",
-                            ));
-                        }
-                        let client = crate::api::near_json_rpc::NearClient::new(eps);
-                        client.fetch_transaction_status(&hash, &sender).await
-                    }
-                    Api::XrplJsonRpc => {
-                        let client = crate::api::xrpl_json_rpc::XrplClient::new(eps);
-                        client.fetch_transaction_status(&hash).await
-                    }
-                    Api::Horizon => {
-                        let client = crate::api::horizon::HorizonClient::new(eps);
-                        client.fetch_transaction_status(&hash).await
-                    }
-                    Api::TronHttp => {
-                        let client = crate::api::tron_http::TronHttpClient::new(eps);
-                        client.fetch_transaction_status(&hash).await
-                    }
-                    Api::Koios => {
-                        let client = crate::api::koios::KoiosClient::new(eps);
-                        client.fetch_transaction_status(&hash).await
-                    }
-                    Api::CosmosRest => {
-                        let client = crate::api::cosmos_rest::CosmosClient::new(eps);
-                        client.fetch_transaction_status(&hash).await
-                    }
-                    Api::ThorRest => {
-                        let client = crate::api::thor_rest::ThorClient::new(eps);
-                        client.fetch_transaction_status(&hash).await
-                    }
-                    Api::LotusJsonRpc => {
-                        let client = crate::api::lotus_json_rpc::LotusClient::new(eps);
-                        client.fetch_transaction_status(&hash).await
-                    }
-                    Api::IcpRosetta => {
-                        let client = crate::api::icp_rosetta::IcpClient::new(eps);
-                        client.fetch_transaction_status(&hash).await
-                    }
-                    Api::Tzkt => {
-                        let client = crate::api::tzkt::TzktClient::new(eps);
-                        client.fetch_transaction_status(&hash).await
-                    }
-                    Api::HederaMirror => {
-                        let client = crate::api::hedera_mirror::HederaMirrorClient::new(eps);
-                        client.fetch_transaction_status(&hash).await
-                    }
-                    Api::MoneroDaemonRpc => {
-                        crate::api::monero_daemon_rpc::fetch_transaction_status(&endpoint, &hash)
-                            .await
-                    }
-                    _ => Err(crate::api::error::ApiError::decode(
-                        "Registry transaction status API is unsupported",
-                    )),
-                }
-            }
+            })
+        } else {
+            None
+        };
+        let sent = SentTransaction {
+            hash,
+            sender: record.source_address.clone().unwrap_or_default(),
+            ton,
+        };
+        let sent = &sent;
+        let admitted = urls(self.network_checks.admit(chain, configured.clone()).await?);
+        let first = crate::api::http::race(&admitted, |endpoint| {
+            transaction_status_at(api, endpoint, sent)
         })
-        .await?)
+        .await?;
+        if first == TransactionStatus::Pending {
+            return Ok(first);
+        }
+        // One server says it failed and another does not have it: pending,
+        // so that its window is asked about once it has passed.
+        let unheld = std::sync::atomic::AtomicBool::new(false);
+        let unheld = &unheld;
+        let agreed = self
+            .agreed_outcome(
+                chain,
+                configured,
+                first,
+                false,
+                |status| {
+                    matches!(
+                        status,
+                        TransactionStatus::Confirmed {
+                            succeeded: false,
+                            ..
+                        }
+                    )
+                },
+                |endpoint| async move {
+                    let status = transaction_status_at(api, endpoint, sent).await?;
+                    if status == TransactionStatus::Pending {
+                        unheld.store(true, std::sync::atomic::Ordering::Relaxed);
+                        return Ok(None);
+                    }
+                    Ok(Some(status))
+                },
+            )
+            .await;
+        match agreed {
+            Err(_) if unheld.load(std::sync::atomic::Ordering::Relaxed) => {
+                Ok(TransactionStatus::Pending)
+            }
+            agreed => agreed,
+        }
     }
 
     pub(super) async fn poll_substrate_artifact(
@@ -834,17 +1242,37 @@ impl WalletService {
                 "Invalid Substrate finality cursor",
             ));
         }
-        let endpoints = self
-            .endpoints_for(chain, &[EndpointCapability::Verification])
-            .await?;
-        let (outcome, through) = crate::api::http::race(&endpoints, |endpoint| async move {
+        let configured = self
+            .configured_chain_endpoints(chain, &[EndpointCapability::Verification])
+            .await;
+        let scan = |endpoint, after, limit| async move {
             crate::api::substrate_json_rpc::SubstrateClient::new(std::sync::Arc::new(vec![
                 endpoint,
             ]))
-            .finalized_outcome(chain, hash, after, 64)
+            .finalized_outcome(chain, hash, after, limit)
             .await
-        })
-        .await?;
+        };
+        let admitted = urls(self.network_checks.admit(chain, configured.clone()).await?);
+        let (outcome, through) =
+            crate::api::http::race(&admitted, |endpoint| scan(endpoint, after, 64)).await?;
+        let outcome = match outcome {
+            None => None,
+            Some(first) => {
+                // The others are asked of its block alone.
+                let block = first.block_number;
+                Some(
+                    self.agreed_outcome(
+                        chain,
+                        configured,
+                        first,
+                        false,
+                        |outcome| !outcome.succeeded,
+                        |endpoint| async move { Ok(scan(endpoint, block - 1, 1).await?.0) },
+                    )
+                    .await?,
+                )
+            }
+        };
         // A found outcome and the history status commit in different writes.
         // Keep its block discoverable until that status is durable.
         if outcome.is_none() && through > after {
@@ -1472,5 +1900,382 @@ mod tests {
         );
         assert_eq!(row.receipt_block_number, Some(7));
         sepolia.verify().await;
+    }
+    /// A service reading `chain` from one node per answer, each giving its
+    /// own as the result of every request after its delay in milliseconds.
+    async fn answering(
+        chain: Chain,
+        answers: &[(u64, serde_json::Value)],
+    ) -> (
+        std::sync::Arc<WalletService>,
+        crate::test_support::TempPath,
+        Vec<wiremock::MockServer>,
+    ) {
+        use wiremock::{Mock, MockServer, Request, ResponseTemplate, matchers::any};
+        let mut nodes = Vec::new();
+        for (delay, answer) in answers.iter().cloned() {
+            let node = MockServer::start().await;
+            Mock::given(any())
+                .respond_with(move |request: &Request| {
+                    let body: serde_json::Value = request.body_json().unwrap();
+                    ResponseTemplate::new(200)
+                        .set_delay(std::time::Duration::from_millis(delay))
+                        .set_body_json(
+                            json!({"jsonrpc": "2.0", "id": body["id"], "result": answer}),
+                        )
+                })
+                .mount(&node)
+                .await;
+            nodes.push(node);
+        }
+        let (service, database) = stored_service().await;
+        service
+            .serve(vec![crate::service::ChainEndpoints {
+                capabilities: EndpointCapability::ALL.to_vec(),
+                chain_id: chain,
+                endpoints: nodes.iter().map(|node| node.uri()).collect(),
+            }])
+            .await
+            .unwrap();
+        (service, database, nodes)
+    }
+
+    /// The poll closes a send as failed on two servers' word, or on that of
+    /// the only one the network has. One that says it failed while the other
+    /// does not have it leaves it pending; one that says it succeeded is
+    /// enough. A send neither has is asked of each once.
+    #[tokio::test]
+    async fn a_send_fails_on_two_servers_word_and_lands_on_one() {
+        use TransactionStatus as S;
+        let ran = |err: serde_json::Value| json!({"value": [{"confirmationStatus": "finalized", "slot": 17, "err": err}]});
+        let failed = || ran(json!({"InstructionError": [0, {"Custom": 1}]}));
+        let (landed, unknown) = (ran(serde_json::Value::Null), json!({"value": [null]}));
+        for (first, second, status) in [
+            (failed(), Some(unknown.clone()), S::Pending),
+            (failed(), Some(landed.clone()), S::Confirmed),
+            (failed(), Some(failed()), S::Failed),
+            (failed(), None, S::Failed),
+            (landed, Some(unknown.clone()), S::Confirmed),
+            (unknown.clone(), Some(unknown.clone()), S::Pending),
+        ] {
+            let case = format!("{first} {second:?}");
+            let neither = first == unknown;
+            let answers: Vec<_> = [Some((0, first)), second.map(|answer| (100, answer))]
+                .into_iter()
+                .flatten()
+                .collect();
+            let (service, _database, nodes) = answering(Chain::Solana, &answers).await;
+            let hash = bs58::encode([7u8; 64]).into_string();
+            service
+                .upsert_history_records(vec![record(
+                    "sent",
+                    Chain::Solana,
+                    json!({"transactionHash": hash}),
+                )])
+                .await
+                .unwrap();
+            service
+                .poll_pending_transactions(Chain::Solana)
+                .await
+                .unwrap();
+            let sent = service.transaction("sent".into()).await.unwrap().unwrap();
+            assert_eq!(sent.status, status, "{case}");
+            if status == S::Pending {
+                // Not a read that failed: its window is asked about next.
+                let read = service
+                    .fetch_pending_transaction_status(
+                        Chain::Solana,
+                        EndpointApi::SolanaJsonRpc,
+                        &sent,
+                    )
+                    .await;
+                assert_eq!(
+                    read.unwrap(),
+                    crate::api::transaction_status::TransactionStatus::Pending,
+                    "{case}"
+                );
+            }
+            if neither {
+                // Once by the poll, and once above.
+                for node in &nodes {
+                    assert!(node.received_requests().await.unwrap().len() <= 2, "{case}");
+                }
+            }
+        }
+    }
+
+    /// What a proof made after a send's window finds is one server's word
+    /// where the send succeeded alone: that it failed, like that it never
+    /// landed, takes two that say either.
+    #[tokio::test]
+    async fn a_proof_that_a_send_failed_takes_two_servers() {
+        use UnlandedSend::{Expired, Landed};
+        let ran = |succeeded| {
+            Some(Landed(
+                crate::api::transaction_status::TransactionStatus::Confirmed {
+                    succeeded,
+                    block: Some(7),
+                },
+            ))
+        };
+        let (landed, failed) = (ran(true), ran(false));
+        for (first, second, proved) in [
+            (failed, None, None),
+            (failed, landed, landed),
+            (failed, failed, failed),
+            (failed, Some(Expired), Some(Expired)),
+            (Some(Expired), None, None),
+        ] {
+            let servers = ["https://a.example".to_string(), "https://b.example".into()];
+            let found = UnlandedSend::prove(&servers, |endpoint| async move {
+                let answer = if endpoint.contains("a.example") {
+                    first
+                } else {
+                    second
+                };
+                answer.ok_or_else(|| ApiError::rejected("cannot say"))
+            })
+            .await;
+            assert_eq!(found.ok(), proved, "{first:?} {second:?}");
+        }
+        let alone = ["https://a.example".to_string()];
+        let found = UnlandedSend::prove(
+            &alone,
+            |_| async move { Ok::<_, ApiError>(failed.unwrap()) },
+        )
+        .await;
+        assert_eq!(found.ok(), failed);
+    }
+
+    /// A receipt of an EVM send closes it on one node's word, except one
+    /// that says it reverted, and any of a send that shares its nonce with
+    /// another: that one settles the other as failed.
+    #[tokio::test]
+    async fn a_receipt_that_fails_a_send_takes_two_nodes() {
+        let receipt = |status: &str| {
+            json!({"status": status, "blockNumber": "0x7", "gasUsed": "0x5208",
+                "effectiveGasPrice": "0x1"})
+        };
+        let (landed, reverted) = (receipt("0x1"), receipt("0x0"));
+        let none = serde_json::Value::Null;
+        for (shares_nonce, first, second, outcome) in [
+            (false, &landed, &none, Some(true)),
+            (false, &reverted, &none, None),
+            (false, &reverted, &reverted, Some(false)),
+            (true, &landed, &none, None),
+            (true, &landed, &reverted, None),
+            (true, &landed, &landed, Some(true)),
+        ] {
+            let case = format!("{shares_nonce} {first} {second}");
+            let (service, _database, _nodes) = answering(
+                Chain::Ethereum,
+                &[(0, first.clone()), (100, second.clone())],
+            )
+            .await;
+            let sent = |id: &str, nonce: u64| {
+                record(
+                    id,
+                    Chain::Ethereum,
+                    json!({"transactionHash": format!("0x{id}"), "nonce": nonce,
+                        "sourceAddress": "0x1111111111111111111111111111111111111111"}),
+                )
+            };
+            service
+                .upsert_history_records(vec![
+                    sent("aa", 4),
+                    sent("bb", if shares_nonce { 4 } else { 5 }),
+                ])
+                .await
+                .unwrap();
+            let read = service
+                .evm_send_status(Chain::Ethereum, Some("wallet-1"), "0xAA")
+                .await;
+            match outcome {
+                Some(succeeded) => {
+                    assert_eq!(read.unwrap().unwrap().is_failed, !succeeded, "{case}");
+                }
+                None => assert!(read.is_err(), "{case}"),
+            }
+        }
+    }
+
+    /// A custom server that names no network is read from, so a send it has in
+    /// a block confirms, but takes no broadcast; one that names the network
+    /// does.
+    #[tokio::test]
+    async fn a_custom_server_that_names_no_network_is_read_and_takes_no_broadcast() {
+        use crate::store::state::{AppSettingUpdate, StateCommand};
+        use wiremock::{Mock, MockServer, ResponseTemplate, matchers::path};
+        let chain = Chain::BitcoinSV;
+        let hash = "ab".repeat(32);
+        for (info, named) in [
+            (ResponseTemplate::new(404), false),
+            (
+                ResponseTemplate::new(200).set_body_json(json!({"blocks": 9})),
+                false,
+            ),
+            (
+                ResponseTemplate::new(200).set_body_json(json!({"chain": "main", "blocks": 9})),
+                true,
+            ),
+        ] {
+            let server = MockServer::start().await;
+            Mock::given(path("/chain/info"))
+                .respond_with(info)
+                .mount(&server)
+                .await;
+            Mock::given(path(format!("/tx/hash/{hash}")))
+                .respond_with(
+                    ResponseTemplate::new(200)
+                        .set_body_json(json!({"txid": hash, "blockheight": 7})),
+                )
+                .mount(&server)
+                .await;
+            let (service, _database) = stored_service().await;
+            let endpoint = server.uri();
+            let update = AppSettingUpdate::AddCustomEndpoint {
+                chain_id: chain,
+                api: EndpointApi::Whatsonchain,
+                endpoint: endpoint.clone(),
+                capabilities: vec![
+                    EndpointCapability::Verification,
+                    EndpointCapability::Broadcast,
+                ],
+            };
+            service
+                .apply_state_command(StateCommand::SetAppSetting { update })
+                .await
+                .unwrap();
+            let sent = record("sent", chain, json!({"transactionHash": hash}));
+            service.upsert_history_records(vec![sent]).await.unwrap();
+            service.poll_pending_transactions(chain).await.unwrap();
+            let read = service.transaction("sent".into()).await.unwrap().unwrap();
+            assert_eq!(read.status, TransactionStatus::Confirmed);
+            let broadcast = service.validate_broadcast_endpoint(chain, &endpoint).await;
+            assert_eq!(broadcast.is_ok(), named, "{broadcast:?}");
+        }
+    }
+
+    /// A page of history, one server's word, confirms a send the poll reads
+    /// but never fails it, and says nothing of one a block can include only
+    /// without another: a replacement and what it replaced, and two sends at
+    /// one nonce.
+    #[tokio::test]
+    async fn a_history_page_neither_fails_a_send_nor_settles_a_conflict() {
+        use crate::send::stages::{NewArtifact, PreparedPayload, StoredSend, WalletOperation};
+        use TransactionStatus as S;
+        let (service, _database) = stored_service().await;
+        for (chain, wallet) in [(Chain::Ethereum, "wallet-1"), (Chain::Bitcoin, "wallet-2")] {
+            service
+                .upsert_wallet(crate::store::state::WalletState::single_address(
+                    wallet, "Main", chain, "address", None, true,
+                ))
+                .await
+                .unwrap();
+        }
+        let evm = |id: &str, nonce: u64| {
+            record(
+                id,
+                Chain::Ethereum,
+                json!({"transactionHash": format!("0x{id}"), "nonce": nonce,
+                    "sourceAddress": "0x1111111111111111111111111111111111111111"}),
+            )
+        };
+        let bitcoin = |id: &str| {
+            record(
+                id,
+                Chain::Bitcoin,
+                json!({"transactionHash": id.repeat(32), "walletId": "wallet-2"}),
+            )
+        };
+        let sends = vec![
+            evm("aa", 4),
+            evm("bb", 5),
+            evm("cc", 6),
+            evm("dd", 6),
+            bitcoin("11"),
+            bitcoin("22"),
+            bitcoin("33"),
+        ];
+        service.upsert_history_records(sends.clone()).await.unwrap();
+        // The signed send `22`, which replaces `33`.
+        let request = crate::send::SendExecutionRequest {
+            chain_id: Chain::Bitcoin,
+            wallet_id: "wallet-2".into(),
+            to_address: "to".into(),
+            amount_str: "1".into(),
+            contract_address: None,
+            token_standard: None,
+            token_decimals: None,
+            fee_rate_svb: None,
+            fee_sat: None,
+            gas_budget: None,
+            fee_amount: None,
+            evm_overrides: None,
+            memo: None,
+            coins: Vec::new(),
+            additional_payments: Vec::new(),
+            fee_priority: None,
+        };
+        let mut replacement = StoredSend::prepared(
+            NewArtifact {
+                request,
+                prepared: PreparedPayload::Stellar {
+                    sequence: 1,
+                    fee_stroops: 1,
+                    amount_stroops: 1,
+                },
+                sender: "address".into(),
+                asset: "BTC".into(),
+                symbol: "BTC".into(),
+                staking: None,
+                operation: None,
+                review: Default::default(),
+                signing_payload_hex: String::new(),
+            },
+            |_, _| Default::default(),
+        )
+        .unwrap();
+        replacement.view.stage = crate::send::stages::SendStage::Signed;
+        replacement.view.transaction_hash = Some("22".repeat(32));
+        replacement.view.operation = Some(WalletOperation::ReplaceTransaction {
+            replaced: "33".repeat(32),
+            cancel: false,
+        });
+        let payload = serde_json::to_string(&replacement).unwrap();
+        service
+            .bound_database()
+            .await
+            .unwrap()
+            .with_connection(|conn| {
+                conn.execute(
+                    "INSERT INTO send_artifacts (id, revision, payload) VALUES ('22', 0, ?1)",
+                    [&payload],
+                )
+                .map_err(crate::wallet_db::error::DbError::from)
+            })
+            .unwrap();
+        for (page, confirmed) in [(S::Failed, &[][..]), (S::Confirmed, &["aa", "bb", "11"])] {
+            let rows = sends
+                .iter()
+                .map(|send| TransactionRecord {
+                    id: format!("page-{}", send.id),
+                    status: page,
+                    ..send.clone()
+                })
+                .collect();
+            service.merge_fetched_history(rows).await.unwrap();
+            let stored = service.transactions().await.unwrap();
+            assert_eq!(stored.len(), sends.len());
+            for send in stored {
+                let expected = if confirmed.contains(&send.id.as_str()) {
+                    S::Confirmed
+                } else {
+                    S::Pending
+                };
+                assert_eq!(send.status, expected, "{page:?} {}", send.id);
+                assert!(send.failure_reason.is_none());
+            }
+        }
     }
 }

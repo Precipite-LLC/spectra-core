@@ -17,6 +17,15 @@ use crate::api::transaction_status::TransactionStatus;
 use crate::derivation::hedera::{HederaAccountId, HederaKeyScheme, HederaPublicKey};
 use crate::registry::Chain;
 
+/// The result of every submission of a transaction id after the one that
+/// ran.
+const DUPLICATE: &str = "DUPLICATE_TRANSACTION";
+
+/// The results that leave an id unused: a valid transaction of the same id
+/// still reaches consensus and runs (hiero-consensus-node's
+/// `RecordCache.NODE_FAILURES`).
+const NODE_FAILURES: [&str; 2] = ["INVALID_NODE_ACCOUNT", "INVALID_PAYER_SIGNATURE"];
+
 /// The key an account holds, as far as a wallet can sign for it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum HederaAccountKey {
@@ -238,6 +247,11 @@ impl HederaMirrorClient {
 
     /// The transaction `transaction_id` (`0.0.N-seconds-nanos`), as its
     /// result says it ran; one the mirror node has not seen is pending.
+    ///
+    /// Each submission of one id that reached consensus has a row of its
+    /// own, in consensus order. The network runs the first whose result is
+    /// not one of [`NODE_FAILURES`], and gives every later one
+    /// `DUPLICATE_TRANSACTION`, which says nothing of the first.
     pub(crate) async fn fetch_transaction_status(
         &self,
         transaction_id: &str,
@@ -255,25 +269,35 @@ impl HederaMirrorClient {
         };
         // The user transaction itself, not a child it caused or a
         // scheduled one under the same id.
-        let transaction = response["transactions"]
+        let results = response["transactions"]
             .as_array()
             .into_iter()
             .flatten()
-            .find(|transaction| {
+            .filter(|transaction| {
                 transaction["transaction_id"].as_str() == Some(transaction_id)
                     && transaction["scheduled"].as_bool() == Some(false)
                     && transaction["nonce"].as_u64().unwrap_or(0) == 0
-            });
-        let Some(transaction) = transaction else {
-            return Ok(TransactionStatus::Pending);
-        };
-        let result = transaction["result"]
-            .as_str()
-            .or_decode("Hedera transaction: missing result")?;
-        Ok(TransactionStatus::Confirmed {
-            succeeded: result == "SUCCESS",
-            block: None,
-        })
+            })
+            .map(|transaction| {
+                transaction["result"]
+                    .as_str()
+                    .or_decode("Hedera transaction: missing result")
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        match results
+            .iter()
+            .find(|result| **result != DUPLICATE && !NODE_FAILURES.contains(result))
+        {
+            Some(result) => Ok(TransactionStatus::Confirmed {
+                succeeded: *result == "SUCCESS",
+                block: None,
+            }),
+            // A duplicate is of one that ran, which this node leaves out.
+            None if results.contains(&DUPLICATE) => Err(ApiError::decode(
+                "Hedera transaction: only its duplicates are listed",
+            )),
+            None => Ok(TransactionStatus::Pending),
+        }
     }
 
     /// One page of the account's history: its HBAR transfers, newest first,

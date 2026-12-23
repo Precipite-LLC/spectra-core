@@ -199,6 +199,56 @@ fn the_plan_is_what_the_transaction_does_to_the_wallet() {
     );
 }
 
+/// Everything the transaction takes from a script is listed with what it
+/// holds, whether a script sits at the input's address or pays out rewards:
+/// the wallet's signature can be what unlocks it, and no change of the
+/// wallet's counts it. One the chain does not know refuses the whole.
+#[test]
+fn what_a_transaction_takes_from_scripts_is_listed() {
+    let vectors = vectors();
+    let wallet = wallet(&vectors);
+    let mut resolved = resolved(&vectors);
+    let mut transaction = DappTransaction::parse(text(&vectors["dapp"]["transaction"])).unwrap();
+    let script = address(text(&vectors["script"]));
+    let locked = *transaction
+        .inputs
+        .iter()
+        .find(|input| resolved[input].address == script)
+        .unwrap();
+    let held = asset(
+        text(&vectors["token"]["policy"]),
+        text(&vectors["token"]["name"]),
+    );
+    resolved.get_mut(&locked).unwrap().assets = BTreeMap::from([(held.clone(), 9)]);
+    let before = transaction.plan(&wallet, &resolved).unwrap();
+    assert_eq!(before.script_spends, [resolved[&locked].clone()]);
+    assert_eq!(before.script_spends[0].assets[&held], 9);
+    // Not the wallet's: neither change counts it.
+    assert_eq!(before.asset_changes[&held], -40);
+
+    // A script's reward account: its rewards are listed, a withdrawal of
+    // nothing, which only runs the script, is not.
+    let mut account = script[..29].to_vec();
+    account[0] = 0xf1;
+    transaction.withdrawals.push((account.clone(), 0));
+    let plan = transaction.plan(&wallet, &resolved).unwrap();
+    assert_eq!(plan.script_spends, before.script_spends);
+    transaction.withdrawals.last_mut().unwrap().1 = 2_000_000;
+    let plan = transaction.plan(&wallet, &resolved).unwrap();
+    assert_eq!(
+        plan.script_spends[1],
+        DappOutput {
+            address: account,
+            lovelace: 2_000_000,
+            assets: BTreeMap::new(),
+        }
+    );
+    assert_eq!(plan.ada_change, before.ada_change);
+
+    resolved.remove(&locked);
+    assert!(transaction.plan(&wallet, &resolved).is_err());
+}
+
 /// Tokens on a collateral input of the wallet's must come back to it in the
 /// collateral return. A failed script takes the collateral inputs whole, and
 /// the review names only the ADA at risk, so tokens riding on one would be

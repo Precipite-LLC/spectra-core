@@ -2,7 +2,6 @@
 
 use serde::{Deserialize, Serialize};
 
-use crate::derivation::bitcoin::{BitcoinNetworkKind, parse_bitcoin_address};
 use crate::registry::Chain;
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -12,8 +11,13 @@ pub struct AddressValidationResult {
     pub normalized_value: Option<String>,
 }
 
-/// Whether `value` is an address on `chain`, and its canonical spelling.
-/// Each testnet is judged against its own network.
+/// Whether `value` is an address on `chain`, and its canonical spelling: the
+/// one form core stores, compares and sends it in. Each testnet is judged
+/// against its own network.
+///
+/// An address's case is dropped only where it means nothing: a checksum
+/// case once it has been read (EIP-55, Starknet's), and the one case of hex,
+/// base32 and bech32. A base58 address keeps the case it was written in.
 pub fn validate_address(chain: Chain, value: &str) -> AddressValidationResult {
     let value = value.trim();
     if value.is_empty() {
@@ -44,11 +48,11 @@ pub fn validate_address(chain: Chain, value: &str) -> AddressValidationResult {
         return validate_evm_address(value);
     }
     match chain {
-        Chain::Bitcoin => validate_bitcoin_address(value, BitcoinNetworkKind::Mainnet),
-        Chain::BitcoinTestnet | Chain::BitcoinTestnet4 | Chain::BitcoinSignet => {
-            validate_bitcoin_address(value, BitcoinNetworkKind::Testnet)
-        }
-        Chain::BitcoinCash
+        Chain::Bitcoin
+        | Chain::BitcoinTestnet
+        | Chain::BitcoinTestnet4
+        | Chain::BitcoinSignet
+        | Chain::BitcoinCash
         | Chain::BitcoinCashTestnet
         | Chain::BitcoinSV
         | Chain::BitcoinSVTestnet
@@ -72,8 +76,9 @@ pub fn validate_address(chain: Chain, value: &str) -> AddressValidationResult {
         Chain::Solana | Chain::SolanaDevnet => validate_solana_address(value),
         Chain::Stellar | Chain::StellarTestnet => validate_stellar_address(value),
         Chain::Xrp | Chain::XrpTestnet => validate_xrp_address(value),
-        Chain::Sui | Chain::SuiTestnet => validate_sui_address(value),
-        Chain::Aptos | Chain::AptosTestnet => validate_aptos_address(value),
+        Chain::Sui | Chain::SuiTestnet | Chain::Aptos | Chain::AptosTestnet => {
+            validate_move_address(value)
+        }
         Chain::Ton => validate_ton_address(value, false),
         Chain::TonTestnet => validate_ton_address(value, true),
         Chain::Icp => validate_icp_address(value),
@@ -82,8 +87,9 @@ pub fn validate_address(chain: Chain, value: &str) -> AddressValidationResult {
         Chain::Cardano | Chain::CardanoPreprod => validate_cardano_address(chain, value),
         Chain::Algorand | Chain::AlgorandTestnet => validate_algorand_address(value),
         Chain::Filecoin | Chain::FilecoinCalibration => {
-            match crate::derivation::filecoin::decode_address(chain, value) {
-                Ok(_) => make_result(value.to_string()),
+            let value = uncapitalized(value);
+            match crate::derivation::filecoin::decode_address(chain, &value) {
+                Ok(_) => make_result(value),
                 Err(_) => invalid_result(),
             }
         }
@@ -159,35 +165,18 @@ fn is_base58(value: &str) -> bool {
     value.bytes().all(|b| (b < 128) && BASE58_LUT[b as usize])
 }
 
-fn is_hex(value: &str) -> bool {
-    value.chars().all(|character| character.is_ascii_hexdigit())
+/// `value` in lowercase when it is written in uppercase alone, as a QR code
+/// spells a bech32 or base32 address; any other spelling as it is.
+fn uncapitalized(value: &str) -> String {
+    if value.bytes().any(|b| b.is_ascii_lowercase()) {
+        value.to_string()
+    } else {
+        value.to_ascii_lowercase()
+    }
 }
 
-fn validate_bitcoin_address(
-    value: &str,
-    expected_network: BitcoinNetworkKind,
-) -> AddressValidationResult {
-    let parsed = match parse_bitcoin_address(value) {
-        Ok(parsed) => parsed,
-        Err(_) => return invalid_result(),
-    };
-    let network = match &parsed {
-        crate::derivation::bitcoin::ParsedBitcoinAddress::Legacy { network, .. }
-        | crate::derivation::bitcoin::ParsedBitcoinAddress::SegWit { network, .. } => network,
-    };
-    let is_valid = match expected_network {
-        BitcoinNetworkKind::Mainnet => matches!(network, BitcoinNetworkKind::Mainnet),
-        BitcoinNetworkKind::Testnet => matches!(network, BitcoinNetworkKind::Testnet),
-    };
-    if !is_valid {
-        return invalid_result();
-    }
-    make_result(match parsed {
-        crate::derivation::bitcoin::ParsedBitcoinAddress::SegWit { .. } => {
-            value.to_ascii_lowercase()
-        }
-        crate::derivation::bitcoin::ParsedBitcoinAddress::Legacy { .. } => value.to_string(),
-    })
+fn is_hex(value: &str) -> bool {
+    value.chars().all(|character| character.is_ascii_hexdigit())
 }
 
 fn validate_fixed_utxo_address(
@@ -239,10 +228,12 @@ fn validate_zcash_address(value: &str, testnet: bool) -> AddressValidationResult
     } else {
         zcash_protocol::consensus::Network::MainNetwork
     };
-    if zcash_keys::address::Address::decode(&network, value).is_some() {
-        return make_result(value.to_string());
-    }
-    invalid_result()
+    // Every form but the transparent ones is bech32, whose lowercase is its
+    // canonical spelling.
+    [uncapitalized(value), value.to_string()]
+        .into_iter()
+        .find(|text| zcash_keys::address::Address::decode(&network, text).is_some())
+        .map_or_else(invalid_result, make_result)
 }
 
 /// Pubkey and script hash addresses: the forms a Decred send can pay.
@@ -340,23 +331,13 @@ fn validate_xrp_address(value: &str) -> AddressValidationResult {
     invalid_result()
 }
 
-/// A Sui account address: `0x` and all 64 hex digits of its 32 bytes, as
-/// `@mysten/sui`'s `isValidSuiAddress` reads one. The address has no
-/// checksum, so its length is all that tells a whole address from one that
-/// lost a character on the way; a shorter one is not padded into another
-/// account's.
-fn validate_sui_address(value: &str) -> AddressValidationResult {
-    let normalized = value.to_lowercase();
-    match normalized.strip_prefix("0x") {
-        Some(body) if body.len() == 64 && is_hex(body) => make_result(normalized),
-        _ => invalid_result(),
-    }
-}
-
-/// An Aptos account address: all 64 hex digits, with or without `0x`. AIP-40
-/// writes only the special addresses `0x0` to `0xf` short, and none of
-/// those is an account a payment goes to.
-fn validate_aptos_address(value: &str) -> AddressValidationResult {
+/// A Sui or Aptos account address: all 64 hex digits of its 32 bytes, with
+/// or without `0x`, as `@mysten/sui`'s `isValidSuiAddress` reads one. The
+/// address has no checksum, so its length is all that tells a whole address
+/// from one that lost a character on the way; a shorter one is not padded
+/// into another account's. AIP-40 writes only Aptos's special addresses
+/// `0x0` to `0xf` short, and none of those is an account a payment goes to.
+fn validate_move_address(value: &str) -> AddressValidationResult {
     let lowered = value.to_lowercase();
     let body = lowered.strip_prefix("0x").unwrap_or(&lowered);
     if body.len() != 64 || !is_hex(body) {
@@ -697,9 +678,11 @@ mod tests {
             }
             assert!(!validate_address(chain, &format!("{whole}0")).is_valid);
         }
-        // Aptos writes an address without `0x` too; Sui does not.
-        assert!(validate_address(Chain::Aptos, &whole[2..]).is_valid);
-        assert!(!validate_address(Chain::Sui, &whole[2..]).is_valid);
+        // Written without `0x`, as both networks' SDKs read it too.
+        for chain in [Chain::Sui, Chain::Aptos] {
+            let result = validate_address(chain, &whole[2..]);
+            assert_eq!(result.normalized_value.as_deref(), Some(whole.as_str()));
+        }
     }
 
     /// A mixed-case EVM address is checked against its EIP-55 checksum.
@@ -1028,6 +1011,30 @@ mod every_chain_accepts_what_it_derives {
     const MNEMONIC: &str =
         "legal winner thank year wave sausage worth useful legal winner thank yellow";
 
+    /// The address each network derives, but for the networks this phrase
+    /// is no key on and Hedera, whose key derives the public key its account
+    /// is found by.
+    fn derived() -> Vec<(Chain, String)> {
+        Chain::all()
+            .filter(|chain| !chain.finds_accounts_by_key())
+            .filter_map(|chain| {
+                let path = crate::derivation::path::default_path_from_catalog(chain).ok()?;
+                let address = crate::derivation::dispatch::derive_for_chain(
+                    chain,
+                    MNEMONIC,
+                    &path,
+                    None,
+                    None,
+                    None,
+                    crate::derivation::types::Wants::ADDRESS,
+                )
+                .ok()?
+                .address?;
+                (!address.is_empty()).then_some((chain, address))
+            })
+            .collect()
+    }
+
     /// A chain's validator accepts the address that chain derives.
     ///
     /// The two halves are written separately — `derivation/*` produces
@@ -1037,46 +1044,71 @@ mod every_chain_accepts_what_it_derives {
     /// show it.
     #[test]
     fn a_derived_address_passes_its_own_validator() {
-        let mut checked = 0;
-        let mut failures: Vec<String> = Vec::new();
-        for chain in Chain::all() {
-            let Ok(path) = crate::derivation::path::default_path_from_catalog(chain) else {
-                continue;
-            };
-            let derived = crate::derivation::dispatch::derive_for_chain(
-                chain,
-                MNEMONIC,
-                &path,
-                None,
-                None,
-                None,
-                crate::derivation::types::Wants::ADDRESS,
-            );
-            let Ok(result) = derived else { continue };
-            let Some(address) = result.address.filter(|a| !a.is_empty()) else {
-                continue;
-            };
-            // A Hedera key derives the public key its account is found by,
-            // not an address.
-            if chain.finds_accounts_by_key() {
-                continue;
-            }
-            checked += 1;
-            let verdict = super::validate_address(chain, &address);
-            if !verdict.is_valid {
-                failures.push(format!(
-                    "{} derived {address} and its own validator refuses it",
-                    chain.str_id(),
-                ));
-            }
-        }
+        let derived = derived();
+        let failures: Vec<String> = derived
+            .iter()
+            .filter(|(chain, address)| !super::validate_address(*chain, address).is_valid)
+            .map(|(chain, address)| {
+                format!("{chain} derived {address} and its own validator refuses it")
+            })
+            .collect();
         // Every network that derives at all, which is most of them: a
         // network `validate_address` has no arm for fails here.
         assert!(
-            checked >= 40,
-            "only {checked} chains derived — the probe is broken"
+            derived.len() >= 40,
+            "only {} chains derived — the probe is broken",
+            derived.len()
         );
         assert!(failures.is_empty(), "{}", failures.join("\n"));
+    }
+
+    /// No spelling becomes another address. A derived address has one stored
+    /// spelling, its own letters, which reads back as itself. The same
+    /// letters in another case either name that account, and then take that
+    /// spelling, or stay as they were typed: no address, or on Solana, whose
+    /// base58 carries no checksum, another account.
+    #[test]
+    fn a_recased_address_is_the_same_account_or_stays_as_typed() {
+        use crate::send::flow::{is_valid_send_address, normalize_address};
+        for (chain, address) in derived() {
+            let spelling = normalize_address(chain, &address);
+            assert!(spelling.eq_ignore_ascii_case(&address), "{chain}");
+            assert_eq!(normalize_address(chain, &spelling), spelling, "{chain}");
+            let swapped: String = address
+                .chars()
+                .enumerate()
+                .map(|(i, c)| match i % 2 {
+                    0 => c.to_ascii_uppercase(),
+                    _ => c.to_ascii_lowercase(),
+                })
+                .collect();
+            for typed in [
+                address.to_ascii_uppercase(),
+                address.to_ascii_lowercase(),
+                swapped,
+            ] {
+                let normalized = normalize_address(chain, &typed);
+                assert!(
+                    normalized == typed
+                        || normalized == spelling && is_valid_send_address(chain, typed.clone()),
+                    "{chain}: {typed} became {normalized}"
+                );
+            }
+        }
+        // BIP-173 has a decoder refuse a mixed case; folded first, it passed.
+        let mixed = "cosmos19RL4cm2hmr8afy4kldpxz3fka4jguq0auqdal4";
+        assert_eq!(normalize_address(Chain::CosmosHub, mixed), mixed);
+        assert!(!is_valid_send_address(Chain::CosmosHub, mixed.into()));
+        // Bech32 networks whose validator kept a QR code's uppercase.
+        // A unified address of zcash-test-vectors (`zcash-addresses.json`).
+        let shielded = "u1pg2aaph7jp8rpf6yhsza25722sg5fcn3vaca6ze27hqjw7jvvhhuxkpcg0ge9xh6drsgdkda8qjq5chpehkcpxf87rnjryjqwymdheptpvnljqqrjqzjwkc2ma6hcq666kgwfytxwac8eyex6ndgr6ezte66706e3vaqrd25dzvzkc69kw0jgywtd0cmq52q5lkw6uh7hyvzjse8ksx";
+        for (chain, address) in [
+            (Chain::Zcash, shielded),
+            (Chain::Filecoin, "f1qode47ievxlxzk6z2viuovedabmn3tq6t57uqhq"),
+        ] {
+            let typed = address.to_ascii_uppercase();
+            assert_eq!(normalize_address(chain, &typed), address);
+        }
     }
 }
 

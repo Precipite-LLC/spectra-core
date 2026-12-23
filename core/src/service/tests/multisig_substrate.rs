@@ -519,7 +519,7 @@ async fn an_approval_the_pallet_would_refuse_is_never_submitted() {
 
     // Approvals are the submissions: nothing is left to finalize or submit.
     let refusal = service
-        .submit_multisig(created.id.clone(), None, None)
+        .submit_multisig(created.id.clone())
         .await
         .unwrap_err()
         .to_string();
@@ -985,7 +985,7 @@ async fn a_session_that_cannot_be_reviewed_is_listed_and_only_discarded() {
         for refusal in [
             account.sign(session, "s0").await.unwrap_err(),
             service
-                .submit_multisig(session.id.clone(), None, None)
+                .submit_multisig(session.id.clone())
                 .await
                 .unwrap_err()
                 .to_string(),

@@ -1044,13 +1044,12 @@ impl TronHttpClient {
                     .await?
             }
         };
-        let (at, id) = block_identity(&block)?;
+        let (at, _) = block_identity(&block)?;
         if number.is_some_and(|number| number != at) {
             return Err(ApiError::decode("Tron returned a different block"));
         }
         Ok(SolidBlock {
             number: at,
-            id,
             timestamp_ms: block
                 .pointer("/block_header/raw_data/timestamp")
                 .and_then(Value::as_u64)
@@ -1227,7 +1226,6 @@ fn block_identity(block: &Value) -> Result<(u64, [u8; 32]), ApiError> {
 /// A solidified block, and the first transaction in it, if it has any.
 pub(crate) struct SolidBlock {
     pub number: u64,
-    pub id: [u8; 32],
     pub timestamp_ms: u64,
     pub first_transaction: Option<String>,
 }

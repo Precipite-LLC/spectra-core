@@ -249,7 +249,6 @@ impl WalletService {
             let request = crate::send::SendExecutionRequest {
                 chain_id: chain,
                 wallet_id: wallet_id.clone(),
-                password: None,
                 to_address: account.clone(),
                 amount_str: refund.clone(),
                 contract_address: None,

@@ -39,7 +39,7 @@ pub(crate) fn parse_private_key(
 /// editor asks as it is typed, so no copy of the key crosses back.
 #[uniffi::export]
 pub fn is_valid_private_key(chain: Chain, raw_value: String) -> bool {
-    parse_private_key(chain, &raw_value).is_ok()
+    parse_private_key(chain, &Zeroizing::new(raw_value)).is_ok()
 }
 
 /// `None` when `input` is not written in `format` at all; `Some(Err)` when it

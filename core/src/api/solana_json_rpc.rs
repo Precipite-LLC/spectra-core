@@ -513,9 +513,91 @@ pub(crate) struct SolanaTokenAccount {
     /// The rent it holds, which closing returns.
     pub lamports: u64,
     pub close_authority: Option<String>,
-    pub frozen: bool,
-    /// Token-2022 transfer fees withheld in it, which block closing.
-    pub withheld: u128,
+    /// What in its Token-2022 extensions blocks closing.
+    pub blocking_extension: Option<&'static str>,
+}
+
+impl SolanaTokenAccount {
+    /// Why a closure of this account for `owner` is refused, or `None`:
+    /// checked when it is built and again before it is signed. Both token
+    /// programs close a frozen account that is empty.
+    pub(crate) fn closure_blocked(&self, owner: &str) -> Option<&'static str> {
+        if self.amount != 0 {
+            Some("The account still holds tokens.")
+        } else if self.owner != owner {
+            Some("The wallet does not own this account.")
+        } else if self
+            .close_authority
+            .as_deref()
+            .is_some_and(|authority| authority != owner)
+        {
+            Some("Another address holds this account's close authority.")
+        } else {
+            self.blocking_extension
+        }
+    }
+}
+
+/// What in a Token-2022 account's extensions keeps the program from closing
+/// it: `process_close_account` asks that the confidential balances, the
+/// confidential withheld fee and the withheld transfer fee be zero, the
+/// encrypted ones in every byte. `data` is the account as a node parses it.
+/// An extension it cannot read, or this list does not know, may be one the
+/// program checks, so it blocks too.
+fn extension_blocking_closure(data: &Value) -> Option<&'static str> {
+    use base64::Engine;
+    const BALANCE: &str = "The account's confidential balance has not been emptied.";
+    const FEES: &str = "Transfer fees are withheld in this account until the issuer collects them.";
+    const UNREAD: &str = "This account has token extensions that cannot be read, so Spectra cannot tell whether it can be closed.";
+    let listed = data
+        .pointer("/parsed/info/extensions")
+        .and_then(Value::as_array)
+        .filter(|listed| !listed.is_empty());
+    // A node that cannot read one extension lists none: only the account's
+    // size tells it from one without extensions.
+    let Some(listed) = listed else {
+        return (data["space"] != TOKEN_ACCOUNT_LEN).then_some(UNREAD);
+    };
+    let encrypted = |field: &Value, reason| {
+        let bytes = field
+            .as_str()
+            .and_then(|text| base64::engine::general_purpose::STANDARD.decode(text).ok())
+            .filter(|bytes| bytes.len() == 64);
+        match bytes {
+            Some(bytes) if bytes.iter().all(|byte| *byte == 0) => None,
+            Some(_) => Some(reason),
+            None => Some(UNREAD),
+        }
+    };
+    let mut reasons = Vec::new();
+    for extension in listed {
+        let state = &extension["state"];
+        match extension["extension"].as_str() {
+            Some("confidentialTransferAccount") => {
+                for field in ["pendingBalanceLo", "pendingBalanceHi", "availableBalance"] {
+                    reasons.extend(encrypted(&state[field], BALANCE));
+                }
+            }
+            Some("confidentialTransferFeeAmount") => {
+                reasons.extend(encrypted(&state["withheldAmount"], FEES));
+            }
+            Some("transferFeeAmount") => match state["withheldAmount"].as_u64() {
+                Some(0) => {}
+                Some(_) => reasons.push(FEES),
+                None => reasons.push(UNREAD),
+            },
+            Some(
+                "immutableOwner"
+                | "memoTransfer"
+                | "cpiGuard"
+                | "nonTransferableAccount"
+                | "transferHookAccount"
+                | "pausableAccount",
+            ) => {}
+            _ => reasons.push(UNREAD),
+        }
+    }
+    reasons.into_iter().min_by_key(|reason| *reason == UNREAD)
 }
 
 /// A recent blockhash and the window a transaction built on it can land in.
@@ -673,27 +755,6 @@ impl SolanaClient {
                     .pointer("/account/data/parsed/info")
                     .or_decode("token account: not parsed")?;
                 let text = |field: &str| info[field].as_str().map(str::to_string);
-                let withheld = info["extensions"]
-                    .as_array()
-                    .into_iter()
-                    .flatten()
-                    .filter(|extension| extension["extension"] == "transferFeeAmount")
-                    .map(|extension| {
-                        extension["state"]["withheldAmount"]
-                            .as_u64()
-                            .map(u128::from)
-                            .or_else(|| {
-                                extension["state"]["withheldAmount"]
-                                    .as_str()
-                                    .and_then(|amount| amount.parse().ok())
-                            })
-                            .or_decode("token account: invalid withheld amount")
-                    })
-                    .try_fold(0u128, |total, amount| {
-                        total
-                            .checked_add(amount?)
-                            .or_decode("token account: withheld amount overflows")
-                    })?;
                 out.push(SolanaTokenAccount {
                     address: entry["pubkey"]
                         .as_str()
@@ -712,8 +773,10 @@ impl SolanaClient {
                         .and_then(Value::as_u64)
                         .or_decode("token account: missing lamports")?,
                     close_authority: text("closeAuthority"),
-                    frozen: info["state"] == "frozen",
-                    withheld,
+                    // The SPL Token program has no extensions.
+                    blocking_extension: (program == TOKEN_PROGRAMS[1])
+                        .then(|| extension_blocking_closure(&entry["account"]["data"]))
+                        .flatten(),
                 });
             }
         }
@@ -1227,31 +1290,93 @@ mod balance_read_tests {
         assert!(client.fetch_all_spl_accounts("owner").await.is_err());
     }
 
-    /// Withheld transfer fees whose total overflows refuse the listing
-    /// rather than panicking.
-    #[tokio::test]
-    async fn withheld_fees_that_overflow_are_refused() {
-        let withheld = |amount: &str| json!({"extension": "transferFeeAmount", "state": {"withheldAmount": amount}});
-        let max = u128::MAX.to_string();
-        let server = MockServer::start().await;
-        Mock::given(any())
-            .respond_with(move |req: &Request| {
-                let body: Value = req.body_json().unwrap();
-                ResponseTemplate::new(200).set_body_json(
-                    json!({"jsonrpc":"2.0","id":body["id"],"result":{"value":[{
-                        "pubkey": "account",
-                        "account": {"lamports": 2_039_280, "data": {"parsed": {"info": {
-                            "mint": "mint", "owner": "owner",
-                            "tokenAmount": {"amount": "0", "decimals": 6},
-                            "extensions": [withheld(&max), withheld("1")]
-                        }}}}
-                    }]}}),
-                )
-            })
-            .mount(&server)
-            .await;
-        let client = SolanaClient::new(std::sync::Arc::new(vec![server.uri()]));
-        assert!(client.fetch_token_accounts("owner").await.is_err());
+    /// Token-2022 closes an empty account unless a confidential balance, a
+    /// confidential withheld fee or a withheld transfer fee is left in it.
+    /// An account whose extensions the answer does not tell is not closed.
+    #[test]
+    fn token_2022_extensions_block_a_closure_as_the_program_does() {
+        use base64::Engine;
+        let encrypted = |bytes: &[u8]| base64::engine::general_purpose::STANDARD.encode(bytes);
+        let zero = encrypted(&[0; 64]);
+        let mut held = [0; 64];
+        held[63] = 1;
+        let held = encrypted(&held);
+        let named = |name: &str| json!({"extension": name});
+        let with = |name: &str, state: Value| json!({"extension": name, "state": state});
+        let balances = |low: &str, high: &str, available: &str| {
+            with(
+                "confidentialTransferAccount",
+                json!({"approved": true, "pendingBalanceLo": low, "pendingBalanceHi": high,
+                    "availableBalance": available, "decryptableAvailableBalance": "x"}),
+            )
+        };
+        let confidential_fee = |amount: &str| {
+            with(
+                "confidentialTransferFeeAmount",
+                json!({"withheldAmount": amount}),
+            )
+        };
+        let fee = |amount: Value| with("transferFeeAmount", json!({"withheldAmount": amount}));
+        let account = |space: Value, extensions: Vec<Value>| {
+            let mut info = json!({"state": "initialized"});
+            // A node leaves out an empty list.
+            if !extensions.is_empty() {
+                info["extensions"] = json!(extensions);
+            }
+            json!({"program": "spl-token-2022", "parsed": {"info": info}, "space": space})
+        };
+        let (balance, fees, unread) = (
+            Some("The account's confidential balance has not been emptied."),
+            Some("Transfer fees are withheld in this account until the issuer collects them."),
+            Some(
+                "This account has token extensions that cannot be read, so Spectra cannot tell whether it can be closed.",
+            ),
+        );
+        for (extensions, blocked) in [
+            (vec![balances(&zero, &zero, &zero)], None),
+            (vec![balances(&held, &zero, &zero)], balance),
+            (vec![balances(&zero, &held, &zero)], balance),
+            (vec![balances(&zero, &zero, &held)], balance),
+            (vec![confidential_fee(&zero)], None),
+            (vec![confidential_fee(&held)], fees),
+            (vec![fee(json!(0))], None),
+            (vec![fee(json!(5))], fees),
+            (
+                [
+                    "immutableOwner",
+                    "memoTransfer",
+                    "cpiGuard",
+                    "nonTransferableAccount",
+                    "transferHookAccount",
+                    "pausableAccount",
+                ]
+                .map(named)
+                .to_vec(),
+                None,
+            ),
+            // What neither the node nor the list knows, or is not as the
+            // node writes it.
+            (vec![named("unparseableExtension")], unread),
+            (vec![named("somethingNew")], unread),
+            (vec![balances(&zero, &zero, "")], unread),
+            (vec![confidential_fee("AAAA")], unread),
+            (vec![fee(Value::Null)], unread),
+            // A known reason is given before an unknown one.
+            (vec![named("somethingNew"), fee(json!(5))], fees),
+        ] {
+            let data = account(json!(300), extensions);
+            assert_eq!(extension_blocking_closure(&data), blocked, "{data}");
+        }
+        // One extension the node cannot read empties its list: the account
+        // is longer than one without extensions.
+        for (space, blocked) in [
+            (json!(165), None),
+            (json!(170), unread),
+            (Value::Null, unread),
+        ] {
+            let data = account(space, vec![]);
+            assert_eq!(extension_blocking_closure(&data), blocked, "{data}");
+        }
     }
 }
 

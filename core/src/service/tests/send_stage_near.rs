@@ -36,6 +36,8 @@ struct Account {
     decimals: u8,
     gas_price: u128,
     nep145: Nep145,
+    /// The deposit that registers an account with the token.
+    deposit: u128,
     /// The height of the newest final block, whose state a query reads.
     final_height: u64,
     /// Whether the node holds a transaction looked up, final, and whether
@@ -55,6 +57,7 @@ impl Default for Account {
             decimals: 6,
             gas_price: 100_000_000,
             nep145: Nep145::Registered,
+            deposit: REGISTRATION,
             final_height: 10_000,
             found: None,
             unfound_reads: 0,
@@ -134,8 +137,8 @@ async fn near(account: Arc<Mutex<Account>>) -> wiremock::MockServer {
                             view(json!({"total": REGISTRATION.to_string(), "available": "0"}))
                         }
                         "storage_balance_of" => view(Value::Null),
-                        "storage_balance_bounds" => view(json!({"min": REGISTRATION.to_string(),
-                            "max": REGISTRATION.to_string()})),
+                        "storage_balance_bounds" => view(json!({"min": live.deposit.to_string(),
+                            "max": live.deposit.to_string()})),
                         other => panic!("unexpected view {other}"),
                     }
                 }
@@ -404,6 +407,101 @@ async fn a_recipient_the_token_has_not_registered_is_registered_at_the_reviewed_
     assert_eq!(wallet.stored(&built).await.stage, SendStage::Prepared);
     account.lock().unwrap().nep145 = Nep145::Unregistered;
     assert_eq!(wallet.sign(&built).await.unwrap().stage, SendStage::Signed);
+}
+
+/// A quote for a recipient the token has not registered states the deposit
+/// with the budget, and the build is held to the two together: a dearer
+/// deposit, or a recipient the quote found registered and the build does
+/// not, is refused. The review states the budget as the fee and the deposit
+/// with the transfer's terms.
+#[tokio::test]
+async fn a_near_token_payment_dearer_than_its_quote_is_refused() {
+    let (wallet, _server, account) = wallet().await;
+    let holding = wallet.hold_token("NEP-141", CONTRACT, 6, "200").await;
+    wallet.service.hold_coin(&wallet.id, "99").await;
+    let near = |units| crate::amount::decimal::from_units(units, 24);
+    let quote = || async {
+        let quote = wallet
+            .service
+            .quote_owned_send(crate::service::send_review::SendReviewInput {
+                wallet_id: wallet.id.clone(),
+                holding_key: holding.clone(),
+                amount: "123.456789".into(),
+                destination: receiver(),
+                overrides: None,
+                memo: None,
+                options: None,
+            })
+            .await
+            .unwrap();
+        let preview = quote.preview.unwrap();
+        assert_eq!(
+            quote.request.fee_amount.as_ref(),
+            Some(&preview.estimated_network_fee)
+        );
+        (quote.request, preview.fee_basis.unwrap().template)
+    };
+    let (registered, basis) = quote().await;
+    assert_eq!(registered.fee_amount, Some(near(token_budget(false))));
+    assert_eq!(basis, "Protocol prepayment budget; storage stake retained");
+    account.lock().unwrap().nep145 = Nep145::Unregistered;
+    let (registering, basis) = quote().await;
+    assert_eq!(
+        registering.fee_amount,
+        Some(near(token_budget(true) + REGISTRATION))
+    );
+    assert_eq!(
+        basis,
+        "Protocol prepayment budget and the deposit that registers the recipient with the token; storage stake retained"
+    );
+
+    let refused = refusal(wallet.build(registered).await);
+    assert!(refused.contains("Network fee changed"), "{refused}");
+    account.lock().unwrap().deposit = REGISTRATION + 1;
+    let refused = refusal(wallet.build(registering.clone()).await);
+    assert!(refused.contains("Network fee changed"), "{refused}");
+    assert!(wallet.built_nothing().await);
+
+    for deposit in [REGISTRATION, REGISTRATION / 2] {
+        account.lock().unwrap().deposit = deposit;
+        let review = wallet.build(registering.clone()).await.unwrap().review;
+        assert_eq!(review.network_fee.unwrap().amount, near(token_budget(true)));
+        assert_eq!(
+            review.transfer_terms.unwrap().recipient_registration,
+            Some(near(deposit))
+        );
+    }
+}
+
+/// A token contract names its own deposit, which NEP-145 does not limit:
+/// one above what a send pays at most is neither quoted nor built.
+#[tokio::test]
+async fn a_registration_deposit_past_the_most_a_send_pays_is_refused() {
+    let (wallet, _server, account) = wallet().await;
+    account.lock().unwrap().nep145 = Nep145::Unregistered;
+    account.lock().unwrap().deposit = NEAR / 10;
+    assert!(wallet.build(token(&wallet)).await.is_ok());
+
+    let (wallet, _server, account) = self::wallet().await;
+    account.lock().unwrap().nep145 = Nep145::Unregistered;
+    account.lock().unwrap().deposit = NEAR / 10 + 1;
+    let words = "above the 0.1 NEAR Spectra pays at most";
+    let refused = refusal(wallet.build(token(&wallet)).await);
+    assert!(refused.contains(words), "{refused}");
+    assert!(wallet.built_nothing().await);
+    let refused = wallet
+        .service
+        .preview_near_send(
+            Chain::Near,
+            &wallet.address,
+            &receiver(),
+            123_456_789,
+            Some(CONTRACT),
+        )
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(refused.contains(words), "{refused}");
 }
 
 /// Between review and signing the gas price may double, the balance go,

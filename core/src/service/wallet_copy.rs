@@ -191,8 +191,9 @@ impl WalletService {
     /// source's secret does not belong on before reading the secret.
     async fn copy_import(
         &self,
-        copy: WalletCopyCommit,
+        mut copy: WalletCopyCommit,
     ) -> Result<WalletImportCommit, SpectraBridgeError> {
+        let password = copy.password.take().map(zeroize::Zeroizing::new);
         let source = self.stored_wallet(&copy.source_wallet_id).await?;
         if !copy_targets(&source).contains(&copy.chain) {
             return Err(crate::derivation::error::DerivationError::refused(
@@ -201,7 +202,6 @@ impl WalletService {
             )
             .into());
         }
-        let password = copy.password.map(zeroize::Zeroizing::new);
         let request = |kind| WalletImportRequest {
             wallet_name: copy.wallet_name.clone(),
             chain: copy.chain,

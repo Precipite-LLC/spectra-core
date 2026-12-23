@@ -712,7 +712,7 @@ impl WalletService {
         wallet: &WalletState,
         stored: &mut StoredSession,
         signer_wallet_id: Option<String>,
-        password: Option<String>,
+        password: Option<zeroize::Zeroizing<String>>,
     ) -> Result<(), SpectraBridgeError> {
         let SessionBody::Tron(session) = &stored.body else {
             return Err(SpectraBridgeError::failure("not a Tron session"));
@@ -739,7 +739,11 @@ impl WalletService {
             .await?;
         within_review(fee, session)?;
         let identity = self
-            .resolve_send_identity(wallet.chain_id, &signer_wallet_id, password.as_deref())
+            .resolve_send_identity(
+                wallet.chain_id,
+                &signer_wallet_id,
+                password.as_deref().map(String::as_str),
+            )
             .await?;
         if session.permission.weight_of(&identity.from_address) == 0 {
             return Err(SpectraBridgeError::refused(

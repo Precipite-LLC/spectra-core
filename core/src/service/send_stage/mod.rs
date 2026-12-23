@@ -63,10 +63,8 @@ pub enum SendStatus {
     AwaitingSignature,
     /// Signed and never submitted.
     Signed,
-    /// Submitted, and every node refused it.
-    Rejected,
-    /// Submitted, no node accepted it, and at least one may have: whether it
-    /// is on the network is not known.
+    /// Submitted, and no node accepted it: one may hold it all the same, so
+    /// whether it is on the network is not known.
     Uncertain,
     /// A node accepted it and the chain has not settled it. Acceptance is not
     /// confirmation.
@@ -96,9 +94,10 @@ pub struct SendProgress {
     /// A submitted staking action whose execution is not settled can have its
     /// status read again (`recheck_staking`).
     pub can_recheck: bool,
-    /// Nothing of it was ever submitted, so it can be deleted
-    /// (`discard_send`). A rebuilt staking action's funding was: its record
-    /// says so.
+    /// Its transaction was never submitted, so it can be deleted
+    /// (`discard_send`). A Bitcoin stake's registration on Babylon Genesis,
+    /// which goes first and spends none of the stake's coins, may have been.
+    /// A rebuilt staking action's funding was: its record says so.
     pub can_discard: bool,
 }
 
@@ -117,30 +116,23 @@ impl SendProgress {
         let transaction = transaction.filter(|record| submitted && record.id == artifact.id);
         let status = transaction.as_ref().map(|record| record.status);
         let signed = artifact.stage == SendStage::Signed;
-        let outcome = |wanted| {
-            artifact
-                .attempts
-                .iter()
-                .any(|attempt| attempt.outcome == wanted)
-        };
+        let accepted = artifact
+            .attempts
+            .iter()
+            .any(|attempt| attempt.outcome == SubmissionOutcome::Accepted);
         let shown = match status {
             Some(TransactionStatus::Confirmed) => SendStatus::Confirmed,
             Some(TransactionStatus::Failed) => SendStatus::Failed,
             _ if !signed => SendStatus::AwaitingSignature,
             _ if !submitted => SendStatus::Signed,
-            _ if outcome(SubmissionOutcome::Accepted) => SendStatus::AwaitingConfirmation,
-            _ if outcome(SubmissionOutcome::Uncertain) => SendStatus::Uncertain,
-            _ => SendStatus::Rejected,
+            _ if accepted => SendStatus::AwaitingConfirmation,
+            _ => SendStatus::Uncertain,
         };
         let next = if status.is_some_and(|status| status != TransactionStatus::Pending) {
             SendNextStep::Done
         } else if !signed {
             SendNextStep::Sign
-        } else if artifact
-            .attempts
-            .iter()
-            .any(|attempt| attempt.outcome == SubmissionOutcome::Accepted)
-        {
+        } else if accepted {
             SendNextStep::Done
         } else if submitted {
             SendNextStep::Rebroadcast
@@ -878,6 +870,7 @@ impl WalletService {
             }
             Some(
                 crate::send::stages::WalletOperation::CloseAccount { .. }
+                | crate::send::stages::WalletOperation::ExecuteSafe { .. }
                 | crate::send::stages::WalletOperation::ShieldedPayment { .. }
                 | crate::send::stages::WalletOperation::TransferNft { .. }
                 | crate::send::stages::WalletOperation::ReplaceTransaction { .. },
@@ -1043,8 +1036,6 @@ impl WalletService {
         mut request: crate::send::SendExecutionRequest,
         review: Option<SendArtifactReview>,
     ) -> Result<SendArtifact, SpectraBridgeError> {
-        request.zeroize_sensitive_fields();
-        request.password = None;
         let chain = request.chain_id;
         request.memo = request
             .memo
@@ -1102,42 +1093,16 @@ impl WalletService {
         // Every recipient passes the network's address rule, the further
         // ones too: a stage's script parser reads forms the rule refuses,
         // as a P2SH address on a network that no longer pays one.
-        if std::iter::once(&request.to_address)
+        for address in std::iter::once(&request.to_address)
             .chain(request.additional_payments.iter().map(|p| &p.address))
-            .any(|address| !crate::send::flow::is_valid_send_address(chain, address.clone()))
         {
-            return Err(SpectraBridgeError::failure(
-                "Invalid destination for selected network",
-            ));
-        }
-        if chain.is_evm() {
-            // Two recipients nothing comes back from: the zero address,
-            // which no key signs for, and a token's own contract, which has
-            // no way to pay the token out again.
-            // In the form the network signs: an XDC address is also
-            // written with an `xdc` prefix.
-            let normal = |address: &str| crate::send::flow::normalize_address(chain, address);
-            let to = normal(&request.to_address);
-            if to
-                .trim_start_matches("0x")
-                .bytes()
-                .all(|digit| digit == b'0')
-            {
-                return Err(SpectraBridgeError::refused(
-                    "The zero address belongs to no one: what is sent to it is destroyed.",
-                    [] as [&str; 0],
+            if !crate::send::flow::is_valid_send_address(chain, address.clone()) {
+                return Err(SpectraBridgeError::failure(
+                    "Invalid destination for selected network",
                 ));
             }
-            if request
-                .contract_address
-                .as_deref()
-                .is_some_and(|contract| normal(contract) == to)
-            {
-                return Err(SpectraBridgeError::refused(
-                    "The recipient is the token's own contract, which cannot send the token back.",
-                    [] as [&str; 0],
-                ));
-            }
+            let token = request.contract_address.as_deref();
+            crate::send::flow::refuse_lost_payment(chain, address, token)?;
         }
         let prepared = if chain.is_evm() {
             let endpoints = self

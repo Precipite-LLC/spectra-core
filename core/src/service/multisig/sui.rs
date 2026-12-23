@@ -253,7 +253,7 @@ impl WalletService {
         wallet: &WalletState,
         stored: &mut StoredSession,
         signer_wallet_id: Option<String>,
-        password: Option<String>,
+        password: Option<zeroize::Zeroizing<String>>,
     ) -> Result<(), SpectraBridgeError> {
         let SessionBody::Sui(session) = &stored.body else {
             return Err(SpectraBridgeError::failure("not a Sui session"));
@@ -270,7 +270,11 @@ impl WalletService {
         let (policy, bytes, transfer, signatures) = read(wallet, session)?;
         self.sui_gas_unchanged(wallet, &transfer).await?;
         let identity = self
-            .resolve_send_identity(wallet.chain_id, &signer_wallet_id, password.as_deref())
+            .resolve_send_identity(
+                wallet.chain_id,
+                &signer_wallet_id,
+                password.as_deref().map(String::as_str),
+            )
             .await?;
         let seed = crate::send::keys::Ed25519Seed::from_hex(&identity.private_key_hex)?;
         let member = policy

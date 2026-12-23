@@ -25,6 +25,8 @@ struct View {
     deep: u64,
     /// Whether each mined transaction succeeded, by hash.
     mined: HashMap<String, bool>,
+    /// Whether it refuses every submission.
+    refuses: bool,
 }
 
 type Shared = Arc<Mutex<View>>;
@@ -56,8 +58,14 @@ async fn node(view: Shared) -> MockServer {
                     "eth_getBalance" => json!("0x8ac7230489e80000"),
                     "eth_estimateGas" => json!("0x5208"),
                     "eth_getCode" => json!("0x"),
+                    // Every allowance stands at 1.
+                    "eth_call" => json!(format!("0x{:064x}", 1)),
                     "eth_feeHistory" => {
                         json!({"baseFeePerGas":["0x3b9aca00"],"reward":[["0x77359400"]]})
+                    }
+                    "eth_sendRawTransaction" if view.refuses => {
+                        return json!({"jsonrpc":"2.0","id":call["id"],"error":{
+                            "code":-32000,"message":"transaction underpriced"}});
                     }
                     "eth_sendRawTransaction" => {
                         let raw = call["params"][0].as_str().unwrap();
@@ -151,12 +159,43 @@ impl Account {
     /// Build, sign and broadcast a send at the nonce, offering `max_fee`
     /// gwei, and settle, as a broadcast a node accepts does.
     async fn send(&self, amount: &str, max_fee: u32) -> SendArtifact {
+        let fees = EvmCustomFeeConfiguration {
+            max_fee_per_gas_gwei: max_fee.to_string(),
+            max_priority_fee_per_gas_gwei: (max_fee / 2).to_string(),
+        };
+        self.send_to(format!("0x{}", "22".repeat(20)), amount, fees)
+            .await
+    }
+
+    /// Broadcast the cancel core drafts of `send`, as a front end does.
+    async fn cancel(&self, send: &SendArtifact) -> SendArtifact {
+        let draft = self
+            .service
+            .replacement_draft(send.id.clone(), true)
+            .await
+            .unwrap();
+        assert_eq!(
+            (draft.nonce, draft.destination.as_str(), &*draft.amount),
+            (NONCE as i64, SENDER, "0")
+        );
+        let fees = EvmCustomFeeConfiguration {
+            max_fee_per_gas_gwei: draft.max_fee_gwei,
+            max_priority_fee_per_gas_gwei: draft.priority_fee_gwei,
+        };
+        self.send_to(draft.destination, &draft.amount, fees).await
+    }
+
+    async fn send_to(
+        &self,
+        to_address: String,
+        amount: &str,
+        fees: EvmCustomFeeConfiguration,
+    ) -> SendArtifact {
         let request = SendExecutionRequest {
             token_standard: None,
             chain_id: Chain::Ethereum,
             wallet_id: "w".into(),
-            password: None,
-            to_address: format!("0x{}", "22".repeat(20)),
+            to_address,
             amount_str: amount.into(),
             contract_address: None,
             token_decimals: None,
@@ -166,10 +205,7 @@ impl Account {
             fee_amount: None,
             evm_overrides: Some(EvmSendOverridesInput {
                 nonce: Some(NONCE as i64),
-                custom_fees: Some(EvmCustomFeeConfiguration {
-                    max_fee_per_gas_gwei: max_fee.to_string(),
-                    max_priority_fee_per_gas_gwei: (max_fee / 2).to_string(),
-                }),
+                custom_fees: Some(fees),
                 ..Default::default()
             }),
             memo: None,
@@ -178,6 +214,11 @@ impl Account {
             fee_priority: None,
         };
         let built = self.service.build_send(request).await.unwrap();
+        self.submit(built).await
+    }
+
+    /// Sign and broadcast what was built.
+    async fn submit(&self, built: SendArtifact) -> SendArtifact {
         let signed = self
             .service
             .sign_send(built.id, built.review_digest, None, None)
@@ -224,6 +265,19 @@ impl Account {
 
     async fn status(&self, send: &SendArtifact) -> (TransactionStatus, Option<TransactionFailure>) {
         status(&self.service, &send.id).await
+    }
+
+    /// The pending transactions the history snapshot offers a cancel of,
+    /// each with whether it offers a speed-up too.
+    async fn offered(&self) -> Vec<(String, bool)> {
+        self.service
+            .transaction_snapshot()
+            .await
+            .unwrap()
+            .replaceable
+            .into_iter()
+            .map(|send| (send.transaction_id, send.can_speed_up))
+            .collect()
     }
 }
 
@@ -471,4 +525,102 @@ async fn a_send_signed_elsewhere_is_replaced_at_its_proven_nonce() {
         status(&account.service, "elsewhere").await,
         replaced_by(&replacement)
     );
+}
+
+/// A send every node refused, and none knows, is cancelled at its nonce
+/// from the bytes signed here, which no node is asked for: the cancel, once
+/// a node takes it, has replaced the send.
+#[tokio::test]
+async fn a_send_every_node_refused_is_cancelled_at_its_nonce() {
+    let account = Account::new().await;
+    account.view.lock().unwrap().refuses = true;
+    let refused = account.send("1", 10).await;
+    assert_eq!(refused.attempts[0].outcome, SubmissionOutcome::Uncertain);
+    account.view.lock().unwrap().refuses = false;
+    let cancel = account.cancel(&refused).await;
+    assert_eq!(account.status(&refused).await, replaced_by(&cancel));
+    assert_eq!(
+        account.status(&cancel).await,
+        (TransactionStatus::Pending, None)
+    );
+}
+
+/// A revocation no node took holds its nonce like any send, so it is offered
+/// a cancel, and no speed-up, which would pay the token's contract instead
+/// of calling it. The cancel is made from the bytes signed here and, mined,
+/// leaves the revocation failed.
+#[tokio::test]
+async fn a_stuck_revocation_is_cancelled_and_not_sped_up() {
+    let account = Account::new().await;
+    account.view.lock().unwrap().refuses = true;
+    let built = account
+        .service
+        .build_approval_revocation(
+            "w".into(),
+            format!("0x{}", "aa".repeat(20)),
+            format!("0x{}", "11".repeat(20)),
+        )
+        .await
+        .unwrap();
+    let revocation = account.submit(built).await;
+    let record = account
+        .service
+        .history_record(&revocation.id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        record.kind,
+        crate::store::wallet_domain::TransactionKind::RevokeApproval
+    );
+    assert_eq!(account.offered().await, [(revocation.id.clone(), false)]);
+    let refusal = account
+        .service
+        .replacement_draft(revocation.id.clone(), false)
+        .await
+        .unwrap_err();
+    assert_eq!(
+        refusal.to_string(),
+        format!(
+            "Transaction {} does more than pay its recipient, so it cannot be sped up; cancel it instead.",
+            hash(&revocation)
+        )
+    );
+    account.view.lock().unwrap().refuses = false;
+    let cancel = account.cancel(&revocation).await;
+    assert_eq!(account.status(&revocation).await, replaced_by(&cancel));
+    account.mine(&cancel, true);
+    account.poll().await;
+    assert_eq!(
+        account.status(&cancel).await,
+        (TransactionStatus::Confirmed, None)
+    );
+    assert_eq!(account.status(&revocation).await, replaced_by(&cancel));
+    assert!(account.offered().await.is_empty());
+}
+
+/// A speed-up is offered for what the stored send does, which its record
+/// need not say: with one record, a coin send is offered it, and not once
+/// the stored send calls with data (no build stores a coin send that does,
+/// so the row is altered here) or cannot be read. Where no send is stored,
+/// the record decides. A cancel is offered each time.
+#[tokio::test]
+async fn a_speed_up_is_offered_only_for_a_send_that_does_nothing_but_pay() {
+    let account = Account::new().await;
+    let id = account.send("1", 10).await.id;
+    let store = rusqlite::Connection::open(&account.database).unwrap();
+    let change = |sql: &str| assert_eq!(store.execute(sql, [&id]).unwrap(), 1, "{sql}");
+    assert_eq!(account.offered().await, [(id.clone(), true)]);
+    change(
+        "UPDATE send_artifacts SET payload=
+         json_set(payload,'$.prepared.Evm.data',json('[208,227,13,176]')) WHERE id=?1",
+    );
+    assert_eq!(account.offered().await, [(id.clone(), false)]);
+    change("UPDATE send_artifacts SET payload=json_remove(payload,'$.prepared') WHERE id=?1");
+    assert_eq!(account.offered().await, [(id.clone(), false)]);
+    store
+        .execute("DELETE FROM send_reservations WHERE artifact_id=?1", [&id])
+        .unwrap();
+    change("DELETE FROM send_artifacts WHERE id=?1");
+    assert_eq!(account.offered().await, [(id.clone(), true)]);
 }

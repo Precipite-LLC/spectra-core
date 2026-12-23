@@ -521,6 +521,44 @@ pub(crate) fn send_list(database: &WalletDatabase) -> Result<Vec<StoredSend>, Db
     })
 }
 
+/// A submitted send that executes a Safe transaction.
+#[derive(Debug, PartialEq)]
+pub(crate) struct SafeExecution {
+    /// The send's id.
+    pub id: String,
+    /// The hash of the Safe transaction it executes.
+    pub executed: String,
+    /// The hash of the transaction executing it.
+    pub hash: String,
+}
+
+/// The submitted sends that execute Safe transactions, newest first. Read
+/// from the row's own fields, so one this build cannot decode still counts:
+/// left out, its Safe transaction would be executed again.
+pub(crate) fn safe_executions(database: &WalletDatabase) -> Result<Vec<SafeExecution>, DbError> {
+    with_conn(database, |conn| {
+        conn.prepare(&format!(
+            "SELECT a.id, json_extract(a.payload, '$.view.operation.transaction'),
+                    json_extract(a.payload, '$.view.transaction_hash')
+             FROM send_artifacts a
+             WHERE json_extract(a.payload, '$.view.operation.kind') = 'execute_safe'
+               AND NOT {UNSUBMITTED}
+             ORDER BY a.rowid DESC"
+        ))
+        .map_err(DbError::from)?
+        .query_map([], |r| {
+            Ok(SafeExecution {
+                id: r.get(0)?,
+                executed: r.get(1)?,
+                hash: r.get(2)?,
+            })
+        })
+        .map_err(DbError::from)?
+        .collect::<Result<_, _>>()
+        .map_err(DbError::from)
+    })
+}
+
 /// The wallet's signed sends on `chain`, which decide what it can still
 /// spend. A row this build cannot read fails the read, unless nothing was
 /// submitted of it: it can never be sent from here, so it spends nothing.
@@ -687,7 +725,6 @@ mod query_tests {
             request: crate::send::SendExecutionRequest {
                 chain_id: crate::registry::Chain::Icp,
                 wallet_id: "wallet".into(),
-                password: None,
                 to_address: recipient,
                 amount_str: "1".into(),
                 contract_address: None,

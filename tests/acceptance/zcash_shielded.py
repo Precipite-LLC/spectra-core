@@ -64,8 +64,8 @@ class Shielded:
     def check_journal(self):
         assert not self.journal.exists() or not self.journal.read_text().strip(), self.journal.read_text()
 
-    def refuses(self, device, words, *args, code=3):
-        refused = device.fail(*args, code=code)
+    def refuses(self, device, words, *args, code=3, **options):
+        refused = device.fail(*args, code=code, **options)
         assert words in refused['error'], (words, refused)
 
     def wallet(self, device, name='Shielded', restore_height=START):
@@ -270,14 +270,15 @@ class Shielded:
         # funds, history and memos as the phrase restored, and nothing spent.
         exported = data.run('wallet', 'export', 'Shielded', '--key', 'viewing-key', '--yes')
         key = exported['viewingKey']
+        env = {'SPECTRA_KEY': key}
         assert key.startswith('uview1') and exported['format'] == 'zcashViewingKey', exported
         watching = self.spectra / 'watched'
         self.refuses(watching, 'different network', 'wallet', 'watch', '--chain', 'zcash-testnet',
-                     '--view-key', key, '--restore-height', str(START))
+                     '--view-key-env', 'SPECTRA_KEY', '--restore-height', str(START), env=env)
         self.refuses(watching, 'names its own addresses', 'wallet', 'watch', '--chain', 'zcash',
-                     '--view-key', key, '--address', info['wallet_transparent'])
-        watching.run('wallet', 'watch', '--chain', 'zcash', '--name', 'Watched', '--view-key', key,
-                     '--restore-height', str(START))
+                     '--view-key-env', 'SPECTRA_KEY', '--address', info['wallet_transparent'], env=env)
+        watching.run('wallet', 'watch', '--chain', 'zcash', '--name', 'Watched', '--view-key-env', 'SPECTRA_KEY',
+                     '--restore-height', str(START), env=env)
         self.serve(watching)
         watched = watching.run('wallet', 'show', 'Watched')['wallet']
         assert watched['address'] == info['wallet_transparent'], (watched, info)
@@ -376,7 +377,7 @@ class Shielded:
         self.check_comes_due(data, hop_address)
         status = self.sync(data)
         assert status['shieldable'] == '0.4001', status
-        assert ('send', '0.4', 'failed', info['outsider_tex']) in self.history(data), self.history(data)
+        assert ('send', '0.4', 'pending', info['outsider_tex']) in self.history(data), self.history(data)
         self.refuses(data, 'expired', 'send', 'broadcast-signed', built['id'], '--endpoint', self.chain.url,
                      '--yes', code=1)
         shield = data.run('wallet', 'shield', 'Shielded')['artifact']
@@ -389,6 +390,11 @@ class Shielded:
         assert recovered['shieldable'] == '0', recovered
         assert round(float(recovered['spendable']) - float(status['spendable']), 8) == 0.39995, \
             (recovered, status)
+        # The payment fails only once no node can still roll back the blocks
+        # it could be in, though the hop has been spent since.
+        self.chain.control('mine', 1_000)
+        data.run('txs', 'poll', 'zcash')
+        assert ('send', '0.4', 'failed', info['outsider_tex']) in self.history(data), self.history(data)
 
     def a_restore_height_past_the_servers_tip_scans_nothing(self):
         self.wallet(self.spectra, restore_height=START + 10_000)

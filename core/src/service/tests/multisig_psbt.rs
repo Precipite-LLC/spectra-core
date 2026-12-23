@@ -385,6 +385,20 @@ async fn a_psbt_spends_the_largest_free_coins_and_pays_change_to_the_next_change
         .await
         .unwrap();
 
+    // The account consolidates coins by paying an address of its own, its
+    // first or one discovery found; a signer is shown it as the payment.
+    for own in [account.at(0, 0), account.at(0, 2), account.at(1, 0)] {
+        let session = service
+            .create_multisig(vault.clone(), spend(&own, "0.0032", Some("2")))
+            .await
+            .unwrap();
+        let paid = &session.outputs[0];
+        assert_eq!(
+            (paid.address.as_str(), paid.value.as_str(), paid.is_change),
+            (own.as_str(), "320000", false)
+        );
+        service.discard_multisig(session.id).await.unwrap();
+    }
     let first = service
         .create_multisig(
             vault.clone(),
@@ -723,7 +737,7 @@ async fn dogecoin_cosigners_in_fresh_data_directories_find_the_coins_and_finish_
     assert_eq!(tx.compute_txid().to_string(), joined.transaction_id);
 
     let refused = coordinator
-        .submit_multisig(created.id.clone(), None, None)
+        .submit_multisig(created.id.clone())
         .await
         .unwrap_err()
         .to_string();

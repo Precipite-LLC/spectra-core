@@ -1,12 +1,19 @@
 //! NEAR: native, NEP-141 and staking sends share protocol admission-fee
 //! accounting, and their staged transactions are built, revalidated, signed
 //! and expired here.
-use super::protocols::StagedAmount;
+use super::protocols::{StagedAmount, require_reviewed_fee};
 use super::*;
 use crate::api::endpoint::EndpointApi;
 use crate::send::payload::SignedPayload;
 use crate::send::stages::{PreparedPayload, StoredSend};
 use base64::{Engine, engine::general_purpose::STANDARD};
+
+/// The most a send deposits to register its recipient with a token, in
+/// yoctoNEAR: 0.1 NEAR, the network's price for 10,000 bytes of storage.
+/// NEP-145 has the contract state its own minimum without a limit, and a
+/// contract may state another at each read; one whose entry holds a balance
+/// alone asks for about 125 bytes, 0.00125 NEAR.
+const MAX_REGISTRATION_DEPOSIT: u128 = 100_000_000_000_000_000_000_000;
 
 pub(super) struct NearSendQuote {
     pub budget: u128,
@@ -18,6 +25,12 @@ pub(super) struct NearSendQuote {
 }
 
 impl NearSendQuote {
+    /// What the send costs beside its amount: the fee budget and the
+    /// recipient's registration.
+    fn cost(&self) -> Result<u128, SpectraBridgeError> {
+        self.required(0, false)
+    }
+
     /// The NEAR a send of `amount` (NEAR when `native`) takes from the
     /// account: the fee budget, the recipient's registration and the amount.
     pub(super) fn required(&self, amount: u128, native: bool) -> Result<u128, SpectraBridgeError> {
@@ -66,6 +79,19 @@ impl WalletService {
                 let registration = client
                     .fetch_storage_registration(contract, destination)
                     .await?;
+                if let Some(deposit) = registration.filter(|asked| *asked > MAX_REGISTRATION_DEPOSIT)
+                {
+                    let near = |amount| {
+                        crate::amount::decimal::from_units(
+                            amount,
+                            u32::from(chain.native_decimals()),
+                        )
+                    };
+                    return Err(SpectraBridgeError::refused(
+                        "The token asks a deposit of %@ NEAR to register the recipient, above the %@ NEAR Spectra pays at most.",
+                        [near(deposit), near(MAX_REGISTRATION_DEPOSIT)],
+                    ));
+                }
                 let calls = crate::send::near::nep141_transfer_calls(
                     destination,
                     amount,
@@ -120,11 +146,15 @@ impl WalletService {
         let decimal =
             |amount| crate::amount::decimal::from_units(amount, u32::from(chain.native_decimals()));
         Ok(crate::send::preview_types::SendPreview {
-            estimated_network_fee: decimal(quote.budget),
+            estimated_network_fee: decimal(quote.cost()?),
             spendable_balance: decimal(quote.spendable),
-            max_sendable: decimal(quote.spendable.saturating_sub(quote.required(0, false)?)),
+            max_sendable: decimal(quote.spendable.saturating_sub(quote.cost()?)),
             fee_basis: Some(crate::error::LocalizableMessage::sentence(
-                "Protocol prepayment budget; storage stake retained",
+                if quote.registration.is_some() {
+                    "Protocol prepayment budget and the deposit that registers the recipient with the token; storage stake retained"
+                } else {
+                    "Protocol prepayment budget; storage stake retained"
+                },
             )),
             ..Default::default()
         })
@@ -281,16 +311,9 @@ impl WalletService {
                         request.contract_address.as_deref(),
                     )
                     .await?;
-                if let Some(reviewed) = &request.fee_amount
-                    && crate::amount::input::parse_raw_amount(
-                        reviewed,
-                        u32::from(chain.native_decimals()),
-                    )? < quote.budget
-                {
-                    return Err(SpectraBridgeError::invalid(
-                        "NEAR fee exceeds reviewed budget; review again",
-                    ));
-                }
+                // Quoted as one figure; the review states the deposit apart
+                // from the fee, in its transfer terms.
+                require_reviewed_fee(chain, request, quote.cost()?)?;
                 let required = quote.required(amount, request.contract_address.is_none())?;
                 if quote.spendable < required {
                     return Err(SpectraBridgeError::invalid(

@@ -596,7 +596,7 @@ impl WalletService {
         &self,
         wallet: &WalletState,
         stored: &mut StoredSession,
-        password: Option<String>,
+        password: Option<zeroize::Zeroizing<String>>,
     ) -> Result<(), SpectraBridgeError> {
         let policy = policy(wallet)?;
         if !matches!(wallet.signing, WalletSigning::SeedPhrase { .. }) {
@@ -615,7 +615,7 @@ impl WalletService {
         let mnemonic = crate::secrets::wallet::load_mnemonic(
             &*self.secrets()?,
             &wallet.id,
-            password.as_deref(),
+            password.as_deref().map(String::as_str),
         )?;
         let (cosigner, account) = policy.cosigner_of_phrase(
             stored.chain,

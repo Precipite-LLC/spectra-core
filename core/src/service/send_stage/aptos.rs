@@ -277,8 +277,6 @@ impl WalletService {
         chain: Chain,
         stored: &StoredSend,
     ) -> Result<crate::service::pending_status::UnlandedSend, SpectraBridgeError> {
-        use crate::api::error::ApiError;
-        use crate::api::transaction_status::TransactionStatus;
         use crate::service::pending_status::UnlandedSend;
         let PreparedPayload::Aptos(prepared) = &stored.prepared else {
             return Ok(UnlandedSend::Open);
@@ -290,41 +288,52 @@ impl WalletService {
         else {
             return Ok(UnlandedSend::Open);
         };
-        if crate::store::now_unix()
-            < prepared.expiration.saturating_add(UNLANDED_MARGIN_SECS) as f64
-        {
-            return Ok(UnlandedSend::Open);
-        }
         // The signing message is the RawTransaction's prefix hash, then its
         // sender: the account whose sequence number the transaction takes.
         let Some(sender) = prepared.message.get(32..64) else {
             return Ok(UnlandedSend::Open);
         };
         let sender = format!("0x{}", hex::encode(sender));
+        self.aptos_expired(chain, &sender, hash, prepared.sequence, prepared.expiration)
+            .await
+    }
+
+    /// [`Self::aptos_unlanded`], of a transaction with no stored send, as a
+    /// multisig session's is.
+    pub(in crate::service) async fn aptos_expired(
+        &self,
+        chain: Chain,
+        sender: &str,
+        hash: &str,
+        sequence: u64,
+        expiration: u64,
+    ) -> Result<crate::service::pending_status::UnlandedSend, SpectraBridgeError> {
+        use crate::api::error::ApiError;
+        use crate::api::transaction_status::TransactionStatus;
+        use crate::service::pending_status::UnlandedSend;
+        if crate::store::now_unix() < expiration.saturating_add(UNLANDED_MARGIN_SECS) as f64 {
+            return Ok(UnlandedSend::Open);
+        }
         let endpoints = self
             .endpoints_for(chain, &[EndpointCapability::Verification])
             .await?;
-        Ok(UnlandedSend::prove(&endpoints, |endpoint| {
-            let sender = &sender;
-            async move {
-                let node = AptosClient::new(Arc::new(vec![endpoint]));
-                let (sequence, ledger_micros) =
-                    node.fetch_account_sequence_at_ledger(sender).await?;
-                if ledger_micros / 1_000_000 < prepared.expiration {
-                    return Err(ApiError::rejected(
-                        "Aptos node's ledger has not reached the transaction's expiration",
-                    ));
-                }
-                match node.find_transaction(hash).await? {
-                    None if sequence == prepared.sequence => Ok(UnlandedSend::Expired),
-                    None => Err(ApiError::rejected(
-                        "Aptos account's sequence number is not the transaction's",
-                    )),
-                    Some(TransactionStatus::Pending) => Err(ApiError::rejected(
-                        "Aptos node holds the transaction uncommitted",
-                    )),
-                    Some(status) => Ok(UnlandedSend::Landed(status)),
-                }
+        Ok(UnlandedSend::prove(&endpoints, |endpoint| async move {
+            let node = AptosClient::new(Arc::new(vec![endpoint]));
+            let (held, ledger_micros) = node.fetch_account_sequence_at_ledger(sender).await?;
+            if ledger_micros / 1_000_000 < expiration {
+                return Err(ApiError::rejected(
+                    "Aptos node's ledger has not reached the transaction's expiration",
+                ));
+            }
+            match node.find_transaction(hash).await? {
+                None if held == sequence => Ok(UnlandedSend::Expired),
+                None => Err(ApiError::rejected(
+                    "Aptos account's sequence number is not the transaction's",
+                )),
+                Some(TransactionStatus::Pending) => Err(ApiError::rejected(
+                    "Aptos node holds the transaction uncommitted",
+                )),
+                Some(status) => Ok(UnlandedSend::Landed(status)),
             }
         })
         .await?)

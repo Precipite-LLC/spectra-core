@@ -133,6 +133,7 @@ fn a_history_row_without_a_text_id_or_with_an_unknown_status_is_refused() {
 /// of its own (`fullfsync`). A broadcast follows the commit that records it.
 #[test]
 fn a_commit_is_on_the_disk_when_it_returns() {
+    crate::wallet_db::connection::DURABLE.set(true);
     let scratch = path();
     let database = WalletDatabase::new(&scratch.string());
     database

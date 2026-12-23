@@ -297,11 +297,14 @@ class WalletOperations:
         spl, t22 = 'TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA', 'TokenzQdBNbLqP5VEhdkAS6EPFLC1PHnBqCXEpPxuEb'
         owner = self.spectra.run('wallet', 'import', '--chain', 'solana', '--name', 'SOL', '--no-password',
                                  env={'SPECTRA_SEED': ABANDON})['wallet']['address']
-        def account(n, program, lamports):
+        def account(n, program, lamports, space, **extensions):
             return {'program': program, 'pubkey': b58encode(bytes([n] * 32)), 'account': {'lamports': lamports, 'data': {
+                'space': space,
                 'parsed': {'info': {'mint': b58encode(bytes([n + 1] * 32)), 'owner': owner, 'state': 'initialized',
-                                    'tokenAmount': {'amount': '0', 'decimals': 6}}}}}}
-        self.state.update(owner=owner, token_accounts=[account(0x11, spl, 2039280), account(0x22, t22, 2074080)])
+                                    'tokenAmount': {'amount': '0', 'decimals': 6}, **extensions}}}}}
+        self.state.update(owner=owner, token_accounts=[
+            account(0x11, spl, 2039280, 165),
+            account(0x22, t22, 2074080, 170, extensions=[{'extension': 'immutableOwner'}])])
         self.endpoint('solana', 'solana-json-rpc', '/solana')
         built = self.spectra.run('wallet', 'close-token-accounts', 'SOL')['artifact']
         signed = self.sign_and_broadcast(built, '/solana')

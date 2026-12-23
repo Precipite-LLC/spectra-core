@@ -74,7 +74,6 @@ async fn an_icp_transfer_is_built_only_at_the_ledger_fee_to_a_checksummed_accoun
         token_standard: None,
         chain_id: Chain::Icp,
         wallet_id: "w".into(),
-        password: None,
         to_address: to.into(),
         amount_str: "0.001".into(),
         contract_address: None,

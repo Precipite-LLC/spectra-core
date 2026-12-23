@@ -215,7 +215,7 @@ async fn a_transfer_whose_gas_coin_changed_is_neither_signed_nor_executed() {
     assert!(joined.complete);
     live.lock().unwrap().version = 8;
     let refusal = service
-        .submit_multisig(created.id.clone(), None, None)
+        .submit_multisig(created.id.clone())
         .await
         .unwrap_err()
         .to_string();

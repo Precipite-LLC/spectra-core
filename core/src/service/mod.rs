@@ -137,6 +137,7 @@ mod transaction_recheck;
 pub use transaction_actions::TransactionActions;
 mod transactions;
 mod transport;
+mod unreadable_store;
 mod wallet_actions;
 pub use wallet_actions::WalletActions;
 mod wallet_approvals;
@@ -189,6 +190,7 @@ use send_destination::{resolve_destination, verify_reviewed_destination};
 pub use state::{PortfolioHolding, PortfolioSnapshot, WalletDerivedState};
 /// The confirmation-poll outcome, which lives with the trackers it updates.
 pub use transactions::StatusPollOutcome;
+pub use unreadable_store::{UnreadableStore, UnreadableWallet};
 pub(crate) use wallet_actions::WalletAction;
 pub use wallet_import::SeedPhraseReveal;
 

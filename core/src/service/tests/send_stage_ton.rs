@@ -306,7 +306,6 @@ async fn ton_prepared_expiry_matches_the_signed_deployment_and_active_wallet_mes
             .build_send(crate::send::SendExecutionRequest {
                 chain_id: chain,
                 wallet_id: "w".into(),
-                password: None,
                 to_address: format!("0:{}", "33".repeat(32)),
                 amount_str: "0.05".into(),
                 contract_address: None,
@@ -450,7 +449,6 @@ async fn expired_uncertain_submission_queries_execution_before_refusing_rebroadc
         let request = crate::send::SendExecutionRequest {
             chain_id: chain,
             wallet_id: "w".into(),
-            password: None,
             to_address: recipient.clone(),
             amount_str: "0.05".into(),
             contract_address: None,

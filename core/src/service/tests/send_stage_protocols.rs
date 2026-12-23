@@ -540,14 +540,15 @@ async fn a_ton_payment_into_the_masterchain_is_quoted_at_its_prices() {
     ] {
         let quote = wallet
             .service
-            .quote_owned_send(
-                wallet.id.clone(),
-                holding.clone(),
-                "1".into(),
-                to.clone(),
-                None,
+            .quote_owned_send(crate::service::send_review::SendReviewInput {
+                wallet_id: wallet.id.clone(),
+                holding_key: holding.clone(),
+                amount: "1".into(),
+                destination: to.clone(),
+                overrides: None,
                 memo,
-            )
+                options: None,
+            })
             .await
             .unwrap();
         let preview = quote.preview.unwrap();
@@ -618,7 +619,7 @@ async fn an_evm_send_to_the_zero_address_or_the_tokens_contract_is_refused() {
         },
     ] {
         let error = refusal(wallet.build(request).await);
-        assert!(error.contains("zero address"), "{error}");
+        assert!(error.contains("belongs to no one"), "{error}");
     }
     let error = refusal(
         wallet
@@ -628,7 +629,7 @@ async fn an_evm_send_to_the_zero_address_or_the_tokens_contract_is_refused() {
             })
             .await,
     );
-    assert!(error.contains("token's own contract"), "{error}");
+    assert!(error.contains("token's own address"), "{error}");
     assert_eq!(server.received_requests().await.unwrap().len(), before);
     assert!(wallet.built_nothing().await);
 }
@@ -642,6 +643,9 @@ struct Token2022 {
     rent_per_byte: u64,
     /// Whether the node answers no rent for a token account's size.
     token_rent_unread: bool,
+    /// An extension the mint has beside its transfer fee, as the node
+    /// parses it.
+    extension: Option<Value>,
     sol: u64,
 }
 
@@ -652,6 +656,7 @@ impl Default for Token2022 {
             recipient_account: false,
             rent_per_byte: 6_960,
             token_rent_unread: false,
+            extension: None,
             sol: 1_000_000_000,
         }
     }
@@ -694,10 +699,12 @@ async fn token_2022_payment(
                 let rate = json!({"epoch": 0, "transferFeeBasisPoints": live.basis_points,
                     "maximumFee": 1_000_000_000_000u64});
                 let value = if address == text("mint") && !raw {
+                    let mut extensions = vec![json!({
+                        "extension": "transferFeeConfig", "state": {"withheldAmount": 0,
+                        "olderTransferFee": rate, "newerTransferFee": rate}})];
+                    extensions.extend(live.extension.clone());
                     json!({"owner": program, "data": {"parsed": {"type": "mint", "info": {
-                        "isInitialized": true, "decimals": 6, "extensions": [{
-                            "extension": "transferFeeConfig", "state": {"withheldAmount": 0,
-                            "olderTransferFee": rate, "newerTransferFee": rate}}]}}}})
+                        "isInitialized": true, "decimals": 6, "extensions": extensions}}}})
                 } else if address == text("source") && raw {
                     json!({"owner": program, "data": [fixture["source_data"], "base64"]})
                 } else if address == text("source") {
@@ -950,6 +957,59 @@ async fn a_token_payment_dearer_than_its_quote_is_refused() {
         .await
         .unwrap();
     assert_eq!(built.review.network_fee.unwrap().amount, "0.000005");
+}
+
+/// A token whose mint a send refuses keeps its balance, and its quote, with
+/// or without an amount or a recipient, says why before it states an amount
+/// that can be sent.
+#[tokio::test]
+async fn a_token_its_mint_keeps_from_sending_is_held_and_its_quote_says_why() {
+    let live = Arc::new(Mutex::new(Token2022::default()));
+    let (wallet, _server, request) = token_2022_payment(live.clone()).await;
+    let mint = request.contract_address.clone().unwrap();
+    let holding = wallet.hold_token("SPL", &mint, 6, "5").await;
+    let quote = |amount: &str, to: &str| {
+        wallet.service.preview_owned_send(
+            wallet.id.clone(),
+            holding.clone(),
+            amount.into(),
+            to.into(),
+            None,
+            None,
+            None,
+        )
+    };
+    let paused = |paused: bool| json!({"extension": "pausableConfig", "state": {"authority": null, "paused": paused}});
+    for (extension, words) in [
+        (paused(true), "The token's issuer has paused its transfers"),
+        (
+            json!({"extension": "scaledUiAmountConfig", "state": {"multiplier": "2"}}),
+            "displayed amount is scaled",
+        ),
+        (
+            json!({"extension": "interestBearingConfig", "state": {"currentRate": 500}}),
+            "displayed amount is scaled",
+        ),
+        (
+            json!({"extension": "somethingNew", "state": {}}),
+            "somethingNew",
+        ),
+    ] {
+        live.lock().unwrap().extension = Some(extension);
+        for (amount, to) in [("", ""), ("1", request.to_address.as_str())] {
+            let refused = quote(amount, to).await.unwrap_err().to_string();
+            assert!(refused.contains(words), "{words}: {refused}");
+        }
+        let held = wallet
+            .service
+            .discover_token_balances(Chain::Solana, wallet.address.clone())
+            .await
+            .unwrap();
+        assert_eq!(held[0].balance_display, "5", "{words}");
+    }
+    live.lock().unwrap().extension = Some(paused(false));
+    let quoted = quote("", "").await.unwrap().unwrap();
+    assert_eq!(quoted.preview.max_sendable, "5");
 }
 
 /// A TRC-20 amount is a 256-bit word on the wire, not one `u64`: 100 of a
@@ -1479,7 +1539,6 @@ fn a_monero_payment_dearer_than_its_quote_is_refused() {
     let quoted = |fee: u128| crate::send::SendExecutionRequest {
         chain_id: Chain::Monero,
         wallet_id: "w".into(),
-        password: None,
         to_address: paid.clone(),
         amount_str: "1".into(),
         contract_address: None,

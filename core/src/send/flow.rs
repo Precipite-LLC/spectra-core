@@ -4,6 +4,7 @@
 // Every function here is a pure transform with no platform dependencies.
 
 use crate::registry::Chain;
+use crate::send::error::SendError;
 use crate::validation::address::validate_address;
 use serde::{Deserialize, Serialize};
 
@@ -15,72 +16,87 @@ pub struct EvmReceiptClassification {
     pub cost: Option<crate::store::EvmReceiptCost>,
 }
 
-/// Whether `address` is one a send on `chain` can go to.
+/// Whether `address` is one of `chain`'s addresses, whoever holds it; whether
+/// a payment to it is lost is [`refuse_lost_payment`]'s question. A silent payment
+/// address (BIP-352) is one a Bitcoin send pays, though it names no output
+/// of its own.
 #[uniffi::export]
 pub fn is_valid_send_address(chain: Chain, address: String) -> bool {
-    // Normalized first, as `AddAddressBookEntry` does: on Sui a 64-hex address
-    // typed without its `0x` prefix is invalid raw and valid once
-    // `AddressNormalization::LowercaseHexPrefixed` has added the prefix.
-    // Answering about the normalized form makes the two orders agree by
-    // construction, and it is the form that gets stored and sent either way.
-    // A silent payment address (BIP-352) is one a Bitcoin send pays, though
-    // it names no output of its own.
-    validate_address(chain, &normalize_address(chain, &address)).is_valid
+    validate_address(chain, &address).is_valid
         || super::silent_payment::parse(chain, &address).is_some()
 }
 
-/// The spelling core stores and sends an address in; it normalizes wherever
-/// it resolves or binds a destination.
+/// The spelling core stores, compares and sends an address in, which is the
+/// validator's ([`validate_address`]). What is no address of `chain`, a
+/// mistyped one or an ENS name, stays as typed, for validation to refuse:
+/// respelling it first is how a broken checksum would pass.
 pub(crate) fn normalize_address(chain: Chain, address: &str) -> String {
-    use crate::registry::AddressNormalization;
-    let t = address.trim();
-    // An EVM address folds to lowercase only once its EIP-55 checksum has
-    // been read: lowercasing first discarded the checksum, so every caller
-    // that normalizes before validating — a typed destination, an ENS answer,
-    // an address book entry — accepted a mistyped mixed-case address, and a
-    // send to it reaches an address nobody holds a key for. One that fails
-    // stays as typed, which validation then refuses. XDC's `xdc` spelling
-    // folds to `0x` here too, a VeChainThor address carries the same
-    // checksum, and a Hedera account's HIP-15 checksum is
-    // dropped the same way, once read. A Starknet address's checksum case,
-    // like EIP-55's, is read before it folds to its padded lowercase.
-    if chain.is_evm() || chain.is_vechain() || chain.is_starknet() || chain.is_hedera() {
-        let validated = validate_address(chain, t);
-        return match validated.normalized_value {
-            Some(normalized) if validated.is_valid => normalized,
-            _ => t.to_string(),
-        };
+    let typed = address.trim();
+    match validate_address(chain, typed).normalized_value {
+        Some(normalized) => normalized,
+        // Bech32m too, whose lowercase is its spelling.
+        None if super::silent_payment::parse(chain, typed).is_some() => typed.to_ascii_lowercase(),
+        None => typed.to_string(),
     }
-    match chain.address_normalization() {
-        // Bech32 and CashAddr are case-insensitive but written in one case;
-        // an all-uppercase form (a QR code's) is the same address, and its
-        // lowercase is the canonical spelling. Base58 is case-sensitive, and
-        // lowercasing one never yields a valid address, so the check below
-        // leaves those untouched.
-        AddressNormalization::None => {
-            let lower = t.to_ascii_lowercase();
-            let all_upper = !t.bytes().any(|b| b.is_ascii_lowercase());
-            if all_upper && lower != t && validate_address(chain, &lower).is_valid {
-                lower
-            } else {
-                t.to_string()
-            }
-        }
-        AddressNormalization::Lowercase => t.to_lowercase(),
-        AddressNormalization::Uppercase => t.to_ascii_uppercase(),
-        AddressNormalization::LowercaseHexPrefixed => {
-            let l = t.to_lowercase();
-            if l.starts_with("0x") {
-                l
-            } else {
-                format!("0x{l}")
-            }
-        }
-        AddressNormalization::HexFelt => crate::derivation::starknet::parse_felt(t).map_or_else(
-            || t.to_lowercase(),
-            |felt| crate::derivation::starknet::felt_hex(&felt),
-        ),
+}
+
+/// Refused where no one can spend what `address` receives
+/// ([`Chain::unspendable_addresses`]). Says nothing of a text that is no
+/// address, which [`is_valid_send_address`] refuses.
+pub(crate) fn refuse_unspendable(chain: Chain, address: &str) -> Result<(), SendError> {
+    let burned = chain.unspendable_addresses();
+    if burned.iter().any(|a| names_one_account(chain, a, address)) {
+        return Err(SendError::refused(
+            "The recipient's address belongs to no one: what is sent to it is destroyed.",
+            [] as [&str; 0],
+        ));
     }
+    Ok(())
+}
+
+/// Refused where nothing of a payment to `address` comes back:
+/// [`refuse_unspendable`], and the very asset being sent, which is `token`'s
+/// contract, mint, jetton master, coin package or metadata object. None of
+/// them pays the token out again. `token` is `None` for the network's coin,
+/// which only Starknet keeps in a contract.
+///
+/// An issuer is no such address: a token paid back to its XRP Ledger or
+/// Stellar issuer is redeemed, and an Aptos coin type begins with the
+/// account that published it, which a key can hold.
+pub(crate) fn refuse_lost_payment(
+    chain: Chain,
+    address: &str,
+    token: Option<&str>,
+) -> Result<(), SendError> {
+    refuse_unspendable(chain, address)?;
+    let own = match token {
+        Some(token) => match token.split_once("::") {
+            Some((package, _)) if chain.mainnet_counterpart() == Chain::Sui => Some(package),
+            Some(_) => None,
+            None => Some(token),
+        },
+        None => chain.starknet_network().ok().map(|n| n.fee_token),
+    };
+    if own.is_some_and(|own| names_one_account(chain, own, address)) {
+        return Err(SendError::refused(
+            "The recipient is the token's own address, which cannot send the token back.",
+            [] as [&str; 0],
+        ));
+    }
+    Ok(())
+}
+
+/// Whether two spellings name one account: TON writes one address in
+/// several forms, and Sui and Aptos write a package's with or without its
+/// leading zeros.
+pub(crate) fn names_one_account(chain: Chain, a: &str, b: &str) -> bool {
+    let account = |text: &str| {
+        crate::catalog::tokens::normalize_token_identifier(
+            Some(normalize_address(chain, text)),
+            chain,
+        )
+    };
+    account(a).is_some_and(|a| account(b).as_ref() == Some(&a))
 }
 
 /// Heuristic: does the trimmed input look like an ENS name (`foo.eth`, no
@@ -261,28 +277,17 @@ pub fn evaluate_high_risk_send_reasons(request: HighRiskSendRequest) -> Vec<High
     let chain = request.chain_id;
     let mut warnings: Vec<HighRiskSendWarning> = Vec::new();
 
-    // 1. Address format validation.
-    //
-    // Asked of the normalized address, because that is the form the store
-    // keeps and the send transmits, and `is_valid_send_address` — the other
-    // caller of this same question — already asks it that way. This asked the
-    // raw string: on Sui a 64-hex address typed without its `0x` is valid once
-    // `AddressNormalization::LowercaseHexPrefixed` has added the prefix, so
-    // the composer accepted it, the store accepted it, and this stood beside
-    // them calling it `invalid_format`. One question, one form, one answer.
+    // 1. Address format validation: the question the composer and the store
+    // ask, so the three give one answer.
     if !is_valid_send_address(chain, request.destination_address.clone()) {
         warnings.push(HighRiskSendWarning::InvalidFormat { chain });
     }
 
-    // The chain's own normalization is the comparison form, and nothing more
-    // is applied on top of it. A blanket `to_lowercase()` stood here: correct
-    // for the chains whose rule is already `Lowercase`, and wrong for every
-    // chain whose rule is `None` — "case and shape are significant", as
-    // `AddressNormalization` puts it. On Bitcoin and Solana two base58 strings
-    // differing only in case are two different addresses, so folding them
-    // together let a lookalike of an address in the book pass as one already
-    // seen, and the `new_address` warning — the one that catches a swapped
-    // destination — did not fire.
+    // The chain's own spelling is the comparison form, and nothing more is
+    // applied on top of it: on Bitcoin and Solana two base58 strings
+    // differing only in case are two addresses, and folding them together
+    // would let a lookalike of an address in the book pass as one already
+    // seen, without the warning that catches a swapped destination.
     let norm_dest = normalize_address(chain, &request.destination_address);
 
     // 2. New address detection.
@@ -531,11 +536,10 @@ mod validating_and_normalising_cannot_disagree {
 
     /// Case folding is the chain's decision, not this comparison's.
     ///
-    /// A blanket `to_lowercase()` sat on top of `normalize_address` here. On
-    /// EVM that is a no-op — the rule is already `Lowercase` — but on a chain
-    /// whose rule is `None` it makes two different base58 addresses compare
-    /// equal, so an address that merely *looks* like one in the book passed as
-    /// already-seen and the `new_address` warning did not fire.
+    /// Lowercasing on top of `normalize_address` would change nothing on EVM,
+    /// but on a base58 network it makes two different addresses compare
+    /// equal: an address that merely *looks* like one in the book would pass
+    /// as already seen, without the `new_address` warning.
     #[test]
     fn a_case_sensitive_chain_does_not_fold_a_lookalike_into_a_known_address() {
         use super::{HighRiskChainAddress, HighRiskSendRequest};

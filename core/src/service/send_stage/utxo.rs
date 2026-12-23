@@ -289,6 +289,18 @@ impl FeePolicy {
         })
     }
 
+    /// The rate a quote states, whole sat/vB rounded up, and the fee's basis,
+    /// at the exact rate; none where the fee follows no rate.
+    fn stated(&self) -> (u64, Option<crate::error::LocalizableMessage>) {
+        match self {
+            Self::Rate(rate) => (
+                crate::amount::decimal::to_f64(rate).ceil() as u64,
+                Some(crate::error::LocalizableMessage::new("%@ sat/vB", [rate])),
+            ),
+            _ => (0, None),
+        }
+    }
+
     /// Whether nodes relay a spend of `inputs` paying `outputs`: on Kaspa,
     /// one whose KIP-9 storage mass is within the standard limit.
     fn admits(&self, inputs: &[u64], outputs: &[u64]) -> bool {
@@ -1055,13 +1067,7 @@ impl WalletService {
             }
             None => (0, 0, false, 0),
         };
-        let (rate, fee_basis) = match &policy {
-            FeePolicy::Rate(rate) => (
-                crate::amount::decimal::to_f64(rate).ceil() as u64,
-                Some(crate::error::LocalizableMessage::new("%@ sat/vB", [rate])),
-            ),
-            _ => (0, None),
-        };
+        let (rate, fee_basis) = policy.stated();
         Ok(crate::send::preview_types::SendPreview {
             estimated_network_fee: units(fee),
             spendable_balance: units(total),
@@ -1073,6 +1079,63 @@ impl WalletService {
                 selected_input_count: i64::try_from(count).unwrap_or(i64::MAX),
                 uses_change_output: change,
             },
+        })
+    }
+
+    /// `quoted`, the quote of a send without options, as the transaction
+    /// that `request`'s fee rate, coins and further recipients make: planned
+    /// as the build plans it, so its fee, inputs, change and size are that
+    /// transaction's, and what the build refuses is refused here. Its
+    /// balances stay the wallet's, for a send without options.
+    pub(in crate::service) async fn preview_planned_send(
+        &self,
+        chain: Chain,
+        request: &crate::send::SendExecutionRequest,
+        sender: &str,
+        quoted: crate::send::preview_types::SendPreview,
+    ) -> Result<crate::send::preview_types::SendPreview, SpectraBridgeError> {
+        let decimals = u32::from(chain.native_decimals());
+        let amount = u64::try_from(crate::amount::input::parse_raw_amount(
+            &request.amount_str,
+            decimals,
+        )?)
+        .map_err(|_| SpectraBridgeError::invalid("Amount exceeds protocol range"))?;
+        let PreparedPayload::AccountTransfer(planned) = self
+            .prepare_account_transfer(chain, request, sender, amount)
+            .await?
+        else {
+            return Err(SpectraBridgeError::invalid("Expected an account transfer"));
+        };
+        let policy = self
+            .account_fee_policy(chain, request.fee_rate_svb.as_deref())
+            .await?;
+        let size = policy.size(&Shape {
+            inputs: planned
+                .inputs
+                .iter()
+                .map(|input| input.utxo.script_pubkey.as_slice())
+                .collect(),
+            outputs: planned
+                .outputs
+                .iter()
+                .map(|(script, _)| script.len())
+                .collect(),
+        })?;
+        let paid = 1 + request.additional_payments.len() + usize::from(request.memo.is_some());
+        let (rate, fee_basis) = policy.stated();
+        Ok(crate::send::preview_types::SendPreview {
+            estimated_network_fee: crate::amount::decimal::from_units(
+                u128::from(planned.fee),
+                decimals,
+            ),
+            fee_basis,
+            estimated_transaction_bytes: Some(i64::try_from(size).unwrap_or(i64::MAX)),
+            terms: crate::send::preview_types::SendFeeTerms::Utxo {
+                fee_rate_sat_vb: rate,
+                selected_input_count: i64::try_from(planned.inputs.len()).unwrap_or(i64::MAX),
+                uses_change_output: planned.outputs.len() > paid,
+            },
+            ..quoted
         })
     }
 }

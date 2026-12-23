@@ -17,6 +17,7 @@ impl WalletService {
         targets: Vec<String>,
         password: Option<String>,
     ) -> Result<Vec<StakingPosition>, SpectraBridgeError> {
+        let password = password.map(zeroize::Zeroizing::new);
         let this = self.clone();
         crate::service::worker::run(async move {
             let owner = this.staking_owner(&wallet_id, chain_id).await?;
@@ -29,7 +30,6 @@ impl WalletService {
             }
             // A neuron is read with the wallet's own key.
             let identity = if staking_model(chain_id)? == StakingModel::Neuron {
-                let password = password.map(zeroize::Zeroizing::new);
                 Some(
                     this.resolve_send_identity(
                         chain_id,
@@ -54,6 +54,7 @@ impl WalletService {
         mut request: StakingRequest,
         password: Option<String>,
     ) -> Result<SendArtifact, SpectraBridgeError> {
+        let password = password.map(zeroize::Zeroizing::new);
         let this = self.clone();
         crate::service::worker::run(async move {
             let chain = request.chain_id;
@@ -93,7 +94,6 @@ impl WalletService {
                     ));
                 }
             }
-            let password = password.map(zeroize::Zeroizing::new);
             let identity = this
                 .resolve_send_identity(
                     chain,
@@ -207,7 +207,6 @@ impl WalletService {
                 chain_id: chain,
                 to_address: recipient.clone(),
                 amount_str: amount.clone(),
-                password: None,
                 contract_address: None,
                 token_standard: None,
                 token_decimals: None,
@@ -295,6 +294,7 @@ impl WalletService {
         id: String,
         password: Option<String>,
     ) -> Result<SendArtifact, SpectraBridgeError> {
+        let password = password.map(zeroize::Zeroizing::new);
         let this = self.clone();
         crate::service::worker::run(
             async move { this.repair_icp_staking_owned(id, password).await },
@@ -309,6 +309,7 @@ impl WalletService {
         id: String,
         password: Option<String>,
     ) -> Result<SendArtifact, SpectraBridgeError> {
+        let password = password.map(zeroize::Zeroizing::new);
         let this = self.clone();
         crate::service::worker::run(async move {
             let stored = this.load_send_artifact(id.clone()).await?;
@@ -326,7 +327,6 @@ impl WalletService {
             }
             let status = match staking_model(chain)? {
                 StakingModel::Neuron => {
-                    let password = password.map(zeroize::Zeroizing::new);
                     let identity = this
                         .resolve_send_identity(
                             chain,

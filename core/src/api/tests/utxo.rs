@@ -211,11 +211,12 @@ async fn esplora_lists_what_spends_a_transaction() {
     assert!(alone.fetch_descendants(txid(1), 3, 99).await.is_err());
 }
 
-/// A status that settles something is confirmed by two endpoints naming
-/// one block, or by the only one there is: not by one that another reads
-/// unconfirmed or in another block, nor by one no other answers beside.
+/// A status that settles something is confirmed by two servers naming one
+/// block, or by the only one there is: not by one that another reads
+/// unconfirmed or in another block, nor by one no other answers beside,
+/// however many of its URLs do.
 #[tokio::test]
-async fn an_agreed_status_takes_two_endpoints_to_confirm() {
+async fn an_agreed_status_takes_two_servers_to_confirm() {
     let txid = "ab".repeat(32);
     let serving = |response: ResponseTemplate| async move {
         let server = MockServer::start().await;
@@ -255,6 +256,15 @@ async fn an_agreed_status_takes_two_endpoints_to_confirm() {
     assert_eq!(ask(vec![&first, &pending]).await.unwrap(), (false, None));
     assert_eq!(ask(vec![&first, &later]).await.unwrap(), (false, None));
     assert!(ask(vec![&first, &unknown]).await.is_err());
+    let twice = [first.uri(), format!("{}/again", first.uri()), unknown.uri()];
+    let twice = twice
+        .map(|url| Endpoint {
+            api: EndpointApi::Esplora,
+            url,
+        })
+        .to_vec();
+    let client = UtxoClient::new(Chain::Bitcoin, twice);
+    assert!(client.fetch_agreed_tx_status(&txid).await.is_err());
 }
 
 // ── Outputs read from their transactions

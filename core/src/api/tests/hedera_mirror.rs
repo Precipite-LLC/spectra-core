@@ -326,3 +326,51 @@ async fn a_key_lookup_keeps_the_accounts_that_hold_it_alone() {
         .unwrap();
     assert_eq!(found, [id("0.0.999906")]);
 }
+
+/// Each submission of one id that reached consensus is a row of its own, in
+/// consensus order. The status is that of the one the network ran: not of a
+/// duplicate, nor of a submission its node was at fault for, which leaves
+/// the id to a later one.
+#[tokio::test]
+async fn a_transaction_submitted_twice_is_read_by_the_one_that_ran() {
+    let ran = |succeeded| {
+        Ok(TransactionStatus::Confirmed {
+            succeeded,
+            block: None,
+        })
+    };
+    for (results, status) in [
+        (&["SUCCESS", "DUPLICATE_TRANSACTION"][..], Some(ran(true))),
+        (&["DUPLICATE_TRANSACTION", "SUCCESS"], Some(ran(true))),
+        (&["INVALID_NODE_ACCOUNT", "SUCCESS"], Some(ran(true))),
+        (
+            &["INVALID_PAYER_SIGNATURE", "INSUFFICIENT_PAYER_BALANCE"],
+            Some(ran(false)),
+        ),
+        (
+            &["INVALID_NODE_ACCOUNT"],
+            Some(Ok(TransactionStatus::Pending)),
+        ),
+        // It ran, and this node does not list how.
+        (&["DUPLICATE_TRANSACTION"], None),
+    ] {
+        let server = MockServer::start().await;
+        let row = |result: &&str| {
+            json!({"transaction_id": "0.0.5-1-000000002", "scheduled": false, "nonce": 0,
+                "result": result})
+        };
+        Mock::given(method("GET"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(
+                json!({"transactions": results.iter().map(row).collect::<Vec<_>>()}),
+            ))
+            .mount(&server)
+            .await;
+        let read = HederaMirrorClient::new(Arc::new(vec![server.uri()]))
+            .fetch_transaction_status("0.0.5-1-000000002")
+            .await;
+        match status {
+            Some(status) => assert_eq!(read, status, "{results:?}"),
+            None => assert!(read.is_err(), "{results:?}"),
+        }
+    }
+}

@@ -44,6 +44,9 @@ pub struct Chain {
     pub trees: BTreeMap<u32, Trees>,
     pub transactions: HashMap<[u8; 32], (Vec<u8>, u32)>,
     pub utxos: Vec<Utxo>,
+    /// Each transparent address a mined transaction paid or spent from, and
+    /// that transaction's id.
+    pub moved: Vec<(String, [u8; 32])>,
     pub nullifiers: HashSet<Vec<u8>>,
     /// Every Orchard-family and Sapling anchor the chain has had.
     pub orchard_anchors: HashSet<[u8; 32]>,
@@ -69,6 +72,7 @@ impl Chain {
             trees: BTreeMap::new(),
             transactions: HashMap::new(),
             utxos: Vec::new(),
+            moved: Vec::new(),
             nullifiers: HashSet::new(),
             orchard_anchors: HashSet::new(),
             ironwood_anchors: HashSet::new(),
@@ -127,9 +131,13 @@ impl Chain {
                         prevout_txid: prevout.hash().to_vec(),
                         prevout_index: prevout.n(),
                     });
-                    self.utxos.retain(|utxo| {
-                        !(utxo.txid == *prevout.hash() && utxo.index == prevout.n())
-                    });
+                    let spent = self
+                        .utxos
+                        .iter()
+                        .position(|utxo| utxo.txid == *prevout.hash() && utxo.index == prevout.n());
+                    if let Some(spent) = spent {
+                        self.moved.push((self.utxos.remove(spent).address, txid));
+                    }
                 }
                 for (n, output) in bundle.vout.iter().enumerate() {
                     compact.vout.push(CompactTxOut {
@@ -139,6 +147,7 @@ impl Chain {
                     if let Some(address) = output.recipient_address() {
                         let address =
                             zcash_keys::encoding::AddressCodec::encode(&address, &self.network);
+                        self.moved.push((address.clone(), txid));
                         self.utxos.push(Utxo {
                             txid,
                             index: n as u32,

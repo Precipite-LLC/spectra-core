@@ -118,14 +118,15 @@ pub(crate) fn reads(
     list: PhraseWordlist,
     words: &[&str],
 ) -> Result<(), PhraseProblem> {
+    let joined = || zeroize::Zeroizing::new(words.join(" "));
     match (format, list) {
         (WalletSecretFormat::Bip39Phrase, PhraseWordlist::Bip39(language)) => {
-            bip39::Mnemonic::parse_in(language, words.join(" "))
+            bip39::Mnemonic::parse_in(language, joined().as_str())
                 .map(|_| ())
                 .map_err(|_| PhraseProblem::InvalidChecksum)
         }
         (WalletSecretFormat::MoneroPhrase, PhraseWordlist::Monero(_)) => {
-            match crate::derivation::monero_words::decode(&words.join(" ")) {
+            match crate::derivation::monero_words::decode(&joined()) {
                 Ok(_) => Ok(()),
                 Err(_) => Err(PhraseProblem::InvalidChecksum),
             }
@@ -143,13 +144,13 @@ pub(crate) fn reads(
                 })
         }
         (WalletSecretFormat::TonMnemonic, PhraseWordlist::Bip39(_)) => {
-            match crate::derivation::ton::ton_mnemonic_kind(&words.join(" ")) {
+            match crate::derivation::ton::ton_mnemonic_kind(&joined()) {
                 Ok(Some(_)) => Ok(()),
                 _ => Err(PhraseProblem::InvalidChecksum),
             }
         }
         (WalletSecretFormat::AlgorandMnemonic, PhraseWordlist::Bip39(_)) => {
-            crate::derivation::algorand::seed_from_mnemonic(&words.join(" "))
+            crate::derivation::algorand::seed_from_mnemonic(&joined())
                 .map(|_| ())
                 .map_err(|_| PhraseProblem::InvalidChecksum)
         }

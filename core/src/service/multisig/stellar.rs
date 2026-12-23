@@ -295,7 +295,7 @@ impl WalletService {
         let chain = wallet.chain_id;
         let address = account_address(wallet)?;
         let to = spend.to_address.trim();
-        if !crate::send::flow::is_valid_send_address(chain, to.to_string()) || to == address {
+        if !crate::send::flow::is_valid_send_address(chain, to.to_string()) {
             return Err(SpectraBridgeError::refused(
                 "Not an address on %@: %@",
                 [chain.chain_display_name(), to],
@@ -445,7 +445,7 @@ impl WalletService {
         wallet: &WalletState,
         stored: &mut StoredSession,
         signer_wallet_id: Option<String>,
-        password: Option<String>,
+        password: Option<zeroize::Zeroizing<String>>,
     ) -> Result<(), SpectraBridgeError> {
         let SessionBody::Stellar(session) = &stored.body else {
             return Err(SpectraBridgeError::failure("not a Stellar session"));
@@ -463,7 +463,11 @@ impl WalletService {
         let (payment, mut signatures) = decoded(session)?;
         self.stellar_payable(wallet, &payment).await?;
         let identity = self
-            .resolve_send_identity(wallet.chain_id, &signer_wallet_id, password.as_deref())
+            .resolve_send_identity(
+                wallet.chain_id,
+                &signer_wallet_id,
+                password.as_deref().map(String::as_str),
+            )
             .await?;
         if session.signers.weight_of(&identity.from_address) == 0 {
             return Err(SpectraBridgeError::refused(

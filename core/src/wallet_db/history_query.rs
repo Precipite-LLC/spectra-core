@@ -217,8 +217,10 @@ pub(crate) fn history_snapshot(
             pending_count += 1;
             let record: TransactionRecord =
                 serde_json::from_str(&row.map_err(DbError::from)?).map_err(DbError::from)?;
-            // A Bitcoin replacement is built from the send Spectra signed.
-            let artifact = if record.chain_id.takes_utxo_send_options() {
+            // What a replacement of it can be is read from the send Spectra
+            // signed, on Bitcoin and the EVM networks.
+            let chain = record.chain_id;
+            let stored = if chain.takes_utxo_send_options() || chain.is_evm() {
                 tx.query_row(
                     "SELECT payload FROM send_artifacts WHERE id=?1",
                     [&record.id],
@@ -229,12 +231,12 @@ pub(crate) fn history_snapshot(
                     rusqlite::Error::QueryReturnedNoRows => Ok(None),
                     error => Err(DbError::from(error)),
                 })?
-                .and_then(|payload: String| crate::send::stages::StoredSend::decode(&payload).ok())
+                .map(|payload: String| crate::send::stages::StoredSend::decode(&payload))
             } else {
                 None
             };
             if let Some(send) =
-                crate::service::history_derived::replaceable_send(&record, artifact.as_ref())
+                crate::service::history_derived::replaceable_send(&record, stored.as_ref())
             {
                 replaceable.push(send);
             }

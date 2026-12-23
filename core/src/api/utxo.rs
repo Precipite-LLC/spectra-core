@@ -520,8 +520,8 @@ impl UtxoClient {
     }
 
     /// [`Self::fetch_tx_status`] where being wrong costs more than waiting:
-    /// confirmed only once two endpoints say so, in the same block where
-    /// both name one, unless there is one endpoint alone, whose answer
+    /// confirmed only once two servers say so, in the same block where both
+    /// name one, unless the endpoints are on one server alone, whose answer
     /// stands. Every endpoint is asked at once, as for the first answer.
     /// Confirmed by one while another reads it unconfirmed is unconfirmed;
     /// while no other answers, the read fails with what the last one said.
@@ -529,40 +529,47 @@ impl UtxoClient {
         &self,
         txid: &str,
     ) -> Result<UtxoTxStatus, ApiError> {
+        use crate::api::http::{server, servers};
         use futures::StreamExt;
+        let urls: Vec<String> = self.endpoints.iter().map(|e| e.url.clone()).collect();
+        let alone = servers(&urls) == 1;
         let mut asked: futures::stream::FuturesUnordered<_> = self
             .endpoints
             .iter()
             .map(|endpoint| {
                 let adapter = self.adapter(endpoint);
-                async move { adapter?.fetch_tx_status(txid).await }
+                async move {
+                    let status = async { adapter?.fetch_tx_status(txid).await }.await;
+                    (server(&endpoint.url), status)
+                }
             })
             .collect();
-        let mut confirmed: Vec<UtxoTxStatus> = Vec::new();
+        let mut confirmed = std::collections::BTreeMap::<String, UtxoTxStatus>::new();
         let mut unconfirmed = None;
         let mut failed = ApiError::NoEndpoint;
-        while let Some(answer) = asked.next().await {
+        while let Some((server, answer)) = asked.next().await {
             match answer {
                 Ok(status) if status.confirmed => {
-                    let agreed = self.endpoints.len() == 1
-                        || confirmed.iter().any(|other| {
-                            other.block_height.is_none()
-                                || status.block_height.is_none()
-                                || other.block_height == status.block_height
+                    let agreed = alone
+                        || confirmed.iter().any(|(at, other)| {
+                            *at != server
+                                && (other.block_height.is_none()
+                                    || status.block_height.is_none()
+                                    || other.block_height == status.block_height)
                         });
                     if agreed {
                         return Ok(status);
                     }
-                    confirmed.push(status);
+                    confirmed.insert(server, status);
                 }
                 Ok(status) => unconfirmed = Some(status),
                 Err(error) => failed = error,
             }
         }
-        match (unconfirmed, confirmed.pop()) {
+        match (unconfirmed, confirmed.pop_last()) {
             (Some(status), _) => Ok(status),
             // Two or more name different blocks, none unconfirmed.
-            (None, Some(status)) if !confirmed.is_empty() => Ok(UtxoTxStatus {
+            (None, Some((_, status))) if !confirmed.is_empty() => Ok(UtxoTxStatus {
                 confirmed: false,
                 block_height: None,
                 block_time: None,

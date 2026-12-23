@@ -48,23 +48,27 @@ struct Ledger {
     solid: Solid,
 }
 
-/// The first transaction of the block a send references, and of the newest
-/// solidified block.
+/// The one transaction in the solidified blocks up to the one a send
+/// references, and the one in those above it.
 const REFERENCE_TRANSACTION: &str =
     "b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1";
 const TIP_TRANSACTION: &str = "c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2";
 
 /// What the node's solidity API holds: how many blocks above the reference
-/// its newest is and when that was made, whether the reference is the block
-/// sends were built on, which transactions its receipts name, whether it
-/// holds the send itself, and the send's receipt once `unfound_reads`
-/// lookups have found none.
+/// its newest is and when that was made, one block a slot before it, when
+/// the reference was where that is not the time its place gives it, whether
+/// the reference is the block sends were built on, how many blocks from the
+/// reference and from the newest down are empty, which transactions its
+/// receipts name, whether it holds the send itself, and the send's receipt
+/// once `unfound_reads` lookups have found none.
 #[derive(Clone)]
 struct Solid {
     above: u64,
     time: u64,
+    reference_time: Option<u64>,
     same_reference: bool,
-    tip_empty: bool,
+    empty_reference: u64,
+    empty_tip: u64,
     indexed: Vec<&'static str>,
     held: bool,
     succeeded: Option<bool>,
@@ -76,8 +80,10 @@ impl Default for Solid {
         Self {
             above: 200,
             time: 0,
+            reference_time: None,
             same_reference: true,
-            tip_empty: false,
+            empty_reference: 0,
+            empty_tip: 0,
             indexed: vec![REFERENCE_TRANSACTION, TIP_TRANSACTION],
             held: false,
             succeeded: None,
@@ -91,37 +97,33 @@ impl Default for Solid {
 fn solidity(solid: &mut Solid, reference: &Value, path: &str, body: &Value) -> Value {
     let number = reference["number"].as_u64().unwrap();
     let tip = number + solid.above;
-    let block = |id: String, number: u64, transactions: Value| {
-        json!({"blockID": id, "transactions": transactions, "block_header":
-            {"raw_data": {"number": number, "timestamp": solid.time}}})
+    let (low, high) = (number - solid.empty_reference, tip - solid.empty_tip);
+    let block = |at: u64| {
+        let id = if at == number && solid.same_reference {
+            reference["id"].as_str().unwrap().into()
+        } else {
+            format!("{at:016x}{}", "aa".repeat(24))
+        };
+        let time = solid
+            .reference_time
+            .filter(|_| at == number)
+            .unwrap_or_else(|| solid.time.saturating_sub((tip - at) * 3_000));
+        let transactions = match at {
+            at if at == low => json!([{"txID": REFERENCE_TRANSACTION}]),
+            at if at == high => json!([{"txID": TIP_TRANSACTION}]),
+            _ => json!([]),
+        };
+        json!({"blockID": id, "transactions": transactions,
+            "block_header": {"raw_data": {"number": at, "timestamp": time}}})
     };
     match path {
-        "getnowblock" => block(
-            format!("{tip:016x}{}", "aa".repeat(24)),
-            tip,
-            if solid.tip_empty {
-                json!([])
-            } else {
-                json!([{"txID": TIP_TRANSACTION}])
-            },
-        ),
-        "getblockbynum" => {
-            assert_eq!(body["num"], number);
-            block(
-                if solid.same_reference {
-                    reference["id"].as_str().unwrap().into()
-                } else {
-                    format!("{number:016x}{}", "aa".repeat(24))
-                },
-                number,
-                json!([{"txID": REFERENCE_TRANSACTION}]),
-            )
-        }
+        "getnowblock" => block(tip),
+        "getblockbynum" => block(body["num"].as_u64().unwrap()),
         "gettransactioninfobyid" => {
             let id = body["value"].as_str().unwrap();
             if id == REFERENCE_TRANSACTION || id == TIP_TRANSACTION {
                 return if solid.indexed.contains(&id) {
-                    let at = if id == TIP_TRANSACTION { tip } else { number };
+                    let at = if id == TIP_TRANSACTION { high } else { low };
                     json!({"id": id, "blockNumber": at})
                 } else {
                     json!({})
@@ -974,15 +976,33 @@ async fn expired_before(wallet: &Wallet, id: &str, seconds: u64) -> u64 {
 
 /// A send no status read finds closes as failed for its expiration once
 /// that is a minute behind this device's clock and behind the node's newest
-/// solidified block, and the node, whose indexes hold a transaction of the
-/// send's reference block and one of that newest block, holds the send in
-/// neither. Not before, not while any part of that is missing, and not when
-/// the node finds it: then it takes its outcome.
+/// solidified block, and the node, whose indexes hold a transaction from
+/// before every block the send could be in and one from after them, holds
+/// the send in neither: also where the reference block or the newest is
+/// empty, and where the network dropped the block the send references. Not
+/// before, not while any part of that is missing, and not when the node
+/// finds it: then it takes its outcome.
 #[tokio::test]
 async fn a_send_closes_as_expired_only_on_the_whole_proof() {
     use crate::store::persistence_models::TransactionFailure;
+    use crate::store::state::{AppSettingUpdate, StateCommand};
     use crate::store::wallet_domain::TransactionStatus as Status;
-    for found in [None, Some(true), Some(false)] {
+    let empty = Solid {
+        empty_reference: 3,
+        empty_tip: 5,
+        ..Solid::default()
+    };
+    let dropped = Solid {
+        same_reference: false,
+        ..Solid::default()
+    };
+    for (found, chain) in [
+        (None, Solid::default()),
+        (None, empty),
+        (None, dropped),
+        (Some(true), Solid::default()),
+        (Some(false), Solid::default()),
+    ] {
         let (wallet, _server, ledger) = wallet().await;
         let built = wallet
             .build(wallet.request(&receiver(), "1"))
@@ -1016,8 +1036,8 @@ async fn a_send_closes_as_expired_only_on_the_whole_proof() {
         }
         let expiration = expired_before(&wallet, &signed.id, 600).await;
         let whole = Solid {
-            time: expiration + 60_000,
-            ..Solid::default()
+            time: expiration + 60_000 + chain.empty_tip * 3_000,
+            ..chain
         };
         if found.is_none() {
             for (missing, solid) in [
@@ -1029,9 +1049,16 @@ async fn a_send_closes_as_expired_only_on_the_whole_proof() {
                     },
                 ),
                 (
-                    "the reference block",
+                    "a reference from before the expiration",
                     Solid {
-                        same_reference: false,
+                        reference_time: Some(expiration),
+                        ..whole.clone()
+                    },
+                ),
+                (
+                    "a reference from the send's time",
+                    Solid {
+                        reference_time: Some(expiration - 65_536 * 3_000),
                         ..whole.clone()
                     },
                 ),
@@ -1050,9 +1077,9 @@ async fn a_send_closes_as_expired_only_on_the_whole_proof() {
                     },
                 ),
                 (
-                    "a transaction in the newest block",
+                    "a transaction in a block past the expiration",
                     Solid {
-                        tip_empty: true,
+                        empty_tip: whole.empty_tip + 1,
                         ..whole.clone()
                     },
                 ),
@@ -1069,12 +1096,39 @@ async fn a_send_closes_as_expired_only_on_the_whole_proof() {
                 assert_eq!(record().await.status, Status::Pending, "{missing}");
             }
         }
-        ledger.lock().unwrap().solid = Solid {
+        let whole = Solid {
             // The status read finds nothing; the read after the window does.
             succeeded: found,
             unfound_reads: u32::from(found.is_some()),
             ..whole
         };
+        if found == Some(false) {
+            // One of two servers says it failed, and the other cannot be
+            // asked.
+            let set = |update| async {
+                service
+                    .apply_state_command(StateCommand::SetAppSetting { update })
+                    .await
+                    .unwrap()
+            };
+            let endpoint = "http://127.0.0.1:1".to_string();
+            set(AppSettingUpdate::AddCustomEndpoint {
+                chain_id: Chain::Tron,
+                api: crate::api::endpoint::EndpointApi::TronHttp,
+                endpoint: endpoint.clone(),
+                capabilities: vec![EndpointCapability::Verification],
+            })
+            .await;
+            ledger.lock().unwrap().solid = whole.clone();
+            assert!(poll().await.is_empty());
+            assert_eq!(record().await.status, Status::Pending);
+            set(AppSettingUpdate::RemoveCustomEndpoint {
+                chain_id: Chain::Tron,
+                endpoint,
+            })
+            .await;
+        }
+        ledger.lock().unwrap().solid = whole;
         assert_eq!(poll().await.len(), 1);
         let closed = record().await;
         match found {
@@ -1105,7 +1159,6 @@ fn a_reference_is_completed_to_the_block_at_the_sends_time() {
             },
             &SolidBlock {
                 number: tip,
-                id: [0; 32],
                 timestamp_ms: 1_800_000_000_000 + slots * 3_000,
                 first_transaction: None,
             },

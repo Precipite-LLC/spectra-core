@@ -26,6 +26,18 @@ fn earliest_expiry(created_at: f64, first: u32, last: u32) -> f64 {
     created_at + f64::from(last.saturating_sub(first)) * f64::from(MIN_LEDGER_MILLIS) / 1_000.0
 }
 
+/// A submitted XRP Ledger transaction, as the proof that it never landed
+/// needs it: `first` is the ledger that was open when it was signed, or
+/// before, and `created_at` this device's time no later than the signing.
+pub(in crate::service) struct SubmittedXrp<'a> {
+    pub account: &'a str,
+    pub id: &'a str,
+    pub sequence: u32,
+    pub created_at: f64,
+    pub first: u32,
+    pub last: u32,
+}
+
 /// Refuse a payment of `amount_drops` XRP to a `destination` that is not on
 /// the network unless it delivers the base reserve, which creates the
 /// account (`tecNO_DST_INSUF_XRP` otherwise, which charges the fee).
@@ -403,7 +415,6 @@ impl WalletService {
         chain: Chain,
         stored: &StoredSend,
     ) -> Result<crate::service::pending_status::UnlandedSend, SpectraBridgeError> {
-        use crate::api::xrpl_json_rpc::XrpExpiry;
         use crate::service::pending_status::UnlandedSend;
         let sequence = match &stored.prepared {
             PreparedPayload::Xrp { sequence, .. }
@@ -422,14 +433,37 @@ impl WalletService {
         // The ledger that was open when it was signed, which its last
         // ledger is counted from.
         let first = last.saturating_sub(crate::send::xrp::LAST_LEDGER_OFFSET);
-        if crate::store::now_unix() < earliest_expiry(stored.view.created_at, first, last) {
+        self.xrp_expired(
+            chain,
+            SubmittedXrp {
+                account: &stored.view.sender,
+                id,
+                sequence,
+                created_at: stored.view.created_at,
+                first,
+                last,
+            },
+        )
+        .await
+    }
+
+    /// [`Self::xrp_unlanded`], of a transaction with no stored send, as a
+    /// multisig session's is.
+    pub(in crate::service) async fn xrp_expired(
+        &self,
+        chain: Chain,
+        sent: SubmittedXrp<'_>,
+    ) -> Result<crate::service::pending_status::UnlandedSend, SpectraBridgeError> {
+        use crate::api::xrpl_json_rpc::XrpExpiry;
+        use crate::service::pending_status::UnlandedSend;
+        if crate::store::now_unix() < earliest_expiry(sent.created_at, sent.first, sent.last) {
             return Ok(UnlandedSend::Open);
         }
         let expiry = XrplClient::new(
             self.endpoints_for(chain, &[EndpointCapability::Verification])
                 .await?,
         )
-        .fetch_expiry(&stored.view.sender, id, sequence, last)
+        .fetch_expiry(sent.account, sent.id, sent.sequence, sent.last)
         .await?;
         Ok(match expiry {
             XrpExpiry::Expired => UnlandedSend::Expired,

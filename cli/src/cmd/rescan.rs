@@ -24,9 +24,13 @@ pub struct RescanArgs {
     /// Read the seed phrase from this environment variable.
     #[arg(long, value_name = "VAR", default_value = "SPECTRA_SEED")]
     seed_env: Option<String>,
-    /// BIP-39 passphrase, if the seed uses one.
-    #[arg(long)]
-    passphrase: Option<String>,
+    /// Read the seed's BIP-39 passphrase, if it uses one, from this file;
+    /// `-` means stdin.
+    #[arg(long, value_name = "PATH", conflicts_with = "passphrase_env")]
+    passphrase_file: Option<String>,
+    /// Read the seed's passphrase from this environment variable.
+    #[arg(long, value_name = "VAR")]
+    passphrase_env: Option<String>,
     /// Only candidates on this chain.
     #[arg(long)]
     chain: Option<String>,
@@ -165,6 +169,11 @@ pub fn rescan(ctx: &Ctx, out: Out, args: RescanArgs) -> CliResult<()> {
         env: args.seed_env.clone(),
     }
     .resolve("seed phrase", "seed-file")?;
+    let passphrase = SecretSource {
+        file: args.passphrase_file.clone(),
+        env: args.passphrase_env.clone(),
+    }
+    .resolve_named("passphrase", "passphrase-file")?;
 
     let chain = args.chain.as_deref().map(resolve_chain).transpose()?;
     // On one network core judges the phrase in that network's formats.
@@ -176,7 +185,7 @@ pub fn rescan(ctx: &Ctx, out: Out, args: RescanArgs) -> CliResult<()> {
     let scan = service.begin_funds_scan(
         FundsFinderRequest {
             seed_phrase,
-            passphrase: args.passphrase.clone(),
+            passphrase,
         },
         chain,
     )?;

@@ -125,44 +125,51 @@ on-chain address, and the code is refused where it has none.
 ### Send review
 
 Every recipient of a send, the first and each further one, passes its network's
-address rule before anything is built. Where a network's send prices its own
-transaction, the review of the built send states that fee, not the earlier
-quote's, and that review's digest is what a signature approves. A signed
-transaction that expired without being sent gives back the sequence, nonce or
-inputs it held when the next send needs them; one that carries no expiry holds
-them until it is discarded. Discarding is refused once a transaction was
-submitted, unless it failed and can no longer be included. Coin selection
-leaves out what a signed transaction already spends. A submitted transaction
-that no status read finds is closed as expired only once two servers each show
-what its network's section asks of one, or the only server where the network's
-endpoints are on one. A quote for a recipient the person entered prices the transfer to it
-where the recipient changes the cost (Tron, Filecoin, a Cosmos SDK network,
-Tezos, Cardano, Starknet, an Aptos token, VeChainThor's VTHO and a Solana
-token payment); with none
-entered, or one it cannot price, the quote is the costliest transfer, and the
-build prices or refuses the recipient. A Cosmos SDK or Cardano quote prices the
-memo entered and a Bitcoin quote the `OP_RETURN` output it adds, none when no
-memo is entered; a memo the build would refuse is priced as the longest the
+address rule before anything is built. A send to an address no one can spend
+from (`Chain::unspendable_addresses`), and a token or an NFT sent to its own
+contract, mint, jetton master, package or metadata object, are refused on every
+network, for a multisig's payment and an account's closing too; an issuer on
+the XRP Ledger or Stellar is not one, since a token paid back to it is
+redeemed. Where a network's send prices its own transaction, the review of the
+built send states that fee, not the earlier quote's, and that review's digest
+is what a signature approves. A signed transaction that expired without being
+sent gives back the sequence, nonce or inputs it held when the next send needs
+them; one that carries no expiry holds them until it is discarded. Discarding
+is refused once a transaction was submitted, unless it failed and can no longer
+be included. Coin selection leaves out what a signed transaction already
+spends. A submitted transaction that no status read finds is closed as expired
+only once two servers each show what its network's section asks of one, or the
+only server where the network's endpoints are on one. One a server reports as
+failed is recorded so only once a second says the same, or it is the only one,
+and so is any outcome of a send that shares a nonce or coins with another. A
+history page confirms a pending send and never fails one. A quote for a
+recipient the person entered prices the transfer to it where the recipient
+changes the cost (Tron, Filecoin, a Cosmos SDK network, Tezos, Cardano,
+Starknet, an Aptos token, VeChainThor's VTHO and a Solana token payment); with
+none entered, or one it cannot price, the quote is the costliest transfer, and
+the build prices or refuses the recipient. A Cosmos SDK or Cardano quote prices
+the memo entered and a Bitcoin quote the `OP_RETURN` output it adds, none when
+no memo is entered; a memo the build would refuse is priced as the longest the
 network takes. On Algorand, Hedera, Aptos, VeChainThor, the XRP Ledger,
-Stellar, Tron, Cardano, Solana, TON, Tezos and Monero a build that prices
-above the fee reviewed is refused, as it is on the EVM, UTXO and Substrate
-networks and NEAR. What is held is all the quote states beside the amount: a
-Solana token account's rent, a jetton's 0.1 TON, the storage a Tezos transfer
-burns and the output that carries a rune. A UTXO payment whose coins now make
-it dearer is refused too; one with a rate, coins or recipients of the person's
-own states its fee when built. On the
-Cosmos SDK networks, Filecoin and Starknet, whose prices move between blocks,
-a build priced a little above it is signed at the reviewed fee, out of the
-headroom the price carries, and one further above is refused; none pays more
-than the review. A review warns when the network fee is a tenth or more of
-everything sent: compared exactly where the fee is paid in the asset sent, and
-by value where it is not and both have a price. It does not warn on a test
+Stellar, Tron, Cardano, Solana, TON, Tezos and Monero a build that prices above
+the fee reviewed is refused, as it is on the EVM, UTXO and Substrate networks
+and NEAR. What is held is all the quote states beside the amount: a Solana
+token account's rent, a jetton's 0.1 TON, the storage a Tezos transfer burns
+and the output that carries a rune. A UTXO payment whose coins now make it
+dearer is refused too, and one with a rate, coins, recipients or a priority of
+the person's own is quoted at what those cost. On the Cosmos SDK networks,
+Filecoin and Starknet, whose prices move between blocks, a build priced a
+little above it is signed at the reviewed fee, out of the headroom the price
+carries, and one further above is refused; none pays more than the review. A
+review, and a multisig session's, warns when the network fee is a tenth or more
+of everything sent: compared exactly where the fee is paid in the asset sent,
+and by value where it is not and both have a price. It does not warn on a test
 network, of a fee known to be worth less than one US dollar, or for an
-operation that moves no amount. A send
-to an address none of the user's wallets has paid warns of a new address: only
-a stored send of a non-zero amount of the network's coin or of a listed token
-counts as having paid one, not a payment received from the address, a transfer
-of nothing to it, nor a transfer an unlisted token's contract records.
+operation that moves no amount. A send to an address none of the user's wallets
+has paid warns of a new address: only a stored send of a non-zero amount of the
+network's coin or of a listed token counts as having paid one, not a payment
+received from the address, a transfer of nothing to it, nor a transfer an
+unlisted token's contract records.
 
 A stored transfer is read back only as it was reviewed. Each time one is
 read, to show, list, sign or broadcast it, core derives from its prepared
@@ -218,17 +225,21 @@ each spend as a session (`multisig_sessions`) that survives a restart. Every
 session has a review digest a signature names; it covers the transaction and
 what the review shows of its inputs and outputs, a token's symbol and amount
 included, so a session whose token list changed since is reviewed again; every
-signature is verified before it counts; what the network holds (inputs, nonces, sequences, signer
-sets, deadlines) is read again before a signature and before a submission; and
-data read from another signer or coordinator is decoded and encoded again,
-refused unless it comes out byte for byte the same. Signatures travel between
-signers as data in the network's own form, except on TON, where each approval
-is a message on chain and only the order passes between signers: no
-coordination service is used. A session that can no longer be read or reviewed
-is listed with why, and can only be discarded. A token is named, and its
-amount read, by the wallet's token list; one the list lacks shows its contract
-or id and its raw amount, with a warning where it is paid out. A session is
-listed and discarded by its stored row's id, whatever its content says.
+signature is verified before it counts; what the network holds (inputs, nonces,
+sequences, signer sets, deadlines) is read again before a signature and before
+a submission; and data read from another signer or coordinator is decoded and
+encoded again, refused unless it comes out byte for byte the same. Signatures
+travel between signers as data in the network's own form, except on TON, where
+each approval is a message on chain and only the order passes between signers:
+no coordination service is used. A session that can no longer be read or
+reviewed is listed with why, and can only be discarded. A token is named, and
+its amount read, by the wallet's token list; one the list lacks shows its
+contract or id and its raw amount, with a warning where it is paid out. A
+session is listed and discarded by its stored row's id, whatever its content
+says. A session warns of a high network fee as a send's review does. One an XRP
+Ledger, Aptos MultiKey or Safe account submitted has a history record, which is
+polled as a send's is. Until that settles the session takes no signatures and
+is not discarded; one whose transaction failed can be.
 
 The overview names each network's scheme, and its section the details. No
 network sets up or changes a signer set. No session built here spends tokens;
@@ -284,10 +295,13 @@ refused as on the wrong network. One that does not answer the question is left
 out of that request and asked again by the next. A request waits for an
 endpoint's answer only until another endpoint has given one. The health probe
 asks afresh each time it runs. Blockscout and Routescan, TronGrid, NearBlocks,
-FastNEAR, Filfox, the IC replica, Insight, Kaspa's REST API, WhatsOnChain, the
-BCH REST API, and the indexers of Bitcoin Cash, Bitcoin Gold, Dash and Dogecoin
-cannot be asked: they are read from unasked, as the health probe reports them,
-and a broadcast goes through such an endpoint only when it is built in.
+FastNEAR, Filfox, the IC replica, and the indexers of Bitcoin Cash, Bitcoin
+Gold, Dash and Dogecoin cannot be asked: they are read from unasked, as the
+health probe reports them, and a broadcast goes through such an endpoint only
+when it is built in. So it is with a server of a WhatsOnChain, BCH REST,
+Insight or Kaspa REST API that answers without naming a network, as some do,
+which also counts towards nothing that takes two servers' word. WhatsOnChain
+and the BCH REST API tell only the main network from a test one.
 [audits/endpoints](../audits/endpoints/README.md) records every built-in
 endpoint's network and each capability it claims.
 
@@ -370,8 +384,9 @@ indexer on Bitcoin and its test networks, Litecoin, Qtum, Fractal Bitcoin,
 eCash, DigiByte or Zcash is sent nothing until it names its network's identity
 block: its genesis, or a later block where networks share one (block 1 on
 Bitcoin and Fractal Bitcoin, block 896,800 on eCash). A Peercoin Blockbook is
-checked by its coin name, decimals and backend chain. Every other indexer here
-cannot be asked (see [Endpoints](#endpoints)), so a send or a multisig
+checked by its coin name, decimals and backend chain. A WhatsOnChain, BCH REST,
+Insight or Kaspa REST server is asked the network it names. Every other indexer
+here cannot be asked (see [Endpoints](#endpoints)), so a send or a multisig
 submission goes only through a built-in one.
 
 **Fees and dust.** Each network prices a send by its own rule for the
@@ -477,7 +492,8 @@ indexed reads as not listed.
 thawed. A send can name the coins it spends, which are spent exactly (a frozen
 or spent one is refused), pay further recipients after the first, carry a text
 memo as an `OP_RETURN` output of at most 80 bytes, and take a fee rate in
-sat/vB; the review shows the exact fee and what leaves the wallet.
+sat/vB; the quote is for those choices, the review shows the exact fee and what
+leaves the wallet, and a build that costs more than its quote is refused.
 
 **Fee bumps.** A pending send Spectra signed can be sped up or cancelled by a
 replacement (BIP-125) that spends all its inputs again, adding the largest
@@ -630,12 +646,15 @@ the registering address and the registration's fee.
 
 **Broadcast.** A stake's first broadcast sends its registration to Babylon
 Genesis and goes no further; once Babylon's covenant committee has signed the
-stake, a later broadcast sends Bitcoin the very transaction Babylon
-registered. Before signing, the parameters, the provider's place in the
-active set, the registering account's number and sequence and its BABY
-balance are read again. A registering wallet that sends another transaction
-before the registration lands leaves the stake unable to register, and its
-broadcast fails.
+stake, a later broadcast sends Bitcoin the very transaction Babylon registered.
+Before signing, the parameters, the provider's place in the active set, the
+registering account's number and sequence and its BABY balance are read again.
+A registering wallet that sends another transaction before the registration
+lands leaves the stake unable to register, and its broadcast fails, once that
+account's sequence is past the registration's and two servers hold no such
+stake. A signed stake whose staking transaction has not been sent to Bitcoin
+can be discarded, whether or not its registration landed; its coins are free
+again.
 
 **Positions.** A position is a delegation Babylon holds for the wallet's key,
 looked up from the stakes the wallet signed and its twenty newest outgoing
@@ -924,14 +943,15 @@ Blockbook, the one indexer that names the consensus branch: the genesis, the
 tip and the next block's branch are checked at build and again at signing. A
 transparent send expires when librustzcash would have a shielded one expire,
 its branch's default delta past the next block (120 blocks under NU7), and
-before a later upgrade activates. A send spends the coins chosen, or else
-the largest it needs, and pays further recipients after the first; its fee is
-ZIP-317's for the inputs and outputs it has, so it takes no fee rate. A TEX
-address (ZIP-320) takes only transparent funds, so the transparent send pays
-it, the P2PKH script of its key hash; the transparent send refuses a Sapling or
-unified address. One no status read finds is closed as failed, as expired, once
-a verified Blockbook's tip is 1,000 blocks past its expiry height, that indexer
-holds no such transaction and lists one of its inputs unspent in a block.
+before a later upgrade activates. A send spends the coins chosen, or else the
+largest it needs, and pays further recipients after the first; its fee is
+ZIP-317's for the inputs and outputs it has, so it takes no fee rate. The quote
+is for the coins and recipients chosen. A TEX address (ZIP-320) takes only
+transparent funds, so the transparent send pays it, the P2PKH script of its key
+hash; the transparent send refuses a Sapling or unified address. One no status
+read finds is closed as failed, as expired, once a verified Blockbook's tip is
+1,000 blocks past its expiry height, that indexer holds no such transaction and
+lists one of its inputs unspent in a block.
 
 **Payment codes.** A `zcash:` code is ZIP-321, read and written by
 librustzcash's `zip321`: a text memo in base64url, and further payments
@@ -974,28 +994,33 @@ pool, paying no one, from the addresses librustzcash's own gap window tracks;
 it is refused below 10,000 zatoshis. A shielded payment pays one or more
 unified, Sapling, transparent or TEX addresses, each with a memo of up to 512
 bytes for a shielded recipient, in one transaction, or in ZIP-320's two when
-one is a TEX address: the first leaves the TEX payments and the second's fee
-at a one-time ephemeral transparent address of the account, and the second
-spends that alone to pay them. The review lists the first transaction's
-recipients in the order given, then the TEX recipients. Both are reviewed and signed as one send, which
-the review warns of with the value left at that address. The second is
-broadcast only once the server has accepted the first, and a retry skips a
+one is a TEX address: the first leaves the TEX payments and the second's fee at
+a one-time ephemeral transparent address of the account, and the second spends
+that alone to pay them. The review lists the first transaction's recipients in
+the order given, then the TEX recipients. Both are reviewed and signed as one
+send, which the review warns of with the value left at that address. The second
+is broadcast only once the server has accepted the first, and a retry skips a
 first the server already has. If the second is never mined, the value waits at
 the ephemeral address until the second has expired and the wallet's check of
 that address, which comes about once a day, sees it still unspent; shielding
-then moves it back first, alone, before the wallet's other transparent funds.
-Since NU6.3, shielded value and payments to an Orchard receiver land in the
-Ironwood pool. A payment to a transparent address spends the Sapling pool first
-when it covers the amount, as librustzcash prefers. The proposal is what is
-reviewed: its encoding and what it pays, its memo and fee are bound into the
-review digest, and signing decodes it against the database again and refuses it
-if anything changed. Before signing, the server's consensus branch, its tip block's, must be the
-one librustzcash gives for that block; a network past the upgrades this
-build knows, NU7 the last, scans but does not sign. Every Zcash address form
-is a valid address on its network for
-the address book and the send screen. A restored wallet recovers a payment it
-sent from the chain with its outgoing viewing key, which gives the receiver the
-payment reached, not the whole unified address it was sent to.
+then moves it back first, alone, before the wallet's other transparent funds. A
+shielded send no status read finds is closed as failed, as expired, once two
+lightwalletd servers' tips are 1,000 blocks past its expiry height, each knows
+no such transaction and none of the 240 blocks up to that height lists it; for
+a TEX payment, once the first is in none, or the one-time address shows the
+first and not the second up to that height. Since NU6.3, shielded value and
+payments to an Orchard receiver land in the Ironwood pool. A payment to a
+transparent address spends the Sapling pool first when it covers the amount, as
+librustzcash prefers. The proposal is what is reviewed: its encoding and what
+it pays, its memo and fee are bound into the review digest, and signing decodes
+it against the database again and refuses it if anything changed. Before
+signing, the server's consensus branch, its tip block's, must be the one
+librustzcash gives for that block; a network past the upgrades this build
+knows, NU7 the last, scans but does not sign. Every Zcash address form is a
+valid address on its network for the address book and the send screen. A
+restored wallet recovers a payment it sent from the chain with its outgoing
+viewing key, which gives the receiver the payment reached, not the whole
+unified address it was sent to.
 
 A sync, a signing or a broadcast reads one server that has said, before
 anything else is asked, it is on the wallet's network, with Sapling's
@@ -1106,7 +1131,8 @@ account, the one with the most unlocked funds (the lowest of equals), its
 outputs largest first, leaving out outputs a signed send already uses, and
 returns change to that account's address 0; a send no single account covers, or
 one that needs more outputs than one transaction can spend under the relay
-rule's size limit, is refused. The preview quotes Normal priority: the most it
+rule's size limit, is refused. The preview quotes Normal priority, and the
+review is held to a quote for the priority and recipients chosen: the most it
 offers is what that account's largest outputs hold, as many as one transaction
 can spend, less the fee spending them can need with every ring offset as wide
 as one can be, since the real ring, which fixes the exact fee, is chosen when
@@ -1189,9 +1215,8 @@ write, and stored and sent as `0x`. A payment code is EIP-681: the receive
 screen writes `ethereum:<address>@<chain id>`, a scanned code pinned to another
 chain id is refused, a `/transfer` code pays its `address` parameter without
 reading its token amount, and any other function call is refused. The
-`ethereum:` scheme is read on the EVM networks alone. A send to
-the zero address, and a token sent to its own contract, are refused: nothing
-comes back from either.
+`ethereum:` scheme is read on the EVM networks alone. A send to the zero
+address is refused.
 
 **Transfers.** An EIP-1559 transaction priced from `eth_feeHistory` over the
 last four blocks, its block count asked for as a hex quantity, which XDC and
@@ -1365,48 +1390,50 @@ NFT is a holding, a price or part of the portfolio total.
 
 A network whose only explorer is Routescan (Avalanche, Fuji and Mantle) has NFT
 history but no inventory, so listing a wallet's NFTs there is refused rather
-than answered empty; a Blockscout endpoint added for it lists them. A transfer is refused before
-anything is built when the contract reports neither standard, reports both, or
-claims every interface; when the wallet does not own the ERC-721 token or holds
-fewer of the ERC-1155 id than it sends; for an ERC-721 quantity other than one,
-a zero quantity, the wallet's own address or the zero address. A contract
-recipient must accept the token or the transfer reverts. History gives each
-token its own asset (`ethereum:erc-721:0xcontract:1234`), its quantity the
-amount. A contract that reports an NFT standard is never read as a fungible
-token: its ERC-20 metadata read is refused, so it cannot be sent as one, and a
-tracked token whose contract turns out to be a collection holding something
-has its balance refused. Token images are not loaded, since a token's metadata
-can point at any host. Contracts that predate ERC-165's ERC-721 interface, such
-as CryptoKitties and CryptoPunks, are not NFTs here.
+than answered empty; a Blockscout endpoint added for it lists them. A transfer
+is refused before anything is built when the contract reports neither standard,
+reports both, or claims every interface; when the wallet does not own the
+ERC-721 token or holds fewer of the ERC-1155 id than it sends; for an ERC-721
+quantity other than one, a zero quantity, the wallet's own address, the zero
+address or the collection's own contract. A contract recipient must accept the
+token or the transfer reverts. History gives each token its own asset
+(`ethereum:erc-721:0xcontract:1234`), its quantity the amount. A contract that
+reports an NFT standard is never read as a fungible token: its ERC-20 metadata
+read is refused, so it cannot be sent as one, and a tracked token whose
+contract turns out to be a collection holding something has its balance
+refused. Token images are not loaded, since a token's metadata can point at any
+host. Contracts that predate ERC-165's ERC-721 interface, such as CryptoKitties
+and CryptoPunks, are not NFTs here.
 
 ### Safe multisig
 
 A Safe 1.3.0 or 1.4.1 proxy, watched as an EVM wallet, is a multisig account.
 Its runtime code must be one of the four known proxies (two on ZKsync Era), it
-must delegate to one of the ten official singletons (six 1.3.0, four 1.4.1)
-and report that singleton's version, and its threshold must be one its owners
-can meet. Its owners, threshold, nonce, modules (50 to a page, with a warning
-when there are more) and guard are read from the contract; a Safe shows its
-modules and guard, which can move or block funds outside the threshold. Owner
-wallets sign the `SafeTx`; an EIP-712 or `eth_sign` signature from another
-owner is accepted, an approved-hash or contract signature refused. An owner
-wallet executes it and pays the gas. A session built here sends the coin; one
+must delegate to one of the ten official singletons (six 1.3.0, four 1.4.1) and
+report that singleton's version, and its threshold must be one its owners can
+meet. Its owners, threshold, nonce, modules (50 to a page, with a warning when
+there are more) and guard are read from the contract; a Safe shows its modules
+and guard, which can move or block funds outside the threshold. Owner wallets
+sign the `SafeTx`; an EIP-712 or `eth_sign` signature from another owner is
+accepted, an approved-hash or contract signature refused. An owner wallet
+executes it in a send of its own, whose review states the most its gas costs;
+one submitted is not executed again. A session built here sends the coin; one
 read from another owner may call another contract. `transfer` and
 `transferFrom` show who is paid and how much of the token, `approve` and
 `increaseAllowance` the spender and the allowance, with a warning for one of
-2⁹⁶ − 1 or more, for one that adds to another and for tokens taken from
-another account; coin sent along is a row of its own. `setApprovalForAll`
-granting a collection is warned of by its operator. Any other call, or one
-whose arguments are not exactly the standard's, shows its contract, coin and
-data in hex with a warning that it is not decoded. A call to the Safe itself that carries
-data is refused, whatever its selector: changing owners, threshold, modules,
-guard or fallback handler is the Safe calling itself, and any other data
-reaches its fallback handler as the Safe. One with no data, which pays the
-Safe or cancels a nonce, is reviewed like any other.
-Safe deployment and delegate calls are not offered. Nor is a gas refund out
-of the Safe: a transaction with any of `safeTxGas`, `baseGas`, `gasPrice`,
-`gasToken` or `refundReceiver` set, which would pay `refundReceiver` beyond
-the call its review shows, is refused when read from another owner.
+2⁹⁶ − 1 or more, for one that adds to another and for tokens taken from another
+account; coin sent along is a row of its own. `setApprovalForAll` granting a
+collection is warned of by its operator. Any other call, or one whose arguments
+are not exactly the standard's, shows its contract, coin and data in hex with a
+warning that it is not decoded. A call to the Safe itself that carries data is
+refused, whatever its selector: changing owners, threshold, modules, guard or
+fallback handler is the Safe calling itself, and any other data reaches its
+fallback handler as the Safe. One with no data, which pays the Safe or cancels
+a nonce, is reviewed like any other. Safe deployment and delegate calls are not
+offered. Nor is a gas refund out of the Safe: a transaction with any of
+`safeTxGas`, `baseGas`, `gasPrice`, `gasToken` or `refundReceiver` set, which
+would pay `refundReceiver` beyond the call its review shows, is refused when
+read from another owner.
 
 ## Solana
 
@@ -1494,12 +1521,15 @@ on.
 
 **Token accounts.** An empty token account can be closed for its rent, up to
 twenty a transaction, which pays one signature's fee; one that holds tokens,
-has another owner or close authority, is frozen or holds withheld transfer fees
-is refused. The network takes the fee, and checks what it leaves the owner,
-before the closed accounts' rent comes back, so a closure is refused when it is
-built and again before it is signed when the owner's SOL does not pay the fee,
-or when what the fee leaves, or what the whole transaction leaves, is above
-nothing and below an empty account's rent-exempt minimum.
+has another owner or close authority, holds withheld transfer fees or a
+confidential balance not emptied, or has extensions that cannot be read is
+refused; a frozen one is closed. Each account is read again before signing, and
+one that is gone or can no longer be closed refuses the closure. The network
+takes the fee, and checks what it leaves the owner, before the closed accounts'
+rent comes back, so a closure is refused when it is built and again before it
+is signed when the owner's SOL does not pay the fee, or when what the fee
+leaves, or what the whole transaction leaves, is above nothing and below an
+empty account's rent-exempt minimum.
 
 **Staking.** Wallet-controlled stake account creation and delegation, full
 deactivation, unlocked withdrawal and simulated excess-lamport withdrawal. The
@@ -1597,9 +1627,10 @@ meets alone covers the contract. `AccountPermissionUpdate` is not offered.
 failed, as expired, once its expiration is a minute behind the device's clock
 and a verified node's newest solidified block, and that node, whose receipts
 hold a transaction of the block the send references and one of that newest
-block, holds the send in neither its receipts nor its transactions. A node
-without that history leaves it pending, as does a reference block or newest
-block that is empty; one that finds the send gives its outcome.
+block, holds the send in neither its receipts nor its transactions. A block
+that is empty is passed over for the nearest before it, at most 20 back. A node
+without that history leaves it pending, as does a run of 20 empty blocks; one
+that finds the send gives its outcome.
 
 **History.** TronGrid: TRX, TRC-10 and TRC-20 transfers.
 
@@ -1690,8 +1721,9 @@ another signer, is refused when it is built or imported and again before each
 signature and the submission when its fee passes that ceiling, its payment
 would not create its destination or lacks a tag the destination requires, or
 the account's balance above its reserve, from one read of the validated ledger,
-does not cover the amount and fee. An ordinary send is refused before signing
-when the master key is disabled. `SignerListSet` is not offered.
+does not cover the amount and fee. A submitted one no status read finds is
+closed as a send is. An ordinary send is refused before signing when the master
+key is disabled. `SignerListSet` is not offered.
 
 ## Stellar
 
@@ -2015,28 +2047,30 @@ learn the device's IP address around Tor.
 
 A transaction to sign is read in full or refused: its body is hashed as the
 page wrote it, and every input and collateral input is looked up on Koios. Its
-review is what it does to the wallet: the ADA and assets that come back to
-the account's addresses less everything the wallet's keys give up, its fee, each output to an address that is not the
-wallet's and whether a script holds it, the ADA of collateral the wallet loses
-if a script fails (tokens on a collateral input of the wallet's must come back
-to it in the collateral return, or the transaction is refused), what it mints
-and burns, what its certificates and withdrawals do
-to the wallet's stake key, its CIP-20 message, whether it runs scripts, the
-address each of the wallet's keys signs for, and whether other keys must sign
-too. What the wallet signs for and what it debits are one set: each input
-and collateral input under a payment key it signs with, wherever it lies (an
-enterprise address of that key or one naming another stake key included),
-and each reward withdrawal and deposit refund whose credential it signs
-for. An output counts as the wallet's only at an address the account lists,
-and a registration's deposit counts as leaving. A Shelley deregistration
-(certificate 1) of a credential the wallet signs for is refused: its refund
-is the deposit the ledger recorded, which the transaction does not state;
-Conway's (certificate 8) names it. The wallet signs with the payment
-key of each of its addresses an input, collateral input or required signer
-names, and, in a phrase wallet, with its stake key where a certificate,
-withdrawal or required signer names it (a Shelley stake registration needs
-none); a key only another wallet holds needs `partialSign`, and a transaction
-the wallet holds no key for is refused.
+review is what it does to the wallet: the ADA and assets that come back to the
+account's addresses less everything the wallet's keys give up, its fee, each
+output to an address that is not the wallet's and whether a script holds it,
+the ADA of collateral the wallet loses if a script fails (tokens on a
+collateral input of the wallet's must come back to it in the collateral return,
+or the transaction is refused), what it mints and burns, what its certificates
+and withdrawals do to the wallet's stake key, its CIP-20 message, whether it
+runs scripts, the address each of the wallet's keys signs for, and whether
+other keys must sign too. Each input a script locks and each reward a script's
+account pays out is listed with what it holds, since the wallet's signature may
+be what unlocks it; neither is counted in the wallet's change. What the wallet
+signs for and what it debits are one set: each input and collateral input under
+a payment key it signs with, wherever it lies (an enterprise address of that
+key or one naming another stake key included), and each reward withdrawal and
+deposit refund whose credential it signs for. An output counts as the wallet's
+only at an address the account lists, and a registration's deposit counts as
+leaving. A Shelley deregistration (certificate 1) of a credential the wallet
+signs for is refused: its refund is the deposit the ledger recorded, which the
+transaction does not state; Conway's (certificate 8) names it. The wallet signs
+with the payment key of each of its addresses an input, collateral input or
+required signer names, and, in a phrase wallet, with its stake key where a
+certificate, withdrawal or required signer names it (a Shelley stake
+registration needs none); a key only another wallet holds needs `partialSign`,
+and a transaction the wallet holds no key for is refused.
 
 The user approves a digest of the request and its review, and core reviews the
 request again before signing: one whose inputs were spent or whose review
@@ -2126,8 +2160,8 @@ failed, as expired, once its expiration is a minute behind the device's clock
 and a verified node, whose latest ledger is dated at or past it, holds the
 sender's sequence number at the transaction's and has no record of it. Another
 sequence number, or the transaction in the node's pool, leaves it pending; one
-the node finds takes its outcome. A coin or fungible-asset transfer and a
-delegation-pool call close so; a MultiKey session's submission does not.
+the node finds takes its outcome. A coin or fungible-asset transfer, a
+delegation-pool call and a MultiKey session's submission close so.
 
 **History.** The public address Indexer for received, submitted and orderless
 transactions, with fullnode network verification.
@@ -2215,9 +2249,13 @@ jetton's confirmation also checks the token-delivery action.
 wallet, whose signers and threshold are read from the contract: the first
 signer's wallet proposes the order, attaching 0.2 TON, and the others approve
 it on chain, attaching 0.1 TON each; the approval meeting the threshold
-executes it. Only the order is passed between signers. An order lasts from ten
-minutes to a year, seven days by default. `update_multisig_params` and
-multisigs that take orders by arbitrary number are not offered.
+executes it. Only the order is passed between signers. The review states the
+forwarding fee the multisig pays. An order that its balance does not cover,
+amount and fee, is refused when it is built, when it is proposed at a threshold
+of one and at the last approval, since the contract would execute it and send
+nothing. An order lasts from ten minutes to a year, seven days by default.
+`update_multisig_params` and multisigs that take orders by arbitrary number are
+not offered.
 
 **Test network.** No built-in history of TON itself (its TON Center archive
 answered no request on 2026-11-26); jetton history is built in.
@@ -2253,17 +2291,18 @@ leaves it pending.
 deposit. A send reads the recipient's NEP-145 `storage_balance_of`; when the
 token has not registered it, the transaction calls `storage_deposit` with
 `registration_only` and `storage_balance_bounds().min` before `ft_transfer`,
-its budget covers both calls and the deposit is reviewed as part of the cost. A
-contract that answers neither query is refused. A recipient named by an
-account that does not exist is refused: the contract would register and
-credit the name, for whoever creates it; an implicit account, named by its
-key, is paid whether or not the network holds it yet. The recipient's
-registration is checked again before signing or submitting. A wallet lists the token
-contracts its NearBlocks inventory, holdings and history name that hold a
-NEP-145 deposit while the account holds none of their token, and returns one
-deposit per transaction with `storage_unregister`: empty arguments, so never
-`force`, and one yoctoNEAR. A held balance or a missing deposit is refused, and
-both are read again before signing or submitting.
+its budget covers both calls and the deposit is quoted and reviewed as part of
+the cost: a build above the quote is refused, and so is a deposit above 0.1
+NEAR. A contract that answers neither query is refused. A recipient named by an
+account that does not exist is refused: the contract would register and credit
+the name, for whoever creates it; an implicit account, named by its key, is
+paid whether or not the network holds it yet. The recipient's registration is
+checked again before signing or submitting. A wallet lists the token contracts
+its NearBlocks inventory, holdings and history name that hold a NEP-145 deposit
+while the account holds none of their token, and returns one deposit per
+transaction with `storage_unregister`: empty arguments, so never `force`, and
+one yoctoNEAR. A held balance or a missing deposit is refused, and both are
+read again before signing or submitting.
 
 **Access keys.** A wallet lists its account's access keys. An Ed25519
 function-call key can be deleted; a full-access key is listed only.
@@ -2619,17 +2658,16 @@ memos.
 Calibration the wallet is a `t1` account at `m/44'/1'/{account}'/0/0`, as Glif
 and Zondax derive it.
 
-**Addresses.** A wallet pays `f1`, `f2`, `f3` and `f410f` addresses: an
-`f410f` address, or an `f2` actor whose `DelegatedAddress` a verified node
-reports as one, with `InvokeEVM`, anything else with method 0. On Calibration
-the same are written under `t`. An `f0` ID address is refused at build: it
-carries no checksum, and until its tipset is final a reorganization can give
-its number to another actor. The other network's prefix, `0x…`, mixed case or
-a non-canonical address is refused. A message names no network, so one signed
-on either network is valid on the other at the same nonce; a phrase derives a
-different key on each (coin type 461 and 1). A key a wallet signs with on one
-network is refused on the other, whether imported, copied or derived along a
-custom path.
+**Addresses.** A wallet pays `f1`, `f2`, `f3` and `f410f` addresses: an `f410f`
+address, or an `f2` actor whose `DelegatedAddress` two verified nodes report as
+one, with `InvokeEVM`, anything else with method 0. On Calibration the same are
+written under `t`. An `f0` ID address is refused at build: it carries no
+checksum, and until its tipset is final a reorganization can give its number to
+another actor. The other network's prefix, `0x…`, mixed case or a non-canonical
+address is refused. A message names no network, so one signed on either network
+is valid on the other at the same nonce; a phrase derives a different key on
+each (coin type 461 and 1). A key a wallet signs with on one network is refused
+on the other, whether imported, copied or derived along a custom path.
 
 **Transfers.** The message is DAG-CBOR, signed with recoverable secp256k1 over
 BLAKE2b-256 of its CID. Gas is the node's estimate, its gas limit times fee cap

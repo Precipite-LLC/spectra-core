@@ -69,17 +69,13 @@ fn each_stage_has_one_next_step() {
     assert_eq!(next(artifact(SendStage::Signed, &[]), None), Broadcast);
     let pending = || Some(record("send", "pending", true));
     assert_eq!(
-        next(artifact(SendStage::Signed, &[Rejected]), pending()),
-        Rebroadcast
-    );
-    assert_eq!(
         next(artifact(SendStage::Signed, &[Uncertain]), pending()),
         Rebroadcast
     );
     // One node's acceptance ends the stages, whatever the others said.
     assert_eq!(
         next(
-            artifact(SendStage::Signed, &[Rejected, Accepted]),
+            artifact(SendStage::Signed, &[Uncertain, Accepted]),
             pending()
         ),
         Done
@@ -97,10 +93,10 @@ fn each_stage_has_one_next_step() {
 }
 
 /// One status for every page: a settled record first, then the stage, then
-/// what the nodes said, an acceptance over an uncertain answer over a refusal.
+/// what the nodes said, an acceptance over any other answer.
 #[test]
 fn each_progress_has_one_status() {
-    use SubmissionOutcome::{Accepted, Rejected, Uncertain};
+    use SubmissionOutcome::{Accepted, Uncertain};
     let status = |artifact, record| SendProgress::of(artifact, record).status;
     let pending = || Some(record("send", "pending", true));
     assert_eq!(
@@ -112,14 +108,7 @@ fn each_progress_has_one_status() {
         SendStatus::Signed
     );
     assert_eq!(
-        status(artifact(SendStage::Signed, &[Rejected]), pending()),
-        SendStatus::Rejected
-    );
-    assert_eq!(
-        status(
-            artifact(SendStage::Signed, &[Rejected, Uncertain]),
-            pending()
-        ),
+        status(artifact(SendStage::Signed, &[Uncertain]), pending()),
         SendStatus::Uncertain
     );
     assert_eq!(
@@ -180,7 +169,7 @@ fn only_what_was_never_submitted_is_offered_to_be_discarded() {
         assert!(can(&stage, &[], Some(record("other", "confirmed", true))));
         assert!(!can(&stage, &[], Some(record("send", "failed", true))));
     }
-    for outcome in [Rejected, Uncertain, Accepted] {
+    for outcome in [Uncertain, Accepted] {
         for record in [None, Some(record("send", "failed", true))] {
             assert!(!can(
                 &SendStage::Signed,
@@ -195,7 +184,7 @@ fn only_what_was_never_submitted_is_offered_to_be_discarded() {
 #[test]
 fn only_the_artifacts_own_record_counts() {
     let progress = SendProgress::of(
-        artifact(SendStage::Signed, &[SubmissionOutcome::Rejected]),
+        artifact(SendStage::Signed, &[SubmissionOutcome::Uncertain]),
         Some(record("other", "confirmed", true)),
     );
     assert!(progress.transaction.is_none());
@@ -211,7 +200,7 @@ fn a_rebroadcast_needs_a_submission_and_its_records_consent() {
     };
     assert!(can(
         SendStage::Signed,
-        &[Rejected],
+        &[Uncertain],
         Some(record("send", "pending", true))
     ));
     assert!(can(
@@ -221,10 +210,10 @@ fn a_rebroadcast_needs_a_submission_and_its_records_consent() {
     ));
     assert!(!can(
         SendStage::Signed,
-        &[Rejected],
+        &[Uncertain],
         Some(record("send", "pending", false))
     ));
-    assert!(!can(SendStage::Signed, &[Rejected], None));
+    assert!(!can(SendStage::Signed, &[Uncertain], None));
     assert!(!can(
         SendStage::Signed,
         &[],
@@ -232,7 +221,7 @@ fn a_rebroadcast_needs_a_submission_and_its_records_consent() {
     ));
     assert!(!can(
         SendStage::Prepared,
-        &[Rejected],
+        &[Uncertain],
         Some(record("send", "pending", true))
     ));
 }

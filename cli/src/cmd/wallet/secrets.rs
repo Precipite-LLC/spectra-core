@@ -4,7 +4,8 @@
 use clap::Args;
 use colored::Colorize as _;
 use serde::Serialize;
-use spectra_core::service::{SeedPhraseReveal, WalletKeyKind};
+use spectra_core::derivation::setup::WalletSecretFormat;
+use spectra_core::service::{SeedPhraseReveal, UnreadableStore, WalletKeyKind};
 use spectra_core::store::state::WalletSigning;
 
 use super::{render_secret_warning, render_words};
@@ -22,6 +23,19 @@ pub struct ExportArgs {
     /// full viewing key). `wallet actions` lists what a wallet has.
     #[arg(long, value_name = "KIND")]
     key: Option<String>,
+    /// Confirm printing the wallet's secret in plain text.
+    #[arg(long)]
+    yes: bool,
+    #[command(flatten)]
+    password: PasswordArgs,
+}
+
+#[derive(Args)]
+pub struct SalvageArgs {
+    /// Print this wallet's seed phrase or private key; without an id, list
+    /// the wallets.
+    #[arg(value_name = "WALLET_ID")]
+    wallet_id: Option<String>,
     /// Confirm printing the wallet's secret in plain text.
     #[arg(long)]
     yes: bool,
@@ -68,7 +82,7 @@ struct KeyReport {
     account_key: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     viewing_key: Option<String>,
-    format: spectra_core::derivation::setup::WalletSecretFormat,
+    format: WalletSecretFormat,
     #[serde(skip)]
     value: String,
 }
@@ -127,20 +141,33 @@ pub fn export(ctx: &Ctx, out: Out, args: ExportArgs) -> CliResult<()> {
         let export = ctx
             .rt
             .block_on(service.export_wallet_key(wallet.id, kind, password))?;
-        let named = |wanted: Kind| (kind == wanted).then(|| export.value.clone());
-        return out.report(&KeyReport {
-            private_key: named(Kind::PrivateKey),
-            spend_key: named(Kind::MoneroSpendKey),
-            view_key: named(Kind::MoneroViewKey),
-            account_key: named(Kind::AccountPublicKey),
-            viewing_key: named(Kind::ZcashViewingKey),
-            format: export.format.format,
-            value: export.value,
-        });
+        return report_key(out, kind, export.format.format, export.value);
     }
+    report_phrase(out, service.reveal_seed_phrase(wallet.id, password)?)
+}
 
-    // Core answers why a phrase is not revealed; the words are the CLI's.
-    let seed_phrase = match service.reveal_seed_phrase(wallet.id, password)? {
+fn report_key(
+    out: Out,
+    kind: WalletKeyKind,
+    format: WalletSecretFormat,
+    value: String,
+) -> CliResult<()> {
+    use WalletKeyKind as Kind;
+    let named = |wanted: Kind| (kind == wanted).then(|| value.clone());
+    out.report(&KeyReport {
+        private_key: named(Kind::PrivateKey),
+        spend_key: named(Kind::MoneroSpendKey),
+        view_key: named(Kind::MoneroViewKey),
+        account_key: named(Kind::AccountPublicKey),
+        viewing_key: named(Kind::ZcashViewingKey),
+        format,
+        value,
+    })
+}
+
+/// Core answers why a phrase is not revealed; the words are the CLI's.
+fn report_phrase(out: Out, reveal: SeedPhraseReveal) -> CliResult<()> {
+    let seed_phrase = match reveal {
         SeedPhraseReveal::Phrase { phrase } => phrase,
         SeedPhraseReveal::NotStored => {
             return Err(CliError::rejected("this wallet stores no seed phrase"));
@@ -156,6 +183,104 @@ pub fn export(ctx: &Ctx, out: Out, args: ExportArgs) -> CliResult<()> {
         }
     };
     out.report(&PhraseReport { seed_phrase })
+}
+
+/// The wallets a store that does not open still names.
+#[derive(Serialize)]
+struct SalvageReport {
+    #[serde(flatten)]
+    store: UnreadableStore,
+}
+
+impl Report for SalvageReport {
+    fn render(&self) {
+        println!();
+        for wallet in &self.store.wallets {
+            println!(
+                "  {}  {}",
+                wallet.name.as_deref().unwrap_or("(name lost)").bold(),
+                wallet
+                    .chain_id
+                    .map_or_else(|| out::hint("(network lost)"), out::chain),
+            );
+            let secret = match wallet.signing {
+                WalletSigning::SeedPhrase { .. } => "seed phrase",
+                WalletSigning::PrivateKey { .. } => "private key",
+                WalletSigning::WatchOnly => "none stored",
+            };
+            let password = if wallet.signing.requires_password() {
+                ", under its password"
+            } else {
+                ""
+            };
+            let passphrase = if wallet.has_passphrase {
+                "; its passphrase is needed too, and is not printed"
+            } else {
+                ""
+            };
+            out::wide_field(7, "id", &wallet.id);
+            if let Some(address) = &wallet.address {
+                out::wide_field(7, "address", &out::info(address).to_string());
+            }
+            let phrase = matches!(wallet.signing, WalletSigning::SeedPhrase { .. });
+            match &wallet.derivation_path {
+                Some(path) => out::wide_field(7, "path", &out::hint(path).to_string()),
+                None if phrase && wallet.chain_id.is_none() => out::wide_field(
+                    7,
+                    "path",
+                    "(lost) the phrase restores this wallet only on the path it had",
+                ),
+                None => {}
+            }
+            out::wide_field(7, "secret", &format!("{secret}{password}{passphrase}"));
+        }
+        println!("  {}", out::count(self.store.wallets.len(), "wallet"));
+        if !self.store.complete {
+            println!(
+                "  {} the stored data may hold wallets that are not listed here",
+                out::fail_mark()
+            );
+        }
+    }
+}
+
+/// List the wallets of a store `open_state` cannot read, or print one's
+/// secret, from the files as they are: nothing opens or changes the store.
+pub fn salvage(ctx: &Ctx, out: Out, args: SalvageArgs) -> CliResult<()> {
+    let service = ctx.unopened_service()?;
+    let store = ctx.rt.block_on(service.unreadable_store(ctx.db_path()))?;
+    let Some(id) = args.wallet_id else {
+        return out.report(&SalvageReport { store });
+    };
+    let signing = store
+        .wallets
+        .iter()
+        .find(|wallet| wallet.id == id)
+        .ok_or_else(|| CliError::rejected(format!("the stored data names no wallet {id:?}")))?
+        .signing;
+    let what = match signing {
+        WalletSigning::SeedPhrase { .. } => "seed phrase",
+        WalletSigning::PrivateKey { .. } => "private key",
+        WalletSigning::WatchOnly => {
+            return Err(CliError::rejected("nothing is stored to sign with it"));
+        }
+    };
+    if !args.yes {
+        return Err(CliError::unconfirmed(format!(
+            "prints your {what} in plain text"
+        )));
+    }
+    let password = signing
+        .requires_password()
+        .then(|| args.password.resolve())
+        .transpose()?;
+    if matches!(signing, WalletSigning::SeedPhrase { .. }) {
+        return report_phrase(out, service.reveal_seed_phrase(id, password)?);
+    }
+    let export =
+        ctx.rt
+            .block_on(service.export_unreadable_wallet_key(ctx.db_path(), id, password))?;
+    report_key(out, export.kind, export.format.format, export.value)
 }
 
 #[derive(Serialize)]

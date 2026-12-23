@@ -24,13 +24,21 @@ impl WalletService {
             });
             let asset = holding
                 .and_then(|holding| crate::send::SendAsset::of(holding, &state.token_preferences));
-            Ok(crate::send::validate_send_preflight(
+            let preflight = crate::send::validate_send_preflight(
                 wallet.is_some(),
                 asset.as_ref(),
                 holding.map_or("0", |h| h.amount.as_str()),
                 &destination_address,
                 &amount_input,
-            )?)
+            )?;
+            // An ENS name is judged by the address it resolves to, when the
+            // send is built.
+            crate::send::flow::refuse_lost_payment(
+                preflight.chain,
+                &preflight.normalized_destination_address,
+                preflight.token_contract_address.as_deref(),
+            )?;
+            Ok(preflight)
         })
         .await
     }
@@ -547,23 +555,32 @@ mod preflight_tests {
             )];
             state.wallets.push(wallet);
         }
-        let preflight = || {
+        let preflight = |to: &str| {
             service.send_submit_preflight(
                 "w1".into(),
                 format!("solana:spl:{mint}"),
-                "9xQeWvG816bUx9EPjHmaT23yvVM2ZWbrrpZb9PusVFin".into(),
+                to.into(),
                 "1".into(),
             )
         };
+        let holder = "HAgk14JpMQLgt6rVgv7cBQFJWFto5Dqxi472uT3DKpqk";
 
         assert!(
-            preflight().await.is_err(),
+            preflight(holder).await.is_err(),
             "an untracked mint is not sendable"
         );
         service.wallet_state.write().await.token_preferences =
             vec![known(Chain::Solana, standard, mint)];
-        let known_now = preflight().await.expect("a tracked mint is sendable");
+        let known_now = preflight(holder).await.expect("a tracked mint is sendable");
         assert_eq!(known_now.token_contract_address.as_deref(), Some(mint));
+        // Not to the mint itself, nor to an address no one can spend from.
+        for (to, reason) in [
+            (mint, "the token's own address"),
+            ("11111111111111111111111111111111", "belongs to no one"),
+        ] {
+            let refusal = preflight(to).await.unwrap_err().to_string();
+            assert!(refusal.contains(reason), "{refusal}");
+        }
     }
 
     /// A wallet or holding core cannot find is refused, not guessed at.
@@ -625,7 +642,6 @@ mod review_value_tests {
         SendExecutionRequest {
             chain_id: chain,
             wallet_id: "w".into(),
-            password: None,
             to_address: String::new(),
             amount_str: amount.into(),
             contract_address: contract.map(str::to_string),

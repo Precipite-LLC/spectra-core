@@ -8,7 +8,7 @@ use zeroize::Zeroizing;
 
 use super::seed_envelope::{Binding, Layer};
 use super::store::{SecretClass, SecretStore, SecretStoreError};
-use crate::store::wallet_domain::{SensitiveOverrides, WalletDerivationOverrides};
+use crate::store::wallet_domain::{SensitiveOverrides, WalletDerivationOverrides, WalletSigning};
 
 /// PBKDF2-HMAC-SHA256 iteration count for the password → master-key step.
 ///
@@ -376,6 +376,28 @@ fn is_stored(
 /// to decide would mean identifying key material by its shape.
 pub fn is_sealed(store: &dyn SecretStore, wallet_id: &str) -> Result<bool, WalletSecretError> {
     is_stored(store, wallet_id, Blob::Salt)
+}
+
+/// What is stored for this wallet to sign with. Says what the store holds,
+/// whatever the wallet's row says of it.
+pub fn stored_signing(
+    store: &dyn SecretStore,
+    wallet_id: &str,
+) -> Result<WalletSigning, WalletSecretError> {
+    let password_protected = is_sealed(store, wallet_id)?;
+    Ok(if is_stored(store, wallet_id, Blob::Seed)? {
+        WalletSigning::SeedPhrase { password_protected }
+    } else if is_stored(store, wallet_id, Blob::PrivateKey)? {
+        WalletSigning::PrivateKey { password_protected }
+    } else {
+        WalletSigning::WatchOnly
+    })
+}
+
+/// Whether a passphrase or a custom HMAC key is stored beside the phrase,
+/// without which the phrase derives another wallet.
+pub fn has_overrides(store: &dyn SecretStore, wallet_id: &str) -> Result<bool, WalletSecretError> {
+    is_stored(store, wallet_id, Blob::Overrides)
 }
 
 /// The caller's password for reading, refused when it is blank.

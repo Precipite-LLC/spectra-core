@@ -299,6 +299,51 @@ impl LightwalletdSession {
             .address_utxos)
     }
 
+    /// The id and height of each transaction mined from block `start`
+    /// through `end` that pays `address` or spends what it held. Asked by the
+    /// call's first name: `GetTaddressTransactions` is newer than some
+    /// servers.
+    pub(crate) async fn address_transactions(
+        &mut self,
+        address: &str,
+        start: u32,
+        end: u32,
+    ) -> Result<Vec<([u8; 32], u32)>, ApiError> {
+        let block = |height: u32| {
+            Some(service::BlockId {
+                height: u64::from(height),
+                hash: vec![],
+            })
+        };
+        let mut stream = self
+            .client
+            .get_taddress_txids(service::TransparentAddressBlockFilter {
+                address: address.to_string(),
+                range: Some(service::BlockRange {
+                    start: block(start),
+                    end: block(end),
+                    pool_types: vec![],
+                }),
+            })
+            .await
+            .map_err(status)?
+            .into_inner();
+        let mut transactions = Vec::new();
+        while let Some(raw) = stream.message().await.map_err(status)? {
+            // Any branch reads the id, as in [`Self::transaction`].
+            let transaction = Transaction::read(raw.data.as_slice(), BranchId::Nu5)
+                .map_err(|error| ApiError::decode(format!("lightwalletd: transaction: {error}")))?;
+            let height = u32::try_from(raw.height)
+                .ok()
+                .filter(|height| (start..=end).contains(height))
+                .ok_or_else(|| {
+                    ApiError::decode("lightwalletd: a transaction outside the blocks asked for")
+                })?;
+            transactions.push((*transaction.txid().as_ref(), height));
+        }
+        Ok(transactions)
+    }
+
     /// A transaction by id, with the height it was mined at; `None` when
     /// the server does not know it. Bytes that are not the transaction
     /// `txid` names ([`bound_transaction`]) are refused.
@@ -353,7 +398,7 @@ impl LightwalletdSession {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     fn info(chain_name: &str, sapling_activation_height: u64) -> service::LightdInfo {
@@ -503,11 +548,20 @@ mod tests {
 
     /// A lightwalletd on loopback that names `chain_name` as its network and
     /// answers whatever it was set to, right or wrong.
-    struct Server {
+    pub(crate) struct Server {
         chain_name: &'static str,
         sapling_activation_height: u64,
-        /// The bytes `GetTransaction` answers for each id.
-        transactions: Vec<([u8; 32], Vec<u8>)>,
+        pub(crate) tip: u64,
+        /// The bytes `GetTransaction` answers for each id, and the height it
+        /// gives them all.
+        pub(crate) transactions: Vec<([u8; 32], Vec<u8>)>,
+        pub(crate) height: u64,
+        /// The height and id of each transaction a compact block lists.
+        pub(crate) listed: Vec<(u64, [u8; 32])>,
+        /// The bytes and height of each transaction `GetTaddressTxids`
+        /// answers, and the one address it answers for.
+        pub(crate) moved: Vec<(Vec<u8>, u64)>,
+        pub(crate) address: String,
         /// The height `GetTreeState` answers with, whatever was asked.
         tree_height: Option<u64>,
     }
@@ -524,7 +578,7 @@ mod tests {
                 }
                 .encode_to_vec(),
                 "GetLatestBlock" => service::BlockId {
-                    height: 3_623_400,
+                    height: self.tip,
                     hash: vec![],
                 }
                 .encode_to_vec(),
@@ -537,7 +591,7 @@ mod tests {
                         .ok_or_else(|| tonic::Status::not_found("transaction not found"))?;
                     service::RawTransaction {
                         data: data.clone(),
-                        height: 3_623_300,
+                        height: self.height,
                     }
                     .encode_to_vec()
                 }
@@ -553,6 +607,71 @@ mod tests {
                 }
                 _ => return Err(tonic::Status::unimplemented(method.to_string())),
             })
+        }
+
+        /// The compact blocks of a `GetBlockRange`, each the child of the
+        /// one before.
+        fn blocks(&self, request: &[u8]) -> Vec<Result<Vec<u8>, tonic::Status>> {
+            use prost::Message;
+            let range = service::BlockRange::decode(request).unwrap();
+            let hash = |height: u64| [&[0; 24][..], &height.to_be_bytes()].concat();
+            (range.start.unwrap().height..=range.end.unwrap().height)
+                .map(|height| {
+                    let listed = self.listed.iter().filter(|(at, _)| *at == height);
+                    Ok(CompactBlock {
+                        height,
+                        hash: hash(height),
+                        prev_hash: hash(height - 1),
+                        vtx: listed
+                            .map(|(_, txid)| {
+                                zcash_client_backend::proto::compact_formats::CompactTx {
+                                    txid: txid.to_vec(),
+                                    ..Default::default()
+                                }
+                            })
+                            .collect(),
+                        ..Default::default()
+                    }
+                    .encode_to_vec())
+                })
+                .collect()
+        }
+
+        /// The transactions of a `GetTaddressTxids`.
+        fn moved(&self, request: &[u8]) -> Vec<Result<Vec<u8>, tonic::Status>> {
+            use prost::Message;
+            let asked = service::TransparentAddressBlockFilter::decode(request).unwrap();
+            self.moved
+                .iter()
+                .filter(|_| asked.address == self.address)
+                .map(|(data, height)| {
+                    Ok(service::RawTransaction {
+                        data: data.clone(),
+                        height: *height,
+                    }
+                    .encode_to_vec())
+                })
+                .collect()
+        }
+    }
+
+    /// A `GetBlockRange` or a `GetTaddressTxids`.
+    struct Streamed(Arc<Server>, String);
+
+    impl tonic::server::ServerStreamingService<Vec<u8>> for Streamed {
+        type Response = Vec<u8>;
+        type ResponseStream =
+            futures::stream::Iter<std::vec::IntoIter<Result<Vec<u8>, tonic::Status>>>;
+        type Future =
+            std::future::Ready<Result<tonic::Response<Self::ResponseStream>, tonic::Status>>;
+
+        fn call(&mut self, request: tonic::Request<Vec<u8>>) -> Self::Future {
+            let request = request.into_inner();
+            let items = match self.1.as_str() {
+                "GetBlockRange" => self.0.blocks(&request),
+                _ => self.0.moved(&request),
+            };
+            std::future::ready(Ok(tonic::Response::new(futures::stream::iter(items))))
         }
     }
 
@@ -572,7 +691,7 @@ mod tests {
     }
 
     /// `server` on a loopback port, as an endpoint URL.
-    async fn serve(server: Server) -> String {
+    pub(crate) async fn serve(server: Server) -> String {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let port = listener.local_addr().unwrap().port();
         let server = Arc::new(server);
@@ -591,10 +710,16 @@ mod tests {
                                     .next()
                                     .unwrap_or_default()
                                     .to_string();
+                                let mut grpc =
+                                    tonic::server::Grpc::new(crate::api::hedera_hapi::RawCodec);
+                                let streams = ["GetBlockRange", "GetTaddressTxids"];
                                 Ok::<_, std::convert::Infallible>(
-                                    tonic::server::Grpc::new(crate::api::hedera_hapi::RawCodec)
-                                        .unary(Unary(server, method), request)
-                                        .await,
+                                    if streams.contains(&method.as_str()) {
+                                        grpc.server_streaming(Streamed(server, method), request)
+                                            .await
+                                    } else {
+                                        grpc.unary(Unary(server, method), request).await
+                                    },
                                 )
                             }
                         },
@@ -610,11 +735,16 @@ mod tests {
         format!("http://127.0.0.1:{port}")
     }
 
-    fn server(chain_name: &'static str, sapling_activation_height: u64) -> Server {
+    pub(crate) fn server(chain_name: &'static str, sapling_activation_height: u64) -> Server {
         Server {
             chain_name,
             sapling_activation_height,
+            tip: 3_623_400,
             transactions: Vec::new(),
+            height: 3_623_300,
+            listed: Vec::new(),
+            moved: Vec::new(),
+            address: String::new(),
             tree_height: None,
         }
     }

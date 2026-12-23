@@ -111,6 +111,34 @@ fn members(
         .collect()
 }
 
+/// The most the multisig pays to send `transfer`, beside its amount
+/// ([`WalletService::ton_network_fee`]). Everything before that comes out of
+/// what the proposal attached: the order's deployment, storage and execution
+/// (`calculate_order_processing_cost`), its rest then joining the multisig's
+/// balance. The transfer itself leaves in mode 3, whose forwarding the
+/// multisig pays apart from the amount.
+fn transfer_fee(chain: Chain, transfer: &TonTransferOrder) -> Result<u128, SpectraBridgeError> {
+    WalletService::ton_network_fee(
+        chain,
+        &raw(&transfer.destination),
+        transfer.comment.as_deref(),
+    )
+}
+
+/// Refuse a transfer `balance` does not cover with its fee. Mode 3 ignores
+/// a message its sender cannot pay for: the order would be executed, and
+/// spent, with nothing sent.
+fn require_payable(
+    chain: Chain,
+    transfer: &TonTransferOrder,
+    balance: u64,
+) -> Result<(), SpectraBridgeError> {
+    if u128::from(transfer.nanotons) + transfer_fee(chain, transfer)? > u128::from(balance) {
+        return Err(SpectraBridgeError::invalid("The multisig cannot pay this."));
+    }
+    Ok(())
+}
+
 pub(super) fn review(
     wallet: &WalletState,
     session: &TonSession,
@@ -120,6 +148,7 @@ pub(super) fn review(
     let transfer = TonTransferOrder::decode(&order)?;
     let signers = members(&session.signers, &session.approvals)?;
     let approved = signers.iter().filter(|signer| signer.signed).count() as u64;
+    let fee = transfer_fee(wallet.chain_id, &transfer)?;
     Ok(SessionReview {
         transaction_id: match session.seqno {
             Some(seqno) => {
@@ -145,7 +174,7 @@ pub(super) fn review(
             memo: transfer.comment,
             ..Default::default()
         }],
-        fee: "0".into(),
+        fee: fee.to_string(),
         sequence: session.seqno.map(|seqno| seqno.to_string()),
         expires_at: Some(session.expiration),
         expires_at_height: None,
@@ -302,19 +331,16 @@ impl WalletService {
                 "This multisig takes orders under any number; Spectra proposes none for it.",
             ));
         }
-        if nanotons > balance {
-            return Err(SpectraBridgeError::invalid("The multisig cannot pay this."));
-        }
-        let order = TonTransferOrder {
+        let transfer = TonTransferOrder {
             destination: (destination.workchain, destination.account_id),
             bounce: destination.bounceable,
             nanotons,
             comment: crate::send::payment_memo::PaymentMemo::ton_comment(spend.memo.as_ref())?
                 .map(str::to_string),
-        }
-        .order()?;
+        };
+        require_payable(chain, &transfer, balance)?;
         Ok(SessionBody::Ton(TonSession {
-            order: STANDARD.encode(order.to_boc()?),
+            order: STANDARD.encode(transfer.order()?.to_boc()?),
             expiration: crate::store::now_unix() as u64 + lifetime,
             seqno: None,
             signers: data.signers.iter().map(raw).collect(),
@@ -417,7 +443,7 @@ impl WalletService {
         wallet: &WalletState,
         stored: &mut StoredSession,
         signer_wallet_id: Option<String>,
-        password: Option<String>,
+        password: Option<zeroize::Zeroizing<String>>,
     ) -> Result<(), SpectraBridgeError> {
         let SessionBody::Ton(session) = &stored.body else {
             return Err(SpectraBridgeError::failure("not a TON session"));
@@ -468,8 +494,8 @@ impl WalletService {
                         "The multisig's signers changed since the order was built; build it again.",
                     ));
                 }
-                if refreshed.threshold == 1 && transfer.nanotons > balance {
-                    return Err(SpectraBridgeError::invalid("The multisig cannot pay this."));
+                if refreshed.threshold == 1 {
+                    require_payable(chain, &transfer, balance)?;
                 }
                 let seqno = data.next_order_seqno;
                 (
@@ -497,9 +523,7 @@ impl WalletService {
                 }
                 if state.approvals.len() + 1 >= usize::from(state.threshold) {
                     let (_, balance) = self.ton_multisig(wallet).await?;
-                    if transfer.nanotons > balance {
-                        return Err(SpectraBridgeError::invalid("The multisig cannot pay this."));
-                    }
+                    require_payable(chain, &transfer, balance)?;
                 }
                 (
                     ton::order_address(&multisig, seqno)?,
@@ -523,7 +547,11 @@ impl WalletService {
             ));
         }
         let identity = self
-            .resolve_send_identity(chain, &signer_wallet_id, password.as_deref())
+            .resolve_send_identity(
+                chain,
+                &signer_wallet_id,
+                password.as_deref().map(String::as_str),
+            )
             .await?;
         let key = identity.private_key_array::<32>()?;
         let public =

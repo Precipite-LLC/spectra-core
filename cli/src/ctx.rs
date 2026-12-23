@@ -17,9 +17,11 @@ use crate::error::{CliError, CliResult};
 
 /// How a command was told to read a secret.
 ///
-/// A seed phrase or password never arrives as a command-line argument: `ps`
-/// shows another user's arguments and the shell writes them to history, so an
-/// argument is the one channel that leaks by default.
+/// No secret arrives as a command-line argument: not a seed phrase or its
+/// passphrase, a private key, a viewing key or a password. `ps` shows another
+/// user's arguments and the shell writes them to history, so an argument is
+/// the one channel that leaks by default. A flag names the file or the
+/// variable that holds the secret instead.
 #[derive(Debug, Clone, Default)]
 pub struct SecretSource {
     /// Read from this file. `-` means standard input.
@@ -31,10 +33,37 @@ pub struct SecretSource {
 }
 
 impl SecretSource {
+    /// A secret the command needs.
+    pub fn resolve(&self, prompt: &str, file_flag: &str) -> CliResult<String> {
+        let secret = self.read(prompt, file_flag)?;
+        Ok(match self.file {
+            Some(_) => secret.trim().to_string(),
+            None => secret,
+        })
+    }
+
+    /// A secret the command does without: `None` when neither a file nor a
+    /// variable was named, and no prompt for it. One that was named and is
+    /// empty is refused rather than taken for none, as `-` reads once another
+    /// secret has used up stdin.
+    ///
+    /// Kept as written, but for the line ending of a file: spaces at either
+    /// end of a passphrase are part of it.
+    pub fn resolve_named(&self, prompt: &str, file_flag: &str) -> CliResult<Option<String>> {
+        if self.file.is_none() && self.env.is_none() {
+            return Ok(None);
+        }
+        let secret = self.read(prompt, file_flag)?;
+        if secret.is_empty() {
+            return Err(CliError::usage(format!("the {prompt} is empty")));
+        }
+        Ok(Some(secret))
+    }
+
     /// Errors rather than prompting when stdin is not a terminal: a CLI
     /// blocked on a hidden prompt in CI is indistinguishable from one that
     /// hung.
-    pub fn resolve(&self, prompt: &str, file_flag: &str) -> CliResult<String> {
+    fn read(&self, prompt: &str, file_flag: &str) -> CliResult<String> {
         if let Some(path) = &self.file {
             return read_secret_file(path);
         }
@@ -147,6 +176,7 @@ impl PasswordArgs {
     }
 }
 
+/// What the file says, without its last line ending.
 fn read_secret_file(path: &str) -> CliResult<String> {
     let raw = if path == "-" {
         let mut buffer = String::new();
@@ -158,7 +188,8 @@ fn read_secret_file(path: &str) -> CliResult<String> {
         std::fs::read_to_string(path)
             .map_err(|e| CliError::failure(format!("could not read {path}: {e}")))?
     };
-    Ok(raw.trim().to_string())
+    let secret = raw.strip_suffix('\n').unwrap_or(&raw);
+    Ok(secret.strip_suffix('\r').unwrap_or(secret).to_string())
 }
 
 /// Create the data directory and keep it, and the databases in it, to their

@@ -138,54 +138,6 @@ impl WalletService {
         Ok(status)
     }
 
-    /// Where a broadcast EVM transaction has got to.
-    ///
-    /// `Ok(None)` means the node has no receipt yet, which is what pending
-    /// looks like and is not an error. A receipt with `status: "0x0"` is a
-    /// transaction that was mined and reverted — confirmed *and* failed — and
-    /// the distinction matters, because a history summary can only say the
-    /// hash appeared and would show a reverted send as successful.
-    ///
-    /// Not exported: the pending-status poll is core's own loop, and its only
-    /// caller.
-    pub async fn evm_transaction_status(
-        &self,
-        chain_id: crate::registry::Chain,
-        tx_hash: String,
-    ) -> Result<Option<crate::send::flow::EvmReceiptClassification>, SpectraBridgeError> {
-        let chain = evm_network(chain_id)?;
-        let eps = self
-            .endpoints_for(chain, &[EndpointCapability::Verification])
-            .await?;
-        let client = EvmClient::new(eps, chain.evm_chain_id()?);
-        let receipt = client
-            .fetch_receipt(&tx_hash)
-            .await
-            .map_err(SpectraBridgeError::from)?;
-        Ok(
-            receipt.map(|receipt| crate::send::flow::EvmReceiptClassification {
-                is_confirmed: receipt.is_confirmed,
-                is_failed: receipt.is_failed,
-                block_number: receipt.block_number.map(|n| n as i64),
-                cost: if chain.evm_rollup_fee_model().is_none() {
-                    crate::store::EvmReceiptCost::from_receipt(
-                        receipt.gas_used.as_deref(),
-                        receipt.effective_gas_price_wei.as_deref(),
-                        chain.native_decimals(),
-                    )
-                } else {
-                    crate::store::EvmReceiptCost::from_rollup_receipt(
-                        receipt.gas_used.as_deref(),
-                        receipt.effective_gas_price_wei.as_deref(),
-                        receipt.l1_fee_wei.as_deref(),
-                        receipt.operator_fee_wei.as_deref(),
-                        chain.native_decimals(),
-                    )
-                },
-            }),
-        )
-    }
-
     // Internal JSON-returning helpers (not exported to Swift — the typed
     // wrappers above in the exported impl block call these and translate
     // the JSON into UniFFI records at the boundary).

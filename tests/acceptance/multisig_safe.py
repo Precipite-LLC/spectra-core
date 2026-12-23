@@ -5,9 +5,10 @@ directories.
 The Safe is watched as an address and its policy read from the node (the
 official 1.4.1 proxy and singleton, three owners, threshold two). Owner P0
 builds a transaction and signs it; owner P1, in its own data directory,
-reads P0's copy and signs; P0 joins P1's copy and executes it once, paying
-the gas, and the session keeps the executing transaction's hash: a second
-submission is refused as already submitted.
+reads P0's copy and signs; P0 joins P1's copy, builds the transaction that
+executes it, whose review states the most its gas costs that owner, and
+signs and broadcasts it as any send. It is in the owner's history, the
+session shows its hash, and a second execution is refused.
 
 Core's tests own the rules: hashes and calldata as protocol-kit makes them,
 official proxies, owners, thresholds, nonces, modules and guards
@@ -116,16 +117,21 @@ if __name__ == '__main__':
         by_p1 = p1.sign(at_p1, 'Owner')
         assert by_p1['complete'], by_p1
 
-        # P0 joins P1's copy and executes once, paying the gas; the session
-        # keeps the executing transaction's hash and is not submitted again.
+        # P0 joins P1's copy and executes once, paying the gas it reviewed;
+        # the session shows that transaction's hash and is not run again.
         joined = p0.run('multisig', 'import', 'Safe', '--data', by_p1['data'])['session']
         assert joined['id'] == created['id'] and signed_by(joined) == sorted(OWNERS[:2]), joined
-        executed = p0.run('multisig', 'submit', created['id'], '--executor', 'Owner', '--yes')['session']
+        execute = ['multisig', 'execute', created['id'], '--executor', 'Owner']
+        built = p0.run(*execute)['artifact']
+        assert not submitted and built['operation']['kind'] == 'execute_safe', built
+        fee = built['review']['network_fee']
+        assert fee['bound'] == 'at_most' and float(fee['amount']) > 0, built
+        p0.sign_and_broadcast(built, node.url)
         assert len(submitted) == 1, submitted
-        assert executed['submittedTxid'] == transaction_hash(submitted[0]), executed
-        refusal = p0.fail('multisig', 'submit', created['id'], '--executor', 'Owner', '--yes', code=REJECTED)
+        executed = transaction_hash(submitted[0])
+        assert p0.run('multisig', 'show', created['id'])['session']['submittedTxid'] == executed
+        refusal = p0.fail(*execute, code=REJECTED)
         assert refusal['error'] == 'This session was already submitted.', refusal
-        assert p0.run('multisig', 'show', created['id'])['session']['submittedTxid'] == executed['submittedTxid']
         assert len(submitted) == 1, submitted
     print('PASS safe: policy read from the node; two owners sign in their own data directories, the copies join '
-          'and an owner executes once; a second submission refused')
+          'and an owner executes once in a send of its own; a second execution refused')

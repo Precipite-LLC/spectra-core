@@ -457,3 +457,142 @@ fn an_output_spent_in_the_pool_leaves_the_balance() {
     wallet.pool_spent = vec![spent.key_image.clone().unwrap()];
     assert_eq!(wallet.balance().unwrap(), before - amount);
 }
+
+/// A daemon ready to send through whose fee rates are 20,000, 80,000,
+/// 320,000 and 4,000,000 piconero per unit of weight, slowest first. It
+/// answers nothing else, so a quote that asked for decoys fails.
+async fn quoting_daemon() -> MockServer {
+    let daemon = MockServer::start().await;
+    Mock::given(any())
+        .respond_with(|request: &wiremock::Request| {
+            if request.url.path() == "/get_info" {
+                return ResponseTemplate::new(200)
+                    .set_body_json(json!({"nettype": "mainnet", "synchronized": true}));
+            }
+            let body: serde_json::Value = request.body_json().unwrap();
+            let result = |id: &serde_json::Value, result| {
+                json!({"jsonrpc": "2.0", "id": id, "result": result})
+            };
+            // The batch the client asks a daemon's support with.
+            if let Some(batch) = body.as_array() {
+                let answers: Vec<_> = batch
+                    .iter()
+                    .map(|call| result(&call["id"], json!("00".repeat(32))))
+                    .collect();
+                return ResponseTemplate::new(200).set_body_json(answers);
+            }
+            let answer = match body["method"].as_str() {
+                Some("hard_fork_info") => json!({"version": 16}),
+                Some("get_fee_estimate") => json!({"status": "OK", "fee": 20_000,
+                    "fees": [20_000, 80_000, 320_000, 4_000_000], "quantization_mask": 10_000}),
+                _ => return ResponseTemplate::new(500),
+            };
+            ResponseTemplate::new(200).set_body_json(result(&body["id"], answer))
+        })
+        .mount(&daemon)
+        .await;
+    daemon
+}
+
+/// A send at another priority, or with further recipients, is reviewed at
+/// the most the transaction they make can pay, which the build is held to
+/// and the warning goes by; the most it sends leaves out what they are paid.
+#[tokio::test]
+async fn a_monero_send_with_options_is_reviewed_at_the_fee_they_cost() {
+    use crate::send::monero_local::{accounts, fee_bound};
+    use crate::send::{FeePriority, SendOptions, SendPayment};
+    use ::monero_wallet::{address::SubaddressIndex, interface::prelude::FeeRate, send::Change};
+    let daemon = quoting_daemon().await;
+    let (service, _database) = service(&daemon).await;
+    let mut import = commit(Chain::Monero, WalletImportKind::Phrase, "Phrase");
+    import.seed_phrase = Some(crate::derivation::phrase::test_phrase(Chain::Monero).to_string());
+    import.password = Some(PASSWORD.into());
+    import.restore_height = Some(0);
+    let id = service.import_wallets(import).await.unwrap().wallets[0]
+        .id
+        .clone();
+    let mut wallet = fixture_wallet();
+    wallet.wallet_id = id.clone();
+    let view = crate::secrets::wallet::load_scan_key(&*service.secrets().unwrap(), &id)
+        .unwrap()
+        .unwrap();
+    let key = cache_key(&id, &hex::decode(view.as_str()).unwrap());
+    service.save_monero(None, &wallet, &key).await.unwrap();
+    let xmr = |units: u64| crate::amount::decimal::from_units(units.into(), 12);
+    let holding = service
+        .hold_coin(&id, &xmr(wallet.balance().unwrap()))
+        .await;
+
+    let other = "44AFFq5kSiGBoZ4NMDwYtN18obc8AemS33DBLWs3H7otXft3XjrpDtQGv7SqSsaBYBb98uNbr2VBBEt7f2wfn3RVGQBEP3A";
+    let (amount, further) = (50_000_000_000_u64, 30_000_000_000_u64);
+    let review = |options| {
+        service.review_owned_send(crate::service::send_review::SendReviewInput {
+            wallet_id: id.clone(),
+            holding_key: holding.clone(),
+            amount: xmr(amount),
+            destination: other.into(),
+            overrides: None,
+            memo: None,
+            options,
+        })
+    };
+    let outputs = accounts(&wallet).unwrap().remove(&0).unwrap();
+    let address = |text: &str| MoneroAddress::from_str_with_unchecked_network(text).unwrap();
+    let pair = service
+        .monero_view_keys(&id, Chain::Monero, &wallet.sender)
+        .unwrap()
+        .unwrap()
+        .pair()
+        .unwrap();
+    let bound = |rate, spent: usize, payments: &[(MoneroAddress, u64)]| {
+        let change = Change::new(pair.clone(), SubaddressIndex::new(0, 0));
+        let rate = FeeRate::new(rate, 10_000).unwrap();
+        fee_bound(rate, &outputs[..spent], payments, change).unwrap()
+    };
+
+    let plain = review(None).await.unwrap();
+    let fee = bound(80_000, 1, &[(address(other), amount)]);
+    assert_eq!(plain.request.fee_amount, Some(xmr(fee)));
+    assert_eq!(plain.fee_warning, None);
+
+    let priced = review(Some(SendOptions {
+        fee_priority: Some(FeePriority::Fastest),
+        additional_payments: vec![SendPayment {
+            address: wallet.sender.clone(),
+            amount: xmr(further),
+            memo: None,
+        }],
+        ..Default::default()
+    }))
+    .await
+    .unwrap();
+    let paid = [(address(other), amount), (address(&wallet.sender), further)];
+    let fee = xmr(bound(4_000_000, 1, &paid));
+    let preview = priced.preview.unwrap();
+    assert_eq!(preview.estimated_network_fee, fee);
+    assert_eq!(priced.request.fee_amount.as_ref(), Some(&fee));
+    assert!(matches!(
+        &priced.fee_warning,
+        Some(crate::send::stages::ReviewWarning::HighFee { fee: high, amount: sent, .. })
+            if *high == fee && *sent == xmr(amount + further)
+    ));
+    let held: u64 = outputs.iter().map(|o| o.commitment().amount).sum();
+    assert_eq!(
+        preview.max_sendable,
+        xmr(held - further - bound(4_000_000, outputs.len(), &paid))
+    );
+
+    // The further recipients count against the balance too.
+    let refused = review(Some(SendOptions {
+        additional_payments: vec![SendPayment {
+            address: wallet.sender.clone(),
+            amount: xmr(held),
+            memo: None,
+        }],
+        ..Default::default()
+    }))
+    .await
+    .unwrap_err()
+    .to_string();
+    assert!(refused.contains("Insufficient XMR"), "{refused}");
+}

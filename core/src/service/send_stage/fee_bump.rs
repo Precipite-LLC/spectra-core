@@ -608,7 +608,6 @@ impl WalletService {
         let request = crate::send::SendExecutionRequest {
             chain_id: chain,
             wallet_id: wallet_id.to_string(),
-            password: None,
             to_address: sender.clone(),
             amount_str: units(selection.change),
             contract_address: None,
@@ -1068,7 +1067,7 @@ impl WalletService {
     /// has written what it read, and with a read of each replaced send of a
     /// conflict one of whose records the poll found due (`due`), the pending
     /// one being the poll's own to read. `None` reads nothing: after a
-    /// history merge, which may have confirmed a replaced send. What changed
+    /// history merge, which confirms none of a conflict's sends. What changed
     /// a conflict's outcome is returned, as the poll returns its own.
     pub(in crate::service) async fn settle_replacements(
         &self,
@@ -1233,7 +1232,7 @@ impl WalletService {
                     }
                     let asked =
                         matches!(&scope, Settle::Conflict { txid: asked, .. } if asked == txid);
-                    match self.agreed_status(chain, *txid).await {
+                    match self.agreed_utxo_status(chain, &txid.to_string()).await {
                         Ok(status) if status.txid.parse::<Txid>().ok() == Some(*txid) => {
                             reads.insert(*txid, status);
                         }
@@ -1313,25 +1312,6 @@ impl WalletService {
         .map_err(SpectraBridgeError::failure)??;
         self.record_status_changes(&mut changes).await;
         Ok(changes)
-    }
-
-    /// Whether the transaction `txid` is confirmed, by two of the chain's
-    /// endpoints where it has two
-    /// ([`crate::api::utxo::UtxoClient::fetch_agreed_tx_status`]): what a
-    /// read here confirms fails its rivals, which nothing polls after, and
-    /// frees their coins.
-    async fn agreed_status(
-        &self,
-        chain: Chain,
-        txid: Txid,
-    ) -> Result<UtxoTxStatus, SpectraBridgeError> {
-        let configured = self
-            .configured_chain_endpoints(chain, &[EndpointCapability::Verification])
-            .await;
-        let endpoints = self.network_checks.admit_every(chain, configured).await?;
-        Ok(crate::api::utxo::UtxoClient::new(chain, endpoints)
-            .fetch_agreed_tx_status(&txid.to_string())
-            .await?)
     }
 
     /// The stored records on `chain`.
@@ -1599,6 +1579,8 @@ impl Settlement {
     ///   reads failed, replaced by it, and each pending send spending its
     ///   outputs failed for that ancestor's replacement, as when the
     ///   replacement was accepted: one send of the conflict counts as sent.
+    ///   It replaced the send it names and, where no node accepted that one,
+    ///   the send that one names in turn.
     ///   The poll goes on reading the failed ones while one is pending.
     /// - More than one confirmed, which the chain cannot hold: nothing
     ///   changes.
@@ -1704,31 +1686,45 @@ impl Settlement {
             }
             [] => {
                 for &replacement in &members {
-                    let send = &sends[replacement];
-                    let Some(replaced) = send.replaces.and_then(|txid| {
-                        members
-                            .iter()
-                            .copied()
-                            .find(|&index| sends[index].txid == txid)
-                    }) else {
+                    if !sends[replacement].accepted {
                         continue;
-                    };
-                    if !send.accepted {
-                        continue;
+                    }
+                    let mut replaced = Vec::new();
+                    let mut last = replacement;
+                    for _ in group {
+                        let Some(next) = sends[last].replaces.and_then(|txid| {
+                            group
+                                .iter()
+                                .copied()
+                                .find(|&index| sends[index].txid == txid)
+                        }) else {
+                            break;
+                        };
+                        replaced.push(next);
+                        last = next;
+                        if sends[next].accepted {
+                            break;
+                        }
                     }
                     let hash = hash_of(self, replacement);
-                    if self.rows[&sends[replaced].id].status == TransactionStatus::Pending {
-                        let failure = TransactionFailure::Replaced {
-                            transaction_hash: hash.clone(),
-                        };
-                        self.set(
-                            &sends[replaced].id,
-                            TransactionStatus::Failed,
-                            Some(failure),
-                            false,
-                        );
+                    for &index in &replaced {
+                        if self
+                            .record(wallet, &sends[index])
+                            .is_some_and(|record| record.status == TransactionStatus::Pending)
+                        {
+                            let failure = TransactionFailure::Replaced {
+                                transaction_hash: hash.clone(),
+                            };
+                            self.set(
+                                &sends[index].id,
+                                TransactionStatus::Failed,
+                                Some(failure),
+                                false,
+                            );
+                        }
                     }
-                    for index in spending(&spends, BTreeSet::from([sends[replaced].txid])) {
+                    let evicted = replaced.iter().map(|&index| sends[index].txid).collect();
+                    for index in spending(&spends, evicted) {
                         if self
                             .record(wallet, &sends[index])
                             .is_some_and(|record| record.status == TransactionStatus::Pending)

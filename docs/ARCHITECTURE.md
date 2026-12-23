@@ -348,22 +348,25 @@ harness live in `tests/acceptance/`, and the independent SDK generators for that
 data, with one `package.json`, in `tests/vectors/`; their instructions are in
 [`tests/README.md`](../tests/README.md).
 
-Each layer reports failures in its own `thiserror` enum:
-`api::error::ApiError` (transport, status, decode, rejected, no endpoint,
-invalid input), `derivation::error::DerivationError`, `send::error::SendError`
-(which wraps the first two and adds `InsufficientFunds`, `Invalid` and
-`Internal`), `wallet_db::error::DbError`, `registry::RegistryError` and, in
-`secrets/`, `SecretStoreError`, `EnvelopeError` and `WalletSecretError`. Each
-converts into `SpectraBridgeError` at the FFI, choosing `Network`, `Decode`,
-`InvalidInput` or `Failure` where the error is raised, so the front end branches
-on a variant rather than a message. `StoreUnreadable`, the fifth variant, comes only
-from `open_state`, so a front end can offer `discard_state`, which refuses any
-store that does not fail so. There is no
-conversion from a bare string: a new error names its category. Functions that
-take a caller's closure, such as `WalletDatabase::with_connection`, are generic
-over the caller's error type (`E: From<DbError>`). Embedded catalogs are
-validated on first use and panic when broken, since a broken embedded file is a
-build defect.
+Each layer reports failures in its own `thiserror` enum: `api::error::ApiError`
+(transport, status, decode, rejected, no endpoint, invalid input),
+`derivation::error::DerivationError`, `send::error::SendError` (which wraps the
+first two and adds `InsufficientFunds`, `Invalid` and `Internal`),
+`wallet_db::error::DbError`, `registry::RegistryError` and, in `secrets/`,
+`SecretStoreError`, `EnvelopeError` and `WalletSecretError`. Each converts into
+`SpectraBridgeError` at the FFI, choosing `Network`, `Decode`, `InvalidInput`
+or `Failure` where the error is raised, so the front end branches on a variant
+rather than a message. `StoreUnreadable`, the fifth variant, comes only from
+`open_state`: the file is damaged, or holds a row or table of another build's.
+A front end then lists its wallets with `unreadable_store`, gives each one's
+phrase or key with `reveal_seed_phrase` or `export_unreadable_wallet_key`, and
+offers `discard_state`, which refuses any store that does not fail so and,
+unless the caller accepts it, one whose wallets could not all be listed. There
+is no conversion from a bare string: a new error names its category. Functions
+that take a caller's closure, such as `WalletDatabase::with_connection`, are
+generic over the caller's error type (`E: From<DbError>`). Embedded catalogs
+are validated on first use and panic when broken, since a broken embedded file
+is a build defect.
 
 - `api/` owns every request to a chain service and the parsing of its answer:
   one module per `EndpointApi` (`api/esplora.rs`, `api/substrate_json_rpc/`,

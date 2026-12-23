@@ -12,6 +12,7 @@ use serde_json::{Value, json};
 
 use crate::api::http::{HttpClient, RetryProfile, race};
 use crate::api::utxo::{Txid, Utxo, UtxoBalance, UtxoHistoryEntry, UtxoStatus, UtxoTxStatus};
+use crate::registry::Chain;
 
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -111,6 +112,33 @@ impl BchRestClient {
 
     async fn get<T: serde::de::DeserializeOwned>(&self, path: &str) -> Result<T, ApiError> {
         self.client.get_path(&self.endpoints, path).await
+    }
+
+    /// Whether every server named `chain`'s network
+    /// ([`named_as`](crate::api::network::named_as)): `GET
+    /// /blockchain/getBlockchainInfo`'s `chain`, as Bitcoin Cash Node names
+    /// its networks (`CBaseChainParams`).
+    pub(crate) async fn verify_network(&self, chain: Chain) -> Result<bool, ApiError> {
+        #[derive(Deserialize)]
+        struct Info {
+            chain: Option<String>,
+            #[serde(rename = "blocks")]
+            _blocks: serde::de::IgnoredAny,
+        }
+        let expected = if chain.is_testnet() { "test" } else { "main" };
+        if self.endpoints.is_empty() {
+            return Err(ApiError::NoEndpoint);
+        }
+        let mut all = true;
+        for url in self.endpoints.iter() {
+            let named = self
+                .client
+                .get_path(std::slice::from_ref(url), "/blockchain/getBlockchainInfo")
+                .await
+                .map(|info: Info| info.chain);
+            all &= crate::api::network::named_as(chain, url, named, expected)?;
+        }
+        Ok(all)
     }
 
     /// The height of the chain's tip: `GET /blockchain/getBlockCount`.

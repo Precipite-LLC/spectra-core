@@ -73,9 +73,8 @@ impl WalletService {
             return Ok(None);
         };
         let receipt = self
-            .evm_transaction_status(chain, hash)
-            .await?
-            .filter(|receipt| receipt.is_confirmed);
+            .evm_send_status(chain, record.wallet_id.as_deref(), &hash)
+            .await?;
         let changes = self
             .settle_nonces(chain, Scope::Record(record, receipt.as_ref()))
             .await?;
@@ -189,12 +188,15 @@ impl WalletService {
             }
             let mut unread = false;
             for send in &group.sends {
-                match self.evm_transaction_status(chain, send.hash.clone()).await {
-                    Ok(Some(receipt)) if receipt.is_confirmed => {
+                match self
+                    .evm_send_status(chain, Some(&group.wallet), &send.hash)
+                    .await
+                {
+                    Ok(Some(receipt)) => {
                         receipts.insert(send.hash.clone(), receipt);
                         break;
                     }
-                    Ok(_) => {}
+                    Ok(None) => {}
                     Err(_) => unread = true,
                 }
             }
@@ -207,7 +209,15 @@ impl WalletService {
                 continue;
             }
             let hashes: Vec<String> = group.sends.iter().map(|send| send.hash.clone()).collect();
-            if client
+            // Two nodes have to say so, where the network has two.
+            let configured = self
+                .configured_chain_endpoints(chain, &[EndpointCapability::Verification])
+                .await;
+            let Ok(agreeing) = self.network_checks.admit_agreeing(chain, configured).await else {
+                continue;
+            };
+            let nodes = agreeing.into_iter().map(|node| node.url).collect();
+            if EvmClient::new(Arc::new(nodes), chain.evm_chain_id()?)
                 .nonce_used_by_another(sender, *nonce, &hashes)
                 .await
                 .is_ok_and(|used| used)

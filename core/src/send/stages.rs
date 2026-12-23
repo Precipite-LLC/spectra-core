@@ -132,10 +132,11 @@ pub enum SendStage {
     Signed,
 }
 
+/// What a submission to a node came to. A node's refusal is `Uncertain`: a
+/// transaction one node turns away can be valid later, or at another.
 #[derive(Debug, Clone, Serialize, Deserialize, uniffi::Enum, PartialEq, Eq)]
 pub enum SubmissionOutcome {
     Accepted,
-    Rejected,
     Uncertain,
 }
 
@@ -265,6 +266,9 @@ pub enum ReviewWarning {
         fee: String,
         /// Everything sent, an exact decimal of the asset sent.
         amount: String,
+        /// The symbol of the asset sent, which is not always the artifact's:
+        /// a Safe's execution moves what the Safe pays.
+        symbol: String,
         /// `fee` in `currency`, where its asset has a price.
         fee_value: Option<f64>,
         /// `amount` in `currency`, where the asset has a price.
@@ -283,9 +287,9 @@ const HIGH_FEE_LEAST_USD: f64 = 1.0;
 
 impl ReviewWarning {
     /// The warning that `fee`, what a review of `request` states the network
-    /// takes, is out of proportion to everything the request sends, or
-    /// `None`. Both reviews of a send ask here: the quote's and the built
-    /// transaction's.
+    /// takes, is out of proportion to everything the request sends, of the
+    /// asset `symbol` names, or `None`. Both reviews of a send ask here: the
+    /// quote's and the built transaction's.
     ///
     /// A fee paid in the asset sent is compared with the amount itself, unit
     /// for unit; any other by what `values` says the two are worth, and not
@@ -294,6 +298,7 @@ impl ReviewWarning {
     /// whose coins are worth nothing.
     pub(crate) fn high_fee(
         request: &super::SendExecutionRequest,
+        symbol: &str,
         fee: &str,
         values: &ReviewValues,
     ) -> Option<Self> {
@@ -316,6 +321,7 @@ impl ReviewWarning {
         is_high.then(|| Self::HighFee {
             fee: fee.to_string(),
             amount,
+            symbol: symbol.to_string(),
             fee_value: values.fee.display,
             amount_value: values.amount.display,
             currency: values.currency,
@@ -455,6 +461,21 @@ pub enum WalletOperation {
     /// Sets an ERC-20 allowance back to zero: `recipient` and `asset` are
     /// the token, and the prepared call is `approve(spender, 0)` on it.
     RevokeApproval { token: String, spender: String },
+    /// Executes a Safe transaction its owners signed: `recipient` is the
+    /// Safe, nothing is sent to it, and the prepared call is
+    /// `execTransaction` with exactly the transaction `transaction` names
+    /// and its owners' signatures. The sender, one of the owners, pays the
+    /// gas, which the Safe refunds none of.
+    ExecuteSafe {
+        /// The multisig session that holds the transaction.
+        session_id: String,
+        safe: String,
+        /// The hash the owners signed, `0x…`: it commits to the network, the
+        /// Safe and everything the transaction does.
+        transaction: String,
+        /// The Safe's nonce the transaction takes.
+        nonce: u64,
+    },
     /// Closes the account: it is removed and everything it holds, less the
     /// fee, goes to `destination`, the artifact's recipient; `amount` is
     /// what it held at the build, less the fee.
@@ -733,6 +754,7 @@ impl StoredSend {
             if sends_an_amount {
                 stored.view.review.warnings.extend(ReviewWarning::high_fee(
                     &stored.request,
+                    &stored.view.symbol,
                     &fee.amount,
                     &values,
                 ));
@@ -808,7 +830,7 @@ impl StoredSend {
                 ));
             }
         }
-        if self.request.password.is_some() || self.digest()? != self.view.review_digest {
+        if self.digest()? != self.view.review_digest {
             return Err(SendError::Invalid(
                 "Prepared transaction was altered; build and review again".into(),
             ));
@@ -880,6 +902,7 @@ impl StoredSend {
             ) => true,
             Some(
                 WalletOperation::RevokeApproval { .. }
+                | WalletOperation::ExecuteSafe { .. }
                 | WalletOperation::CloseAccount { .. }
                 | WalletOperation::CloseTokenAccounts { .. }
                 | WalletOperation::MergeCoins { .. }
@@ -1622,6 +1645,41 @@ impl StoredSend {
                 prepared.maximum_fee_wei()?,
                 AtMost,
             ),
+            // `execTransaction` on the Safe, with no value, of exactly the
+            // transaction whose hash is named: no gas refund, which would
+            // be a payment out of the Safe, and nothing the hash does not
+            // cover but the signatures.
+            (
+                WalletOperation::ExecuteSafe {
+                    safe,
+                    transaction,
+                    nonce,
+                    ..
+                },
+                PreparedPayload::Evm(prepared),
+            ) => {
+                use super::safe::{SafeTx, parse_address};
+                let address = parse_address(safe)?;
+                let named =
+                    crate::api::evm_safe::executed_call(&prepared.data).is_some_and(|call| {
+                        let tx = SafeTx {
+                            value: call.value,
+                            ..SafeTx::call(call.to, 0, call.data, *nonce)
+                        };
+                        tx.exec_calldata(&call.signatures) == prepared.data
+                            && format!("0x{}", hex::encode(tx.hash(prepared.chain_id, &address)))
+                                == *transaction
+                    });
+                fee(
+                    named
+                        && prepared.to.eq_ignore_ascii_case(safe)
+                        && self.view.recipient.eq_ignore_ascii_case(safe)
+                        && self.view.amount == "0"
+                        && prepared.value_wei == 0,
+                    prepared.maximum_fee_wei()?,
+                    AtMost,
+                )
+            }
             // Every transparent output moves to the wallet's own shielded
             // pool: no payment to anyone, the change is the amount.
             (

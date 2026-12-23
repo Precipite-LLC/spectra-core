@@ -225,7 +225,6 @@ impl Wallet {
         SendExecutionRequest {
             chain_id: self.chain,
             wallet_id: self.id.clone(),
-            password: None,
             to_address: to.into(),
             amount_str: amount.into(),
             contract_address: None,

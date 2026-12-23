@@ -78,9 +78,7 @@ pub(super) fn fee_within_review(
 /// higher fee than `request` was reviewed at ([`require_reviewed_fee`]). Its
 /// fee follows what it spends, and what is left over below the least output
 /// joins it, so coins that came or went since the quote raise it even at the
-/// reviewed rate, or beside a reviewed fee. A request whose options the quote
-/// did not price carries no such figure
-/// ([`crate::send::SendOptions::apply`]).
+/// reviewed rate, or beside a reviewed fee.
 fn require_quoted_spend(
     chain: Chain,
     request: &crate::send::SendExecutionRequest,
@@ -388,8 +386,8 @@ impl WalletService {
 
 impl WalletService {
     /// Refuse a broadcast through `endpoint` unless it is one of `chain`'s
-    /// broadcast endpoints and on its network. An endpoint whose API cannot
-    /// name its network ([`crate::api::network::asks_network`]) takes a
+    /// broadcast endpoints and on its network. An endpoint that does not name
+    /// its network ([`crate::api::network::NetworkChecks::names`]) takes a
     /// broadcast only when it is built in: its network was checked when it
     /// was added to the catalog.
     pub(in crate::service) async fn validate_broadcast_endpoint(
@@ -406,12 +404,11 @@ impl WalletService {
                 "Endpoint does not support broadcasts on the selected network",
             ));
         };
-        if crate::api::network::asks_network(chain, record.api) {
-            let endpoint = crate::api::endpoint::Endpoint {
-                api: record.api,
-                url: record.endpoint,
-            };
-            self.network_checks.admit(chain, vec![endpoint]).await?;
+        let endpoint = crate::api::endpoint::Endpoint {
+            api: record.api,
+            url: record.endpoint,
+        };
+        if self.network_checks.names(chain, &endpoint).await? {
             return Ok(());
         }
         if !self.built_in_endpoints().iter().any(|r| r.id == record.id) {

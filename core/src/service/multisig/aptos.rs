@@ -17,6 +17,8 @@ use super::{
 use crate::derivation::aptos_multikey::{AptosKey, AptosMultiKey};
 use crate::send::aptos as single;
 use crate::send::aptos_multikey::{self as aptos, AptosTransfer, MemberSignature};
+use crate::send::payload::SignedPayload;
+use crate::service::pending_status::UnlandedSend;
 use crate::store::state::WalletState;
 
 /// How long a session gathers signatures unless asked otherwise.
@@ -363,7 +365,7 @@ impl WalletService {
         wallet: &WalletState,
         stored: &mut StoredSession,
         signer_wallet_id: Option<String>,
-        password: Option<String>,
+        password: Option<zeroize::Zeroizing<String>>,
     ) -> Result<(), SpectraBridgeError> {
         let SessionBody::Aptos(session) = &stored.body else {
             return Err(SpectraBridgeError::failure("not an Aptos session"));
@@ -380,7 +382,11 @@ impl WalletService {
         let (policy, transfer, signatures) = read(wallet, session)?;
         self.aptos_unchanged(wallet, &policy, &transfer).await?;
         let identity = self
-            .resolve_send_identity(wallet.chain_id, &signer_wallet_id, password.as_deref())
+            .resolve_send_identity(
+                wallet.chain_id,
+                &signer_wallet_id,
+                password.as_deref().map(String::as_str),
+            )
             .await?;
         let seed = crate::send::keys::Ed25519Seed::from_hex(&identity.private_key_hex)?;
         let member = policy
@@ -421,29 +427,40 @@ impl WalletService {
         Ok(aptos::signed_transaction(&policy, &transfer, &signatures)?)
     }
 
-    /// Submit the session's signed transaction, the account read again
-    /// first. The transaction hash.
-    pub(super) async fn submit_aptos(
+    /// The session's signed transaction and its hash, the account read
+    /// again first.
+    pub(super) async fn finished_aptos(
         &self,
         wallet: &WalletState,
         session: &AptosSession,
-    ) -> Result<String, SpectraBridgeError> {
+    ) -> Result<(SignedPayload, String), SpectraBridgeError> {
         let (policy, transfer, _) = read(wallet, session)?;
         self.aptos_unchanged(wallet, &policy, &transfer).await?;
         let signed = Self::finalize_aptos(wallet, session)?;
         let hash = aptos::transaction_hash(&signed);
-        let accepted = self
-            .broadcast_raw(
-                wallet.chain_id,
-                crate::send::payload::SignedPayload::Hex(hex::encode(&signed)),
-            )
-            .await?;
-        if !accepted.eq_ignore_ascii_case(&hash) {
-            return Err(SpectraBridgeError::failure(
-                "The network accepted another transaction hash than the session's",
-            ));
+        Ok((SignedPayload::Hex(hex::encode(&signed)), hash))
+    }
+
+    /// Whether the session's transaction, submitted as `hash`, can no longer
+    /// land ([`Self::aptos_expired`]).
+    pub(super) async fn aptos_session_unlanded(
+        &self,
+        wallet: &WalletState,
+        session: &AptosSession,
+        hash: &str,
+    ) -> Result<UnlandedSend, SpectraBridgeError> {
+        if aptos::transaction_hash(&Self::finalize_aptos(wallet, session)?) != hash {
+            return Ok(UnlandedSend::Open);
         }
-        Ok(hash)
+        let (_, transfer, _) = read(wallet, session)?;
+        self.aptos_expired(
+            wallet.chain_id,
+            &format!("0x{}", hex::encode(transfer.sender)),
+            hash,
+            transfer.sequence,
+            transfer.expiration,
+        )
+        .await
     }
 }
 

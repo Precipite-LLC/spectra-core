@@ -214,7 +214,6 @@ async fn an_ordinary_send_the_master_key_cannot_make_alone_is_refused_before_it_
             token_standard: None,
             chain_id: CHAIN,
             wallet_id: "p0".into(),
-            password: None,
             to_address: recipient(),
             amount_str: "1".into(),
             contract_address: None,
@@ -317,7 +316,7 @@ async fn a_submission_short_of_the_payment_threshold_is_refused() {
     let by_p1 = sign(&service, &created, "p1").await.unwrap();
     assert_eq!((by_p1.signed_weight, by_p1.complete), (1, false));
     let refusal = service
-        .submit_multisig(created.id.clone(), None, None)
+        .submit_multisig(created.id.clone())
         .await
         .unwrap_err()
         .to_string();
@@ -401,7 +400,7 @@ async fn funds_and_the_destination_are_read_again_before_each_signature_and_the_
     assert!(complete.complete);
     selling("88.0000000");
     let refusal = service
-        .submit_multisig(created.id.clone(), None, None)
+        .submit_multisig(created.id.clone())
         .await
         .unwrap_err()
         .to_string();
@@ -410,7 +409,7 @@ async fn funds_and_the_destination_are_read_again_before_each_signature_and_the_
     selling("0.0000000");
     live.lock().unwrap().recipient_absent = true;
     let refusal = service
-        .submit_multisig(created.id.clone(), None, None)
+        .submit_multisig(created.id.clone())
         .await
         .unwrap_err()
         .to_string();
@@ -461,7 +460,7 @@ async fn an_imported_payment_is_held_to_the_fee_ceiling_and_the_funds() {
         .to_string();
     assert!(refusal.contains("above the 10000000 stroops"), "{refusal}");
     let refusal = service
-        .submit_multisig(created.id.clone(), None, None)
+        .submit_multisig(created.id.clone())
         .await
         .unwrap_err()
         .to_string();

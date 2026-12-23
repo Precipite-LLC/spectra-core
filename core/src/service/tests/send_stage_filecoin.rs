@@ -34,6 +34,8 @@ struct Node {
     /// a recipient with no actor yet, which the message creates.
     gas_per_value_byte: AtomicU64,
     new_actor_gas: AtomicU64,
+    /// Whether `StateGetActor` names an actor's `f410f` address.
+    names_delegated: std::sync::atomic::AtomicBool,
     /// Whether `StateSearchMsg` finds the pushed message mined.
     mined: std::sync::atomic::AtomicBool,
     pushed: Mutex<Vec<Value>>,
@@ -50,6 +52,7 @@ impl Node {
             fee_cap: AtomicU64::new(101_213),
             gas_per_value_byte: AtomicU64::new(0),
             new_actor_gas: AtomicU64::new(0),
+            names_delegated: true.into(),
             mined: false.into(),
             pushed: Mutex::new(Vec::new()),
         })
@@ -111,7 +114,8 @@ fn answer(node: &Node, method: &str, params: &Value) -> Value {
             SENDER => json!({"Nonce": node.executed_nonce.load(Ordering::SeqCst),
                              "Balance": "0", "DelegatedAddress": null}),
             ACTOR => json!({"Nonce": 3, "Balance": "0", "DelegatedAddress": null}),
-            EVM_ACTOR => json!({"Nonce": 0, "Balance": "0", "DelegatedAddress": ETHEREUM}),
+            EVM_ACTOR => json!({"Nonce": 0, "Balance": "0", "DelegatedAddress":
+                node.names_delegated.load(Ordering::SeqCst).then_some(ETHEREUM)}),
             _ => Value::Null,
         },
         "Filecoin.GasEstimateMessageGas" => {
@@ -229,6 +233,47 @@ async fn an_ethereum_style_recipient_is_paid_through_invoke_evm() {
     }
     // Nothing creates an actor at an actor address.
     assert!(refusal(wallet.build(wallet.request(NO_ACTOR, "1")).await).contains("No actor"));
+}
+
+/// What an actor address names is taken from two nodes, or the only one
+/// there is: where one leaves the actor's `f410f` address out, or cannot
+/// answer, the send is refused, at its build and again before it is signed,
+/// rather than sent to a contract without running its code.
+#[tokio::test]
+async fn what_an_actor_address_names_takes_two_nodes() {
+    let (first, second) = (Node::new(), Node::new());
+    let (wallet, server) = wallet(first).await;
+    let other = mock(second.clone()).await;
+    let serve = |endpoints: Vec<String>| {
+        wallet.service.serve(vec![crate::service::ChainEndpoints {
+            chain_id: Chain::Filecoin,
+            endpoints,
+            capabilities: EndpointCapability::ALL.to_vec(),
+        }])
+    };
+    let refused = format!("Filecoin servers do not agree on what {EVM_ACTOR} is. Try again later.");
+    serve(vec![server.uri(), other.uri()]).await.unwrap();
+    let request = || wallet.request(EVM_ACTOR, "1");
+    let built = wallet.build(request()).await.unwrap();
+    assert_eq!(
+        prepared(&wallet, &built).await.method,
+        crate::send::filecoin::METHOD_INVOKE_EVM
+    );
+    second.names_delegated.store(false, Ordering::SeqCst);
+    assert_eq!(refusal(wallet.build(request()).await), refused);
+    assert_eq!(refusal(wallet.sign(&built).await), refused);
+    // An address that says what it is needs no node's word.
+    wallet.build(wallet.request(ETHEREUM, "1")).await.unwrap();
+    serve(vec![server.uri(), "http://127.0.0.1:1".into()])
+        .await
+        .unwrap();
+    assert_eq!(
+        refusal(wallet.build(request()).await),
+        format!(
+            "Spectra asks two Filecoin servers what {EVM_ACTOR} is before it pays it, and fewer \
+             than two answered. Try again later."
+        )
+    );
 }
 
 /// An ID address is refused, whether or not an actor holds its number: it

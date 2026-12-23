@@ -4,46 +4,12 @@ use std::sync::Arc;
 
 use super::protocols::{StagedAmount, fee_within_review};
 use super::*;
+use crate::api::error::ApiError;
 use crate::api::lotus_json_rpc::{FilecoinGas, LotusClient};
 use crate::derivation::filecoin::FilecoinProtocol;
 use crate::send::filecoin::{FilecoinTransferTerms, MAX_FEE, estimate_message, transfer_method};
 use crate::send::payload::SignedPayload;
 use crate::send::preview_types::SendPreview;
-
-/// The method a transfer to `recipient` calls, from what the chain holds
-/// there. An actor address names an actor that already exists, since
-/// nothing creates one at it; a send to one that does not is refused. An ID
-/// address is refused: it carries no checksum, so a mistyped one names
-/// another actor, and until its tipset is final a reorganization can give
-/// its number to another actor.
-async fn recipient_method(
-    client: &LotusClient,
-    chain: Chain,
-    recipient: &str,
-) -> Result<u64, SpectraBridgeError> {
-    let protocol = crate::derivation::filecoin::decode_address(chain, recipient)?.protocol();
-    let ethereum_actor = match protocol {
-        FilecoinProtocol::Id => {
-            return Err(SpectraBridgeError::refused(
-                "%@ is an ID address: it carries no checksum, and the actor it names can change. Send to that actor's own address.",
-                [recipient],
-            ));
-        }
-        FilecoinProtocol::Actor => client
-            .fetch_actor(recipient)
-            .await?
-            .ok_or_else(|| {
-                SpectraBridgeError::refused("No actor exists at %@ to receive FIL.", [recipient])
-            })?
-            .delegated_address
-            .is_some_and(|address| {
-                crate::derivation::filecoin::decode_address(chain, &address)
-                    .is_ok_and(|address| address.protocol() == FilecoinProtocol::Delegated)
-            }),
-        _ => false,
-    };
-    Ok(transfer_method(protocol, ethereum_actor))
-}
 
 /// The nonce a transfer of `value` from `sender` to `recipient` with
 /// `method` is sent at, the sender's next, and the gas a node estimates for
@@ -111,6 +77,101 @@ fn insufficient(chain: Chain, required: u128) -> SpectraBridgeError {
 }
 
 impl WalletService {
+    /// The method a transfer to `recipient` calls, from what the chain holds
+    /// there. An actor address names an actor that already exists, since
+    /// nothing creates one at it; a send to one that does not is refused. An
+    /// ID address is refused: it carries no checksum, so a mistyped one names
+    /// another actor, and until its tipset is final a reorganization can give
+    /// its number to another actor.
+    async fn recipient_method(
+        &self,
+        chain: Chain,
+        recipient: &str,
+    ) -> Result<u64, SpectraBridgeError> {
+        let protocol = crate::derivation::filecoin::decode_address(chain, recipient)?.protocol();
+        let ethereum_actor = match protocol {
+            FilecoinProtocol::Id => {
+                return Err(SpectraBridgeError::refused(
+                    "%@ is an ID address: it carries no checksum, and the actor it names can change. Send to that actor's own address.",
+                    [recipient],
+                ));
+            }
+            FilecoinProtocol::Actor => self
+                .actor_is_ethereum_style(chain, recipient)
+                .await?
+                .ok_or_else(|| {
+                    SpectraBridgeError::refused(
+                        "No actor exists at %@ to receive FIL.",
+                        [recipient],
+                    )
+                })?,
+            _ => false,
+        };
+        Ok(transfer_method(protocol, ethereum_actor))
+    }
+
+    /// Whether the actor at `address` has an `f410f` address, so is an
+    /// Ethereum-style account or contract; `None` where there is no actor.
+    /// Its state is all that says so (`DelegatedAddress`), and a node that
+    /// leaves it out turns a contract's call into a bare send, which credits
+    /// the contract without running its code. So two servers have to say the
+    /// same, or the only one the network has.
+    async fn actor_is_ethereum_style(
+        &self,
+        chain: Chain,
+        address: &str,
+    ) -> Result<Option<bool>, SpectraBridgeError> {
+        let configured = self
+            .configured_chain_endpoints(chain, &[EndpointCapability::Verification])
+            .await;
+        let unsettled = || {
+            SpectraBridgeError::refused(
+                "Spectra asks two Filecoin servers what %@ is before it pays it, and fewer than \
+                 two answered. Try again later.",
+                [address],
+            )
+        };
+        let nodes: Vec<String> = self
+            .network_checks
+            .admit_agreeing(chain, configured)
+            .await
+            .map_err(|error| match error {
+                ApiError::Transport(_) => unsettled(),
+                error => error.into(),
+            })?
+            .into_iter()
+            .map(|node| node.url)
+            .collect();
+        let first = std::sync::OnceLock::new();
+        let last = crate::api::http::race_agreed(
+            &nodes,
+            |answer| first.get_or_init(|| *answer) == answer,
+            |node| async move {
+                let actor = LotusClient::new(Arc::new(vec![node]))
+                    .fetch_actor(address)
+                    .await?;
+                Ok::<_, SpectraBridgeError>(actor.map(|actor| {
+                    actor.delegated_address.is_some_and(|address| {
+                        crate::derivation::filecoin::decode_address(chain, &address)
+                            .is_ok_and(|address| address.protocol() == FilecoinProtocol::Delegated)
+                    })
+                }))
+            },
+        )
+        .await
+        .map_err(|error| match first.get() {
+            Some(_) => unsettled(),
+            None => error,
+        })?;
+        if first.get() != Some(&last) {
+            return Err(SpectraBridgeError::refused(
+                "Filecoin servers do not agree on what %@ is. Try again later.",
+                [address],
+            ));
+        }
+        Ok(last)
+    }
+
     async fn lotus_client(
         &self,
         chain: Chain,
@@ -130,7 +191,7 @@ impl WalletService {
             return Err(SpectraBridgeError::failure("Filecoin sends carry FIL only"));
         }
         let client = LotusClient::new(Arc::clone(&staged.eps));
-        let method = recipient_method(&client, chain, &request.to_address).await?;
+        let method = self.recipient_method(chain, &request.to_address).await?;
         // A node estimates gas by running the message, which fails without
         // the value to send.
         let balance = client.fetch_balance(sender).await?;
@@ -183,7 +244,7 @@ impl WalletService {
                 ],
             )
             .await?;
-        if recipient_method(&client, chain, &prepared.recipient).await? != prepared.method {
+        if self.recipient_method(chain, &prepared.recipient).await? != prepared.method {
             return Err(SpectraBridgeError::failure(
                 "Filecoin recipient changed; build and review again",
             ));
@@ -271,7 +332,7 @@ impl WalletService {
         let (fee, maximum_transfer_fee, fee_basis) = match transfer {
             Some((recipient, amount)) if balance > 0 => {
                 let priced = async {
-                    let method = recipient_method(&client, chain, recipient).await?;
+                    let method = self.recipient_method(chain, recipient).await?;
                     let price = async |amount: u128| {
                         let (_, gas) =
                             price_transfer(&client, address, recipient, amount, method).await?;

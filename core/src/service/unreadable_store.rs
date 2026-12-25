@@ -3,8 +3,8 @@
 //! The secrets are sealed apart from the store and stay whole when it is
 //! damaged or another build's, and only the store says which wallets they
 //! are. So before a front end discards it, core lists what it still names, and
-//! `reveal_seed_phrase` or `export_unreadable_wallet_key` gives each one's
-//! phrase or key.
+//! `reveal_seed_phrase`, `reveal_passphrase` or `export_unreadable_wallet_key`
+//! gives each one's phrase, passphrase or key.
 use super::*;
 use crate::store::state::WalletSigning;
 
@@ -30,9 +30,9 @@ pub struct UnreadableWallet {
     /// a phrase, which `reveal_seed_phrase` gives, a key, which
     /// `export_unreadable_wallet_key` gives, or nothing.
     pub signing: WalletSigning,
-    /// Whether a passphrase or custom HMAC key is sealed with the phrase. The
-    /// phrase alone then restores another wallet, and revealing it does not
-    /// give the passphrase.
+    /// Whether a passphrase or custom HMAC key is sealed with the phrase,
+    /// which `reveal_passphrase` gives. The phrase alone then restores
+    /// another wallet.
     pub has_passphrase: bool,
 }
 

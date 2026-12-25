@@ -96,11 +96,12 @@ webpki-roots = "1"
 hyper-util = { version = "0.1", features = ["tokio"] }
 tower = "0.5"
 http = "1"
-# Litecoin MWEB: BLAKE3 hashes, the scrypt of a header's proof of work, and
-# secp256k1-zkp's bulletproofs through Grin's binding (the library Litecoin's
-# own fork descends from). `zeroize` wipes a hasher that read a secret.
-blake3 = { version = "1", features = ["zeroize"] }
+# A wallet password's key, and a Litecoin header's proof of work.
 scrypt = { version = "0.11", default-features = false }
+# Litecoin MWEB: BLAKE3 hashes, and secp256k1-zkp's bulletproofs through
+# Grin's binding (the library Litecoin's own fork descends from). `zeroize`
+# wipes a hasher that read a secret.
+blake3 = { version = "1", features = ["zeroize"] }
 grin_secp256k1zkp = "0.8"
 rand = "0.8"
 tracing = "0.1"

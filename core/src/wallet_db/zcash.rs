@@ -22,6 +22,23 @@ pub(crate) fn zcash_rng() -> ZcashRng {
     UnwrapErr(SysRng)
 }
 
+/// The directory of the shielded databases kept beside the store at
+/// `database_path`, or `None` for a store not on disk. They are not
+/// encrypted, and a rescan finds what is in them again, so a front end keeps
+/// this directory out of any copy its device makes of the app's files.
+#[uniffi::export]
+pub fn shielded_state_directory(database_path: String) -> Option<String> {
+    let directory = shielded_directory(&database_path)?;
+    Some(directory.to_string_lossy().into_owned())
+}
+
+fn shielded_directory(database_path: &str) -> Option<PathBuf> {
+    Path::new(database_path)
+        .parent()
+        .filter(|_| database_path != ":memory:")
+        .map(|directory| directory.join("zcash"))
+}
+
 /// Where `wallet_id`'s shielded database lives.
 pub(crate) fn zcash_db_path(
     database: &WalletDatabase,
@@ -34,11 +51,9 @@ pub(crate) fn zcash_db_path(
     {
         return Err(DbError::Invalid("invalid wallet id".into()));
     }
-    let directory = Path::new(database.path())
-        .parent()
-        .filter(|_| database.path() != ":memory:")
+    let directory = shielded_directory(database.path())
         .ok_or_else(|| DbError::Invalid("Shielded funds need a database on disk".into()))?;
-    Ok(directory.join("zcash").join(format!("{wallet_id}.sqlite")))
+    Ok(directory.join(format!("{wallet_id}.sqlite")))
 }
 
 /// Open (creating or migrating) the shielded database at `path`.

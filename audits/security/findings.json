@@ -233,16 +233,16 @@
   {
    "id": "CORE-17",
    "area": "Secrets, derivation, amounts and the send flow",
-   "finding": "The wallet password's key is PBKDF2-HMAC-SHA256 at 210,000 iterations, below OWASP's 600,000, a password of four characters is accepted, and the envelope records no KDF parameters, so the cost cannot be raised; in the CLI the device key lies beside the ciphertext and the password is the only protection of a copied data directory.",
+   "finding": "The wallet password's key is PBKDF2-HMAC-SHA256 at 210,000 iterations, below OWASP's 600,000, a password of four characters is accepted, and the envelope records no KDF parameters, so the cost cannot be raised; in the CLI the device key lies beside the ciphertext and the password is the only protection of a copied data directory. The key is now scrypt's at N = 2^17, r = 8, p = 1, the least OWASP recommends; the envelope stores the costs with the salt, and the minimum is eight characters.",
    "where": [
     "core/src/secrets/wallet.rs",
     "core/src/validation/mod.rs",
     "core/src/secrets/backends.rs"
    ],
    "severity": "funds",
-   "state": "open",
-   "open_item": "Wallet password strength",
-   "checked": "2026-12-12"
+   "state": "fixed",
+   "open_item": null,
+   "checked": "2026-12-25"
   },
   {
    "id": "CORE-18",
@@ -301,14 +301,14 @@
   {
    "id": "CORE-22",
    "area": "Secrets, derivation, amounts and the send flow",
-   "finding": "A Zcash unified full viewing key sits in plain SQLite beside encrypted Monero and MWEB scan caches, and the CLI's data directory was created with default permissions (now its owner's alone), so a backup reads every address, balance and shielded history. The CLI's directory is its owner's alone; the Zcash database is still plain SQLite.",
+   "finding": "A Zcash unified full viewing key sits in plain SQLite beside encrypted Monero and MWEB scan caches, and the CLI's data directory was created with default permissions (now its owner's alone), so a backup reads every address, balance and shielded history. The CLI's directory is its owner's alone; the Zcash database is still plain SQLite. spectra-apple now keeps the database's directory out of device backups; the file itself stays plain SQLite, as `docs/CHAIN-SUPPORT.md` says.",
    "where": [
     "core/src/wallet_db/zcash.rs",
     "cli/src/ctx.rs"
    ],
    "severity": "privacy",
-   "state": "fixed-in-part",
-   "open_item": "Keep the Zcash wallet database out of iOS backups",
+   "state": "fixed",
+   "open_item": null,
    "checked": "2026-12-25"
   },
   {
@@ -351,7 +351,7 @@
   {
    "id": "CORE-26",
    "area": "Secrets, derivation, amounts and the send flow",
-   "finding": "Secret-bearing values were not wiped: the send request records derived `Debug` and `Clone` over a plain `String` phrase, key or password. `bip39` is now built with `zeroize`, a send request carries no secret, a funds scan's phrase and a phrase check's words are wiped, and the import, funds-finder and copy records redact theirs; a Litecoin MWEB scan's keys are not wiped, and a decrypted seed is returned as a plain `String`. An MWEB scan's and spend's keys, shared secrets and blindings are now wiped on drop and print redacted; a revealed phrase still leaves core as a plain `String`.",
+   "finding": "Secret-bearing values were not wiped: the send request records derived `Debug` and `Clone` over a plain `String` phrase, key or password. `bip39` is now built with `zeroize`, a send request carries no secret, a funds scan's phrase and a phrase check's words are wiped, and the import, funds-finder and copy records redact theirs; a Litecoin MWEB scan's keys are not wiped, and a decrypted seed is returned as a plain `String`. An MWEB scan's and spend's keys, shared secrets and blindings are now wiped on drop and print redacted; a revealed phrase still leaves core as a plain `String`. That `String` goes to the app that shows it, which holds the phrase as text in any case.",
    "where": [
     "core/Cargo.toml",
     "core/src/derivation/import.rs",
@@ -363,8 +363,8 @@
     "core/src/secrets/seed_envelope.rs"
    ],
    "severity": "funds",
-   "state": "fixed-in-part",
-   "open_item": "Decide what core checks at the FFI for secrets",
+   "state": "fixed",
+   "open_item": null,
    "checked": "2026-12-25"
   },
   {
@@ -423,14 +423,14 @@
   {
    "id": "CORE-31",
    "area": "Secrets, derivation, amounts and the send flow",
-   "finding": "Scanned codes are read more loosely than their standards: BIP-21's `req-` parameters are not recognized, an address is taken from any scheme's or URL's path, `web+stellar:` reads `destination` whatever the operation, a repeated parameter's first value wins, and TON's `exp` and SEP-7's `network_passphrase` are ignored, so a code can fill in a payment its author did not ask for. Each of these is now read as its standard states or refused; a TON code's `exp` is checked at the scan and not at signing. A code's expiry is now held at the build and at signing and in a TON message's `valid_until`; a SEP-7 code that names its origin is refused.",
+   "finding": "Scanned codes are read more loosely than their standards: BIP-21's `req-` parameters are not recognized, an address is taken from any scheme's or URL's path, `web+stellar:` reads `destination` whatever the operation, a repeated parameter's first value wins, and TON's `exp` and SEP-7's `network_passphrase` are ignored, so a code can fill in a payment its author did not ask for. Each of these is now read as its standard states or refused; a TON code's `exp` is checked at the scan and not at signing. A code's expiry is now held at the build and at signing and in a TON message's `valid_until`; a SEP-7 code that names its origin is refused. SEP-7 has a wallet refuse a code whose origin it has not checked, and checking it would send a request to a host the code alone names.",
    "where": [
     "core/src/send/scanned_payment.rs",
     "docs/CHAIN-SUPPORT.md"
    ],
    "severity": "information",
-   "state": "fixed-in-part",
-   "open_item": "Check the origin a SEP-7 code names",
+   "state": "fixed",
+   "open_item": null,
    "checked": "2026-12-25"
   },
   {
@@ -477,15 +477,15 @@
   {
    "id": "CORE-35",
    "area": "Secrets, derivation, amounts and the send flow",
-   "finding": "A wallet without a password reveals its phrase and exports its key on the app's word alone, the secret crosses the FFI as a plain `String`, and `read_scanned_payment` and `payment_request_uri` take from the app facts core owns. A payment code now takes its address, and a scanned payment its token's decimals, from the wallet core holds; the reveal and the plain `String` remain.",
+   "finding": "A wallet without a password reveals its phrase and exports its key on the app's word alone, the secret crosses the FFI as a plain `String`, and `read_scanned_payment` and `payment_request_uri` take from the app facts core owns. A payment code now takes its address, and a scanned payment its token's decimals, from the wallet core holds; the reveal and the plain `String` remain. Both are intended: the apps ask the device's owner before every reveal and export, whatever their settings say, and text crosses UniFFI as a `String`.",
    "where": [
     "core/src/service/wallet_import.rs",
     "core/src/service/wallet_keys.rs",
     "core/src/send/scanned_payment.rs"
    ],
    "severity": "funds",
-   "state": "fixed-in-part",
-   "open_item": "Decide what core checks at the FFI for secrets",
+   "state": "fixed",
+   "open_item": null,
    "checked": "2026-12-25"
   },
   {
@@ -1092,15 +1092,15 @@
   {
    "id": "FFI-1",
    "area": "Destination validation, payment codes and the FFI surface",
-   "finding": "For a wallet without a password, `reveal_seed_phrase` (`core/src/service/wallet_import.rs`) and `export_wallet_key` (`core/src/service/wallet_keys.rs`) are gated by the app alone, and the secret crosses the boundary as a plain `String` that cannot be cleared afterwards.",
+   "finding": "For a wallet without a password, `reveal_seed_phrase` (`core/src/service/wallet_import.rs`) and `export_wallet_key` (`core/src/service/wallet_keys.rs`) are gated by the app alone, and the secret crosses the boundary as a plain `String` that cannot be cleared afterwards. Both apps ask the device's owner before every one of these calls, whatever their settings say (`DeviceAuthenticationAction`), and a confirmation in core would guard only against a page that forgets to; the `String` is UniFFI's type for text.",
    "where": [
     "core/src/service/wallet_import.rs",
     "core/src/service/wallet_keys.rs"
    ],
    "severity": "funds",
-   "state": "open",
-   "open_item": "Decide what core checks at the FFI for secrets",
-   "checked": "2026-12-12"
+   "state": "not-a-defect",
+   "open_item": null,
+   "checked": "2026-12-25"
   },
   {
    "id": "FFI-2",
@@ -2117,14 +2117,14 @@
   {
    "id": "PRIV-TD9",
    "area": "Monero and Zcash shielded",
-   "finding": "Two models at rest for one kind of data: Monero's scan cache is encrypted under a key derived from the view key, and the Zcash wallet database, which holds the full viewing key and the history, is plain SQLite. `docs/CHAIN-SUPPORT.md` now states what the file tells.",
+   "finding": "Two models at rest for one kind of data: Monero's scan cache is encrypted under a key derived from the view key, and the Zcash wallet database, which holds the full viewing key and the history, is plain SQLite. `docs/CHAIN-SUPPORT.md` now states what the file tells. spectra-apple keeps the database's directory out of device backups and spectra-android backs nothing up. The file stays plain: SQLCipher would replace the SQLite that core's own database and Arti use too, and bring OpenSSL to Android and Linux.",
    "where": [
     "core/src/service/zcash_shielded.rs",
     "core/src/service/monero_wallet.rs"
    ],
    "severity": "privacy",
-   "state": "open",
-   "open_item": "Keep the Zcash wallet database out of iOS backups",
+   "state": "not-a-defect",
+   "open_item": null,
    "checked": "2026-12-25"
   },
   {

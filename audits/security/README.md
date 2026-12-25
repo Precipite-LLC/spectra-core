@@ -25,27 +25,27 @@ in `findings.json` changes with it. An id keeps its area's stem, and a
 one defect each from its own side, so the rows count findings as each area
 read them, not distinct defects.
 
-The 331 findings stand at 242 fixed, 29 fixed in part, 47 open and 13 not a
+The 331 findings stand at 247 fixed, 25 fixed in part, 44 open and 15 not a
 defect. The pass that compared every finding with the code again is the
 entry of 2026-12-12 in `notes.md`; the newest entry is its first.
 
 | At stake | Fixed | Fixed in part | Open | Not a defect |
 |---|---|---|---|---|
-| Funds: money can be lost or misdirected | 84 | 11 | 4 | 3 |
-| Information: the wallet shows something false | 57 | 7 | 2 | 2 |
+| Funds: money can be lost or misdirected | 87 | 9 | 2 | 4 |
+| Information: the wallet shows something false | 58 | 6 | 2 | 2 |
 | Availability: a send or a feature fails | 47 | 5 | 2 | 0 |
-| Privacy | 9 | 3 | 2 | 0 |
+| Privacy | 10 | 2 | 1 | 1 |
 | Debt: code that is untidy rather than wrong | 45 | 3 | 37 | 8 |
 
 | Area | Read against | Findings | Checked |
 |---|---|---|---|
-| [Secrets, derivation, amounts and the send flow](notes.md#secrets-derivation-amounts-and-the-send-flow-2026-12-12) | BIP-39 and SLIP-10, ARC-26, BIP-21 and BIP-321, OWASP's password storage guidance, SQLite's pragma documentation, the SDK vectors in `tests/vectors/` | 52: 32 fixed, 12 fixed in part, 8 open | 2026-12-25 |
+| [Secrets, derivation, amounts and the send flow](notes.md#secrets-derivation-amounts-and-the-send-flow-2026-12-12) | BIP-39 and SLIP-10, ARC-26, BIP-21 and BIP-321, OWASP's password storage guidance, SQLite's pragma documentation, the SDK vectors in `tests/vectors/` | 52: 37 fixed, 8 fixed in part, 7 open | 2026-12-25 |
 | [Staged send pipeline](notes.md#staged-send-pipeline-2026-12-12) | The stage invariants `docs/ARCHITECTURE.md` states, SQLite's pragma documentation, the XRP Ledger's submission and transaction cost documentation | 16: 10 fixed, 2 fixed in part, 3 open, 1 not a defect | 2026-12-25 |
-| [Destination validation, payment codes and the FFI surface](notes.md#destination-validation-payment-codes-and-the-ffi-surface-2026-12-12) | BIP-21, BIP-321, EIP-681, ARC-26, ARC-90, SEP-7, CIP-13, XLS-2, Solana Pay, TON's deep-link documentation, the associated token account program's interface | 21: 18 fixed, 3 open | 2026-12-25 |
+| [Destination validation, payment codes and the FFI surface](notes.md#destination-validation-payment-codes-and-the-ffi-surface-2026-12-12) | BIP-21, BIP-321, EIP-681, ARC-26, ARC-90, SEP-7, CIP-13, XLS-2, Solana Pay, TON's deep-link documentation, the associated token account program's interface | 21: 18 fixed, 2 open, 1 not a defect | 2026-12-25 |
 | [Network trust and dependencies](notes.md#network-trust-and-dependencies-2026-12-12) | Core's transport and endpoint code end to end, the TLS features in the manifests, rustsec.org | 20: 13 fixed, 2 fixed in part, 3 open, 2 not a defect | 2026-12-25 |
 | [Bitcoin send path and Babylon staking](notes.md#bitcoin-send-path-and-babylon-staking-2026-12-12) | Babylon's Go source, UniSat's API documentation, vectors from bitcoinjs-lib, btc-staking-ts, bip322-js, runestone-lib and BIP-352 | 23: 14 fixed, 3 fixed in part, 5 open, 1 not a defect | 2026-12-25 |
 | [UTXO networks other than Bitcoin](notes.md#utxo-networks-other-than-bitcoin-2026-12-12) | The networks' node sources (rusty-kaspa, dcrd, Litecoin Core's `libmw`, Peercoin, Bitcoin Gold, Dogecoin, Dash, Qtum, DigiByte, Chronik), SDK vectors | 16: 11 fixed, 2 fixed in part, 3 open | 2026-12-25 |
-| [Monero and Zcash shielded](notes.md#monero-and-zcash-shielded-2026-12-12) | wallet2's source and Monero's burning-bug post-mortem, the pinned Monero and Zcash crates' sources, vectors from monero-ts, monero-python, polyseed and zcash-test-vectors | 17: 12 fixed, 2 fixed in part, 3 open | 2026-12-25 |
+| [Monero and Zcash shielded](notes.md#monero-and-zcash-shielded-2026-12-12) | wallet2's source and Monero's burning-bug post-mortem, the pinned Monero and Zcash crates' sources, vectors from monero-ts, monero-python, polyseed and zcash-test-vectors | 17: 12 fixed, 2 fixed in part, 2 open, 1 not a defect | 2026-12-25 |
 | [EVM networks, Safe multisig and ENS](notes.md#evm-networks-safe-multisig-and-ens-2026-12-12) | Safe.sol 1.4.1, safe-deployments, protocol-kit, the OP Stack, Mantle and Scroll gas oracle contracts, ethereum-lists/chains, the issuers' token address lists | 23: 20 fixed, 2 fixed in part, 1 not a defect | 2026-12-25 |
 | [Solana, Sui, Aptos and NEAR](notes.md#solana-sui-aptos-and-near-2026-12-12) | The associated token account and stake programs' sources, Sui's gas documentation, aptos-core's coin and delegation modules, SDK vectors | 25: 21 fixed, 4 open | 2026-12-25 |
 | [Tron, XRP Ledger and Stellar](notes.md#tron-xrp-ledger-and-stellar-2026-12-12) | xrpl.org (transaction cost, reliable submission, reserves, `AccountDelete`), Stellar's developer documentation and SEP-53, vectors from TronWeb, the ripple libraries and the Stellar SDKs | 24: 21 fixed, 1 fixed in part, 2 open | 2026-12-25 |

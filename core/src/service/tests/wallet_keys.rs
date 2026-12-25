@@ -419,7 +419,7 @@ async fn a_substrate_import_refuses_paths_it_cannot_read_one_way() {
 #[test]
 fn a_record_that_carries_a_secret_does_not_print_it() {
     use crate::derivation::funds_finder::FundsFinderRequest;
-    use crate::service::{SeedPhraseReveal, WalletCopyCommit};
+    use crate::service::{PassphraseReveal, SeedPhraseReveal, WalletCopyCommit};
     use crate::store::wallet_domain::WalletDerivationOverrides;
     use crate::validation::{SeedPhraseCheck, check_seed_phrase};
     const SECRET: &str = "what no log may hold";
@@ -499,10 +499,21 @@ fn a_record_that_carries_a_secret_does_not_print_it() {
             format!(
                 "{:?}",
                 SeedPhraseReveal::Phrase {
-                    phrase: SECRET.into()
+                    phrase: SECRET.into(),
+                    has_passphrase: true,
                 }
             ),
             "Phrase",
+        ),
+        (
+            format!(
+                "{:?}",
+                PassphraseReveal::Passphrase {
+                    passphrase: secret(),
+                    hmac_key: secret(),
+                }
+            ),
+            "hmac_key",
         ),
     ];
     let telling: Vec<&str> = printed

@@ -984,7 +984,8 @@ async fn failed_database_deletion_keeps_the_wallet_and_its_signing_material() {
     assert_eq!(
         service.reveal_seed_phrase(id.clone(), None).unwrap(),
         SeedPhraseReveal::Phrase {
-            phrase: MNEMONIC.into()
+            phrase: MNEMONIC.into(),
+            has_passphrase: false,
         }
     );
     let database = service.bound_database().await.unwrap();
@@ -1002,7 +1003,8 @@ async fn failed_database_deletion_keeps_the_wallet_and_its_signing_material() {
     assert_eq!(
         reopened.reveal_seed_phrase(id.clone(), None).unwrap(),
         SeedPhraseReveal::Phrase {
-            phrase: MNEMONIC.into()
+            phrase: MNEMONIC.into(),
+            has_passphrase: false,
         }
     );
     sql(&path, "DROP TRIGGER reject_delete;");
@@ -1151,7 +1153,9 @@ async fn failed_cleanup_acknowledgment_is_safe_to_retry() {
     );
     assert_eq!(
         service.reveal_seed_phrase(id, None).unwrap(),
-        SeedPhraseReveal::NotStored
+        SeedPhraseReveal::Refused {
+            reason: RevealRefusal::NotStored
+        }
     );
     sql(&path, "DROP TRIGGER reject_ack;");
     let reopened = WalletService::new(vec![]).unwrap();
@@ -1566,11 +1570,28 @@ async fn an_unreadable_store_lists_its_wallets_and_gives_up_their_secrets() {
             .reveal_seed_phrase(held.phrase.clone(), password.map(str::to_owned))
             .unwrap()
     };
-    assert_eq!(reveal(None), SeedPhraseReveal::PasswordRequired);
-    assert_eq!(reveal(Some("wrong")), SeedPhraseReveal::IncorrectPassword);
+    let passphrase = |password: Option<&str>| {
+        service
+            .reveal_passphrase(held.phrase.clone(), password.map(str::to_owned))
+            .unwrap()
+    };
+    for (password, reason) in [
+        (None, RevealRefusal::PasswordRequired),
+        (Some("wrong"), RevealRefusal::IncorrectPassword),
+    ] {
+        assert_eq!(reveal(password), SeedPhraseReveal::Refused { reason });
+        assert_eq!(passphrase(password), PassphraseReveal::Refused { reason });
+    }
     assert!(matches!(
         reveal(Some(PASSWORD)),
-        SeedPhraseReveal::Phrase { .. }
+        SeedPhraseReveal::Phrase {
+            has_passphrase: true,
+            ..
+        }
+    ));
+    assert!(matches!(
+        passphrase(Some(PASSWORD)),
+        PassphraseReveal::Passphrase { .. }
     ));
     let export = |id: &str, password: Option<&str>| {
         service.export_unreadable_wallet_key(
@@ -1755,7 +1776,9 @@ async fn wallet_delete_removes_secrets_and_relations_and_can_retry() {
         .unwrap();
     assert_eq!(
         service.reveal_seed_phrase("w".into(), None).unwrap(),
-        crate::service::SeedPhraseReveal::NotStored,
+        SeedPhraseReveal::Refused {
+            reason: RevealRefusal::NotStored
+        },
         "deleting the wallet deletes its secret"
     );
     assert!(service.keypool.read().await.is_empty());

@@ -10,15 +10,82 @@ use super::seed_envelope::{Binding, Layer};
 use super::store::{SecretClass, SecretStore, SecretStoreError};
 use crate::store::wallet_domain::{SensitiveOverrides, WalletDerivationOverrides, WalletSigning};
 
-/// PBKDF2-HMAC-SHA256 iteration count for the password → master-key step.
-///
-/// Stated once, here. Raising it is a format change: every sealed wallet was
-/// written with the value in force at the time, and nothing records which,
-/// so a change makes existing envelopes undecryptable.
-pub const PBKDF2_ITERATIONS: u32 = 210_000;
+/// How a sealed wallet's key comes from its password: scrypt, whose cost is
+/// memory as much as time, so guessing passwords on many cores at once is
+/// held back by both. Stored whole beside what it seals ([`Blob::Salt`]), so
+/// a wallet opens at the cost it was sealed at after [`Self::LOG_N`],
+/// [`Self::R`] or [`Self::P`] is raised.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct PasswordKdf {
+    /// scrypt's N, as its base-2 logarithm.
+    log_n: u8,
+    r: u8,
+    p: u8,
+    salt: [u8; Self::SALT_LEN],
+}
 
-/// Salt length in bytes for the master-key derivation.
-const SALT_LEN: usize = 16;
+impl PasswordKdf {
+    /// N = 2^17, r = 8, p = 1: 128 MiB for one key, and the first of the
+    /// scrypt settings OWASP's password storage guidance names.
+    const LOG_N: u8 = 17;
+    const R: u8 = 8;
+    const P: u8 = 1;
+    const SALT_LEN: usize = 16;
+
+    /// Today's cost and a salt of its own.
+    fn generate() -> Self {
+        let mut salt = [0u8; Self::SALT_LEN];
+        rand::thread_rng().fill_bytes(&mut salt);
+        Self {
+            log_n: Self::LOG_N,
+            r: Self::R,
+            p: Self::P,
+            salt,
+        }
+    }
+
+    /// As stored: the three costs, a byte each, then the salt.
+    fn to_bytes(self) -> Vec<u8> {
+        [&[self.log_n, self.r, self.p][..], &self.salt].concat()
+    }
+
+    /// Nothing was ever sealed above today's cost, so a stored one that is
+    /// above it is not what this module wrote, and is refused before it
+    /// takes the memory it asks for.
+    fn from_bytes(stored: &[u8]) -> Result<Self, WalletSecretError> {
+        match stored {
+            [
+                log_n @ 1..=Self::LOG_N,
+                r @ 1..=Self::R,
+                p @ 1..=Self::P,
+                salt @ ..,
+            ] => salt.try_into().ok().map(|salt| Self {
+                log_n: *log_n,
+                r: *r,
+                p: *p,
+                salt,
+            }),
+            _ => None,
+        }
+        .ok_or_else(|| WalletSecretError::Corrupt {
+            message: "salt is not a scrypt cost and its salt".into(),
+        })
+    }
+
+    /// The key `password` opens. `Zeroizing` so it is wiped rather than left
+    /// in the caller's frame.
+    fn derive(&self, password: &str) -> Result<Zeroizing<[u8; 32]>, WalletSecretError> {
+        let mut key = Zeroizing::new([0u8; 32]);
+        scrypt::Params::new(self.log_n, self.r.into(), self.p.into(), key.len())
+            .map_err(|e| e.to_string())
+            .and_then(|params| {
+                scrypt::scrypt(password.trim().as_bytes(), &self.salt, &params, &mut *key)
+                    .map_err(|e| e.to_string())
+            })
+            .map_err(|message| WalletSecretError::Corrupt { message })?;
+        Ok(key)
+    }
+}
 
 /// Deliberately not a `uniffi::Error`: nothing crosses the FFI for this.
 #[derive(Debug, thiserror::Error, PartialEq, Eq)]
@@ -109,8 +176,9 @@ enum Blob {
     /// passphrase, a custom HMAC key — as JSON, sealed with the phrase: they
     /// derive its keys as much as it does. Absent when there are none.
     Overrides,
-    /// The salt a sealed wallet's key was derived from; present exactly when
-    /// the wallet is sealed under a password.
+    /// The salt and cost a sealed wallet's key was derived with
+    /// ([`PasswordKdf`]); present exactly when the wallet is sealed under a
+    /// password.
     Salt,
     /// The secret that reads what a wallet receives and spends nothing: a
     /// Monero view key, a Litecoin MWEB scan secret. Never password-sealed,
@@ -190,18 +258,6 @@ fn read_blob(
         })
 }
 
-/// `Zeroizing` so the key is wiped rather than left in the caller's frame.
-fn derive_master_key(password: &str, salt: &[u8]) -> Zeroizing<[u8; 32]> {
-    let mut key = Zeroizing::new([0u8; 32]);
-    crate::secrets::kdf::pbkdf2_sha256(
-        password.trim().as_bytes(),
-        salt,
-        PBKDF2_ITERATIONS,
-        &mut *key,
-    );
-    key
-}
-
 /// A password a wallet may be sealed under: at least the minimum length.
 fn sealing_password(password: &str) -> Result<(), WalletSecretError> {
     if crate::validation::wallet_password_is_too_short(password) {
@@ -238,9 +294,8 @@ fn write_material(
         return Ok(());
     };
     sealing_password(password)?;
-    let mut salt = [0u8; SALT_LEN];
-    rand::thread_rng().fill_bytes(&mut salt);
-    let master_key = derive_master_key(password, &salt);
+    let kdf = PasswordKdf::generate();
+    let master_key = kdf.derive(password)?;
     let envelopes = blobs
         .iter()
         .map(|(blob, text)| {
@@ -256,7 +311,7 @@ fn write_material(
             Ok((*blob, envelope))
         })
         .collect::<Result<Vec<_>, WalletSecretError>>()?;
-    write_blob(store, wallet_id, Blob::Salt, &salt)?;
+    write_blob(store, wallet_id, Blob::Salt, &kdf.to_bytes())?;
     for (blob, envelope) in envelopes {
         match envelope {
             Some(envelope) => write_blob(store, wallet_id, blob, &envelope)?,
@@ -298,8 +353,8 @@ fn read_material<T>(
     let Some(password) = password else {
         return Err(WalletSecretError::PasswordRequired);
     };
-    let salt = read_blob(store, wallet_id, Blob::Salt)?;
-    let master_key = derive_master_key(password, &salt);
+    let kdf = PasswordKdf::from_bytes(&read_blob(store, wallet_id, Blob::Salt)?)?;
+    let master_key = kdf.derive(password)?;
     read(&|blob| {
         let envelope = read_blob(store, wallet_id, blob)?;
         let binding = blob.binding(wallet_id, Layer::Password);
@@ -493,8 +548,9 @@ pub fn load_mnemonic(
     })
 }
 
-/// Read a wallet's seed phrase alone: the reveal path.
-pub fn load_seed_phrase(
+/// Read a wallet's seed phrase alone.
+#[cfg(test)]
+pub(crate) fn load_seed_phrase(
     store: &dyn SecretStore,
     wallet_id: &str,
     password: Option<&str>,
@@ -588,9 +644,9 @@ mod tests {
     #[test]
     fn seals_and_unlocks_with_the_right_password() {
         let store = InMemorySecretStore::new();
-        seal(&store, "W1", PHRASE, "hunter2").unwrap();
+        seal(&store, "W1", PHRASE, "hunter22").unwrap();
         assert_eq!(
-            *load_seed_phrase(&store, "W1", Some("hunter2")).unwrap(),
+            *load_seed_phrase(&store, "W1", Some("hunter22")).unwrap(),
             PHRASE
         );
     }
@@ -598,9 +654,9 @@ mod tests {
     #[test]
     fn a_wrong_password_is_reported_as_such() {
         let store = InMemorySecretStore::new();
-        seal(&store, "W1", PHRASE, "hunter2").unwrap();
+        seal(&store, "W1", PHRASE, "hunter22").unwrap();
         assert_eq!(
-            load_seed_phrase(&store, "W1", Some("hunter3")).unwrap_err(),
+            load_seed_phrase(&store, "W1", Some("hunter33")).unwrap_err(),
             WalletSecretError::IncorrectPassword
         );
     }
@@ -609,7 +665,7 @@ mod tests {
     fn an_unsealed_wallet_is_not_a_password_failure() {
         let store = InMemorySecretStore::new();
         assert_ne!(
-            load_seed_phrase(&store, "missing", Some("hunter2")).unwrap_err(),
+            load_seed_phrase(&store, "missing", Some("hunter22")).unwrap_err(),
             WalletSecretError::IncorrectPassword
         );
         assert!(!is_sealed(&store, "missing").unwrap());
@@ -639,14 +695,14 @@ mod tests {
             .load_secret(Blob::Seed.class(), Blob::Seed.key("w"))
             .expect("raw");
 
-        store_seed_phrase(&store, "w", PHRASE, &NONE, Some("hunter2")).expect("seal");
+        store_seed_phrase(&store, "w", PHRASE, &NONE, Some("hunter22")).expect("seal");
         assert!(is_sealed(&store, "w").unwrap());
         let sealed = store
             .load_secret(Blob::Seed.class(), Blob::Seed.key("w"))
             .expect("raw");
         assert_ne!(plain, sealed, "sealing must replace the cleartext blob");
         assert_eq!(
-            &*load_seed_phrase(&store, "w", Some("hunter2")).expect("load"),
+            &*load_seed_phrase(&store, "w", Some("hunter22")).expect("load"),
             PHRASE
         );
     }
@@ -656,7 +712,7 @@ mod tests {
     #[test]
     fn dropping_the_password_clears_the_salt() {
         let store = InMemorySecretStore::new();
-        store_seed_phrase(&store, "w", PHRASE, &NONE, Some("hunter2")).expect("seal");
+        store_seed_phrase(&store, "w", PHRASE, &NONE, Some("hunter22")).expect("seal");
         assert!(is_sealed(&store, "w").unwrap());
 
         store_seed_phrase(&store, "w", PHRASE, &NONE, None).expect("unseal");
@@ -676,7 +732,7 @@ mod tests {
     #[test]
     fn the_password_is_required_exactly_when_the_wallet_is_sealed() {
         let store = InMemorySecretStore::new();
-        store_seed_phrase(&store, "sealed", PHRASE, &NONE, Some("hunter2")).expect("seal");
+        store_seed_phrase(&store, "sealed", PHRASE, &NONE, Some("hunter22")).expect("seal");
         store_seed_phrase(&store, "open", PHRASE, &NONE, None).expect("store");
 
         assert_eq!(
@@ -684,7 +740,7 @@ mod tests {
             WalletSecretError::PasswordRequired
         );
         assert_eq!(
-            load_seed_phrase(&store, "open", Some("hunter2")).unwrap_err(),
+            load_seed_phrase(&store, "open", Some("hunter22")).unwrap_err(),
             WalletSecretError::PasswordNotRequired
         );
     }
@@ -722,14 +778,92 @@ mod tests {
         assert_eq!(&*load_private_key(&store, "k", None).unwrap(), key);
     }
 
+    /// The key a password derives is the one other scrypt implementations
+    /// derive, at the cost a wallet is sealed at and at others.
+    #[test]
+    fn a_password_derives_the_key_other_scrypt_implementations_derive() {
+        let fixture: serde_json::Value =
+            serde_json::from_str(include_str!("../../tests/fixtures/wallet-passwords.json"))
+                .unwrap();
+        let vectors = fixture["vectors"].as_array().unwrap();
+        let cost = |vector: &serde_json::Value| {
+            ["log_n", "r", "p"].map(|name| u8::try_from(vector[name].as_u64().unwrap()).unwrap())
+        };
+        for vector in vectors {
+            let text = |name: &str| vector[name].as_str().unwrap();
+            let salt = hex::decode(text("salt_hex")).unwrap();
+            let kdf = PasswordKdf::from_bytes(&[&cost(vector)[..], &salt].concat()).unwrap();
+            let key = kdf.derive(text("password")).unwrap();
+            assert_eq!(hex::encode(*key), text("key_hex"), "{vector}");
+        }
+        let sealed_at = PasswordKdf::generate().to_bytes();
+        assert!(
+            vectors
+                .iter()
+                .any(|vector| sealed_at.starts_with(&cost(vector)))
+        );
+    }
+
+    /// The cost is read from the store, so raising today's leaves a wallet
+    /// sealed at a lower one opening under its password.
+    #[test]
+    fn a_wallet_opens_at_the_cost_it_was_sealed_at() {
+        let store = InMemorySecretStore::new();
+        let kdf = PasswordKdf {
+            log_n: 10,
+            ..PasswordKdf::generate()
+        };
+        let key = kdf.derive("hunter22").unwrap();
+        let binding = Blob::Seed.binding("w", Layer::Password);
+        let envelope =
+            super::super::seed_envelope::seal(PHRASE.as_bytes(), &*key, &binding).unwrap();
+        write_blob(&store, "w", Blob::Salt, &kdf.to_bytes()).unwrap();
+        write_blob(&store, "w", Blob::Seed, &envelope).unwrap();
+        assert_eq!(
+            &*load_seed_phrase(&store, "w", Some("hunter22")).unwrap(),
+            PHRASE
+        );
+        assert_eq!(
+            load_seed_phrase(&store, "w", Some("hunter33")).unwrap_err(),
+            WalletSecretError::IncorrectPassword
+        );
+    }
+
+    /// A salt entry that names no cost, or one nothing was sealed at, is
+    /// corrupt, not a wrong password, and takes no memory to say so.
+    #[test]
+    fn a_cost_nothing_was_sealed_at_is_corrupt() {
+        let store = InMemorySecretStore::new();
+        seal(&store, "w", PHRASE, "hunter22").unwrap();
+        let written = read_blob(&store, "w", Blob::Salt).unwrap();
+        let with_cost = |cost: [u8; 3]| [&cost[..], &written[3..]].concat();
+        for stored in [
+            written[3..].to_vec(),
+            written[..written.len() - 1].to_vec(),
+            with_cost([PasswordKdf::LOG_N + 1, PasswordKdf::R, PasswordKdf::P]),
+            with_cost([PasswordKdf::LOG_N, PasswordKdf::R + 1, PasswordKdf::P]),
+            with_cost([PasswordKdf::LOG_N, PasswordKdf::R, PasswordKdf::P + 1]),
+            with_cost([0, PasswordKdf::R, PasswordKdf::P]),
+        ] {
+            write_blob(&store, "w", Blob::Salt, &stored).unwrap();
+            assert!(
+                matches!(
+                    load_seed_phrase(&store, "w", Some("hunter22")),
+                    Err(WalletSecretError::Corrupt { .. })
+                ),
+                "{stored:?}"
+            );
+        }
+    }
+
     #[test]
     fn each_wallet_gets_its_own_salt() {
         // Two wallets sealed with the same phrase and password must not
         // produce the same envelope — otherwise the salt is not doing its job
         // and one cracked password would open both.
         let store = InMemorySecretStore::new();
-        seal(&store, "W1", PHRASE, "hunter2").unwrap();
-        seal(&store, "W2", PHRASE, "hunter2").unwrap();
+        seal(&store, "W1", PHRASE, "hunter22").unwrap();
+        seal(&store, "W2", PHRASE, "hunter22").unwrap();
         let first = store
             .load_secret(SecretClass::Seed, "W1.seed".to_string())
             .unwrap();
@@ -738,7 +872,7 @@ mod tests {
             .unwrap();
         assert_ne!(first, second);
         assert_eq!(
-            *load_seed_phrase(&store, "W2", Some("hunter2")).unwrap(),
+            *load_seed_phrase(&store, "W2", Some("hunter22")).unwrap(),
             PHRASE
         );
     }
@@ -748,14 +882,14 @@ mod tests {
         // A reseal that left the old salt behind would derive the master key
         // from one salt and decrypt an envelope sealed under another.
         let store = InMemorySecretStore::new();
-        seal(&store, "W1", PHRASE, "first").unwrap();
-        seal(&store, "W1", PHRASE, "second").unwrap();
+        seal(&store, "W1", PHRASE, "the first").unwrap();
+        seal(&store, "W1", PHRASE, "the second").unwrap();
         assert_eq!(
-            *load_seed_phrase(&store, "W1", Some("second")).unwrap(),
+            *load_seed_phrase(&store, "W1", Some("the second")).unwrap(),
             PHRASE
         );
         assert_eq!(
-            load_seed_phrase(&store, "W1", Some("first")).unwrap_err(),
+            load_seed_phrase(&store, "W1", Some("the first")).unwrap_err(),
             WalletSecretError::IncorrectPassword
         );
     }
@@ -763,7 +897,7 @@ mod tests {
     #[test]
     fn delete_removes_every_blob() {
         let store = InMemorySecretStore::new();
-        seal(&store, "W1", PHRASE, "hunter2").unwrap();
+        seal(&store, "W1", PHRASE, "hunter22").unwrap();
         store_scan_key(&store, "W1", "view").unwrap();
         delete(&store, "W1").unwrap();
         assert!(!is_sealed(&store, "W1").unwrap());
@@ -781,7 +915,7 @@ mod tests {
         let too_short = WalletSecretError::PasswordTooShort {
             min_chars: crate::validation::MIN_WALLET_PASSWORD_CHARS,
         };
-        for short in ["", "   ", "\t\n", "a", "abc", "  abc  "] {
+        for short in ["", "   ", "\t\n", "a", "1234567", "  1234567  "] {
             assert_eq!(
                 store_seed_phrase(&store, "w", PHRASE, &NONE, Some(short)).unwrap_err(),
                 too_short
@@ -800,7 +934,7 @@ mod tests {
             assert!(!is_sealed(&store, id).unwrap());
             assert!(!has_signing_material(&store, id).unwrap());
         }
-        seal(&store, "w", PHRASE, "abcd").expect("the minimum is long enough");
+        seal(&store, "w", PHRASE, "12345678").expect("the minimum is long enough");
         assert!(is_sealed(&store, "w").unwrap());
     }
 
@@ -809,7 +943,7 @@ mod tests {
     #[test]
     fn a_blank_password_is_refused_when_reading() {
         let store = InMemorySecretStore::new();
-        store_seed_phrase(&store, "sealed", PHRASE, &NONE, Some("hunter2")).expect("seal");
+        store_seed_phrase(&store, "sealed", PHRASE, &NONE, Some("hunter22")).expect("seal");
         store_seed_phrase(&store, "open", PHRASE, &NONE, None).expect("store");
         for id in ["sealed", "open"] {
             assert_eq!(
@@ -850,16 +984,16 @@ mod tests {
             passphrase: Some("extra words".into()),
             hmac_key: None,
         };
-        store_seed_phrase(&store, "w", PHRASE, &overrides, Some("hunter2")).unwrap();
+        store_seed_phrase(&store, "w", PHRASE, &overrides, Some("hunter22")).unwrap();
         let raw = store
             .load_secret(Blob::Overrides.class(), Blob::Overrides.key("w"))
             .unwrap();
         assert!(!raw.contains("extra words"));
-        let mnemonic = load_mnemonic(&store, "w", Some("hunter2")).unwrap();
+        let mnemonic = load_mnemonic(&store, "w", Some("hunter22")).unwrap();
         assert_eq!(&*mnemonic.phrase, PHRASE);
         assert_eq!(mnemonic.overrides.passphrase(), Some("extra words"));
         assert!(matches!(
-            load_mnemonic(&store, "w", Some("hunter3")),
+            load_mnemonic(&store, "w", Some("hunter33")),
             Err(WalletSecretError::IncorrectPassword)
         ));
 
@@ -890,7 +1024,7 @@ mod tests {
             passphrase: Some("extra words".into()),
             hmac_key: None,
         };
-        for password in [None, Some("hunter2")] {
+        for password in [None, Some("hunter22")] {
             let store = InMemorySecretStore::new();
             store_seed_phrase(&store, "W1", PHRASE, &overrides, password).unwrap();
             store_seed_phrase(&store, "W2", OTHER, &NONE, password).unwrap();
@@ -942,14 +1076,14 @@ mod tests {
     #[test]
     fn a_password_envelope_sealed_again_for_another_wallet_does_not_open() {
         let store = InMemorySecretStore::new();
-        seal(&store, "W1", PHRASE, "hunter2").unwrap();
+        seal(&store, "W1", PHRASE, "hunter22").unwrap();
         for blob in [Blob::Salt, Blob::Seed] {
             let inner = read_blob(&store, "W1", blob).unwrap();
             write_blob(&store, "W2", blob, &inner).unwrap();
         }
-        assert!(load_seed_phrase(&store, "W1", Some("hunter2")).is_ok());
+        assert!(load_seed_phrase(&store, "W1", Some("hunter22")).is_ok());
         assert!(matches!(
-            load_seed_phrase(&store, "W2", Some("hunter2")),
+            load_seed_phrase(&store, "W2", Some("hunter22")),
             Err(WalletSecretError::IncorrectPassword)
         ));
     }
@@ -957,12 +1091,12 @@ mod tests {
     #[test]
     fn a_corrupt_blob_is_not_reported_as_a_wrong_password() {
         let store = InMemorySecretStore::new();
-        seal(&store, "W1", PHRASE, "hunter2").unwrap();
+        seal(&store, "W1", PHRASE, "hunter22").unwrap();
         store
             .save_secret(SecretClass::Generic, "W1.salt".to_string(), "!!!".into())
             .unwrap();
         assert!(matches!(
-            load_seed_phrase(&store, "W1", Some("hunter2")).unwrap_err(),
+            load_seed_phrase(&store, "W1", Some("hunter22")).unwrap_err(),
             WalletSecretError::Corrupt { .. }
         ));
     }
@@ -975,10 +1109,10 @@ mod tests {
     fn a_private_key_seals_and_unlocks_with_the_right_password() {
         let store = InMemorySecretStore::default();
         let key = "4c0883a69102937d6231471b5dbb6204fe5129617082792ae468d01a3f362318";
-        seal_private_key(&store, "w1", key, "hunter2").expect("seal");
+        seal_private_key(&store, "w1", key, "hunter22").expect("seal");
 
         assert_eq!(
-            &*load_private_key(&store, "w1", Some("hunter2")).expect("unlock"),
+            &*load_private_key(&store, "w1", Some("hunter22")).expect("unlock"),
             key
         );
         assert!(matches!(
@@ -996,7 +1130,7 @@ mod tests {
     #[test]
     fn deleting_a_wallet_takes_its_private_key_too() {
         let store = InMemorySecretStore::default();
-        seal_private_key(&store, "w1", "aa", "hunter2").expect("seal");
+        seal_private_key(&store, "w1", "aa", "hunter22").expect("seal");
         delete(&store, "w1").expect("delete");
         assert!(matches!(
             load_private_key(&store, "w1", None),
@@ -1043,7 +1177,7 @@ mod tests {
     #[test]
     fn an_unreadable_store_is_an_error_not_an_unsealed_wallet() {
         let inner = InMemorySecretStore::new();
-        seal(&inner, "W1", PHRASE, "hunter2").unwrap();
+        seal(&inner, "W1", PHRASE, "hunter22").unwrap();
         let store = UnreadableGeneric(inner);
 
         assert!(matches!(

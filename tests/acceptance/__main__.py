@@ -239,11 +239,30 @@ def checks(run):
     run.check('a whitespace-only password is refused', REJECTED,
               'wallet', 'import', '--chain', 'Solana', '--name', 'Blank SOL',
               SPECTRA_PASSWORD='   ', SPECTRA_SEED=LEGAL)
-    run.check('and so is one shorter than four characters', REJECTED,
+    run.check('and so is one shorter than eight characters', REJECTED,
               'wallet', 'import', '--chain', 'Solana', '--name', 'Short SOL',
-              SPECTRA_PASSWORD='abc', SPECTRA_SEED=LEGAL)
+              SPECTRA_PASSWORD='1234567', SPECTRA_SEED=LEGAL)
     run.check('and so is an empty password file', REJECTED,
               'wallet', 'new', '--chain', 'Solana', '--name', 'Blank SOL', '--password-file', '/dev/null')
+
+    # A phrase that derives with a passphrase says so and does not print it;
+    # `--passphrase` does, spaces included.
+    run.section('a phrase with a passphrase')
+    derivation = run.data / 'derivation.json'
+    derivation.write_text('{"passphrase": " two words "}')
+    run.check('imports with a passphrase', OK,
+              'wallet', 'import', '--chain', 'Ethereum', '--name', 'Extra Words', '--derivation-input-file',
+              str(derivation), SPECTRA_PASSWORD='correct horse', SPECTRA_SEED=LEGAL)
+    export = ('--json', 'wallet', 'export', 'Extra Words', '--yes')
+    phrase = run.check('its export says it has one', OK, *export, SPECTRA_PASSWORD='correct horse',
+                       contains=f'"seedPhrase":"{LEGAL}","hasPassphrase":true')
+    run.holds('and not what it is', 'two words' not in phrase, phrase)
+    run.check('a second request gives it exactly', OK, *export, '--passphrase', SPECTRA_PASSWORD='correct horse',
+              contains='"passphrase":" two words "}')
+    run.check('under the same password', REJECTED, *export, '--passphrase', SPECTRA_PASSWORD='wrong password')
+    run.check('and asks for --yes', USAGE, 'wallet', 'export', 'Extra Words', '--passphrase')
+    run.check('a wallet without one has none to give', REJECTED,
+              'wallet', 'export', 'Open SOL', '--yes', '--passphrase', contains='stores no passphrase')
 
     run.section('private-key wallets')
     key_file = run.data / 'pk.hex'

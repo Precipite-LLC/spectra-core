@@ -438,7 +438,7 @@ async fn a_short_password_is_refused_rather_than_stored() {
     let store = std::sync::Arc::new(crate::secrets::backends::InMemorySecretStore::new());
     service.set_secret_store(store.clone());
     service.opened(path.to_string_lossy().into()).await.unwrap();
-    for short in ["", "   ", "abc", " abc "] {
+    for short in ["", "   ", "1234567", " 1234567 "] {
         let mut seed = commit(crate::registry::Chain::Solana);
         seed.password = Some(short.into());
         let mut key = commit(crate::registry::Chain::Ethereum);
@@ -565,7 +565,8 @@ async fn raw_mnemonic_is_canonical_before_derivation_and_storage() {
             .reveal_seed_phrase(imported.wallets[0].id.clone(), None)
             .unwrap(),
         crate::service::SeedPhraseReveal::Phrase {
-            phrase: MNEMONIC.to_string()
+            phrase: MNEMONIC.to_string(),
+            has_passphrase: false,
         }
     );
 }

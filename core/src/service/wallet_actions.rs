@@ -89,6 +89,8 @@ pub enum WalletAction {
     Rename,
     /// Show the recovery phrase the wallet was created or restored from.
     RevealPhrase,
+    /// Show the passphrase or custom HMAC key the phrase needs beside it.
+    RevealPassphrase,
     /// Export the wallet's keys as other wallets import them.
     ExportKeys,
     /// Remove the wallet, its history and its keys.
@@ -109,7 +111,7 @@ pub enum WalletActionSection {
 
 impl WalletAction {
     /// Every action, in the order a wallet's page offers them.
-    pub(crate) const ALL: [Self; 31] = [
+    pub(crate) const ALL: [Self; 32] = [
         Self::Send,
         Self::Multisig,
         Self::Receive,
@@ -139,6 +141,7 @@ impl WalletAction {
         Self::AddToNetwork,
         Self::Rename,
         Self::RevealPhrase,
+        Self::RevealPassphrase,
         Self::ExportKeys,
         Self::Delete,
     ];
@@ -172,6 +175,7 @@ impl WalletAction {
             Self::AddToNetwork
             | Self::Rename
             | Self::RevealPhrase
+            | Self::RevealPassphrase
             | Self::ExportKeys
             | Self::Delete => WalletActionSection::Manage,
         }
@@ -247,6 +251,9 @@ impl WalletAction {
             Self::Rename => "Change the name this wallet shows.",
             Self::RevealPhrase => {
                 "Show the recovery phrase this wallet was created or restored from."
+            }
+            Self::RevealPassphrase => {
+                "This wallet also has a passphrase or a custom HMAC key, shown separately. The recovery phrase alone restores a different wallet, so write down both."
             }
             Self::ExportKeys => {
                 "Export this wallet's keys in the form other wallets import, or its public key to watch it elsewhere."
@@ -359,6 +366,10 @@ pub(crate) fn offers(wallet: &WalletState, action: WalletAction) -> bool {
         WalletAction::VerifyMessage => !signs && message_scheme().is_some(),
         WalletAction::AddToNetwork => !super::wallet_copy::copy_targets(wallet).is_empty(),
         WalletAction::RevealPhrase => matches!(wallet.signing, WalletSigning::SeedPhrase { .. }),
+        WalletAction::RevealPassphrase => {
+            matches!(wallet.signing, WalletSigning::SeedPhrase { .. })
+                && (wallet.derivation_flags.passphrase || wallet.derivation_flags.hmac_key)
+        }
         WalletAction::ExportKeys => !super::wallet_keys::exportable_keys(wallet).is_empty(),
     }
 }

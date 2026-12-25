@@ -1,7 +1,7 @@
 use super::*;
 use crate::derivation::setup::tests::{fixture, service};
 use crate::derivation::setup::{WalletSetupMethod, wallet_setup_descriptor};
-use crate::service::SeedPhraseReveal;
+use crate::service::{PassphraseReveal, SeedPhraseReveal};
 
 /// Whether core performs `action` for the stored wallet, asked of the
 /// operation itself rather than of the predicate that lists it. Nothing here
@@ -165,6 +165,10 @@ async fn performs(service: &WalletService, wallet: &WalletState, action: WalletA
             service.reveal_seed_phrase(id, None),
             Ok(SeedPhraseReveal::Phrase { .. })
         ),
+        WalletAction::RevealPassphrase => matches!(
+            service.reveal_passphrase(id, None),
+            Ok(PassphraseReveal::Passphrase { .. })
+        ),
         WalletAction::OpenInExplorer => wallet
             .address_on(chain)
             .and_then(|address| {
@@ -229,8 +233,9 @@ fn position(action: WalletAction) -> usize {
         WalletAction::AddToNetwork => 26,
         WalletAction::Rename => 27,
         WalletAction::RevealPhrase => 28,
-        WalletAction::ExportKeys => 29,
-        WalletAction::Delete => 30,
+        WalletAction::RevealPassphrase => 29,
+        WalletAction::ExportKeys => 30,
+        WalletAction::Delete => 31,
     }
 }
 
@@ -276,6 +281,47 @@ async fn every_listed_action_is_performed_and_every_other_refused() {
                 .await
                 .unwrap();
         }
+    }
+}
+
+/// A wallet whose phrase needs a passphrase or custom HMAC key beside it says
+/// so with the phrase, without giving it there, and offers to show it, which
+/// gives it exactly as it was typed.
+#[tokio::test]
+async fn a_phrase_says_what_it_needs_beside_it_and_only_a_second_request_gives_it() {
+    let (service, _database) = service().await;
+    for (chain, passphrase, hmac_key) in [
+        (Chain::Ethereum, Some(" two  words "), None),
+        (Chain::Polkadot, None, Some("uniform")),
+        (Chain::Polkadot, Some("extra"), Some("uniform")),
+    ] {
+        let mut commit = fixture(chain, WalletSetupMethod::ImportPhrase);
+        commit.derivation_overrides.passphrase = passphrase.map(str::to_owned);
+        commit.derivation_overrides.hmac_key = hmac_key.map(str::to_owned);
+        let outcome = service.import_wallets(commit).await.unwrap();
+        let id = outcome.wallets[0].id.clone();
+        let offered = service.wallet_actions(id.clone()).await.unwrap().actions;
+        assert!(
+            offered
+                .iter()
+                .any(|offer| offer.action == WalletAction::RevealPassphrase),
+            "{chain}"
+        );
+        assert!(matches!(
+            service.reveal_seed_phrase(id.clone(), None).unwrap(),
+            SeedPhraseReveal::Phrase {
+                has_passphrase: true,
+                ..
+            }
+        ));
+        assert!(
+            service.reveal_passphrase(id, None).unwrap()
+                == PassphraseReveal::Passphrase {
+                    passphrase: passphrase.map(str::to_owned),
+                    hmac_key: hmac_key.map(str::to_owned),
+                },
+            "{chain}"
+        );
     }
 }
 

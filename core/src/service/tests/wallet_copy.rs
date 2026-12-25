@@ -204,7 +204,7 @@ async fn a_copy_needs_the_sources_password() {
         &service,
         Chain::Ethereum,
         WalletSetupMethod::ImportPhrase,
-        Some("right"),
+        Some("right password"),
     )
     .await;
     for password in [None, Some("wrong")] {

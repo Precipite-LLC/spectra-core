@@ -521,8 +521,9 @@ pub fn bip39_language(code: Option<&str>) -> bip39::Language {
 /// Rules:
 ///  * Both empty → valid (no password is allowed).
 ///  * Otherwise a password shorter than `MIN_WALLET_PASSWORD_CHARS`
-///    characters, surrounding whitespace excluded → error. A whitespace-only field is a blank password, which
-///    core refuses to store, not the choice of none.
+///    characters, surrounding whitespace excluded → error. A whitespace-only
+///    field is a blank password, which core refuses to store, not the choice
+///    of none.
 ///  * Password and confirmation mismatch → error.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, uniffi::Enum)]
 #[serde(rename_all = "camelCase")]
@@ -536,7 +537,7 @@ pub enum WalletPasswordRejection {
 }
 
 /// The fewest characters a wallet password may have.
-pub const MIN_WALLET_PASSWORD_CHARS: u32 = 4;
+pub const MIN_WALLET_PASSWORD_CHARS: u32 = 8;
 
 /// Whether `password` is shorter than a wallet password may be. Surrounding
 /// whitespace does not count. Sealing applies the same rule, so no front end's
@@ -830,20 +831,20 @@ mod password_verdict_tests {
     use super::*;
     #[test]
     fn password_rejections_are_typed_and_count_unicode_characters() {
-        let too_short = Some(WalletPasswordRejection::TooShort { min_chars: 4 });
+        let too_short = Some(WalletPasswordRejection::TooShort { min_chars: 8 });
         for (password, confirmation, expected) in [
             ("", "", None),
             ("   ", " ", too_short),
-            ("", "    ", too_short),
-            ("abc", "abc", too_short),
-            ("密碼", "密碼", too_short),
-            ("密碼測試", "密碼測試", None),
+            ("", "        ", too_short),
+            ("1234567", "1234567", too_short),
+            ("密碼測試", "密碼測試", too_short),
+            ("密碼測試密碼測試", "密碼測試密碼測試", None),
             (
-                "abcd",
-                "abce",
+                "12345678",
+                "12345679",
                 Some(WalletPasswordRejection::ConfirmationMismatch),
             ),
-            (" abcd ", "abcd", None),
+            (" 12345678 ", "12345678", None),
         ] {
             assert_eq!(
                 validate_wallet_password(password.into(), confirmation.into()),

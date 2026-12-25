@@ -93,7 +93,14 @@ async fn service(
     .unwrap();
     service.opened(database.string()).await.unwrap();
     let secrets = Arc::new(InMemorySecretStore::new());
-    store_seed_phrase(&*secrets, "w", SEED, &Default::default(), Some("secret")).unwrap();
+    store_seed_phrase(
+        &*secrets,
+        "w",
+        SEED,
+        &Default::default(),
+        Some("secret password"),
+    )
+    .unwrap();
     service.set_secret_store(secrets.clone());
     let mut wallet = WalletState::single_address(
         "w",
@@ -276,7 +283,12 @@ async fn protected_peercoin_account_quotes_and_signs_all_sources_after_restart()
                     .is_err()
             );
             let signed = resumed
-                .sign_send(built.id, built.review_digest, Some("secret".into()), None)
+                .sign_send(
+                    built.id,
+                    built.review_digest,
+                    Some("secret password".into()),
+                    None,
+                )
                 .await
                 .unwrap();
             assert_eq!(signed.stage, SendStage::Signed);
@@ -504,7 +516,7 @@ async fn a_peercoin_input_spent_after_review_is_refused_at_signing() {
         .sign_send(
             built.id.clone(),
             built.review_digest,
-            Some("secret".into()),
+            Some("secret password".into()),
             None,
         )
         .await
@@ -552,7 +564,7 @@ async fn an_unconfirmed_peercoin_output_is_not_spent() {
         .sign_send(
             built.id.clone(),
             built.review_digest,
-            Some("secret".into()),
+            Some("secret password".into()),
             None,
         )
         .await

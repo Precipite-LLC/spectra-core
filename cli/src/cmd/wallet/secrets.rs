@@ -5,7 +5,9 @@ use clap::Args;
 use colored::Colorize as _;
 use serde::Serialize;
 use spectra_core::derivation::setup::WalletSecretFormat;
-use spectra_core::service::{SeedPhraseReveal, UnreadableStore, WalletKeyKind};
+use spectra_core::service::{
+    PassphraseReveal, RevealRefusal, SeedPhraseReveal, UnreadableStore, WalletKeyKind,
+};
 use spectra_core::store::state::WalletSigning;
 
 use super::{render_secret_warning, render_words};
@@ -23,6 +25,10 @@ pub struct ExportArgs {
     /// full viewing key). `wallet actions` lists what a wallet has.
     #[arg(long, value_name = "KIND")]
     key: Option<String>,
+    /// Print what the seed phrase needs beside it, its passphrase or custom
+    /// HMAC key, instead of the phrase.
+    #[arg(long, conflicts_with = "key")]
+    passphrase: bool,
     /// Confirm printing the wallet's secret in plain text.
     #[arg(long)]
     yes: bool,
@@ -36,6 +42,10 @@ pub struct SalvageArgs {
     /// the wallets.
     #[arg(value_name = "WALLET_ID")]
     wallet_id: Option<String>,
+    /// Print what this wallet's seed phrase needs beside it, its passphrase
+    /// or custom HMAC key, instead of the phrase.
+    #[arg(long, requires = "wallet_id")]
+    passphrase: bool,
     /// Confirm printing the wallet's secret in plain text.
     #[arg(long)]
     yes: bool,
@@ -58,12 +68,49 @@ pub struct SignMessageArgs {
 #[serde(rename_all = "camelCase")]
 struct PhraseReport {
     seed_phrase: String,
+    /// Whether the phrase alone restores another wallet.
+    has_passphrase: bool,
 }
 
 impl Report for PhraseReport {
     fn render(&self) {
         println!();
         render_words(&self.seed_phrase);
+        if self.has_passphrase {
+            println!();
+            println!(
+                "  {} This wallet also has a passphrase or a custom HMAC key: the phrase alone \
+                 restores a different wallet. Print it with --passphrase.",
+                out::accent("!").bold()
+            );
+        }
+        render_secret_warning();
+    }
+}
+
+/// What a phrase needs beside it, exactly as the wallet was imported with it.
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct PassphraseReport {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    passphrase: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    hmac_key: Option<String>,
+}
+
+impl Report for PassphraseReport {
+    fn render(&self) {
+        println!();
+        for (label, value) in [
+            ("passphrase", &self.passphrase),
+            ("hmac key", &self.hmac_key),
+        ] {
+            let Some(value) = value else { continue };
+            out::wide_field(10, label, &value.bold().to_string());
+            if value.trim() != value {
+                println!("  it starts or ends with a space, which is part of it");
+            }
+        }
         render_secret_warning();
     }
 }
@@ -107,6 +154,7 @@ pub fn export(ctx: &Ctx, out: Out, args: ExportArgs) -> CliResult<()> {
         Some("viewing-key") => Some(Kind::ZcashViewingKey),
         Some("account-key") => Some(Kind::AccountPublicKey),
         Some(other) => return Err(CliError::usage(format!("unknown key kind {other:?}"))),
+        None if args.passphrase => None,
         None if matches!(wallet.signing, WalletSigning::PrivateKey { .. }) => ctx
             .rt
             .block_on(ctx.service()?.wallet_key_exports(wallet.id.clone()))?
@@ -120,6 +168,7 @@ pub fn export(ctx: &Ctx, out: Out, args: ExportArgs) -> CliResult<()> {
         None => None,
     };
     let what = match key {
+        None if args.passphrase => "passphrase",
         None => "seed phrase",
         Some(Kind::PrivateKey) => "private key",
         Some(Kind::MoneroSpendKey) => "spend key",
@@ -143,6 +192,9 @@ pub fn export(ctx: &Ctx, out: Out, args: ExportArgs) -> CliResult<()> {
             .block_on(service.export_wallet_key(wallet.id, kind, password))?;
         return report_key(out, kind, export.format.format, export.value);
     }
+    if args.passphrase {
+        return report_passphrase(out, service.reveal_passphrase(wallet.id, password)?);
+    }
     report_phrase(out, service.reveal_seed_phrase(wallet.id, password)?)
 }
 
@@ -165,24 +217,40 @@ fn report_key(
     })
 }
 
-/// Core answers why a phrase is not revealed; the words are the CLI's.
 fn report_phrase(out: Out, reveal: SeedPhraseReveal) -> CliResult<()> {
-    let seed_phrase = match reveal {
-        SeedPhraseReveal::Phrase { phrase } => phrase,
-        SeedPhraseReveal::NotStored => {
-            return Err(CliError::rejected("this wallet stores no seed phrase"));
-        }
-        SeedPhraseReveal::PasswordRequired => {
-            return Err(CliError::usage("this wallet needs its password"));
-        }
-        SeedPhraseReveal::IncorrectPassword => {
-            return Err(CliError::rejected("incorrect password"));
-        }
-        SeedPhraseReveal::PasswordNotRequired => {
-            return Err(CliError::rejected("this wallet has no password"));
-        }
-    };
-    out.report(&PhraseReport { seed_phrase })
+    match reveal {
+        SeedPhraseReveal::Phrase {
+            phrase: seed_phrase,
+            has_passphrase,
+        } => out.report(&PhraseReport {
+            seed_phrase,
+            has_passphrase,
+        }),
+        SeedPhraseReveal::Refused { reason } => Err(refused(reason, "seed phrase")),
+    }
+}
+
+fn report_passphrase(out: Out, reveal: PassphraseReveal) -> CliResult<()> {
+    match reveal {
+        PassphraseReveal::Passphrase {
+            passphrase,
+            hmac_key,
+        } => out.report(&PassphraseReport {
+            passphrase,
+            hmac_key,
+        }),
+        PassphraseReveal::Refused { reason } => Err(refused(reason, "passphrase")),
+    }
+}
+
+/// Core answers why `what` is not revealed; the words are the CLI's.
+fn refused(reason: RevealRefusal, what: &str) -> CliError {
+    match reason {
+        RevealRefusal::NotStored => CliError::rejected(format!("this wallet stores no {what}")),
+        RevealRefusal::PasswordRequired => CliError::usage("this wallet needs its password"),
+        RevealRefusal::IncorrectPassword => CliError::rejected("incorrect password"),
+        RevealRefusal::PasswordNotRequired => CliError::rejected("this wallet has no password"),
+    }
 }
 
 /// The wallets a store that does not open still names.
@@ -214,7 +282,7 @@ impl Report for SalvageReport {
                 ""
             };
             let passphrase = if wallet.has_passphrase {
-                "; its passphrase is needed too, and is not printed"
+                "; its passphrase is needed too (--passphrase)"
             } else {
                 ""
             };
@@ -259,6 +327,7 @@ pub fn salvage(ctx: &Ctx, out: Out, args: SalvageArgs) -> CliResult<()> {
         .ok_or_else(|| CliError::rejected(format!("the stored data names no wallet {id:?}")))?
         .signing;
     let what = match signing {
+        _ if args.passphrase => "passphrase",
         WalletSigning::SeedPhrase { .. } => "seed phrase",
         WalletSigning::PrivateKey { .. } => "private key",
         WalletSigning::WatchOnly => {
@@ -274,6 +343,9 @@ pub fn salvage(ctx: &Ctx, out: Out, args: SalvageArgs) -> CliResult<()> {
         .requires_password()
         .then(|| args.password.resolve())
         .transpose()?;
+    if args.passphrase {
+        return report_passphrase(out, service.reveal_passphrase(id, password)?);
+    }
     if matches!(signing, WalletSigning::SeedPhrase { .. }) {
         return report_phrase(out, service.reveal_seed_phrase(id, password)?);
     }

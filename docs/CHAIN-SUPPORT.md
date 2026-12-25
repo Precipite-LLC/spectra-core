@@ -1089,8 +1089,8 @@ holding viewing keys, notes and note commitment trees and never a spending key;
 it is deleted with the wallet. That database is not encrypted: whoever reads
 the file learns the account's full viewing key, and with it every address,
 payment and memo of the account, past and future, but can spend nothing. What
-guards it is where it lies: the app's own storage, or the CLI's data
-directory, which only its owner reads.
+guards it is where it lies: the app's own storage, which no device backup
+copies, or the CLI's data directory, which only its owner reads.
 
 | What | How |
 | --- | --- |

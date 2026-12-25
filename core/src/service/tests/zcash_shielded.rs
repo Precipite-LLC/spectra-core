@@ -708,14 +708,16 @@ async fn a_viewing_key_watches_the_account_it_views() {
     // Given its phrase, the watched wallet spends: its view-only shielded
     // database goes, to be made again from the seed from the height it was
     // watched from.
-    let path = crate::wallet_db::zcash::zcash_db_path(
-        &watching.bound_database().await.unwrap(),
-        &watched.id,
-    )
-    .unwrap();
+    let store = watching.bound_database().await.unwrap();
+    let path = crate::wallet_db::zcash::zcash_db_path(&store, &watched.id).unwrap();
     crate::wallet_db::zcash::open_zcash_db(&path, zcash_protocol::consensus::Network::MainNetwork)
         .unwrap();
     assert!(path.exists());
+    // It is in the directory core tells a front end to keep out of backups.
+    assert_eq!(
+        crate::wallet_db::zcash::shielded_state_directory(store.path().to_owned()).as_deref(),
+        path.parent().and_then(|directory| directory.to_str()),
+    );
     let mut phrase = fixture(Chain::Zcash, WalletSetupMethod::ImportPhrase);
     phrase.upgrade_wallet_id = Some(watched.id.clone());
     let upgraded = watching.import_wallets(phrase).await.unwrap();

@@ -115,7 +115,7 @@ async fn private_key_wallet_needs_no_caller_or_stored_derivation_path() {
 
 #[tokio::test]
 async fn passwords_unlock_stored_material_and_wrong_passwords_fail() {
-    let (service, _) = wallet(ETH, Some("secret")).await;
+    let (service, _) = wallet(ETH, Some("secret password")).await;
     for password in [None, Some("wrong".into())] {
         assert!(
             service
@@ -129,7 +129,7 @@ async fn passwords_unlock_stored_material_and_wrong_passwords_fail() {
             .send_identity_address(
                 "w".into(),
                 crate::registry::Chain::Ethereum,
-                Some("secret".into())
+                Some("secret password".into())
             )
             .await
             .unwrap(),

@@ -128,7 +128,10 @@ The platform implements storage; native file and in-memory backends let the CLI
 and tests use the same domain operations. A phrase wallet's derivation
 overrides — a BIP-39 passphrase, a custom HMAC key — are sealed beside its
 phrase and opened with it; the wallet record, stored and sent to the front
-ends, keeps only which ones it has (`WalletDerivationFlags`). Each sealed entry
+ends, keeps only which ones it has (`WalletDerivationFlags`).
+`reveal_seed_phrase` says that a phrase has one and `reveal_passphrase` gives
+it, on a request of its own under the same wallet password. That password's
+key is scrypt's, whose costs are stored with its salt. Each sealed entry
 is bound to its wallet, class and item, so one moved to another place does not
 open. A store keeps the first device key it is given, and core seals with the
 one it reads back.
@@ -381,14 +384,14 @@ or `Failure` where the error is raised, so the front end branches on a variant
 rather than a message. `StoreUnreadable`, the fifth variant, comes only from
 `open_state`: the file is damaged, or holds a row or table of another build's.
 A front end then lists its wallets with `unreadable_store`, gives each one's
-phrase or key with `reveal_seed_phrase` or `export_unreadable_wallet_key`, and
-offers `discard_state`, which refuses any store that does not fail so and,
-unless the caller accepts it, one whose wallets could not all be listed. There
-is no conversion from a bare string: a new error names its category. Functions
-that take a caller's closure, such as `WalletDatabase::with_connection`, are
-generic over the caller's error type (`E: From<DbError>`). Embedded catalogs
-are validated on first use and panic when broken, since a broken embedded file
-is a build defect.
+phrase, passphrase or key with `reveal_seed_phrase`, `reveal_passphrase` or
+`export_unreadable_wallet_key`, and offers `discard_state`, which refuses any
+store that does not fail so and, unless the caller accepts it, one whose
+wallets could not all be listed. There is no conversion from a bare string: a
+new error names its category. Functions that take a caller's closure, such as
+`WalletDatabase::with_connection`, are generic over the caller's error type
+(`E: From<DbError>`). Embedded catalogs are validated on first use and panic
+when broken, since a broken embedded file is a build defect.
 
 - `api/` owns every request to a chain service and the parsing of its answer:
   one module per `EndpointApi` (`api/esplora.rs`, `api/substrate_json_rpc/`,

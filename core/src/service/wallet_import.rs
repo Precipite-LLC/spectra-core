@@ -6,13 +6,14 @@ use zeroize::{Zeroize, Zeroizing};
 
 #[uniffi::export(async_runtime = "tokio")]
 impl WalletService {
-    /// Reveal a wallet's seed phrase.
+    /// Reveal a wallet's seed phrase, and whether it takes a passphrase or a
+    /// custom HMAC key as well ([`Self::reveal_passphrase`]).
     ///
     /// The password is passed as typed: core applies its one rule for
     /// passwords (surrounding whitespace is not part of one, and a blank one
     /// is refused; no password is `None`). The answer says why a phrase was
-    /// not revealed, so a front end
-    /// words the reason rather than guessing it from an error string.
+    /// not revealed, so a front end words the reason rather than guessing it
+    /// from an error string.
     ///
     /// This is the reveal path. Derivation does not need it — core derives
     /// from the phrase without it leaving the crate.
@@ -21,20 +22,33 @@ impl WalletService {
         wallet_id: String,
         password: Option<String>,
     ) -> Result<SeedPhraseReveal, SpectraBridgeError> {
-        use crate::secrets::wallet::WalletSecretError as E;
-        let password = password.map(Zeroizing::new);
-        let password = password.as_deref().map(String::as_str);
-        let store = self.secrets()?;
-        match crate::secrets::wallet::load_seed_phrase(&*store, &wallet_id, password) {
-            Ok(phrase) if !phrase.trim().is_empty() => Ok(SeedPhraseReveal::Phrase {
-                phrase: phrase.to_string(),
-            }),
-            Ok(_) | Err(E::NotSealed) => Ok(SeedPhraseReveal::NotStored),
-            Err(E::PasswordRequired) => Ok(SeedPhraseReveal::PasswordRequired),
-            Err(E::IncorrectPassword) => Ok(SeedPhraseReveal::IncorrectPassword),
-            Err(E::PasswordNotRequired) => Ok(SeedPhraseReveal::PasswordNotRequired),
-            Err(error) => Err(error.into()),
-        }
+        Ok(match self.revealed_mnemonic(&wallet_id, password)? {
+            Ok(mnemonic) => SeedPhraseReveal::Phrase {
+                phrase: mnemonic.phrase.to_string(),
+                has_passphrase: !mnemonic.overrides.0.is_empty(),
+            },
+            Err(reason) => SeedPhraseReveal::Refused { reason },
+        })
+    }
+
+    /// Reveal what a wallet's seed phrase needs beside it: the BIP-39
+    /// passphrase, the custom HMAC key, or both. Under the same password, and
+    /// a request of its own, so showing a phrase does not show these with it.
+    pub fn reveal_passphrase(
+        &self,
+        wallet_id: String,
+        password: Option<String>,
+    ) -> Result<PassphraseReveal, SpectraBridgeError> {
+        Ok(match self.revealed_mnemonic(&wallet_id, password)? {
+            Ok(mnemonic) if mnemonic.overrides.0.is_empty() => PassphraseReveal::Refused {
+                reason: RevealRefusal::NotStored,
+            },
+            Ok(mnemonic) => PassphraseReveal::Passphrase {
+                passphrase: mnemonic.overrides.passphrase().map(str::to_string),
+                hmac_key: mnemonic.overrides.hmac_key().map(str::to_string),
+            },
+            Err(reason) => PassphraseReveal::Refused { reason },
+        })
     }
 
     /// The name an import given none would take now: the first "Wallet N"
@@ -1229,32 +1243,101 @@ impl WalletService {
     }
 }
 
+impl WalletService {
+    /// A wallet's phrase and what derives with it, opened for showing; the
+    /// inner `Err` says why it is not.
+    fn revealed_mnemonic(
+        &self,
+        wallet_id: &str,
+        password: Option<String>,
+    ) -> Result<Result<crate::secrets::wallet::Mnemonic, RevealRefusal>, SpectraBridgeError> {
+        use crate::secrets::wallet::WalletSecretError as E;
+        let password = password.map(Zeroizing::new);
+        let password = password.as_deref().map(String::as_str);
+        let store = self.secrets()?;
+        match crate::secrets::wallet::load_mnemonic(&*store, wallet_id, password) {
+            Ok(mnemonic) if !mnemonic.phrase.trim().is_empty() => Ok(Ok(mnemonic)),
+            Ok(_) | Err(E::NotSealed) => Ok(Err(RevealRefusal::NotStored)),
+            Err(E::PasswordRequired) => Ok(Err(RevealRefusal::PasswordRequired)),
+            Err(E::IncorrectPassword) => Ok(Err(RevealRefusal::IncorrectPassword)),
+            Err(E::PasswordNotRequired) => Ok(Err(RevealRefusal::PasswordNotRequired)),
+            Err(error) => Err(error.into()),
+        }
+    }
+}
+
+/// Why a wallet's phrase, or its passphrase, was not revealed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, uniffi::Enum)]
+pub enum RevealRefusal {
+    /// The wallet stores none: a watch-only wallet, one imported from a
+    /// private key, or a phrase with no passphrase.
+    NotStored,
+    /// It is sealed and no password was given.
+    PasswordRequired,
+    IncorrectPassword,
+    /// A password was given for a wallet that has none.
+    PasswordNotRequired,
+}
+
 /// The answer to a seed-phrase reveal.
 #[derive(PartialEq, Eq, uniffi::Enum)]
 pub enum SeedPhraseReveal {
     Phrase {
         phrase: String,
+        /// Whether a passphrase or custom HMAC key is sealed with the phrase.
+        /// The phrase alone then restores another wallet, so a front end says
+        /// so beside it and offers `reveal_passphrase`.
+        has_passphrase: bool,
     },
-    /// The wallet stores no phrase: watch-only, or a private key.
-    NotStored,
-    /// The phrase is sealed and no password was given.
-    PasswordRequired,
-    IncorrectPassword,
-    /// A password was given for a phrase that has none.
-    PasswordNotRequired,
+    Refused {
+        reason: RevealRefusal,
+    },
 }
 
 /// Without the phrase.
 impl std::fmt::Debug for SeedPhraseReveal {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            Self::Phrase { phrase: _ } => {
-                f.debug_struct("Phrase").field("phrase", &Redacted).finish()
-            }
-            Self::NotStored => f.write_str("NotStored"),
-            Self::PasswordRequired => f.write_str("PasswordRequired"),
-            Self::IncorrectPassword => f.write_str("IncorrectPassword"),
-            Self::PasswordNotRequired => f.write_str("PasswordNotRequired"),
+            Self::Phrase {
+                phrase: _,
+                has_passphrase,
+            } => f
+                .debug_struct("Phrase")
+                .field("phrase", &Redacted)
+                .field("has_passphrase", has_passphrase)
+                .finish(),
+            Self::Refused { reason } => f.debug_struct("Refused").field("reason", reason).finish(),
+        }
+    }
+}
+
+/// The answer to a passphrase reveal.
+#[derive(PartialEq, Eq, uniffi::Enum)]
+pub enum PassphraseReveal {
+    /// Exactly as the wallet was imported with them, spaces included. At
+    /// least one is present.
+    Passphrase {
+        passphrase: Option<String>,
+        hmac_key: Option<String>,
+    },
+    Refused {
+        reason: RevealRefusal,
+    },
+}
+
+/// Which of them there are, not what they say.
+impl std::fmt::Debug for PassphraseReveal {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Passphrase {
+                passphrase,
+                hmac_key,
+            } => f
+                .debug_struct("Passphrase")
+                .field("passphrase", &passphrase.as_ref().map(|_| Redacted))
+                .field("hmac_key", &hmac_key.as_ref().map(|_| Redacted))
+                .finish(),
+            Self::Refused { reason } => f.debug_struct("Refused").field("reason", reason).finish(),
         }
     }
 }

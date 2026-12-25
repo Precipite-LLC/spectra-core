@@ -181,7 +181,7 @@ async fn protected_litecoin_wallet_builds_and_signs_known_receive_and_change_aft
                 .mount(&server)
                 .await;
             let (wallet, db, secrets) =
-                service(chain, server.uri(), &root_path, Some("secret")).await;
+                service(chain, server.uri(), &root_path, Some("secret password")).await;
             for (a, path, branch, index) in [
                 (
                     &receive,
@@ -259,7 +259,12 @@ async fn protected_litecoin_wallet_builds_and_signs_known_receive_and_change_aft
                     .is_err()
             );
             let signed = resumed
-                .sign_send(built.id, built.review_digest, Some("secret".into()), None)
+                .sign_send(
+                    built.id,
+                    built.review_digest,
+                    Some("secret password".into()),
+                    None,
+                )
                 .await
                 .unwrap();
             assert_eq!(signed.stage, SendStage::Signed);

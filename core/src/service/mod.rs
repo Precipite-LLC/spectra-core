@@ -192,7 +192,7 @@ pub use state::{PortfolioHolding, PortfolioSnapshot, WalletDerivedState};
 pub use transactions::StatusPollOutcome;
 pub use unreadable_store::{UnreadableStore, UnreadableWallet};
 pub(crate) use wallet_actions::WalletAction;
-pub use wallet_import::SeedPhraseReveal;
+pub use wallet_import::{PassphraseReveal, RevealRefusal, SeedPhraseReveal};
 
 // ── WalletService — primary UniFFI-exported object ────────────────────────
 

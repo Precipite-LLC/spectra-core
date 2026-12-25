@@ -81,17 +81,6 @@ marks one the second pass could not settle from the code alone.
   Bitcoin Cash with `SIGHASH_UTXOS` (0x20, CHIP-2022-02) as well would make
   its sends valid there alone; eCash has no such flag.
 
-### Recipients
-
-- [ ] **Check the origin a SEP-7 code names.** Decided on 2026-12-25: a code
-  with an `origin_domain` stays refused, signed or not
-  (`core/src/send/scanned_payment.rs`). Checking its `signature` takes the
-  `URI_REQUEST_SIGNING_KEY` in
-  `https://<origin_domain>/.well-known/stellar.toml`, a request to a host the
-  code alone names, which learns the payer's network address; SEP-7 has a
-  wallet refuse a code it has not checked. No code changes: close the finding
-  in `audits/security/` that names this item, then delete it.
-
 ### Answers taken from one server
 
 - [ ] **Confirm a Hedera account with more than one mirror.** An imported
@@ -157,49 +146,11 @@ marks one the second pass could not settle from the code alone.
 
 ### Keys and local data
 
-- [ ] **Wallet password strength.** A password of four characters is
-  accepted (`MIN_WALLET_PASSWORD_CHARS`), and its key is PBKDF2-HMAC-SHA256
-  at 210,000 iterations (`core/src/secrets/wallet.rs`); the envelope
-  records no KDF parameters. In the apps the result is sealed again under
-  the device key; the CLI's `FileSecretStore` keeps the device key beside
-  the ciphertext (`core/src/secrets/backends.rs`), so there the password is
-  the only protection. Decided on 2026-12-25:
-  - The minimum is eight characters.
-  - scrypt at N = 2^17, r = 8, p = 1, the least OWASP recommends, replaces
-    PBKDF2. The `scrypt` crate is a dependency already.
-  - The parameters are stored with the salt, so a later change opens what was
-    sealed before it. A wallet sealed under a password until then does not
-    open and is imported again.
-  - One derivation takes 128 MB. Python's `hashlib` takes 0.29 s for it on a
-    development machine, against 0.03 s for today's; measure it on a phone.
-- [ ] **Say that a revealed phrase has a passphrase.** A wallet imported with
-  a BIP-39 passphrase or a custom HMAC key has it sealed beside the phrase,
-  and nothing shows it again: a reveal gives the phrase alone, which restores
-  another wallet, and only the list of an unreadable store says that one is
-  needed (`reveal_seed_phrase` in `core/src/service/wallet_import.rs`).
-  Decided on 2026-12-25: a reveal says that the wallet has one, in both apps
-  and the CLI, and shows it on a second request, behind the same
-  authentication and wallet password as the phrase.
-- [ ] **Keep the Zcash wallet database out of iOS backups.** librustzcash's
-  database is plain SQLite (`core/src/wallet_db/zcash.rs`), so whoever reads
-  the file learns the account's full viewing key: every address, payment and
-  memo, past and future, and no way to spend. spectra-apple keeps it in its
-  Documents directory, which device backups include. Decided on 2026-12-25:
-  spectra-apple excludes `zcash/` from backups (`isExcludedFromBackup`),
-  which loses nothing a rescan does not find, as the keys are in no backup
-  either. The file is not encrypted: SQLCipher would replace the SQLite that
-  core's own database and Arti use too, and bring OpenSSL to Android and
-  Linux.
-- [ ] **Decide what core checks at the FFI for secrets.** Decided on
-  2026-12-25: core asks for no confirmation of its own before a wallet
-  without a password reveals or exports
-  (`core/src/service/wallet_keys.rs`, `core/src/service/wallet_import.rs`).
-  Both apps ask the device's owner each time, whatever their settings say
-  (`DeviceAuthenticationAction`), and a callback would guard only against a
-  page that forgets to. The secret crosses the boundary as a plain `String`,
-  whose copies in the FFI's buffers and in the apps core cannot wipe. No code
-  changes: close the findings in `audits/security/` that name this item, then
-  delete it.
+- [ ] **Time a wallet password's key on a phone.** One derivation is scrypt at
+  N = 2^17, r = 8, p = 1 and takes 128 MB (`PasswordKdf` in
+  `core/src/secrets/wallet.rs`). It has been timed on a development machine
+  alone. The envelope stores its costs, so another cost opens what is sealed
+  at this one.
 
 ### What a wallet shows
 

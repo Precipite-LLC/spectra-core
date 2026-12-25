@@ -1,5 +1,53 @@
 # Changelog
 
+## Beta 301: Ask for longer wallet passwords; derive their keys with scrypt; reveal passphrases
+
+- **A wallet password has at least eight characters**
+  (`MIN_WALLET_PASSWORD_CHARS`; before: four).
+- **A wallet password's key is scrypt's, at N = 2^17, r = 8, p = 1**
+  (`PasswordKdf` in `secrets/wallet.rs`; before: PBKDF2-HMAC-SHA256 at 210,000
+  iterations, under OWASP's least)
+  - The costs are stored with the salt, so a wallet opens at the cost it was
+    sealed at after the default is raised.
+  - A stored cost above the default is refused as corrupt before it takes any
+    memory.
+  - A wallet sealed under a password before this does not open, and is
+    imported again.
+- **Revealing a phrase says that it needs a passphrase or a custom HMAC key,
+  and a second request gives them** (`service/wallet_import.rs`; before:
+  nothing gave them back, and the phrase alone restores another wallet)
+  - `SeedPhraseReveal.Phrase` has `has_passphrase`.
+  - `reveal_passphrase` gives both exactly as they were entered, under the same
+    wallet password, for a wallet of an unreadable store too.
+  - Both exports refuse with one `RevealRefusal` (before: four variants of
+    `SeedPhraseReveal`).
+  - `WalletAction::RevealPassphrase` is offered for a wallet that has either.
+  - `spectra wallet export` and `wallet salvage` say so with the phrase, and
+    print them with `--passphrase`.
+- **Core names the directory of the shielded databases**
+  (`shielded_state_directory`, `wallet_db/zcash.rs`), for a front end to keep
+  out of device backups.
+- **The string tables gain seven sentences for it and lose one**
+  (`strings/`), and a missing password is asked for in words that fit both.
+
+Tests: 4 new, and a CLI acceptance section
+- Secrets 3: a key no other scrypt implementation derives, a raised cost that
+  locks out what is sealed, and a stored cost nothing was sealed at.
+- Reveals 1, and the acceptance section: a phrase shown without word of its
+  passphrase, and a passphrase altered or shown unasked.
+
+Docs: `ARCHITECTURE.md` (secrets, errors), `CHAIN-SUPPORT.md` (Zcash's
+database), `OPEN-ITEMS.md` (five items done or closed, one new: timing the key
+on a phone), `tests/README.md` (generators), `audits/security/` (seven
+findings closed; a SEP-7 code that names its origin stays refused, and core
+asks for no confirmation of its own before a reveal).
+
+Total: 18 .rs files changed, +584 −170 lines; data: the test fixture
+  `wallet-passwords.json` and its generator (new), `core/Cargo.toml` (comments
+  alone), one acceptance file, three string tables (seven sentences added, one
+  removed, one reworded); dependencies unchanged; `cargo test` passing
+  2523 → 2527, and `make test-cli` 95 → 102.
+
 ## Beta 300: Cancel more pending sends; decide on two servers' word; authenticate stored sends
 
 - **A pending send on Bitcoin's family can be cancelled**

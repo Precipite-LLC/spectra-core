@@ -1,12 +1,10 @@
-//! PBKDF2, the one key-stretching function core uses: BIP-39, Cardano and
-//! TON phrases, Polyseed, the app password and the password that seals a
-//! wallet.
+//! PBKDF2, which BIP-39, Cardano and TON phrases and Polyseed derive with. A
+//! wallet's password goes through scrypt instead (`secrets::wallet`).
 //!
 //! It runs through ring's implementation, which is not generic: the code is
 //! compiled, optimized, inside ring. `pbkdf2::pbkdf2_hmac::<D>` is generic,
-//! so it was compiled into core instead and ran unoptimized in every debug
-//! build and test, where sealing a wallet took seconds. The output is the
-//! same standard PBKDF2.
+//! so it would be compiled into core and run unoptimized in every debug
+//! build and test. The output is the same standard PBKDF2.
 
 use std::num::NonZeroU32;
 

@@ -130,7 +130,10 @@ impl WalletService {
             .collect();
         drop(state);
 
-        let tx_addresses = self.paid_addresses().await.unwrap_or_default();
+        let paid_before = self
+            .has_paid(chain_id, &destination_address)
+            .await
+            .unwrap_or(false);
 
         crate::send::flow::evaluate_high_risk_send_reasons(crate::send::flow::HighRiskSendRequest {
             chain_id,
@@ -142,7 +145,7 @@ impl WalletService {
             used_ens_resolution,
             wallet_chain_id,
             address_book_entries,
-            tx_addresses,
+            paid_before,
         })
     }
 
@@ -323,7 +326,7 @@ impl WalletService {
                     address: e.address.clone(),
                 })
                 .collect(),
-            tx_addresses: self.paid_addresses().await?,
+            paid_before: self.has_paid(chain, &request.to_address).await?,
         });
         let recipient_warnings = if chain.is_evm() {
             let recipient_has_code = self
@@ -359,23 +362,21 @@ impl WalletService {
 }
 
 impl WalletService {
-    /// The addresses the user's wallets have paid: the counterparty of each
-    /// stored send of a non-zero amount of the network's coin or of a token
-    /// core lists.
+    /// Whether the user's wallets have paid `address` on `chain`: it is the
+    /// recipient of a stored send of a non-zero amount of the network's coin
+    /// or of a token core lists.
     ///
-    /// A send to none of them warns of a new address. A row the wallet did
-    /// not make is no evidence of one: anyone can pay the wallet from an
+    /// A send to one they have not warns of a new address. A row the wallet
+    /// did not make is no evidence of one: anyone can pay the wallet from an
     /// address that looks like one it pays; a token contract will record a
     /// zero transfer from the wallet to any address a stranger names; and a
     /// contract a stranger deploys will record a transfer of any amount
     /// from it. Counting those let a poisoned history silence the warning it
     /// exists for. A listed token moves an amount out of the wallet only on
     /// the wallet's signature or its allowance.
-    async fn paid_addresses(
-        &self,
-    ) -> Result<Vec<crate::send::flow::HighRiskChainAddress>, SpectraBridgeError> {
-        use crate::store::wallet_domain::TransactionKind;
-        let listed: std::collections::HashSet<String> = self
+    async fn has_paid(&self, chain: Chain, address: &str) -> Result<bool, SpectraBridgeError> {
+        use crate::send::flow::account_spelling;
+        let mut assets: std::collections::HashSet<String> = self
             .wallet_state
             .read()
             .await
@@ -383,25 +384,17 @@ impl WalletService {
             .iter()
             .map(|entry| entry.token.deployment_id.clone())
             .collect();
-        Ok(self
-            .fetch_all_history_records()
-            .await?
-            .into_iter()
-            .filter(|row| {
-                row.kind == TransactionKind::Send
-                    && !crate::amount::decimal::is_zero(&row.amount)
-                    && row.deployment_id.as_ref().is_some_and(|id| {
-                        listed.contains(id)
-                            || crate::catalog::tokens::deployment_id_for(row.chain_id, None)
-                                .as_ref()
-                                == Some(id)
-                    })
+        assets.extend(crate::catalog::tokens::deployment_id_for(chain, None));
+        let recipient = account_spelling(chain, address);
+        let database = self.bound_database().await?;
+        Ok(tokio::task::spawn_blocking(move || {
+            crate::wallet_db::history_any_send(&database, chain, |asset, amount, paid| {
+                assets.contains(asset)
+                    && !crate::amount::decimal::is_zero(amount)
+                    && account_spelling(chain, paid) == recipient
             })
-            .map(|row| crate::send::flow::HighRiskChainAddress {
-                chain_id: row.chain_id,
-                address: row.address,
-            })
-            .collect())
+        })
+        .await??)
     }
 }
 
@@ -452,7 +445,12 @@ mod paid_address_tests {
         assert!(crate::catalog::tokens::deployment(&usdc).is_some());
         service
             .upsert_history_records(vec![
-                row("paid", "send", "0.5", "0xpaid"),
+                row(
+                    "paid",
+                    "send",
+                    "0.5",
+                    "0x742d35cc6634c0532925a3b844bc454e4438f44e",
+                ),
                 row("dust-in", "receive", "0.000001", "0xlookalike"),
                 row("zero-out", "send", "0", "0xspoofed"),
                 row("zero-out-decimal", "send", "0.000", "0xspoofed2"),
@@ -468,15 +466,31 @@ mod paid_address_tests {
             ])
             .await
             .unwrap();
-        let mut paid: Vec<String> = service
-            .paid_addresses()
-            .await
-            .unwrap()
-            .into_iter()
-            .map(|entry| entry.address)
-            .collect();
-        paid.sort();
-        assert_eq!(paid, ["0xpaid", "0xpaidtoken"]);
+        let has_paid = async |address: &str| {
+            service
+                .has_paid(crate::registry::Chain::Ethereum, address)
+                .await
+                .unwrap()
+        };
+        // Stored in lowercase and asked for with its checksum.
+        assert!(has_paid("0x742d35Cc6634C0532925a3b844Bc454e4438f44e").await);
+        assert!(has_paid("0xpaidtoken").await);
+        for stranger in [
+            "0xlookalike",
+            "0xspoofed",
+            "0xspoofed2",
+            "0xvalidator",
+            "0xfaketoken",
+        ] {
+            assert!(!has_paid(stranger).await, "{stranger}");
+        }
+        // The same address on another network is another account.
+        assert!(
+            !service
+                .has_paid(crate::registry::Chain::Polygon, "0xpaidtoken")
+                .await
+                .unwrap()
+        );
     }
 }
 

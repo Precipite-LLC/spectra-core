@@ -43,5 +43,52 @@
       "pointer": 0,
       "script": "6a5d0b1600008fe69d0101f40302"
     }
+  ],
+  "etchings": [
+    {
+      "name": "every field, two places",
+      "script": "6a5d1e020704948abf83b5caf2cc9f8901010203c008055406c0843d0a6408e807",
+      "divisibility": 2
+    },
+    {
+      "name": "five places, an edict and a pointer",
+      "script": "6a5d1c020104948abf83b5caf2cc9f8901010503c008066416000000006400",
+      "divisibility": 5
+    },
+    {
+      "name": "the most places",
+      "script": "6a5d15020304948abf83b5caf2cc9f890101260a6408e807",
+      "divisibility": 38
+    },
+    {
+      "name": "places named as none",
+      "script": "6a5d15020304948abf83b5caf2cc9f890101000a6408e807",
+      "divisibility": 0
+    },
+    {
+      "name": "no places named",
+      "script": "6a5d12020104948abf83b5caf2cc9f890105540607",
+      "divisibility": 0
+    },
+    {
+      "name": "a reserved rune, which names none",
+      "script": "6a5d06020101030609",
+      "divisibility": 3
+    },
+    {
+      "name": "more places than there can be",
+      "script": "6a5d06020101270601",
+      "divisibility": 0
+    },
+    {
+      "name": "a mint, which etches nothing",
+      "script": "6a5d0814c0a23314031600",
+      "divisibility": null
+    },
+    {
+      "name": "a transfer, which etches nothing",
+      "script": "6a5d0a160100c0a23303e80700",
+      "divisibility": null
+    }
   ]
 }

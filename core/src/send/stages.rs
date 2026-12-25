@@ -269,12 +269,18 @@ pub enum ReviewWarning {
         covered: bool,
     },
     /// Every coin the send spends was confirmed before its network split
-    /// from `networks`, which sign alike: whoever sees the transaction can
-    /// send it there too, where it pays the same recipient the coins the
-    /// same keys still hold on that network.
+    /// from `networks`, which sign alike, or the network's servers do not
+    /// agree that one was not: whoever sees the transaction can send it
+    /// there too, where it pays the same recipient the coins the same keys
+    /// still hold on that network.
     Replayable {
         networks: Vec<crate::registry::Chain>,
     },
+    /// The send this one cancels can still be the one mined, since whoever
+    /// kept its bytes can submit them again: neither is settled until the
+    /// other is `blocks` deep, and the same payment made again before that
+    /// can be paid twice.
+    CancelledMayLand { blocks: u64 },
     /// The network fee is out of proportion to what is sent: a tenth of it or
     /// more ([`ReviewWarning::high_fee`]). A quote and the build it leads to
     /// can be two reads of one server, so where that server is wrong in both,
@@ -633,6 +639,11 @@ pub enum WalletOperation {
     /// instead, at a higher bid: a speed-up makes the same payment, and a
     /// cancel pays nothing of the network's coin to the wallet's own
     /// address, so `amount` is zero.
+    ///
+    /// On Sui it is only a cancel, paid with the pending transaction's gas
+    /// coins: it merges them into one the wallet keeps, and `amount` is zero.
+    /// On Monero too, one that spends the pending transaction's outputs:
+    /// `amount` is what returns to the wallet.
     ReplaceTransaction {
         /// The replaced transaction's id.
         replaced: String,
@@ -689,8 +700,8 @@ pub struct SendArtifact {
     pub review_digest: String,
     pub review: SendArtifactReview,
     /// The prepared transaction field by field, exactly as it will be
-    /// signed: derived from the typed content, never read back from a
-    /// stored row.
+    /// signed: derived from the typed content whenever a row is read
+    /// ([`StoredSend::decode`]), whatever the row itself says.
     #[serde(skip_deserializing)]
     pub prepared_fields: Vec<super::prepared_fields::PreparedField>,
     pub signing_payload_hex: String,
@@ -2132,9 +2143,51 @@ impl StoredSend {
                 self.view.recipient == self.view.sender
                     && prepared.coin_type == *coin_type
                     && prepared.object_count() as u64 == *objects
+                    && *objects > 1
                     && prepared.is_exact(&self.view.sender),
                 u128::from(prepared.transaction.gas_budget),
                 AtMost,
+            ),
+            // The gas coins it is paid with stay the wallet's, and it uses
+            // nothing else.
+            (
+                WalletOperation::ReplaceTransaction {
+                    replaced,
+                    cancel: true,
+                    asset: None,
+                },
+                PreparedPayload::SuiMerge(prepared),
+            ) => fee(
+                bs58::decode(replaced)
+                    .into_vec()
+                    .is_ok_and(|digest| digest.len() == 32)
+                    && self.view.asset == self.view.chain_id.coin_symbol()
+                    && self.view.recipient == self.view.sender
+                    && crate::amount::decimal::is_zero(&self.view.amount)
+                    && prepared.coin_type == crate::api::sui_graphql::SUI_COIN_TYPE
+                    && prepared.merged.is_empty()
+                    && prepared.is_exact(&self.view.sender),
+                u128::from(prepared.transaction.gas_budget),
+                AtMost,
+            ),
+            // One payment, to the wallet itself, of what the outputs it
+            // spends hold less the fee; `validate_monero` holds the payload
+            // to the amount and the fee the review states.
+            (
+                WalletOperation::ReplaceTransaction {
+                    replaced,
+                    cancel: true,
+                    asset: None,
+                },
+                PreparedPayload::Monero(prepared),
+            ) => fee(
+                is_txid(replaced)
+                    && self.view.asset == self.view.chain_id.coin_symbol()
+                    && self.view.recipient == self.view.sender
+                    && self.view.memo.is_none()
+                    && self.view.additional_payments.is_empty(),
+                u128::from(prepared.fee),
+                Exact,
             ),
             // The line it names and nothing else, set to the largest
             // limit or removed: the account changes its own line.

@@ -214,7 +214,7 @@ fn memo(value: &str) -> Option<crate::send::payment_memo::PaymentMemo> {
 #[tokio::test]
 async fn a_transfer_is_bounded_signed_for_its_nodes_and_accepted() {
     let state = Ledger::new();
-    let (wallet, _server, node) = wallet(&state, Secret::Phrase(PHRASE), 0).await;
+    let (wallet, server, node) = wallet(&state, Secret::Phrase(PHRASE), 0).await;
     assert_eq!(wallet.address, SENDER);
     let mut request = wallet.request(RECIPIENT, "1.5");
     request.memo = memo("104857600");
@@ -279,15 +279,50 @@ async fn a_transfer_is_bounded_signed_for_its_nodes_and_accepted() {
             .unwrap();
     }
 
+    // A second address book, by another name of the mirror node, leads to the
+    // same nodes: it is not a second walk over them.
+    let api = crate::api::endpoint::EndpointApi::HederaHapi;
+    wallet
+        .service
+        .apply_state_command(crate::store::state::StateCommand::SetAppSetting {
+            update: crate::store::state::AppSettingUpdate::AddCustomEndpoint {
+                chain_id: Chain::Hedera,
+                api,
+                endpoint: format!(
+                    "http://localhost:{}/api/v1/network/nodes",
+                    server.address().port()
+                ),
+                capabilities: crate::api::endpoint::endpoint_capability_options(Chain::Hedera, api),
+            },
+        })
+        .await
+        .unwrap();
+    // Its network check runs on after the first book is admitted.
+    let configured = wallet
+        .service
+        .configured_api_endpoints(Chain::Hedera, api, &[])
+        .await
+        .into_iter()
+        .map(|url| crate::api::endpoint::Endpoint { api, url })
+        .collect();
+    wallet
+        .service
+        .network_checks
+        .admit_every(Chain::Hedera, configured)
+        .await
+        .unwrap();
+    let books = wallet
+        .service
+        .send_endpoints(signed.id.clone())
+        .await
+        .unwrap();
+    assert_eq!(books.len(), 2, "{books:?}");
+
     let broadcast = wallet.broadcast(&signed).await.unwrap();
     assert_eq!(broadcast.transaction_hash.as_deref(), Some(id.as_str()));
-    assert!(
-        broadcast
-            .attempts
-            .iter()
-            .any(|attempt| attempt.outcome == SubmissionOutcome::Accepted)
-    );
-    // The first node took it.
+    assert_eq!(broadcast.attempts.len(), 1);
+    assert_eq!(broadcast.attempts[0].outcome, SubmissionOutcome::Accepted);
+    // The first node took it, and was given it once.
     assert_eq!(
         *node.received.lock().unwrap(),
         [split[0].transaction.clone()]

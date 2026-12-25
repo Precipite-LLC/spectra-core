@@ -4,7 +4,7 @@
 use super::*;
 use crate::api::endpoint::EndpointApi;
 use crate::api::horizon::StellarMergeableAccount;
-use crate::api::xrpl_json_rpc::XrpDeletableAccount;
+use crate::api::xrpl_json_rpc::{XrpDeletableAccount, XrpReserveCount};
 
 const DESTINATION: &str = "rPT1Sjq2YGrBMTttX4GZHjKu9dyfzbpAYe";
 
@@ -14,6 +14,12 @@ fn xrp_state() -> XrpDeletionState {
             balance_drops: 25_000_000,
             sequence: 1_000,
             owner_count: 2,
+            count: XrpReserveCount {
+                accounts: 1,
+                objects: 2,
+            },
+            sponsor: None,
+            sponsoring: false,
             minted_nft_sequence: None,
             blockers: Default::default(),
         }),
@@ -35,6 +41,33 @@ fn an_xrp_account_with_nothing_blocking_deletes_for_one_owner_reserve() {
         xrp_deletion(&xrp_state(), DESTINATION, false).unwrap(),
         (25_000_000, 1_000, 2, 1_400_000, 200_000)
     );
+}
+
+/// A sponsored account closes only into its sponsor, freeing no base reserve
+/// of its own, and one that sponsors others does not close.
+#[test]
+fn sponsorship_limits_where_an_xrp_account_closes() {
+    let mut sponsored = xrp_state();
+    let source = sponsored.source.as_mut().unwrap();
+    source.sponsor = Some(DESTINATION.into());
+    source.count.accounts = 0;
+    assert_eq!(
+        xrp_deletion(&sponsored, DESTINATION, false).unwrap(),
+        (25_000_000, 1_000, 2, 400_000, 200_000)
+    );
+    assert_eq!(
+        refusal(xrp_deletion(
+            &sponsored,
+            "rhub8VRN55s94qWKDv6jmDy1pUykJzF3wq",
+            false
+        )),
+        format!(
+            "{DESTINATION} sponsors this account's reserve, so it can close only into that account."
+        )
+    );
+    let mut sponsoring = xrp_state();
+    sponsoring.source.as_mut().unwrap().sponsoring = true;
+    assert!(refusal(xrp_deletion(&sponsoring, DESTINATION, false)).contains("sponsors reserves"));
 }
 
 #[test]

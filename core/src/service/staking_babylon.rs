@@ -13,7 +13,7 @@
 //! or a slashing transaction's change), each withdrawn by the staker alone
 //! once its lock has passed.
 use super::send_stage::cosmos::{existing_account, gas_limit, gas_price};
-use super::send_stage::utxo::{FeePolicy, change_dust, select, short_of_held};
+use super::send_stage::utxo::{FeePolicy, change_dust, select};
 use super::*;
 use crate::api::cosmos_rest::{
     BabylonStakingParams, BtcDelegation, CosmosClient, DelegationStatus,
@@ -392,18 +392,23 @@ impl WalletService {
             return Err(SpectraBridgeError::failure("Bitcoin pays by fee rate"));
         };
         let policy = FeePolicy::Rate(fee_rate.clone());
-        let (mut inputs, held) = self.free_and_held_inputs(chain, &request.wallet_id).await?;
-        inputs.retain(|input| stakes_from(&input.utxo.script_pubkey));
-        let selection = select(
-            Vec::new(),
-            inputs,
-            &[(staking_script, amount)],
-            &policy,
-            &staker.source.script_pubkey,
-            change_dust(chain)?,
-            None,
-        )
-        .map_err(|error| short_of_held(error, &held))?;
+        let (mut inputs, mut held) = self.free_and_held_inputs(chain, &request.wallet_id).await?;
+        let payments = [(staking_script, amount)];
+        let least_change = change_dust(chain, &staker.source.script_pubkey)?;
+        let selection = self
+            .select_reading_unlisted(&mut inputs, &mut held, |mut coins| {
+                coins.retain(|input| stakes_from(&input.utxo.script_pubkey));
+                select(
+                    Vec::new(),
+                    coins,
+                    &payments,
+                    &policy,
+                    &staker.source.script_pubkey,
+                    least_change,
+                    None,
+                )
+            })
+            .await?;
         let network = Chain::Babylon.cosmos_network()?;
         let fees = self
             .babylon_client(&[EndpointCapability::Fee, EndpointCapability::Balance])

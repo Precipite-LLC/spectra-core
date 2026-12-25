@@ -154,8 +154,13 @@ derived from the device key (`wallet_db/send_key.rs`), and is read only when
 it verifies: a row this device did not store is neither shown as reviewed,
 signed nor broadcast. The review digest commits to the exact prepared content
 and is what a person's confirmation names; it does not say who wrote the row.
-The MAC does not tell a row from an earlier copy of the same send. A database
-needs the platform's `SecretStore` to read or write a send, whether or not the
+The MAC does not tell a row from an earlier copy of the same send. In a store
+moved to another device no row verifies. What became of a submitted send is
+still read by its row there, for that alone, where the id its history record
+holds is a hash of signed bytes that state what the proof reads, or a Hedera
+id, which states it itself (`send/signed_id.rs`): not on Solana, Substrate
+networks, Tezos, TON, the Internet Computer or Zcash. A database needs the
+platform's `SecretStore` to read or write a send, whether or not the
 wallet has a secret.
 
 `stored_sends` lists every artifact with its `send_progress`, whatever the
@@ -423,11 +428,13 @@ when broken, since a broken embedded file is a build defect.
   scale and where it says which way a transfer went stay with the code that
   parsed them. `service/network_history.rs` picks a chain's adapter and gives
   each entry its asset identity as a `NormalizedHistoryItem`; nothing is
-  serialized to be read back by field name.
+  serialized to be read back by field name. An adapter that leaves out a row it
+  cannot read counts it (`history_page::RowsRead`, for VeChainThor and
+  Algorand), and the service logs how many.
 - `api/network.rs` proves an endpoint is the network it is configured for,
   through the `verify_network` of the client of the API it speaks;
   `asks_network` says which APIs can be asked, all but two. Its `NetworkChecks` asks each
-  endpoint once per process, before any request goes to it, and keeps the
+  endpoint once per process, before a wallet's request goes to it, and keeps the
   answer; a client never asks again before it reads. The health probe in
   `api/health.rs` asks afresh, and reads an API's own routes only where the
   endpoint names no network. Neither decides policy: `service/network.rs` runs the
@@ -436,19 +443,23 @@ when broken, since a broken embedded file is a build defect.
   `network_balance`, `network_tokens`, `network_history` and `network_prices`
   own the corresponding reads and dispatch. `network_tokens::token_decimals`
   is the one reader of a token's decimals: a send asks it
-  `MetadataRead::Fresh`, while a balance read may reuse the TRC-20 metadata
-  other balance reads cached.
+  `MetadataRead::Fresh`, which two servers answer alike, while a balance read
+  takes the first answer and may reuse the TRC-20 metadata other balance reads
+  cached.
 - `api/http.rs` holds how several servers' answers make one. `race` takes the
   first. `agreed` takes one that two servers give alike, or the only server
-  there is gives, for a value the network has one of: an ENS address, an EVM
-  token's decimals, a Safe's state (`WalletService::agreed_evm_read`).
+  there is gives, for a value the network has one of: an ENS address, the
+  decimals of a token being sent, a Safe's state
+  (`WalletService::agreed_read`).
   `answers` collects one from each server for a rule of the caller's own, as
   the EVM nonce and fee have in `api/evm_json_rpc.rs` and a signed send's
   expiry has in `service/send_stage/protocols.rs`, and the newest block a
-  VeChainThor or Algorand transaction is built on (`lowest_of_two` there). Two
-  URLs of one host and port are one server. A host known to limit callers
-  without a key (`Turns::known`) is sent requests one at a time, its spacing
-  apart, in the order they were made.
+  VeChainThor or Algorand transaction is built on and the epoch a Sui one
+  expires after (`lowest_of_two` there). The last two take one server's answer
+  only where the network has no other, and refuse it where another gave none
+  (`Answers::only`). Two URLs of one host and port are one server. A host known
+  to limit callers without a key (`Turns::known`) is sent requests one at a
+  time, its spacing apart, in the order they were made.
 - `service/endpoint_directory.rs` routes every request. A network's
   endpoints are `EndpointRecord`s: the user's own, then the service's
   built-in ones (the catalog's; a test's loopback nodes) unless the user

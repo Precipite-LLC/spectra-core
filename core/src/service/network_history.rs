@@ -161,6 +161,20 @@ impl WalletService {
         }
         fetch_history_page(address, chain, cursor, self).await
     }
+    /// Log how many rows of a history page did not read, where any did not:
+    /// the page shows the others.
+    async fn record_rows_left_out(&self, chain: Chain, rows: u32) {
+        if rows > 0 {
+            self.record_event(
+                DiagnosticLogLevel::Warning,
+                "History",
+                format!("Transactions that could not be read were left out: {rows}"),
+                Some(chain),
+                None,
+            )
+            .await;
+        }
+    }
     /// Fetch one page of EVM transaction history for `address` from the
     /// configured Etherscan-compatible explorers:
     ///   1. `txlist` — native ETH/EVM transfers
@@ -428,11 +442,12 @@ async fn fetch_history_page(
         let endpoints = service
             .api_endpoints(chain, Api::AlgorandIndexer, requirements)
             .await?;
-        return Ok(
+        let (page, left_out) =
             crate::api::algorand_indexer::AlgorandIndexerClient::new(Arc::new(endpoints))
                 .fetch_history_page(chain, address, cursor)
-                .await?,
-        );
+                .await?;
+        service.record_rows_left_out(chain, left_out).await;
+        return Ok(page);
     }
     // VET transfers from the node's transfer log, and the tracked VIP-180
     // tokens' (VTHO's among them) from their `Transfer` events.
@@ -457,9 +472,11 @@ async fn fetch_history_page(
                 ],
             )
             .await?;
-        return Ok(crate::api::thor_rest::ThorClient::new(endpoints)
+        let (page, left_out) = crate::api::thor_rest::ThorClient::new(endpoints)
             .fetch_history_page(address, &tokens, cursor)
-            .await?);
+            .await?;
+        service.record_rows_left_out(chain, left_out).await;
+        return Ok(page);
     }
     if chain.mainnet_counterpart() == Chain::Tezos {
         let endpoints = service

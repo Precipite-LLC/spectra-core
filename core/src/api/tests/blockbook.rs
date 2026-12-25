@@ -97,6 +97,23 @@ async fn transaction_status_must_match_the_requested_identity() {
     }
 }
 
+/// Blockbook puts a transaction in the mempool at height -1 (2026-12-25): it
+/// is listed, and unconfirmed.
+#[tokio::test]
+async fn a_mempool_transaction_is_unconfirmed() {
+    let tx = transaction("ordinary", false);
+    let (_server, client) = client_for(Chain::Peercoin, &tx, |response| {
+        response["blockHeight"] = json!(-1);
+        response["confirmations"] = json!(0);
+    })
+    .await;
+    let status = client
+        .fetch_tx_status(&tx.compute_txid().to_string())
+        .await
+        .unwrap();
+    assert_eq!((status.confirmed, status.block_height), (false, None));
+}
+
 #[tokio::test]
 async fn every_peercoin_request_refuses_wrong_network_or_precision() {
     for chain in [Chain::Peercoin, Chain::PeercoinTestnet] {

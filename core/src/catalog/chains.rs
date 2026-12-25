@@ -235,7 +235,8 @@ impl TokenStandardEntry {
 pub enum DerivationProfile {
     /// The chain's one ordinary BIP-44 (or SLIP-10) account.
     Standard,
-    /// BIP-44 P2PKH on the Bitcoin family; an older path elsewhere.
+    /// BIP-44 P2PKH on the Bitcoin family; an older path elsewhere, such as
+    /// a coin type besides Ethereum's that wallets derived an EVM network at.
     Legacy,
     /// BIP-49 P2SH-wrapped SegWit.
     NestedSegWit,

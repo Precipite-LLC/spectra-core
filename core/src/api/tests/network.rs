@@ -175,6 +175,38 @@ async fn a_request_for_every_endpoint_waits_for_each_check() {
     ));
 }
 
+/// A read two servers have to answer alike waits for two of them, and not
+/// for a third that does not answer its check.
+#[tokio::test]
+async fn a_request_for_two_servers_does_not_wait_for_a_third() {
+    let checks = Arc::new(NetworkChecks::default());
+    let (one, other) = (evm_node("0x1", 1).await, evm_node("0x1", 1).await);
+    let silent = MockServer::start().await;
+    Mock::given(method("POST"))
+        .respond_with(ResponseTemplate::new(200).set_delay(Duration::from_secs(20)))
+        .mount(&silent)
+        .await;
+    let endpoints = vec![evm(&silent), evm(&one), evm(&other)];
+    assert_eq!(
+        tokio::time::timeout(
+            Duration::from_secs(10),
+            checks.admit_two(Chain::Ethereum, endpoints)
+        )
+        .await
+        .unwrap(),
+        Ok(vec![evm(&one), evm(&other)])
+    );
+    // One that is on the network is not the only one there is while another
+    // has given no answer.
+    let failing = MockServer::start().await;
+    Mock::given(method("POST"))
+        .respond_with(ResponseTemplate::new(404))
+        .mount(&failing)
+        .await;
+    let endpoints = vec![evm(&one), evm(&failing)];
+    assert!(checks.admit_two(Chain::Ethereum, endpoints).await.is_err());
+}
+
 /// A check that got no answer naming a network is not one: it is reported
 /// apart from a wrong network, ahead of it, and asked again next time,
 /// when the endpoint may answer.

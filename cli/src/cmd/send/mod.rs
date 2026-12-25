@@ -13,7 +13,7 @@ mod stages;
 use clap::{Args, Subcommand};
 use colored::Colorize as _;
 use serde::Serialize;
-use spectra_core::registry::PaymentMemoKind;
+use spectra_core::registry::{Chain, PaymentMemoKind};
 use spectra_core::send::flow::{EvmRecipientPreflightWarning, HighRiskSendWarning};
 use spectra_core::send::payment_memo::PaymentMemo;
 use spectra_core::send::stages::{
@@ -120,7 +120,11 @@ pub enum SendCommand {
     /// Cancel the wallet's own pending send on Bitcoin or a network of its
     /// family: every coin it spends back to the wallet, an inscription or
     /// rune it sends whole, at the fee core sets. Where nodes keep the first
-    /// transaction they saw, refused while one still lists the send.
+    /// transaction they saw, refused while one still lists the send. On Sui,
+    /// any transaction signed here: the coins paying its gas stay in the
+    /// wallet, and whichever of the two is ordered first runs. On Monero,
+    /// any send signed here that no daemon holds: what it spends, back to
+    /// the wallet, and either of the two can still be the one mined.
     Cancel {
         /// The pending send's transaction id, as `history list` shows it.
         transaction_id: String,
@@ -387,16 +391,10 @@ fn review_warning_text(artifact: &SendArtifact, warning: &ReviewWarning) -> Stri
                 format!("{pool} needs {burn} {coin} more than the balance leaves and is not sent")
             }
         }
-        ReviewWarning::Replayable { networks } => {
-            let networks: Vec<&str> = networks
-                .iter()
-                .map(|network| network.chain_display_name())
-                .collect();
-            let networks = networks.join(" and ");
-            format!(
-                "every coin this spends is older than its network's split from {networks}: anyone can send the same transaction there, and it pays the recipient the coins these keys still hold there"
-            )
-        }
+        ReviewWarning::Replayable { networks } => replayable_text(networks),
+        ReviewWarning::CancelledMayLand { blocks } => format!(
+            "the send this cancels can still be mined in its place until this one is {blocks} blocks deep; paying the same again before then can pay twice"
+        ),
         ReviewWarning::HighFee {
             amount,
             symbol,
@@ -406,6 +404,18 @@ fn review_warning_text(artifact: &SendArtifact, warning: &ReviewWarning) -> Stri
             ..
         } => high_fee_text(amount, symbol, *fee_value, *amount_value, *currency),
     }
+}
+
+/// Core's warning that a transaction is valid on `networks` too.
+pub(super) fn replayable_text(networks: &[Chain]) -> String {
+    let networks: Vec<&str> = networks
+        .iter()
+        .map(|network| network.chain_display_name())
+        .collect();
+    let networks = networks.join(" and ");
+    format!(
+        "every coin this spends may be older than its network's split from {networks}: if so, anyone can send the same transaction there, and it pays the recipient the coins these keys still hold there"
+    )
 }
 
 /// Core's warning of a fee out of proportion to what is sent, with what core
@@ -516,6 +526,7 @@ fn render_operation(artifact: &SendArtifact, operation: &WalletOperation) {
             match approval {
                 ApprovalKind::Allowance => {}
                 ApprovalKind::Permit2 => field("kept in", "Permit2"),
+                ApprovalKind::Nft { token_id } => field("token id", token_id),
                 ApprovalKind::Operator => field("operator", "every NFT of the collection"),
             }
         }

@@ -10,7 +10,10 @@
 //! action.
 
 use super::*;
-use crate::send::stages::{PreparedPayload, SendArtifact, SendArtifactReview, WalletOperation};
+use crate::send::near::PreparedNearDeleteKey;
+use crate::send::stages::{
+    PreparedPayload, SendArtifact, SendArtifactReview, StoredSend, WalletOperation,
+};
 
 /// One key on the account.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, uniffi::Record)]
@@ -64,6 +67,42 @@ const NOT_NEAR: &str = "Only a NEAR account has access keys.";
 
 fn ed25519_text(key: &[u8; 32]) -> String {
     format!("ed25519:{}", bs58::encode(key).into_string())
+}
+
+/// The bytes of `public_key`, one of `account`'s keys, and the contract it
+/// may call, as `node` lists it. Refused where the account does not have it,
+/// and where Spectra does not delete it: a full-access key, one that is not
+/// Ed25519 and `signer`, the key Spectra signs with.
+async fn deletable_key(
+    node: &NearClient,
+    account: &str,
+    public_key: &str,
+    signer: &[u8; 32],
+) -> Result<([u8; 32], String), SpectraBridgeError> {
+    let entry = node
+        .fetch_access_keys(account)
+        .await?
+        .into_iter()
+        .find(|entry| entry.public_key == public_key)
+        .ok_or_else(|| {
+            SpectraBridgeError::refused("%@ is not a key of this account.", [public_key])
+        })?;
+    let Some(call) = entry.function_call else {
+        return Err(SpectraBridgeError::invalid(
+            "Spectra deletes only function-call keys; full-access keys are listed only.",
+        ));
+    };
+    let deleted = public_key
+        .strip_prefix("ed25519:")
+        .map(crate::derivation::solana::decode_b58_32)
+        .transpose()?
+        .ok_or_else(|| SpectraBridgeError::invalid("Spectra deletes only Ed25519 keys."))?;
+    if deleted == *signer {
+        return Err(SpectraBridgeError::invalid(
+            "This is the key Spectra signs with; it cannot delete it.",
+        ));
+    }
+    Ok((deleted, call.receiver_id))
 }
 
 #[uniffi::export(async_runtime = "tokio")]
@@ -152,29 +191,8 @@ impl WalletService {
                 this.endpoints_for(chain, &[EndpointCapability::Verification])
                     .await?,
             );
-            let entry = client
-                .fetch_access_keys(&account)
-                .await?
-                .into_iter()
-                .find(|entry| entry.public_key == public_key)
-                .ok_or_else(|| {
-                    SpectraBridgeError::refused("%@ is not a key of this account.", [&public_key])
-                })?;
-            let Some(call) = entry.function_call else {
-                return Err(SpectraBridgeError::invalid(
-                    "Spectra deletes only function-call keys; full-access keys are listed only.",
-                ));
-            };
-            let deleted = public_key
-                .strip_prefix("ed25519:")
-                .map(crate::derivation::solana::decode_b58_32)
-                .transpose()?
-                .ok_or_else(|| SpectraBridgeError::invalid("Spectra deletes only Ed25519 keys."))?;
-            if deleted == signer {
-                return Err(SpectraBridgeError::invalid(
-                    "This is the key Spectra signs with; it cannot delete it.",
-                ));
-            }
+            let (deleted, receiver) =
+                deletable_key(&client, &account, &public_key, &signer).await?;
             let fee = client.delete_key_fee_budget().await?;
             if client.fetch_spendable_balance(&account).await? < fee {
                 return Err(SpectraBridgeError::invalid(
@@ -188,10 +206,9 @@ impl WalletService {
                 .ok_or_else(|| SpectraBridgeError::failure("Nonce exhausted"))?;
             let block_hash =
                 crate::derivation::solana::decode_b58_32(&client.fetch_latest_block_hash().await?)?;
-            let prepared =
-                PreparedPayload::NearDeleteKey(crate::send::near::PreparedNearDeleteKey::prepare(
-                    &account, signer, nonce, deleted, block_hash, fee,
-                )?);
+            let prepared = PreparedPayload::NearDeleteKey(PreparedNearDeleteKey::prepare(
+                &account, signer, nonce, deleted, block_hash, fee,
+            )?);
             let network_fee =
                 crate::amount::decimal::from_units(fee, u32::from(chain.native_decimals()));
             let request = crate::send::SendExecutionRequest {
@@ -224,7 +241,7 @@ impl WalletService {
                 staking: None,
                 operation: Some(WalletOperation::DeleteAccessKey {
                     public_key,
-                    receiver: call.receiver_id,
+                    receiver,
                 }),
                 review: SendArtifactReview::default(),
                 signing_payload_hex,
@@ -232,6 +249,66 @@ impl WalletService {
                 prepared,
             })
             .await
+        })
+        .await
+    }
+}
+
+impl WalletService {
+    /// Before signing and before broadcast: the key is still one Spectra
+    /// deletes and still calls the reviewed contract, and the nonce, fee and
+    /// spendable balance still fit, all on one verified node.
+    pub(super) async fn validate_access_key_deletion(
+        &self,
+        stored: &StoredSend,
+        prepared: &PreparedNearDeleteKey,
+    ) -> Result<(), SpectraBridgeError> {
+        let Some(WalletOperation::DeleteAccessKey {
+            public_key,
+            receiver,
+        }) = &stored.view.operation
+        else {
+            return Err(SpectraBridgeError::invalid(
+                "The wallet operation was altered",
+            ));
+        };
+        let account = &stored.view.sender;
+        let endpoints = self
+            .endpoints_for(stored.view.chain_id, &[EndpointCapability::Verification])
+            .await?;
+        crate::api::http::race(&endpoints, |endpoint| async move {
+            let node = NearClient::new(Arc::new(vec![endpoint]));
+            let (_, called) =
+                deletable_key(&node, account, public_key, &prepared.public_key).await?;
+            if called != *receiver {
+                return Err(SpectraBridgeError::invalid(
+                    "The key now calls another contract; build and review again",
+                ));
+            }
+            if node
+                .fetch_full_access_key_nonce(
+                    account,
+                    &bs58::encode(prepared.public_key).into_string(),
+                )
+                .await?
+                .checked_add(1)
+                != Some(prepared.nonce)
+            {
+                return Err(SpectraBridgeError::invalid(
+                    "NEAR access-key nonce changed; review again",
+                ));
+            }
+            if node.delete_key_fee_budget().await? > prepared.fee_budget {
+                return Err(SpectraBridgeError::invalid(
+                    "NEAR fee exceeds reviewed budget; review again",
+                ));
+            }
+            if node.fetch_spendable_balance(account).await? < prepared.fee_budget {
+                return Err(SpectraBridgeError::invalid(
+                    "Insufficient spendable NEAR for the network fee",
+                ));
+            }
+            Ok(())
         })
         .await
     }

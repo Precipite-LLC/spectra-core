@@ -3,9 +3,10 @@
 //! `api::hedera_mirror`, submission through `api::hedera_hapi`.
 //!
 //! A transaction body names the one node it is submitted to, so a transfer
-//! is signed for a few nodes, each body under the same transaction id: the
-//! network runs the first to reach consensus and refuses the rest as
-//! duplicates, so a busy node hands over to the next without a new review.
+//! is signed for a few nodes, each body under the same transaction id: a busy
+//! node hands over to the next without a new review. The network runs only the
+//! first to reach consensus, but charges the payer a transfer's fee for each
+//! duplicate that does, which `api::hedera_hapi` submits so as to avoid.
 //! The prepared transfer holds the terms a review binds and the nodes; the
 //! transaction id is the payer and a valid start set at signing, which adds
 //! no term and starts the 120 seconds the signed bodies stay valid.

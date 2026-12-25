@@ -8,7 +8,9 @@ use serde_json::Value;
 
 use crate::api::algod::{check_genesis, validate_txid};
 use crate::api::error::{ApiError, OrDecode};
-use crate::api::history_page::{HistoryAmount, HistoryEntry, HistoryOutcome, HistoryPage};
+use crate::api::history_page::{
+    HistoryAmount, HistoryEntry, HistoryOutcome, HistoryPage, RowsRead,
+};
 use crate::api::http::HttpClient;
 use crate::registry::Chain;
 
@@ -59,13 +61,14 @@ impl AlgorandIndexerClient {
 
     /// One page of `address`'s history, newest first: each transaction it
     /// took part in, inner transactions included, as what it did to the
-    /// address's ALGO. Every transaction must name `chain`'s genesis.
+    /// address's ALGO. One of another network refuses the page. Beside it, how
+    /// many rows did not read and were left out.
     pub(crate) async fn fetch_history_page(
         &self,
         chain: Chain,
         address: &str,
         cursor: Option<&str>,
-    ) -> Result<HistoryPage<HistoryEntry>, ApiError> {
+    ) -> Result<(HistoryPage<HistoryEntry>, u32), ApiError> {
         let address = crate::derivation::algorand::decode_address(address)
             .map(|key| crate::derivation::algorand::address_from_public_key(&key))
             .map_err(|_| ApiError::invalid("Not an Algorand address"))?;
@@ -85,21 +88,24 @@ impl AlgorandIndexerClient {
             .as_array()
             .or_decode("Algorand indexer: missing transactions")?;
         let mut items = Vec::new();
+        let mut rows = RowsRead::default();
         for transaction in transactions {
-            check_genesis(chain, transaction)?;
-            if let Some(entry) = history_entry(transaction, &address)? {
-                items.push(entry);
-            }
+            let entry = match check_genesis(chain, transaction) {
+                Err(error @ ApiError::WrongNetwork(_)) => return Err(error),
+                named => named.and_then(|()| history_entry(transaction, &address)),
+            };
+            items.extend(rows.keep(entry).flatten());
         }
         let next_cursor = value["next-token"]
             .as_str()
             .filter(|token| !token.is_empty() && !transactions.is_empty())
             .map(str::to_string);
-        Ok(HistoryPage {
+        let page = HistoryPage {
             items,
             next_cursor,
             truncated_before: None,
-        })
+        };
+        rows.beside(page, cursor.is_none())
     }
 }
 

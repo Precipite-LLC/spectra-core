@@ -5,10 +5,12 @@
 //! input signed with its own address's key.
 use super::*;
 use crate::api::utxo::{Txid, UtxoInput};
-use crate::send::account_utxo::{AccountProtocol, PreparedAccountTransfer};
-use crate::send::payload::PreparedSubmission;
+use crate::send::account_utxo::{AccountProtocol, PreparedAccountTransfer, newest_block};
+use crate::send::payload::{PreparedSubmission, SignedPayload};
 use crate::send::reservation::Reservation;
-use crate::send::stages::{PreparedPayload, StoredSend, UtxoPreparedInput, UtxoSendSource};
+use crate::send::stages::{
+    PreparedPayload, StoredSend, UtxoPreparedInput, UtxoSendSource, WalletOperation,
+};
 use std::collections::{BTreeMap, BTreeSet};
 use zeroize::Zeroizing;
 
@@ -145,29 +147,54 @@ pub(in crate::service) type HeldOutpoints = BTreeMap<(Txid, u32), String>;
 /// The confirmed coins of an account left out of what a send may spend, but
 /// for those the user froze.
 pub(in crate::service) struct LeftOut {
-    pub(super) signed: HeldOutpoints,
-    pub(super) unlisted: Unlisted,
+    pub(in crate::service) signed: HeldOutpoints,
+    pub(in crate::service) unlisted: Unlisted,
 }
 
-/// What the coins are worth that an Ordinals indexer paged too short to list
-/// ([`crate::api::unisat_open_api::Listed::complete`]), in the coin's
-/// smallest unit: each may be plain, or carry an inscription or a rune.
-#[derive(Debug, Clone, Copy)]
+/// The coins an Ordinals indexer paged too short to list
+/// ([`crate::api::unisat_open_api::Listed::complete`]), largest first: each
+/// may be plain, or carry an inscription or a rune, until it is read alone
+/// ([`WalletService::read_unlisted`]).
+#[derive(Debug, Clone)]
 pub(in crate::service) struct Unlisted {
     chain: Chain,
-    value: u64,
+    coins: Vec<UtxoPreparedInput>,
+    /// The last block the indexer had indexed when it paged them.
+    indexed: u64,
+    /// How many more may be read alone.
+    reads: usize,
 }
 
+/// The most unlisted coins one build, quote or signature reads alone, at two
+/// requests each.
+const MAX_READ_ALONE: usize = 50;
+
 impl Unlisted {
-    /// The value as an exact decimal, or `None` where every coin was listed.
-    pub(super) fn balance(self) -> Option<String> {
+    /// The largest that may still be read alone. One in a block the indexer
+    /// has not indexed is not stated plain, and not asked about.
+    fn readable(&self) -> impl Iterator<Item = &UtxoPreparedInput> {
+        let indexed = self.indexed;
+        self.coins
+            .iter()
+            .filter(move |coin| coin.height.is_none_or(|height| height <= indexed))
+            .take(self.reads)
+    }
+
+    /// What they are worth as an exact decimal, or `None` where every coin
+    /// was listed.
+    pub(super) fn balance(&self) -> Option<String> {
         let decimals = u32::from(self.chain.native_decimals());
-        (self.value > 0).then(|| crate::amount::decimal::from_units(self.value.into(), decimals))
+        let value: u128 = self
+            .coins
+            .iter()
+            .map(|coin| u128::from(coin.utxo.value))
+            .sum();
+        (value > 0).then(|| crate::amount::decimal::from_units(value, decimals))
     }
 
     /// The refusal of a transaction short of what the listed coins hold,
     /// where the indexer left others out.
-    pub(in crate::service) fn shortfall(self) -> Option<SpectraBridgeError> {
+    fn shortfall(&self) -> Option<SpectraBridgeError> {
         self.balance().map(|balance| {
             SpectraBridgeError::refused(
                 "Insufficient funds for the amount plus the network fee: the Ordinals indexer lists only part of this wallet's coins, and the other %@ %@ is not spent because it may carry inscriptions or runes.",
@@ -177,6 +204,12 @@ impl Unlisted {
     }
 }
 
+/// Whether a selection refused for want of coins.
+fn is_short(error: &SpectraBridgeError) -> bool {
+    let short: SpectraBridgeError = crate::send::error::SendError::insufficient_funds().into();
+    error.to_string() == short.to_string()
+}
+
 /// What a selection refused with, naming a signed send that holds some of
 /// the wallet's coins, or else what the Ordinals indexer did not list, when
 /// it was short of funds without them.
@@ -184,8 +217,7 @@ pub(in crate::service) fn short_of_held(
     error: SpectraBridgeError,
     left_out: &LeftOut,
 ) -> SpectraBridgeError {
-    let short: SpectraBridgeError = crate::send::error::SendError::insufficient_funds().into();
-    if error.to_string() == short.to_string() {
+    if is_short(&error) {
         spent_by_signed(&left_out.signed)
             .or_else(|| left_out.unlisted.shortfall())
             .unwrap_or(error)
@@ -220,8 +252,9 @@ pub(in crate::service) enum FeePolicy {
     /// Decred: dcrd's default relay fee, 10 atoms per byte, and at least the
     /// network's static fee.
     Decred(u64),
-    /// Kaspa: rusty-kaspa's minimum relay fee, [`KASPA_FEE_PER_GRAM`] of
-    /// the transaction's mass, and at least the network's static fee.
+    /// Kaspa: rusty-kaspa's minimum relay fee over the transaction's mass
+    /// ([`crate::send::kaspa::relay_fee`]), and at least the network's
+    /// static fee.
     Kaspa(u64),
     /// A Bitcoin child that pays for its unconfirmed parent: the rate (an
     /// exact sat/vB decimal) over the two together, less what the parent
@@ -240,11 +273,6 @@ pub(in crate::service) enum FeePolicy {
         evicted: super::fee_bump::Evicted,
     },
 }
-
-/// The sompi a gram of mass pays a Kaspa node to relay a transaction:
-/// `DEFAULT_MINIMUM_RELAY_TRANSACTION_FEE`, 100,000 a kilogram, in
-/// rusty-kaspa's `mining/src/mempool/config.rs` since 2.0.0.
-const KASPA_FEE_PER_GRAM: u64 = 100;
 
 /// The highest rate a spend pays, in the network's smallest unit per virtual
 /// byte: the 0.10 BTC per 1,000 vB above which Bitcoin Core refuses to send
@@ -292,24 +320,8 @@ impl FeePolicy {
             // Prefix and witness halves of each input; a script version on
             // each output.
             Self::Decred(_) => (16, 166, 36),
-            // rusty-kaspa's `transaction_estimated_serialized_size`, which
-            // its mass is counted over and which is not the wire encoding:
-            // version (2), both counts, lock time, gas and the payload's
-            // length (8 each), subnetwork (20) and payload hash (32); an
-            // outpoint (36), a script length (8), a 66-byte Schnorr
-            // signature script and a sequence (8); a value (8), a script
-            // version (2), a script length (8) and the script: 34 bytes to a
-            // Schnorr key, 35 to an ECDSA key or a script hash.
             Self::Kaspa(_) => {
-                return shape
-                    .outputs
-                    .iter()
-                    .try_fold(94u64, |size, len| {
-                        size.checked_add(18)?.checked_add(count(*len).ok()?)
-                    })
-                    .and_then(|size| {
-                        size.checked_add(count(shape.inputs.len()).ok()?.checked_mul(118)?)
-                    })
+                return crate::send::kaspa::estimated_size(shape.inputs.len(), &shape.outputs)
                     .ok_or_else(|| SpectraBridgeError::invalid("transaction size overflow"));
             }
         };
@@ -353,24 +365,9 @@ impl FeePolicy {
                     .ok_or_else(overflow)?
             }
             Self::Decred(floor) => size.checked_mul(10).ok_or_else(overflow)?.max(*floor),
-            Self::Kaspa(floor) => {
-                // rusty-kaspa's compute mass: a gram per byte, ten per byte of
-                // each output's script and its version, and a thousand per
-                // signature operation.
-                let scripts = shape
-                    .outputs
-                    .iter()
-                    .try_fold(0u64, |sum, len| {
-                        sum.checked_add(u64::try_from(*len).ok()? + 2)
-                    })
-                    .ok_or_else(overflow)?;
-                let sig_ops = u64::try_from(shape.inputs.len()).map_err(|_| overflow())?;
-                size.checked_add(scripts.checked_mul(10).ok_or_else(overflow)?)
-                    .and_then(|mass| mass.checked_add(sig_ops.checked_mul(1_000)?))
-                    .and_then(|mass| mass.checked_mul(KASPA_FEE_PER_GRAM))
-                    .ok_or_else(overflow)?
-                    .max(*floor)
-            }
+            Self::Kaspa(floor) => crate::send::kaspa::relay_fee(shape.inputs.len(), &shape.outputs)
+                .ok_or_else(overflow)?
+                .max(*floor),
         })
     }
 
@@ -397,11 +394,14 @@ impl FeePolicy {
     }
 }
 
-/// The smallest output the network relays: a recipient amount below it is
-/// refused, and change below it joins the fee rather than standing as an
-/// output.
-pub(in crate::service) fn change_dust(chain: Chain) -> Result<u64, SpectraBridgeError> {
-    Ok(chain.relay_dust_threshold()?)
+/// The smallest output paying `script` the network relays: a recipient
+/// amount below it is refused, and change below it joins the fee rather than
+/// standing as an output.
+pub(in crate::service) fn change_dust(
+    chain: Chain,
+    script: &[u8],
+) -> Result<u64, SpectraBridgeError> {
+    Ok(chain.relay_dust_threshold(script)?)
 }
 
 /// The `OP_RETURN` output's script a send's `memo` adds on `chain`, as the
@@ -619,8 +619,8 @@ impl WalletService {
     }
 
     /// [`Self::account_inputs`], and beside them the outputs left out: those
-    /// a signed send spends, each with its id, and what those the Ordinals
-    /// indexer did not list are worth.
+    /// a signed send spends, each with its id, and those of the rest that the
+    /// Ordinals indexer did not list.
     pub(in crate::service) async fn free_and_held_inputs(
         &self,
         chain: Chain,
@@ -628,18 +628,104 @@ impl WalletService {
     ) -> Result<(Vec<UtxoPreparedInput>, LeftOut), SpectraBridgeError> {
         let sources = self.account_utxo_send_sources(wallet_id, chain).await?;
         let frozen = self.frozen_outpoints(wallet_id, chain).await?;
-        let (mut inputs, unlisted) = self.inputs_paying(chain, sources).await?;
-        inputs.retain(|input| !frozen.contains(&(input.utxo.txid.to_string(), input.utxo.vout)));
+        let (mut inputs, mut unlisted) = self.inputs_paying(chain, sources).await?;
+        for coins in [&mut inputs, &mut unlisted.coins] {
+            coins.retain(|input| !frozen.contains(&(input.utxo.txid.to_string(), input.utxo.vout)));
+        }
         let signed = self
             .held_outpoints(
                 chain,
                 inputs
                     .iter()
+                    .chain(&unlisted.coins)
                     .map(|input| (input.utxo.txid, input.utxo.vout)),
             )
             .await?;
-        inputs.retain(|input| !signed.contains_key(&(input.utxo.txid, input.utxo.vout)));
+        for coins in [&mut inputs, &mut unlisted.coins] {
+            coins.retain(|input| !signed.contains_key(&(input.utxo.txid, input.utxo.vout)));
+        }
         Ok((inputs, LeftOut { signed, unlisted }))
+    }
+
+    /// What `spend` selects from `listed`; and where those are too few, from
+    /// the coins the Ordinals indexer did not list too, as many of them as
+    /// the selection takes, largest first: each is read alone before
+    /// ([`Self::read_unlisted`]) and joins `listed` only where it is plain.
+    /// A refusal for want of coins names what holds the others back
+    /// ([`short_of_held`]), with no coin read where all that may be would
+    /// not do.
+    pub(in crate::service) async fn select_reading_unlisted(
+        &self,
+        listed: &mut Vec<UtxoPreparedInput>,
+        left_out: &mut LeftOut,
+        spend: impl Fn(Vec<UtxoPreparedInput>) -> Result<Selection, SpectraBridgeError>,
+    ) -> Result<Selection, SpectraBridgeError> {
+        loop {
+            let error = match spend(listed.clone()) {
+                Err(error) if is_short(&error) => error,
+                settled => return settled,
+            };
+            let mut taken: BTreeSet<(Txid, u32)> = left_out
+                .unlisted
+                .readable()
+                .map(|input| (input.utxo.txid, input.utxo.vout))
+                .collect();
+            if !taken.is_empty() {
+                let every = listed.iter().chain(left_out.unlisted.readable());
+                let spent: BTreeSet<(Txid, u32)> = spend(every.cloned().collect())
+                    .map(|selection| selection.inputs)
+                    .unwrap_or_default()
+                    .iter()
+                    .map(|input| (input.utxo.txid, input.utxo.vout))
+                    .collect();
+                taken.retain(|outpoint| spent.contains(outpoint));
+            }
+            if taken.is_empty() {
+                return Err(short_of_held(error, left_out));
+            }
+            listed.extend(self.read_unlisted(&mut left_out.unlisted, &taken).await?);
+        }
+    }
+
+    /// Those of `outpoints` among the coins the Ordinals indexer did not list
+    /// that it states plain when asked about each alone
+    /// ([`crate::api::unisat_open_api::UnisatOpenApiClient::is_indexed_plain_output`]),
+    /// at most [`MAX_READ_ALONE`] of them. None that was asked about is
+    /// unlisted any more: what is not stated plain is not spent.
+    pub(in crate::service) async fn read_unlisted(
+        &self,
+        unlisted: &mut Unlisted,
+        outpoints: &BTreeSet<(Txid, u32)>,
+    ) -> Result<Vec<UtxoPreparedInput>, SpectraBridgeError> {
+        use futures::{StreamExt, TryStreamExt};
+        let asked: Vec<UtxoPreparedInput> = unlisted
+            .readable()
+            .filter(|input| outpoints.contains(&(input.utxo.txid, input.utxo.vout)))
+            .cloned()
+            .collect();
+        if asked.is_empty() {
+            return Ok(Vec::new());
+        }
+        let ordinals = &self.ordinals_client(unlisted.chain).await?;
+        let indexed = unlisted.indexed;
+        let read: Vec<(UtxoPreparedInput, bool)> = futures::stream::iter(asked)
+            .map(|input| async move {
+                let plain = ordinals
+                    .is_indexed_plain_output(input.utxo.txid, input.utxo.vout, indexed)
+                    .await?;
+                Ok::<_, SpectraBridgeError>((input, plain))
+            })
+            .buffered(4)
+            .try_collect()
+            .await?;
+        unlisted.reads -= read.len();
+        unlisted
+            .coins
+            .retain(|coin| !read.iter().any(|(input, _)| input.utxo == coin.utxo));
+        Ok(read
+            .into_iter()
+            .filter_map(|(input, plain)| plain.then_some(input))
+            .collect())
     }
 
     /// Those of `outpoints` that a signed send already spends, each with
@@ -674,10 +760,11 @@ impl WalletService {
     /// Ordinals indexer lists as carrying nothing else, in a block it has
     /// indexed: an output it does not list, or has not caught up with, is
     /// not spent, so an asset is never handed to a recipient or the fee.
-    /// Beside them, what the outputs are worth that it paged too short to
-    /// list. Where outputs carry inscriptions and no indexer says which,
-    /// none as small as an inscription's postage
-    /// ([`Chain::inscription_postage_limit`]).
+    /// Beside them, those it paged too short to list. Where outputs carry
+    /// inscriptions and no indexer says which, none as small as an
+    /// inscription's postage ([`Chain::inscription_postage_limit`]). Of
+    /// eCash's, none a second server lists carrying an eToken
+    /// ([`crate::api::utxo::UtxoClient::fetch_token_outpoints`]).
     pub(in crate::service) async fn inputs_paying(
         &self,
         chain: Chain,
@@ -689,13 +776,29 @@ impl WalletService {
         } else {
             None
         };
+        let tokens = if chain.mainnet_counterpart() == Chain::Ecash {
+            Some(self.agreeing_utxo_client(chain).await?)
+        } else {
+            None
+        };
         let postage = chain.inscription_postage_limit().unwrap_or(0);
         let mut indexed = None;
         let mut inputs = Vec::new();
-        let mut unlisted = Unlisted { chain, value: 0 };
+        let mut unlisted = Unlisted {
+            chain,
+            coins: Vec::new(),
+            indexed: 0,
+            reads: MAX_READ_ALONE,
+        };
         let mut outpoints = BTreeSet::new();
         for source in sources {
-            let confirmed = reader.confirmed(chain, &source).await?;
+            let mut confirmed = reader.confirmed(chain, &source).await?;
+            if let Some(client) = &tokens
+                && !confirmed.is_empty()
+            {
+                let carrying = client.fetch_token_outpoints(&source.address).await?;
+                confirmed.retain(|output| !carrying.contains(&(output.txid, output.vout)));
+            }
             let plain = match &ordinals {
                 Some(client) if !confirmed.is_empty() => {
                     // Read before the lists, which are then at least as new.
@@ -703,6 +806,7 @@ impl WalletService {
                         Some(height) => height,
                         None => *indexed.insert(client.fetch_indexed_height().await?),
                     };
+                    unlisted.indexed = indexed;
                     let listed = client
                         .fetch_indexed_plain_outpoints(&source.address, indexed)
                         .await?;
@@ -719,18 +823,7 @@ impl WalletService {
                 if output.value <= postage {
                     continue;
                 }
-                if let Some((plain, complete)) = &plain
-                    && !plain.contains(&(output.txid, output.vout))
-                {
-                    if !complete {
-                        unlisted.value = unlisted
-                            .value
-                            .checked_add(output.value)
-                            .ok_or_else(|| SpectraBridgeError::invalid("input total overflow"))?;
-                    }
-                    continue;
-                }
-                inputs.push(UtxoPreparedInput {
+                let input = UtxoPreparedInput {
                     utxo: UtxoInput {
                         txid: output.txid,
                         vout: output.vout,
@@ -739,10 +832,46 @@ impl WalletService {
                     },
                     source: source.clone(),
                     height: output.height,
-                });
+                };
+                match &plain {
+                    Some((plain, complete)) if !plain.contains(&(output.txid, output.vout)) => {
+                        if !complete {
+                            unlisted.coins.push(input);
+                        }
+                    }
+                    _ => inputs.push(input),
+                }
             }
         }
+        largest_first(&mut unlisted.coins);
         Ok((inputs, unlisted))
+    }
+
+    /// The newest block of the coins a spend on `chain` takes
+    /// ([`newest_block`]), by which its review says where else it is valid.
+    /// `coins` hold the blocks one indexer named: where the newest is past a
+    /// split, so that a network is left out, two of the network's servers,
+    /// or the only one it has, have to put that coin past it too. `None`
+    /// where they do not, or the indexer named no block of one.
+    pub(in crate::service) async fn agreed_newest_block(
+        &self,
+        chain: Chain,
+        coins: &[(Txid, Option<u64>)],
+    ) -> Option<u64> {
+        let newest = newest_block(coins.iter().map(|(_, height)| *height))?;
+        let beside = chain.networks_sharing(newest);
+        if beside == chain.networks_sharing(0) {
+            return Some(newest);
+        }
+        let (txid, _) = coins.iter().find(|(_, height)| *height == Some(newest))?;
+        let txid = txid.to_string();
+        let read = self.agreed_utxo_status(chain, &txid);
+        let status = tokio::time::timeout(crate::api::http::AGREED_WITHIN, read)
+            .await
+            .ok()?
+            .ok()?;
+        let agreed = status.block_height.filter(|_| status.confirmed)?;
+        (chain.networks_sharing(agreed) == beside).then_some(agreed)
     }
 
     /// The Ordinals indexer of a network whose outputs carry inscriptions
@@ -861,7 +990,6 @@ impl WalletService {
             ));
         }
         // Every script before any provider read.
-        let dust = change_dust(chain)?;
         let mut payments = Vec::new();
         let mut silent_payments = Vec::new();
         let mut pay = |address: &str, value: u64| -> Result<(), SpectraBridgeError> {
@@ -885,10 +1013,12 @@ impl WalletService {
             .map_err(|_| SpectraBridgeError::invalid("Amount exceeds protocol range"))?;
             pay(&payment.address, value)?;
         }
-        if payments.iter().any(|(_, value)| *value < dust) {
-            return Err(SpectraBridgeError::invalid(
-                "The amount is below the network's dust threshold",
-            ));
+        for (script, value) in &payments {
+            if *value < change_dust(chain, script)? {
+                return Err(SpectraBridgeError::invalid(
+                    "The amount is below the network's dust threshold",
+                ));
+            }
         }
         if let Some(memo) = &request.memo {
             payments.push((crate::send::bitcoin::op_return_script(chain, memo)?, 0));
@@ -911,7 +1041,8 @@ impl WalletService {
         let policy = self
             .account_fee_policy(chain, request.fee_rate_svb.as_deref())
             .await?;
-        let (mut inputs, left_out) = self.free_and_held_inputs(chain, &request.wallet_id).await?;
+        let (mut inputs, mut left_out) =
+            self.free_and_held_inputs(chain, &request.wallet_id).await?;
         let mut forced = Vec::new();
         if !chosen.is_empty() {
             let frozen = self.frozen_outpoints(&request.wallet_id, chain).await?;
@@ -948,22 +1079,41 @@ impl WalletService {
                 ));
             }
         }
-        let selection = select(
-            forced,
-            inputs,
-            &payments,
-            &policy,
-            &change_script,
-            dust,
-            request.fee_sat,
-        )
-        .map_err(|error| short_of_held(error, &left_out))?;
+        let dust = change_dust(chain, &change_script)?;
+        let spend = |coins| {
+            select(
+                forced.clone(),
+                coins,
+                &payments,
+                &policy,
+                &change_script,
+                dust,
+                request.fee_sat,
+            )
+        };
+        // Coins the user chose pay alone.
+        let selection = if chosen.is_empty() {
+            self.select_reading_unlisted(&mut inputs, &mut left_out, spend)
+                .await?
+        } else {
+            spend(inputs).map_err(|error| short_of_held(error, &left_out))?
+        };
+        let mut spent = selection.inputs;
+        let heights: Vec<_> = spent
+            .iter()
+            .map(|input| (input.utxo.txid, input.height))
+            .collect();
+        if self.agreed_newest_block(chain, &heights).await.is_none() {
+            for input in &mut spent {
+                input.height = None;
+            }
+        }
         let mut outputs = payments;
         if selection.change > 0 {
             outputs.push((change_script, selection.change));
         }
         let prepared = PreparedAccountTransfer {
-            inputs: selection.inputs,
+            inputs: spent,
             outputs,
             fee: selection.fee,
             protocol,
@@ -1005,8 +1155,14 @@ impl WalletService {
             .unspent_input_keys(chain, &prepared.inputs, signer, &pending)
             .await?;
         let signed = prepared.sign(chain, &keys)?;
+        let payload = match (signed.payload, &stored.view.operation) {
+            (SignedPayload::Kaspa(cancel), Some(WalletOperation::ReplaceTransaction { .. })) => {
+                SignedPayload::KaspaReplacement(cancel)
+            }
+            (payload, _) => payload,
+        };
         Ok(PreparedSubmission {
-            payload: signed.payload,
+            payload,
             transaction_hash: signed.transaction_hash,
             nonce: None,
         })
@@ -1072,9 +1228,10 @@ impl WalletService {
     /// priced as [`select`] prices the build, with the output `memo` adds
     /// ([`memo_output`]). The maximum is the most that the largest coins,
     /// as many as pay the most, leave after the fee of a transaction
-    /// without change: what the build of that amount spends and pays. Neither
-    /// the balance nor the maximum counts what the Ordinals indexer did not
-    /// list, which the terms name.
+    /// without change: what the build of that amount spends and pays. Coins
+    /// the Ordinals indexer did not list count in the balance and the maximum
+    /// once `amount` takes them and they are read alone, as the build reads
+    /// them ([`Self::select_reading_unlisted`]); the terms name the others.
     pub(in crate::service) async fn preview_account_send(
         &self,
         chain: Chain,
@@ -1099,16 +1256,34 @@ impl WalletService {
             crate::send::account_utxo::payment_script(chain, destination)?.0
         };
         let policy = self.account_fee_policy(chain, None).await?;
-        let dust = change_dust(chain)?;
-        let (inputs, left_out) = self.free_and_held_inputs(chain, wallet_id).await?;
+        let dust = change_dust(chain, &change_script)?;
+        let (mut inputs, mut left_out) = self.free_and_held_inputs(chain, wallet_id).await?;
+        let payments: Vec<(Vec<u8>, u64)> = std::iter::once((recipient_script, amount))
+            .chain(memo_output(chain, memo).map(|script| (script, 0)))
+            .collect();
+        let selection = if amount > 0 {
+            let spend = |coins| {
+                select(
+                    Vec::new(),
+                    coins,
+                    &payments,
+                    &policy,
+                    &change_script,
+                    dust,
+                    None,
+                )
+            };
+            self.select_reading_unlisted(&mut inputs, &mut left_out, spend)
+                .await
+                .ok()
+        } else {
+            None
+        };
         let total = inputs
             .iter()
             .try_fold(0u64, |sum, input| sum.checked_add(input.utxo.value))
             .ok_or_else(|| SpectraBridgeError::invalid("input total overflow"))?;
         let units = |raw: u64| crate::amount::decimal::from_units(u128::from(raw), decimals);
-        let payments: Vec<(Vec<u8>, u64)> = std::iter::once((recipient_script, amount))
-            .chain(memo_output(chain, memo).map(|script| (script, 0)))
-            .collect();
         let paid: Vec<usize> = payments.iter().map(|(script, _)| script.len()).collect();
         let all = Shape {
             inputs: inputs
@@ -1118,21 +1293,6 @@ impl WalletService {
             outputs: paid.clone(),
         };
         let max_sendable = most_sendable(inputs.clone(), &payments, &policy)?;
-        let selection = (amount > 0)
-            .then(|| {
-                select(
-                    Vec::new(),
-                    inputs.clone(),
-                    &payments,
-                    &policy,
-                    &change_script,
-                    dust,
-                    None,
-                )
-            })
-            .transpose()
-            .ok()
-            .flatten();
         let (count, fee, change, size) = match &selection {
             Some(selection) => {
                 let mut outputs = paid.clone();

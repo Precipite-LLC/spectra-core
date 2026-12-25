@@ -96,6 +96,18 @@ pub(crate) fn last_ledger_sequence(signed_hex: &str) -> Result<u32, SendError> {
     }
 }
 
+/// The `Sequence` of a transaction this module signed, from its blob, where
+/// [`last_ledger_sequence`] reads that field too.
+pub(crate) fn sequence(signed_hex: &str) -> Result<u32, SendError> {
+    last_ledger_sequence(signed_hex)?;
+    let blob = hex::decode(signed_hex).map_err(SendError::invalid)?;
+    // After TransactionType, Flags and its own tag.
+    blob.get(9..13)
+        .and_then(|sequence| sequence.try_into().ok())
+        .map(u32::from_be_bytes)
+        .ok_or_else(|| SendError::invalid("XRP: the signed transaction has no sequence"))
+}
+
 /// Build and sign an XRP Payment transaction.
 /// Returns the signed tx blob as an uppercase hex string.
 #[allow(clippy::too_many_arguments)]

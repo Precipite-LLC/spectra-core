@@ -233,33 +233,30 @@ impl Report for SessionReport {
             );
         }
         for warning in &session.warnings {
-            if let ReviewWarning::HighFee {
-                amount,
-                symbol,
-                fee_value,
-                amount_value,
-                currency,
-                ..
-            } = warning
-            {
-                println!(
-                    "  {} {}",
-                    out::accent("!"),
-                    super::send::high_fee_text(
-                        amount,
-                        symbol,
-                        *fee_value,
-                        *amount_value,
-                        *currency
-                    )
-                );
-            }
+            let text = match warning {
+                ReviewWarning::Replayable { networks } => super::send::replayable_text(networks),
+                ReviewWarning::HighFee {
+                    amount,
+                    symbol,
+                    fee_value,
+                    amount_value,
+                    currency,
+                    ..
+                } => {
+                    super::send::high_fee_text(amount, symbol, *fee_value, *amount_value, *currency)
+                }
+                _ => continue,
+            };
+            println!("  {} {text}", out::accent("!"));
         }
         if let Some(sequence) = &session.sequence {
             println!("  sequence  {sequence}");
         }
         if let Some(expires_at) = session.expires_at {
             println!("  expires at  {expires_at}");
+        }
+        if let Some(height) = session.expires_at_height {
+            println!("  expires after  {height}");
         }
         println!(
             "  signed  {}/{}{}",

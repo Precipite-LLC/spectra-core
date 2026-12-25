@@ -178,6 +178,28 @@ fn a_receipt_says_whether_the_clauses_ran() {
     assert!(receipt_status(&receipt(false, &txid("ab")), id).is_err());
 }
 
+/// The entries of a history whose only logs are `logs`, each read by `read`,
+/// and how many rows were left out.
+fn listed(
+    logs: &[Value],
+    decimals: &HashMap<String, u8>,
+    read: impl Fn(&Value) -> Result<Transfer, ApiError>,
+) -> Result<(Vec<HistoryEntry>, u32), ApiError> {
+    let mut rows = RowsRead::default();
+    let moved = transfers(logs, &mut rows, read);
+    let page = HistoryPage {
+        items: entries(moved, ADDRESS, decimals, &mut rows),
+        next_cursor: None,
+        truncated_before: None,
+    };
+    rows.beside(page, true)
+        .map(|(page, left_out)| (page.items, left_out))
+}
+
+fn vet_entries(logs: &[Value]) -> Result<(Vec<HistoryEntry>, u32), ApiError> {
+    listed(logs, &HashMap::new(), |log| vet_transfer(log, ADDRESS))
+}
+
 #[test]
 fn vet_transfers_are_netted_per_transaction() {
     let logs = [
@@ -189,8 +211,8 @@ fn vet_transfers_are_netted_per_transaction() {
         // To itself: nothing moved.
         json!({"sender": ADDRESS, "recipient": ADDRESS, "amount": "0x1", "meta": meta(&txid("03"), 7)}),
     ];
-    let entries = vet_entries(&logs, ADDRESS).unwrap();
-    assert_eq!(entries.len(), 2);
+    let (entries, left_out) = vet_entries(&logs).unwrap();
+    assert_eq!((entries.len(), left_out), (2, 0));
     assert_eq!(entries[0].txid, txid("01"));
     assert_eq!(
         entries[0].amount,
@@ -210,7 +232,29 @@ fn vet_transfers_are_netted_per_transaction() {
     // A log that names neither side as the address is not its history.
     let stranger =
         json!({"sender": OTHER, "recipient": OTHER, "amount": "0x1", "meta": meta(&txid("04"), 1)});
-    assert!(vet_entries(&[stranger], ADDRESS).is_err());
+    assert!(vet_transfer(&stranger, ADDRESS).is_err());
+}
+
+/// A log that does not read is counted and left out with its transaction's
+/// others, whose net amount would lack it, and hides nothing else. A page
+/// that shows nothing for it is refused, not an empty history.
+#[test]
+fn a_log_that_does_not_read_is_left_out_with_its_transaction() {
+    let log = |id: &str, amount: Value| {
+        json!({"sender": OTHER, "recipient": ADDRESS, "amount": amount,
+               "meta": meta(&txid(id), 5)})
+    };
+    let odd = log("01", Value::Null);
+    let (entries, left_out) = vet_entries(&[
+        log("01", json!("0x5")),
+        odd.clone(),
+        log("02", json!("0x7")),
+    ])
+    .unwrap();
+    assert_eq!((entries.len(), left_out), (1, 1));
+    assert_eq!(entries[0].txid, txid("02"));
+    assert!(vet_entries(std::slice::from_ref(&odd)).is_err());
+    assert!(vet_entries(&[log("01", json!("0x5")), odd]).is_err());
 }
 
 fn transfer_event(contract: &str, from: &str, to: &str, amount: u128, tx: &str) -> Value {
@@ -239,9 +283,10 @@ fn token_transfers_are_read_at_their_own_decimals() {
         ),
         transfer_event(ENERGY, ADDRESS, OTHER, 1, &txid("0b")),
     ];
-    let transfers = token_transfers(&logs, ADDRESS, &tokens).unwrap();
+    let read = |log: &Value| token_transfer(log, ADDRESS, &tokens);
     let decimals = HashMap::from([(ENERGY.to_string(), 18)]);
-    let entries = token_entries(transfers, ADDRESS, &decimals).unwrap();
+    let (entries, left_out) = listed(&logs, &decimals, read).unwrap();
+    assert_eq!(left_out, 0);
     assert_eq!(entries[0].contract.as_deref(), Some(ENERGY));
     assert_eq!(entries[0].amount, HistoryAmount::Decimal("25.5".into()));
     assert!(entries[0].incoming);
@@ -268,11 +313,10 @@ fn token_transfers_are_read_at_their_own_decimals() {
     );
     let between_others = transfer_event(ENERGY, OTHER, OTHER, 1, &txid("0e"));
     for log in [nft, untracked, between_others] {
-        assert!(token_transfers(&[log], ADDRESS, &tokens).is_err());
+        assert!(read(&log).is_err());
     }
     // Decimals that were never read are not guessed.
-    let transfers = token_transfers(&logs[..1], ADDRESS, &tokens).unwrap();
-    assert!(token_entries(transfers, ADDRESS, &HashMap::new()).is_err());
+    assert!(listed(&logs[..1], &HashMap::new(), read).is_err());
 }
 
 #[tokio::test]
@@ -321,13 +365,13 @@ async fn history_pages_stop_at_the_first_pages_block_and_walk_both_logs() {
         .await;
     let client = ThorClient::new(Arc::new(vec![server.uri()]));
     let tokens = [ENERGY.to_string()];
-    let first = client
+    let (first, _) = client
         .fetch_history_page(ADDRESS, &tokens, None)
         .await
         .unwrap();
     assert_eq!(first.items.len(), HISTORY_PAGE_SIZE as usize + 1);
     let cursor = first.next_cursor.expect("the transfer log has more");
-    let second = client
+    let (second, _) = client
         .fetch_history_page(ADDRESS, &tokens, Some(&cursor))
         .await
         .unwrap();

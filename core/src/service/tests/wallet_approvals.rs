@@ -71,8 +71,8 @@ struct Approvals {
 
 /// An Ethereum node at `/rpc` and a Blockscout-compatible indexer at
 /// `/scout`. The wallet logged ERC-20 approvals to one spender twice and to
-/// one whose allowance it has since spent, one of a single NFT, which names a
-/// token id as a fourth topic, an operator of that collection, and Permit2
+/// one whose allowance it has since spent, one of NFT 7 and one of NFT 8,
+/// which it has since given away, an operator of their collection, and Permit2
 /// allowances to a spender whose time has passed and to one whose has not.
 async fn approvals_node(state: Arc<std::sync::Mutex<Approvals>>) -> wiremock::MockServer {
     use serde_json::{Value, json};
@@ -117,6 +117,7 @@ async fn approvals_node(state: Arc<std::sync::Mutex<Approvals>>) -> wiremock::Mo
                         TOKEN,
                         json!(word(OPERATOR)),
                     ),
+                    log(8, COLLECTION, APPROVAL_TOPIC, OPERATOR, json!(word("8"))),
                 ];
                 rows.retain(|row| row["topics"][0] == query["topic0"].as_str());
                 return ResponseTemplate::new(200)
@@ -154,6 +155,11 @@ async fn approvals_node(state: Arc<std::sync::Mutex<Approvals>>) -> wiremock::Mo
                             }
                             // isApprovedForAll(owner, operator)
                             "e985e9c5" => json!(word(if to == COLLECTION { "1" } else { "0" })),
+                            // getApproved(tokenId) and ownerOf(tokenId)
+                            "081812fc" if data.ends_with('7') => json!(word(OPERATOR)),
+                            "081812fc" => json!(word("0")),
+                            "6352211e" if data.ends_with('7') => json!(word(OWNER)),
+                            "6352211e" => json!(word(SPENT)),
                             "313ce567" => json!(word("12")),
                             "95d89b41" if to == COLLECTION => json!(abi_string("NFT")),
                             "95d89b41" => json!(abi_string("TKA")),
@@ -253,7 +259,12 @@ async fn a_failed_allowance_read_leaves_the_list_incomplete() {
             .iter()
             .map(|a| (a.spender.as_str(), a.unlimited))
             .collect::<Vec<_>>(),
-        [(UNLIMITED, true), (OPERATOR, false), (OPERATOR, true)]
+        [
+            (UNLIMITED, true),
+            (OPERATOR, false),
+            (OPERATOR, true),
+            (OPERATOR, false)
+        ]
     );
 
     let twice = read(2).await.unwrap();
@@ -262,13 +273,13 @@ async fn a_failed_allowance_read_leaves_the_list_incomplete() {
 }
 
 /// The wallet's approvals are its logged ones that a live read of the
-/// contract keeping each says still stand: a spent one, one of a single NFT
-/// and a lapsed Permit2 allowance are left out, and a network with no indexer
-/// is refused rather than answered with none. A revocation of one that no
-/// longer stands is refused; one that stands is built on that contract,
-/// priced from the node's fee history, signed and broadcast as a send, and
-/// recorded as the revocation of its token. The ENS name shows only while it
-/// resolves back to the wallet.
+/// contract keeping each says still stand: a spent one, one of an NFT the
+/// wallet gave away and a lapsed Permit2 allowance are left out, and a network
+/// with no indexer is refused rather than answered with none. A revocation of
+/// one that no longer stands is refused; one that stands is built on that
+/// contract, priced from the node's fee history, signed and broadcast as a
+/// send, and recorded as the revocation of its token. The ENS name shows only
+/// while it resolves back to the wallet.
 #[tokio::test]
 async fn standing_approvals_are_found_revoked_and_named() {
     use crate::derivation::setup::{WalletSetupMethod, tests::fixture};
@@ -327,7 +338,7 @@ async fn standing_approvals_are_found_revoked_and_named() {
         .iter()
         .map(|a| {
             (
-                a.kind,
+                a.kind.clone(),
                 a.token.as_str(),
                 a.spender.as_str(),
                 a.symbol.as_str(),
@@ -336,6 +347,9 @@ async fn standing_approvals_are_found_revoked_and_named() {
             )
         })
         .collect();
+    let nft = |id: &str| ApprovalKind::Nft {
+        token_id: id.into(),
+    };
     assert_eq!(
         found,
         [
@@ -356,17 +370,23 @@ async fn standing_approvals_are_found_revoked_and_named() {
                 true,
                 None
             ),
+            (nft("7"), COLLECTION, OPERATOR, "NFT", false, None),
         ]
     );
-    // 5,000,000 units of a token of 18 places, and no amount for an operator.
+    // 5,000,000 units of a token of 18 places, and no amount for an operator
+    // or one NFT.
     assert_eq!(
-        [&approvals.approvals[1], &approvals.approvals[2]].map(|a| a.allowance.as_deref()),
-        [Some("0.000000000005"), None]
+        [1, 2, 3].map(|index| approvals.approvals[index].allowance.as_deref()),
+        [Some("0.000000000005"), None, None]
     );
 
-    for kind in [ApprovalKind::Allowance, ApprovalKind::Permit2] {
+    for (kind, token, spender) in [
+        (ApprovalKind::Allowance, TOKEN, SPENT),
+        (ApprovalKind::Permit2, TOKEN, SPENT),
+        (nft("8"), COLLECTION, OPERATOR),
+    ] {
         let spent = service
-            .build_approval_revocation(approver.id.clone(), TOKEN.into(), SPENT.into(), kind)
+            .build_approval_revocation(approver.id.clone(), token.into(), spender.into(), kind)
             .await
             .unwrap_err();
         assert_eq!(
@@ -374,13 +394,20 @@ async fn standing_approvals_are_found_revoked_and_named() {
             "Nothing to revoke: this approval no longer stands."
         );
     }
-    // Permit2's is revoked on Permit2 and an operator's on its collection.
+    // Permit2's is revoked on Permit2, and one NFT's and an operator's on
+    // their collection.
     for (kind, token, contract) in [
         (ApprovalKind::Permit2, TOKEN, PERMIT2),
+        (nft("7"), COLLECTION, COLLECTION),
         (ApprovalKind::Operator, COLLECTION, COLLECTION),
     ] {
         let built = service
-            .build_approval_revocation(approver.id.clone(), token.into(), OPERATOR.into(), kind)
+            .build_approval_revocation(
+                approver.id.clone(),
+                token.into(),
+                OPERATOR.into(),
+                kind.clone(),
+            )
             .await
             .unwrap();
         let PreparedPayload::Evm(call) = service.prepared_payload(&built).await else {

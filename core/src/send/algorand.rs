@@ -126,7 +126,7 @@ pub(crate) fn fee_for(
         fee: fee_per_byte,
         ..measured
     }
-    .transaction_bytes()
+    .transaction_bytes()?
     .len() as u64
         + SIGNATURE_OVERHEAD;
     Ok(fee_per_byte
@@ -223,10 +223,11 @@ fn key_of(address: &str) -> Result<[u8; 32], SendError> {
 
 impl PreparedAlgorandPayment {
     /// The transaction's canonical msgpack: `amt fee fv gen gh lv note rcv
-    /// snd type`, the order go-algorand sorts them in.
-    pub(crate) fn transaction_bytes(&self) -> Vec<u8> {
-        let receiver = key_of(&self.receiver).unwrap_or_default();
-        let sender = key_of(&self.sender).unwrap_or_default();
+    /// snd type`, the order go-algorand sorts them in. Refused where an
+    /// address does not decode: its field left out is the zero address.
+    pub(crate) fn transaction_bytes(&self) -> Result<Vec<u8>, SendError> {
+        let receiver = key_of(&self.receiver)?;
+        let sender = key_of(&self.sender)?;
         let mut out = Vec::with_capacity(160);
         map(
             &mut out,
@@ -243,20 +244,18 @@ impl PreparedAlgorandPayment {
                 ("type", Field::Text("pay")),
             ],
         );
-        out
+        Ok(out)
     }
 
     /// What a signature covers: `"TX"` and the transaction's msgpack.
-    pub(crate) fn bytes_to_sign(&self) -> Vec<u8> {
-        let mut message = b"TX".to_vec();
-        message.extend(self.transaction_bytes());
-        message
+    pub(crate) fn bytes_to_sign(&self) -> Result<Vec<u8>, SendError> {
+        Ok([b"TX".as_slice(), &self.transaction_bytes()?].concat())
     }
 
     /// The transaction id: base32, without padding, of SHA-512/256 over
     /// [`Self::bytes_to_sign`].
-    pub(crate) fn txid(&self) -> String {
-        data_encoding::BASE32_NOPAD.encode(&Sha512_256::digest(self.bytes_to_sign()))
+    pub(crate) fn txid(&self) -> Result<String, SendError> {
+        Ok(data_encoding::BASE32_NOPAD.encode(&Sha512_256::digest(self.bytes_to_sign()?)))
     }
 
     /// The signed transaction's msgpack and its id. Refused unless the
@@ -281,15 +280,14 @@ impl PreparedAlgorandPayment {
                 "Algorand sender does not match the signing key",
             ));
         }
-        key_of(&self.receiver)?;
-        let signature = key.sign(&public, &self.bytes_to_sign())?;
+        let signature = key.sign(&public, &self.bytes_to_sign()?)?;
         let mut signed = Vec::with_capacity(250);
         signed.push(0x82);
         text(&mut signed, "sig");
         bytes(&mut signed, &signature);
         text(&mut signed, "txn");
-        signed.extend(self.transaction_bytes());
-        Ok((signed, self.txid()))
+        signed.extend(self.transaction_bytes()?);
+        Ok((signed, self.txid()?))
     }
 }
 

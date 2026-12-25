@@ -456,7 +456,7 @@ mod failed_reads {
                 let response = if !valid && selector == "symbol()" {
                     json!({})
                 } else {
-                    json!({"constant_result":[result]})
+                    json!({"result":{"result":true},"constant_result":[result]})
                 };
                 Mock::given(body_partial_json(json!({"function_selector":selector})))
                     .respond_with(ResponseTemplate::new(200).set_body_json(response))
@@ -708,9 +708,9 @@ mod a_preview_quotes_the_asset_it_moves {
             ("symbol()", format!("{:0<64}", hex::encode("TEST"))),
         ] {
             Mock::given(body_partial_json(json!({"function_selector": selector})))
-                .respond_with(
-                    ResponseTemplate::new(200).set_body_json(json!({"constant_result": [result]})),
-                )
+                .respond_with(ResponseTemplate::new(200).set_body_json(
+                    json!({"result": {"result": true}, "constant_result": [result]}),
+                ))
                 .mount(&server)
                 .await;
         }

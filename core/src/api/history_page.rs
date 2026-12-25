@@ -23,6 +23,49 @@ impl<T> HistoryPage<T> {
     }
 }
 
+/// How the rows of a provider's page read. One that does not is left out and
+/// counted, rather than hide the others or vanish: the service says how many
+/// there were.
+#[derive(Debug, Default)]
+pub(crate) struct RowsRead {
+    any: bool,
+    left_out: u32,
+    why: Option<ApiError>,
+}
+
+impl RowsRead {
+    /// `row`, where it read.
+    pub(crate) fn keep<T>(&mut self, row: Result<T, ApiError>) -> Option<T> {
+        match row {
+            Ok(row) => {
+                self.any = true;
+                Some(row)
+            }
+            Err(error) => {
+                self.left_out += 1;
+                self.why.get_or_insert(error);
+                None
+            }
+        }
+    }
+
+    /// `page` and how many of its rows were left out, or why the first was
+    /// where that is all there is to say: none of them read, or `page` is
+    /// the whole history (`first`, and no cursor) and shows nothing. Neither
+    /// is an empty history.
+    pub(crate) fn beside<T>(
+        self,
+        page: HistoryPage<T>,
+        first: bool,
+    ) -> Result<(HistoryPage<T>, u32), ApiError> {
+        let shows_nothing = first && page.next_cursor.is_none() && page.items.is_empty();
+        match self.why {
+            Some(error) if !self.any || shows_nothing => Err(error),
+            _ => Ok((page, self.left_out)),
+        }
+    }
+}
+
 /// One transfer in an address's history, as every history adapter reports it.
 ///
 /// Each adapter converts its own answer into this, so the units it reads,

@@ -387,6 +387,14 @@ impl UtxoClient {
         Ok(())
     }
 
+    /// Whether [`Self::fetch_utxos`] lists an output that carries an
+    /// inscription: not where UniSat may answer it.
+    pub(crate) fn lists_inscribed_outputs(&self) -> bool {
+        self.endpoints
+            .iter()
+            .all(|endpoint| endpoint.api != EndpointApi::UnisatOpenApi)
+    }
+
     pub async fn fetch_utxos(&self, address: &str) -> Result<Vec<Utxo>, ApiError> {
         self.race(|adapter| async move { adapter.fetch_utxos(address).await })
             .await
@@ -588,6 +596,94 @@ impl UtxoClient {
         .await
     }
 
+    /// [`Self::fetch_verified_transaction`] with its witnesses, which the
+    /// txid the bytes hash to does not commit to: as two servers serve them
+    /// alike, or as the only one there is does
+    /// ([`crate::api::http::agreed`]).
+    pub(crate) async fn fetch_agreed_transaction(
+        &self,
+        txid: Txid,
+    ) -> Result<bitcoin::Transaction, ApiError> {
+        let chain = self.chain;
+        let urls: Vec<String> = self.endpoints.iter().map(|e| e.url.clone()).collect();
+        crate::api::http::agreed(
+            &urls,
+            |one, other| one == other,
+            |url| {
+                let adapter = self
+                    .endpoints
+                    .iter()
+                    .find(|endpoint| endpoint.url == url)
+                    .ok_or(ApiError::NoEndpoint)
+                    .and_then(|endpoint| self.adapter(endpoint));
+                async move {
+                    decode_transaction(chain, &adapter?.fetch_raw_transaction(txid).await?, txid)
+                }
+            },
+        )
+        .await
+    }
+
+    /// The outputs of `address` that a Chronik server lists carrying an
+    /// eToken: every one two servers list between them, or the only one
+    /// there is lists. A server that does not index tokens lists each as
+    /// plain, and lets the transaction that burns it through.
+    pub(crate) async fn fetch_token_outpoints(
+        &self,
+        address: &str,
+    ) -> Result<std::collections::HashSet<(Txid, u32)>, ApiError> {
+        use crate::api::http::{AGREED_WITHIN, answers};
+        let urls: Vec<String> = self
+            .endpoints
+            .iter()
+            .filter(|endpoint| endpoint.api == EndpointApi::Chronik)
+            .map(|endpoint| endpoint.url.clone())
+            .collect();
+        let mut asked = answers(
+            &urls,
+            AGREED_WITHIN,
+            |given: &[Vec<Utxo>], _| given.len() > 1,
+            |url| {
+                let client = ChronikClient::new(Arc::new(vec![url]), self.chain);
+                async move { client.fetch_token_outputs(address).await }
+            },
+        )
+        .await;
+        let listed: Vec<Utxo> = if asked.given.len() > 1 {
+            asked.given.drain(..).flatten().collect()
+        } else {
+            asked.only()?
+        };
+        listed
+            .into_iter()
+            .map(|utxo| {
+                let txid = utxo.txid.parse::<Txid>().map_err(ApiError::decode)?;
+                Ok((txid, utxo.vout))
+            })
+            .collect()
+    }
+
+    /// Transaction `index` of the block at `height`, read from bytes that
+    /// must hash to the id the same server names there. Only Esplora names a
+    /// transaction by its place.
+    pub(crate) async fn fetch_transaction_at(
+        &self,
+        height: u64,
+        index: u32,
+    ) -> Result<bitcoin::Transaction, ApiError> {
+        let chain = self.chain;
+        self.race(|adapter| async move {
+            let Adapter::Esplora(client) = adapter else {
+                return Err(ApiError::invalid(
+                    "This indexer does not name transactions by their place in a block",
+                ));
+            };
+            let txid = client.fetch_txid_at(height, index).await?;
+            decode_transaction(chain, &client.fetch_raw_transaction(txid).await?, txid)
+        })
+        .await
+    }
+
     /// Whether an indexer lists `txid`, and then whether in a block: every
     /// endpoint is asked, as each reads the mempool of its own nodes. `None`
     /// where none lists it and one says it holds no such transaction; where
@@ -597,20 +693,7 @@ impl UtxoClient {
             let adapter = self.adapter(endpoint);
             async move { adapter?.listing(txid).await }
         });
-        let mut listed: Option<bool> = None;
-        let mut unlisted = false;
-        let mut failed = ApiError::NoEndpoint;
-        for answer in futures::future::join_all(asked).await {
-            match answer {
-                Ok(Some(confirmed)) => listed = Some(confirmed || listed == Some(true)),
-                Ok(None) => unlisted = true,
-                Err(error) => failed = error,
-            }
-        }
-        if listed.is_none() && !unlisted {
-            return Err(failed);
-        }
-        Ok(listed)
+        any_listing(futures::future::join_all(asked).await)
     }
 
     /// Every transaction spending an output of `txid`, which has `outputs`
@@ -764,11 +847,7 @@ impl Adapter {
             },
             _ => self.fetch_tx_status(&hash).await,
         };
-        match status {
-            Ok(status) => Ok(Some(status.confirmed)),
-            Err(ApiError::Status { status: 404, .. }) => Ok(None),
-            Err(error) => Err(error),
-        }
+        listing_of(status)
     }
 
     /// `balance` less what the listed outputs of `address` carrying a
@@ -917,6 +996,49 @@ impl Adapter {
         }
         Ok(outputs)
     }
+}
+
+/// Whether an indexer that answered `status` lists the transaction, and then
+/// whether in a block: HTTP 404 is how one says it holds no such transaction.
+fn listing_of(status: Result<UtxoTxStatus, ApiError>) -> Result<Option<bool>, ApiError> {
+    match status {
+        Ok(status) => Ok(Some(status.confirmed)),
+        Err(ApiError::Status { status: 404, .. }) => Ok(None),
+        Err(error) => Err(error),
+    }
+}
+
+/// [`UtxoClient::fetch_listing`]'s answer from each endpoint's.
+fn any_listing(answers: Vec<Result<Option<bool>, ApiError>>) -> Result<Option<bool>, ApiError> {
+    let mut listed: Option<bool> = None;
+    let mut unlisted = false;
+    let mut failed = ApiError::NoEndpoint;
+    for answer in answers {
+        match answer {
+            Ok(Some(confirmed)) => listed = Some(confirmed || listed == Some(true)),
+            Ok(None) => unlisted = true,
+            Err(error) => failed = error,
+        }
+    }
+    if listed.is_none() && !unlisted {
+        return Err(failed);
+    }
+    Ok(listed)
+}
+
+/// [`UtxoClient::fetch_listing`] for a network whose indexer is not one of
+/// this client's: every one of `endpoints` is asked, by `status`.
+pub(crate) async fn listing_by<F, Fut>(
+    endpoints: &[String],
+    status: F,
+) -> Result<Option<bool>, ApiError>
+where
+    F: Fn(String) -> Fut,
+    Fut: std::future::Future<Output = Result<UtxoTxStatus, ApiError>>,
+{
+    let asked = endpoints.iter().map(|endpoint| status(endpoint.clone()));
+    let answers = futures::future::join_all(asked).await;
+    any_listing(answers.into_iter().map(listing_of).collect())
 }
 
 /// How long the other servers have to list what spends a transaction once

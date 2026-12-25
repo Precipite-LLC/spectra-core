@@ -24,23 +24,32 @@ pub(crate) fn encode(value: u64) -> Vec<u8> {
     out
 }
 
-/// Why [`read`] found no number.
+/// Why [`read`] or [`read_u128`] found no number.
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) enum ReadError {
     /// The bytes ended inside the number.
     EndsEarly,
-    /// The number does not fit 64 bits.
+    /// The number does not fit the bits it is read into.
     Overlong,
 }
 
 /// The number at the front of `bytes`, which is left starting after it.
 pub(crate) fn read(bytes: &mut &[u8]) -> Result<u64, ReadError> {
-    let mut value = 0u64;
-    for shift in (0..64).step_by(7) {
+    read_within(bytes, u64::BITS).map(|value| value as u64)
+}
+
+/// [`read`] for a number of up to 128 bits, as a runestone's are.
+pub(crate) fn read_u128(bytes: &mut &[u8]) -> Result<u128, ReadError> {
+    read_within(bytes, u128::BITS)
+}
+
+fn read_within(bytes: &mut &[u8], bits: u32) -> Result<u128, ReadError> {
+    let mut value = 0u128;
+    for shift in (0..bits).step_by(7) {
         let (&byte, rest) = bytes.split_first().ok_or(ReadError::EndsEarly)?;
         *bytes = rest;
-        let group = u64::from(byte & 0x7f);
-        if (group << shift) >> shift != group {
+        let group = u128::from(byte & 0x7f);
+        if group >> (bits - shift).min(7) != 0 {
             return Err(ReadError::Overlong);
         }
         value |= group << shift;
@@ -84,6 +93,22 @@ mod tests {
         for bytes in [&eleven[..], &tenth[..]] {
             let mut rest = bytes;
             assert_eq!(read(&mut rest), Err(ReadError::Overlong), "{bytes:?}");
+        }
+    }
+
+    /// Past 128 bits likewise: the nineteenth byte holds the two bits left,
+    /// and ends the number.
+    #[test]
+    fn a_wide_number_ends_at_128_bits() {
+        let mut widest = [0xff; 19];
+        widest[18] = 0x03;
+        let mut rest = widest.as_slice();
+        assert_eq!(super::read_u128(&mut rest), Ok(u128::MAX));
+        assert!(rest.is_empty());
+        for last in [0x04, 0x83] {
+            widest[18] = last;
+            let mut rest = widest.as_slice();
+            assert_eq!(super::read_u128(&mut rest), Err(ReadError::Overlong));
         }
     }
 

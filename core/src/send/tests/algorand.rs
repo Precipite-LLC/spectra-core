@@ -46,15 +46,15 @@ fn payments_encode_sign_and_name_as_algosdk_does() {
         let payment = prepare_payment(chain, terms(&vector)).unwrap();
         assert_eq!(payment.genesis_id, vector["genesis_id"].as_str().unwrap());
         assert_eq!(
-            hex::encode(payment.transaction_bytes()),
+            hex::encode(payment.transaction_bytes().unwrap()),
             vector["transaction"].as_str().unwrap(),
             "{txid}"
         );
         assert_eq!(
-            hex::encode(payment.bytes_to_sign()),
+            hex::encode(payment.bytes_to_sign().unwrap()),
             vector["bytes_to_sign"].as_str().unwrap()
         );
-        assert_eq!(payment.txid(), txid);
+        assert_eq!(payment.txid().unwrap(), txid);
         let (signed, signed_txid) = payment.sign(chain, &key(&vector)).unwrap();
         assert_eq!(
             hex::encode(signed),
@@ -62,6 +62,27 @@ fn payments_encode_sign_and_name_as_algosdk_does() {
             "{txid}"
         );
         assert_eq!(signed_txid, txid);
+    }
+}
+
+/// A stored payment whose sender or receiver does not decode has no bytes to
+/// review or sign: msgpack leaves a zero address out, and a receiver left
+/// out is the zero address.
+#[test]
+fn an_address_that_does_not_decode_builds_no_bytes() {
+    let vector = &vectors()[0];
+    let chain = Chain::parse(vector["chain"].as_str().unwrap()).unwrap();
+    let payment = prepare_payment(chain, terms(vector)).unwrap();
+    for (sender, receiver) in [
+        ("", payment.receiver.as_str()),
+        (payment.sender.as_str(), "A"),
+    ] {
+        let altered = PreparedAlgorandPayment {
+            sender: sender.into(),
+            receiver: receiver.into(),
+            ..payment.clone()
+        };
+        assert!(altered.bytes_to_sign().is_err());
     }
 }
 

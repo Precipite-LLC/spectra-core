@@ -671,9 +671,10 @@ impl WalletService {
         .map_err(|e| SpectraBridgeError::failure(format!("state writer: {e}")))?
     }
 
-    /// Retry committed cleanup before new mutations can reuse an old wallet ID.
-    /// Each acknowledged deletion is idempotent; a crash or partial backend
-    /// failure leaves a durable queue entry and no wallet claiming usable keys.
+    /// Delete the secrets of every wallet on the durable list: one that was
+    /// removed, and one whose import was cut off. Runs before each mutation,
+    /// so none can reuse an ID that is still on it. A crash or partial backend
+    /// failure leaves the wallet listed and no wallet claiming usable keys.
     async fn finish_secret_deletions(
         &self,
         database: Arc<crate::wallet_db::WalletDatabase>,
@@ -688,29 +689,30 @@ impl WalletService {
             return Ok(());
         }
         let store = self.secrets()?;
-        for id in pending {
-            crate::secrets::wallet::delete(&*store, &id).map_err(|error| {
-                SpectraBridgeError::failure(format!(
-                    "wallet {id} was removed; secret cleanup is pending and will be retried: {error}"
-                ))
-            })?;
-            // A Zcash wallet's shielded database holds its viewing keys and
-            // what they found, and goes with them.
-            if let Ok(path) = crate::wallet_db::zcash::zcash_db_path(&database, &id) {
-                crate::wallet_db::delete_sqlite_files(&path).map_err(|error| {
-                    SpectraBridgeError::failure(format!(
-                        "wallet {id} was removed; shielded data cleanup is pending and will be retried: {error}"
-                    ))
+        tokio::task::spawn_blocking(move || {
+            for id in pending {
+                crate::wallet_db::complete_secret_deletion(&database, &id, || {
+                    crate::secrets::wallet::delete(&*store, &id).map_err(|error| {
+                        SpectraBridgeError::failure(format!(
+                            "wallet {id}: secret cleanup is pending and will be retried: {error}"
+                        ))
+                    })?;
+                    // A Zcash wallet's shielded database holds its viewing
+                    // keys and what they found, and goes with them.
+                    if let Ok(path) = crate::wallet_db::zcash::zcash_db_path(&database, &id) {
+                        crate::wallet_db::delete_sqlite_files(&path).map_err(|error| {
+                            SpectraBridgeError::failure(format!(
+                                "wallet {id}: shielded data cleanup is pending and will be retried: {error}"
+                            ))
+                        })?;
+                    }
+                    Ok::<_, SpectraBridgeError>(())
                 })?;
             }
-            let target = database.clone();
-            tokio::task::spawn_blocking(move || {
-                crate::wallet_db::complete_secret_deletion(&target, &id)
-            })
-            .await
-            .map_err(SpectraBridgeError::failure)??;
-        }
-        Ok(())
+            Ok(())
+        })
+        .await
+        .map_err(SpectraBridgeError::failure)?
     }
 
     // ── Not exported ──────────────────────────────────────────────────────
@@ -798,7 +800,7 @@ fn unreadable_on_open(error: crate::wallet_db::error::DbError) -> SpectraBridgeE
 }
 
 fn append_secret_cleanup_warning(diagnostics: &mut DiagnosticState, error: &SpectraBridgeError) {
-    let message = format!("Wallet removal committed; secret cleanup will be retried: {error}");
+    let message = error.to_string();
     tracing::warn!("{message}");
     if diagnostics
         .logs

@@ -166,10 +166,11 @@ impl WalletService {
     /// The suggested parameters of a node whose last round is held to this
     /// device's clock: the same node's header of that round, on `chain`'s
     /// network, is [`within_chain_time`]. A payment's first valid round is
-    /// that last round, so of two servers' the lower is taken
+    /// that last round, so it is the lower of two servers'
     /// ([`Self::lowest_of_two`]): a header is not checked against its block's
     /// certificate, and one server can date one now for a round that has not
-    /// happened.
+    /// happened. The only server there is is held to the clock alone: a round
+    /// has no fixed length to count them by.
     async fn current_params(&self, chain: Chain) -> Result<AlgorandParams, SpectraBridgeError> {
         let last_round = |params: &AlgorandParams| params.last_round;
         self.lowest_of_two(chain, last_round, |node| async move {

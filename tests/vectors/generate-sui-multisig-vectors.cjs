@@ -9,7 +9,8 @@
 // core's send::sui::prepare_transfer lays out: inputs [Pure(u64 amount),
 // Pure(address recipient)], SplitCoins(GasCoin, [Input(0)]) then
 // TransferObjects([NestedResult(0, 0)], Input(1)), one gas coin, the
-// multisig address as sender and gas owner, no expiration. Each member signs
+// multisig address as sender and gas owner, expiring after epoch 11; the same
+// transfer with no expiration is recorded beside it. Each member signs
 // blake2b-256([0, 0, 0] || bytes); secp256k1/r1 hash that digest with SHA-256
 // and sign RFC 6979, low-S, so every signature is deterministic. The SDK
 // combines partial signatures in the order given, which must be ascending
@@ -42,6 +43,7 @@ const RECIPIENT = '0x' + '0'.repeat(61) + 'dad';
 const GAS = { objectId: '0x' + '33'.repeat(32), version: '7', digest: '11111111111111111111111111111111' };
 const GAS_PRICE = 1000;
 const GAS_BUDGET = 10000000;
+const LAST_EPOCH = 11;
 
 async function main() {
   const keys = MEMBERS.map(([scheme, Keypair, path, phrase, weight]) => {
@@ -69,12 +71,19 @@ async function main() {
     publicKeys: keys.map(({ keypair }) => ({ publicKey: keypair.getPublicKey(), weight: 1 })),
   });
 
-  const tx = new Transaction();
-  tx.setSender(sender); tx.setGasPrice(GAS_PRICE); tx.setGasBudget(GAS_BUDGET);
-  tx.setGasPayment([GAS]);
-  const [coin] = tx.splitCoins(tx.gas, [AMOUNT]);
-  tx.transferObjects([coin], RECIPIENT);
+  const transfer = () => {
+    const tx = new Transaction();
+    tx.setSender(sender); tx.setGasPrice(GAS_PRICE); tx.setGasBudget(GAS_BUDGET);
+    tx.setGasPayment([GAS]);
+    const [coin] = tx.splitCoins(tx.gas, [AMOUNT]);
+    tx.transferObjects([coin], RECIPIENT);
+    return tx;
+  };
+  const tx = transfer();
+  tx.setExpiration({ Epoch: LAST_EPOCH });
   const bytes = await tx.build();
+  const unending = transfer();
+  const unendingBytes = await unending.build();
   const intentDigest = blake2b(messageWithIntent('TransactionData', bytes), { dkLen: 32 });
 
   const partials = [];
@@ -107,9 +116,12 @@ async function main() {
     unreachable_policy: { threshold: 3, weights: [1, 1, 1], address: unreachable.toSuiAddress() },
     transaction: {
       sender, recipient: RECIPIENT, amount: String(AMOUNT), gas_payment: [GAS],
-      gas_price: String(GAS_PRICE), gas_budget: String(GAS_BUDGET),
+      gas_price: String(GAS_PRICE), gas_budget: String(GAS_BUDGET), last_epoch: LAST_EPOCH,
       raw: hex(bytes), raw_base64: Buffer.from(bytes).toString('base64'),
       digest: await tx.getDigest(), intent_message_digest: hex(intentDigest),
+    },
+    unending_transaction: {
+      raw_base64: Buffer.from(unendingBytes).toString('base64'), digest: await unending.getDigest(),
     },
     partial_signatures: keys.map(({ record }, index) => ({ scheme: record.scheme, signature: partials[index] })),
     combined_signatures: combinations,

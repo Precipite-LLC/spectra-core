@@ -2,7 +2,7 @@
 //! monero-wallet-cli makes and checks them, and the key images a view-only
 //! wallet imports from the wallet that holds its spend key.
 use super::*;
-use crate::api::monero_daemon_rpc::{self as rpc, Daemon};
+use crate::api::monero_daemon_rpc as rpc;
 use crate::send::monero_local::{self, LocalWallet};
 use crate::send::monero_proof as proof;
 use ::monero_wallet::{
@@ -208,20 +208,29 @@ impl WalletService {
         Ok((chain, keys))
     }
 
-    async fn proof_daemon(&self, chain: Chain) -> Result<Daemon, SpectraBridgeError> {
-        Ok(rpc::daemon(
-            &self
-                .monero_endpoint(chain, &[EndpointCapability::Verification])
-                .await?,
-        )
-        .await?)
+    /// The transactions `hashes` name, from the first of `chain`'s daemons
+    /// that holds them: a hash commits to the whole of its transaction, so
+    /// one daemon is enough where no more than that is read.
+    async fn monero_transactions(
+        &self,
+        chain: Chain,
+        hashes: &[[u8; 32]],
+    ) -> Result<Vec<Transaction<Pruned>>, SpectraBridgeError> {
+        let daemons = self.monero_daemons(chain).await?;
+        let placed = monero_local::first_daemon(&daemons, |daemon| async move {
+            Ok(rpc::placed_transactions(&daemon, hashes).await?)
+        })
+        .await?;
+        Ok(placed.into_iter().map(|(tx, _)| tx).collect())
     }
 
-    async fn one_transaction(
-        daemon: &Daemon,
+    /// [`Self::monero_transactions`], of one.
+    async fn monero_transaction(
+        &self,
+        chain: Chain,
         txid: &[u8; 32],
-    ) -> Result<(Transaction<Pruned>, Option<u64>), SpectraBridgeError> {
-        rpc::placed_transactions(daemon, &[*txid])
+    ) -> Result<Transaction<Pruned>, SpectraBridgeError> {
+        self.monero_transactions(chain, &[*txid])
             .await?
             .pop()
             .ok_or_else(|| SpectraBridgeError::failure("The daemon does not know this transaction"))
@@ -230,7 +239,8 @@ impl WalletService {
     /// Each input's ring as its members' keys, with its key image; refused
     /// for an input from before RingCT.
     async fn input_rings(
-        daemon: &Daemon,
+        &self,
+        chain: Chain,
         tx: &Transaction<Pruned>,
     ) -> Result<Vec<(Vec<[u8; 32]>, [u8; 32])>, SpectraBridgeError> {
         if tx.prefix().inputs.iter().any(|input| {
@@ -246,16 +256,20 @@ impl WalletService {
                 "Spend proofs of Monero spent before RingCT are not supported",
             ));
         }
-        let mut rings = Vec::new();
-        for (indexes, image) in proof::rings(tx.prefix()) {
-            rings.push((rpc::ring_keys(daemon, &indexes).await?, image));
-        }
+        let rings = proof::rings(tx.prefix());
         if rings.is_empty() {
             return Err(SpectraBridgeError::invalid(
                 "This transaction spends no outputs",
             ));
         }
-        Ok(rings)
+        let indexes: Vec<u64> = rings.iter().flat_map(|(ring, _)| ring).copied().collect();
+        let mut keys = rpc::agreed_ring_keys(&self.monero_daemons(chain).await?, &indexes)
+            .await?
+            .into_iter();
+        Ok(rings
+            .into_iter()
+            .map(|(ring, image)| (keys.by_ref().take(ring.len()).collect(), image))
+            .collect())
     }
 }
 
@@ -296,8 +310,7 @@ impl WalletService {
                     )
                 })?)
             };
-            let daemon = this.proof_daemon(chain).await?;
-            let (tx, _) = Self::one_transaction(&daemon, &txid_bytes).await?;
+            let tx = this.monero_transaction(chain, &txid_bytes).await?;
             let base = match &tx {
                 Transaction::V2 {
                     proofs: Some(proofs),
@@ -345,7 +358,7 @@ impl WalletService {
 
     /// Check a payment proof (`OutProofV1`/`V2` or `InProofV1`/`V2`) of
     /// what the transaction `txid` paid `address`, as monero-wallet-cli's
-    /// `check_tx_proof` does, against the chain's daemon.
+    /// `check_tx_proof` does, against where the chain's daemons place it.
     pub async fn check_monero_transaction_proof(
         &self,
         chain: Chain,
@@ -366,8 +379,13 @@ impl WalletService {
             })?;
             let signature = proof::PaymentProof::decode(&signature)
                 .ok_or_else(|| SpectraBridgeError::invalid("Not a Monero payment proof"))?;
-            let daemon = this.proof_daemon(chain).await?;
-            let (tx, height) = Self::one_transaction(&daemon, &txid_bytes).await?;
+            let daemons = this.monero_daemons(chain).await?;
+            let (tx, height) = rpc::agreed_transactions(&daemons, &[txid_bytes])
+                .await?
+                .pop()
+                .ok_or_else(|| {
+                    SpectraBridgeError::failure("The daemon does not know this transaction")
+                })?;
             let base = match &tx {
                 Transaction::V2 {
                     proofs: Some(proofs),
@@ -384,7 +402,9 @@ impl WalletService {
                 &signature,
             )?;
             let confirmations = match height {
-                Some(height) => rpc::chain_height(&daemon).await?.saturating_sub(height),
+                Some(height) => rpc::agreed_height(&daemons, u64::MAX)
+                    .await?
+                    .saturating_sub(height),
                 None => 0,
             };
             Ok(MoneroPaymentCheck {
@@ -417,10 +437,9 @@ impl WalletService {
                 .await?;
             let txid_bytes = transaction_id(&txid)?;
             let (_, wallet, _) = this.load_monero(&wallet_id).await?;
-            let daemon = this.proof_daemon(chain).await?;
-            let (tx, _) = Self::one_transaction(&daemon, &txid_bytes).await?;
+            let tx = this.monero_transaction(chain, &txid_bytes).await?;
             let mut inputs = Vec::new();
-            for (ring, image) in Self::input_rings(&daemon, &tx).await? {
+            for (ring, image) in this.input_rings(chain, &tx).await? {
                 let held = wallet
                     .outputs
                     .iter()
@@ -472,9 +491,8 @@ impl WalletService {
             if !signature.trim().starts_with("SpendProofV1") {
                 return Err(SpectraBridgeError::invalid("Not a Monero spend proof"));
             }
-            let daemon = this.proof_daemon(chain).await?;
-            let (tx, _) = Self::one_transaction(&daemon, &txid_bytes).await?;
-            let rings = Self::input_rings(&daemon, &tx).await?;
+            let tx = this.monero_transaction(chain, &txid_bytes).await?;
+            let rings = this.input_rings(chain, &tx).await?;
             Ok(proof::check_spend_proof(
                 &txid_bytes,
                 &message,
@@ -515,12 +533,11 @@ impl WalletService {
                 .transpose()?;
             let selected = reserve_outputs(&wallet, minimum)?;
             let hashes: Vec<[u8; 32]> = selected.iter().map(|o| o.transaction()).collect();
-            let daemon = this.proof_daemon(chain).await?;
-            let transactions = rpc::placed_transactions(&daemon, &hashes).await?;
+            let transactions = this.monero_transactions(chain, &hashes).await?;
             let view = keys.view_scalar()?;
             let mut outputs = Vec::with_capacity(selected.len());
             let mut indexes = std::collections::BTreeSet::from([(0, 0)]);
-            for (held, (tx, _)) in selected.iter().zip(&transactions) {
+            for (held, tx) in selected.iter().zip(&transactions) {
                 let index = subaddress_index(held);
                 indexes.insert(index);
                 let receiver = (&*keys.subaddress_spend(index)? * ED25519_BASEPOINT_TABLE)
@@ -555,7 +572,7 @@ impl WalletService {
 
     /// Check a `ReserveProofV1`/`V2` that `address` holds funds, as
     /// monero-wallet-cli's `check_reserve_proof` does: what its outputs
-    /// hold, and what of it the daemon has seen spent.
+    /// hold, and what of it the chain's daemons have seen spent.
     pub async fn check_monero_reserve_proof(
         &self,
         chain: Chain,
@@ -575,11 +592,11 @@ impl WalletService {
             let signature = proof::ReserveProof::decode(&signature)
                 .ok_or_else(|| SpectraBridgeError::invalid("Not a Monero reserve proof"))?;
             proof::check_reserve_entries(&address, &signature)?;
-            let daemon = this.proof_daemon(chain).await?;
+            let daemons = this.monero_daemons(chain).await?;
             let hashes: Vec<[u8; 32]> = signature.entries.iter().map(|e| e.txid).collect();
-            let transactions = rpc::placed_transactions(&daemon, &hashes).await?;
+            let transactions = rpc::agreed_transactions(&daemons, &hashes).await?;
             let images: Vec<[u8; 32]> = signature.entries.iter().map(|e| e.key_image).collect();
-            let spent = rpc::key_images_spent(&daemon, &images).await?;
+            let spent = rpc::agreed_images_spent(&daemons, &images).await?;
             let outputs: Vec<proof::ReservedOutput<'_>> = transactions
                 .iter()
                 .zip(&spent)

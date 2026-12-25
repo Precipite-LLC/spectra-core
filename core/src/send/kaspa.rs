@@ -43,6 +43,86 @@ const STORAGE_MASS_PARAMETER: u64 = 1_000_000_000_000;
 /// `MAXIMUM_STANDARD_TRANSACTION_MASS`), storage mass included.
 pub(crate) const MAXIMUM_STANDARD_MASS: u64 = 100_000;
 
+/// The sompi a gram of mass pays a node to relay a transaction:
+/// `DEFAULT_MINIMUM_RELAY_TRANSACTION_FEE`, 100,000 a kilogram, in
+/// rusty-kaspa's `mining/src/mempool/config.rs` since 2.0.0.
+const RELAY_FEE_PER_GRAM: u64 = 100;
+
+/// rusty-kaspa's `transaction_estimated_serialized_size`, which its mass is
+/// counted over and which is not the wire encoding, of a transaction with
+/// `inputs` Schnorr inputs paying scripts of the lengths `outputs`: version
+/// (2), both counts, lock time, gas and the payload's length (8 each),
+/// subnetwork (20) and payload hash (32); an outpoint (36), a script length
+/// (8), a 66-byte Schnorr signature script and a sequence (8); a value (8),
+/// a script version (2), a script length (8) and the script: 34 bytes to a
+/// Schnorr key, 35 to an ECDSA key or a script hash. `None` on overflow.
+pub(crate) fn estimated_size(inputs: usize, outputs: &[usize]) -> Option<u64> {
+    outputs
+        .iter()
+        .try_fold(94u64, |size, len| {
+            size.checked_add(18)?.checked_add(u64::try_from(*len).ok()?)
+        })?
+        .checked_add(u64::try_from(inputs).ok()?.checked_mul(118)?)
+}
+
+/// rusty-kaspa's compute mass of the same transaction: a gram per byte, ten
+/// per byte of each output's script and its version, and a thousand per
+/// signature operation. `None` on overflow.
+fn compute_mass(inputs: usize, outputs: &[usize]) -> Option<u64> {
+    let scripts = outputs.iter().try_fold(0u64, |sum, len| {
+        sum.checked_add(u64::try_from(*len).ok()?.checked_add(2)?)
+    })?;
+    estimated_size(inputs, outputs)?
+        .checked_add(scripts.checked_mul(10)?)?
+        .checked_add(u64::try_from(inputs).ok()?.checked_mul(1_000)?)
+}
+
+/// The least fee a node relays the same transaction at. `None` on overflow.
+pub(crate) fn relay_fee(inputs: usize, outputs: &[usize]) -> Option<u64> {
+    compute_mass(inputs, outputs)?.checked_mul(RELAY_FEE_PER_GRAM)
+}
+
+/// The least fee at which a node takes a transaction spending all of
+/// `inputs` (values in sompi) to one output of `script` in the place of the
+/// one that spent them to pay `outputs`, each a script and a value, at
+/// `replaced_fee`: more a gram than that one paid (rusty-kaspa's
+/// `validate_double_spending_transaction` in
+/// `mining/src/mempool/replace_by_fee.rs`), and what relays it at all. A
+/// transaction's grams are the greater of its compute and its storage mass
+/// (`Mass::normalized_max`, whose third, the transient mass at half its
+/// weight, is two grams a byte and so never above the compute mass of
+/// these). A higher fee leaves a smaller output, whose storage mass is more.
+/// `None` where the coins cannot pay it.
+pub(crate) fn replacement_fee(
+    inputs: &[u64],
+    outputs: &[(Vec<u8>, u64)],
+    replaced_fee: u64,
+    script: &[u8],
+) -> Option<u64> {
+    let grams = |outputs: &[(usize, u64)]| {
+        let (scripts, values): (Vec<usize>, Vec<u64>) = outputs.iter().copied().unzip();
+        Some(compute_mass(inputs.len(), &scripts)?.max(storage_mass(inputs, &values)?))
+    };
+    let replaced: Vec<(usize, u64)> = outputs
+        .iter()
+        .map(|(script, value)| (script.len(), *value))
+        .collect();
+    let replaced = u128::from(grams(&replaced)?);
+    let total = inputs
+        .iter()
+        .try_fold(0u64, |sum, value| sum.checked_add(*value))?;
+    let mut fee = relay_fee(inputs.len(), &[script.len()])?;
+    loop {
+        let grams = grams(&[(script.len(), total.checked_sub(fee)?)])?;
+        let least = u128::from(replaced_fee) * u128::from(grams) / replaced + 1;
+        let least = u64::try_from(least).ok()?;
+        if fee >= least {
+            return Some(fee);
+        }
+        fee = least;
+    }
+}
+
 /// The KIP-9 storage mass, in grams, of a transaction spending `inputs` to
 /// pay `outputs` (values in sompi), as rusty-kaspa's `calc_storage_mass` computes it for
 /// standard scripts: `C·(Σ 1/o − |I|²/Σ i)`, or with the inputs' harmonic
@@ -411,6 +491,29 @@ fn signed_transaction(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A replacement pays more a gram than what it replaces, and at least
+    /// what relays it. The masses of one Schnorr input to one and to two
+    /// 34-byte scripts are kaspa-wasm's 1,624 and 2,036
+    /// (`account-utxo-transactions.json`); the rest is KIP-9's storage mass.
+    #[test]
+    fn a_replacement_pays_more_a_gram() {
+        let paying = |value: u64| (vec![0x20; 34], value);
+        let fee = |total: u64, outputs: &[(Vec<u8>, u64)], replaced: u64| {
+            replacement_fee(&[total], outputs, replaced, &[0x20; 34])
+        };
+        // 3,890 grams of storage at 203,600: the relay fee is more a gram.
+        let send = [paying(600_000_000), paying(299_796_400)];
+        assert_eq!(fee(900_000_000, &send, 203_600), Some(162_400));
+        // 1,624 grams, its change too small to keep joining the fee.
+        let whole = [paying(999_000_000)];
+        assert_eq!(fee(1_000_000_000, &whole, 1_000_000), Some(1_000_001));
+        // 50,000 grams of storage at 200 sompi each, against 1,624 grams.
+        let small = [paying(10_000_000)];
+        assert_eq!(fee(20_000_000, &small, 10_000_000), Some(324_801));
+        // A coin that cannot pay the relay fee.
+        assert_eq!(fee(100_000, &[paying(1)], 99_999), None);
+    }
 
     /// rusty-kaspa's `test_storage_mass` values (consensus/core/src/mass).
     #[test]

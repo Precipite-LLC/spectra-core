@@ -2,9 +2,10 @@
 //! address with its members' signatures, gathered as data (Sui's own
 //! serialized signatures) and combined into one `MultiSig` signature once
 //! their weights meet the threshold. The policy is the wallet's own, from
-//! which its address derives; the gas objects the transfer pays with are
-//! read again before a signature and before execution, so a session whose
-//! gas the account spent elsewhere is refused rather than signed.
+//! which its address derives; the gas objects the transfer pays with and the
+//! network's epoch are read again before a signature and before execution,
+//! so a session whose gas the account spent elsewhere, or whose last epoch
+//! has ended, is refused rather than signed.
 use super::*;
 use super::{
     MultisigAccount, MultisigOutput, MultisigPermission, MultisigScheme, MultisigSigner,
@@ -13,12 +14,17 @@ use super::{
 use crate::derivation::sui_multisig::{SuiMultisig, SuiScheme};
 use crate::send::payload::SignedPayload;
 use crate::send::sui_multisig::{self as sui, MemberSignature};
+use crate::service::pending_status::UnlandedSend;
 use crate::store::state::WalletState;
 use base64::{Engine, engine::general_purpose::STANDARD};
 
 /// The gas budget a session's transfer carries, in MIST: what an ordinary
 /// SUI send carries.
 const GAS_BUDGET: u64 = crate::registry::SUI_TRANSFER_GAS_BUDGET;
+
+/// How long an epoch lasts on both networks (`epoch_duration_ms` of the Sui
+/// system object).
+const EPOCH_SECS: u64 = 24 * 60 * 60;
 
 /// A session's content: the transaction and the members' signatures, both
 /// base64, as Sui writes them.
@@ -99,7 +105,7 @@ pub(super) fn review(
         fee: transfer.gas_budget.to_string(),
         sequence: None,
         expires_at: None,
-        expires_at_height: None,
+        expires_at_height: transfer.last_epoch,
         complete: weight >= u64::from(policy.threshold),
         data: serde_json::to_string(session)?,
     })
@@ -149,14 +155,22 @@ impl WalletService {
         Ok(client)
     }
 
-    /// Every gas object the transfer pays with is still the account's, at
-    /// the version and digest the transaction names.
-    async fn sui_gas_unchanged(
+    /// The transfer can still land: its last epoch has not ended, and every
+    /// gas object it pays with is still the account's, at the version and
+    /// digest the transaction names.
+    async fn sui_unchanged(
         &self,
         wallet: &WalletState,
         transfer: &sui::SuiTransfer,
     ) -> Result<(), SpectraBridgeError> {
         let client = self.sui_verified_client(wallet.chain_id).await?;
+        if let Some(last) = transfer.last_epoch
+            && client.fetch_epoch().await? > last
+        {
+            return Err(SpectraBridgeError::invalid(
+                "The transaction's expiration has passed; build it again.",
+            ));
+        }
         let owned = crate::send::sui::owned_coins(
             &client,
             &policy(wallet)?.address(),
@@ -177,7 +191,9 @@ impl WalletService {
         Ok(())
     }
 
-    /// A SUI transfer from the account, its gas its own largest coins.
+    /// A SUI transfer from the account, its gas its own largest coins,
+    /// gathering signatures for at least `spend.expires_in_secs`, or a day,
+    /// to the end of an epoch.
     pub(super) async fn create_sui(
         &self,
         wallet: &WalletState,
@@ -198,6 +214,9 @@ impl WalletService {
         .and_then(|units| u64::try_from(units).ok())
         .filter(|units| *units > 0)
         .ok_or_else(|| SpectraBridgeError::invalid("Invalid amount"))?;
+        let epochs = spend
+            .expires_in_secs
+            .map_or(1, |secs| secs.div_ceil(EPOCH_SECS).max(1));
         let client = self.sui_verified_client(chain).await?;
         let prepared = crate::send::sui::prepare_native_transfer(
             &client,
@@ -205,6 +224,7 @@ impl WalletService {
             to,
             mist,
             GAS_BUDGET,
+            self.sui_last_epoch(chain, epochs).await?,
         )
         .await?;
         Ok(SessionBody::Sui(SuiSession {
@@ -248,7 +268,7 @@ impl WalletService {
     }
 
     /// Sign the session as `signer_wallet_id`, a wallet holding one of the
-    /// account's Ed25519 keys, its gas unchanged.
+    /// account's Ed25519 keys, where it can still land.
     pub(super) async fn sign_sui(
         &self,
         wallet: &WalletState,
@@ -269,7 +289,7 @@ impl WalletService {
             ));
         }
         let (policy, bytes, transfer, signatures) = read(wallet, session)?;
-        self.sui_gas_unchanged(wallet, &transfer).await?;
+        self.sui_unchanged(wallet, &transfer).await?;
         let identity = self
             .resolve_send_identity(
                 wallet.chain_id,
@@ -320,14 +340,14 @@ impl WalletService {
     }
 
     /// The session's transaction with its combined signature, and its
-    /// digest, its gas unchanged.
+    /// digest, where it can still land.
     pub(super) async fn finished_sui(
         &self,
         wallet: &WalletState,
         session: &SuiSession,
     ) -> Result<(SignedPayload, String), SpectraBridgeError> {
         let (_, bytes, transfer, _) = read(wallet, session)?;
-        self.sui_gas_unchanged(wallet, &transfer).await?;
+        self.sui_unchanged(wallet, &transfer).await?;
         let (transaction, signature) = Self::finalize_sui(wallet, session)?;
         Ok((
             SignedPayload::Sui {
@@ -336,6 +356,24 @@ impl WalletService {
             },
             sui::transaction_digest(&bytes),
         ))
+    }
+
+    /// Whether the session's transaction, submitted as `digest`, can no
+    /// longer land ([`Self::sui_expired`]). Another member can have built it
+    /// in any epoch before its last. Open for one that has no last epoch.
+    pub(super) async fn sui_session_unlanded(
+        &self,
+        wallet: &WalletState,
+        session: &SuiSession,
+        digest: &str,
+    ) -> Result<UnlandedSend, SpectraBridgeError> {
+        let (_, bytes, transfer, _) = read(wallet, session)?;
+        match transfer.last_epoch {
+            Some(last) if sui::transaction_digest(&bytes) == digest => {
+                self.sui_expired(wallet.chain_id, digest, 0, last).await
+            }
+            _ => Ok(UnlandedSend::Open),
+        }
     }
 }
 

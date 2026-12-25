@@ -1599,6 +1599,20 @@
       "address": "0x6Fac4D18c912343BF86fa7049364Dd4E424Ab9C0"
     },
     {
+      "chain": "bnb",
+      "profile": "legacy",
+      "account": 0,
+      "path": "m/44'/714'/0'/0/0",
+      "address": "0xbDea481a6786aE0f036D07a093f20001AB503c22"
+    },
+    {
+      "chain": "bnb",
+      "profile": "legacy",
+      "account": 1,
+      "path": "m/44'/714'/0'/0/1",
+      "address": "0xD9dC7032d9d22c7edd183e377280f7117cCD6f9F"
+    },
+    {
       "chain": "bnb-testnet",
       "profile": "standard",
       "account": 0,
@@ -1879,6 +1893,20 @@
       "address": "0x6Fac4D18c912343BF86fa7049364Dd4E424Ab9C0"
     },
     {
+      "chain": "sei",
+      "profile": "legacy",
+      "account": 0,
+      "path": "m/44'/118'/0'/0/0",
+      "address": "0x7C1B02B575545d4F24243C229bC9a5ef1649b346"
+    },
+    {
+      "chain": "sei",
+      "profile": "legacy",
+      "account": 1,
+      "path": "m/44'/118'/0'/0/1",
+      "address": "0xBc8DcDa466ffF152112488C6901ff9570D4A5D8F"
+    },
+    {
       "chain": "celo",
       "profile": "standard",
       "account": 0,
@@ -1905,6 +1933,20 @@
       "account": 1,
       "path": "m/44'/60'/0'/0/1",
       "address": "0x6Fac4D18c912343BF86fa7049364Dd4E424Ab9C0"
+    },
+    {
+      "chain": "celo",
+      "profile": "legacy",
+      "account": 0,
+      "path": "m/44'/52752'/0'/0/0",
+      "address": "0xE70E8AfeF87CC8F0D7a61F58535F6EC99cd860cA"
+    },
+    {
+      "chain": "celo",
+      "profile": "legacy",
+      "account": 1,
+      "path": "m/44'/52752'/0'/0/1",
+      "address": "0x3EC275571fDa6E659c18a5D81C90b350a8b34f8A"
     },
     {
       "chain": "celo-sepolia",
@@ -2411,6 +2453,20 @@
       "address": "0x6Fac4D18c912343BF86fa7049364Dd4E424Ab9C0"
     },
     {
+      "chain": "kaia",
+      "profile": "legacy",
+      "account": 0,
+      "path": "m/44'/8217'/0'/0/0",
+      "address": "0x9BCAd3fbdea1a39445F06c7C7F064B712FFb882F"
+    },
+    {
+      "chain": "kaia",
+      "profile": "legacy",
+      "account": 1,
+      "path": "m/44'/8217'/0'/0/1",
+      "address": "0xf782918AB7f6c204055C312D0034b31F0E0FCC98"
+    },
+    {
       "chain": "xdc",
       "profile": "standard",
       "account": 0,
@@ -2437,6 +2493,20 @@
       "account": 1,
       "path": "m/44'/60'/0'/0/1",
       "address": "0x6Fac4D18c912343BF86fa7049364Dd4E424Ab9C0"
+    },
+    {
+      "chain": "xdc",
+      "profile": "legacy",
+      "account": 0,
+      "path": "m/44'/550'/0'/0/0",
+      "address": "0xF4f4Ec5A2380A1599ff802b798FC002F83a001A8"
+    },
+    {
+      "chain": "xdc",
+      "profile": "legacy",
+      "account": 1,
+      "path": "m/44'/550'/0'/0/1",
+      "address": "0xc8725Efa8B6684B259E129DcDd14102d00b284F1"
     },
     {
       "chain": "robinhood-chain",

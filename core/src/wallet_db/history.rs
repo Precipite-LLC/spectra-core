@@ -22,6 +22,34 @@ fn history_sort_key(payload: &TransactionRecord) -> f64 {
     }
 }
 
+/// Whether a stored send on `chain` is one that `counts`, by its asset key,
+/// amount and recipient. Reads those of this chain's sends alone, up to the
+/// first that does.
+pub(crate) fn history_any_send(
+    database: &WalletDatabase,
+    chain: crate::registry::Chain,
+    counts: impl Fn(&str, &str, &str) -> bool,
+) -> Result<bool, DbError> {
+    with_conn(database, |conn| {
+        let mut stmt = conn
+            .prepare_cached(
+                "SELECT asset_key, json_extract(payload, '$.amount'),
+                        json_extract(payload, '$.address')
+                 FROM history_records
+                 WHERE chain_id = ?1 AND json_extract(payload, '$.kind') = 'send'",
+            )
+            .map_err(DbError::from)?;
+        let mut rows = stmt.query(params![chain]).map_err(DbError::from)?;
+        while let Some(row) = rows.next().map_err(DbError::from)? {
+            let field = |column: usize| row.get::<_, String>(column).map_err(DbError::from);
+            if counts(&field(0)?, &field(1)?, &field(2)?) {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    })
+}
+
 /// Project distinct indexed paths, not transaction payloads. Repeated transactions
 /// on one address produce one path to parse, scoped to this wallet and chain.
 pub(crate) fn history_keypool_indices(

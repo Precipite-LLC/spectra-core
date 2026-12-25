@@ -48,6 +48,7 @@ fn peercoin_networks_use_native_precision_and_protocol_rules() {
 #[test]
 fn the_bitcoin_derived_networks_carry_their_nodes_parameters() {
     use crate::api::endpoint::EndpointApi as Api;
+    let p2pkh = [&[0x76, 0xa9, 0x14][..], &[7; 20], &[0x88, 0xac]].concat();
     for (chain, symbol, decimals, path, apis, dust, fee_floor) in [
         (
             Chain::Qtum,
@@ -93,7 +94,7 @@ fn the_bitcoin_derived_networks_carry_their_nodes_parameters() {
             path
         );
         assert_eq!(chain.endpoint_apis(), apis, "{chain}");
-        assert_eq!(chain.relay_dust_threshold().unwrap(), dust, "{chain}");
+        assert_eq!(chain.relay_dust_threshold(&p2pkh).unwrap(), dust, "{chain}");
         assert_eq!(chain.min_fee_rate(), fee_floor, "{chain}");
         assert_eq!(chain.wif_version(), Some(0x80), "{chain}");
         assert!(
@@ -127,11 +128,17 @@ fn the_bitcoin_derived_networks_carry_their_nodes_parameters() {
     }
     assert_eq!(Chain::Ecash.cashaddr_prefix(), Some("ecash"));
     assert!(Chain::Ecash.fixed_utxo_address_versions().is_err());
-    assert_eq!(Chain::Ecash.static_fee_units(), Some(1_000));
+    for chain in [Chain::Ecash, Chain::BitcoinCash, Chain::Dash] {
+        assert_eq!(chain.static_fee_units(), Some(1_000), "{chain}");
+    }
     assert_eq!(Chain::Qtum.generated_output_maturity().unwrap(), 2_000);
     assert_eq!(Chain::Ecash.generated_output_maturity().unwrap(), 100);
     assert!(Chain::Qtum.matures_staking_rewards() && !Chain::Ecash.matures_staking_rewards());
     assert!(!Chain::Qtum.reads_indexer_fee_rate());
+    // Taproot is paid where the nodes enforce it, which Qtum's do and
+    // Bitcoin Gold's never came to.
+    assert!(Chain::Qtum.fixed_utxo_supports_witness(1, 32));
+    assert!(!Chain::BitcoinGold.fixed_utxo_supports_witness(1, 32));
     // Taproot: spent on Fractal and DigiByte, not on Qtum.
     assert!(Chain::FractalBitcoin.account_spends_witness(1));
     assert!(Chain::Digibyte.account_spends_witness(1));
@@ -146,6 +153,15 @@ fn the_bitcoin_derived_networks_carry_their_nodes_parameters() {
     assert_ne!(
         Chain::Bitcoin.identity_block().unwrap(),
         Chain::FractalBitcoin.identity_block().unwrap()
+    );
+    // Every signet has the default one's genesis block. Its block 160,000 is
+    // its own; a signet of another challenge has 000002aa7345c570… there.
+    assert_eq!(
+        Chain::BitcoinSignet.identity_block().unwrap(),
+        (
+            160_000,
+            "0000003ca3c99aff040f2563c2ad8f8ec88bd0fd6b8f0895cfaf1ef90353a62c".into()
+        )
     );
     assert_eq!(
         Chain::Qtum.identity_block().unwrap(),
@@ -621,11 +637,11 @@ fn rollup_fees_follow_deployed_oracle_methods() {
     assert_eq!(Chain::WorldChain.evm_gas_buffer_bps(), 2000);
 }
 
-/// Four networks' nodes decode no typed envelope; four need a tip the fee
-/// history's lowest sample does not show, BNB testnet's its own rather than
-/// BNB Chain's; twenty-one take a tip ceiling above the default from their
-/// own fee history, and twenty-one a base-fee ceiling from their own blocks;
-/// five give their coin an ERC-20 face over the same balance.
+/// Each network's own facts: whose nodes decode no typed envelope, whose
+/// tip needs a floor its fee history does not show (BNB testnet's its own
+/// rather than BNB Chain's), whose blocks put a tip or base-fee ceiling
+/// above the default, and whose coin has an ERC-20 face over the same
+/// balance.
 #[test]
 fn per_network_evm_transaction_rules() {
     let legacy: Vec<_> = Chain::all()
@@ -663,11 +679,11 @@ fn per_network_evm_transaction_rules() {
     assert_eq!(
         ceilings,
         [
-            (Chain::Avalanche, 1_000),
+            (Chain::Avalanche, 2_000),
             (Chain::Polygon, 10_000),
             (Chain::Mantle, 5_000),
             (Chain::Sei, 100_000),
-            (Chain::Cronos, 5_000),
+            (Chain::Cronos, 100_000),
             (Chain::Berachain, 5_000),
             (Chain::Monad, 5_000),
             (Chain::Kaia, 5_000),
@@ -675,7 +691,7 @@ fn per_network_evm_transaction_rules() {
             (Chain::KavaEvm, 5_000),
             (Chain::Chiliz, 50_000),
             (Chain::Arc, 2_000),
-            (Chain::Flare, 20_000),
+            (Chain::Flare, 50_000),
             (Chain::Peaq, 100_000),
             (Chain::ZeroG, 2_000),
             (Chain::PolygonAmoy, 5_000),

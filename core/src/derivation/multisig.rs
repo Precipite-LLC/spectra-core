@@ -192,6 +192,13 @@ impl MultisigPolicy {
             .into_script())
     }
 
+    /// The length of [`Self::witness_script`], the same at every place. A
+    /// count above 16 has no opcode of its own and takes two bytes.
+    pub(crate) fn witness_script_len(&self) -> usize {
+        let count = |n: usize| if n > 16 { 2 } else { 1 };
+        count(self.threshold) + 34 * self.cosigners.len() + count(self.cosigners.len()) + 1
+    }
+
     /// The output script the account's address at `place` pays.
     pub(crate) fn script_pubkey(&self, place: Place) -> Result<ScriptBuf, DerivationError> {
         let script = self.witness_script(place)?;

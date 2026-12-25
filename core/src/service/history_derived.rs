@@ -35,7 +35,9 @@ impl WalletService {
 /// send and a child on Bitcoin, and a send on another network of its family,
 /// are only cancelled, at a fee core prices (`build_send_cancel`); where
 /// nodes keep the first transaction they saw, that is refused while one
-/// lists the send.
+/// lists the send. Whatever Spectra signed on Sui is only cancelled too, and
+/// a cancel there is not cancelled again. So is whatever it signed on Monero,
+/// which is refused while a daemon holds the send.
 #[derive(Debug, Clone, PartialEq, serde::Serialize, uniffi::Record)]
 pub struct ReplaceableSend {
     pub transaction_id: String,
@@ -67,8 +69,10 @@ pub struct ReplaceableSend {
 /// The rule: a send still pending, with a hash, belonging to a wallet; on
 /// an EVM chain, any transaction the wallet submitted, whose nonce the hash
 /// finds; on Filecoin and Starknet, a payment Spectra signed, or the cancel
-/// or speed-up of one; on Bitcoin's family, every one Spectra signed that a
-/// cancel is built of. `stored` is the stored send of the same id: `None` for one signed
+/// or speed-up of one; on Sui, any transaction Spectra signed but a cancel;
+/// on Monero, every one Spectra signed; on Bitcoin's family, every one
+/// Spectra signed that a cancel is built of.
+/// `stored` is the stored send of the same id: `None` for one signed
 /// elsewhere, an error for one this build cannot read.
 pub(crate) fn replaceable_send(
     record: &crate::store::persistence_models::TransactionRecord,
@@ -77,12 +81,14 @@ pub(crate) fn replaceable_send(
     let chain = record.chain_id;
     let by_coins = chain.utxo_replacement().is_some();
     let at_nonce = chain.replaces_at_nonce();
+    let by_gas_coins = chain.cancels_with_gas_coins();
+    let by_key_images = chain.cancels_by_key_images();
     let kind_replaces = match record.kind {
         TransactionKind::Send => true,
-        TransactionKind::CancelSend => by_coins || at_nonce,
+        TransactionKind::CancelSend => by_coins || at_nonce || by_key_images,
         // A child: a Bitcoin send that lifts its parent.
         TransactionKind::SpeedUp if by_coins => true,
-        kind => chain.is_evm() && kind.is_submitted(),
+        kind => (chain.is_evm() || by_gas_coins) && kind.is_submitted(),
     };
     if !kind_replaces || record.status != TransactionStatus::Pending {
         return None;
@@ -97,6 +103,26 @@ pub(crate) fn replaceable_send(
         .as_deref()
         .map(str::trim)
         .filter(|hash| !hash.is_empty())?;
+    if by_gas_coins || by_key_images {
+        stored?.as_ref().ok().filter(|artifact| {
+            artifact.view.id == record.id
+                && artifact.view.transaction_hash.as_deref() == Some(transaction_hash)
+                && super::send_stage::fee_bump::cancellable(artifact)
+        })?;
+        return Some(ReplaceableSend {
+            transaction_id: record.id.clone(),
+            wallet_id: wallet_id.to_owned(),
+            chain_id: chain,
+            symbol: record.symbol.clone(),
+            to_address: record.address.clone(),
+            amount: record.amount.clone(),
+            transaction_hash: transaction_hash.to_owned(),
+            recorded_nonce: None,
+            can_speed_up: false,
+            fee_rate: None,
+            core_priced: true,
+        });
+    }
     if by_coins {
         let artifact = stored?.as_ref().ok().filter(|artifact| {
             artifact.view.id == record.id

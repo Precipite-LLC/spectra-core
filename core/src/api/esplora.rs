@@ -193,6 +193,49 @@ impl EsploraClient {
         .await
     }
 
+    /// The id of transaction `index` of the block at `height`, both as one
+    /// server names them: `GET /block/{hash}/txid/{index}`, the id as text.
+    /// A mempool.space backend without that route (Fractal Bitcoin's) lists
+    /// the block's instead, `GET /block/{hash}/txids`.
+    pub(crate) async fn fetch_txid_at(&self, height: u64, index: u32) -> Result<Txid, ApiError> {
+        let http = self.http.clone();
+        race(&self.endpoints, |base| {
+            let server = Self::new(http.clone(), Arc::new(vec![base.clone()]));
+            async move {
+                let block: bitcoin::BlockHash = server
+                    .fetch_block_hash(height)
+                    .await?
+                    .trim()
+                    .parse()
+                    .map_err(|_| ApiError::decode("block hash"))?;
+                let named = server
+                    .http
+                    .get_bytes(&format!("{base}/block/{block}/txid/{index}"), 128)
+                    .await;
+                let txid: Option<Txid> = match named {
+                    Ok(txid) => String::from_utf8(txid)
+                        .ok()
+                        .and_then(|txid| txid.trim().parse().ok()),
+                    Err(error) => {
+                        let txids: Vec<Txid> = server
+                            .http
+                            .get_json(
+                                &format!("{base}/block/{block}/txids"),
+                                RetryProfile::ChainRead,
+                            )
+                            .await
+                            .map_err(|_| error)?;
+                        usize::try_from(index)
+                            .ok()
+                            .and_then(|index| txids.get(index).copied())
+                    }
+                };
+                txid.ok_or_else(|| ApiError::decode("no transaction at its place in the block"))
+            }
+        })
+        .await
+    }
+
     pub async fn fetch_utxos(&self, address: &str) -> Result<Vec<Utxo>, ApiError> {
         let addr = address.to_string();
         let http = self.http.clone();
@@ -263,9 +306,9 @@ impl EsploraClient {
         .await
     }
 
-    /// Returns the fee rate for `confirmation_target` blocks (typically
-    /// 1, 6, or 144). Falls back to a conservative 10 sat/vB if the
-    /// estimate is unavailable.
+    /// The fee rate for `confirmation_target` blocks (typically 1, 6, or
+    /// 144): the server's own target, or the next longer one it lists, and
+    /// 10 sat/vB where it lists neither. An error where no server answers.
     pub async fn fetch_fee_rate(&self, confirmation_target: u32) -> Result<FeeRate, ApiError> {
         let http = self.http.clone();
         let endpoints = self.endpoints.clone();
@@ -292,7 +335,7 @@ impl EsploraClient {
         let sats_per_vbyte = estimates
             .targets
             .get(&key)
-            // Fallback: take the next available target above.
+            // The next longer target it lists.
             .or_else(|| {
                 estimates
                     .targets

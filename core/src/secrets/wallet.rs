@@ -429,6 +429,10 @@ fn is_stored(
 /// Answered off the **salt**, not the seed blob: both states store a seed
 /// blob, and only a sealed wallet has a salt beside it. Reading the seed value
 /// to decide would mean identifying key material by its shape.
+///
+/// This is what opening the material goes by. The wallet's row says the same
+/// of it ([`WalletSigning::requires_password`]), from the import that wrote
+/// both, so that a front end knows to ask for the password.
 pub fn is_sealed(store: &dyn SecretStore, wallet_id: &str) -> Result<bool, WalletSecretError> {
     is_stored(store, wallet_id, Blob::Salt)
 }
@@ -472,6 +476,10 @@ fn supplied_password(password: Option<&str>) -> Result<Option<&str>, WalletSecre
 /// password shorter than the minimum, blank included, is refused rather than
 /// read as `None`: that reading would store a wallet in the clear for a
 /// caller that asked for it to be sealed. Empty overrides store nothing.
+///
+/// A wallet holds one secret, so a private key stored for it goes: an import
+/// cut off after its secret was written, and run again with the other kind,
+/// would otherwise leave both.
 pub fn store_seed_phrase(
     store: &dyn SecretStore,
     wallet_id: &str,
@@ -490,6 +498,7 @@ pub fn store_seed_phrase(
         store,
         wallet_id,
         &[
+            (Blob::PrivateKey, None),
             (Blob::Overrides, overrides.as_deref().map(String::as_str)),
             (Blob::Seed, Some(seed_phrase)),
         ],
@@ -497,8 +506,9 @@ pub fn store_seed_phrase(
     )
 }
 
-/// Store a raw private key. Same password rule as [`store_seed_phrase`]; a
-/// key derives with no overrides.
+/// Store a raw private key, in place of any phrase stored for the wallet.
+/// Same password rule as [`store_seed_phrase`]; a key derives with no
+/// overrides.
 pub fn store_private_key(
     store: &dyn SecretStore,
     wallet_id: &str,
@@ -509,6 +519,7 @@ pub fn store_private_key(
         store,
         wallet_id,
         &[
+            (Blob::Seed, None),
             (Blob::Overrides, None),
             (Blob::PrivateKey, Some(private_key)),
         ],
@@ -892,6 +903,32 @@ mod tests {
             load_seed_phrase(&store, "W1", Some("the first")).unwrap_err(),
             WalletSecretError::IncorrectPassword
         );
+    }
+
+    /// An import cut off between the secret and the wallet's row leaves a
+    /// secret the row does not name, and the next may bring the other kind.
+    /// What is stored is the last one's alone, so it opens and signs.
+    #[test]
+    fn a_wallet_holds_only_the_secret_stored_last() {
+        let store = InMemorySecretStore::new();
+        seal(&store, "w", PHRASE, "hunter22").unwrap();
+        store_private_key(&store, "w", "0xabc", None).unwrap();
+        assert_eq!(
+            stored_signing(&store, "w").unwrap(),
+            WalletSigning::PrivateKey {
+                password_protected: false
+            }
+        );
+        assert!(matches!(
+            load_signing_material(&store, "w", None).unwrap(),
+            SigningMaterial::PrivateKey(key) if *key == "0xabc"
+        ));
+
+        seal(&store, "w", PHRASE, "hunter22").unwrap();
+        assert!(matches!(
+            load_signing_material(&store, "w", Some("hunter22")).unwrap(),
+            SigningMaterial::Mnemonic(mnemonic) if *mnemonic.phrase == PHRASE
+        ));
     }
 
     #[test]

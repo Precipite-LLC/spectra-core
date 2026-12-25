@@ -218,7 +218,7 @@ impl PreparedXrpTrustSet {
             return Err(refused("A trust line is to another account"));
         }
         let state = client.fetch_issue_state(holder, &issue, None).await?;
-        let (xrp_drops, owner_count) = state
+        let (xrp_drops, count) = state
             .holder
             .ok_or_else(|| refused("This wallet's account does not exist on the network yet"))?;
         let issuer = state
@@ -248,13 +248,15 @@ impl PreparedXrpTrustSet {
             if issuer.flags & XrplIssuer::DISALLOW_INCOMING_TRUSTLINE != 0 {
                 return Err(refused("The token's issuer accepts no new trust lines"));
             }
-            // rippled waives the reserve for an account's first two objects.
-            let reserve = if owner_count < 2 {
+            // rippled waives the reserve for an account that keeps fewer than
+            // two owner reserves.
+            let reserve = if count.objects < 2 {
                 0
             } else {
-                state.reserve_base + (owner_count + 1) * state.reserve_increment
+                count.drops(state.reserve_base, state.reserve_increment)
+                    + u128::from(state.reserve_increment)
             };
-            if xrp_drops < reserve.max(fee_drops) {
+            if u128::from(xrp_drops) < reserve.max(u128::from(fee_drops)) {
                 return Err(SendError::InsufficientFunds(
                     "Insufficient XRP for the trust line's reserve".into(),
                 ));

@@ -247,22 +247,46 @@ pub(crate) enum TokenCall {
     Fails,
 }
 
-/// A `triggerconstantcontract` answer about a token transfer. A failed call
-/// is java-tron's `FAILED` result, with the VM's reason as its message; an
-/// answer that is not a completed call, or names no energy, is refused.
-fn token_call(answer: &Value) -> Result<TokenCall, ApiError> {
+/// Whether the call a `triggerconstantcontract` answer is about failed: it is
+/// java-tron's `FAILED` result, with the VM's reason as its message
+/// (`Wallet.callConstantContract`). An answer to a call the node did not run
+/// is refused.
+fn call_failed(answer: &Value) -> Result<bool, ApiError> {
     if answer.pointer("/result/result").and_then(Value::as_bool) != Some(true) {
         return Err(ApiError::rejected(format!(
             "Tron constant call: {}",
             answer.get("result").unwrap_or(&Value::Null)
         )));
     }
-    if answer
+    Ok(answer
         .pointer("/transaction/ret/0/ret")
         .and_then(Value::as_str)
         == Some("FAILED")
-        || answer.pointer("/result/message").is_some()
-    {
+        || answer.pointer("/result/message").is_some())
+}
+
+/// What a contract's `function` returned, in hex, from the node's answer to a
+/// constant call of it. A call that failed returned nothing: what stands in
+/// its place is the data it reverted with, which can be a word too.
+fn constant_result<'a>(answer: &'a Value, function: &str) -> Result<&'a str, ApiError> {
+    if call_failed(answer)? {
+        return Err(ApiError::rejected(format!(
+            "Tron constant call of {function} failed: {}",
+            answer["result"]
+        )));
+    }
+    answer
+        .pointer("/constant_result/0")
+        .and_then(Value::as_str)
+        .or_decode(&format!(
+            "triggerconstantcontract {function}: missing result"
+        ))
+}
+
+/// A `triggerconstantcontract` answer about a token transfer. One that names
+/// no energy is refused.
+fn token_call(answer: &Value) -> Result<TokenCall, ApiError> {
+    if call_failed(answer)? {
         return Ok(TokenCall::Fails);
     }
     // Protobuf omits a zero, and no contract call uses none.
@@ -1176,15 +1200,8 @@ impl TronHttpClient {
             )
             .await?;
 
-        let hex_str = resp
-            .get("constant_result")
-            .and_then(|v| v.as_array())
-            .and_then(|arr| arr.first())
-            .and_then(|v| v.as_str())
-            .or_decode("triggerconstantcontract balanceOf: missing result")?;
-
         // The result is a 32-byte big-endian integer hex string.
-        crate::api::evm_json_rpc::abi_u128(hex_str)
+        crate::api::evm_json_rpc::abi_u128(constant_result(&resp, "balanceOf")?)
     }
 
     /// Fetch token symbol + decimals.
@@ -1205,14 +1222,9 @@ impl TronHttpClient {
                 }),
             )
             .await?;
-        let decimals_hex = resp
-            .get("constant_result")
-            .and_then(|v| v.as_array())
-            .and_then(|arr| arr.first())
-            .and_then(|v| v.as_str())
-            .or_decode("triggerconstantcontract decimals: missing result")?;
-        let decimals =
-            crate::api::checked_token_decimals(crate::api::evm_json_rpc::abi_u128(decimals_hex)?)?;
+        let decimals = crate::api::checked_token_decimals(crate::api::evm_json_rpc::abi_u128(
+            constant_result(&resp, "decimals")?,
+        )?)?;
 
         // symbol()
         let resp = self
@@ -1227,14 +1239,10 @@ impl TronHttpClient {
                 }),
             )
             .await?;
-        let symbol_hex = resp
-            .get("constant_result")
-            .and_then(|v| v.as_array())
-            .and_then(|arr| arr.first())
-            .and_then(|v| v.as_str())
-            .or_decode("triggerconstantcontract symbol: missing result")?;
-        let symbol = crate::api::evm_json_rpc::decode_abi_string_or_bytes32(symbol_hex)
-            .or_decode("TRC20 symbol: malformed ABI string")?;
+        let symbol = crate::api::evm_json_rpc::decode_abi_string_or_bytes32(constant_result(
+            &resp, "symbol",
+        )?)
+        .or_decode("TRC20 symbol: malformed ABI string")?;
 
         Ok(Trc20Metadata { symbol, decimals })
     }
@@ -1786,6 +1794,40 @@ mod transfer_cost_tests {
 #[cfg(test)]
 mod integer_tests {
     use super::*;
+
+    /// A balance is read only from a call that completed. Where the node did
+    /// not run it, or the contract reverted, the word beside is no balance.
+    #[tokio::test]
+    async fn a_constant_call_that_failed_states_no_balance() {
+        use wiremock::{Mock, MockServer, ResponseTemplate, matchers::any};
+        const HOLDER: &str = "TLa2f6VPqDgRE67v1736s7bJ8Ray5wYjU7";
+        for (result, ret, held) in [
+            (json!({"result": true}), json!({}), Some(7)),
+            (
+                json!({"result": true, "message": "REVERT opcode executed"}),
+                json!({"ret": "FAILED"}),
+                None,
+            ),
+            (
+                json!({"code": "OTHER_ERROR", "message": "timeout"}),
+                json!({}),
+                None,
+            ),
+        ] {
+            let server = MockServer::start().await;
+            let answer = json!({"constant_result": [format!("{:064x}", 7)], "result": result,
+                "transaction": {"ret": [ret]}});
+            Mock::given(any())
+                .respond_with(ResponseTemplate::new(200).set_body_json(&answer))
+                .mount(&server)
+                .await;
+            let balance = TronHttpClient::new(std::sync::Arc::new(vec![server.uri()]))
+                .fetch_trc20_balance_of("contract", HOLDER)
+                .await;
+            assert_eq!(balance.ok(), held, "{answer}");
+        }
+    }
+
     #[tokio::test]
     async fn invalid_decimals_are_refused_before_reading_the_symbol() {
         use wiremock::{Mock, MockServer, ResponseTemplate, matchers::body_partial_json};
@@ -1798,7 +1840,9 @@ mod integer_tests {
             let server = MockServer::start().await;
             Mock::given(body_partial_json(json!({"function_selector":"decimals()"})))
                 .respond_with(
-                    ResponseTemplate::new(200).set_body_json(json!({"constant_result":[result]})),
+                    ResponseTemplate::new(200).set_body_json(
+                        json!({"result":{"result":true},"constant_result":[result]}),
+                    ),
                 )
                 .expect(1)
                 .mount(&server)
@@ -1956,7 +2000,7 @@ mod metadata_cache_rpc_tests {
             Mock::given(body_partial_json(json!({"function_selector":selector})))
                 .respond_with(
                     ResponseTemplate::new(200)
-                        .set_body_json(json!({"constant_result":[result]}))
+                        .set_body_json(json!({"result":{"result":true},"constant_result":[result]}))
                         .set_delay(Duration::from_millis(20)),
                 )
                 .expect(expected)

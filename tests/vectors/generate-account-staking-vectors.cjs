@@ -49,7 +49,7 @@ async function main() {
   }
   const sui = Ed25519Keypair.fromSecretKey(seed), object = (id,version) => ({objectId:address(id),version:String(version),digest:'11111111111111111111111111111111'});
   for (const name of ['stake','withdraw']) {
-    const tx = new Transaction(); tx.setSender(sui.toSuiAddress()); tx.setGasPrice(1000); tx.setGasBudget(10000000); tx.setGasPayment([object('33',7)]);
+    const tx = new Transaction(); tx.setSender(sui.toSuiAddress()); tx.setGasPrice(1000); tx.setGasBudget(10000000); tx.setGasPayment([object('33',7)]); tx.setExpiration({Epoch:11});
     const system = tx.sharedObjectRef({objectId:'0x5',initialSharedVersion:'1',mutable:true});
     if (name === 'stake') {
       const [coin] = tx.splitCoins(tx.gas,[tx.pure.u64(amount)]);

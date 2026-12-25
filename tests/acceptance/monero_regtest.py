@@ -24,6 +24,11 @@ wallet checks, and each the official wallet makes Spectra checks: payment
 proofs (`OutProof` from the payer, `InProof` from a recipient), the spend
 proof of the payer's send, and reserve proofs of all it holds and of one
 account's amount.
+
+Last, the daemon answers that it took a send and holds nothing of it. The
+wallet cancels it: the cancel spends the same output back to the wallet, the
+daemon takes it, and then refuses the send as a double spend. The send is
+failed once the cancel is ten blocks deep, and not before.
 """
 import argparse
 import contextlib
@@ -328,12 +333,57 @@ def most_in_one(wallet, daemon, endpoint, address):
           f'({paid * 100 // spendable}% of its balance), and the daemon accepts that send')
 
 
+def withheld_then_cancelled(wallet, state, daemon, endpoint, address, receiver):
+    """A send the daemon says it took and holds nothing of is cancelled, and
+    fails once its cancel is ten blocks deep."""
+    rpc(daemon, 'generateblocks', {'wallet_address': address, 'amount_of_blocks': 11})
+    before = wallet.run('send', 'sync-monero', 'LocalXmr')['sync']['unlocked_piconeros']
+    state['withhold'] = True
+    sent = wallet.sign_and_broadcast(build_owned(wallet, 'LocalXmr', '--to', receiver, '--amount', '0.002'), endpoint)
+    state['withhold'] = False
+    withheld = state['submissions'][-1]
+    for _ in range(5):
+        built = json.loads(wallet.process('send', 'cancel', sent['id']).stdout)
+        if 'artifact' in built:
+            break
+        assert 'decoy selection round limit' in built['error'], built
+    cancel = built['artifact']
+    assert cancel['recipient'] == address and cancel['operation']['replaced'] == sent['transaction_hash'], cancel
+    assert {'kind': 'cancelled_may_land', 'blocks': 10} in cancel['review']['warnings'], cancel
+    # The same payment made again meanwhile could be paid twice.
+    cancel = wallet.sign_and_broadcast(cancel, endpoint)
+    again = build_owned(wallet, 'LocalXmr', '--to', receiver, '--amount', '0.002')
+    wallet.fail('send', 'sign', again['id'], '--review-digest', again['review_digest'], '--endpoint', endpoint)
+    # The daemon holds the cancel now, so it refuses the send and a second
+    # cancel is refused here.
+    answer = json.load(urllib.request.urlopen(daemon + '/send_raw_transaction', withheld, timeout=30))
+    assert answer['double_spend'], answer
+    wallet.fail('send', 'cancel', sent['id'])
+
+    def statuses():
+        wallet.run('txs', 'poll', 'monero')
+        return [wallet.run('txs', 'show', send['id'])['record']['status'] for send in (sent, cancel)]
+    assert statuses() == ['pending', 'pending']
+    rpc(daemon, 'generateblocks', {'wallet_address': address, 'amount_of_blocks': 9})
+    assert statuses() == ['pending', 'confirmed']
+    rpc(daemon, 'generateblocks', {'wallet_address': address, 'amount_of_blocks': 1})
+    assert statuses() == ['failed', 'confirmed']
+    assert wallet.run('send', 'sync-monero', 'LocalXmr')['sync']['unlocked_piconeros'] > before
+    print('PASS: a send the daemon withheld is cancelled with the output it spent, fails once the cancel is '
+          'ten blocks deep, and is not paid again meanwhile')
+
+
 class Proxy(Handler):
-    """The daemon, reporting itself a mainnet node."""
+    """The daemon, reporting itself a mainnet node; while `withhold` is set,
+    one that says it takes a transaction and drops it."""
 
     def do_POST(self):
         body = self.raw_body()
-        if self.path == '/send_raw_transaction': self.state['submissions'].append(body)
+        if self.path == '/send_raw_transaction':
+            self.state['submissions'].append(body)
+            if self.state['withhold']:
+                self.reply_bytes(b'{"status": "OK", "reason": ""}', content_type='application/json')
+                return
         raw = urllib.request.urlopen(self.state['daemon'] + self.path, body, timeout=120).read()
         if self.path == '/get_info':
             info = json.loads(raw)
@@ -348,7 +398,7 @@ if __name__ == '__main__':
     parser.add_argument('--monerod', required=True, help='the official daemon, verified')
     monerod = str(pathlib.Path(parser.parse_args(ARGS).monerod).resolve())
     with scratch('monero-regtest') as directory, regtest(monerod, directory) as daemon, \
-            serve(Proxy, daemon=daemon, submissions=[]) as proxy:
+            serve(Proxy, daemon=daemon, submissions=[], withhold=False) as proxy:
         submissions, endpoint = proxy.state['submissions'], proxy.url
         spectra = Spectra(directory, SCAN, SPECTRA_SEED=MONERO_SEED, SPECTRA_PASSWORD='fixture-password')
         wallet, restore, watch = spectra / 'wallet', spectra / 'restored', spectra / 'viewonly'
@@ -475,3 +525,4 @@ if __name__ == '__main__':
 
         payer_accounts(monerod, directory, daemon, endpoint, wallet, address, subaddress[(0, 1)])
         most_in_one(wallet, daemon, endpoint, address)
+        withheld_then_cancelled(wallet, proxy.state, daemon, endpoint, address, subaddress[(0, 1)])

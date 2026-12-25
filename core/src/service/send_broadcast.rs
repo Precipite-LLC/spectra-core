@@ -34,11 +34,13 @@ impl WalletService {
         Err(last_err)
     }
 
-    /// Submit `payload` through `api` and answer the transaction id the node
-    /// accepted it under: a hash, a Solana signature, a Sui digest or a TON
+    /// Submit `payload` through `api` and answer the transaction id it was
+    /// accepted under: a hash, a Solana signature, a Sui digest or a TON
     /// message hash. A payload in another form than `api` takes is refused
-    /// before anything is sent, and a node that names no id has not shown it
-    /// accepted.
+    /// before anything is sent. Where the API answers with the id, a node that
+    /// names none has not shown it accepted; where it only accepts or
+    /// refuses, as lightwalletd, a Monero node and a Hedera node do, the id is
+    /// the payload's own.
     pub(super) async fn broadcast_at(
         &self,
         chain: Chain,
@@ -182,6 +184,11 @@ impl WalletService {
             }
             (Api::KaspaRest, Kaspa(transaction)) => {
                 KaspaClient::new(eps).broadcast(transaction).await?
+            }
+            (Api::KaspaRest, SignedPayload::KaspaReplacement(transaction)) => {
+                KaspaClient::new(eps)
+                    .broadcast_replacement(transaction)
+                    .await?
             }
             (Api::Insight, Hex(raw)) => InsightClient::new(eps).broadcast_raw_tx(raw).await?,
             (Api::CosmosRest, Base64(tx)) => {

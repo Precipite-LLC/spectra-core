@@ -5,7 +5,7 @@
 use crate::api::error::ApiError;
 use serde::{Deserialize, Serialize};
 
-use crate::api::http::{HttpClient, RetryProfile, race};
+use crate::api::http::{HttpClient, RetryProfile, race, race_agreed};
 use crate::api::utxo::{Txid, UtxoInput, VerifiedOutput};
 use crate::registry::Chain;
 
@@ -355,28 +355,45 @@ impl InsightClient {
         &self,
         txid: &str,
     ) -> Result<crate::api::utxo::UtxoTxStatus, ApiError> {
-        let txid = txid.to_string();
-        race(&self.endpoints, |base| {
-            let txid = txid.clone();
-            let client = self.client.clone();
-            async move {
-                let url = format!("{base}/tx/{txid}");
-                let tx: InsightTx = client.get_json(&url, RetryProfile::ChainRead).await?;
-                let height = if tx.blockheight > 0 {
-                    Some(tx.blockheight as u64)
-                } else {
-                    None
-                };
-                Ok(crate::api::utxo::UtxoTxStatus {
-                    txid: tx.txid,
-                    confirmed: height.is_some(),
-                    block_height: height,
-                    block_time: if tx.time > 0 { Some(tx.time) } else { None },
-                    confirmations: None,
-                })
-            }
-        })
+        race(&self.endpoints, |base| self.tx_status_at(base, txid)).await
+    }
+
+    /// [`Self::fetch_tx_status`], confirmed only once two servers say so, or
+    /// the only one there is.
+    pub(crate) async fn fetch_agreed_tx_status(
+        &self,
+        txid: &str,
+    ) -> Result<crate::api::utxo::UtxoTxStatus, ApiError> {
+        race_agreed(
+            &self.endpoints,
+            |status: &crate::api::utxo::UtxoTxStatus| status.confirmed,
+            |base| self.tx_status_at(base, txid),
+        )
         .await
+    }
+
+    /// Whether a server lists `txid`, and then whether in a block
+    /// ([`crate::api::utxo::UtxoClient::fetch_listing`]). dcrdata reads a
+    /// transaction from its node, so it lists what the mempool holds.
+    pub(crate) async fn fetch_listing(&self, txid: &str) -> Result<Option<bool>, ApiError> {
+        crate::api::utxo::listing_by(&self.endpoints, |base| self.tx_status_at(base, txid)).await
+    }
+
+    async fn tx_status_at(
+        &self,
+        base: String,
+        txid: &str,
+    ) -> Result<crate::api::utxo::UtxoTxStatus, ApiError> {
+        let url = format!("{base}/tx/{txid}");
+        let tx: InsightTx = self.client.get_json(&url, RetryProfile::ChainRead).await?;
+        let height = (tx.blockheight > 0).then_some(tx.blockheight as u64);
+        Ok(crate::api::utxo::UtxoTxStatus {
+            txid: tx.txid,
+            confirmed: height.is_some(),
+            block_height: height,
+            block_time: (tx.time > 0).then_some(tx.time),
+            confirmations: None,
+        })
     }
 
     pub async fn broadcast_raw_tx(&self, raw_tx_hex: &str) -> Result<String, ApiError> {

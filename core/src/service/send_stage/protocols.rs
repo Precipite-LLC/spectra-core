@@ -163,6 +163,10 @@ impl WalletService {
             PreparedPayload::AccountTransfer(_)
             | PreparedPayload::Litecoin(_)
             | PreparedPayload::Peercoin(_) => self.validate_replacement_state(stored).await?,
+            PreparedPayload::Monero(prepared) if stored.replaces_transaction() => {
+                self.refuse_held_monero(chain, &prepared.input_key_images)
+                    .await?
+            }
             _ => {}
         }
         Ok(())
@@ -383,8 +387,18 @@ impl WalletService {
                 ));
             }
             PreparedPayload::Monero(p) => {
+                let cancelled: &[String] = if stored.replaces_transaction() {
+                    &p.input_key_images
+                } else {
+                    &[]
+                };
                 let (raw, hash) = self
-                    .sign_monero(p, &stored.view.wallet_id, &signer.private_key_hex)
+                    .sign_monero(
+                        p,
+                        cancelled,
+                        &stored.view.wallet_id,
+                        &signer.private_key_hex,
+                    )
                     .await?;
                 (SignedPayload::Hex(raw), Some(hash))
             }
@@ -411,8 +425,8 @@ impl WalletService {
     /// Refuse a broadcast through `endpoint` unless it is one of `chain`'s
     /// broadcast endpoints and on its network. An endpoint that does not name
     /// its network ([`crate::api::network::NetworkChecks::names`]) takes a
-    /// broadcast only when it is built in: its network was checked when it
-    /// was added to the catalog.
+    /// broadcast only when it is built in, on the word of its row in the
+    /// catalog.
     pub(in crate::service) async fn validate_broadcast_endpoint(
         &self,
         chain: Chain,
@@ -492,6 +506,9 @@ impl WalletService {
             PreparedPayload::Tezos(_) => self.tezos_signature_expired(chain, stored).await?,
             PreparedPayload::Starknet(_) => self.starknet_signature_expired(chain, stored).await?,
             PreparedPayload::Hedera(_) => self.hedera_signature_expired(chain, stored).await?,
+            PreparedPayload::Sui(_) | PreparedPayload::SuiMerge(_) => {
+                self.sui_signature_expired(chain, stored).await?
+            }
             PreparedPayload::Solana(_) | PreparedPayload::SolanaAccountClosure(_) => {
                 self.solana_signature_expired(chain, stored).await?
             }
@@ -564,9 +581,12 @@ impl WalletService {
 
     /// Of the first two servers to answer `read`, the answer whose `height`
     /// is lower, for the newest block a transaction is not valid before. A
-    /// server can state one the network has not reached and date it now, but
-    /// not where another answers. One server's answer stands where no other
-    /// gives one in time.
+    /// server can state one the network has not reached and date it now, and
+    /// a transaction refused until then is paid a second time once it is
+    /// valid. One server's answer is taken only where the network has no
+    /// other, as [`crate::api::http::Answers::only`] takes one: refused
+    /// where another failed or was late, one on another network not being
+    /// there.
     pub(super) async fn lowest_of_two<T, F, Fut>(
         &self,
         chain: Chain,
@@ -582,21 +602,32 @@ impl WalletService {
             .await;
         let urls: Vec<String> = nodes.iter().map(|node| node.url.clone()).collect();
         let (nodes, read) = (&nodes, &read);
-        let mut asked = crate::api::http::answers(
+        // Each failure beside whether its server is on another network.
+        let asked = crate::api::http::answers(
             &urls,
-            crate::api::http::WEIGHED_WITHIN,
+            crate::api::http::AGREED_WITHIN,
             |given: &[T], _| given.len() > 1,
             |url| async move {
-                self.require_named(chain, nodes, &url).await?;
-                read(Arc::new(vec![url])).await
+                if let Err(error) = self.require_named(chain, nodes, &url).await {
+                    let elsewhere = matches!(error, ApiError::WrongNetwork(_));
+                    return Err((elsewhere, SpectraBridgeError::from(error)));
+                }
+                read(Arc::new(vec![url]))
+                    .await
+                    .map_err(|error| (false, error))
             },
         )
         .await;
-        asked
-            .given
+        let silent = asked.late > 0 || asked.failed.iter().any(|(elsewhere, _)| !elsewhere);
+        if asked.given.len() == 1 && silent {
+            return Err(crate::api::http::one_of_several().into());
+        }
+        let failure = asked
+            .failed
             .into_iter()
-            .min_by_key(height)
-            .ok_or_else(|| asked.failed.pop().unwrap_or(ApiError::NoEndpoint.into()))
+            .min_by_key(|(elsewhere, _)| *elsewhere)
+            .map_or_else(|| ApiError::NoEndpoint.into(), |(_, error)| error);
+        asked.given.into_iter().min_by_key(height).ok_or(failure)
     }
 
     /// Refuse the one of `nodes` at `url` where it names another network than

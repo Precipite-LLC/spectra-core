@@ -88,11 +88,112 @@ fn sendable_spl(
 /// Whether a token metadata read may reuse a recent answer.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum MetadataRead {
-    /// Asked of the chain now: a send scales its amount by the answer.
+    /// Asked of the chain now, and two servers' word: a send scales its
+    /// amount by the answer.
     Fresh,
     /// May reuse what a balance read learned in the last few minutes, where
     /// the protocol's client keeps such a cache (TRC-20).
     Shared,
+}
+
+/// The API a token's decimals are read through on `chain`, and what a server
+/// of it must serve; `None` on a network with no reader.
+fn metadata_source(chain: Chain) -> Option<(EndpointApi, &'static [EndpointCapability])> {
+    use EndpointCapability as Serves;
+    Some(match chain.mainnet_counterpart() {
+        _ if chain.carries_ordinals() => (EndpointApi::UnisatOpenApi, &[Serves::Ordinals]),
+        Chain::Ton => (
+            EndpointApi::ToncenterV3,
+            &[Serves::Verification, Serves::TokenBalance],
+        ),
+        // A mint is an account any node answers for, one that does not list
+        // an owner's token accounts too.
+        Chain::Solana => (EndpointApi::SolanaJsonRpc, &[Serves::Verification]),
+        _ => (*chain.endpoint_apis().first()?, &[Serves::TokenBalance]),
+    })
+}
+
+/// The decimals a token states of itself, read through `servers` of the API
+/// [`metadata_source`] names. A TRC-20's may come from the `shared` cache.
+async fn stated_decimals(
+    chain: Chain,
+    standard: TokenStandard,
+    contract: &str,
+    servers: Arc<Vec<String>>,
+    shared: Option<Arc<crate::api::tron_metadata_cache::MetadataCache>>,
+) -> Result<u8, ApiError> {
+    match chain.mainnet_counterpart() {
+        _ if chain.is_evm() => Ok(EvmClient::new(servers, chain.evm_chain_id()?)
+            .fetch_erc20_metadata(contract)
+            .await?
+            .decimals),
+        _ if chain.carries_ordinals() => {
+            let client = crate::api::unisat_open_api::UnisatOpenApiClient::new(servers, chain);
+            super::ordinals_tokens::stated_decimals(&client, standard, contract).await
+        }
+        Chain::Tron => {
+            let client = match shared {
+                Some(cache) => TronHttpClient::with_metadata_cache(servers, chain, cache),
+                None => TronHttpClient::new(servers),
+            };
+            Ok(if standard == TokenStandard::Trc10 {
+                client.fetch_trc10_metadata(contract).await?.decimals
+            } else {
+                client.read_metadata(contract).await?.decimals
+            })
+        }
+        Chain::Solana => Ok(SolanaClient::new(servers)
+            .fetch_transfer_mint(contract)
+            .await?
+            .decimals),
+        Chain::Near => Ok(NearClient::new(servers)
+            .fetch_ft_metadata(contract)
+            .await?
+            .decimals),
+        Chain::Cardano => {
+            let asset = crate::registry::cardano_asset::CardanoAssetId::parse(contract)?;
+            KoiosClient::new(servers)
+                .fetch_asset_decimals(std::slice::from_ref(&asset))
+                .await?
+                .get(&asset)
+                .copied()
+                .or_decode("asset decimals unavailable")
+        }
+        Chain::Sui => SuiClient::new(servers)
+            .fetch_coin_decimals(contract)
+            .await
+            .or_decode("coin decimals unavailable"),
+        Chain::Aptos => AptosClient::new(servers)
+            .fetch_token_decimals(contract)
+            .await
+            .or_decode("token decimals unavailable"),
+        Chain::Starknet => {
+            let token = crate::derivation::starknet::decode_address(chain, contract)
+                .map_err(ApiError::invalid)?;
+            crate::api::starknet_json_rpc::StarknetClient::new(servers)
+                .fetch_decimals(&token)
+                .await
+        }
+        Chain::Polkadot => {
+            let id = asset_id(contract).map_err(ApiError::invalid)?;
+            SubstrateClient::new(servers)
+                .fetch_asset_decimals(chain, id)
+                .await
+        }
+        Chain::Vechain => {
+            crate::api::thor_rest::ThorClient::new(servers)
+                .fetch_token_decimals(contract)
+                .await
+        }
+        Chain::Ton => crate::api::toncenter_v3::ToncenterV3Client::new(servers)
+            .fetch_jetton_decimals(contract)
+            .await
+            .or_decode("jetton decimals unavailable"),
+        _ => Err(ApiError::invalid(format!(
+            "{} has no token metadata reader",
+            chain.str_id()
+        ))),
+    }
 }
 
 fn validate_token_reads(
@@ -423,7 +524,8 @@ impl WalletService {
     /// A token's decimals as its contract states them: the one reader of
     /// that fact, for balances and sends alike. A protocol that fixes every
     /// token's places answers without a request; unreadable metadata is an
-    /// error, never a guess.
+    /// error, never a guess. A send takes the word of two servers, or of the
+    /// only one there is.
     pub(crate) async fn token_decimals(
         &self,
         chain: Chain,
@@ -441,118 +543,36 @@ impl WalletService {
         if let Some(places) = standard.fixed_decimals() {
             return Ok(crate::api::checked_token_decimals(u128::from(places))?);
         }
-        if chain.carries_ordinals() {
-            return self
-                .ordinals_token_decimals(chain, standard, contract)
-                .await;
-        }
-        // A send's amount is scaled by this, so no one node decides it. The
-        // catalog's figure was read from the contract, so for a token it lists
-        // one node that gives the same is enough.
-        if chain.is_evm() && matches!(read, MetadataRead::Fresh) {
-            return self
-                .agreed_evm_read(
-                    chain,
-                    crate::api::endpoint::EndpointCapability::TokenBalance,
-                    crate::catalog::tokens::listed_decimals(chain, standard, contract),
-                    |one: &u8, other| one == other,
-                    |node| async move { Ok(node.fetch_erc20_metadata(contract).await?.decimals) },
-                )
-                .await;
-        }
-        let endpoints = self
-            .endpoints_for(
-                chain,
-                &[crate::api::endpoint::EndpointCapability::TokenBalance],
-            )
-            .await?;
-        let decimals = match chain.mainnet_counterpart() {
-            _ if chain.is_evm() => {
-                EvmClient::new(endpoints, chain.evm_chain_id()?)
-                    .fetch_erc20_metadata(contract)
-                    .await?
-                    .decimals
-            }
-            Chain::Tron => {
-                let client = match read {
-                    MetadataRead::Fresh => TronHttpClient::new(endpoints),
-                    MetadataRead::Shared => TronHttpClient::with_metadata_cache(
-                        endpoints,
+        let (api, needs) = metadata_source(chain).ok_or_else(|| {
+            SpectraBridgeError::failure(format!("{} has no token metadata reader", chain.str_id()))
+        })?;
+        let decimals = match read {
+            // A send's amount is scaled by this, so no one server decides
+            // it. The catalog's figure was read from the token, so for one
+            // it lists one server that gives the same is enough.
+            MetadataRead::Fresh => {
+                let listed = crate::catalog::tokens::listed_decimals(chain, standard, contract);
+                let stated = self
+                    .agreed_read(
                         chain,
-                        self.trc20_metadata.clone(),
-                    ),
-                };
-                if standard == crate::registry::TokenStandard::Trc10 {
-                    client.fetch_trc10_metadata(contract).await?.decimals
-                } else {
-                    client.read_metadata(contract).await?.decimals
+                        api,
+                        &self.configured_api_endpoints(chain, api, needs).await,
+                        listed,
+                        |one: &u8, other| one == other,
+                        |server| stated_decimals(chain, standard, contract, server, None),
+                    )
+                    .await?;
+                // A rune's are also in the transaction that etched it.
+                if standard == TokenStandard::Rune && listed != Some(stated) {
+                    self.check_etched_divisibility(chain, contract, stated)
+                        .await?;
                 }
+                stated
             }
-            Chain::Solana => {
-                SolanaClient::new(endpoints)
-                    .fetch_transfer_mint(contract)
-                    .await?
-                    .decimals
-            }
-            Chain::Near => {
-                NearClient::new(endpoints)
-                    .fetch_ft_metadata(contract)
-                    .await?
-                    .decimals
-            }
-            Chain::Cardano => {
-                let asset = crate::registry::cardano_asset::CardanoAssetId::parse(contract)?;
-                KoiosClient::new(endpoints)
-                    .fetch_asset_decimals(std::slice::from_ref(&asset))
-                    .await?
-                    .get(&asset)
-                    .copied()
-                    .or_decode("asset decimals unavailable")?
-            }
-            Chain::Sui => SuiClient::new(endpoints)
-                .fetch_coin_decimals(contract)
-                .await
-                .or_decode("coin decimals unavailable")?,
-            Chain::Aptos => AptosClient::new(endpoints)
-                .fetch_token_decimals(contract)
-                .await
-                .or_decode("token decimals unavailable")?,
-            Chain::Starknet => {
-                crate::api::starknet_json_rpc::StarknetClient::new(endpoints)
-                    .fetch_decimals(&crate::derivation::starknet::decode_address(
-                        chain, contract,
-                    )?)
-                    .await?
-            }
-            Chain::Polkadot => {
-                SubstrateClient::new(endpoints)
-                    .fetch_asset_decimals(chain, asset_id(contract)?)
-                    .await?
-            }
-            Chain::Vechain => {
-                crate::api::thor_rest::ThorClient::new(endpoints)
-                    .fetch_token_decimals(contract)
-                    .await?
-            }
-            Chain::Ton => crate::api::toncenter_v3::ToncenterV3Client::new(Arc::new(
-                self.api_endpoints(
-                    chain,
-                    EndpointApi::ToncenterV3,
-                    &[
-                        crate::api::endpoint::EndpointCapability::Verification,
-                        crate::api::endpoint::EndpointCapability::TokenBalance,
-                    ],
-                )
-                .await?,
-            ))
-            .fetch_jetton_decimals(contract)
-            .await
-            .or_decode("jetton decimals unavailable")?,
-            _ => {
-                return Err(SpectraBridgeError::failure(format!(
-                    "{} has no token metadata reader",
-                    chain.str_id()
-                )));
+            MetadataRead::Shared => {
+                let servers = Arc::new(self.api_endpoints(chain, api, needs).await?);
+                let shared = Some(self.trc20_metadata.clone());
+                stated_decimals(chain, standard, contract, servers, shared).await?
             }
         };
         Ok(crate::api::checked_token_decimals(u128::from(decimals))?)

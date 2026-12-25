@@ -171,6 +171,7 @@ async fn a_merge_budgets_its_dry_run_cost_with_a_fifth_to_spare() {
         );
         let prepared = service.prepared_json(&built).await;
         assert_eq!(prepared["SuiMerge"]["transaction"]["gas_budget"], 3_600_000);
+        assert_eq!(prepared["SuiMerge"]["transaction"]["last_epoch"], 11);
     }
 }
 

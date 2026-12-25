@@ -4,7 +4,7 @@
 use crate::api::error::{ApiError, OrDecode};
 use serde::{Deserialize, Serialize};
 
-use crate::api::http::{HttpClient, RetryProfile, race};
+use crate::api::http::{HttpClient, RetryProfile, race, race_agreed};
 use crate::registry::Chain;
 
 #[derive(Debug, Deserialize)]
@@ -157,7 +157,7 @@ impl KaspaTransaction {
                 "sigOpCount": input.sig_op_count,
             })).collect::<Vec<_>>(),
             "outputs": self.outputs.iter().map(|output| serde_json::json!({
-                "value": output.amount.to_string(),
+                "amount": output.amount.to_string(),
                 "scriptPublicKey": {
                     "version": output.script_version,
                     "scriptPublicKey": hex::encode(&output.script_public_key),
@@ -356,24 +356,45 @@ impl KaspaClient {
         &self,
         txid: &str,
     ) -> Result<crate::api::utxo::UtxoTxStatus, ApiError> {
-        let txid = txid.to_string();
-        race(&self.endpoints, |base| {
-            let txid = txid.clone();
-            let client = self.client.clone();
-            async move {
-                let url = format!("{base}/transactions/{txid}");
-                let tx: ApiTxEntry = client.get_json(&url, RetryProfile::ChainRead).await?;
-                let confirmed = tx.accepting_block_blue_score.is_some();
-                Ok(crate::api::utxo::UtxoTxStatus {
-                    txid: tx.transaction_id,
-                    confirmed,
-                    block_height: tx.accepting_block_blue_score,
-                    block_time: (tx.block_time > 0).then_some(tx.block_time / 1000),
-                    confirmations: None,
-                })
-            }
-        })
+        race(&self.endpoints, |base| self.tx_status_at(base, txid)).await
+    }
+
+    /// [`Self::fetch_tx_status`], confirmed only once two servers say so, or
+    /// the only one there is.
+    pub(crate) async fn fetch_agreed_tx_status(
+        &self,
+        txid: &str,
+    ) -> Result<crate::api::utxo::UtxoTxStatus, ApiError> {
+        race_agreed(
+            &self.endpoints,
+            |status: &crate::api::utxo::UtxoTxStatus| status.confirmed,
+            |base| self.tx_status_at(base, txid),
+        )
         .await
+    }
+
+    /// Whether a server lists `txid`, and then whether it is accepted
+    /// ([`crate::api::utxo::UtxoClient::fetch_listing`]). kaspa-rest lists
+    /// the transactions of blocks alone, never the mempool's: one it does
+    /// not list may still wait in a node's.
+    pub(crate) async fn fetch_listing(&self, txid: &str) -> Result<Option<bool>, ApiError> {
+        crate::api::utxo::listing_by(&self.endpoints, |base| self.tx_status_at(base, txid)).await
+    }
+
+    async fn tx_status_at(
+        &self,
+        base: String,
+        txid: &str,
+    ) -> Result<crate::api::utxo::UtxoTxStatus, ApiError> {
+        let url = format!("{base}/transactions/{txid}");
+        let tx: ApiTxEntry = self.client.get_json(&url, RetryProfile::ChainRead).await?;
+        Ok(crate::api::utxo::UtxoTxStatus {
+            txid: tx.transaction_id,
+            confirmed: tx.accepting_block_blue_score.is_some(),
+            block_height: tx.accepting_block_blue_score,
+            block_time: (tx.block_time > 0).then_some(tx.block_time / 1000),
+            confirmations: None,
+        })
     }
 
     /// Submit a signed transaction to `/transactions`; returns its id.
@@ -382,25 +403,61 @@ impl KaspaClient {
         transaction: &KaspaTransaction,
     ) -> Result<String, ApiError> {
         let body = transaction.request_body();
-        race(&self.endpoints, |base| {
-            let client = self.client.clone();
-            let body = body.clone();
-            let url = format!("{}/transactions", base.trim_end_matches('/'));
-            async move {
-                let resp: ApiBroadcastResponse = client
-                    .post_json(&url, &body, RetryProfile::ChainWrite)
-                    .await?;
-                if let Some(err) = resp.error {
-                    return Err(ApiError::Rejected(format!(
-                        "kaspa broadcast rejected: {err}"
-                    )));
+        race(&self.endpoints, |base| self.submit(base, PLAIN, &body)).await
+    }
+
+    /// Submit a signed transaction in the place of one that spends its
+    /// coins; returns its id. A node takes it so (`replaceByFee`, rusty-kaspa's
+    /// `RbfPolicy::Mandatory`) only while its mempool holds the other, and
+    /// refuses it plainly submitted then; one that holds no other answers
+    /// that it found none, and is sent it as any transaction.
+    pub(crate) async fn broadcast_replacement(
+        &self,
+        transaction: &KaspaTransaction,
+    ) -> Result<String, ApiError> {
+        let body = transaction.request_body();
+        let body = &body;
+        race(&self.endpoints, |base| async move {
+            match self.submit(base.clone(), AS_REPLACEMENT, body).await {
+                Err(ApiError::Status { body: reason, .. })
+                    if reason.contains(NOTHING_TO_REPLACE) =>
+                {
+                    self.submit(base, PLAIN, body).await
                 }
-                Ok(resp.transaction_id.to_ascii_lowercase())
+                submitted => submitted,
             }
         })
         .await
     }
+
+    async fn submit(
+        &self,
+        base: String,
+        path: &str,
+        body: &serde_json::Value,
+    ) -> Result<String, ApiError> {
+        let url = format!("{}{path}", base.trim_end_matches('/'));
+        let resp: ApiBroadcastResponse = self
+            .client
+            .post_json(&url, body, RetryProfile::ChainWrite)
+            .await?;
+        if let Some(err) = resp.error {
+            return Err(ApiError::Rejected(format!(
+                "kaspa broadcast rejected: {err}"
+            )));
+        }
+        Ok(resp.transaction_id.to_ascii_lowercase())
+    }
 }
+
+/// Where kaspa-rest takes a transaction, and where one that replaces another.
+const PLAIN: &str = "/transactions";
+const AS_REPLACEMENT: &str = "/transactions?replaceByFee=true";
+
+/// How rusty-kaspa says that its mempool holds nothing a replacement would
+/// replace (`RuleError::RejectRbfNoDoubleSpend`), which kaspa-rest passes on
+/// as the `error` of an HTTP 400.
+const NOTHING_TO_REPLACE: &str = "found no double spending transaction";
 
 #[cfg(test)]
 mod history_tests {
@@ -453,5 +510,62 @@ mod history_tests {
             .await;
         let client = KaspaClient::new(std::sync::Arc::new(vec![server.uri()]));
         assert!(client.fetch_history_page("kaspa:me", None).await.is_err());
+    }
+}
+
+#[cfg(test)]
+mod submission_tests {
+    use super::*;
+    use wiremock::matchers::{method, path, query_param, query_param_is_missing};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    /// kaspa-rest reads an output's value as `amount` (`SubmitTxOutput`). A
+    /// replacement goes out as one, and as any transaction only where the
+    /// node says it holds nothing to replace: any other refusal stands.
+    #[tokio::test]
+    async fn a_replacement_is_submitted_as_one() {
+        let transaction = KaspaTransaction {
+            version: 0,
+            inputs: Vec::new(),
+            outputs: vec![KaspaTransactionOutput {
+                amount: 7,
+                script_version: 0,
+                script_public_key: vec![0x20; 34],
+            }],
+            lock_time: 0,
+        };
+        let output = &transaction.request_body()["transaction"]["outputs"][0];
+        assert_eq!(output["amount"], "7");
+        for (refusal, taken) in [
+            (
+                "replace by fee found no double spending transaction in the mempool",
+                true,
+            ),
+            ("insufficient fee rate", false),
+        ] {
+            let server = MockServer::start().await;
+            Mock::given(method("POST"))
+                .and(path("/transactions"))
+                .and(query_param("replaceByFee", "true"))
+                .respond_with(
+                    ResponseTemplate::new(400).set_body_json(serde_json::json!({"error": refusal})),
+                )
+                .expect(1)
+                .mount(&server)
+                .await;
+            Mock::given(method("POST"))
+                .and(path("/transactions"))
+                .and(query_param_is_missing("replaceByFee"))
+                .respond_with(
+                    ResponseTemplate::new(200)
+                        .set_body_json(serde_json::json!({"transactionId": "ab"})),
+                )
+                .expect(u64::from(taken))
+                .mount(&server)
+                .await;
+            let client = KaspaClient::new(std::sync::Arc::new(vec![server.uri()]));
+            let sent = client.broadcast_replacement(&transaction).await;
+            assert_eq!(sent.is_ok(), taken, "{sent:?}");
+        }
     }
 }

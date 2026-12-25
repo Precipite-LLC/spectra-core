@@ -53,10 +53,11 @@ pub enum NetworkAccount {
     Reserve {
         exists: bool,
         balance: String,
-        /// The reserve every account holds.
+        /// The base reserve the account keeps: none where another account
+        /// sponsors it, and on XRP one more for each account it sponsors.
         base_reserve: String,
-        /// What the account's owned objects (XRP) or subentries and
-        /// sponsorships (Stellar) add.
+        /// What the account's owned objects (XRP) or subentries (Stellar)
+        /// add, with those it sponsors and without those sponsored for it.
         owned_objects: u64,
         object_reserve: String,
         /// Base plus objects: what the account must keep.
@@ -351,8 +352,9 @@ fn reserve_account(
     }
 }
 
-/// An XRP account's reserve: the base reserve and an owner reserve per
-/// object; what is above both is spendable.
+/// An XRP account's reserve: its base reserves and its owner reserves, each
+/// with those it sponsors and without those sponsored for it; what is above
+/// both is spendable.
 fn xrp_reserve_account(
     state: &crate::api::xrpl_json_rpc::XrpReserveState,
     decimals: u32,
@@ -360,8 +362,8 @@ fn xrp_reserve_account(
     reserve_account(
         state.exists,
         state.balance_drops,
-        u128::from(state.reserve_base),
-        (state.owner_count, state.reserve_increment),
+        u128::from(state.count.accounts) * u128::from(state.reserve_base),
+        (state.count.objects, state.reserve_increment),
         0,
         state.spendable(),
         decimals,

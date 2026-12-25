@@ -89,17 +89,45 @@ pub(crate) struct SignedAccountTransfer {
     pub transaction_hash: Option<String>,
 }
 
+/// The newest of the blocks coins were confirmed in; `None` where the
+/// indexer names no block of one of them.
+pub(crate) fn newest_block(heights: impl IntoIterator<Item = Option<u64>>) -> Option<u64> {
+    heights
+        .into_iter()
+        .collect::<Option<Vec<_>>>()?
+        .into_iter()
+        .max()
+}
+
+/// The networks beside `chain` a transaction paying `outputs` is valid on,
+/// where the newest coin it spends was confirmed in block `newest`: those
+/// that hold every one of its coins ([`Chain::networks_sharing`]) and take
+/// its outputs, which Bitcoin SV does of none that pays P2SH
+/// (`bad-txns-vout-p2sh`). A coin of no known block may be as old as any.
+pub(crate) fn valid_beside<'a>(
+    chain: Chain,
+    newest: Option<u64>,
+    outputs: impl IntoIterator<Item = &'a [u8]>,
+) -> Vec<Chain> {
+    let pays_p2sh = outputs
+        .into_iter()
+        .any(|script| bitcoin::Script::from_bytes(script).is_p2sh());
+    chain
+        .networks_sharing(newest.unwrap_or(0))
+        .iter()
+        .copied()
+        .filter(|network| !(pays_p2sh && *network == Chain::BitcoinSV))
+        .collect()
+}
+
 impl PreparedAccountTransfer {
-    /// The networks beside `chain` the transfer is valid on: those that hold
-    /// every coin it spends ([`Chain::networks_sharing`]). A coin the indexer
-    /// names no block of counts as `chain`'s alone.
-    pub(crate) fn valid_beside(&self, chain: Chain) -> &'static [Chain] {
-        let newest = self
-            .inputs
-            .iter()
-            .map(|input| input.height.unwrap_or(u64::MAX))
-            .max();
-        chain.networks_sharing(newest.unwrap_or(u64::MAX))
+    /// The networks beside `chain` the transfer is valid on.
+    pub(crate) fn valid_beside(&self, chain: Chain) -> Vec<Chain> {
+        valid_beside(
+            chain,
+            newest_block(self.inputs.iter().map(|input| input.height)),
+            self.outputs.iter().map(|(script, _)| script.as_slice()),
+        )
     }
 
     /// The transfer's own arithmetic: inputs on distinct outpoints, each

@@ -290,6 +290,47 @@ async fn only_a_function_call_key_the_wallet_does_not_sign_with_is_deleted() {
     assert_eq!((built.sender, built.recipient), (account.clone(), account));
 }
 
+/// What was checked at build is read again before signing: a deletion whose
+/// key has gone, has become a full-access one or calls another contract is
+/// not signed, and stays as it was built.
+#[tokio::test]
+async fn a_key_that_changed_since_the_review_is_not_deleted() {
+    let state = Arc::new(Mutex::new(NearAccount::default()));
+    let (service, _server, wallet, account) = near_wallet(&state).await;
+    let dapp = ed25519(&"33".repeat(32));
+    let hold = |permission: Option<Value>| {
+        state.lock().unwrap().keys = permission
+            .map(|permission| access_key(&dapp, permission))
+            .into_iter()
+            .chain([access_key(&ed25519(&account), json!("FullAccess"))])
+            .collect();
+    };
+    hold(Some(function_call("zapp.near", None)));
+    let built = service
+        .build_access_key_deletion(wallet, dapp.clone())
+        .await
+        .unwrap();
+    let sign = || service.sign_send(built.id.clone(), built.review_digest.clone(), None, None);
+    for (permission, words) in [
+        (None, "is not a key of this account"),
+        (
+            Some(json!("FullAccess")),
+            "full-access keys are listed only",
+        ),
+        (
+            Some(function_call("app.near", None)),
+            "The key now calls another contract",
+        ),
+    ] {
+        hold(permission);
+        let refusal = sign().await.unwrap_err().to_string();
+        assert!(refusal.contains(words), "{refusal}");
+    }
+    hold(Some(function_call("zapp.near", None)));
+    let signed = sign().await.unwrap();
+    assert_eq!(signed.stage, crate::send::stages::SendStage::Signed);
+}
+
 /// A named account holds several full-access keys; the wallet signs with
 /// the one its phrase derives, which the import recorded.
 #[tokio::test]

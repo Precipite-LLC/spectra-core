@@ -24,10 +24,11 @@ const RECIPIENT_OUTPUT: u32 = 0;
 /// The runestone's pointer: the wallet's own output, after the recipient's.
 const RETURN_OUTPUT: u32 = 1;
 
-/// A rune's send before it is signed: what it spends and pays, and the rate
-/// that priced it.
+/// A rune's send before it is signed: what it spends and pays, what the
+/// recipient's output holds, and the rate that priced it.
 struct RunePlan {
     transfer: PreparedAccountTransfer,
+    postage: u64,
     policy: FeePolicy,
 }
 
@@ -73,10 +74,11 @@ impl WalletService {
             ));
         }
         let own = crate::send::account_utxo::source_script(chain, sender)?;
-        let postage = change_dust(chain)?;
+        let own_dust = change_dust(chain, &own)?;
+        let postage = change_dust(chain, &recipient)?;
         let payments = vec![
             (recipient, postage),
-            (own.clone(), postage),
+            (own.clone(), own_dust),
             (
                 transfer_runestone(rune, amount, RECIPIENT_OUTPUT, RETURN_OUTPUT),
                 0,
@@ -84,15 +86,20 @@ impl WalletService {
         ];
         let forced = self.rune_inputs(wallet_id, chain, rune, amount).await?;
         let policy = self.account_fee_policy(chain, rate).await?;
-        let selection = select(
-            forced,
-            self.account_inputs(chain, wallet_id).await?,
-            &payments,
-            &policy,
-            &own,
-            change_dust(chain)?,
-            None,
-        )?;
+        let (mut plain, mut left_out) = self.free_and_held_inputs(chain, wallet_id).await?;
+        let selection = self
+            .select_reading_unlisted(&mut plain, &mut left_out, |coins| {
+                select(
+                    forced.clone(),
+                    coins,
+                    &payments,
+                    &policy,
+                    &own,
+                    own_dust,
+                    None,
+                )
+            })
+            .await?;
         let mut outputs = payments;
         if selection.change > 0 {
             outputs.push((own, selection.change));
@@ -107,6 +114,7 @@ impl WalletService {
         prepared.validate()?;
         Ok(RunePlan {
             transfer: prepared,
+            postage,
             policy,
         })
     }
@@ -131,7 +139,9 @@ impl WalletService {
                 "A rune is sent alone, to one recipient, from the coins that hold it",
             ));
         }
-        let RunePlan { transfer, .. } = self
+        let RunePlan {
+            transfer, postage, ..
+        } = self
             .plan_rune_transfer(
                 chain,
                 &request.wallet_id,
@@ -143,7 +153,7 @@ impl WalletService {
             )
             .await?;
         let fee = u128::from(transfer.fee);
-        require_reviewed_fee(chain, request, fee + u128::from(change_dust(chain)?))?;
+        require_reviewed_fee(chain, request, fee + u128::from(postage))?;
         request.fee_amount = Some(crate::amount::decimal::from_units(
             fee,
             u32::from(chain.native_decimals()),
@@ -170,7 +180,11 @@ impl WalletService {
         } else {
             destination
         };
-        let RunePlan { transfer, policy } = self
+        let RunePlan {
+            transfer,
+            postage,
+            policy,
+        } = self
             .plan_rune_transfer(
                 chain,
                 wallet_id,
@@ -186,7 +200,7 @@ impl WalletService {
         };
         Ok(SendPreview {
             estimated_network_fee: crate::amount::decimal::from_units(
-                u128::from(transfer.fee) + u128::from(change_dust(chain)?),
+                u128::from(transfer.fee) + u128::from(postage),
                 u32::from(chain.native_decimals()),
             ),
             fee_basis: Some(crate::error::LocalizableMessage::sentence(

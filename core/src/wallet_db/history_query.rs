@@ -220,8 +220,11 @@ pub(crate) fn history_snapshot(
             // What a replacement of it can be is read from the send Spectra
             // signed, on every network that offers one.
             let chain = record.chain_id;
-            let offered =
-                chain.utxo_replacement().is_some() || chain.is_evm() || chain.replaces_at_nonce();
+            let offered = chain.utxo_replacement().is_some()
+                || chain.is_evm()
+                || chain.replaces_at_nonce()
+                || chain.cancels_with_gas_coins()
+                || chain.cancels_by_key_images();
             let stored = if offered {
                 tx.query_row(
                     "SELECT payload FROM send_artifacts WHERE id=?1",

@@ -257,8 +257,8 @@ async fn a_vet_transfer_is_priced_in_vtho_signed_and_accepted() {
 
 /// A transfer's block reference is the best block a node states, held to the
 /// device's clock by that block's timestamp and to the ten seconds between
-/// blocks by its number, and to the lower of two servers' where two answer. At
-/// signing, a node short of it by more than a minute's blocks refuses it.
+/// blocks by its number, and to the lower of two servers'. At signing, a node
+/// short of it by more than a minute's blocks refuses it.
 #[tokio::test]
 async fn a_block_the_network_has_not_reached_does_not_date_a_transfer() {
     let ledger = Arc::new(Mutex::new(Ledger::default()));
@@ -302,6 +302,31 @@ async fn a_block_the_network_has_not_reached_does_not_date_a_transfer() {
     );
     other.lock().unwrap().best = best - 6;
     wallet.sign(&built).await.unwrap();
+}
+
+/// One server's block dates no transfer where the network's other gives none,
+/// here for having stopped; where the other is on another network, it is the
+/// only one there is.
+#[tokio::test]
+async fn one_server_dates_a_transfer_only_where_there_is_no_other() {
+    let build = |genesis: &'static str| async move {
+        let (wallet, _server) = imported(&Arc::new(Mutex::new(Ledger::default()))).await;
+        let other = Ledger {
+            genesis,
+            best_offset: -62,
+            ..Default::default()
+        };
+        let server = thor(Arc::new(Mutex::new(other))).await;
+        wallet.add_endpoint("thor-rest", &server.uri()).await;
+        wallet.build(wallet.request(RECIPIENT, "1")).await
+    };
+    let network = |chain: Chain| chain.thor_network().unwrap().genesis_id;
+    let refused = refusal(build(network(Chain::Vechain)).await);
+    assert!(
+        refused.contains("Only one of the network's servers answered"),
+        "{refused}"
+    );
+    build(network(Chain::VechainTestnet)).await.unwrap();
 }
 
 /// VTHO has 18 places, so a fee past about 18.4 of it does not fit a `u64`,
@@ -623,6 +648,59 @@ async fn a_quote_prices_vet_and_vtho_in_vtho() {
     assert!(!crate::amount::decimal::is_zero(
         &empty.estimated_network_fee
     ));
+}
+
+/// In a store moved to another device no stored send is authentic. A transfer
+/// that never landed closes there by its row all the same, as the id its
+/// record holds vouches for it, and not by a row whose last block was moved
+/// up. Neither is broadcast from there.
+#[tokio::test]
+async fn a_moved_store_closes_only_a_transfer_its_id_vouches_for() {
+    use crate::store::persistence_models::TransactionFailure;
+    use crate::store::wallet_domain::TransactionStatus as Status;
+    for altered in [true, false] {
+        let ledger = Arc::new(Mutex::new(Ledger::default()));
+        let (wallet, _server) = imported(&ledger).await;
+        let built = wallet.build(wallet.request(RECIPIENT, "1")).await.unwrap();
+        sign_and_broadcast(&wallet, &ledger, &built).await;
+        wallet.move_to_another_device();
+        // Built on block 26,498,961, for the 60 blocks after it.
+        let last = 26_498_961 + 60;
+        if altered {
+            wallet.rewrite(&built, |payload| {
+                let mut stored: StoredSend = serde_json::from_value(payload.take()).unwrap();
+                let PreparedPayload::Vechain(prepared) = &mut stored.prepared else {
+                    panic!("not a VeChainThor transfer");
+                };
+                prepared.expiration -= 1;
+                stored.view.review_digest = stored.digest().unwrap();
+                stored.validate().unwrap();
+                *payload = serde_json::to_value(&stored).unwrap();
+            });
+        }
+        {
+            let mut ledger = ledger.lock().unwrap();
+            ledger.finalized = if altered { last - 1 } else { last };
+            (ledger.has_finalized, ledger.receipt) = (true, None);
+        }
+        let service = &wallet.service;
+        service.status_trackers.write().await.clear();
+        service
+            .poll_pending_transactions(Chain::Vechain)
+            .await
+            .unwrap();
+        let record = service.transaction(built.id.clone()).await;
+        let record = record.unwrap().unwrap();
+        assert_eq!(
+            (record.status, record.failure_reason),
+            if altered {
+                (Status::Pending, None)
+            } else {
+                (Status::Failed, Some(TransactionFailure::Expired))
+            }
+        );
+        assert!(refusal(wallet.broadcast(&built).await).contains("altered"));
+    }
 }
 
 /// A transfer no status read finds closes as failed for its expiration once

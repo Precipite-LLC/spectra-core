@@ -285,7 +285,10 @@ impl WalletService {
             PreparedPayload::NearFunctionCall(prepared) => {
                 self.validate_token_storage_refund(stored, prepared).await?
             }
-            _ => {}
+            PreparedPayload::NearDeleteKey(prepared) => {
+                self.validate_access_key_deletion(stored, prepared).await?
+            }
+            _ => return Err(SpectraBridgeError::failure("Not a NEAR transaction")),
         }
         Ok(())
     }

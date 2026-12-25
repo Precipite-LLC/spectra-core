@@ -1,6 +1,6 @@
 //! A Sui multisig account watched from its policy (`sui-multisig.json`): the
-//! wallets here that hold its members' keys, and the gas a session pays with,
-//! read again before a signature and before execution.
+//! wallets here that hold its members' keys, and the gas a session pays with
+//! and its last epoch, read again before a signature and before execution.
 
 use super::*;
 use crate::api::sui_graphql::node as graphql;
@@ -27,10 +27,11 @@ fn policy() -> String {
 }
 
 /// What the loopback node holds: the version of the account's one gas coin,
-/// a transaction's effects once it executed one, and every method asked. It
-/// refuses to execute any itself.
+/// the epoch, a transaction's effects once it executed one, and every method
+/// asked. It refuses to execute any itself.
 struct Node {
     version: u64,
+    epoch: u64,
     effects: Value,
     operations: Vec<String>,
 }
@@ -38,6 +39,7 @@ struct Node {
 async fn node() -> (MockServer, Arc<Mutex<Node>>) {
     let live = Arc::new(Mutex::new(Node {
         version: 7,
+        epoch: 10,
         effects: Value::Null,
         operations: Vec::new(),
     }));
@@ -51,8 +53,9 @@ async fn node() -> (MockServer, Arc<Mutex<Node>>) {
             live.operations.push(operation.clone());
             graphql::respond(match operation.as_str() {
                 "Chain" => graphql::chain(Chain::Sui),
-                "Epoch" => graphql::epoch(10, 1000),
+                "Epoch" => graphql::epoch(live.epoch, 1000),
                 "Status" => json!({"transactionEffects": live.effects}),
+                "Between" => graphql::between(live.effects.clone(), live.epoch, 0),
                 "Execute" => return ResponseTemplate::new(400),
                 "Objects" => {
                     assert_eq!(variables["owner"], account);
@@ -169,6 +172,11 @@ async fn a_member_key_a_wallet_here_holds_is_named_by_that_wallet() {
 
 /// The session of the transaction the SDK signed.
 async fn create(service: &WalletService) -> MultisigSession {
+    create_for(service, None).await
+}
+
+/// [`create`], to gather signatures for `expires_in_secs`.
+async fn create_for(service: &WalletService, expires_in_secs: Option<u64>) -> MultisigSession {
     service
         .create_multisig(
             "vault".into(),
@@ -179,7 +187,7 @@ async fn create(service: &WalletService) -> MultisigSession {
                     .into(),
                 amount: "0.001".into(),
                 fee_rate: None,
-                expires_in_secs: None,
+                expires_in_secs,
                 memo: None,
             },
         )
@@ -259,8 +267,7 @@ async fn a_transfer_whose_gas_coin_changed_is_neither_signed_nor_executed() {
 }
 
 /// A submission is recorded before it is sent and followed by its digest,
-/// though no server answered it. Sui gives a transaction no end, so one not
-/// found stays pending.
+/// though no server answered it.
 #[tokio::test]
 async fn a_submission_nobody_answered_is_followed_by_its_digest() {
     use crate::service::multisig::record_tests::{poll, submit_unanswered};
@@ -281,4 +288,28 @@ async fn a_submission_nobody_answered_is_followed_by_its_digest() {
     let shown = service.multisig_session(session.id).await.unwrap();
     assert_eq!(shown.submitted_txid, Some(session.transaction_id));
     assert_eq!(shown.notice, None);
+}
+
+/// A session takes signatures through its last epoch and no longer, a whole
+/// day of them by default; its submission, not found once that epoch has
+/// ended, never landed.
+#[tokio::test]
+async fn a_session_ends_with_its_last_epoch() {
+    use crate::service::multisig::record_tests::{closes_as_expired, poll, submit_unanswered};
+    let (server, live) = node().await;
+    let (service, _database) = wallets(server.uri()).await;
+    let longer = create_for(&service, Some(24 * 60 * 60 + 1)).await;
+    assert_eq!(longer.expires_at_height, Some(12));
+    let created = create(&service).await;
+    assert_eq!(created.expires_at_height, Some(11));
+    live.lock().unwrap().epoch = 12;
+    let refusal = sign(&service, &created).await.unwrap_err().to_string();
+    assert!(refusal.contains("expiration has passed"), "{refusal}");
+    live.lock().unwrap().epoch = 11;
+    sign(&service, &created).await.unwrap();
+    let session = join(&service, &created).await;
+    submit_unanswered(&service, &session).await;
+    assert!(poll(&service, Chain::Sui).await.is_empty());
+    live.lock().unwrap().epoch = 12;
+    closes_as_expired(&service, &session).await;
 }

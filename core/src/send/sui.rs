@@ -5,9 +5,10 @@ use crate::api::sui_graphql::{SUI_COIN_TYPE, SuiClient};
 use crate::derivation::primitives::blake2b;
 use crate::send::error::SendError;
 use crate::send::keys::Ed25519Seed;
+use crate::send::stages::PreparedPayload;
 use base64::{Engine, engine::general_purpose::STANDARD};
 
-#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub(crate) struct GasCoin {
     pub id: [u8; 32],
     pub version: u64,
@@ -18,8 +19,13 @@ pub(crate) struct GasCoin {
 pub(crate) struct PreparedSuiTransfer {
     sender: [u8; 32],
     pub(crate) bytes: Vec<u8>,
+    /// The owned objects it uses, the coins that pay its gas first.
     pub(crate) objects: Vec<GasCoin>,
+    /// How many of `objects` pay its gas.
+    gas_coins: usize,
     pub(crate) gas_budget: u64,
+    /// The last epoch that can include it; `None` where none is the last.
+    pub(crate) last_epoch: Option<u64>,
 }
 
 pub(crate) fn prepare_transfer(
@@ -29,6 +35,7 @@ pub(crate) fn prepare_transfer(
     gas_budget: u64,
     gas_price: u64,
     coins: &[GasCoin],
+    last_epoch: Option<u64>,
 ) -> Result<PreparedSuiTransfer, SendError> {
     let sender = bcs::address(from)?;
     let to = bcs::address(to)?;
@@ -56,14 +63,19 @@ pub(crate) fn prepare_transfer(
     }
     Ok(PreparedSuiTransfer {
         sender,
-        bytes: encode_transfer(&sender, &to, amount, coins, gas_price, gas_budget),
+        bytes: encode_transfer(
+            &sender, &to, amount, coins, gas_price, gas_budget, last_epoch,
+        ),
         objects: coins.to_vec(),
+        gas_coins: coins.len(),
         gas_budget,
+        last_epoch,
     })
 }
 
 /// The `TransactionData` of a SUI transfer: `amount` split from the gas
-/// coin to `to`, gas paid with `coins` by `sender`.
+/// coin to `to`, gas paid with `coins` by `sender`, expiring after
+/// `last_epoch`.
 pub(crate) fn encode_transfer(
     sender: &[u8; 32],
     to: &[u8; 32],
@@ -71,6 +83,7 @@ pub(crate) fn encode_transfer(
     coins: &[GasCoin],
     gas_price: u64,
     gas_budget: u64,
+    last_epoch: Option<u64>,
 ) -> Vec<u8> {
     let mut bytes = vec![0, 0]; // TransactionData::V1, TransactionKind::ProgrammableTransaction
     bcs::uleb(2, &mut bytes); // inputs: Pure(amount), Pure(recipient)
@@ -91,13 +104,45 @@ pub(crate) fn encode_transfer(
     bytes.extend_from_slice(sender); // gas owner
     bytes.extend_from_slice(&gas_price.to_le_bytes());
     bytes.extend_from_slice(&gas_budget.to_le_bytes());
-    bytes.push(0); // TransactionExpiration::None
+    expiration(last_epoch, &mut bytes);
     bytes
 }
+
+/// `TransactionExpiration`, the last field of a `TransactionData`:
+/// `Epoch(last_epoch)`, which validators take while the network's epoch is at
+/// most that one (`TransactionData::validity_check`), or `None`.
+fn expiration(last_epoch: Option<u64>, bytes: &mut Vec<u8>) {
+    match last_epoch {
+        Some(epoch) => {
+            bytes.push(1);
+            bytes.extend_from_slice(&epoch.to_le_bytes());
+        }
+        None => bytes.push(0),
+    }
+}
 impl PreparedSuiTransfer {
+    /// The coins that pay its gas.
+    pub(crate) fn gas(&self) -> &[GasCoin] {
+        self.objects.get(..self.gas_coins).unwrap_or_default()
+    }
+
     pub(crate) fn transaction_digest(&self) -> String {
         let hash = blake2b::<32>(&[b"TransactionData::", &self.bytes]);
         bs58::encode(hash).into_string()
+    }
+
+    /// The same transaction, expiring after `last_epoch` instead.
+    pub(crate) fn expiring_after(mut self, last_epoch: Option<u64>) -> Self {
+        let field = |last_epoch| {
+            let mut bytes = Vec::new();
+            expiration(last_epoch, &mut bytes);
+            bytes
+        };
+        self.bytes
+            .truncate(self.bytes.len() - field(self.last_epoch).len());
+        self.bytes.extend(field(last_epoch));
+        self.last_epoch = last_epoch;
+        self
     }
 
     /// What the network charges for this transaction, in MIST, as a node
@@ -129,7 +174,8 @@ impl PreparedSuiTransfer {
     }
 }
 
-/// A transfer of `amount` of `coin_type`, or of SUI with none.
+/// A transfer of `amount` of `coin_type`, or of SUI with none, expiring after
+/// `last_epoch`.
 pub(crate) async fn prepare_any_transfer(
     client: &SuiClient,
     from: &str,
@@ -137,12 +183,14 @@ pub(crate) async fn prepare_any_transfer(
     amount: u64,
     gas_budget: u64,
     coin_type: Option<&str>,
+    last_epoch: u64,
 ) -> Result<PreparedSuiTransfer, SendError> {
     match coin_type {
         Some(coin_type) => {
-            prepare_token_transfer(client, from, to, amount, gas_budget, coin_type).await
+            prepare_token_transfer(client, from, to, amount, gas_budget, coin_type, last_epoch)
+                .await
         }
-        None => prepare_native_transfer(client, from, to, amount, gas_budget).await,
+        None => prepare_native_transfer(client, from, to, amount, gas_budget, last_epoch).await,
     }
 }
 
@@ -152,6 +200,7 @@ pub(crate) async fn prepare_native_transfer(
     to: &str,
     mist: u64,
     gas_budget: u64,
+    last_epoch: u64,
 ) -> Result<PreparedSuiTransfer, SendError> {
     bcs::address(from)?;
     bcs::address(to)?;
@@ -197,7 +246,15 @@ pub(crate) async fn prepare_native_transfer(
         }
         cursor = Some(next);
     }
-    prepare_transfer(from, to, mist, gas_budget, gas_price, &coins)
+    prepare_transfer(
+        from,
+        to,
+        mist,
+        gas_budget,
+        gas_price,
+        &coins,
+        Some(last_epoch),
+    )
 }
 
 pub(crate) async fn prepare_token_transfer(
@@ -207,11 +264,21 @@ pub(crate) async fn prepare_token_transfer(
     amount: u64,
     gas_budget: u64,
     coin_type: &str,
+    last_epoch: u64,
 ) -> Result<PreparedSuiTransfer, SendError> {
     let gas_price = client.fetch_reference_gas_price().await?;
     let gas = select_coins(client, from, "0x2::sui::SUI", gas_budget).await?;
     let tokens = select_coins(client, from, coin_type, amount).await?;
-    prepare_coin_transfer(from, to, amount, gas_budget, gas_price, &gas, &tokens)
+    prepare_coin_transfer(
+        from,
+        to,
+        amount,
+        gas_budget,
+        gas_price,
+        &gas,
+        &tokens,
+        Some(last_epoch),
+    )
 }
 
 /// The first `limit` of `owner`'s objects of `coin_type` the node lists,
@@ -310,6 +377,7 @@ pub(crate) fn prepare_coin_transfer(
     gas_price: u64,
     gas: &[GasCoin],
     tokens: &[GasCoin],
+    last_epoch: Option<u64>,
 ) -> Result<PreparedSuiTransfer, SendError> {
     let sender = bcs::address(from)?;
     let recipient = bcs::address(to)?;
@@ -375,12 +443,14 @@ pub(crate) fn prepare_coin_transfer(
     bytes.extend_from_slice(&sender);
     bytes.extend_from_slice(&gas_price.to_le_bytes());
     bytes.extend_from_slice(&gas_budget.to_le_bytes());
-    bytes.push(0);
+    expiration(last_epoch, &mut bytes);
     Ok(PreparedSuiTransfer {
         sender,
         bytes,
         objects: gas.iter().chain(tokens).cloned().collect(),
+        gas_coins: gas.len(),
         gas_budget,
+        last_epoch,
     })
 }
 
@@ -404,8 +474,10 @@ impl PreparedSuiMerge {
         gas_price: u64,
         gas: Vec<GasCoin>,
         merged: Vec<GasCoin>,
+        last_epoch: u64,
     ) -> Result<Self, SendError> {
-        let transaction = prepare_coin_merge(from, gas_budget, gas_price, &gas, &merged)?;
+        let transaction =
+            prepare_coin_merge(from, gas_budget, gas_price, &gas, &merged, Some(last_epoch))?;
         Ok(Self {
             coin_type: coin_type.into(),
             gas,
@@ -432,8 +504,21 @@ impl PreparedSuiMerge {
             self.gas_price,
             &self.gas,
             &self.merged,
+            self.transaction.last_epoch,
         )
         .is_ok_and(|rebuilt| rebuilt.bytes == self.transaction.bytes)
+    }
+}
+
+impl PreparedPayload {
+    /// The coins that pay a Sui transaction's gas, which another paid with
+    /// the same ones cannot run beside.
+    pub(crate) fn sui_gas(&self) -> Option<&[GasCoin]> {
+        match self {
+            Self::Sui(transfer) => Some(transfer.gas()),
+            Self::SuiMerge(merge) => Some(&merge.gas),
+            _ => None,
+        }
     }
 }
 
@@ -447,22 +532,23 @@ pub(crate) const MAX_TOKEN_MERGE: usize = 500;
 /// Merge a coin type's objects into one. With `merged` empty, SUI itself:
 /// gas is paid with every coin in `gas`, which Sui smashes into the first,
 /// and the transaction keeps that gas coin (`TransferObjects([GasCoin],
-/// sender)`). Otherwise `merged` are another type's objects, merged into the
-/// first (`MergeCoins`), and `gas` stays separate.
+/// sender)`): of the coins that paid a pending send's gas, one of them or
+/// more, that is the send's cancel. Otherwise `merged` are another type's
+/// objects, merged into the first (`MergeCoins`), and `gas` stays separate.
 pub(crate) fn prepare_coin_merge(
     from: &str,
     gas_budget: u64,
     gas_price: u64,
     gas: &[GasCoin],
     merged: &[GasCoin],
+    last_epoch: Option<u64>,
 ) -> Result<PreparedSuiTransfer, SendError> {
     let sender = bcs::address(from)?;
     let native = merged.is_empty();
-    let merging = if native { gas } else { merged };
     if gas_budget == 0
         || gas_price == 0
         || gas.is_empty()
-        || merging.len() < 2
+        || merged.len() == 1
         || gas.len() > MAX_SUI_MERGE
         || merged.len() > MAX_TOKEN_MERGE
     {
@@ -515,12 +601,14 @@ pub(crate) fn prepare_coin_merge(
     bytes.extend_from_slice(&sender);
     bytes.extend_from_slice(&gas_price.to_le_bytes());
     bytes.extend_from_slice(&gas_budget.to_le_bytes());
-    bytes.push(0);
+    expiration(last_epoch, &mut bytes);
     Ok(PreparedSuiTransfer {
         sender,
         bytes,
         objects: gas.iter().chain(merged).cloned().collect(),
+        gas_coins: gas.len(),
         gas_budget,
+        last_epoch,
     })
 }
 
@@ -536,6 +624,7 @@ pub(crate) async fn prepare_staking(
     amount: u64,
     staked: Option<(&str, &crate::api::sui_graphql::SuiStakedObject)>,
     gas_budget: u64,
+    last_epoch: u64,
 ) -> Result<PreparedSuiTransfer, SendError> {
     let required = amount
         .checked_add(gas_budget)
@@ -549,6 +638,7 @@ pub(crate) async fn prepare_staking(
         gas_budget,
         client.fetch_reference_gas_price().await?,
         &gas,
+        Some(last_epoch),
     )
 }
 
@@ -560,6 +650,7 @@ pub(crate) fn prepare_staking_data(
     gas_budget: u64,
     gas_price: u64,
     gas: &[GasCoin],
+    last_epoch: Option<u64>,
 ) -> Result<PreparedSuiTransfer, SendError> {
     let sender = bcs::address(owner)?;
     let (package, system, version) = crate::registry::Chain::Sui
@@ -646,12 +737,14 @@ pub(crate) fn prepare_staking_data(
     bytes.extend(sender);
     bytes.extend(gas_price.to_le_bytes());
     bytes.extend(gas_budget.to_le_bytes());
-    bytes.push(0);
+    expiration(last_epoch, &mut bytes);
     Ok(PreparedSuiTransfer {
         sender,
         bytes,
         objects,
+        gas_coins: gas.len(),
         gas_budget,
+        last_epoch,
     })
 }
 fn object_ref(coin: &GasCoin, bytes: &mut Vec<u8>) {
@@ -663,7 +756,8 @@ fn object_ref(coin: &GasCoin, bytes: &mut Vec<u8>) {
 #[cfg(test)]
 mod token_tests {
     use super::*;
-    /// Both merges exactly as the Sui SDK builds and signs them.
+    /// Both merges, and a cancel, exactly as the Sui SDK builds and signs
+    /// them.
     #[test]
     fn coin_merges_match_the_official_sdk() {
         let fixture: serde_json::Value =
@@ -687,13 +781,18 @@ mod token_tests {
                         ..coin(0x33, 7)
                     }],
                     &[coin(0x44, 8), coin(0x55, 9), coin(0x66, 10)],
+                    Some(11),
                 ),
+                "cancel" => {
+                    prepare_coin_merge(sender, 3_000_000, 1000, &[coin(0x33, 7)], &[], Some(12))
+                }
                 _ => prepare_coin_merge(
                     sender,
                     5_000_000,
                     1000,
                     &[coin(0x33, 7), coin(0x44, 8), coin(0x55, 9)],
                     &[],
+                    Some(11),
                 ),
             }
             .unwrap();
@@ -712,14 +811,25 @@ mod token_tests {
         }
         // One object is not a merge; gas must cover the budget; an object
         // cannot be both gas and merged.
-        assert!(prepare_coin_merge(sender, 5_000_000, 1000, &[coin(0x33, 7)], &[]).is_err());
+        assert!(
+            prepare_coin_merge(
+                sender,
+                1_000_000,
+                1000,
+                &[coin(0x33, 7)],
+                &[coin(0x44, 8)],
+                None,
+            )
+            .is_err()
+        );
         assert!(
             prepare_coin_merge(
                 sender,
                 5_000_000,
                 1000,
                 &[coin(0x33, 7)],
-                &[coin(0x44, 8), coin(0x55, 9)]
+                &[coin(0x44, 8), coin(0x55, 9)],
+                None,
             )
             .is_err()
         );
@@ -729,7 +839,8 @@ mod token_tests {
                 1_000_000,
                 1000,
                 &[coin(0x33, 7)],
-                &[coin(0x33, 7), coin(0x55, 9)]
+                &[coin(0x33, 7), coin(0x55, 9)],
+                None,
             )
             .is_err()
         );
@@ -762,6 +873,7 @@ mod token_tests {
                 1000,
                 &gas,
                 &tokens,
+                Some(11),
             )
             .unwrap();
             assert_eq!(
@@ -779,7 +891,9 @@ mod token_tests {
             );
         }
         let sender = fixtures["sui"][0]["sender"].as_str().unwrap();
-        assert!(prepare_coin_transfer(sender, "0x22", 1, 10000000, 1000, &gas, &gas).is_err());
+        assert!(
+            prepare_coin_transfer(sender, "0x22", 1, 10000000, 1000, &gas, &gas, None).is_err()
+        );
         assert!(
             prepare_coin_transfer(
                 sender,
@@ -788,7 +902,8 @@ mod token_tests {
                 10000000,
                 1000,
                 &gas,
-                &[coin(0x44, 8, 1)]
+                &[coin(0x44, 8, 1)],
+                None,
             )
             .is_err()
         );

@@ -307,6 +307,58 @@ fn solana_accounts_disagreeing_on_a_mints_decimals_are_refused() {
     assert!(sendable_spl(owner, vec![account(associated, 6), account(other, 9)]).is_err());
 }
 
+/// Off the EVM networks too, a send scales its amount by decimals two
+/// servers give alike, or the only one there is: on Solana a node that lists
+/// no token accounts is one of them. (The first answer scaled it.)
+#[tokio::test]
+async fn a_sends_token_decimals_take_two_servers_off_the_evm_networks() {
+    use crate::api::endpoint::EndpointCapability as Serves;
+    let stating = |decimals: u8| {
+        node_at(move |_, body| {
+            let result = if body["method"] == "getAccountInfo" {
+                json!({"value": {"owner": SPL_TOKEN, "data": {"parsed": {
+                    "type": "mint", "info": {"isInitialized": true, "decimals": decimals}}}}})
+            } else {
+                let metadata =
+                    json!({"spec": "ft-1.0.0", "name": "T", "symbol": "T", "decimals": decimals});
+                json!({"result": serde_json::to_vec(&metadata).unwrap()})
+            };
+            Some(json!({"jsonrpc": "2.0", "id": body["id"], "result": result}))
+        })
+    };
+    let (honest, second, lying) = (stating(6).await, stating(6).await, stating(18).await);
+    let mint = bs58::encode([1u8; 32]).into_string();
+    for (chain, contract, others) in [
+        (Chain::Near, "fixture.near", Serves::ALL.to_vec()),
+        (Chain::Solana, mint.as_str(), vec![Serves::Verification]),
+    ] {
+        for (servers, expected) in [
+            (vec![&lying, &honest, &second], Some(6)),
+            (vec![&lying, &honest], None),
+            (vec![&honest], Some(6)),
+        ] {
+            let endpoints = servers
+                .iter()
+                .enumerate()
+                .map(|(index, server)| crate::service::ChainEndpoints {
+                    capabilities: if index == 0 {
+                        Serves::ALL.to_vec()
+                    } else {
+                        others.clone()
+                    },
+                    chain_id: chain,
+                    endpoints: vec![server.uri()],
+                })
+                .collect();
+            let decimals = WalletService::serving(endpoints)
+                .unwrap()
+                .token_decimals(chain, contract, MetadataRead::Fresh)
+                .await;
+            assert_eq!(decimals.ok(), expected, "{chain} of {}", servers.len());
+        }
+    }
+}
+
 mod a_listing_answers_for_every_known_token {
     use super::{SPL_TOKEN, holding_key};
     use crate::registry::Chain;

@@ -106,6 +106,7 @@ impl WalletService {
             let native = coin_type == SUI || coin_type.ends_with("::sui::SUI");
             let client = this.sui_client(chain).await?;
             let gas_price = client.fetch_reference_gas_price().await?;
+            let last_epoch = this.sui_last_epoch(chain, 1).await?;
             let objects = owned_coins(
                 &client,
                 &owner,
@@ -131,7 +132,9 @@ impl WalletService {
                 } else {
                     (gas, objects.clone())
                 };
-                PreparedSuiMerge::prepare(&owner, &coin_type, budget, gas_price, gas, merged)
+                PreparedSuiMerge::prepare(
+                    &owner, &coin_type, budget, gas_price, gas, merged, last_epoch,
+                )
             };
             let gas_for = |budget: u64| {
                 let client = &client;
@@ -159,15 +162,7 @@ impl WalletService {
                 provisional.min(client.fetch_balance(&owner).await?.coin_mist)
             };
             let trial = prepare(trial_budget, gas_for(trial_budget).await?)?;
-            let (computation, storage, _rebate) = client.simulate(&trial.transaction.bytes).await?;
-            let budget = computation
-                .checked_add(storage)
-                .ok_or_else(|| {
-                    crate::api::error::ApiError::decode("Sui simulation: gas overflows")
-                })?
-                .saturating_mul(6)
-                .div_ceil(5)
-                .max(gas_price.saturating_mul(2_000));
+            let budget = merge_budget(&client, &trial.transaction.bytes, gas_price).await?;
             let prepared = prepare(budget, gas_for(budget).await?)?;
             let network_fee = crate::amount::decimal::from_units(
                 u128::from(budget),
@@ -223,6 +218,22 @@ impl WalletService {
         })
         .await
     }
+}
+
+/// The gas budget of the merge `trial`: what a simulation says it costs in
+/// computation and storage, with a fifth to spare, before the storage rebate.
+pub(super) async fn merge_budget(
+    client: &SuiClient,
+    trial: &[u8],
+    gas_price: u64,
+) -> Result<u64, crate::api::error::ApiError> {
+    let (computation, storage, _rebate) = client.simulate(trial).await?;
+    Ok(computation
+        .checked_add(storage)
+        .ok_or_else(|| crate::api::error::ApiError::decode("Sui simulation: gas overflows"))?
+        .saturating_mul(6)
+        .div_ceil(5)
+        .max(gas_price.saturating_mul(2_000)))
 }
 
 impl WalletService {

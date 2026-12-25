@@ -53,6 +53,7 @@ pub(crate) mod psbt;
 pub(crate) mod reservation;
 pub(crate) mod runes;
 pub(crate) mod safe;
+pub(crate) mod signed_id;
 pub(crate) mod silent_payment;
 pub mod solana;
 pub(crate) mod solana_token;
@@ -122,7 +123,9 @@ pub struct SendExecutionRequest {
     pub fee_sat: Option<u64>,
     /// Sui gas budget in SUI, as an exact decimal.
     pub gas_budget: Option<String>,
-    /// Cardano fee in ADA, as an exact decimal.
+    /// What the send pays the network, as an exact decimal of its coin: the
+    /// quote's estimate, or the fee the stage that built the payload priced
+    /// it at. Read by the review where the payload does not state the fee.
     pub fee_amount: Option<String>,
     /// EVM overrides (nonce, custom gas fees). Typed; Rust assembles the
     /// payload fragment internally — no JSON shuttle from Swift.

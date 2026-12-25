@@ -189,7 +189,7 @@ impl PreparedVechainTransfer {
     /// The RLP list's items, the signature last when there is one.
     fn encode(&self, signature: Option<&[u8; 65]>) -> Result<Vec<u8>, SendError> {
         let (to, value, data) = self.clause()?;
-        let to = hex::decode(&to[2..]).map_err(SendError::invalid)?;
+        let to = hex::decode(to.trim_start_matches("0x")).map_err(SendError::invalid)?;
         let mut clause = Vec::new();
         to.as_slice().encode(&mut clause);
         value.encode(&mut clause);
@@ -261,8 +261,7 @@ impl PreparedVechainTransfer {
         }
         let public = PublicKey::from_secret_key(&Secp256k1::new(), key);
         let hash = crate::derivation::evm::keccak256(&public.serialize_uncompressed()[1..]);
-        let origin: [u8; 20] = hash[12..].try_into().expect("20 bytes");
-        if lowercase(&origin) != self.sender {
+        if lowercase(hash[12..].try_into().expect("20 bytes")) != self.sender {
             return Err(SendError::invalid(
                 "VeChainThor sender does not match the signing key",
             ));
@@ -276,9 +275,16 @@ impl PreparedVechainTransfer {
         let mut signature = [0u8; 65];
         signature[..64].copy_from_slice(&compact);
         signature[64] = u8::try_from(recovery.to_i32()).expect("a recovery id is 0 to 3");
-        let raw = self.encode(Some(&signature))?;
-        let id = crate::derivation::primitives::blake2b::<32>(&[&signing_hash, &origin]);
-        Ok((raw, format!("0x{}", hex::encode(id))))
+        Ok((self.encode(Some(&signature))?, self.id()?))
+    }
+
+    /// The id it lands under once its sender signed it: BLAKE2b-256 of the
+    /// signing hash and the sender's address.
+    pub(crate) fn id(&self) -> Result<String, SendError> {
+        let origin =
+            hex::decode(self.sender.trim_start_matches("0x")).map_err(SendError::invalid)?;
+        let id = crate::derivation::primitives::blake2b::<32>(&[&self.signing_hash()?, &origin]);
+        Ok(format!("0x{}", hex::encode(id)))
     }
 }
 

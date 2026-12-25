@@ -39,6 +39,17 @@ struct NonceGroup {
     sends: Vec<NonceSend>,
 }
 
+/// What one server says used a group's nonce.
+#[derive(Debug, Clone)]
+enum NonceUse {
+    /// Nothing, in any block of its that no longer changes.
+    Unsettled,
+    /// The send of this hash, which ran as this receipt says.
+    Sent(String, EvmReceiptClassification),
+    /// A transaction that is none of the group's sends.
+    Elsewhere,
+}
+
 /// Which groups a settlement weighs, and which it reads from the network.
 #[derive(Clone, Copy)]
 enum Scope<'a> {
@@ -186,45 +197,27 @@ impl WalletService {
             if next.is_none_or(|next| next <= *nonce) {
                 continue;
             }
-            let mut unread = false;
             for send in &group.sends {
-                match self.nonce_send_status(chain, group, send, &records).await {
-                    Ok(Some(receipt)) => {
-                        receipts.insert(send.hash.clone(), receipt);
-                        break;
-                    }
-                    Ok(None) => {}
-                    Err(_) => unread = true,
+                if let Ok(Some(receipt)) =
+                    self.nonce_send_status(chain, group, send, &records).await
+                {
+                    receipts.insert(send.hash.clone(), receipt);
+                    break;
                 }
             }
-            if unread
-                || group
-                    .sends
-                    .iter()
-                    .any(|send| receipts.contains_key(&send.hash))
+            if group
+                .sends
+                .iter()
+                .any(|send| receipts.contains_key(&send.hash))
             {
                 continue;
             }
-            // Only an EVM node can prove that a transaction from outside the
-            // wallet took the nonce.
-            if !chain.is_evm() {
-                continue;
-            }
-            let hashes: Vec<String> = group.sends.iter().map(|send| send.hash.clone()).collect();
-            // Two nodes have to say so, where the network has two.
-            let configured = self
-                .configured_chain_endpoints(chain, &[EndpointCapability::Verification])
-                .await;
-            let Ok(agreeing) = self.network_checks.admit_agreeing(chain, configured).await else {
-                continue;
-            };
-            let nodes = agreeing.into_iter().map(|node| node.url).collect();
-            if EvmClient::new(Arc::new(nodes), chain.evm_chain_id()?)
-                .nonce_used_by_another(sender, *nonce, &hashes)
-                .await
-                .is_ok_and(|used| used)
-            {
-                used_elsewhere.insert(index);
+            // None was read as mined, or servers do not agree on one: the
+            // nonce itself says what became of them, once it is settled.
+            match self.agreed_nonce_use(chain, group, sender, *nonce).await {
+                Some(NonceUse::Sent(hash, receipt)) => _ = receipts.insert(hash, receipt),
+                Some(NonceUse::Elsewhere) => _ = used_elsewhere.insert(index),
+                Some(NonceUse::Unsettled) | None => {}
             }
         }
 
@@ -299,7 +292,6 @@ impl WalletService {
         send: &NonceSend,
         records: &[TransactionRecord],
     ) -> Result<Option<EvmReceiptClassification>, SpectraBridgeError> {
-        use crate::api::transaction_status::TransactionStatus as Sent;
         let PendingStatusPoll::TransactionStatus(api) = chain.pending_status_poll() else {
             return self
                 .evm_send_status(chain, Some(&group.wallet), &send.hash)
@@ -309,25 +301,51 @@ impl WalletService {
             .iter()
             .find(|record| is_of(record, group, send))
             .ok_or_else(|| SpectraBridgeError::failure("Transaction not found."))?;
-        Ok(
-            match self
-                .fetch_pending_transaction_status(chain, api, record)
-                .await?
-            {
-                Sent::Pending => None,
-                Sent::Confirmed { succeeded, block } => Some(EvmReceiptClassification {
-                    is_confirmed: true,
-                    is_failed: !succeeded,
-                    block_number: block.and_then(|block| i64::try_from(block).ok()),
-                    cost: None,
-                }),
-            },
+        Ok(as_receipt(
+            self.fetch_pending_transaction_status(chain, api, record)
+                .await?,
+        ))
+    }
+
+    /// What `chain`'s servers agree used `nonce` of `sender`, the one
+    /// `group`'s sends share ([`agreed_use`]). `None` while they do not, or
+    /// too few of them answer.
+    async fn agreed_nonce_use(
+        &self,
+        chain: Chain,
+        group: &NonceGroup,
+        sender: &str,
+        nonce: u64,
+    ) -> Option<NonceUse> {
+        use crate::api::http::{server, servers};
+        let configured = self
+            .configured_chain_endpoints(chain, &[EndpointCapability::Verification])
+            .await;
+        let nodes: Vec<String> = self
+            .network_checks
+            .admit_agreeing(chain, configured)
+            .await
+            .ok()?
+            .into_iter()
+            .map(|node| node.url)
+            .collect();
+        let said = futures::future::join_all(nodes.iter().map(|node| async move {
+            let used = nonce_use_at(chain, node.clone(), group, sender, nonce)
+                .await
+                .ok()?;
+            Some((server(node), used))
+        }))
+        .await;
+        agreed_use(
+            &said.into_iter().flatten().collect::<Vec<_>>(),
+            servers(&nodes).clamp(1, 2),
+            group.sends.len() > 1,
         )
     }
 
     /// `wallet`'s sends on `chain` that have a record among `records`, by
-    /// sender and nonce. Both come from the bytes this wallet signed, stored
-    /// with the send, or for an EVM send signed elsewhere from its record,
+    /// sender and nonce. Both come from what this wallet signed, stored with
+    /// the send, or for an EVM send signed elsewhere from its record,
     /// which has them only once its signed bytes proved them
     /// (`record_proven_nonce`).
     async fn nonce_groups(
@@ -360,6 +378,25 @@ impl WalletService {
                     sends.entry(at).or_default().push(send);
                 }
             }
+            // A row that fails its authentication, as in a store moved to
+            // another device, is grouped by what its id vouches for. What it
+            // says a node accepted is not that.
+            for stored in crate::wallet_db::unauthenticated_signed_sends_for_wallet(
+                &database, chain, &wallet,
+            )? {
+                let vouched = records.iter().any(|record| {
+                    crate::service::pending_status::is_the_transaction_of(&stored, record)
+                });
+                let Some((at, send)) = signed_send(&stored).filter(|_| vouched) else {
+                    continue;
+                };
+                signed_here.insert(send.hash.clone());
+                sends.entry(at).or_default().push(NonceSend {
+                    bid: None,
+                    accepted: false,
+                    ..send
+                });
+            }
             for record in records.iter().filter(|_| chain.is_evm()) {
                 let (Some(sender), Some(nonce)) = (
                     record.source_address.as_deref(),
@@ -385,6 +422,141 @@ impl WalletService {
                 .collect())
         })
         .await?
+    }
+}
+
+/// What the one server `node` says used `nonce` of `sender`, for good. An
+/// EVM node or a Starknet one that counts the nonce used and has none of
+/// `group`'s sends says another transaction did. A Filecoin one names the
+/// message, since not every one that lacks a message says it was not mined.
+async fn nonce_use_at(
+    chain: Chain,
+    node: String,
+    group: &NonceGroup,
+    sender: &str,
+    nonce: u64,
+) -> Result<NonceUse, SpectraBridgeError> {
+    let node = Arc::new(vec![node]);
+    match chain.mainnet_counterpart() {
+        Chain::Filecoin => {
+            let node = LotusClient::new(node);
+            let first = group
+                .sends
+                .iter()
+                .map(|send| send.created_at)
+                .fold(f64::INFINITY, f64::min);
+            let Some(cid) = node
+                .fetch_message_at_nonce(sender, nonce, first as u64)
+                .await?
+            else {
+                return Ok(NonceUse::Unsettled);
+            };
+            if group.sends.iter().all(|send| send.hash != cid) {
+                return Ok(NonceUse::Elsewhere);
+            }
+            let receipt = as_receipt(node.fetch_transaction_status(&cid).await?)
+                .ok_or_else(|| SpectraBridgeError::failure("Message has no receipt here"))?;
+            Ok(NonceUse::Sent(cid, receipt))
+        }
+        Chain::Starknet => {
+            let node = StarknetClient::new(node);
+            let sender = crate::derivation::starknet::decode_address(chain, sender)?;
+            if node.fetch_settled_nonce(&sender).await? <= nonce {
+                return Ok(NonceUse::Unsettled);
+            }
+            for send in &group.sends {
+                let hash = crate::derivation::starknet::parse_felt(&send.hash)
+                    .ok_or_else(|| SpectraBridgeError::failure("Invalid transaction hash"))?;
+                if let Some(receipt) = as_receipt(node.fetch_transaction_status(&hash).await?) {
+                    return Ok(NonceUse::Sent(send.hash.clone(), receipt));
+                }
+            }
+            Ok(NonceUse::Elsewhere)
+        }
+        _ => {
+            let node = EvmClient::new(node, chain.evm_chain_id()?);
+            if node.fetch_settled_nonce(sender).await? <= nonce {
+                return Ok(NonceUse::Unsettled);
+            }
+            for send in &group.sends {
+                match node.fetch_receipt(&send.hash).await? {
+                    Some(receipt) if receipt.is_confirmed => {
+                        let receipt = crate::service::pending_status::evm_receipt_classification(
+                            chain, receipt,
+                        );
+                        return Ok(NonceUse::Sent(send.hash.clone(), receipt));
+                    }
+                    Some(_) => return Ok(NonceUse::Unsettled),
+                    None => {}
+                }
+            }
+            Ok(NonceUse::Elsewhere)
+        }
+    }
+}
+
+/// What became of a group whose nonce `said`, one answer a server, was used
+/// by; `None` keeps its sends as they are.
+///
+/// - A send that ran and paid is confirmed on one server's word, unless it is
+///   `contested`: then it fails the others, which takes `needed` servers and
+///   none that says otherwise.
+/// - One that ran and failed, and a nonce another transaction used, both say
+///   that none of the sends paid. `needed` servers saying either close them,
+///   as the failed send where only one is named, once no server says that
+///   one paid or that the nonce is unsettled.
+fn agreed_use(said: &[(String, NonceUse)], needed: usize, contested: bool) -> Option<NonceUse> {
+    let paid: Vec<(&String, &NonceUse)> = said
+        .iter()
+        .filter_map(|(_, used)| match used {
+            NonceUse::Sent(hash, receipt) if !receipt.is_failed => Some((hash, used)),
+            _ => None,
+        })
+        .collect();
+    let agreed = said
+        .iter()
+        .map(|(server, _)| server)
+        .collect::<BTreeSet<_>>()
+        .len()
+        >= needed;
+    if let [(hash, used), others @ ..] = paid.as_slice() {
+        let only = paid.len() == said.len() && others.iter().all(|(other, _)| other == hash);
+        return (!contested || agreed && only).then(|| (*used).clone());
+    }
+    if !agreed
+        || said
+            .iter()
+            .any(|(_, used)| matches!(used, NonceUse::Unsettled))
+    {
+        return None;
+    }
+    let failed: BTreeMap<&String, &NonceUse> = said
+        .iter()
+        .filter_map(|(_, used)| match used {
+            NonceUse::Sent(hash, _) => Some((hash, used)),
+            _ => None,
+        })
+        .collect();
+    Some(match failed.into_values().collect::<Vec<_>>().as_slice() {
+        [failed] => (*failed).clone(),
+        _ => NonceUse::Elsewhere,
+    })
+}
+
+/// A transaction's status in the shape of an EVM receipt: `None` while no
+/// block holds it.
+fn as_receipt(
+    status: crate::api::transaction_status::TransactionStatus,
+) -> Option<EvmReceiptClassification> {
+    use crate::api::transaction_status::TransactionStatus as Sent;
+    match status {
+        Sent::Pending => None,
+        Sent::Confirmed { succeeded, block } => Some(EvmReceiptClassification {
+            is_confirmed: true,
+            is_failed: !succeeded,
+            block_number: block.and_then(|block| i64::try_from(block).ok()),
+            cost: None,
+        }),
     }
 }
 
@@ -468,7 +640,7 @@ fn is_of(record: &TransactionRecord, group: &NonceGroup, send: &NonceSend) -> bo
 
 /// Whether `record` says a block includes its transaction: confirmed, or
 /// failed when it ran, which uses its nonce all the same.
-fn is_mined(record: &TransactionRecord) -> bool {
+pub(super) fn is_mined(record: &TransactionRecord) -> bool {
     match record.status {
         TransactionStatus::Confirmed => true,
         TransactionStatus::Failed => {
@@ -501,7 +673,8 @@ enum Outcome {
 ///
 /// - One is mined, by its record or a receipt: it is confirmed, or failed
 ///   when it ran, and every other is failed, replaced by it.
-/// - None is, and `used_elsewhere`: every one is failed.
+/// - None is, and `used_elsewhere`, by a transaction that is none of them:
+///   every one is failed.
 /// - None is, and the nonce is not used: the one a node accepted at the
 ///   highest bid stands, since a node's pool takes a transaction in another's
 ///   place only at a higher one, and each it outbids reads failed, replaced

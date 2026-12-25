@@ -1,10 +1,11 @@
 //! Speeding up and cancelling pending transactions of Bitcoin's family. A
 //! replacement of the wallet's own send spends all of its inputs again, so
-//! no block holds both: where nodes replace by fee (BIP-125) at a fee they
-//! take it at, and where they keep the first transaction they saw only once
-//! none of them holds the send. A child spends an unconfirmed output paying
-//! the wallet back to it, at a fee that lifts its parent with it. Each is a
-//! staged send: reviewed, signed and broadcast like any other.
+//! no block holds both: where nodes replace by fee (BIP-125) or as Kaspa's
+//! do at a fee they take it at, and where they keep the first transaction
+//! they saw only once none of them holds the send. A child spends an
+//! unconfirmed output paying the wallet back to it, at a fee that lifts its
+//! parent with it. Each is a staged send: reviewed, signed and broadcast like
+//! any other.
 
 use super::utxo::{FeePolicy, change_dust, select};
 use super::*;
@@ -216,9 +217,19 @@ impl WalletService {
     /// at the fee core sets. A block holds only one of the two. Where nodes
     /// replace by fee it pays what they ask to take it in the send's place;
     /// where they keep the first transaction they saw it is refused while an
-    /// indexer lists the send, as no node holding that one would take it.
+    /// indexer lists the send, as no node holding that one would take it. On
+    /// Kaspa it pays more a gram than the send and is submitted as its
+    /// replacement.
     /// An inscription's or a rune's send is cancelled with the coins holding
     /// it returned in an output of their own.
+    ///
+    /// On Sui, of any transaction Spectra signed: one that keeps the coins
+    /// paying its gas, merged into one. Validators run whichever of the two
+    /// is ordered first.
+    ///
+    /// On Monero, of any send Spectra signed, once no daemon holds it: one
+    /// that spends the same outputs back to the wallet. A block holds only
+    /// one of the two, and either can be the one until then.
     pub async fn build_send_cancel(
         &self,
         transaction_id: String,
@@ -295,9 +306,9 @@ fn rate_of(fee: u64, vsize: u64) -> String {
 /// the replaced transaction, E what the replacement R evicts, A the rest of
 /// C, and L the node's order of C, whose chunks are the diagram before: the
 /// upper hull of the points (weight, fee) of L's prefixes. R spends the
-/// replaced transaction's inputs, confirmed when that was built unless it is
-/// a child, and confirmed coins (`account_inputs`), so R is a cluster of its
-/// own. The
+/// replaced transaction's inputs, confirmed
+/// ([`WalletService::refuse_unconfirmed_again`]) unless that is a child, and
+/// confirmed coins (`account_inputs`), so R is a cluster of its own. The
 /// node keeps L's order of what remains of A when it splits it, and its
 /// relinearization never returns a worse order (`Linearize`,
 /// `PostLinearize`), so the diagram after is at least the merge of R's
@@ -307,10 +318,11 @@ fn rate_of(fee: u64, vsize: u64) -> String {
 /// at most R's, and its fee at most E's, so below R's. R's chunk, or as
 /// much of it as P ∩ E weighs, beside L's order of A up to P ∩ A therefore
 /// reaches fee(P) at P's weight: the diagram after is nowhere below the one
-/// before, and above it at its end. Where R has unconfirmed parents, as a
-/// child's cancel has or after a reorganization, the same holds as long as the node orders R's cluster
-/// optimally, as it does each cluster it finishes within its cost budget:
-/// P ∩ A in L's order, then R, then the rest of A, is one order of it.
+/// before, and above it at its end. A child's cancel spends the child's
+/// unconfirmed parent, so R is in the cluster of A, and the same holds as
+/// long as the node orders that cluster optimally, as it does each cluster
+/// it finishes within its cost budget: P ∩ A in L's order, then R, then the
+/// rest of A, is one order of it.
 /// Where E is the whole cluster and the node's order of it is optimal, its
 /// first chunk is the best chunk, so the rate is also needed. Nodes weigh a
 /// transaction by its weight, or its sigop cost times 20 where that is more
@@ -331,14 +343,22 @@ pub(super) fn replacement_minimum_fee(evicted: &Evicted, vsize: u64) -> u64 {
 
 /// The refusal of a replacement of what is not a pending send the wallet
 /// signed, or not one its kind of replacement is built for.
-fn not_replaceable() -> SpectraBridgeError {
+pub(super) fn not_replaceable() -> SpectraBridgeError {
     SpectraBridgeError::invalid("Only a pending send signed here can be replaced")
 }
 
 /// Whether a cancel of `send` is built: of a payment, an inscription's or a
 /// rune's send, a child, or an earlier replacement, on a network whose sends
-/// are replaced ([`Chain::utxo_replacement`]).
+/// are replaced ([`Chain::utxo_replacement`]); on Sui, of anything but a
+/// cancel ([`Chain::cancels_with_gas_coins`]); on Monero, of anything
+/// ([`Chain::cancels_by_key_images`]).
 pub(in crate::service) fn cancellable(send: &StoredSend) -> bool {
+    if send.view.chain_id.cancels_with_gas_coins() {
+        return send.prepared.sui_gas().is_some() && !send.replaces_transaction();
+    }
+    if send.view.chain_id.cancels_by_key_images() {
+        return matches!(send.prepared, PreparedPayload::Monero(_));
+    }
     send.view.chain_id.utxo_replacement().is_some()
         && send.prepared.spent_coins().is_some()
         && send.view.staking.is_none()
@@ -408,6 +428,29 @@ fn estimated_vsize(prepared: &PreparedAccountTransfer) -> Result<u64, SpectraBri
             .map(|input| input.utxo.script_pubkey.as_slice()),
         prepared.outputs.iter().map(|(script, _)| script.len()),
     )?)
+}
+
+/// The transaction whose unconfirmed output `send` was built on: the parent
+/// a child speeds up, which each replacement of the child spends too. `sends`
+/// are the wallet's signed ones, where a replacement's original is found.
+fn unconfirmed_parent(send: &StoredSend, sends: &[StoredSend]) -> Option<Txid> {
+    let mut send = send;
+    for _ in 0..=sends.len() {
+        match &send.view.operation {
+            Some(WalletOperation::ChildPaysForParent { parent, .. }) => return parent.parse().ok(),
+            Some(WalletOperation::ReplaceTransaction { replaced, .. }) => {
+                send = sends.iter().find(|other| {
+                    other
+                        .view
+                        .transaction_hash
+                        .as_deref()
+                        .is_some_and(|hash| hash.eq_ignore_ascii_case(replaced))
+                })?;
+            }
+            _ => return None,
+        }
+    }
+    None
 }
 
 /// The sends among `spends` (each a transaction and the transactions its
@@ -519,7 +562,7 @@ impl WalletService {
             &payments,
             &policy,
             &change_script,
-            change_dust(chain)?,
+            change_dust(chain, &change_script)?,
             None,
         )?;
         let has_change = selection.change > 0;
@@ -600,10 +643,6 @@ impl WalletService {
             .clone()
             .filter(|_| original.view.stage == SendStage::Signed && cancellable(&original))
             .ok_or_else(not_replaceable)?;
-        let spent = original
-            .prepared
-            .spent_coins()
-            .ok_or_else(not_replaceable)?;
         if self
             .history_record(transaction_id)
             .await?
@@ -611,12 +650,22 @@ impl WalletService {
         {
             return Err(not_replaceable());
         }
+        if chain.cancels_with_gas_coins() {
+            return self.sui_cancel(&original, hash).await;
+        }
+        if let PreparedPayload::Monero(replaced) = &original.prepared {
+            return self.monero_cancel(&original, replaced, hash).await;
+        }
+        let spent = original
+            .prepared
+            .spent_coins()
+            .ok_or_else(not_replaceable)?;
         self.refuse_unreplaceable(chain, &hash).await?;
         let sender = original.view.sender.clone();
         let (prepared, returned, fee, asset) = match &original.prepared {
             PreparedPayload::AccountTransfer(replaced) => {
                 let own = crate::send::account_utxo::source_script(chain, &sender)?;
-                let kept = returned_whole(&original, replaced, &own, change_dust(chain)?);
+                let kept = returned_whole(&original, replaced, &own, change_dust(chain, &own)?);
                 let base = self.account_fee_policy(chain, None).await?;
                 let policy = if chain.replaces_by_fee() {
                     FeePolicy::Replacement {
@@ -625,6 +674,21 @@ impl WalletService {
                     }
                 } else {
                     base
+                };
+                // Kaspa's nodes weigh the two by the fee of each gram.
+                let fee = if chain.utxo_replacement() == Some(UtxoReplacement::AsReplacement) {
+                    let values: Vec<u64> = replaced.inputs.iter().map(|i| i.utxo.value).collect();
+                    Some(
+                        crate::send::kaspa::replacement_fee(
+                            &values,
+                            &replaced.outputs,
+                            replaced.fee,
+                            &own,
+                        )
+                        .ok_or_else(crate::send::error::SendError::insufficient_funds)?,
+                    )
+                } else {
+                    None
                 };
                 // The coins holding an asset are not spent on the fee, which
                 // the wallet's plain ones pay where the send's do not.
@@ -641,8 +705,8 @@ impl WalletService {
                     &payments,
                     &policy,
                     &own,
-                    change_dust(chain)?,
-                    None,
+                    change_dust(chain, &own)?,
+                    fee,
                 )?;
                 let mut outputs = payments;
                 if selection.change > 0 {
@@ -776,12 +840,53 @@ impl WalletService {
             Some(true) => Err(SpectraBridgeError::failure(
                 "The transaction is confirmed; there is nothing to replace",
             )),
-            Some(false) if !chain.replaces_by_fee() => Err(SpectraBridgeError::refused(
-                "%@ nodes keep the first transaction they see that spends a coin, and one still holds this send, so none would take its cancel. It can be cancelled once no node lists it.",
-                [chain.chain_display_name()],
-            )),
+            Some(false) if chain.utxo_replacement() == Some(UtxoReplacement::FirstSeen) => {
+                Err(SpectraBridgeError::refused(
+                    "%@ nodes keep the first transaction they see that spends a coin, and one still holds this send, so none would take its cancel. It can be cancelled once no node lists it.",
+                    [chain.chain_display_name()],
+                ))
+            }
             _ => Ok(()),
         }
+    }
+
+    /// Refuse a replacement of `original` while a coin it spends that was
+    /// confirmed when it was built is not, as after a reorganization. The
+    /// coin's own transaction is then in the mempools too, and what nodes
+    /// ask of the replacement follows from how each orders the two
+    /// ([`replacement_minimum_fee`]). A child's parent, among `sends`, was
+    /// unconfirmed from the start.
+    async fn refuse_unconfirmed_again(
+        &self,
+        original: &StoredSend,
+        sends: &[StoredSend],
+    ) -> Result<(), SpectraBridgeError> {
+        let chain = original.view.chain_id;
+        let parent = unconfirmed_parent(original, sends);
+        let spent = original
+            .prepared
+            .spent_coins()
+            .ok_or_else(not_replaceable)?;
+        let funding: BTreeSet<Txid> = spent
+            .inputs
+            .iter()
+            .map(|input| input.utxo.txid)
+            .filter(|txid| Some(*txid) != parent)
+            .collect();
+        let confirmed = futures::stream::iter(funding)
+            .map(|txid| async move {
+                let status = self.fetch_utxo_tx_status(chain, txid.to_string()).await?;
+                Ok::<_, SpectraBridgeError>(status.confirmed)
+            })
+            .buffered(4)
+            .try_all(|confirmed| async move { confirmed })
+            .await?;
+        if !confirmed {
+            return Err(SpectraBridgeError::failure(
+                "A coin this transaction spends is no longer confirmed, as after a chain reorganization. Wait until it confirms again, then replace the transaction.",
+            ));
+        }
+        Ok(())
     }
 
     /// Whether an indexer of `chain` lists the transaction `hash`, and then
@@ -794,11 +899,21 @@ impl WalletService {
         let txid = hash
             .parse()
             .map_err(|_| SpectraBridgeError::invalid("Invalid txid"))?;
-        Ok(self
-            .utxo_client(chain, &[EndpointCapability::Verification])
-            .await?
-            .fetch_listing(txid)
-            .await?)
+        let asked = [EndpointCapability::Verification];
+        if chain.uses_utxo_client() {
+            return Ok(self
+                .utxo_client(chain, &asked)
+                .await?
+                .fetch_listing(txid)
+                .await?);
+        }
+        let (api, endpoints) = self.fetch_endpoints(chain, &asked).await?;
+        let txid = txid.to_string();
+        Ok(match api {
+            EndpointApi::Insight => InsightClient::new(endpoints).fetch_listing(&txid).await?,
+            EndpointApi::KaspaRest => KaspaClient::new(endpoints).fetch_listing(&txid).await?,
+            _ => return Err(crate::api::error::ApiError::NoEndpoint.into()),
+        })
     }
 
     async fn bitcoin_child_pays_for_parent(
@@ -829,7 +944,11 @@ impl WalletService {
             ));
         }
         let client = self.utxo_client(chain, &[EndpointCapability::Utxo]).await?;
-        let parent = client.fetch_verified_transaction(txid).await?;
+        let parent = self
+            .agreeing_utxo_client(chain)
+            .await?
+            .fetch_agreed_transaction(txid)
+            .await?;
         let output = usize::try_from(vout)
             .ok()
             .and_then(|index| parent.output.get(index))
@@ -915,7 +1034,7 @@ impl WalletService {
             &[],
             &policy,
             &change_script,
-            change_dust(chain)?,
+            change_dust(chain, &change_script)?,
             None,
         )?;
         let prepared = PreparedAccountTransfer {
@@ -975,15 +1094,17 @@ impl WalletService {
         .await
     }
 
-    /// An unconfirmed output of `parent`, the transaction `txid` read from
-    /// bytes that hash to it, at `address`: its indexer still lists it as
-    /// unspent, its Ordinals indexer as carrying nothing else, and it can
-    /// carry nothing. The list alone does not say so, as the Ordinals indexer
-    /// may not have read the transaction for assets yet. By ord's rules an
-    /// output carries only what its transaction's inputs carried, what an
-    /// inscription envelope in an input's witness creates there, and what a
-    /// runestone mints or etches: so the parent has neither, and each input
-    /// spends an output the indexer states plain in a block it has indexed.
+    /// An unconfirmed output of `parent`, the transaction `txid` as two
+    /// servers serve it, its witnesses included
+    /// ([`crate::api::utxo::UtxoClient::fetch_agreed_transaction`]), at
+    /// `address`: its indexer still lists it as unspent, its Ordinals indexer
+    /// as carrying nothing else, and it can carry nothing. The list alone
+    /// does not say so, as the Ordinals indexer may not have read the
+    /// transaction for assets yet. By ord's rules an output carries only what
+    /// its transaction's inputs carried, what an inscription envelope in an
+    /// input's witness creates there, and what a runestone mints or etches:
+    /// so the parent has neither, and each input spends an output the indexer
+    /// states plain in a block it has indexed.
     async fn pending_plain_output(
         &self,
         chain: Chain,
@@ -1061,8 +1182,9 @@ impl WalletService {
             return Ok(BTreeSet::new());
         };
         match &stored.view.operation {
-            // Where no node may hold the replaced one, its inputs are listed
-            // unspent and checked as any send's.
+            // Where no node may hold the replaced one, and on Kaspa, whose
+            // indexer lists what the blocks alone leave unspent, its inputs
+            // are listed unspent and checked as any send's.
             Some(WalletOperation::ReplaceTransaction { .. }) if !chain.replaces_by_fee() => {
                 Ok(BTreeSet::new())
             }
@@ -1114,9 +1236,9 @@ impl WalletService {
                     .parse()
                     .map_err(|_| SpectraBridgeError::invalid("Invalid txid"))?;
                 let parent = self
-                    .utxo_client(chain, &[EndpointCapability::Utxo])
+                    .agreeing_utxo_client(chain)
                     .await?
-                    .fetch_verified_transaction(txid)
+                    .fetch_agreed_transaction(txid)
                     .await?;
                 self.pending_plain_output(chain, &input.source.address, txid, &parent, *vout)
                     .await?;
@@ -1145,8 +1267,8 @@ impl WalletService {
     /// nodes held: a signed replacement the indexer already serves has
     /// replaced it, and passes. Where nodes keep the first transaction they
     /// saw, the replaced one is still listed by no indexer
-    /// ([`Self::refuse_unreplaceable`]), or the replacement is. Any other
-    /// send passes.
+    /// ([`Self::refuse_unreplaceable`]), or the replacement is; on Kaspa the
+    /// replaced one is not accepted yet. Any other send passes.
     pub(super) async fn validate_replacement_state(
         &self,
         stored: &StoredSend,
@@ -1216,7 +1338,8 @@ impl WalletService {
     /// network has no indexer that lists spenders, only the wallet's own
     /// count: a replacement short of what another's ask is refused by the
     /// nodes. One that would evict more than nodes relay is refused, as is
-    /// one of a transaction a confirmed one spends.
+    /// one of a transaction a confirmed one spends or whose own coins are
+    /// unconfirmed again ([`Self::refuse_unconfirmed_again`]).
     async fn evicted_by_replacing(
         &self,
         original: &StoredSend,
@@ -1237,6 +1360,7 @@ impl WalletService {
             ));
         }
         let sends = self.signed_sends(&original.view.wallet_id, chain).await?;
+        self.refuse_unconfirmed_again(original, &sends).await?;
         let mut walk: BTreeSet<Txid> = listed.iter().map(|descendant| descendant.txid).collect();
         walk.insert(txid);
         let mut descendants: BTreeMap<Txid, (u64, u64, BTreeSet<Txid>)> = BTreeMap::new();

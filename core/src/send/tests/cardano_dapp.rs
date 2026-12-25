@@ -288,6 +288,7 @@ fn collateral_that_would_take_the_wallets_tokens_is_refused() {
             lovelace: 1_000_000,
             assets: BTreeMap::from([(token.clone(), quantity)]),
         });
+        transaction.total_collateral = Some(resolved[&reference].lovelace - 1_000_000);
         transaction
     };
     assert!(lost(&returning(address(text(&vectors["script"])), 7)).is_err());
@@ -311,6 +312,31 @@ fn collateral_that_would_take_the_wallets_tokens_is_refused() {
         .insert(token, 7);
     let refusal = drain.plan(&wallet, &resolved).unwrap_err().to_string();
     assert!(refusal.contains("take tokens"), "{refusal}");
+}
+
+/// A body that names its total collateral is held to it, as the ledger holds
+/// it: a server that understates a collateral input understates what the
+/// review says a failed script takes. One that names none is reviewed on the
+/// inputs alone.
+#[test]
+fn collateral_other_than_the_total_the_body_names_is_refused() {
+    let vectors = vectors();
+    let wallet = wallet(&vectors);
+    let mut resolved = resolved(&vectors);
+    let mut transaction = DappTransaction::parse(text(&vectors["dapp"]["transaction"])).unwrap();
+    resolved
+        .get_mut(&transaction.collateral[0])
+        .unwrap()
+        .lovelace -= 100_000;
+    let refusal = transaction
+        .plan(&wallet, &resolved)
+        .unwrap_err()
+        .to_string();
+    assert!(refusal.contains("not the total it names"), "{refusal}");
+
+    transaction.total_collateral = None;
+    let plan = transaction.plan(&wallet, &resolved).unwrap();
+    assert_eq!(plan.collateral, Some(200_000));
 }
 
 /// Every input, withdrawal and refund the wallet signs for is debited, at an

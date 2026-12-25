@@ -390,18 +390,32 @@ impl WalletService {
                             // once that is every block its era allows, it
                             // may be proved never to land.
                             Ok(None) => {
-                                if let Ok(UnlandedSend::Expired) = this
+                                use crate::api::transaction_status::TransactionStatus as Found;
+                                let polled = match this
                                     .agreed_unlanded(chain, EndpointApi::SubstrateJsonRpc, record)
                                     .await
                                 {
-                                    unlanded.push(record.clone());
-                                    continue;
-                                }
-                                this.record_status_poll(
-                                    record.id.clone(),
-                                    crate::service::StatusPollOutcome::Pending,
-                                )
-                                .await
+                                    Ok(UnlandedSend::Expired) => {
+                                        unlanded.push(record.clone());
+                                        continue;
+                                    }
+                                    Ok(UnlandedSend::Landed(Found::Confirmed {
+                                        succeeded,
+                                        block,
+                                    })) => {
+                                        resolutions.push(ResolvedPendingStatus {
+                                            id: record.id.clone(),
+                                            status: TransactionStatus::executed(succeeded),
+                                            confirmations: None,
+                                            receipt_block_number: block
+                                                .and_then(|block| i64::try_from(block).ok()),
+                                            evm_receipt_cost: None,
+                                        });
+                                        crate::service::StatusPollOutcome::Confirmed
+                                    }
+                                    _ => crate::service::StatusPollOutcome::Pending,
+                                };
+                                this.record_status_poll(record.id.clone(), polled).await
                             }
                             Err(_) => {
                                 this.record_status_poll(
@@ -488,9 +502,36 @@ impl WalletService {
             changes.extend(this.close_unlanded(chain, unlanded).await?);
             changes.extend(this.settle_replacements(chain, Some(&due)).await?);
             changes.extend(this.settle_nonce_sends(chain, Some(&due)).await?);
+            changes.extend(this.settle_sui_cancels(chain).await?);
+            changes.extend(this.settle_monero_cancels(chain).await?);
             Ok(changes)
         })
         .await
+    }
+
+    /// `record`'s signed send, to prove by it that the transaction never
+    /// landed and for nothing else. A row that fails its authentication, as
+    /// every one of a store moved to another device does, is one where the
+    /// record's transaction id vouches for what it states
+    /// ([`is_the_transaction_of`]), and otherwise the refusal it is to
+    /// everything else.
+    async fn submitted_send(
+        &self,
+        record: &crate::store::persistence_models::TransactionRecord,
+    ) -> Result<crate::send::stages::StoredSend, SpectraBridgeError> {
+        let refusal = match self.load_send_artifact(record.id.clone()).await {
+            Ok(stored) => return Ok(stored),
+            Err(refusal) => refusal,
+        };
+        let database = self.bound_database().await?;
+        let id = record.id.clone();
+        tokio::task::spawn_blocking(move || {
+            crate::wallet_db::send_load_unauthenticated(&database, &id)
+        })
+        .await?
+        .ok()
+        .filter(|stored| is_the_transaction_of(stored, record))
+        .ok_or(refusal)
     }
 
     /// What `record`'s signed send's validity window says of it, where the
@@ -504,7 +545,7 @@ impl WalletService {
     /// transaction's `ttl`, a transparent Zcash transaction's expiry height,
     /// a Tron transaction's expiration, a VeChainThor transaction's block
     /// reference and expiration, an Internet Computer transfer's ingress
-    /// expiry. Two servers have to prove it, where the network's endpoints
+    /// expiry, a Sui transaction's last epoch. Two servers have to prove it, where the network's endpoints
     /// are on two; one that finds the send is enough.
     /// Open for every other send, and for a record whose artifact is gone or
     /// names another transaction.
@@ -531,6 +572,7 @@ impl WalletService {
                 | EndpointApi::TronHttp
                 | EndpointApi::ThorRest
                 | EndpointApi::IcpRosetta
+                | EndpointApi::SuiGraphql
         ) && !(api == EndpointApi::Blockbook && chain.mainnet_counterpart() == Chain::Zcash)
         {
             return Ok(UnlandedSend::Open);
@@ -540,8 +582,7 @@ impl WalletService {
         if let Some(found) = self.multisig_unlanded(chain, record).await? {
             return Ok(found);
         }
-        let stored = self.load_send_artifact(record.id.clone()).await?;
-        stored.validate()?;
+        let stored = self.submitted_send(record).await?;
         if stored.view.chain_id != chain
             || stored.view.transaction_hash.is_none()
             || stored.view.transaction_hash != record.transaction_hash
@@ -604,6 +645,10 @@ impl WalletService {
                 self.vechain_unlanded(chain, &stored).await
             }
             crate::send::stages::PreparedPayload::Icp(_) => self.icp_unlanded(chain, &stored).await,
+            crate::send::stages::PreparedPayload::Sui(_)
+            | crate::send::stages::PreparedPayload::SuiMerge(_) => {
+                self.sui_unlanded(chain, &stored).await
+            }
             _ => Ok(UnlandedSend::Open),
         }
     }
@@ -809,7 +854,7 @@ fn urls(endpoints: Vec<Endpoint>) -> Vec<String> {
 /// An EVM receipt as the store reads one: `status: "0x0"` is a transaction
 /// that was mined and reverted, confirmed *and* failed, where a history
 /// summary can only say that its hash appeared.
-fn evm_receipt_classification(
+pub(super) fn evm_receipt_classification(
     chain: Chain,
     receipt: crate::api::evm_json_rpc::EvmReceipt,
 ) -> crate::send::flow::EvmReceiptClassification {
@@ -846,7 +891,12 @@ pub(super) fn contested_hashes(
 ) -> Result<std::collections::HashSet<String>, crate::wallet_db::error::DbError> {
     use crate::wallet_db::error::DbError;
     let mut contested = std::collections::HashSet::new();
-    if !chain.is_evm() && chain.utxo_replacement().is_none() && !chain.replaces_at_nonce() {
+    if !chain.is_evm()
+        && chain.utxo_replacement().is_none()
+        && !chain.replaces_at_nonce()
+        && !chain.cancels_with_gas_coins()
+        && !chain.cancels_by_key_images()
+    {
         return Ok(contested);
     }
     // Each send's hash, the hash it replaces, its sender and its nonce.
@@ -904,6 +954,24 @@ pub(super) fn contested_hashes(
             .flatten(),
     );
     Ok(contested)
+}
+
+/// Whether `stored`, a row that fails its authentication, states the
+/// transaction `record` follows, so that what became of it can be read by
+/// it: the record has its wallet, network, sender, time and id, and the id
+/// vouches for the rest ([`vouches_for`](crate::send::signed_id::vouches_for)).
+pub(super) fn is_the_transaction_of(
+    stored: &crate::send::stages::StoredSend,
+    record: &crate::store::persistence_models::TransactionRecord,
+) -> bool {
+    let view = &stored.view;
+    view.id == record.id
+        && record.wallet_id.as_ref() == Some(&view.wallet_id)
+        && record.chain_id == view.chain_id
+        && record.source_address.as_ref() == Some(&view.sender)
+        && record.created_at_unix == view.created_at
+        && record.transaction_hash == view.transaction_hash
+        && crate::send::signed_id::vouches_for(stored)
 }
 
 /// A transaction hash or an EVM address as [`contested_hashes`] compares it.
@@ -1020,37 +1088,60 @@ impl WalletService {
 
     /// Whether the transaction `txid` is confirmed, by two of the network's
     /// servers, or the only one it has
-    /// ([`crate::api::utxo::UtxoClient::fetch_agreed_tx_status`]): what one
-    /// confirms fails the sends it conflicts with, which nothing polls
-    /// after, and frees their coins.
+    /// ([`crate::api::utxo::UtxoClient::fetch_agreed_tx_status`], and
+    /// Decred's and Kaspa's clients' own): what one confirms fails the sends
+    /// it conflicts with, which nothing polls after, and frees their coins.
     pub(super) async fn agreed_utxo_status(
         &self,
         chain: Chain,
         txid: &str,
     ) -> Result<crate::api::utxo::UtxoTxStatus, SpectraBridgeError> {
-        Ok(self
-            .agreeing_utxo_client(chain)
-            .await?
-            .fetch_agreed_tx_status(txid)
-            .await?)
+        if chain.uses_utxo_client() {
+            return Ok(self
+                .agreeing_utxo_client(chain)
+                .await?
+                .fetch_agreed_tx_status(txid)
+                .await?);
+        }
+        let servers = self.agreeing_servers(chain).await?;
+        let api = servers.first().map(|endpoint| endpoint.api);
+        let servers = std::sync::Arc::new(urls(servers));
+        Ok(match api {
+            Some(EndpointApi::Insight) => {
+                let client = crate::api::insight::InsightClient::new(servers);
+                client.fetch_agreed_tx_status(txid).await?
+            }
+            Some(EndpointApi::KaspaRest) => {
+                let client = crate::api::kaspa_rest::KaspaClient::new(servers);
+                client.fetch_agreed_tx_status(txid).await?
+            }
+            _ => return Err(ApiError::NoEndpoint.into()),
+        })
     }
 
-    /// The UTXO family's client over the servers that can be asked to agree:
-    /// two of the network's at least, or the only one it has
-    /// ([`crate::api::network::NetworkChecks::admit_agreeing`]).
+    /// The UTXO family's client over the servers that can be asked to agree
+    /// ([`Self::agreeing_servers`]).
     pub(super) async fn agreeing_utxo_client(
         &self,
         chain: Chain,
     ) -> Result<crate::api::utxo::UtxoClient, SpectraBridgeError> {
+        Ok(crate::api::utxo::UtxoClient::new(
+            chain,
+            self.agreeing_servers(chain).await?,
+        ))
+    }
+
+    /// The servers of `chain` that can be asked to agree on a transaction:
+    /// two of the network's at least, or the only one it has
+    /// ([`crate::api::network::NetworkChecks::admit_agreeing`]).
+    async fn agreeing_servers(&self, chain: Chain) -> Result<Vec<Endpoint>, SpectraBridgeError> {
         let configured = self
             .configured_chain_endpoints(chain, &[EndpointCapability::Verification])
             .await;
-        Ok(crate::api::utxo::UtxoClient::new(
-            chain,
-            self.network_checks
-                .admit_agreeing(chain, configured)
-                .await?,
-        ))
+        Ok(self
+            .network_checks
+            .admit_agreeing(chain, configured)
+            .await?)
     }
 
     /// Where `wallet`'s EVM send `hash` has got to: `None` while the first
@@ -1284,19 +1375,33 @@ impl WalletService {
         let outcome = match outcome {
             None => None,
             Some(first) => {
-                // The others are asked of its block alone.
+                // The others are asked of its block alone. One that finalized
+                // it without the transaction disagrees: the scan goes on past
+                // it, and what each server's own state proves settles the two
+                // once the era has passed ([`Self::unlanded_send`]).
                 let block = first.block_number;
-                Some(
-                    self.agreed_outcome(
+                let unheld = std::sync::atomic::AtomicBool::new(false);
+                let unheld = &unheld;
+                let agreed = self
+                    .agreed_outcome(
                         chain,
                         configured,
                         first,
                         false,
                         |outcome| !outcome.succeeded,
-                        |endpoint| async move { Ok(scan(endpoint, block - 1, 1).await?.0) },
+                        |endpoint| async move {
+                            let (outcome, through) = scan(endpoint, block - 1, 1).await?;
+                            if outcome.is_none() && through == block {
+                                unheld.store(true, std::sync::atomic::Ordering::Relaxed);
+                            }
+                            Ok(outcome)
+                        },
                     )
-                    .await?,
-                )
+                    .await;
+                match agreed {
+                    Err(_) if unheld.load(std::sync::atomic::Ordering::Relaxed) => None,
+                    agreed => Some(agreed?),
+                }
             }
         };
         // A found outcome and the history status commit in different writes.

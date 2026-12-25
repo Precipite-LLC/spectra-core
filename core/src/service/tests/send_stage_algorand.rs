@@ -229,12 +229,12 @@ async fn a_payment_is_priced_signed_and_accepted() {
     assert_eq!(artifact.request.fee_amount.as_deref(), Some("0.001"));
     assert_eq!(
         built.signing_payload_hex,
-        hex::encode(prepared.bytes_to_sign())
+        hex::encode(prepared.bytes_to_sign().unwrap())
     );
 
     let signed = wallet.sign(&built).await.unwrap();
     let txid = signed.transaction_hash.clone().unwrap();
-    assert_eq!(txid, prepared.txid());
+    assert_eq!(txid, prepared.txid().unwrap());
     let broadcast = wallet.broadcast(&signed).await.unwrap();
     assert_eq!(broadcast.transaction_hash.as_deref(), Some(txid.as_str()));
     assert!(
@@ -615,10 +615,10 @@ async fn the_review_states_the_fee_the_payment_was_priced_at() {
 /// A payment's first valid round is the last round a node states, held to
 /// the device's clock by the timestamp of that round's block from the same
 /// node: a round ahead of the clock has not happened, and a node a minute
-/// behind it has stopped following the chain. A node that dates now a round
-/// the network has not reached is not taken where another answers with a
-/// lower one. At signing, a node short of the first valid round by more than
-/// the round it builds next refuses it.
+/// behind it has stopped following the chain. Of two nodes' rounds the lower
+/// is taken, since one can date now a round the network has not reached. At
+/// signing, a node short of the first valid round by more than the round it
+/// builds next refuses it.
 #[tokio::test]
 async fn a_round_away_from_the_clock_does_not_date_a_payment() {
     let (phrase, address) = mnemonic(2);

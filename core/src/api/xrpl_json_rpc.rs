@@ -59,22 +59,58 @@ pub struct XrplClient {
     client: std::sync::Arc<HttpClient>,
 }
 
+/// How many reserves an account keeps, as rippled's
+/// `AccountRootEntry::reserve` counts them. Under the Sponsor amendment
+/// (XLS-68) one account can keep another's; the ledger leaves its fields out
+/// of a root they do not apply to, so a root without them, as every root is
+/// where the amendment is not enabled, keeps one base reserve and an owner
+/// reserve per object it owns.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct XrpReserveCount {
+    /// Base reserves: the account's own, unless another account sponsors it,
+    /// and one for each account it sponsors.
+    pub accounts: u64,
+    /// Owner reserves: one for each object the account owns that no other
+    /// account sponsors, and one for each object it sponsors.
+    pub objects: u64,
+}
+
+impl XrpReserveCount {
+    /// What an account root keeps. One with more sponsored objects than it
+    /// owns, which the ledger never holds, is refused.
+    fn of(root: &Value) -> Result<Self, ApiError> {
+        let sponsored = sponsorship_count_of(root, "SponsoredOwnerCount")?;
+        let own = owner_count_of(root)?
+            .checked_sub(sponsored)
+            .or_decode("account_info: more sponsored objects than owned")?;
+        Ok(Self {
+            accounts: u64::from(sponsor_of(root)?.is_none())
+                + sponsorship_count_of(root, "SponsoringAccountCount")?,
+            objects: own + sponsorship_count_of(root, "SponsoringOwnerCount")?,
+        })
+    }
+
+    /// What these reserves hold, in drops.
+    pub fn drops(&self, reserve_base: u64, reserve_increment: u64) -> u128 {
+        u128::from(self.accounts) * u128::from(reserve_base)
+            + u128::from(self.objects) * u128::from(reserve_increment)
+    }
+}
+
 /// An XRP account's reserve, in drops.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct XrpReserveState {
     pub exists: bool,
     pub balance_drops: u64,
-    pub owner_count: u64,
+    pub count: XrpReserveCount,
     pub reserve_base: u64,
     pub reserve_increment: u64,
 }
 
 impl XrpReserveState {
-    /// What the account must keep, in drops: the base reserve, and the
-    /// owner reserve for each object it owns.
+    /// What the account must keep, in drops.
     pub fn reserve(&self) -> u128 {
-        u128::from(self.reserve_base)
-            + u128::from(self.owner_count) * u128::from(self.reserve_increment)
+        self.count.drops(self.reserve_base, self.reserve_increment)
     }
 
     /// What the account holds above [`Self::reserve`], in drops: all it can
@@ -130,7 +166,14 @@ pub(crate) struct XrpDeletionState {
 pub(crate) struct XrpDeletableAccount {
     pub balance_drops: u64,
     pub sequence: u32,
+    /// The objects it owns, whoever keeps their reserves: all are deleted
+    /// with it.
     pub owner_count: u64,
+    pub count: XrpReserveCount,
+    /// The account that sponsors it, the only one it can be deleted into.
+    pub sponsor: Option<String>,
+    /// It keeps reserves for other accounts, which bars its deletion.
+    pub sponsoring: bool,
     /// `FirstNFTokenSequence + MintedNFTokens`, where the account has minted.
     pub minted_nft_sequence: Option<u64>,
     /// The kinds of object in its owner directory the network will not
@@ -181,8 +224,8 @@ pub(crate) const DEPOSIT_AUTH: u32 = 0x0100_0000;
 /// depends on, from one verified node's validated ledger.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct XrplIssueState {
-    /// The holder's balance and owner count; `None` when it does not exist.
-    pub holder: Option<(u64, u64)>,
+    /// The holder's balance and reserves; `None` when it does not exist.
+    pub holder: Option<(u64, XrpReserveCount)>,
     pub holder_line: Option<XrplTrustLine>,
     /// `None` when the issuer does not exist.
     pub issuer: Option<XrplIssuer>,
@@ -617,7 +660,7 @@ impl XrplClient {
 
     /// An account's reserve as the validated ledger holds it, from one
     /// verified node: whether the account exists, its balance, how many
-    /// objects it owns, and the base and per-object reserves, in drops.
+    /// reserves it keeps, and the base and per-object reserves, in drops.
     pub(crate) async fn fetch_reserve_state(
         &self,
         address: &str,
@@ -662,15 +705,20 @@ impl XrplClient {
                 .and_then(Value::as_u64)
                 .or_decode("server_state: missing reserve")
         };
-        let (exists, balance_drops, owner_count) =
-            match self.account_root(endpoint, address).await? {
-                None => (false, 0, 0),
-                Some(root) => (true, balance_of(&root)?, owner_count_of(&root)?),
-            };
+        let (exists, balance_drops, count) = match self.account_root(endpoint, address).await? {
+            None => {
+                let empty = XrpReserveCount {
+                    accounts: 1,
+                    objects: 0,
+                };
+                (false, 0, empty)
+            }
+            Some(root) => (true, balance_of(&root)?, XrpReserveCount::of(&root)?),
+        };
         Ok(XrpReserveState {
             exists,
             balance_drops,
-            owner_count,
+            count,
             reserve_base: reserve("reserve_base")?,
             reserve_increment: reserve("reserve_inc")?,
         })
@@ -704,6 +752,10 @@ impl XrplClient {
                             .and_then(|sequence| u32::try_from(sequence).ok())
                             .or_decode("account_info: missing Sequence")?,
                         owner_count: owner_count_of(&root)?,
+                        count: XrpReserveCount::of(&root)?,
+                        sponsor: sponsor_of(&root)?,
+                        sponsoring: sponsorship_count_of(&root, "SponsoringOwnerCount")? > 0
+                            || sponsorship_count_of(&root, "SponsoringAccountCount")? > 0,
                         // Both are UInt32 on the ledger, so their sum
                         // cannot overflow; a larger one is not the ledger's.
                         minted_nft_sequence: field("MintedNFTokens")
@@ -1023,7 +1075,7 @@ impl XrplClient {
             Ok(XrplIssueState {
                 holder: match &holder_root {
                     None => None,
-                    Some(root) => Some((balance_of(root)?, owner_count_of(root)?)),
+                    Some(root) => Some((balance_of(root)?, XrpReserveCount::of(root)?)),
                 },
                 holder_line,
                 issuer,
@@ -1346,31 +1398,39 @@ fn balance_of(root: &Value) -> Result<u64, ApiError> {
         .or_decode("account_info: missing Balance")
 }
 
-/// The fields the Sponsor amendment (XLS-68) adds to an account root: a
-/// sponsored root keeps no base reserve of its own, objects sponsored for it
-/// leave its owner reserve, and what it sponsors joins it.
-const SPONSORSHIP_FIELDS: [&str; 4] = [
-    "Sponsor",
-    "SponsoredOwnerCount",
-    "SponsoringOwnerCount",
-    "SponsoringAccountCount",
-];
+/// A count on an account root, a UInt32 on the ledger, so a larger one is
+/// not the ledger's.
+fn count_of(count: &Value) -> Option<u64> {
+    count.as_u64().filter(|count| *count <= u64::from(u32::MAX))
+}
 
-/// The objects an account's owner reserve counts. A root carrying
-/// sponsorship, whose reserve core does not count, is refused rather than
-/// read as an unsponsored one.
+/// The objects an account owns, whoever keeps their reserves.
 fn owner_count_of(root: &Value) -> Result<u64, ApiError> {
-    if let Some(field) = SPONSORSHIP_FIELDS
-        .into_iter()
-        .find(|field| root.get(field).is_some())
-    {
-        return Err(ApiError::decode(format!(
-            "account_info: {field} changes the reserve, which is counted without sponsorship"
-        )));
-    }
     root.get("OwnerCount")
-        .and_then(Value::as_u64)
+        .and_then(count_of)
         .or_decode("account_info: missing OwnerCount")
+}
+
+/// One of a root's sponsorship counts, which the ledger leaves out where it
+/// is zero.
+fn sponsorship_count_of(root: &Value, field: &str) -> Result<u64, ApiError> {
+    root.get(field).map_or(Ok(0), |count| {
+        count_of(count).or_decode("account_info: invalid sponsorship count")
+    })
+}
+
+/// The account that sponsors an account root: it keeps the root's base
+/// reserve.
+fn sponsor_of(root: &Value) -> Result<Option<String>, ApiError> {
+    root.get("Sponsor")
+        .map(|sponsor| {
+            sponsor
+                .as_str()
+                .filter(|sponsor| crate::derivation::xrp::decode_xrp_address(sponsor).is_ok())
+                .map(str::to_string)
+                .or_decode("account_info: invalid Sponsor")
+        })
+        .transpose()
 }
 
 /// The most a transaction's fee may be: 2 XRP, the ceiling xrpl.js signs

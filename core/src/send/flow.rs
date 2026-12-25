@@ -245,7 +245,8 @@ pub struct HighRiskSendRequest {
     /// contradicts.
     pub wallet_chain_id: Chain,
     pub address_book_entries: Vec<HighRiskChainAddress>,
-    pub tx_addresses: Vec<HighRiskChainAddress>,
+    /// Whether the user's wallets have paid the destination on this network.
+    pub paid_before: bool,
 }
 
 /// A reason a send looks risky. Front ends word each one; which ones exist,
@@ -314,11 +315,7 @@ pub fn evaluate_high_risk_send_reasons(request: HighRiskSendRequest) -> Vec<High
         .address_book_entries
         .iter()
         .any(|e| e.chain_id == chain && account_spelling(chain, &e.address) == destination);
-    let has_tx_history = request
-        .tx_addresses
-        .iter()
-        .any(|e| e.chain_id == chain && account_spelling(chain, &e.address) == destination);
-    if !has_address_book && !has_tx_history {
+    if !has_address_book && !request.paid_before {
         warnings.push(HighRiskSendWarning::NewAddress);
     }
 
@@ -504,7 +501,7 @@ mod validating_and_normalising_cannot_disagree {
             used_ens_resolution: false,
             wallet_chain_id: chain_id,
             address_book_entries: vec![],
-            tx_addresses: vec![],
+            paid_before: false,
         })
         .into_iter()
         .map(|warning| warning.code().to_string())
@@ -583,7 +580,7 @@ mod validating_and_normalising_cannot_disagree {
                     chain_id: crate::registry::Chain::Solana,
                     address: known.to_string(),
                 }],
-                tx_addresses: vec![],
+                paid_before: false,
             })
             .into_iter()
             .map(|warning| warning.code().to_string())
@@ -623,7 +620,7 @@ mod validating_and_normalising_cannot_disagree {
                 chain_id: crate::registry::Chain::Ethereum,
                 address: stored.to_string(),
             }],
-            tx_addresses: vec![],
+            paid_before: false,
         })
         .into_iter()
         .map(|warning| warning.code().to_string())
@@ -704,7 +701,7 @@ mod high_risk_warning_shape {
             used_ens_resolution: false,
             wallet_chain_id: chain_id,
             address_book_entries: vec![],
-            tx_addresses: vec![],
+            paid_before: false,
         })
     }
 

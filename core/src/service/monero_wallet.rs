@@ -167,16 +167,13 @@ impl WalletService {
                         cache_key(&wallet_id, keys.view.view.as_slice()),
                     )
                 };
-            let endpoint = this
-                .monero_endpoint(chain, &[EndpointCapability::Verification])
-                .await?;
-            let rpc = crate::api::monero_daemon_rpc::daemon(&endpoint).await?;
+            let daemons = this.monero_daemons(chain).await?;
             let handed_out = this.monero_handed_out(&wallet_id, chain).await?;
-            monero_local::scan(&mut cached, &rpc, &keys, handed_out, 500).await?;
+            monero_local::scan(&mut cached, &daemons, &keys, handed_out).await?;
             this.save_monero(revision, &cached, &key).await?;
             this.rotate_monero_receive(&wallet_id, chain, &cached)
                 .await?;
-            this.hold_signed_monero(&mut cached).await?;
+            this.hold_signed_monero(&mut cached, &[]).await?;
             status(&cached, spends_known)
         })
         .await
@@ -324,22 +321,43 @@ impl WalletService {
             })
             .collect())
     }
-    pub(super) async fn monero_endpoint(
+    /// The daemons on `chain`'s network, built in or added, of two servers
+    /// at least or of the only one there is: what one states of the chain
+    /// is believed once another states the same.
+    pub(super) async fn monero_daemons(
         &self,
         chain: Chain,
-        required: &[EndpointCapability],
-    ) -> Result<String, SpectraBridgeError> {
-        self.endpoints_for(chain, required)
+    ) -> Result<Vec<String>, SpectraBridgeError> {
+        let configured = self
+            .configured_chain_endpoints(
+                chain,
+                &[EndpointCapability::Verification, EndpointCapability::Fee],
+            )
+            .await;
+        Ok(self
+            .network_checks
+            .admit_two(chain, configured)
             .await?
-            .first()
-            .cloned()
-            .ok_or_else(|| crate::api::error::ApiError::NoEndpoint.into())
+            .into_iter()
+            .map(|endpoint| endpoint.url)
+            .collect())
     }
     /// The wallet as its last scan left it, less what this device has
     /// signed away since.
     pub(super) async fn load_monero(
         &self,
         wallet_id: &str,
+    ) -> Result<(u64, LocalWallet, Zeroizing<Vec<u8>>), SpectraBridgeError> {
+        self.load_monero_but(wallet_id, &[]).await
+    }
+
+    /// [`Self::load_monero`], where the sends this device signed that spend
+    /// one of `cancelled`'s key images hold nothing: their cancel spends the
+    /// same.
+    async fn load_monero_but(
+        &self,
+        wallet_id: &str,
+        cancelled: &[String],
     ) -> Result<(u64, LocalWallet, Zeroizing<Vec<u8>>), SpectraBridgeError> {
         let view = crate::secrets::wallet::load_scan_key(&*self.secrets()?, wallet_id)?
             .ok_or_else(|| SpectraBridgeError::failure("This Monero wallet has no view key"))?;
@@ -375,7 +393,7 @@ impl WalletService {
                 "Monero scan cache identity mismatch",
             ));
         }
-        self.hold_signed_monero(&mut wallet).await?;
+        self.hold_signed_monero(&mut wallet, cancelled).await?;
         Ok((revision, wallet, key))
     }
     pub(super) async fn save_monero(
@@ -410,8 +428,13 @@ impl WalletService {
     /// Add what the sends this device signed spend to what the pool's
     /// transactions do: a daemon may hold one this one's pool lacks. A
     /// discarded send's outputs are free at the next load, since the scan
-    /// saves what it found alone.
-    async fn hold_signed_monero(&self, wallet: &mut LocalWallet) -> Result<(), SpectraBridgeError> {
+    /// saves what it found alone. A send that spends one of `cancelled`'s
+    /// key images holds nothing.
+    async fn hold_signed_monero(
+        &self,
+        wallet: &mut LocalWallet,
+        cancelled: &[String],
+    ) -> Result<(), SpectraBridgeError> {
         let chain = wallet.chain_id;
         let db = self.bound_database().await?;
         let id = wallet.wallet_id.clone();
@@ -420,26 +443,16 @@ impl WalletService {
         })
         .await??;
         for stored in signed {
-            if let crate::send::stages::PreparedPayload::Monero(prepared) = stored.prepared {
+            if let crate::send::stages::PreparedPayload::Monero(prepared) = stored.prepared
+                && !prepared
+                    .input_key_images
+                    .iter()
+                    .any(|image| cancelled.contains(image))
+            {
                 wallet.in_use.extend(prepared.input_key_images);
             }
         }
         Ok(())
-    }
-
-    async fn monero_daemon(
-        &self,
-        chain: Chain,
-    ) -> Result<crate::api::monero_daemon_rpc::Daemon, SpectraBridgeError> {
-        Ok(crate::api::monero_daemon_rpc::daemon(
-            &self
-                .monero_endpoint(
-                    chain,
-                    &[EndpointCapability::Verification, EndpointCapability::Fee],
-                )
-                .await?,
-        )
-        .await?)
     }
 
     /// A Monero send's quote at `priority`, from the synced wallet, for its
@@ -494,8 +507,11 @@ impl WalletService {
             .monero_view_keys(wallet_id, chain, &wallet.sender)?
             .ok_or_else(|| SpectraBridgeError::failure("Monero view key missing"))?
             .pair()?;
-        let rpc = self.monero_daemon(chain).await?;
-        let rate = monero_local::fee_rate(&rpc, priority).await?;
+        let daemons = self.monero_daemons(chain).await?;
+        let rate = monero_local::first_daemon(&daemons, |daemon| async move {
+            Ok(monero_local::fee_rate(&daemon, priority).await?)
+        })
+        .await?;
         let accounts = monero_local::accounts(&wallet)?;
         let total = |outputs: &[::monero_wallet::WalletOutput]| {
             outputs
@@ -594,15 +610,15 @@ impl WalletService {
             .monero_view_keys(&request.wallet_id, chain, &wallet.sender)?
             .ok_or_else(|| SpectraBridgeError::failure("Monero view key missing"))?
             .pair()?;
-        let rpc = self.monero_daemon(chain).await?;
-        let prepared = monero_local::prepare(
-            &wallet,
-            &rpc,
-            pair,
-            &payments,
-            request.fee_priority.unwrap_or_default(),
-            &key,
-        )
+        let priority = request.fee_priority.unwrap_or_default();
+        let daemons = self.monero_daemons(chain).await?;
+        let prepared = monero_local::first_daemon(&daemons, |daemon| {
+            let (wallet, daemons, payments, key) = (&wallet, &daemons, &payments, &key);
+            let pair = pair.clone();
+            async move {
+                monero_local::prepare(wallet, &daemon, daemons, pair, payments, priority, key).await
+            }
+        })
         .await?;
         if prepared.payments[0].amount != amount {
             request.amount_str = crate::amount::decimal::from_units(
@@ -612,28 +628,51 @@ impl WalletService {
         }
         Ok(prepared)
     }
-    /// Called under the sender lock by sign_send. Scan new blocks before spending.
+    /// Build the cancel of `replaced` ([`monero_local::prepare_cancel`]).
+    pub(super) async fn prepare_monero_cancel(
+        &self,
+        wallet_id: &str,
+        replaced: &PreparedMoneroTransaction,
+        priority: crate::send::FeePriority,
+    ) -> Result<PreparedMoneroTransaction, SpectraBridgeError> {
+        let (_, initial, _) = self.load_monero(wallet_id).await?;
+        let chain = initial.chain_id;
+        let _guard = self.lock_sender(chain, &initial.sender).await?;
+        let (_, wallet, key) = self
+            .load_monero_but(wallet_id, &replaced.input_key_images)
+            .await?;
+        let pair = self
+            .monero_view_keys(wallet_id, chain, &wallet.sender)?
+            .ok_or_else(|| SpectraBridgeError::failure("Monero view key missing"))?
+            .pair()?;
+        let daemons = self.monero_daemons(chain).await?;
+        let rate = monero_local::first_daemon(&daemons, |daemon| async move {
+            Ok(monero_local::fee_rate(&daemon, priority).await?)
+        })
+        .await?;
+        Ok(monero_local::prepare_cancel(&wallet, pair, replaced, rate, &key).await?)
+    }
+
+    /// Called under the sender lock by sign_send. Scan new blocks before
+    /// spending. What `cancelled` names is spent again: `prepared` is the
+    /// cancel of the send that spends it.
     pub(super) async fn sign_monero(
         &self,
         prepared: &PreparedMoneroTransaction,
+        cancelled: &[String],
         wallet_id: &str,
         private: &str,
     ) -> Result<(String, String), SpectraBridgeError> {
-        let (revision, mut wallet, key) = self.load_monero(wallet_id).await?;
+        let (revision, mut wallet, key) = self.load_monero_but(wallet_id, cancelled).await?;
         let chain = wallet.chain_id;
-        let rpc = crate::api::monero_daemon_rpc::daemon(
-            &self
-                .monero_endpoint(chain, &[EndpointCapability::Verification])
-                .await?,
-        )
-        .await?;
+        let daemons = self.monero_daemons(chain).await?;
         let keys = monero_local::ScanKeys::signing(chain, private)?;
         let handed_out = self.monero_handed_out(wallet_id, chain).await?;
-        monero_local::scan(&mut wallet, &rpc, &keys, handed_out, 500).await?;
+        monero_local::scan(&mut wallet, &daemons, &keys, handed_out).await?;
         self.save_monero(Some(revision), &wallet, &key).await?;
         self.rotate_monero_receive(wallet_id, chain, &wallet)
             .await?;
-        self.hold_signed_monero(&mut wallet).await?;
+        self.hold_signed_monero(&mut wallet, cancelled).await?;
         if wallet.next_height < wallet.target_height {
             return Err(SpectraBridgeError::failure(
                 "Monero sync is behind; finish syncing before signing",

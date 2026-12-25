@@ -59,6 +59,15 @@ impl Row {
         StoredSend::decode(&self.payload).map_err(DbError::from)
     }
 
+    /// The send as the row states it, which nothing vouches for.
+    fn stated(&self) -> Result<StoredSend, DbError> {
+        let stored = StoredSend::decode(&self.payload).map_err(DbError::from)?;
+        stored
+            .validate()
+            .map_err(|e| DbError::Corrupt(e.to_string()))?;
+        Ok(stored)
+    }
+
     /// The send, which this device stored and this build vouches for.
     fn read(&self, key: &SendKey) -> Result<StoredSend, DbError> {
         let stored = self.decode(key)?;
@@ -97,6 +106,22 @@ pub(crate) fn send_load(database: &WalletDatabase, id: &str) -> Result<StoredSen
         Row::load(conn, id)
             .map_err(|e| DbError::Invalid(format!("Transaction artifact not found: {e}")))?
             .read(&key)
+    })
+}
+
+/// `id`'s signed send as its row states it, whether or not this device
+/// stored it. For reading what became of it by, once its id is found to
+/// vouch for what is read ([`crate::send::signed_id`]), and for nothing
+/// else: [`send_load`] is every other caller's, and [`send_save`] writes over
+/// no row that fails its authentication.
+pub(crate) fn send_load_unauthenticated(
+    database: &WalletDatabase,
+    id: &str,
+) -> Result<StoredSend, DbError> {
+    with_conn(database, |conn| {
+        Row::load(conn, id)
+            .map_err(|e| DbError::Invalid(format!("Transaction artifact not found: {e}")))?
+            .stated()
     })
 }
 
@@ -263,6 +288,8 @@ pub(crate) fn send_save(
                         || permits_evm_replacement(stored, &previous)
                         || permits_nonce_replacement(stored, &previous)
                         || permits_utxo_replacement(stored, &previous)
+                        || permits_sui_cancel(stored, &previous)
+                        || permits_monero_cancel(stored, &previous)
                 }
                 Some(Holder::Unreadable(id)) => id == stored.view.id,
             };
@@ -839,15 +866,45 @@ pub(crate) fn signed_sends_for_wallet(
 }
 
 /// The wallet's signed sends on `chain` that this build can read, for
-/// settling what the network says of them. One it cannot read is followed by
-/// its history record alone, and does not keep the others from settling: a
-/// store moved to a device without its key holds nothing but such rows.
+/// settling what the network says of them. One it cannot read does not keep
+/// the others from settling, and is followed by its history record, with what
+/// [`unauthenticated_signed_sends_for_wallet`] reads of it: a store moved to
+/// a device without its key holds nothing but such rows.
 pub(crate) fn readable_signed_sends_for_wallet(
     database: &WalletDatabase,
     chain: crate::registry::Chain,
     wallet: &str,
 ) -> Result<Vec<StoredSend>, DbError> {
     signed_sends(database, chain, wallet, true)
+}
+
+/// The rest of the wallet's signed sends on `chain`, whose rows fail their
+/// authentication, as [`send_load_unauthenticated`] reads one.
+pub(crate) fn unauthenticated_signed_sends_for_wallet(
+    database: &WalletDatabase,
+    chain: crate::registry::Chain,
+    wallet: &str,
+) -> Result<Vec<StoredSend>, DbError> {
+    let key = database.send_keys.reading()?;
+    with_conn(database, |conn| {
+        let rows: Vec<Row> = conn
+            .prepare(&format!(
+                "SELECT {ROW} FROM send_artifacts a
+                 WHERE json_extract(a.payload, '$.view.chain_id') = ?1
+                   AND json_extract(a.payload, '$.view.wallet_id') = ?2
+                   AND json_extract(a.payload, '$.view.stage') = 'Signed'"
+            ))
+            .map_err(DbError::from)?
+            .query_map(params![chain, wallet], Row::of)
+            .map_err(DbError::from)?
+            .collect::<Result<_, _>>()
+            .map_err(DbError::from)?;
+        Ok(rows
+            .iter()
+            .filter(|row| row.read(&key).is_err())
+            .filter_map(|row| row.stated().ok())
+            .collect())
+    })
 }
 
 fn signed_sends(
@@ -970,7 +1027,8 @@ fn permits_nonce_replacement(next: &StoredSend, prior: &StoredSend) -> bool {
 /// of the transaction its operation names: of the same wallet and network,
 /// spending every input it spent, and for a higher fee where nodes replace
 /// by fee. Where they keep the first transaction they saw, no fee puts one
-/// in another's place.
+/// in another's place, and Kaspa's weigh the fee of each gram
+/// ([`crate::send::kaspa::replacement_fee`]), of which a cancel has fewer.
 fn permits_utxo_replacement(next: &StoredSend, prior: &StoredSend) -> bool {
     use crate::send::stages::{SpentCoins, WalletOperation};
     let (Some(next_tx), Some(prior_tx)) =
@@ -996,6 +1054,58 @@ fn permits_utxo_replacement(next: &StoredSend, prior: &StoredSend) -> bool {
         && next.view.chain_id == prior.view.chain_id
         && outpoints(&prior_tx).is_subset(&outpoints(&next_tx))
         && (next_tx.fee > prior_tx.fee || !next.view.chain_id.replaces_by_fee())
+}
+
+/// The cancel of a Sui send takes over the coins that pay the send's gas: of
+/// the same wallet and network, paid with all of them and using nothing
+/// else.
+fn permits_sui_cancel(next: &StoredSend, prior: &StoredSend) -> bool {
+    use crate::send::stages::{PreparedPayload, WalletOperation};
+    let (
+        PreparedPayload::SuiMerge(cancel),
+        Some(WalletOperation::ReplaceTransaction {
+            replaced,
+            cancel: true,
+            ..
+        }),
+    ) = (&next.prepared, &next.view.operation)
+    else {
+        return false;
+    };
+    prior.view.transaction_hash.as_ref() == Some(replaced)
+        && next.view.wallet_id == prior.view.wallet_id
+        && next.view.chain_id == prior.view.chain_id
+        && cancel.merged.is_empty()
+        && prior.prepared.sui_gas() == Some(cancel.gas.as_slice())
+}
+
+/// The cancel of a Monero send takes over the key images of the outputs the
+/// send spends: of the same wallet and network, spending each of them and no
+/// other.
+fn permits_monero_cancel(next: &StoredSend, prior: &StoredSend) -> bool {
+    use crate::send::stages::{PreparedPayload, WalletOperation};
+    let (
+        PreparedPayload::Monero(cancel),
+        PreparedPayload::Monero(send),
+        Some(WalletOperation::ReplaceTransaction {
+            replaced,
+            cancel: true,
+            ..
+        }),
+    ) = (&next.prepared, &prior.prepared, &next.view.operation)
+    else {
+        return false;
+    };
+    let images = |spent: &[String]| {
+        spent
+            .iter()
+            .cloned()
+            .collect::<std::collections::BTreeSet<_>>()
+    };
+    prior.view.transaction_hash.as_ref() == Some(replaced)
+        && next.view.wallet_id == prior.view.wallet_id
+        && next.view.chain_id == prior.view.chain_id
+        && images(&cancel.input_key_images) == images(&send.input_key_images)
 }
 
 #[cfg(test)]

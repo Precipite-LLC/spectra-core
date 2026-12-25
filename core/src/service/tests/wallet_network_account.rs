@@ -2,12 +2,12 @@
 
 use super::*;
 
-fn xrp(exists: bool, balance_drops: u64, owner_count: u64) -> NetworkAccount {
+fn xrp(exists: bool, balance_drops: u64, (accounts, objects): (u64, u64)) -> NetworkAccount {
     xrp_reserve_account(
         &crate::api::xrpl_json_rpc::XrpReserveState {
             exists,
             balance_drops,
-            owner_count,
+            count: crate::api::xrpl_json_rpc::XrpReserveCount { accounts, objects },
             reserve_base: 1_000_000,
             reserve_increment: 200_000,
         },
@@ -15,24 +15,25 @@ fn xrp(exists: bool, balance_drops: u64, owner_count: u64) -> NetworkAccount {
     )
 }
 
-/// XRP: one base reserve and an increment per owned object; what is above
-/// both is spendable.
+/// XRP: a base reserve per account it keeps one for and an increment per
+/// object; what is above both is spendable.
 #[test]
-fn an_xrp_reserve_is_its_base_and_an_increment_per_object() {
+fn an_xrp_reserve_is_its_bases_and_an_increment_per_object() {
+    let account = |base: &str, total: &str, spendable: &str| NetworkAccount::Reserve {
+        exists: true,
+        balance: "25".into(),
+        base_reserve: base.into(),
+        owned_objects: 3,
+        object_reserve: "0.6".into(),
+        total_reserve: total.into(),
+        offers_sell: None,
+        spendable: spendable.into(),
+    };
     // 25 XRP held, 1 XRP base, 3 objects at 0.2 XRP.
-    assert_eq!(
-        xrp(true, 25_000_000, 3),
-        NetworkAccount::Reserve {
-            exists: true,
-            balance: "25".into(),
-            base_reserve: "1".into(),
-            owned_objects: 3,
-            object_reserve: "0.6".into(),
-            total_reserve: "1.6".into(),
-            offers_sell: None,
-            spendable: "23.4".into(),
-        }
-    );
+    assert_eq!(xrp(true, 25_000_000, (1, 3)), account("1", "1.6", "23.4"));
+    // A sponsored account keeps no base, one sponsoring two keeps three.
+    assert_eq!(xrp(true, 25_000_000, (0, 3)), account("0", "0.6", "24.4"));
+    assert_eq!(xrp(true, 25_000_000, (3, 3)), account("3", "3.6", "21.4"));
 }
 
 /// A Stellar account as Horizon holds it, with 0.5 XLM base reserves.
@@ -125,7 +126,7 @@ fn a_stellar_account_spends_nothing_its_offers_sell() {
 #[test]
 fn a_missing_account_reports_its_base_reserve() {
     for (account, base) in [
-        (xrp(false, 0, 0), "1"),
+        (xrp(false, 0, (1, 0)), "1"),
         (stellar_reserve_account(None, 5_000_000, 7).unwrap(), "1"),
     ] {
         let NetworkAccount::Reserve {

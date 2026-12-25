@@ -509,7 +509,7 @@ pub(crate) fn estimate_vsize(
         0xfd..=0xffff => 3,
         _ => 5,
     };
-    let script = 3 + 34 * policy.cosigners.len();
+    let script = policy.witness_script_len();
     let witness_per_input =
         varint(policy.threshold + 2) + 1 + policy.threshold * 73 + varint(script) + script;
     let outputs: Vec<usize> = output_scripts.into_iter().collect();

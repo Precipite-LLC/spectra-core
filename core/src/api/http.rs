@@ -1,5 +1,7 @@
-//! The one shared `reqwest::Client` and the retry policy every provider call
-//! goes through.
+//! The one shared `reqwest::Client`, which every HTTP request to a provider
+//! takes with the Tor guard on it, and the retry policy of the requests made
+//! here. An Internet Computer replica's and a Monero node's are made by their
+//! own adapters, which take the client alone ([`HttpClient::reqwest_client`]).
 //!
 //! When moving a call site off Swift's URLSession: if the parsing already
 //! lives here, export *transport + parse* as one async fn rather than handing
@@ -102,8 +104,8 @@ fn or_blocked(built: reqwest::Result<Client>) -> Client {
 fn try_build_client(proxy_url: Option<&str>) -> reqwest::Result<Client> {
     // `https_only` is not set: loopback nodes and a node on the user's own
     // network are plain HTTP. A user's endpoint is held to
-    // `allows_plain_http` where it is added, and no row of the catalog is
-    // plain HTTP.
+    // `allows_plain_http` where it is added, and a test of the catalog holds
+    // that no row of it is plain HTTP.
     let mut builder = Client::builder()
         .connect_timeout(CONNECT_TIMEOUT)
         .timeout(Duration::from_secs(30))
@@ -323,9 +325,11 @@ impl HttpClient {
     /// Clone the inner reqwest client (cheap — it is an Arc internally).
     /// Callers must NOT hold this across a lock boundary.
     fn get_client(&self) -> Client {
-        // The one choke point every request passes through, so a caller that
-        // reaches for a client without checking the guards below still cannot
-        // send in the clear, or before the stored Tor setting is known.
+        // The one choke point every HTTP request passes through, so a caller
+        // that reaches for a client without checking the guards below still
+        // cannot send in the clear, or before the stored Tor setting is known.
+        // A connection that is not HTTP (gRPC, a Litecoin peer) is dialled by
+        // `api::tcp`, under the same guard.
         crate::api::tor::with_routing_guard(|held| {
             if held.is_some() {
                 BLOCKED_CLIENT.clone()
@@ -916,12 +920,23 @@ impl<T> Answers<T, ApiError> {
         match self.given.pop() {
             None => Err(self.failure()),
             Some(answer) if !silent && self.late == 0 => Ok(answer),
-            Some(_) => Err(ApiError::Transport(
-                "Only one of the network's servers answered, and this takes two that agree. Try again."
-                    .into(),
-            )),
+            Some(_) => Err(one_of_several()),
         }
     }
+}
+
+/// Why one server's answer is refused where the network has another that
+/// gave none.
+pub(crate) fn one_of_several() -> ApiError {
+    ApiError::Transport(
+        "Only one of the network's servers answered, and this takes two that agree. Try again."
+            .into(),
+    )
+}
+
+/// Why two servers' answers for one value are refused where they differ.
+pub(crate) fn servers_disagree() -> ApiError {
+    ApiError::rejected("The network's servers disagree, so this cannot be relied on. Try again.")
 }
 
 /// The answer two servers give alike, or the only server there is gives,
@@ -968,9 +983,7 @@ where
         return Ok(asked.given.swap_remove(index));
     }
     if asked.given.len() > 1 {
-        return Err(ApiError::rejected(
-            "The network's servers disagree, so this cannot be relied on. Try again.",
-        ));
+        return Err(servers_disagree());
     }
     asked.only()
 }

@@ -508,7 +508,9 @@ pub struct DashboardPins {
 ///
 /// Non-secret metadata about the secret store's contents, kept with the wallet
 /// so rendering a wallet reads no Keychain item. Only an import writes a
-/// wallet's secret, and it records this in the same commit.
+/// wallet's secret, and it records this in the same commit, from the same
+/// password. It says whether to ask for the password; what the store holds
+/// decides how the secret opens.
 #[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq, uniffi::Enum)]
 #[serde(rename_all = "camelCase", tag = "kind")]
 pub enum WalletSigning {

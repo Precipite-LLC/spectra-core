@@ -598,56 +598,11 @@ impl EvmClient {
         )
     }
 
-    /// Whether a transaction other than `hashes` took `nonce` of `address`
-    /// for good: every endpoint that answers, on this network, counts the
-    /// nonce used in a block that no longer changes, and has no receipt for
-    /// any of them. One that does not agree makes it `false`; an error means
-    /// that fewer than two servers answered, or not the only one there is.
-    pub(crate) async fn nonce_used_by_another(
-        &self,
-        address: &str,
-        nonce: u64,
-        hashes: &[String],
-    ) -> Result<bool, ApiError> {
-        use crate::api::http::{server, servers};
-        let answers = futures::future::join_all(self.endpoints.iter().map(|url| async move {
-            let node = self.node(url.clone());
-            node.verify_network().await?;
-            if node.fetch_settled_nonce(address).await? <= nonce {
-                return Ok(false);
-            }
-            for hash in hashes {
-                let receipt = node
-                    .call("eth_getTransactionReceipt", json!([hash]))
-                    .await?;
-                if !receipt.is_null() {
-                    return Ok(false);
-                }
-            }
-            Ok(true)
-        }))
-        .await;
-        let mut agreed = std::collections::BTreeSet::new();
-        let mut failure = ApiError::NoEndpoint;
-        for (url, answer) in self.endpoints.iter().zip(answers) {
-            match answer {
-                Ok(true) => _ = agreed.insert(server(url)),
-                Ok(false) => return Ok(false),
-                Err(error) => failure = error,
-            }
-        }
-        if agreed.len() >= servers(&self.endpoints).clamp(1, 2) {
-            Ok(true)
-        } else {
-            Err(failure)
-        }
-    }
-
     /// The next nonce counting only transactions in the `finalized` block,
     /// which the execution API defines as one that cannot be re-orged, or
     /// where a node refuses that tag, in the block [`SETTLED_DEPTH`] below
     /// its latest.
-    async fn fetch_settled_nonce(&self, address: &str) -> Result<u64, ApiError> {
+    pub(crate) async fn fetch_settled_nonce(&self, address: &str) -> Result<u64, ApiError> {
         match self.transaction_count(address, "finalized").await {
             Err(ApiError::Rejected(_) | ApiError::Status { .. } | ApiError::Decode(_)) => {
                 let block = self

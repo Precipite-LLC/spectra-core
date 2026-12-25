@@ -283,18 +283,28 @@ impl WalletService {
             // it: its bandwidth, or both activation fees where it is not yet
             // on the network. With none named, both activation fees.
             let to = recipient.map(|(to, _)| to);
-            let state = client
-                .fetch_trc10_transfer_state(&contract_address, &address, to, 512)
-                .await?;
+            let (state, decimals) = tokio::try_join!(
+                async {
+                    let state = client
+                        .fetch_trc10_transfer_state(&contract_address, &address, to, 512)
+                        .await?;
+                    Ok::<_, SpectraBridgeError>(state)
+                },
+                self.token_decimals(chain, &contract_address, MetadataRead::Fresh),
+            )?;
             if state.native_balance < state.fee_budget_sun {
                 return Err(SpectraBridgeError::failure(
                     "Insufficient TRX for the TRC-10 bandwidth and account activation budget",
                 ));
             }
+            let balance = crate::amount::decimal::from_units(
+                u128::from(state.token.balance_raw),
+                u32::from(decimals),
+            );
             return Ok(SendPreview {
                 estimated_network_fee: trx(u128::from(state.fee_budget_sun)),
-                max_sendable: state.token.balance_display.clone(),
-                spendable_balance: state.token.balance_display,
+                max_sendable: balance.clone(),
+                spendable_balance: balance,
                 fee_basis: Some(match to {
                     Some(_) => crate::error::LocalizableMessage::sentence(
                         "TRC-10 paid bandwidth, or activating a recipient not yet on the network",
@@ -367,20 +377,17 @@ impl WalletService {
             });
         }
 
-        // A TRC-20's decimals are the contract's. `fetch_trc20_balance` reads
-        // `decimals()` alongside the balance; the fixed `1e6` that stood here
-        // is TRX's own scale, and reported an 18-decimal token as 10^12 times
-        // the holding it actually is. Energy is paid in TRX, so the whole
-        // token balance is spendable.
-        let token = client
-            .fetch_trc20_balance(&contract_address, &address)
-            .await
-            .map_err(SpectraBridgeError::from)?;
-        let raw: u128 = token
-            .balance_raw
-            .parse()
-            .map_err(|_| SpectraBridgeError::failure("invalid TRC-20 balance"))?;
-        let token_balance = crate::amount::decimal::from_units(raw, u32::from(token.decimals));
+        // Energy is paid in TRX, so the whole token balance is spendable.
+        let (raw, decimals) = tokio::try_join!(
+            async {
+                let raw = client
+                    .fetch_trc20_balance_of(&contract_address, &address)
+                    .await?;
+                Ok::<_, SpectraBridgeError>(raw)
+            },
+            self.token_decimals(chain, &contract_address, MetadataRead::Fresh),
+        )?;
+        let token_balance = crate::amount::decimal::from_units(raw, u32::from(decimals));
 
         // The call priced is the transfer to the recipient named, of the
         // amount entered up to the balance (more would revert, and is the

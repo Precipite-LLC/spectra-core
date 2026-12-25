@@ -1,6 +1,7 @@
 // Sui coin merges from the Sui SDK: a token type's objects merged into one
 // with SUI paying gas, and SUI's own coins merged by paying gas with all of
-// them and keeping the gas coin.
+// them and keeping the gas coin. Both expire after epoch 11. The cancel of a
+// send keeps the one gas coin it was paid with, and expires after epoch 12.
 // node tests/vectors/generate-sui-merge-vectors.cjs
 const fs = require('node:fs');
 const { Transaction } = require('@mysten/sui/transactions');
@@ -20,14 +21,19 @@ async function main() {
   }
   const token = new Transaction();
   token.setSender(sender); token.setGasPrice(1000); token.setGasBudget(5000000);
-  token.setGasPayment([object('33', 7)]);
+  token.setGasPayment([object('33', 7)]); token.setExpiration({ Epoch: 11 });
   token.mergeCoins(token.objectRef(object('44', 8)), [token.objectRef(object('55', 9)), token.objectRef(object('66', 10))]);
   await push('token', token);
   const sui = new Transaction();
   sui.setSender(sender); sui.setGasPrice(1000); sui.setGasBudget(5000000);
-  sui.setGasPayment([object('33', 7), object('44', 8), object('55', 9)]);
+  sui.setGasPayment([object('33', 7), object('44', 8), object('55', 9)]); sui.setExpiration({ Epoch: 11 });
   sui.transferObjects([sui.gas], sui.pure.address(sender));
   await push('sui', sui);
+  const cancel = new Transaction();
+  cancel.setSender(sender); cancel.setGasPrice(1000); cancel.setGasBudget(3000000);
+  cancel.setGasPayment([object('33', 7)]); cancel.setExpiration({ Epoch: 12 });
+  cancel.transferObjects([cancel.gas], cancel.pure.address(sender));
+  await push('cancel', cancel);
   fs.writeFileSync('core/tests/fixtures/sui-merge.json', JSON.stringify({
     provenance: '@mysten/sui 1.45.2', seed: hex(Buffer.alloc(32, 1)), sender, vectors,
   }, null, 2) + '\n');

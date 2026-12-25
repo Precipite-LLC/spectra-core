@@ -35,7 +35,8 @@ use tor_rtcompat::PreferredRuntime;
 /// Tor lifecycle status surfaced to Swift via UniFFI.
 #[derive(Debug, Clone, PartialEq, serde::Serialize, uniffi::Enum)]
 pub enum TorStatus {
-    /// Tor is not running; HTTP goes direct.
+    /// Tor is not running. Requests go direct where the stored settings turn
+    /// Tor off, and nowhere otherwise.
     Stopped,
     /// Arti is bootstrapping. `percent` is 0–100.
     Bootstrapping { percent: u8 },

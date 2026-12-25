@@ -146,6 +146,7 @@ async fn prepare_sui_staking(
     owner: &str,
     target: &str,
     amount: u128,
+    last_epoch: u64,
 ) -> Result<PreparedPayload, SpectraBridgeError> {
     let chain = request.chain_id;
     let amount = u64::try_from(amount).map_err(SpectraBridgeError::invalid)?;
@@ -173,6 +174,7 @@ async fn prepare_sui_staking(
             amount,
             None,
             Chain::Sui.sui_staking_gas_budget()?,
+            last_epoch,
         )
         .await?
     } else {
@@ -184,6 +186,7 @@ async fn prepare_sui_staking(
             0,
             Some((target, &object)),
             Chain::Sui.sui_staking_gas_budget()?,
+            last_epoch,
         )
         .await?
     };
@@ -403,8 +406,15 @@ impl WalletService {
                     .await
                 }
                 Chain::Sui => {
-                    prepare_sui_staking(SuiClient::new(endpoints), request, owner, target, amount)
-                        .await
+                    prepare_sui_staking(
+                        SuiClient::new(endpoints),
+                        request,
+                        owner,
+                        target,
+                        amount,
+                        self.sui_last_epoch(chain, 1).await?,
+                    )
+                    .await
                 }
                 Chain::Aptos => {
                     let public = staking_public_key(public_key_hex, "Aptos")?;
@@ -739,6 +749,7 @@ impl WalletService {
                     }
                 }
                 PreparedPayload::Sui(prepared) if chain == Chain::Sui => {
+                    self.require_sui_epoch(chain, stored).await?;
                     let client = SuiClient::new(endpoints);
                     let amount = u64::try_from(amount).map_err(SpectraBridgeError::invalid)?;
                     client.validate_staking_system(chain).await?;
@@ -802,6 +813,7 @@ impl WalletService {
                         Chain::Sui.sui_staking_gas_budget()?,
                         client.fetch_reference_gas_price().await?,
                         &gas,
+                        prepared.last_epoch,
                     )?;
                     if expected.bytes != prepared.bytes
                         || prepared.gas_budget != Chain::Sui.sui_staking_gas_budget()?

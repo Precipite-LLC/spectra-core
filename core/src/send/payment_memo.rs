@@ -39,141 +39,120 @@ pub fn payment_memo_kinds(chain: Chain) -> Vec<PaymentMemoKind> {
     chain.payment_memo_kinds().to_vec()
 }
 
-/// `value` as a canonical decimal of `T`, or `message`.
-fn number<T: std::str::FromStr + ToString>(
-    value: &str,
-    message: &'static str,
-) -> Result<String, SendError> {
+/// `value` as a whole number of `T`, or `message`.
+fn number<T: std::str::FromStr>(value: &str, message: &'static str) -> Result<T, SendError> {
     let value = value.trim();
     if value.is_empty() || !value.bytes().all(|b| b.is_ascii_digit()) {
         return Err(SendError::invalid(message));
     }
-    value
-        .parse::<T>()
-        .map(|n| n.to_string())
-        .map_err(|_| SendError::invalid(message))
+    value.parse().map_err(|_| SendError::invalid(message))
+}
+
+/// What a memo says, read by its kind.
+enum Content<'a> {
+    Tag(u32),
+    Id(u64),
+    Text(&'a str),
+    Comment(&'a str),
+}
+
+/// The refusal of a memo of a kind payments on `chain` do not carry.
+fn not_carried(chain: Chain) -> SendError {
+    SendError::Invalid(crate::error::LocalizableMessage::new(
+        "A %@ payment carries no such destination tag or memo.",
+        [chain.chain_display_name()],
+    ))
 }
 
 impl PaymentMemo {
-    /// This memo as a payment on `chain` sends it: of a kind the network
-    /// takes, a number in range written in canonical decimal, a text within
-    /// the protocol's length.
-    pub(crate) fn validated(&self, chain: Chain) -> Result<Self, SendError> {
+    /// What this memo says on `chain`, the one place its rules are held to:
+    /// of a kind the network takes, a number in range, a text within the
+    /// protocol's length.
+    fn read(&self, chain: Chain) -> Result<Content<'_>, SendError> {
         if !chain.payment_memo_kinds().contains(&self.kind) {
-            return Err(SendError::Invalid(crate::error::LocalizableMessage::new(
-                "A %@ payment carries no such destination tag or memo.",
-                [chain.chain_display_name()],
-            )));
+            return Err(not_carried(chain));
         }
-        let value = match self.kind {
-            PaymentMemoKind::DestinationTag => number::<u32>(
-                &self.value,
+        let value = self.value.as_str();
+        Ok(match self.kind {
+            PaymentMemoKind::DestinationTag => Content::Tag(number(
+                value,
                 "A destination tag is a whole number from 0 to 4294967295.",
-            )?,
-            PaymentMemoKind::MemoId => number::<u64>(
-                &self.value,
+            )?),
+            PaymentMemoKind::MemoId => Content::Id(number(
+                value,
                 "A memo ID is a whole number from 0 to 18446744073709551615.",
-            )?,
+            )?),
             PaymentMemoKind::MemoText => {
                 let limit = chain.memo_text_limit().unwrap_or(0);
-                if self.value.is_empty() || self.value.len() > limit {
+                if value.is_empty() || value.len() > limit {
                     return Err(SendError::Invalid(crate::error::LocalizableMessage::new(
                         "A text memo is 1 to %@ bytes of text.",
                         [limit.to_string()],
                     )));
                 }
                 // A Hedera memo with a zero byte is refused by the network.
-                if chain.is_hedera() && self.value.contains('\0') {
+                if chain.is_hedera() && value.contains('\0') {
                     return Err(SendError::invalid("A text memo holds no zero byte."));
                 }
-                self.value.clone()
+                Content::Text(value)
             }
             PaymentMemoKind::Comment => {
-                if self.value.is_empty() || self.value.len() > TON_COMMENT_BYTES {
+                if value.is_empty() || value.len() > TON_COMMENT_BYTES {
                     return Err(SendError::invalid("A comment is 1 to 123 bytes of text."));
                 }
-                self.value.clone()
+                Content::Comment(value)
             }
-        };
+        })
+    }
+
+    /// This memo as a payment on `chain` sends it, a number written in
+    /// canonical decimal.
+    pub(crate) fn validated(&self, chain: Chain) -> Result<Self, SendError> {
         Ok(Self {
             kind: self.kind,
-            value,
+            value: match self.read(chain)? {
+                Content::Tag(tag) => tag.to_string(),
+                Content::Id(id) => id.to_string(),
+                Content::Text(text) | Content::Comment(text) => text.to_string(),
+            },
         })
     }
 
     /// The XRP `DestinationTag` `memo` names, if any.
     pub(crate) fn destination_tag(memo: Option<&Self>) -> Result<Option<u32>, SendError> {
-        match memo {
+        match memo.map(|memo| memo.read(Chain::Xrp)).transpose()? {
             None => Ok(None),
-            Some(Self {
-                kind: PaymentMemoKind::DestinationTag,
-                value,
-            }) => value
-                .parse()
-                .map(Some)
-                .map_err(|_| SendError::invalid("Invalid destination tag")),
-            Some(_) => Err(SendError::invalid(
-                "An XRP payment carries a destination tag, not a memo",
-            )),
+            Some(Content::Tag(tag)) => Ok(Some(tag)),
+            Some(_) => Err(not_carried(Chain::Xrp)),
         }
     }
 
     /// The Stellar memo `memo` names, if any.
     pub(crate) fn stellar(memo: Option<&Self>) -> Result<Option<StellarMemo<'_>>, SendError> {
-        match memo {
+        match memo.map(|memo| memo.read(Chain::Stellar)).transpose()? {
             None => Ok(None),
-            Some(Self {
-                kind: PaymentMemoKind::MemoText,
-                value,
-            }) if !value.is_empty()
-                && Chain::Stellar
-                    .memo_text_limit()
-                    .is_some_and(|limit| value.len() <= limit) =>
-            {
-                Ok(Some(StellarMemo::Text(value)))
-            }
-            Some(Self {
-                kind: PaymentMemoKind::MemoId,
-                value,
-            }) => value
-                .parse()
-                .map(|id| Some(StellarMemo::Id(id)))
-                .map_err(|_| SendError::invalid("Invalid memo ID")),
-            Some(_) => Err(SendError::invalid(
-                "A Stellar payment carries a text or ID memo",
-            )),
+            Some(Content::Text(text)) => Ok(Some(StellarMemo::Text(text))),
+            Some(Content::Id(id)) => Ok(Some(StellarMemo::Id(id))),
+            Some(_) => Err(not_carried(Chain::Stellar)),
         }
     }
 
     /// The text memo a Cosmos, Hedera, Cardano, Bitcoin or Algorand
     /// transaction on `chain` carries for `memo`, empty when it names none.
     pub(crate) fn text(memo: Option<&Self>, chain: Chain) -> Result<&str, SendError> {
-        match memo {
+        match memo.map(|memo| memo.read(chain)).transpose()? {
             None => Ok(""),
-            Some(Self {
-                kind: PaymentMemoKind::MemoText,
-                value,
-            }) if !value.is_empty()
-                && !(chain.is_hedera() && value.contains('\0'))
-                && chain
-                    .memo_text_limit()
-                    .is_some_and(|limit| value.len() <= limit) =>
-            {
-                Ok(value)
-            }
-            Some(_) => Err(SendError::invalid("This transaction carries a text memo")),
+            Some(Content::Text(text)) => Ok(text),
+            Some(_) => Err(not_carried(chain)),
         }
     }
 
     /// The TON comment `memo` names, if any.
     pub(crate) fn ton_comment(memo: Option<&Self>) -> Result<Option<&str>, SendError> {
-        match memo {
+        match memo.map(|memo| memo.read(Chain::Ton)).transpose()? {
             None => Ok(None),
-            Some(Self {
-                kind: PaymentMemoKind::Comment,
-                value,
-            }) if !value.is_empty() && value.len() <= TON_COMMENT_BYTES => Ok(Some(value)),
-            Some(_) => Err(SendError::invalid("A TON payment carries a text comment")),
+            Some(Content::Comment(comment)) => Ok(Some(comment)),
+            Some(_) => Err(not_carried(Chain::Ton)),
         }
     }
 }

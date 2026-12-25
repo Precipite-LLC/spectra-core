@@ -163,6 +163,60 @@ async fn a_busy_node_passes_the_transaction_to_the_next() {
     assert_eq!(*taker.received.lock().unwrap(), [vec![4u8]]);
 }
 
+/// A node that was sent the transaction and gave no answer may have taken
+/// it, and the network charges for each node's copy that reaches consensus:
+/// the next is sent its own only after it can have heard of the first, which
+/// it then refuses as a duplicate, free.
+#[tokio::test]
+async fn a_node_that_gives_no_answer_is_given_time_to_pass_it_on() {
+    let taken = Arc::new(std::sync::Mutex::new(None::<std::time::Instant>));
+    let taking = taken.clone();
+    let silent = test_node::start(move |_| {
+        *taking.lock().unwrap() = Some(std::time::Instant::now());
+        test_node::SILENT
+    })
+    .await;
+    // It hears of what the first took a tenth of a second later.
+    let answers = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let answered = answers.clone();
+    let next = test_node::start(move |_| {
+        let heard = taken
+            .lock()
+            .unwrap()
+            .is_some_and(|at| at.elapsed() >= Duration::from_millis(100));
+        let code = if heard { 11 } else { 0 };
+        answered.lock().unwrap().push(code);
+        code
+    })
+    .await;
+    let server = book(&[("0.0.3", silent.port), ("0.0.4", next.port)]).await;
+    client(&server)
+        .submit(
+            &[(id("0.0.3"), vec![3]), (id("0.0.4"), vec![4])],
+            "0.0.1234-1795522566-435000006",
+        )
+        .await
+        .unwrap();
+    assert_eq!(*silent.received.lock().unwrap(), [vec![3u8]]);
+    assert_eq!(*answers.lock().unwrap(), [11]);
+
+    // TRANSACTION_EXPIRED at the next is no refusal of the first's copy.
+    let expired = test_node::start(|_| 4).await;
+    let server = book(&[("0.0.3", silent.port), ("0.0.4", expired.port)]).await;
+    let error = client(&server)
+        .submit(
+            &[(id("0.0.3"), vec![3]), (id("0.0.4"), vec![4])],
+            "0.0.1234-1795522566-435000006",
+        )
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(&error, ApiError::Transport(message)
+            if message.contains("TRANSACTION_EXPIRED") && message.contains("0.0.3 did not answer")),
+        "{error}"
+    );
+}
+
 #[tokio::test]
 async fn a_refusal_ends_the_submission() {
     let refuser = test_node::start(|_| 10).await;

@@ -58,6 +58,22 @@ pub(crate) fn transaction_hash(network_passphrase: &[u8], tx_xdr: &[u8]) -> [u8;
     Sha256::digest(&payload).into()
 }
 
+/// The hash `envelope`, which this module signed, lands under. `None` where
+/// it states another sequence number than `sequence`.
+pub(crate) fn hash_of_signed(
+    network_passphrase: &[u8],
+    envelope: &[u8],
+    sequence: u64,
+) -> Option<String> {
+    /// The one signature: their count, its key's hint, its length and itself.
+    const SIGNATURES: usize = 4 + 4 + 4 + 64;
+    // After the envelope type.
+    let tx_xdr = envelope.get(4..envelope.len().checked_sub(SIGNATURES)?)?;
+    // After the source account and the fee too.
+    (envelope.get(44..52)? == sequence.to_be_bytes())
+        .then(|| hex::encode(transaction_hash(network_passphrase, tx_xdr)))
+}
+
 /// A signed `TransactionEnvelope` and the hash the network names it by.
 pub(crate) struct SignedEnvelope {
     pub envelope: Vec<u8>,

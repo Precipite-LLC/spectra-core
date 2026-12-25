@@ -228,23 +228,34 @@ async fn every_page_of_trust_lines_is_read_at_one_ledger() {
     assert_eq!(asked[1]["ledger_index"], 88_888);
 }
 
-/// An account root carrying the Sponsor amendment's fields (XLS-68), whose
-/// reserve core does not count, is refused rather than read as an
-/// unsponsored account's reserve.
+/// Under the Sponsor amendment (XLS-68) the reserve is rippled's: an owner
+/// reserve per object owned or sponsored less those sponsored for the
+/// account, and a base reserve per account sponsored and for its own unless
+/// another sponsors it. Counts the ledger cannot hold are refused.
 #[tokio::test]
-async fn a_sponsored_reserve_is_refused_rather_than_miscounted() {
+async fn a_reserve_counts_what_the_account_sponsors_and_not_what_is_sponsored_for_it() {
     use wiremock::{Request, matchers::any};
     const HOLDER: &str = "rHb9CJAWyB4rj91VRWn96DkukG4bwdtyTh";
-    for sponsorship in [
-        None,
-        Some(("Sponsor", json!("rhub8VRN55s94qWKDv6jmDy1pUykJzF3wq"))),
-        Some(("SponsoredOwnerCount", json!(1))),
-        Some(("SponsoringOwnerCount", json!(1))),
-        Some(("SponsoringAccountCount", json!(1))),
+    const SPONSOR: &str = "rhub8VRN55s94qWKDv6jmDy1pUykJzF3wq";
+    for (sponsorship, expected) in [
+        (json!({}), Some(2_000_000)),
+        (json!({"SponsoredOwnerCount": 2}), Some(1_600_000)),
+        (json!({"SponsoringOwnerCount": 4}), Some(2_800_000)),
+        (json!({"SponsoringAccountCount": 3}), Some(5_000_000)),
+        (json!({"Sponsor": SPONSOR}), Some(1_000_000)),
+        (
+            json!({"Sponsor": SPONSOR, "SponsoredOwnerCount": 2,
+                "SponsoringOwnerCount": 4, "SponsoringAccountCount": 3}),
+            Some(4_400_000),
+        ),
+        (json!({"SponsoredOwnerCount": 6}), None),
+        (json!({"SponsoringOwnerCount": 4_294_967_296u64}), None),
+        (json!({"SponsoringAccountCount": "3"}), None),
+        (json!({"Sponsor": "nobody"}), None),
     ] {
-        let mut root = json!({"Balance": "50000000", "Sequence": 5, "OwnerCount": 2, "Flags": 0});
-        if let Some((field, value)) = &sponsorship {
-            root[*field] = value.clone();
+        let mut root = json!({"Balance": "50000000", "Sequence": 5, "OwnerCount": 5, "Flags": 0});
+        for (field, value) in sponsorship.as_object().unwrap() {
+            root[field] = value.clone();
         }
         let server = MockServer::start().await;
         Mock::given(any())
@@ -264,11 +275,11 @@ async fn a_sponsored_reserve_is_refused_rather_than_miscounted() {
         let state = XrplClient::new(Arc::new(vec![server.uri()]))
             .fetch_reserve_state(HOLDER)
             .await;
-        match sponsorship {
-            None => assert_eq!(state.unwrap().reserve(), 1_400_000),
-            Some((field, _)) => assert!(
-                matches!(&state, Err(ApiError::Decode(reason)) if reason.contains(field)),
-                "{field}: {state:?}"
+        match expected {
+            Some(reserve) => assert_eq!(state.unwrap().reserve(), reserve, "{sponsorship}"),
+            None => assert!(
+                matches!(&state, Err(ApiError::Decode(_))),
+                "{sponsorship}: {state:?}"
             ),
         }
     }

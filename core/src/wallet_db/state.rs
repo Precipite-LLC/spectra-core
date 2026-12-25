@@ -31,6 +31,7 @@ pub(crate) struct AppStateChanges {
     wallets: Vec<(usize, WalletState)>,
     removed_wallets: Vec<String>,
     secret_deletions: Vec<String>,
+    imported: Vec<String>,
     addresses: Vec<(usize, AddressBookEntry, String)>,
     removed_addresses: Vec<String>,
     meta: Vec<(&'static str, Option<String>)>,
@@ -56,6 +57,7 @@ impl AppStateChanges {
             wallets: vec![],
             removed_wallets: vec![],
             secret_deletions: vec![],
+            imported: vec![],
             addresses: vec![],
             removed_addresses: vec![],
             meta: vec![],
@@ -126,6 +128,14 @@ impl AppStateChanges {
         self.secret_deletions = wallet_ids;
     }
 
+    /// Take the wallets an import put on the deletion list
+    /// ([`expect_import`]) off it, in the transaction that saves them. The
+    /// save fails for one that is no longer on it: another process has
+    /// deleted its secrets.
+    pub(crate) fn finish_import(&mut self, wallet_ids: Vec<String>) {
+        self.imported = wallet_ids;
+    }
+
     pub(crate) fn save(self, database: &WalletDatabase) -> Result<(), DbError> {
         with_conn(database, |conn| {
             // The secret-deletion guard reads before writing wallet rows.
@@ -136,15 +146,16 @@ impl AppStateChanges {
             )
             .map_err(DbError::from)?;
             let updated_at = now_secs();
+            for id in &self.imported {
+                if !is_to_be_deleted(&tx, id)? {
+                    return Err(DbError::Invalid(format!(
+                        "the secrets of wallet {id} were deleted before it was saved"
+                    )));
+                }
+                remove_secret_deletion(&tx, id)?;
+            }
             for (_, wallet) in &self.wallets {
-                let pending: bool = tx
-                    .query_row(
-                        "SELECT EXISTS(SELECT 1 FROM wallet_secret_deletions WHERE wallet_id = ?1)",
-                        params![wallet.id],
-                        |row| row.get(0),
-                    )
-                    .map_err(DbError::from)?;
-                if pending {
+                if is_to_be_deleted(&tx, &wallet.id)? {
                     return Err(DbError::Invalid(format!(
                         "wallet {} still has pending secret cleanup; its ID cannot be reused",
                         wallet.id
@@ -236,6 +247,8 @@ impl AppStateChanges {
     }
 }
 
+/// The wallets whose secrets are to be deleted: removed ones, and ones whose
+/// import has not finished.
 pub(crate) fn pending_secret_deletions(database: &WalletDatabase) -> Result<Vec<String>, DbError> {
     with_conn(database, |conn| {
         let mut statement = conn
@@ -249,18 +262,63 @@ pub(crate) fn pending_secret_deletions(database: &WalletDatabase) -> Result<Vec<
     })
 }
 
-pub(crate) fn complete_secret_deletion(
+/// Put wallets about to be imported on the list of secrets to delete, before
+/// any of theirs is stored: an import cut off before
+/// [`AppStateChanges::finish_import`] leaves them there for the next cleanup.
+pub(crate) fn expect_import(
     database: &WalletDatabase,
-    wallet_id: &str,
+    wallet_ids: &[String],
 ) -> Result<(), DbError> {
     with_conn(database, |conn| {
-        conn.execute(
-            "DELETE FROM wallet_secret_deletions WHERE wallet_id = ?1",
-            params![wallet_id],
-        )
-        .map_err(DbError::from)?;
+        let tx = conn.unchecked_transaction().map_err(DbError::from)?;
+        for id in wallet_ids {
+            tx.execute(
+                "INSERT OR IGNORE INTO wallet_secret_deletions (wallet_id) VALUES (?1)",
+                params![id],
+            )
+            .map_err(DbError::from)?;
+        }
+        tx.commit().map_err(DbError::from)
+    })
+}
+
+/// Run `delete` for a wallet still on the list, and take it off. The store is
+/// held against other processes meanwhile: one of them may have finished an
+/// import since the list was read, and its wallet keeps its secrets.
+pub(crate) fn complete_secret_deletion<E: From<DbError>>(
+    database: &WalletDatabase,
+    wallet_id: &str,
+    delete: impl FnOnce() -> Result<(), E>,
+) -> Result<(), E> {
+    with_conn(database, |conn| {
+        let tx =
+            rusqlite::Transaction::new_unchecked(conn, rusqlite::TransactionBehavior::Immediate)
+                .map_err(DbError::from)?;
+        if is_to_be_deleted(&tx, wallet_id)? {
+            delete()?;
+            remove_secret_deletion(&tx, wallet_id)?;
+        }
+        tx.commit().map_err(DbError::from)?;
         Ok(())
     })
+}
+
+fn is_to_be_deleted(conn: &rusqlite::Connection, wallet_id: &str) -> Result<bool, DbError> {
+    conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM wallet_secret_deletions WHERE wallet_id = ?1)",
+        params![wallet_id],
+        |row| row.get(0),
+    )
+    .map_err(DbError::from)
+}
+
+fn remove_secret_deletion(conn: &rusqlite::Connection, wallet_id: &str) -> Result<(), DbError> {
+    conn.execute(
+        "DELETE FROM wallet_secret_deletions WHERE wallet_id = ?1",
+        params![wallet_id],
+    )
+    .map_err(DbError::from)?;
+    Ok(())
 }
 
 /// Explicit snapshot replacement (imports and standalone store callers).

@@ -52,7 +52,8 @@ pub(crate) struct StoredWallets {
     /// Wallets another table names and `wallets` does not: ones whose row is
     /// lost, or removed ones that left something behind.
     pub mentioned: Vec<String>,
-    /// Removed wallets whose secrets are still due for deletion.
+    /// Wallets removed, or cut off while importing, whose secrets are still
+    /// due for deletion.
     pub removed: Vec<String>,
 }
 

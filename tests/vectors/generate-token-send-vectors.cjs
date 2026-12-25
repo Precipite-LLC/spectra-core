@@ -31,7 +31,7 @@ async function main() {
   for (const count of [1, 2]) {
     const tx = new Transaction();
     tx.setSender(key.toSuiAddress()); tx.setGasPrice(1000); tx.setGasBudget(10000000);
-    tx.setGasPayment([object('33', 7)]);
+    tx.setGasPayment([object('33', 7)]); tx.setExpiration({ Epoch: 11 });
     const amount = tx.pure.u64(123456789); const recipient = tx.pure.address(address('22'));
     const first = tx.objectRef(object('44', 8));
     if (count === 2) tx.mergeCoins(first, [tx.objectRef(object('55', 9))]);

@@ -395,6 +395,57 @@ fn a_local_monero_transfer_normalizes_like_an_adapters() {
     assert_eq!(row.timestamp, 1_700_000_020.0);
 }
 
+/// A transaction the indexer lists that does not read is left out and logged,
+/// and hides none of the others; one on another network refuses the page.
+#[tokio::test]
+async fn a_transaction_that_does_not_read_is_logged_and_hides_no_other() {
+    use serde_json::json;
+    use wiremock::{Mock, MockServer, Request, ResponseTemplate, matchers::any};
+    const ADDRESS: &str = "4TPMQLUIBMQ6ILR4FSBEWJACEOYJVYZ7PWL333KL47DHVT6TJHH55E5WWE";
+    const SENDER: &str = "Y76M3MSY6DKBRHBL7C3NNDXGS5IIMQVQVUAB6MP4XEMMGVF2QWNPL226CA";
+    const MAINNET: &str = "wGHE2Pwdvd7S12BL5FaOP20EGYesN73ktiC1qzkkit8=";
+    const TESTNET: &str = "SGO1GKSzyE7IEPItTxCByw9x8FmnrCDexi9/cOUJOiI=";
+    let server = MockServer::start().await;
+    Mock::given(any())
+        .respond_with(|request: &Request| {
+            let row = |id: &str, genesis: &str, amount: Value| {
+                json!({"id": id, "genesis-hash": genesis, "tx-type": "pay", "sender": SENDER,
+                    "confirmed-round": 67_257_669, "round-time": 1_795_521_298,
+                    "payment-transaction": {"receiver": ADDRESS, "amount": amount}})
+            };
+            let answer = if request.url.path() == "/v2/blocks/0" {
+                json!({"genesis-id": "mainnet-v1.0", "genesis-hash": MAINNET})
+            } else if request.url.query().unwrap().contains("next=") {
+                json!({"transactions": [row("D", MAINNET, json!(1)), row("E", TESTNET, json!(1))]})
+            } else {
+                json!({"transactions": [row("A", MAINNET, json!(5)),
+                    row("B", MAINNET, Value::Null), row("C", MAINNET, json!(7))]})
+            };
+            ResponseTemplate::new(200).set_body_json(answer)
+        })
+        .mount(&server)
+        .await;
+    let service = crate::service::loopback_service::open().await;
+    service
+        .use_endpoint(
+            Chain::Algorand,
+            EndpointApi::AlgorandIndexer,
+            &[EndpointCapability::History],
+            &server.uri(),
+        )
+        .await;
+    let read = |cursor| service.fetch_history_entries(Chain::Algorand, ADDRESS, cursor);
+    let page = read(None).await.unwrap();
+    let ids: Vec<_> = page.items.iter().map(|entry| entry.txid.as_str()).collect();
+    assert_eq!(ids, ["A", "C"]);
+    let logs = service.diagnostic_state().await.logs;
+    assert_eq!(
+        logs[0].input.message,
+        "Transactions that could not be read were left out: 1"
+    );
+    assert!(read(Some("next")).await.is_err());
+}
+
 /// No keyless source answers Substrate history: asking is an error, never an
 /// empty list.
 #[tokio::test]

@@ -19,7 +19,7 @@ async function main() {
  const sui = Ed25519Keypair.deriveKeypair(mnemonic);
  const tx = new SuiTransaction(); tx.setSender(sui.toSuiAddress()); tx.setGasPrice(1000); tx.setGasBudget(10000000);
  const digest = '11111111111111111111111111111111';
- tx.setGasPayment([{ objectId:'0x'+'33'.repeat(32),version:'7',digest }]);
+ tx.setGasPayment([{ objectId:'0x'+'33'.repeat(32),version:'7',digest }]); tx.setExpiration({ Epoch:11 });
  const [coin] = tx.splitCoins(tx.gas, [tx.pure.u64(123456789)]); tx.transferObjects([coin],tx.pure.address('0x'+'22'.repeat(32)));
  const bytes = await tx.build(); const signed = await sui.signTransaction(bytes);
  fixtures.sui = { address:sui.toSuiAddress(), public_key:hex(sui.getPublicKey().toRawBytes()), raw:hex(bytes), signature:signed.signature, transaction_digest:await tx.getDigest() };

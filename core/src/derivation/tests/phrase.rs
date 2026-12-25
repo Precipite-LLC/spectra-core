@@ -226,6 +226,19 @@ fn ton_mnemonics_restore_ton_cryptos_keys_and_every_wallet_version() {
     }
 }
 
+/// A phrase typed with capitals and stray spaces is the wallet ton-crypto
+/// derives from it, not one of the text as it was typed.
+#[test]
+fn a_ton_mnemonic_is_derived_as_it_was_checked() {
+    let vector = &ton_fixtures()["respelled"];
+    let typed = text(vector, "mnemonic");
+    assert_ne!(typed, typed.to_lowercase());
+    assert!(check_phrase(Chain::Ton, &typed, None).is_ok());
+    let keys = derive(Chain::Ton, &typed, None);
+    assert_eq!(keys.public_key_hex.unwrap(), text(vector, "public_key"));
+    assert_eq!(*keys.private_key_hex.unwrap(), text(vector, "private_key"));
+}
+
 #[test]
 fn a_password_protected_ton_mnemonic_needs_its_password() {
     let vector = &ton_fixtures()["password_protected"];

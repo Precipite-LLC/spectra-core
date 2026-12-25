@@ -119,8 +119,9 @@ impl Chain {
     /// legacy network the most its `eth_gasPrice` may be: a suggestion above
     /// it is refused rather than priced into a transaction. 500 gwei, the most
     /// go-ethereum's own oracle suggests (`DefaultMaxPrice`), or, where more,
-    /// ten times the highest suggestion the network's fee history showed,
-    /// rounded up to 1, 2 or 5 times a power of ten
+    /// ten times the highest suggestion the network's fee history showed, or
+    /// its blocks' transactions where the nodes keep little of one, rounded
+    /// up to 1, 2 or 5 times a power of ten
     /// (audits/networks/evm-tips.json). The suggestion sampled is the tip
     /// itself, the median of four blocks' rewards (one block, whose few
     /// transactions set its percentile, had suggested up to 114,901 gwei on
@@ -130,20 +131,18 @@ impl Chain {
     pub(crate) fn evm_max_priority_fee_wei(self) -> u128 {
         const GWEI: u128 = 1_000_000_000;
         GWEI * match self {
-            Self::Peaq | Self::Sei => 100_000,
-            Self::Chiliz => 50_000,
-            Self::Flare | Self::ZeroGGalileo => 20_000,
+            Self::Cronos | Self::Peaq | Self::Sei => 100_000,
+            Self::Chiliz | Self::Flare => 50_000,
+            Self::ZeroGGalileo => 20_000,
             Self::Xdc | Self::Polygon => 10_000,
             Self::Kaia
             | Self::Mantle
-            | Self::Cronos
             | Self::Berachain
             | Self::Monad
             | Self::PolygonAmoy
             | Self::KavaEvm
             | Self::EthereumClassicMordor => 5_000,
-            Self::Arc | Self::ZeroG => 2_000,
-            Self::Avalanche => 1_000,
+            Self::Avalanche | Self::Arc | Self::ZeroG => 2_000,
             _ => 500,
         }
     }

@@ -215,7 +215,7 @@ impl WalletService {
                 for wallet in states {
                     crate::store::state::upsert_wallet_in_place(&mut snapshot, wallet);
                 }
-                let changes =
+                let mut changes =
                     crate::wallet_db::AppStateChanges::between(Some(&previous), &snapshot)?;
                 let secrets = if is_watch_only && scan_key.is_none() {
                     None
@@ -228,6 +228,20 @@ impl WalletService {
                     (Some(store), Some(id)) => crate::secrets::wallet::load_scan_key(&**store, id)?,
                     _ => None,
                 };
+                // The new wallets' secrets are to be deleted until the save
+                // that names those wallets, so an import cut off in between
+                // leaves none behind. An upgraded wallet is saved already,
+                // and what is stored for it goes with it.
+                if secrets.is_some() && upgrade.is_none() {
+                    let ids: Vec<String> = wallets.iter().map(|wallet| wallet.id.clone()).collect();
+                    changes.finish_import(ids.clone());
+                    let target = database.clone();
+                    tokio::task::spawn_blocking(move || {
+                        crate::wallet_db::expect_import(&target, &ids)
+                    })
+                    .await
+                    .map_err(SpectraBridgeError::failure)??;
+                }
                 let result: Result<(), SpectraBridgeError> = async {
                     if let Some(id) = &rescan {
                         crate::wallet_db::delete_sqlite_files(

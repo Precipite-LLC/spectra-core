@@ -106,8 +106,8 @@ pub enum WalletCommand {
     /// untracked one with `token add`.
     HeldTokens(WalletArg),
     /// The approvals an EVM wallet has granted that still stand, ERC-20 and
-    /// Permit2 allowances and NFT collections' operators, from its indexer's
-    /// logs and a live read of each.
+    /// Permit2 allowances, approvals of one NFT and operators of a whole
+    /// collection, from its indexer's logs and a live read of each.
     Approvals(WalletArg),
     /// Build the transaction that takes an approval back; sign and broadcast
     /// it with `send sign` and `send broadcast-signed`.

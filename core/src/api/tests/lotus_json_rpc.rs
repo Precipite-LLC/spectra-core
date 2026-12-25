@@ -110,13 +110,33 @@ fn an_actor_names_its_ethereum_address_and_a_missing_one_is_none() {
     );
     assert_eq!(actor_from(&Value::Null).unwrap(), None);
     // What an ID with no actor answers is `null`; a key address with none
-    // answers this error.
-    assert!(is_actor_not_found(&ApiError::Rejected(
-        r#"lotus-json-rpc rpc error: {"code":1,"message":"resolution lookup failed (f13snrccungbofkjt377g2tr74q25j6gvnusz3s2a): resolve address f13snrccungbofkjt377g2tr74q25j6gvnusz3s2a: actor not found"}"#.into()
-    )));
-    assert!(!is_actor_not_found(&ApiError::Transport(
-        "timed out".into()
-    )));
+    // answers the first error. The next two hold its words about something
+    // else, in Lotus's `lookupInternalIDAddress` and in a message quoted.
+    let address = "f13snrccungbofkjt377g2tr74q25j6gvnusz3s2a";
+    let refused = |message: String| {
+        let error = json!({"code": 1, "message": message});
+        ApiError::Rejected(format!("lotus-json-rpc rpc error: {error}"))
+    };
+    let lookup = format!("resolution lookup failed ({address}): ");
+    for (error, missing) in [
+        (
+            refused(format!(
+                "{lookup}resolve address {address}: actor not found"
+            )),
+            true,
+        ),
+        (
+            refused(format!("{lookup}getting init actor: actor not found")),
+            false,
+        ),
+        (
+            refused("actor not found in cache, retry later".into()),
+            false,
+        ),
+        (ApiError::Transport("timed out".into()), false),
+    ] {
+        assert_eq!(is_actor_not_found(&error, address), missing, "{error}");
+    }
 }
 
 #[test]

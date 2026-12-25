@@ -27,8 +27,12 @@ pub struct RevokeArgs {
     #[arg(long)]
     spender: String,
     /// Revoke the allowance Permit2 keeps, not the token's own.
-    #[arg(long, conflicts_with = "operator")]
+    #[arg(long, conflicts_with_all = ["operator", "token_id"])]
     permit2: bool,
+    /// Revoke the approval of this one NFT of the collection, by its id in
+    /// decimal.
+    #[arg(long, conflicts_with = "operator")]
+    token_id: Option<String>,
     /// Revoke an operator of the whole NFT collection.
     #[arg(long)]
     operator: bool,
@@ -196,13 +200,14 @@ impl Report for ApprovalsReport {
             println!("  {}", out::hint("no approval stands"));
         }
         for approval in &self.approvals.approvals {
-            let may_move = match &approval.allowance {
-                Some(allowance) if !approval.unlimited => allowance.as_str(),
-                Some(_) => "unlimited",
-                None => "every NFT",
+            let may_move = match (&approval.kind, &approval.allowance) {
+                (ApprovalKind::Nft { token_id }, _) => format!("NFT {token_id}"),
+                (_, Some(allowance)) if !approval.unlimited => allowance.clone(),
+                (_, Some(_)) => "unlimited".into(),
+                (_, None) => "every NFT".into(),
             };
             let kept = match approval.kind {
-                ApprovalKind::Allowance => String::new(),
+                ApprovalKind::Allowance | ApprovalKind::Nft { .. } => String::new(),
                 ApprovalKind::Permit2 => match approval.expires_at {
                     Some(time) => format!("  in Permit2, until {time} (Unix seconds)"),
                     None => "  in Permit2".into(),
@@ -519,6 +524,8 @@ pub fn revoke(ctx: &Ctx, out: Out, args: RevokeArgs) -> CliResult<()> {
     let wallet = args.wallet.find(ctx)?;
     let approval = if args.permit2 {
         ApprovalKind::Permit2
+    } else if let Some(token_id) = args.token_id {
+        ApprovalKind::Nft { token_id }
     } else if args.operator {
         ApprovalKind::Operator
     } else {

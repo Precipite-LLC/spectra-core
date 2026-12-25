@@ -249,9 +249,11 @@ pub struct MultisigSession {
     /// transfer. "0" for a Safe, whose executing owner's transaction states
     /// its own.
     pub fee: String,
-    /// What a signer should know of the whole before signing: that `fee` is
-    /// out of proportion to what is paid, by a single-key review's rule and
-    /// at today's prices, so no part of what `review_digest` names.
+    /// What a signer should know of the whole before signing, by a
+    /// single-key review's rules: that the transaction is valid on another
+    /// network too, and that `fee` is out of proportion to what is paid. The
+    /// first is by the blocks this device's indexer names, the second at
+    /// today's prices, so neither is part of what `review_digest` names.
     pub warnings: Vec<ReviewWarning>,
     /// What the next signature reserves from its signer until the operation
     /// ends, in the network's smallest unit: a Substrate multisig's first
@@ -268,7 +270,7 @@ pub struct MultisigSession {
     pub sequence: Option<String>,
     /// When the network stops accepting it, in unix seconds.
     pub expires_at: Option<u64>,
-    /// The last ledger, slot or block that may include it, where the
+    /// The last ledger, slot, block or epoch that may include it, where the
     /// network bounds it so rather than by time.
     pub expires_at_height: Option<u64>,
     /// Enough signers signed for the network to accept it.
@@ -390,6 +392,13 @@ pub(crate) struct StoredSession {
     /// stored.
     #[serde(skip)]
     pub next_nonce: Option<u64>,
+    /// The block the newest coin a UTXO session spends was confirmed in, as
+    /// this device's indexer named it when the session was built or opened,
+    /// never as a cosigner wrote it. `None` where the indexer does not list
+    /// every one of them, where the network's servers do not agree on it
+    /// ([`WalletService::agreed_newest_block`]), and for what is opened
+    /// where no other network shares the account's coins.
+    pub newest_input: Option<u64>,
     pub body: SessionBody,
 }
 
@@ -404,6 +413,7 @@ impl StoredSession {
             unresolved: false,
             failed: false,
             next_nonce: None,
+            newest_input: None,
             body,
         }
     }
@@ -920,12 +930,12 @@ impl WalletService {
             }
             SessionBody::Substrate(session) => self::substrate::unlanded(session, hash),
             SessionBody::Ton(session) => self.ton_session_unlanded(&wallet, session, hash).await?,
-            // Nothing bounds when a Bitcoin-family or Sui transaction may
-            // land, and a Safe's is its executor's send.
-            SessionBody::Psbt { .. }
-            | SessionBody::P2sh(_)
-            | SessionBody::Sui(_)
-            | SessionBody::Safe(_) => UnlandedSend::Open,
+            SessionBody::Sui(session) => self.sui_session_unlanded(&wallet, session, hash).await?,
+            // Nothing bounds when a Bitcoin-family transaction may land, and
+            // a Safe's is its executor's send.
+            SessionBody::Psbt { .. } | SessionBody::P2sh(_) | SessionBody::Safe(_) => {
+                UnlandedSend::Open
+            }
         }))
     }
 
@@ -1184,7 +1194,10 @@ impl WalletService {
             inputs: review.inputs,
             outputs: review.outputs,
             fee: review.fee,
-            warnings: warnings.into_iter().collect(),
+            warnings: self::psbt::replayable(stored)
+                .into_iter()
+                .chain(warnings)
+                .collect(),
             deposit: match &stored.body {
                 SessionBody::Substrate(session) => self::substrate::deposit(session),
                 _ => None,
@@ -1354,8 +1367,13 @@ impl WalletService {
                     "The recipient is this wallet's own address.",
                 ));
             }
+            let mut newest_input = None;
             let body = match scheme {
-                MultisigScheme::SortedMulti => this.create_psbt(&wallet, &spend).await?,
+                MultisigScheme::SortedMulti => {
+                    let (body, newest) = this.create_psbt(&wallet, &spend).await?;
+                    newest_input = newest;
+                    body
+                }
                 MultisigScheme::Safe => this.create_safe(&wallet, &spend).await?,
                 MultisigScheme::TronPermissions => this.create_tron(&wallet, &spend).await?,
                 MultisigScheme::XrplSignerList => this.create_xrp(&wallet, &spend).await?,
@@ -1369,7 +1387,10 @@ impl WalletService {
                 }
                 MultisigScheme::TonMultisig => this.create_ton(&wallet, &spend).await?,
             };
-            let stored = StoredSession::new(&wallet, body);
+            let stored = StoredSession {
+                newest_input,
+                ..StoredSession::new(&wallet, body)
+            };
             let view = this.multisig_view(&wallet, &stored).await?;
             this.multisig_save(&stored).await?;
             Ok(view)

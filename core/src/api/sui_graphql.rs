@@ -63,6 +63,10 @@ const BALANCE_CHANGES: &str = "query BalanceChanges($digest: String!, $after: St
     pageInfo { hasNextPage endCursor } nodes { owner { address } coinType { repr } amount } } } }";
 const STATUS: &str = "query Status($digest: String!) { transactionEffects(digest: $digest) { \
     digest status checkpoint { sequenceNumber } } }";
+const BETWEEN: &str = "query Between($digest: String!) { epoch { epochId } \
+    transactionEffects(digest: $digest) { digest status checkpoint { sequenceNumber } } \
+    serviceConfig { availableRange(type: \"Query\", field: \"transactions\") { \
+    first { epoch { epochId } } } } }";
 const SIMULATE: &str = "query Simulate($transaction: JSON!) { \
     simulateTransaction(transaction: $transaction) { effects { status executionError { message } \
     gasEffects { gasSummary { computationCost storageCost storageRebate } } } } }";
@@ -237,6 +241,10 @@ impl SuiClient {
                 "Sui: missing reference gas price",
             )?,
         ))
+    }
+
+    pub(crate) async fn fetch_epoch(&self) -> Result<u64, ApiError> {
+        Ok(self.epoch().await?.0)
     }
 
     pub async fn fetch_reference_gas_price(&self) -> Result<u64, ApiError> {
@@ -507,6 +515,47 @@ impl SuiClient {
         crate::api::transaction_status::validate_base58_hash(digest, 32)?;
         let data = self.query(STATUS, json!({"digest": digest})).await?;
         transaction_status(&data["transactionEffects"], digest)
+    }
+
+    /// What became of the transaction `digest`, which the network can have
+    /// included only in the epochs `first` to `last`: `None` where it did in
+    /// none of them. A service answers a request from one checkpoint, so an
+    /// epoch past `last` beside no effects says that no checkpoint of those
+    /// epochs holds it. Refused before that epoch, and by a service that no
+    /// longer keeps the transactions of `first`, which has no effects to
+    /// show for one that landed there either.
+    pub(crate) async fn find_transaction_between(
+        &self,
+        digest: &str,
+        first: u64,
+        last: u64,
+    ) -> Result<Option<TransactionStatus>, ApiError> {
+        crate::api::transaction_status::validate_base58_hash(digest, 32)?;
+        let data = self.query(BETWEEN, json!({"digest": digest})).await?;
+        let effects = &data["transactionEffects"];
+        if !effects.is_null() {
+            return match transaction_status(effects, digest)? {
+                TransactionStatus::Pending => Err(ApiError::rejected(
+                    "Sui node holds the transaction outside a checkpoint",
+                )),
+                status => Ok(Some(status)),
+            };
+        }
+        if number(&data["epoch"]["epochId"], "Sui: missing epoch")? <= last {
+            return Err(ApiError::rejected(
+                "Sui node has not passed the transaction's last epoch",
+            ));
+        }
+        let kept = number(
+            &data["serviceConfig"]["availableRange"]["first"]["epoch"]["epochId"],
+            "Sui: missing the oldest epoch kept",
+        )?;
+        if kept > first {
+            return Err(ApiError::rejected(
+                "Sui node no longer keeps the epochs the transaction could land in",
+            ));
+        }
+        Ok(None)
     }
 
     /// A page of the address's transfers, newest first, read from the

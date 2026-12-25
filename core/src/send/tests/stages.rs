@@ -1809,6 +1809,7 @@ mod transfer_binding_tests {
             10_000_000,
             1_000,
             &[coin],
+            Some(11),
         )
         .unwrap();
         let mut stored = transfer(

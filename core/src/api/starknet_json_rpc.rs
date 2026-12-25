@@ -342,10 +342,21 @@ impl StarknetClient {
     /// The account's next nonce. Zero where no account is deployed yet: its
     /// deployment is the transaction that spends it.
     pub(crate) async fn fetch_nonce(&self, address: &Felt) -> Result<u64, ApiError> {
+        self.fetch_nonce_in("latest", address).await
+    }
+
+    /// [`Self::fetch_nonce`] in the last block whose state Ethereum has
+    /// accepted, which no longer changes. The sequencer can still revert one
+    /// only Starknet has.
+    pub(crate) async fn fetch_settled_nonce(&self, address: &Felt) -> Result<u64, ApiError> {
+        self.fetch_nonce_in("l1_accepted", address).await
+    }
+
+    async fn fetch_nonce_in(&self, block: &str, address: &Felt) -> Result<u64, ApiError> {
         match self
             .request(
                 "starknet_getNonce",
-                json!(["latest", rpc_felt(address)]),
+                json!([block, rpc_felt(address)]),
                 RetryProfile::ChainRead,
             )
             .await?

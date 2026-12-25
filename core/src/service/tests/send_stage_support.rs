@@ -42,6 +42,52 @@ pub(crate) async fn node_at(
     server
 }
 
+/// Esplora's answers about the transaction that etched the rune `840000:3`,
+/// divisible to `places` as an etching of `runestones.json` is: the block,
+/// the transaction at the rune's place in it, and its bytes; `None` for a
+/// read of anything else. Fractal Bitcoin's lists the block's transactions
+/// and names none by its place.
+pub(crate) fn etching_answer(
+    chain: Chain,
+    places: u64,
+    parts: &[&str],
+) -> Option<ResponseTemplate> {
+    let fixture: Value =
+        serde_json::from_str(include_str!("../../../tests/fixtures/runestones.json")).unwrap();
+    let etchings = fixture["etchings"].as_array().unwrap();
+    let script = etchings
+        .iter()
+        .find(|case| case["divisibility"] == places)
+        .and_then(|case| case["script"].as_str())
+        .unwrap();
+    let etching = bitcoin::Transaction {
+        version: bitcoin::transaction::Version::TWO,
+        lock_time: bitcoin::absolute::LockTime::ZERO,
+        input: vec![bitcoin::TxIn::default()],
+        output: vec![bitcoin::TxOut {
+            value: bitcoin::Amount::ZERO,
+            script_pubkey: hex::decode(script).unwrap().into(),
+        }],
+    };
+    let txid = etching.compute_txid().to_string();
+    let block = "84".repeat(32);
+    let lists = chain == Chain::FractalBitcoin;
+    let found = ResponseTemplate::new(200);
+    Some(match parts {
+        ["block-height", "840000"] => found.set_body_string(block),
+        ["block", _, "txid", _] if lists => ResponseTemplate::new(404),
+        ["block", hash, "txid", "3"] if *hash == block => found.set_body_string(txid),
+        ["block", hash, "txids"] if *hash == block => {
+            let other = |n: u8| hex::encode([n; 32]);
+            found.set_body_json([other(0), other(1), other(2), txid])
+        }
+        ["tx", id, "hex"] if *id == txid => {
+            found.set_body_string(bitcoin::consensus::encode::serialize_hex(&etching))
+        }
+        _ => return None,
+    })
+}
+
 /// The JSON-RPC method of each request `server` received, in order.
 pub(crate) async fn methods(server: &MockServer) -> Vec<String> {
     server
@@ -293,9 +339,28 @@ impl Wallet {
         artifact: &SendArtifact,
     ) -> Result<SendArtifact, SpectraBridgeError> {
         let endpoints = self.service.send_endpoints(artifact.id.clone()).await?;
-        self.service
+        let sent = self
+            .service
             .broadcast_send(artifact.id.clone(), endpoints)
-            .await
+            .await?;
+        // What a store moved to another device follows the send by.
+        let stored = self.service.load_send_artifact(sent.id.clone()).await?;
+        assert_eq!(
+            crate::send::signed_id::vouches_for(&stored),
+            has_a_vouching_id(&stored.prepared),
+            "{:?}",
+            sent.transaction_hash
+        );
+        Ok(sent)
+    }
+
+    /// Leave every stored send as a store moved to another device has it:
+    /// with a MAC that is not of that device's key.
+    pub(crate) fn move_to_another_device(&self) {
+        rusqlite::Connection::open(&self.database)
+            .unwrap()
+            .execute("UPDATE send_macs SET mac = ?1", [hex::encode([0u8; 32])])
+            .unwrap();
     }
 
     /// The artifact as stored now.
@@ -330,6 +395,38 @@ impl Wallet {
         )
         .unwrap();
     }
+}
+
+/// Whether the id of a transaction of this kind vouches for what proves that
+/// it never landed.
+fn has_a_vouching_id(prepared: &crate::send::stages::PreparedPayload) -> bool {
+    use crate::send::stages::PreparedPayload as P;
+    matches!(
+        prepared,
+        P::Evm(_)
+            | P::Algorand(_)
+            | P::Cardano(_)
+            | P::Vechain(_)
+            | P::Starknet(_)
+            | P::Filecoin(_)
+            | P::Tron(_)
+            | P::Sui(_)
+            | P::SuiMerge(_)
+            | P::Hedera(_)
+            | P::Xrp { .. }
+            | P::XrpIssuedPayment(_)
+            | P::XrpTrustSet(_)
+            | P::XrpAccountDelete { .. }
+            | P::Stellar { .. }
+            | P::StellarAssetPayment(_)
+            | P::StellarChangeTrust(_)
+            | P::StellarAccountMerge { .. }
+            | P::Aptos(_)
+            | P::Cosmos(_)
+            | P::Near { .. }
+            | P::NearFunctionCall(_)
+            | P::NearDeleteKey(_)
+    )
 }
 
 /// What a refusal says, for an assertion on its words.

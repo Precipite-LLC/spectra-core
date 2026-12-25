@@ -458,7 +458,7 @@ mod tor_and_rates {
             .unwrap();
         assert_eq!(
             transition.state.settings.tor_custom_proxy_address,
-            "socks5://127.0.0.1:9150"
+            "socks5://127.0.0.1:9050"
         );
 
         assert!(crate::api::tor::held_back().is_none());
@@ -469,7 +469,7 @@ mod tor_and_rates {
         assert!(state.settings.tor_use_custom_proxy);
         assert_eq!(
             state.settings.tor_custom_proxy_address,
-            "socks5://127.0.0.1:9150"
+            "socks5://127.0.0.1:9050"
         );
         assert!(crate::api::tor::held_back().is_none());
     }

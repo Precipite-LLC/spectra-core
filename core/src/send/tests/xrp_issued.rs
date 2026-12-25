@@ -230,8 +230,14 @@ async fn trust_lines_open_and_close_as_the_ledger_allows() {
     fresh.roots.get_mut(HOLDER).unwrap()["Balance"] = json!("1799999");
     let error = trust(fresh.clone(), false).await.unwrap_err();
     assert!(matches!(error, SendError::InsufficientFunds(_)), "{error}");
-    // Under two objects the ledger waives the line's reserve.
-    fresh.roots.get_mut(HOLDER).unwrap()["OwnerCount"] = json!(1);
+    // Under two objects the ledger waives the line's reserve, whether the
+    // account owns no more or another account sponsors the rest.
+    fresh.roots.get_mut(HOLDER).unwrap()["SponsoredOwnerCount"] = json!(2);
+    assert!(trust(fresh.clone(), false).await.is_ok());
+    fresh.roots.get_mut(HOLDER).unwrap()["SponsoringOwnerCount"] = json!(2);
+    let error = trust(fresh.clone(), false).await.unwrap_err();
+    assert!(matches!(error, SendError::InsufficientFunds(_)), "{error}");
+    fresh.roots.insert(HOLDER, root("1799999", 1, 0));
     assert!(trust(fresh.clone(), false).await.is_ok());
     fresh.roots.get_mut(ISSUER).unwrap()["Flags"] = json!(0x2000_0000u64);
     assert!(

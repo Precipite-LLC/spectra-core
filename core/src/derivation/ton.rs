@@ -148,11 +148,17 @@ pub(crate) fn ton_mnemonic_kind(
     })
 }
 
-/// Refuse anything a TON wallet would not restore: the wrong length, a word
-/// outside the list, a phrase that is not a TON mnemonic, or a password that
-/// does not open a password-protected one.
-pub(crate) fn check_ton_mnemonic(mnemonic: &str, password: &str) -> Result<(), DerivationError> {
-    let words: Vec<&str> = mnemonic.split_whitespace().collect();
+/// `mnemonic` as ton-crypto spells it before it derives anything
+/// (`normalizeMnemonic`): its words in lower case, one space apart. Refuses
+/// anything a TON wallet would not restore: the wrong length, a word outside
+/// the list, a phrase that is not a TON mnemonic, or a password that does not
+/// open a password-protected one.
+pub(crate) fn check_ton_mnemonic(
+    mnemonic: &str,
+    password: &str,
+) -> Result<Zeroizing<String>, DerivationError> {
+    let lowered = Zeroizing::new(mnemonic.to_lowercase());
+    let words: Vec<&str> = lowered.split_whitespace().collect();
     if words.len() != TON_MNEMONIC_WORDS {
         return Err(DerivationError::refused(
             "A TON mnemonic has 24 words, not %@.",
@@ -168,7 +174,7 @@ pub(crate) fn check_ton_mnemonic(mnemonic: &str, password: &str) -> Result<(), D
             [word.to_string()],
         ));
     }
-    let mnemonic = words.join(" ");
+    let mnemonic = Zeroizing::new(words.join(" "));
     let valid = match ton_mnemonic_kind(&mnemonic)? {
         Some(TonMnemonicKind::Basic) => password.is_empty(),
         Some(TonMnemonicKind::PasswordProtected) => {
@@ -177,7 +183,7 @@ pub(crate) fn check_ton_mnemonic(mnemonic: &str, password: &str) -> Result<(), D
         None => false,
     };
     if valid {
-        Ok(())
+        Ok(mnemonic)
     } else {
         Err(DerivationError::invalid(
             "This is not a TON mnemonic, or its password does not match.",
@@ -210,8 +216,8 @@ pub(crate) fn derive_ton_seed(
     mnemonic: &str,
     password: &str,
 ) -> Result<Zeroizing<[u8; 64]>, DerivationError> {
-    check_ton_mnemonic(mnemonic, password)?;
-    let entropy = ton_entropy(mnemonic, password)?;
+    let mnemonic = check_ton_mnemonic(mnemonic, password)?;
+    let entropy = ton_entropy(&mnemonic, password)?;
     let mut seed = Zeroizing::new([0u8; 64]);
     crate::secrets::kdf::pbkdf2_sha512(
         &*entropy,

@@ -526,7 +526,7 @@ pub(crate) fn finalize(
 /// of `scripts` lengths, every input carrying the threshold's signatures at
 /// their longest.
 pub(crate) fn estimate_size(policy: &MultisigPolicy, inputs: usize, scripts: Vec<usize>) -> usize {
-    let redeem = 3 + policy.cosigners.len() * 34;
+    let redeem = policy.witness_script_len();
     let redeem_push = redeem + if redeem > 0xff { 3 } else { 2 };
     let script_sig = 1 + policy.threshold * 74 + redeem_push;
     let input = 36 + varint(script_sig).len() + script_sig + 4;

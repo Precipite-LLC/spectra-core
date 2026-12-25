@@ -2,6 +2,38 @@
 
 What each network check found and the registry encodes, newest first. The per-network table is in [README.md](README.md); the data is in the JSON files beside it.
 
+## Tips from old blocks, and the Sponsor amendment, 2026-12-25
+
+Checked: 2026-12-25, read-only: the built-in endpoints of six networks and
+rippled. Nothing was submitted.
+
+Where nodes keep little fee history, blocks were read with their full
+transactions ([evm-tips.json](evm-tips.json), `transaction_blocks`). A block's
+25th percentile is weighted by the gas each transaction used, which only its
+receipt states: weighted by gas limits instead, one Avalanche block of
+2023-12-18 shows 190 gwei where its receipts show 1.5. The highest four-block
+median, and the ceiling it gives:
+
+| Network | Sampled | Back to | Highest median | Ceiling, before → now |
+|---|---|---|---|---|
+| Avalanche C-Chain | 24,576 blocks of fee history, 474 blocks | 2021-09 | 140 gwei | 1,000 → 2,000 gwei |
+| Flare | 24,576 of fee history, 523 blocks | 2022-08 | 2,130 (2026-01-31) | 20,000 → 50,000 |
+| peaq | 1,911 of fee history, 279 blocks | 2024-01 | 50; 6,400 on 2026-12-16 | 100,000 |
+| Sei | 97,280 of fee history | 28 days | 468; 9,950 earlier the same day | 100,000 |
+| Cronos EVM | 34,400 of fee history | 2022-06 | 5,150 (2024-01-25) | 5,000 → 100,000 |
+| ZKsync Era Testnet | every block | 2026-10-02 | 0 | 500 |
+
+ZKsync Era Testnet's base fee is 0.025 gwei in every block but the genesis one,
+which has none ([evm-base-fees.json](evm-base-fees.json)). Zeros are real ones:
+sei-chain's `getRewards`, Ethermint's `processBlock` and Frontier's fee-history
+cache each take a transaction's tip over the base fee, and a block without a
+transaction shows none.
+
+The Sponsor amendment (XLS-68) is supported by rippled 3.5.0, enabled on the
+XRP Ledger's devnet and not on mainnet or testnet (`feature`). Devnet account
+roots carry `SponsoredOwnerCount` and `SponsoringOwnerCount` as numbers, and
+leave out the counts that are zero.
+
 ## Tezos forging and Polkadot Asset Hub metadata, 2026-12-25
 
 Checked: 2026-12-25, read-only; nothing was injected.

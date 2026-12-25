@@ -979,8 +979,6 @@ impl UnisatOpenApiClient {
         })
     }
 
-    /// Submit a signed transaction: `POST /v1/indexer/local_pushtx`, which
-    /// answers with its txid.
     /// A transaction's bytes: `GET /rawtx/{txid}`, as hex.
     pub(crate) async fn fetch_raw_transaction(&self, txid: Txid) -> Result<Vec<u8>, ApiError> {
         Ok(hex::decode(
@@ -988,6 +986,8 @@ impl UnisatOpenApiClient {
         )?)
     }
 
+    /// Submit a signed transaction: `POST /v1/indexer/local_pushtx`, which
+    /// answers with its txid.
     pub(crate) async fn broadcast_raw_tx(&self, raw_tx_hex: &str) -> Result<String, ApiError> {
         let body = serde_json::json!({ "txHex": raw_tx_hex });
         race(&self.endpoints, |base| {

@@ -1376,16 +1376,15 @@ mod tests {
     #[tokio::test]
     async fn whatsonchain_broadcast_uses_adapter_base_not_operation_path() {
         let service = WalletService::new_catalog().unwrap();
-        assert_eq!(
-            *service
-                .endpoints_for(
-                    crate::registry::Chain::BitcoinSV,
-                    &[EndpointCapability::Broadcast],
-                )
-                .await
-                .unwrap(),
-            ["https://api.whatsonchain.com/v1/bsv/main"]
-        );
+        // Configured, not admitted: that would ask the live server.
+        let configured = service
+            .configured_chain_endpoints(
+                crate::registry::Chain::BitcoinSV,
+                &[EndpointCapability::Broadcast],
+            )
+            .await;
+        let urls: Vec<&str> = configured.iter().map(|e| e.url.as_str()).collect();
+        assert_eq!(urls, ["https://api.whatsonchain.com/v1/bsv/main"]);
     }
 }
 

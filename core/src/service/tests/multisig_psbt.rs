@@ -58,6 +58,11 @@ fn funding(chain: Chain, address: &str, label: &str, vout: u32, value: u64) -> (
 /// root and as Blockbook under `/api/v2`, keeping whatever is posted to it.
 /// Each output's txid is its [`funding`] transaction's, which it serves.
 async fn indexer(chain: Chain, funds: Funds, posted: Posted) -> MockServer {
+    indexer_at(chain, funds, posted, 1).await
+}
+
+/// [`indexer`], the outputs confirmed in block `height`.
+async fn indexer_at(chain: Chain, funds: Funds, posted: Posted, height: u64) -> MockServer {
     let server = MockServer::start().await;
     let served = Arc::new(std::sync::Mutex::new(HashMap::<String, String>::new()));
     Mock::given(any())
@@ -117,7 +122,7 @@ async fn indexer(chain: Chain, funds: Funds, posted: Posted) -> MockServer {
                         .iter()
                         .map(|(txid, vout, value)| json!({
                             "txid": txid, "vout": vout, "value": value,
-                            "status": {"confirmed": true, "block_height": 1},
+                            "status": {"confirmed": true, "block_height": height},
                         }))
                         .collect::<Vec<_>>()
                 ),
@@ -134,7 +139,7 @@ async fn indexer(chain: Chain, funds: Funds, posted: Posted) -> MockServer {
                         .iter()
                         .map(|(txid, vout, value)| json!({
                             "txid": txid, "vout": vout, "value": value.to_string(),
-                            "confirmations": 6, "height": 1,
+                            "confirmations": 6, "height": height,
                         }))
                         .collect::<Vec<_>>()
                 ),
@@ -143,7 +148,9 @@ async fn indexer(chain: Chain, funds: Funds, posted: Posted) -> MockServer {
                     None => return ResponseTemplate::new(404),
                 },
                 ["api", "v2", "tx", txid] => match served.lock().unwrap().get(*txid) {
-                    Some(raw) => json!({"txid": txid, "hex": raw}),
+                    Some(raw) => json!({
+                        "txid": txid, "hex": raw, "confirmations": 6, "blockHeight": height,
+                    }),
                     None => return ResponseTemplate::new(404),
                 },
                 _ => return ResponseTemplate::new(404),
@@ -497,6 +504,68 @@ async fn p2sh_change_past_the_addresses_the_wallet_reads_is_shown_as_a_payment()
             "{place:?}"
         );
         service.discard_multisig(session.id).await.unwrap();
+    }
+}
+
+/// A Bitcoin Cash session of nothing but coins from before a split says, as
+/// a single-key review does, where else its transaction is valid: on eCash,
+/// and on Bitcoin SV where no output pays P2SH, which it refuses. A cosigner
+/// is told by the blocks its own indexer names the coins in.
+#[tokio::test]
+async fn a_session_of_coins_older_than_a_split_names_the_networks_it_is_valid_on() {
+    use crate::derivation::utxo_address::{encode_cashaddr, parse_utxo_address};
+    let chain = Chain::BitcoinCash;
+    let account = Account::p2sh(chain);
+    let held = parse_utxo_address(chain, &account.at(0, 0)).unwrap();
+    let funds = Funds::default();
+    // Blockbook is asked for the address as a CashAddr.
+    funds.lock().unwrap().insert(
+        encode_cashaddr(chain, &held).unwrap(),
+        vec![("aa".repeat(32), 0, 100_000)],
+    );
+    let replayable = |networks: &[Chain]| {
+        vec![ReviewWarning::Replayable {
+            networks: networks.to_vec(),
+        }]
+    };
+    let server = indexer_at(chain, funds.clone(), Posted::default(), 556_766).await;
+    let (coordinator, _database) = service(chain, &server).await;
+    let vault = account.watch(&coordinator).await;
+    // What change would be is dust, and the fee is all of it.
+    let whole = coordinator
+        .create_multisig(
+            vault.clone(),
+            spend(&account.recipient, "0.000993", Some("1")),
+        )
+        .await
+        .unwrap();
+    assert_eq!(whole.outputs.len(), 1);
+    assert_eq!(
+        whole.warnings,
+        replayable(&[Chain::BitcoinSV, Chain::Ecash])
+    );
+    coordinator.discard_multisig(whole.id).await.unwrap();
+    let changed = coordinator
+        .create_multisig(
+            vault.clone(),
+            spend(&account.recipient, "0.0005", Some("1")),
+        )
+        .await
+        .unwrap();
+    assert_eq!(changed.outputs.len(), 2);
+    assert_eq!(changed.warnings, replayable(&[Chain::Ecash]));
+    let kept = coordinator.multisig_session(changed.id).await.unwrap();
+    assert_eq!(kept.warnings, changed.warnings);
+
+    for (height, warnings) in [(661_647, replayable(&[Chain::Ecash])), (661_648, vec![])] {
+        let server = indexer_at(chain, funds.clone(), Posted::default(), height).await;
+        let (cosigner, _database) = service(chain, &server).await;
+        let wallet = account.watch(&cosigner).await;
+        let opened = cosigner
+            .import_multisig(wallet, changed.data.clone())
+            .await
+            .unwrap();
+        assert_eq!(opened.warnings, warnings, "{height}");
     }
 }
 

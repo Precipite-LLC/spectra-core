@@ -372,6 +372,7 @@ async fn stored_wallets_reach_solana_sui_aptos_and_tron_submission() {
                     "Epoch" => graphql::epoch(10, 1000),
                     "Chain" => graphql::chain(Chain::Sui),
                     "Simulate" => graphql::simulated(true, [1_000_000, 1_976_000, 978_120]),
+                    "Status" => json!({"transactionEffects": null}),
                     "Objects" => graphql::objects(variables["owner"].as_str().unwrap(), vec![graphql::coin(
                         &format!("0x{}", "33".repeat(32)),
                         7,

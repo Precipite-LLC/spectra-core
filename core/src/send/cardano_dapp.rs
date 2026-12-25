@@ -84,6 +84,8 @@ pub(crate) struct DappTransaction {
     pub collateral: Vec<OutputReference>,
     pub outputs: Vec<DappOutput>,
     pub collateral_return: Option<DappOutput>,
+    /// What the body says a failed script takes: the collateral inputs less
+    /// the return.
     pub total_collateral: Option<u64>,
     pub fee: u64,
     pub certificates: Vec<DappCertificate>,
@@ -715,8 +717,10 @@ impl DappTransaction {
         }
         let mut collateral: Option<u64> = None;
         let mut collateral_assets: BTreeMap<CardanoAssetId, u64> = BTreeMap::new();
+        let mut collateral_balance: i128 = 0;
         for reference in &self.collateral {
             let input = resolve(reference)?;
+            collateral_balance += i128::from(input.lovelace);
             if signs(payment_credential(&input.address)) {
                 collateral = Some(collateral.unwrap_or(0).saturating_add(input.lovelace));
                 for (asset, quantity) in &input.assets {
@@ -724,6 +728,22 @@ impl DappTransaction {
                     *held = held.saturating_add(*quantity);
                 }
             }
+        }
+        if let Some(back) = &self.collateral_return {
+            collateral_balance -= i128::from(back.lovelace);
+        }
+        // What the inputs hold is a server's word, and what a failed script
+        // takes of them goes to the fee, where no output shows it. A body
+        // that names the total is held to it, as the ledger holds it
+        // (`validateCollateralEqBalance`), so no server understates it.
+        if self.runs_scripts
+            && self
+                .total_collateral
+                .is_some_and(|total| i128::from(total) != collateral_balance)
+        {
+            return Err(invalid(
+                "The transaction's collateral is not the total it names; Spectra does not sign it.",
+            ));
         }
         let own_return = self
             .collateral_return

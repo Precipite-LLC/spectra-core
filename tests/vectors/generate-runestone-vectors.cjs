@@ -1,5 +1,6 @@
 // Independent runestones (the Runes protocol's OP_RETURN OP_13 message) a
-// rune transfer carries, for core/tests/fixtures/runestones.json.
+// rune transfer carries, and those that etch runes, for
+// core/tests/fixtures/runestones.json.
 // node tests/vectors/generate-runestone-vectors.cjs
 //
 // @magiceden-oss/runestone-lib, a port of ord's `ordinals` crate, encodes each
@@ -7,7 +8,9 @@
 // pointer naming the output every rune the edicts leave unallocated goes to.
 // Each script is decoded again by the same library inside a transaction of
 // the outputs it names, which must read as a runestone (no cenotaph) with
-// exactly that edict and pointer.
+// exactly that edict and pointer. Each etching's transaction is one of a
+// payment and the runestone, whose places are the ones the library decodes
+// from it: null where it decodes no etching.
 const fs = require('node:fs');
 const { encodeRunestone, tryDecodeRunestone, isRunestone } = require('@magiceden-oss/runestone-lib');
 
@@ -49,7 +52,36 @@ const vectors = cases.map((c) => {
   return { ...c, script: script.toString('hex') };
 });
 
+const terms = { cap: 1000n, amount: 100n };
+const etchings = [
+  { name: 'every field, two places', spec: { etching: {
+    divisibility: 2, premine: 1000000n, runeName: 'SPECTRA•TEST•RUNE', symbol: 'T', terms, turbo: true } } },
+  { name: 'five places, an edict and a pointer', spec: { etching: {
+    divisibility: 5, premine: 100n, runeName: 'SPECTRA•TEST•RUNE' },
+  edicts: [{ id: { block: 0n, tx: 0 }, amount: 100n, output: 0 }], pointer: 0 } },
+  { name: 'the most places', spec: { etching: { divisibility: 38, runeName: 'SPECTRATESTRUNE', terms } } },
+  { name: 'places named as none', spec: { etching: { divisibility: 0, runeName: 'SPECTRATESTRUNE', terms } } },
+  { name: 'no places named', spec: { etching: { runeName: 'SPECTRATESTRUNE', symbol: 'T', premine: 7n } } },
+  { name: 'a reserved rune, which names none', spec: { etching: { divisibility: 3, premine: 9n } } },
+  // ord reads these places as absent, the field's tag being odd.
+  { name: 'more places than there can be', script: '6a5d06020101270601' },
+  { name: 'a mint, which etches nothing', spec: { mint: { block: 840000n, tx: 3 }, pointer: 0 } },
+  { name: 'a transfer, which etches nothing', script: vectors[1].script },
+].map(({ name, spec, script }) => {
+  const runestone = script ?? encodeRunestone(spec).encodedRunestone.toString('hex');
+  const scripts = ['0014' + '11'.repeat(20), runestone];
+  const decoded = tryDecodeRunestone({ vout: scripts.map((hex) => ({ scriptPubKey: { hex } })) });
+  if (!decoded || !isRunestone(decoded)) throw new Error(`${name} does not decode as a runestone`);
+  if (spec?.etching && !decoded.etching) throw new Error(`${name} decodes without its etching`);
+  const divisibility = decoded.etching ? decoded.etching.divisibility ?? 0 : null;
+  if (spec?.etching && divisibility !== (spec.etching.divisibility ?? 0)) {
+    throw new Error(`${name} decodes with other places`);
+  }
+  return { name, script: runestone, divisibility };
+});
+
 fs.writeFileSync('core/tests/fixtures/runestones.json', JSON.stringify({
   provenance: '@magiceden-oss/runestone-lib 1.0.2 (tests/vectors/generate-runestone-vectors.cjs)',
   transfers: vectors,
+  etchings,
 }, null, 2) + '\n');

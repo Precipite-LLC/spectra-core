@@ -1094,6 +1094,7 @@ fn sui_owned_object_staking_matches_official_sdk_ptbs_signatures_and_hashes() {
             10_000_000,
             1000,
             &gas,
+            Some(11),
         )
         .unwrap();
         assert_eq!(hex::encode(&prepared.bytes), vector["raw"]);

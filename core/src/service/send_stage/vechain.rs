@@ -108,8 +108,9 @@ impl WalletService {
     /// that states a block the network has not reached has a transfer signed
     /// that is refused now and valid later, so the block is dated within
     /// [`CHAIN_TIME_TOLERANCE_SECS`] of this device's clock, its number is no
-    /// more than the slots since the network's launch, and of two servers'
-    /// the lower is taken.
+    /// more than the slots since the network's launch, and it is the lower
+    /// of two servers' ([`Self::lowest_of_two`]). The first two are what
+    /// holds the only server there is.
     async fn current_block(&self, chain: Chain) -> Result<ThorBlock, SpectraBridgeError> {
         let launch = chain.thor_network()?.launch_time;
         let number = |block: &ThorBlock| u64::from(block.number);
@@ -395,7 +396,13 @@ impl WalletService {
         let (contract, held) = match token {
             None => (None, account.balance),
             Some((contract, stored_decimals)) => {
-                let (held, decimals) = client.fetch_token_balance(contract, address).await?;
+                let ((held, _), decimals) = tokio::try_join!(
+                    async {
+                        let read = client.fetch_token_balance(contract, address).await?;
+                        Ok::<_, SpectraBridgeError>(read)
+                    },
+                    self.token_decimals(chain, contract, MetadataRead::Fresh),
+                )?;
                 if decimals != stored_decimals {
                     return Err(SpectraBridgeError::invalid(
                         "Token precision differs from the stored deployment",

@@ -1,7 +1,7 @@
 //! The Lotus JSON-RPC adapter (`/rpc/v1`, the API Lotus and its gateways
-//! serve): the node's network, an address's balance and next nonce, an
-//! actor's Ethereum address, gas estimation, submission of a signed message
-//! and its status.
+//! serve): the node's network, an address's balance and next nonce, the
+//! message that used a nonce, an actor's Ethereum address, gas estimation,
+//! submission of a signed message and its status.
 
 use std::sync::Arc;
 
@@ -70,6 +70,27 @@ impl FilecoinSignedMessage {
             },
         })
     }
+}
+
+/// How far below the head a tipset no longer changes, in epochs: Lotus's
+/// `policy.ChainFinality`, which holds whether or not its fast finality runs.
+const CHAIN_FINALITY: u64 = 900;
+
+/// How far below the head the public gateways answer about a height, in
+/// epochs: just under the 336 hours Glif's and dRPC's allowed on 2026-12-25.
+const LOOKBACK_EPOCHS: u64 = 40_000;
+
+const EPOCH_SECONDS: u64 = 30;
+
+/// How many epochs a device's clock is taken to run ahead of the chain's at
+/// most.
+const CLOCK_EPOCHS: u64 = 120;
+
+/// A tipset: its key, the CIDs of its blocks, its height and its time.
+struct Tipset {
+    key: Value,
+    height: u64,
+    timestamp: u64,
 }
 
 /// What a message pays for gas: its limit, the most it pays per unit, and
@@ -166,15 +187,95 @@ impl LotusClient {
         &self,
         address: &str,
     ) -> Result<Option<FilecoinActor>, ApiError> {
+        self.fetch_actor_at(address, &json!([])).await
+    }
+
+    /// [`Self::fetch_actor`] in the state the tipset of `key` starts from,
+    /// which its own messages have not run in; an empty key is the head's.
+    async fn fetch_actor_at(
+        &self,
+        address: &str,
+        key: &Value,
+    ) -> Result<Option<FilecoinActor>, ApiError> {
         let actor = match self
-            .call("Filecoin.StateGetActor", json!([address, []]))
+            .call("Filecoin.StateGetActor", json!([address, key]))
             .await
         {
             Ok(actor) => actor,
-            Err(error) if is_actor_not_found(&error) => return Ok(None),
+            Err(error) if is_actor_not_found(&error, address) => return Ok(None),
             Err(error) => return Err(error),
         };
         actor_from(&actor)
+    }
+
+    /// The tipset at `height` of the node's chain, or the last below it where
+    /// that epoch has none.
+    async fn fetch_tipset(&self, height: u64) -> Result<Tipset, ApiError> {
+        let tipset = self
+            .call("Filecoin.ChainGetTipSetByHeight", json!([height, null]))
+            .await?;
+        tipset_from(&tipset).and_then(|tipset| {
+            (tipset.height <= height)
+                .then_some(tipset)
+                .or_decode("Lotus tipset: above the height asked for")
+        })
+    }
+
+    /// The CID of the message that used `nonce` of `address` in a tipset
+    /// that no longer changes, or `None` while none has. The nonce was
+    /// unused at `since`, in Unix seconds, from where the state is searched
+    /// for the tipset that used it.
+    ///
+    /// An error where the node's history does not hold that tipset. That it
+    /// does not find a message says nothing: a gateway looks back a few
+    /// epochs for one, and answers as for one never mined.
+    pub(crate) async fn fetch_message_at_nonce(
+        &self,
+        address: &str,
+        nonce: u64,
+        since: u64,
+    ) -> Result<Option<String>, ApiError> {
+        let head = tipset_from(&self.call("Filecoin.ChainHead", json!([])).await?)?;
+        let settled = head.height.saturating_sub(CHAIN_FINALITY);
+        // The tipset at a height, where the state it starts from has the
+        // nonce used.
+        let used_by = |height| async move {
+            let tipset = self.fetch_tipset(height).await?;
+            let actor = self.fetch_actor_at(address, &tipset.key).await?;
+            Ok::<_, ApiError>(
+                actor
+                    .is_some_and(|actor| actor.nonce > nonce)
+                    .then_some(tipset),
+            )
+        };
+        let Some(mut first) = used_by(settled).await? else {
+            return Ok(None);
+        };
+        let ago = head.timestamp.saturating_sub(since) / EPOCH_SECONDS + CLOCK_EPOCHS;
+        let mut unused = head
+            .height
+            .saturating_sub(ago.min(LOOKBACK_EPOCHS))
+            .min(settled);
+        if used_by(unused).await?.is_some() {
+            return Err(ApiError::rejected(
+                "Lotus history does not reach back to the nonce's use",
+            ));
+        }
+        while unused + 1 < first.height {
+            let middle = unused + (first.height - unused) / 2;
+            match used_by(middle).await? {
+                Some(tipset) => first = tipset,
+                None => unused = middle,
+            }
+        }
+        // The first state with the nonce used is what the messages of the
+        // tipset before it left.
+        let messages = self
+            .call("Filecoin.ChainGetParentMessages", json!([first.key[0]]))
+            .await?;
+        message_at(&messages, address, nonce)
+            .map(Some)
+            .or_decode("Lotus messages: none uses the nonce")
     }
 
     /// The gas `message` needs, as the node estimates it: a limit from
@@ -219,8 +320,9 @@ impl LotusClient {
 
     /// Whether the message `cid` has executed, and whether it succeeded. A
     /// message the chain does not hold is still pending; one another
-    /// message with its nonce replaced is never found, and its nonce, not
-    /// its status, says it can no longer land.
+    /// message with its nonce replaced is never found, and that message
+    /// ([`Self::fetch_message_at_nonce`]), not its status, says it can no
+    /// longer land.
     pub(crate) async fn fetch_transaction_status(
         &self,
         cid: &str,
@@ -247,9 +349,55 @@ fn attofil(value: &Value) -> Option<u128> {
         .flatten()
 }
 
-/// Whether a node answered that no actor exists at the address.
-fn is_actor_not_found(error: &ApiError) -> bool {
-    matches!(error, ApiError::Rejected(message) if message.contains("actor not found"))
+/// The tipset a `ChainHead` or `ChainGetTipSetByHeight` answer describes.
+fn tipset_from(answer: &Value) -> Result<Tipset, ApiError> {
+    let key = &answer["Cids"];
+    if key[0]["/"].as_str().is_none() {
+        return Err(ApiError::decode("Lotus tipset: missing block CIDs"));
+    }
+    Ok(Tipset {
+        key: key.clone(),
+        height: answer["Height"]
+            .as_u64()
+            .or_decode("Lotus tipset: missing height")?,
+        timestamp: answer["Blocks"][0]["Timestamp"]
+            .as_u64()
+            .or_decode("Lotus tipset: missing time")?,
+    })
+}
+
+/// The CID of the message from `address` with `nonce` among a
+/// `ChainGetParentMessages` answer's. A node writes an address with its own
+/// network letter.
+fn message_at(messages: &Value, address: &str, nonce: u64) -> Option<String> {
+    let sender = address.get(1..)?;
+    let held = messages.as_array()?.iter().find(|held| {
+        let message = &held["Message"];
+        message["Nonce"].as_u64() == Some(nonce)
+            && message["From"].as_str().and_then(|from| from.get(1..)) == Some(sender)
+    })?;
+    held["Cid"]["/"].as_str().map(str::to_string)
+}
+
+/// Whether a node answered that no actor exists at `address`. Lotus says that
+/// alone of an ID and, of any other address, after the lookup of it that
+/// failed (`StateTree.GetActor`), written with the node's own network letter.
+/// The same words after another lookup, such as the init actor's, say nothing
+/// of `address`.
+fn is_actor_not_found(error: &ApiError, address: &str) -> bool {
+    let ApiError::Rejected(refusal) = error else {
+        return false;
+    };
+    let said = refusal
+        .split_once(" rpc error: ")
+        .and_then(|(_, error)| serde_json::from_str::<Value>(error).ok());
+    let Some(said) = said.as_ref().and_then(|error| error["message"].as_str()) else {
+        return false;
+    };
+    said == "actor not found"
+        || address
+            .get(1..)
+            .is_some_and(|body| said.ends_with(&format!("{body}: actor not found")))
 }
 
 /// The actor a `StateGetActor` answer describes; `null` is none.

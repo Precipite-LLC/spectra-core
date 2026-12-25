@@ -448,6 +448,47 @@ async fn one_node_of_two_does_not_close_a_send_whose_nonce_is_used() {
     }
 }
 
+/// One node has the send reverted and the other never has it. Each says that
+/// it was not paid, but the second only once it has finalized the block that
+/// used the nonce: the send stays pending until then, and fails after it.
+#[tokio::test]
+async fn a_send_one_node_failed_and_another_never_has_closes_with_its_nonce() {
+    let account = Account::new().await;
+    let send = account.send("1", 10).await;
+    account.mine(&send, false);
+    account.view.lock().unwrap().finalized = Some(NONCE + 1);
+    let without = Shared::default();
+    {
+        let mut without = without.lock().unwrap();
+        (without.latest, without.finalized) = (NONCE + 1, Some(NONCE));
+    }
+    let second = node(without.clone()).await;
+    let service = Account::open(
+        &account.database,
+        &account.secrets,
+        &[&account.server, &second],
+    )
+    .await;
+    for (finalized, expected) in [
+        (NONCE, (TransactionStatus::Pending, None)),
+        (
+            NONCE + 1,
+            (
+                TransactionStatus::Failed,
+                Some(TransactionFailure::ExecutionFailed),
+            ),
+        ),
+    ] {
+        without.lock().unwrap().finalized = Some(finalized);
+        service.status_trackers.write().await.clear();
+        service
+            .poll_pending_transactions(Chain::Ethereum)
+            .await
+            .unwrap();
+        assert_eq!(status(&service, &send.id).await, expected);
+    }
+}
+
 /// What settles the sends is all in the store: a service opened again on
 /// it, after the replaced send was mined, confirms that send and fails its
 /// replacement on a recheck of either.

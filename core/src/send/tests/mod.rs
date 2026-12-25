@@ -107,6 +107,7 @@ fn sui_local_ptb_and_intent_signature_match_official_sdk() {
             gas,
             1000,
             &coins,
+            Some(11),
         )
     };
     let prepared = prepare(d.address.as_deref().unwrap(), 123456789, 10_000_000).unwrap();
@@ -324,7 +325,8 @@ fn local_builders_refuse_unfunded_or_mismatched_inputs() {
             1,
             10000,
             1000,
-            &coins
+            &coins,
+            None,
         )
         .is_err()
     );
@@ -550,6 +552,7 @@ fn witness_utxo_chains_pay_supported_witness_programs() {
         Chain::BitcoinGold,
         Chain::Peercoin,
         Chain::PeercoinTestnet,
+        Chain::Qtum,
     ] {
         let hrp = bech32::Hrp::parse(chain.fixed_utxo_segwit_hrp().unwrap()).unwrap();
         for (version, program) in [
@@ -622,6 +625,7 @@ fn fixed_utxo_witness_refuses_unsupported_versions_and_lengths() {
         Chain::BitcoinGold,
         Chain::Peercoin,
         Chain::PeercoinTestnet,
+        Chain::Qtum,
     ] {
         let hrp = bech32::Hrp::parse(chain.fixed_utxo_segwit_hrp().unwrap()).unwrap();
         for (version, length) in [
@@ -943,7 +947,7 @@ fn destination_warnings_do_not_guess_a_network_from_letters() {
             used_ens_resolution: false,
             wallet_chain_id: chain,
             address_book_entries: Vec::new(),
-            tx_addresses: Vec::new(),
+            paid_before: false,
         })
         .into_iter()
         .map(|w| w.code().to_string())

@@ -5,7 +5,7 @@
 //! keep that reserve, read from the validated ledger. A signed payment is
 //! known by the id core computes from its bytes.
 use super::*;
-use crate::api::xrpl_json_rpc::{XrpPaymentState, XrpReserveState};
+use crate::api::xrpl_json_rpc::{XrpPaymentState, XrpReserveCount, XrpReserveState};
 use crate::registry::PaymentMemoKind;
 use crate::send::payment_memo::PaymentMemo;
 use crate::send::stages::{SendStage, SubmissionOutcome};
@@ -463,7 +463,10 @@ fn the_rule_keeps_the_reserve_whole_and_creates_with_the_base_reserve() {
         sender: XrpReserveState {
             exists: true,
             balance_drops,
-            owner_count: 2,
+            count: XrpReserveCount {
+                accounts: 1,
+                objects: 2,
+            },
             reserve_base: BASE_RESERVE,
             reserve_increment: OWNER_RESERVE,
         },

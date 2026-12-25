@@ -40,6 +40,10 @@ pub(crate) enum UtxoReplacement {
     /// They refuse it and keep the first they saw, so it reaches a block
     /// only once none of them holds that one.
     FirstSeen,
+    /// They take it in the other's place only when it is submitted as a
+    /// replacement, and where it pays more for each gram of its mass
+    /// ([`crate::send::kaspa::replacement_fee`]).
+    AsReplacement,
 }
 
 impl Chain {
@@ -77,7 +81,8 @@ impl Chain {
     /// Cash and eCash; Bitcoin ABC's `magneticAnomalyHeight` and
     /// `axionHeight`). All three check SIGHASH_ALL|FORKID, what core signs
     /// under, with fork id 0 and the same preimage, so a transaction spending
-    /// only such coins is valid on every one that still holds them.
+    /// only such coins is valid on every one that still holds them and takes
+    /// its outputs.
     pub(crate) fn networks_sharing(self, height: u64) -> &'static [Chain] {
         const SV_SPLIT: u64 = 556_766;
         const ECASH_SPLIT: u64 = 661_647;
@@ -193,12 +198,12 @@ impl Chain {
     /// or 100 by release; Bitcoin Gold's, 1,000; Dogecoin's, 10,000 koinu
     /// (`DEFAULT_ENABLE_REPLACEMENT` is true there); DigiByte's and Qtum's,
     /// 10,000. First seen: Litecoin, whose `DEFAULT_ENABLE_REPLACEMENT` is
-    /// false; and Dash, Bitcoin Cash Node, Bitcoin SV, Bitcoin ABC (eCash)
-    /// and Peercoin, which answer `txn-mempool-conflict` to any such
-    /// transaction. None: a Zcash send expires; Kaspa's nodes replace only
-    /// a transaction submitted as a replacement, which core does not do; and
-    /// neither Kaspa nor Decred has a read two servers agree on to settle a
-    /// conflict by (`UtxoClient::fetch_agreed_tx_status`).
+    /// false; Dash, Bitcoin Cash Node, Bitcoin SV, Bitcoin ABC (eCash) and
+    /// Peercoin, which answer `txn-mempool-conflict` to any such
+    /// transaction; and Decred, whose dcrd refuses one in
+    /// `checkPoolDoubleSpend`. As a replacement: Kaspa, whose rusty-kaspa
+    /// takes one over `submit_transaction_replacement` alone
+    /// (`RbfPolicy::Mandatory`). None: a Zcash send expires.
     pub(crate) fn utxo_replacement(self) -> Option<UtxoReplacement> {
         Some(match self.mainnet_counterpart() {
             Self::Bitcoin | Self::FractalBitcoin | Self::BitcoinGold => UtxoReplacement::ByFee {
@@ -212,7 +217,9 @@ impl Chain {
             | Self::BitcoinCash
             | Self::BitcoinSV
             | Self::Ecash
-            | Self::Peercoin => UtxoReplacement::FirstSeen,
+            | Self::Peercoin
+            | Self::Decred => UtxoReplacement::FirstSeen,
+            Self::Kaspa => UtxoReplacement::AsReplacement,
             _ => return None,
         })
     }
@@ -242,7 +249,11 @@ impl Chain {
         }
     }
 
-    /// Standard recipient and retained-change floor: CENT, or 0.01 PPC.
+    /// The smallest output a send pays or keeps as change: Peercoin Core's
+    /// `MIN_TXOUT_AMOUNT`, 0.01 PPC. Consensus asks it only of transactions
+    /// before version 3 (`CheckTransaction`) and no relay rule asks it of
+    /// one; it is what the node calls dust (`IsDust`) and what its own
+    /// wallet refuses to pay or keep, whatever the version.
     pub(crate) fn peercoin_min_output_units(self) -> Result<u64, RegistryError> {
         match self.mainnet_counterpart() {
             Self::Peercoin => Ok(10_000),
@@ -371,7 +382,9 @@ impl Chain {
     /// Bitcoin Cash), Bitcoin Cash's block 661,648 (the first after that
     /// split) and its testnet's block 1,421,482, and Bitcoin Gold's block
     /// 640,650, the last three from Bitcoin Cash Node's and BTCGPU's
-    /// checkpoints.
+    /// checkpoints. Every signet starts from one genesis block, whatever
+    /// challenge its blocks are signed for (BIP-325): the default one's is
+    /// its block 160,000 (Bitcoin Core's assumeutxo snapshot).
     /// Bitcoin's own is its block 1, so a Fractal indexer, which names
     /// Bitcoin's genesis block, is not taken for a Bitcoin one.
     pub(crate) fn identity_block(self) -> Result<(u64, String), RegistryError> {
@@ -399,6 +412,10 @@ impl Chain {
             Self::BitcoinGold => (
                 640_650,
                 "000000059ec8884fa4fbbdbe46c09cfb4ecba281dfa2351a05084e817c1200ae".into(),
+            ),
+            Self::BitcoinSignet => (
+                160_000,
+                "0000003ca3c99aff040f2563c2ad8f8ec88bd0fd6b8f0895cfaf1ef90353a62c".into(),
             ),
             _ => (0, self.genesis_block_hash()?),
         })
@@ -488,58 +505,62 @@ impl Chain {
     }
 
     pub(crate) fn fixed_utxo_supports_witness(self, version: u8, program_length: usize) -> bool {
-        match self {
-            Self::Bitcoin | Self::BitcoinTestnet | Self::BitcoinTestnet4 | Self::BitcoinSignet => {
-                (version == 0 && matches!(program_length, 20 | 32))
-                    || (version == 1 && program_length == 32)
-            }
-            Self::Litecoin | Self::LitecoinTestnet => {
-                (version == 0 && matches!(program_length, 20 | 32))
-                    || (version == 1 && program_length == 32)
-            }
-            Self::Peercoin | Self::PeercoinTestnet => {
-                (version == 0 && matches!(program_length, 20 | 32))
-                    || (version == 1 && program_length == 32)
-            }
+        let segwit = version == 0 && matches!(program_length, 20 | 32);
+        let taproot = version == 1 && program_length == 32;
+        match self.mainnet_counterpart() {
             // Fractal enforces Taproot from its block 1; DigiByte buried its
-            // activation at height 21,168,000.
-            Self::FractalBitcoin | Self::Digibyte => {
-                (version == 0 && matches!(program_length, 20 | 32))
-                    || (version == 1 && program_length == 32)
-            }
-            // BTG's Taproot deployment is not an established active consensus
-            // rule, nor has Qtum's BIP9 deployment been seen active.
-            Self::BitcoinGold | Self::Qtum => version == 0 && matches!(program_length, 20 | 32),
+            // activation at height 21,168,000. Qtum's deployment has no
+            // timeout and was active from its `min_activation_height`,
+            // 2,080,512: blocks signalled for it (bit 2) up to the one before
+            // and none after, and Qtum Core checks every block under it.
+            Self::Bitcoin
+            | Self::Litecoin
+            | Self::Peercoin
+            | Self::FractalBitcoin
+            | Self::Digibyte
+            | Self::Qtum => segwit || taproot,
+            // BTCGPU's deployment timed out on 2021-08-11 with no block seen
+            // signalling for it, so an output of version 1 is anyone's there.
+            Self::BitcoinGold => segwit,
             _ => false,
         }
     }
 
-    /// The smallest output an account UTXO network relays, in its smallest
-    /// unit: a recipient amount below it is refused, and change below it
-    /// joins the fee. Where the node's dust rule is a relay rate, the
-    /// threshold of a P2PKH output, which takes 182 bytes to create and
-    /// spend: 546 at Bitcoin Core's 3 sat/vB (kept by Bitcoin ABC and
-    /// Fractal), 5,460 at DigiByte Core's 30 and 72,800 at Qtum Core's 400.
-    /// Dogecoin Core's is its dust limit of 0.01 DOGE (policy.h
-    /// `DEFAULT_DUST_LIMIT`), below which an output pays that much again in
-    /// fee and, below a tenth of it, is not relayed at all.
-    pub(crate) fn relay_dust_threshold(self) -> Result<u64, RegistryError> {
-        match self.mainnet_counterpart() {
+    /// The smallest output paying `script` that an account UTXO network
+    /// relays, in its smallest unit: a recipient amount below it is refused,
+    /// and change below it joins the fee.
+    ///
+    /// Most nodes keep Bitcoin Core's `GetDustThreshold`: the bytes that
+    /// create the output and spend it, 67 to spend a witness program and 148
+    /// any other script, at the node's `DUST_RELAY_TX_FEE`. That rate is 3 a
+    /// byte on Bitcoin, Fractal Bitcoin, Bitcoin Gold, Dash, Bitcoin Cash
+    /// Node and Bitcoin ABC, 30 on DigiByte and 400 on Qtum, so 546 for P2PKH
+    /// at 3, 540 for P2SH, 330 for P2WSH and P2TR and 294 for P2WPKH.
+    ///
+    /// The others have one threshold for every script. Dogecoin Core's is its
+    /// dust limit of 0.01 DOGE (policy.h `DEFAULT_DUST_LIMIT`), below which an
+    /// output pays that much again in fee and, below a tenth of it, is not
+    /// relayed at all; bitcoin-sv relays any output of a satoshi and zcashd
+    /// one of 54 zatoshis, where 546 is kept.
+    pub(crate) fn relay_dust_threshold(self, script: &[u8]) -> Result<u64, RegistryError> {
+        let per_byte = match self.mainnet_counterpart() {
             Self::Bitcoin
-            | Self::Zcash
-            | Self::BitcoinCash
-            | Self::BitcoinSV
+            | Self::FractalBitcoin
             | Self::BitcoinGold
             | Self::Dash
-            | Self::Ecash
-            | Self::FractalBitcoin => Ok(546),
-            Self::Digibyte => Ok(5_460),
-            Self::Qtum => Ok(72_800),
-            Self::Dogecoin => Ok(1_000_000),
-            Self::Decred => Ok(6_030),
-            Self::Kaspa => Ok(1_000),
-            _ => Err(self.not_in("account UTXO")),
-        }
+            | Self::BitcoinCash
+            | Self::Ecash => 3,
+            Self::Digibyte => 30,
+            Self::Qtum => 400,
+            Self::BitcoinSV | Self::Zcash => return Ok(546),
+            Self::Dogecoin => return Ok(1_000_000),
+            Self::Decred => return Ok(6_030),
+            Self::Kaspa => return Ok(1_000),
+            _ => return Err(self.not_in("account UTXO")),
+        };
+        Ok(bitcoin::Script::from_bytes(script)
+            .minimal_non_dust_custom(bitcoin::FeeRate::from_sat_per_vb_unchecked(per_byte))
+            .to_sat())
     }
 
     /// The consensus parameters librustzcash builds and scans this network

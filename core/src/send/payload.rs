@@ -86,6 +86,9 @@ pub(crate) enum SignedPayload {
     Base64(String),
     /// A signed Kaspa transaction, which kaspa-rest takes as JSON.
     Kaspa(crate::api::kaspa_rest::KaspaTransaction),
+    /// One that spends the coins of another the nodes may hold, which is
+    /// submitted as its replacement.
+    KaspaReplacement(crate::api::kaspa_rest::KaspaTransaction),
     /// A signed Filecoin message, which a Lotus node takes as JSON.
     Filecoin(crate::api::lotus_json_rpc::FilecoinSignedMessage),
     /// A Sui transaction's bytes and its signature, both base64.
@@ -142,7 +145,9 @@ impl std::fmt::Display for SignedPayload {
                 "{}",
                 serde_json::json!({ "tx_bytes": transaction, "signatures": [signature] })
             ),
-            Self::Kaspa(transaction) => write!(f, "{}", transaction.request_body()),
+            Self::Kaspa(transaction) | Self::KaspaReplacement(transaction) => {
+                write!(f, "{}", transaction.request_body())
+            }
             // What `Filecoin.MpoolPush` takes.
             Self::Filecoin(message) => write!(f, "{}", message.lotus_json()),
             Self::IcpStaking(calls) => {

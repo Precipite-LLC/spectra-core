@@ -20,8 +20,21 @@
 //! transaction for consensus; a busy node or one that cannot submit passes
 //! the same transaction to the next node it was signed for; any other code
 //! refuses it, and so would every node.
+//!
+//! The network runs a transaction id once, but charges its payer for every
+//! node's copy of it that reaches consensus: a later one ends as
+//! `DUPLICATE_TRANSACTION`, moves nothing and pays its node and network fees,
+//! which are all of a transfer's (hiero-consensus-node's `DispatchValidator`
+//! and `AppFeeCharging`). A node refuses at precheck, free, an id it was
+//! given or has heard of from another node (`IngestChecker`,
+//! `PreHandleWorkflowImpl`). So a copy goes to one node at a time, and after
+//! a node that was sent one and gave no answer the next waits
+//! [`GOSSIP_WAIT`]. Two fees are left to a node that takes a copy and is cut
+//! off from the others for longer than that, but not until the copy expires;
+//! each is within the transfer's fee bound.
 
 use std::sync::Arc;
+use std::time::Duration;
 
 use prost::Message as _;
 use prost::bytes::{Buf as _, BufMut as _};
@@ -42,6 +55,20 @@ pub(crate) struct TransactionResponse {
 
 /// The HAPI method a transfer is submitted to.
 pub(crate) const CRYPTO_TRANSFER: &str = "/proto.CryptoService/cryptoTransfer";
+
+/// How long a node has to answer with its precheck, which it gives before
+/// consensus: the Hedera SDKs' own deadline, and short beside the 120 seconds
+/// a transfer stays valid for.
+const PRECHECK_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// How long a node that may have taken a transaction is given to pass it on
+/// before another is sent its copy: every node hears of it by gossip before
+/// it is in consensus, which takes a few seconds.
+const GOSSIP_WAIT: Duration = if cfg!(test) {
+    Duration::from_millis(400)
+} else {
+    Duration::from_secs(5)
+};
 
 /// What a node's precheck says of a transaction.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -205,8 +232,9 @@ impl HederaHapiClient {
     /// Submit each node's signed transaction to that node, in order, until
     /// one takes it, and answer `transaction_id`. A node that is no longer
     /// one of [`Self::fetch_nodes`], one that cannot be reached or holds
-    /// another certificate and one too busy pass it to the next; a refusal
-    /// ends the submission, since every node would refuse.
+    /// another certificate and one too busy pass it to the next; one that was
+    /// sent it and gave no answer does after [`GOSSIP_WAIT`]. A refusal ends
+    /// the submission, since every node would refuse.
     pub(crate) async fn submit(
         &self,
         transactions: &[(HederaAccountId, Vec<u8>)],
@@ -214,13 +242,24 @@ impl HederaHapiClient {
     ) -> Result<String, ApiError> {
         let nodes = self.fetch_nodes().await;
         let mut passed = Vec::new();
+        // The nodes that may have taken it.
+        let mut unanswered: Vec<String> = Vec::new();
         for (account, transaction) in transactions {
             let Some(node) = nodes.iter().find(|node| node.account == *account) else {
                 passed.push(format!("{account}: not a reviewed node of the network"));
                 continue;
             };
+            let mut silent = false;
             for (host, port) in &node.tls_endpoints {
-                match submit_to(host, *port, node.cert_hash, transaction.clone()).await {
+                let connection = match connect(host, *port, node.cert_hash).await {
+                    Ok(connection) => connection,
+                    // Nothing was sent.
+                    Err(error) => {
+                        passed.push(format!("{account} at {host}:{port}: {error}"));
+                        continue;
+                    }
+                };
+                match hand_over(connection, transaction.clone()).await {
                     Ok(code) => match precheck(code) {
                         (Precheck::Accepted, _) => return Ok(transaction_id.to_string()),
                         (Precheck::Busy, name) => {
@@ -228,13 +267,35 @@ impl HederaHapiClient {
                             break;
                         }
                         (Precheck::Refused, name) => {
-                            return Err(ApiError::rejected(format!(
+                            let refusal = format!(
                                 "Hedera node {account} refused the transaction ({name}, code {code})"
-                            )));
+                            );
+                            if silent {
+                                unanswered.push(account.to_string());
+                            }
+                            return Err(if unanswered.is_empty() {
+                                ApiError::rejected(refusal)
+                            } else {
+                                ApiError::Transport(format!(
+                                    "{refusal}; {} did not answer and may have taken it",
+                                    unanswered.join(", ")
+                                ))
+                            });
                         }
                     },
-                    Err(error) => passed.push(format!("{account} at {host}:{port}: {error}")),
+                    // The node's other hosts are asked at once: a node takes
+                    // one id once.
+                    Err(error) => {
+                        silent = true;
+                        passed.push(format!(
+                            "{account} at {host}:{port} may have taken it: {error}"
+                        ));
+                    }
                 }
+            }
+            if silent {
+                unanswered.push(account.to_string());
+                tokio::time::sleep(GOSSIP_WAIT).await;
             }
         }
         Err(ApiError::Transport(format!(
@@ -244,13 +305,13 @@ impl HederaHapiClient {
     }
 }
 
-/// One node's precheck code for `transaction`.
-async fn submit_to(
+/// A connection to the node at `host:port`, ready for a transaction; nothing
+/// has been sent where it fails.
+async fn connect(
     host: &str,
     port: u16,
     cert_hash: [u8; 48],
-    transaction: Vec<u8>,
-) -> Result<i32, ApiError> {
+) -> Result<tonic::client::Grpc<tonic::transport::Channel>, ApiError> {
     #[cfg(test)]
     let channel = match test_node::plaintext(host, port) {
         Some(endpoint) => crate::api::grpc::channel(&endpoint).await?,
@@ -266,10 +327,25 @@ async fn submit_to(
     grpc.ready()
         .await
         .map_err(|error| ApiError::Transport(format!("gRPC: {error}")))?;
+    Ok(grpc)
+}
+
+/// The node's precheck code for `transaction`, within [`PRECHECK_TIMEOUT`];
+/// the node may have taken it where this fails.
+async fn hand_over(
+    mut node: tonic::client::Grpc<tonic::transport::Channel>,
+    transaction: Vec<u8>,
+) -> Result<i32, ApiError> {
     let path = http::uri::PathAndQuery::from_static(CRYPTO_TRANSFER);
-    let response = grpc
-        .unary(tonic::Request::new(transaction), path, RawCodec)
+    let answer = node.unary(tonic::Request::new(transaction), path, RawCodec);
+    let response = tokio::time::timeout(PRECHECK_TIMEOUT, answer)
         .await
+        .map_err(|_| {
+            ApiError::Transport(format!(
+                "no precheck within {} s",
+                PRECHECK_TIMEOUT.as_secs()
+            ))
+        })?
         .map_err(|status| {
             ApiError::Transport(format!("gRPC {}: {}", status.code(), status.message()))
         })?;
@@ -279,7 +355,8 @@ async fn submit_to(
 }
 
 /// A consensus node on loopback for tests: it records each transaction it is
-/// sent and answers the precheck `answer` gives it.
+/// sent and answers the precheck `answer` gives it, or none where that is
+/// [`SILENT`](test_node::SILENT).
 #[cfg(test)]
 pub(crate) mod test_node {
     use super::*;
@@ -313,6 +390,10 @@ pub(crate) mod test_node {
 
     type Answer = Arc<dyn Fn(&[u8]) -> i32 + Send + Sync>;
 
+    /// The answer of a node whose connection fails once it has the
+    /// transaction.
+    pub(crate) const SILENT: i32 = -1;
+
     #[derive(Clone)]
     struct Node {
         answer: Answer,
@@ -329,6 +410,9 @@ pub(crate) mod test_node {
             let transaction = request.into_inner();
             let code = (self.0.answer)(&transaction);
             self.0.received.lock().unwrap().push(transaction);
+            if code == SILENT {
+                return std::future::ready(Err(tonic::Status::unavailable("connection lost")));
+            }
             std::future::ready(Ok(tonic::Response::new(
                 TransactionResponse {
                     node_transaction_precheck_code: code,

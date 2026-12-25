@@ -128,46 +128,48 @@ impl WalletService {
     }
 
     /// Whether a signed transaction that the finality scan did not find
-    /// landed: once the scan's cursor (`substrate_verified_through`) has
-    /// covered every finalized block that can hold it, from the one after
+    /// landed. Asked once the scan's cursor (`substrate_verified_through`)
+    /// has covered every finalized block that can hold it, from the one after
     /// its birth block through its last valid block, each read from a node
-    /// whose genesis was verified, it is in none of them, and no later
-    /// block can hold it. A verified node's record of the sender at that
-    /// last block must agree: a nonce past the transaction's, or no record,
-    /// means a transaction it was not found as took its nonce, and which
-    /// one is not known. Open until the cursor reaches the last valid block,
-    /// and while no node can read that record.
+    /// whose genesis was verified; open until then. Each node then answers
+    /// from its own finalized state
+    /// ([`SubstrateClient::finalized_nonce_outcome`]): the nonce is unused at
+    /// that last block, or the block that used it holds another transaction
+    /// or this one.
     pub(in crate::service) async fn substrate_unlanded(
         &self,
         chain: Chain,
         stored: &StoredSend,
     ) -> Result<crate::service::pending_status::UnlandedSend, SpectraBridgeError> {
+        use crate::api::transaction_status::TransactionStatus;
         use crate::service::pending_status::UnlandedSend;
         let PreparedPayload::Substrate(prepared) = &stored.prepared else {
             return Ok(UnlandedSend::Open);
         };
-        let last = prepared.last_valid_block();
-        if stored
-            .substrate_verified_through
-            .unwrap_or(prepared.finalized_number)
-            < last
-        {
+        let (born, last) = (prepared.finalized_number, prepared.last_valid_block());
+        if stored.substrate_verified_through.unwrap_or(born) < last {
             return Ok(UnlandedSend::Open);
         }
+        let hash = stored
+            .view
+            .transaction_hash
+            .as_deref()
+            .ok_or_else(|| SpectraBridgeError::failure("Missing transaction hash"))?;
         let endpoints = self
             .endpoints_for(chain, &[EndpointCapability::Verification])
             .await?;
-        let unused = |nonce: &Option<_>| nonce.is_some_and(|nonce| nonce <= prepared.nonce);
-        let nonce = crate::api::http::race_agreed(&endpoints, unused, |endpoint| async move {
-            SubstrateClient::new(Arc::new(vec![endpoint]))
-                .finalized_nonce_at(chain, &prepared.sender, last)
-                .await
+        UnlandedSend::prove(&endpoints, |endpoint| async move {
+            let outcome = SubstrateClient::new(Arc::new(vec![endpoint]))
+                .finalized_nonce_outcome(chain, hash, &prepared.sender, prepared.nonce, born, last)
+                .await?;
+            Ok(outcome.map_or(UnlandedSend::Expired, |outcome| {
+                UnlandedSend::Landed(TransactionStatus::Confirmed {
+                    succeeded: outcome.succeeded,
+                    block: Some(outcome.block_number),
+                })
+            }))
         })
-        .await?;
-        Ok(match nonce {
-            Some(nonce) if nonce <= prepared.nonce => UnlandedSend::Expired,
-            _ => UnlandedSend::Open,
-        })
+        .await
     }
 }
 

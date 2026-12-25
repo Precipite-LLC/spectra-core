@@ -19,6 +19,22 @@ const GENESIS: &str = "bafy2bzacecnamqgqmifpluoeldx7zzglxcljo6oja4vrmtj7432rphld
 const GAS_LIMIT: u64 = 1_526_328;
 const PREMIUM: u64 = 100_022;
 
+/// The epoch the chain is at while a test runs.
+const SENT_AT: u64 = 5_000;
+
+/// The tipset at `height`, or the last below it: odd epochs have none.
+fn tipset(height: u64) -> Value {
+    let height = height - height % 2;
+    let now = crate::store::now_unix() as u64;
+    json!({"Cids": [{"/": format!("tipset-{height}")}], "Height": height,
+           "Blocks": [{"Timestamp": now + 30 * height - 30 * SENT_AT}]})
+}
+
+/// The height of a tipset by the CID of its block, as [`tipset`] names it.
+fn height_of(cid: &Value) -> Option<u64> {
+    cid["/"].as_str()?.strip_prefix("tipset-")?.parse().ok()
+}
+
 /// What the mock node holds, which a test moves between stages.
 struct Node {
     network: &'static str,
@@ -40,6 +56,10 @@ struct Node {
     mined: std::sync::atomic::AtomicBool,
     /// The one message it finds mined otherwise.
     landed: Mutex<Option<String>>,
+    /// The head's epoch, `SENT_AT` when a test starts.
+    head: AtomicU64,
+    /// The epoch of the tipset that used nonce 7, and the message's CID.
+    used: Mutex<Option<(u64, String)>>,
     pushed: Mutex<Vec<Value>>,
 }
 
@@ -57,6 +77,8 @@ impl Node {
             names_delegated: true.into(),
             mined: false.into(),
             landed: Mutex::new(None),
+            head: AtomicU64::new(SENT_AT),
+            used: Mutex::new(None),
             pushed: Mutex::new(Vec::new()),
         })
     }
@@ -114,8 +136,17 @@ fn answer(node: &Node, method: &str, params: &Value) -> Value {
             json!(node.next_nonce.load(Ordering::SeqCst))
         }
         "Filecoin.StateGetActor" => match params[0].as_str().unwrap() {
-            SENDER => json!({"Nonce": node.executed_nonce.load(Ordering::SeqCst),
-                             "Balance": "0", "DelegatedAddress": null}),
+            SENDER => {
+                let nonce = match height_of(&params[1][0]) {
+                    // The state a tipset starts from has not run its own.
+                    Some(height) => {
+                        let used = node.used.lock().unwrap();
+                        7 + u64::from(used.as_ref().is_some_and(|(at, _)| height > *at))
+                    }
+                    None => node.executed_nonce.load(Ordering::SeqCst),
+                };
+                json!({"Nonce": nonce, "Balance": "0", "DelegatedAddress": null})
+            }
             ACTOR => json!({"Nonce": 3, "Balance": "0", "DelegatedAddress": null}),
             EVM_ACTOR => json!({"Nonce": 0, "Balance": "0", "DelegatedAddress":
                 node.names_delegated.load(Ordering::SeqCst).then_some(ETHEREUM)}),
@@ -140,6 +171,18 @@ fn answer(node: &Node, method: &str, params: &Value) -> Value {
                 return Value::Null;
             }
             json!({"Message": params[1].clone(), "Receipt": {"ExitCode": 0}, "Height": 9})
+        }
+        "Filecoin.ChainHead" => tipset(node.head.load(Ordering::SeqCst)),
+        "Filecoin.ChainGetTipSetByHeight" => tipset(params[0].as_u64().unwrap()),
+        "Filecoin.ChainGetParentMessages" => {
+            let parent = height_of(&params[0]).unwrap() - 2;
+            let mut messages = vec![json!({"Cid": {"/": "another-sender"},
+                "Message": {"From": RECIPIENT, "Nonce": 7}})];
+            let used = node.used.lock().unwrap();
+            if let Some((_, cid)) = used.as_ref().filter(|(at, _)| *at == parent) {
+                messages.push(json!({"Cid": {"/": cid}, "Message": {"From": SENDER, "Nonce": 7}}));
+            }
+            json!(messages)
         }
         other => panic!("unexpected method {other}"),
     }
@@ -452,6 +495,49 @@ async fn a_pending_message_is_replaced_at_its_nonce() {
     let cancelled = record(&cancel).await;
     assert_eq!(cancelled.status, TransactionStatus::Failed);
     assert_eq!(cancelled.failure_reason, replaced_by(&first));
+}
+
+/// A message whose nonce another used is closed by the tipset that used it,
+/// once 900 epochs are above that one. One the node's own search misses,
+/// though that tipset holds it, is not taken for lost. The store is one moved
+/// to another device, whose rows only their ids vouch for.
+#[tokio::test]
+async fn a_nonce_used_outside_the_wallet_closes_the_message_at_it() {
+    use crate::store::persistence_models::TransactionFailure;
+    let node = Node::new();
+    let (wallet, _server) = wallet(node.clone()).await;
+    let built = wallet.build(wallet.request(RECIPIENT, "1")).await.unwrap();
+    let signed = wallet.sign(&built).await.unwrap();
+    wallet.broadcast(&signed).await.unwrap();
+    wallet.move_to_another_device();
+    node.executed_nonce.store(8, Ordering::SeqCst);
+    let own = signed.transaction_hash.clone().unwrap();
+    let other = "bafy2bzaceb67vico2p7pkprydl5aq2eswryku4sgjznhwx4u5mcqhk3wrb7hw".to_string();
+    let at = SENT_AT + 10;
+    for (cid, above, expected) in [
+        (&other, 800, (TransactionStatus::Pending, None)),
+        (&own, 2_000, (TransactionStatus::Pending, None)),
+        (
+            &other,
+            2_000,
+            (
+                TransactionStatus::Failed,
+                Some(TransactionFailure::NonceUsedElsewhere),
+            ),
+        ),
+    ] {
+        *node.used.lock().unwrap() = Some((at, cid.clone()));
+        node.head.store(at + above, Ordering::SeqCst);
+        wallet.service.status_trackers.write().await.clear();
+        wallet
+            .service
+            .poll_pending_transactions(Chain::Filecoin)
+            .await
+            .unwrap();
+        let record = wallet.service.transaction(signed.id.clone()).await;
+        let record = record.unwrap().unwrap();
+        assert_eq!((record.status, record.failure_reason), expected, "{above}");
+    }
 }
 
 /// Nothing is built in the place of a message whose nonce the chain has

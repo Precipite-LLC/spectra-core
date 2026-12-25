@@ -59,12 +59,20 @@ struct BlockbookTx {
     hex: Option<String>,
     confirmations: Option<u64>,
     block_time: Option<u64>,
+    #[serde(default, deserialize_with = "mined_height")]
     block_height: Option<u64>,
     fees: Option<String>,
     #[serde(default)]
     vin: Vec<BlockbookIo>,
     #[serde(default)]
     vout: Vec<BlockbookIo>,
+}
+
+/// The height of a transaction's block. Blockbook writes -1 for one in the
+/// mempool (2026-12-25).
+fn mined_height<'de, D: serde::Deserializer<'de>>(answer: D) -> Result<Option<u64>, D::Error> {
+    let height = Option::<i64>::deserialize(answer)?;
+    Ok(height.and_then(|height| u64::try_from(height).ok()))
 }
 
 #[derive(Debug, Deserialize)]

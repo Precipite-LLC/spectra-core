@@ -22,6 +22,8 @@ struct Node {
     chain_id: &'static str,
     class: Mutex<Option<&'static str>>,
     nonce: AtomicU64,
+    /// The nonce in the last block Ethereum has accepted the state of.
+    settled_nonce: AtomicU64,
     strk: AtomicU64,
     eth: AtomicU64,
     guardian: AtomicBool,
@@ -43,6 +45,7 @@ impl Node {
             chain_id: "0x534e5f4d41494e",
             class: Mutex::new(deployed.then_some(READY_CLASS)),
             nonce: AtomicU64::new(if deployed { 7 } else { 0 }),
+            settled_nonce: AtomicU64::new(if deployed { 7 } else { 0 }),
             // 10 STRK and 0.01 ETH.
             strk: AtomicU64::new(10_000_000_000_000_000_000),
             eth: AtomicU64::new(10_000_000_000_000_000),
@@ -126,7 +129,11 @@ async fn mock(state: Arc<Node>) -> wiremock::MockServer {
                 if state.class.lock().unwrap().is_none() {
                     return error(20, "Contract not found");
                 }
-                result(json!(format!("{:#x}", state.nonce.load(Ordering::SeqCst))))
+                let nonce = match params[0].as_str().unwrap() {
+                    "l1_accepted" => &state.settled_nonce,
+                    _ => &state.nonce,
+                };
+                result(json!(format!("{:#x}", nonce.load(Ordering::SeqCst))))
             }
             "starknet_call" => {
                 let call = &params[0];
@@ -400,6 +407,35 @@ async fn a_pending_transfer_is_replaced_at_its_nonce() {
 
     state.nonce.store(2, Ordering::SeqCst);
     assert!(refusal(replace(&cancel.id, true).await).contains("nothing to replace"));
+}
+
+/// A transfer whose nonce another transaction used is closed once Ethereum
+/// has accepted the block that used it, and no sooner.
+#[tokio::test]
+async fn a_nonce_used_outside_the_wallet_closes_the_transfer_at_it() {
+    use crate::store::persistence_models::TransactionFailure;
+    use crate::store::wallet_domain::TransactionStatus as Status;
+    let state = Node::new(true);
+    let (_server, wallet) = imported(&state).await;
+    let built = wallet.build(wallet.request(RECIPIENT, "1")).await.unwrap();
+    let signed = wallet.sign(&built).await.unwrap();
+    let hash = rpc(signed.transaction_hash.as_deref().unwrap());
+    state.hashes.lock().unwrap().push(hash);
+    wallet.broadcast(&signed).await.unwrap();
+    state.nonce.store(8, Ordering::SeqCst);
+    let closed = Some(TransactionFailure::NonceUsedElsewhere);
+    for (settled, expected) in [(7, (Status::Pending, None)), (8, (Status::Failed, closed))] {
+        state.settled_nonce.store(settled, Ordering::SeqCst);
+        wallet.service.status_trackers.write().await.clear();
+        wallet
+            .service
+            .poll_pending_transactions(Chain::Starknet)
+            .await
+            .unwrap();
+        let record = wallet.service.transaction(signed.id.clone()).await;
+        let record = record.unwrap().unwrap();
+        assert_eq!((record.status, record.failure_reason), expected);
+    }
 }
 
 #[tokio::test]

@@ -480,6 +480,148 @@ async fn database_failure_rolls_back_import_secrets_and_missing_material_is_refu
     assert!(service.app_state().await.wallets.is_empty());
 }
 
+/// A secret store that calls `after_save` once a wallet's secret is stored.
+struct InterruptedSecrets {
+    inner: std::sync::Arc<crate::secrets::backends::InMemorySecretStore>,
+    after_save: Box<dyn Fn() + Send + Sync>,
+}
+impl crate::secrets::store::SecretStore for InterruptedSecrets {
+    fn load_secret(
+        &self,
+        kind: crate::secrets::store::SecretClass,
+        key: String,
+    ) -> Result<String, crate::secrets::store::SecretStoreError> {
+        self.inner.load_secret(kind, key)
+    }
+    fn save_secret(
+        &self,
+        kind: crate::secrets::store::SecretClass,
+        key: String,
+        value: String,
+    ) -> Result<(), crate::secrets::store::SecretStoreError> {
+        self.inner.save_secret(kind, key, value)?;
+        if kind != crate::secrets::store::SecretClass::DeviceKey {
+            (self.after_save)();
+        }
+        Ok(())
+    }
+    fn delete_secret(
+        &self,
+        kind: crate::secrets::store::SecretClass,
+        key: String,
+    ) -> Result<(), crate::secrets::store::SecretStoreError> {
+        self.inner.delete_secret(kind, key)
+    }
+    fn wrap_device_key(
+        &self,
+        key: Vec<u8>,
+    ) -> Result<Vec<u8>, crate::secrets::store::SecretStoreError> {
+        self.inner.wrap_device_key(key)
+    }
+    fn unwrap_device_key(
+        &self,
+        wrapped: Vec<u8>,
+    ) -> Result<Vec<u8>, crate::secrets::store::SecretStoreError> {
+        self.inner.unwrap_device_key(wrapped)
+    }
+}
+
+/// An import cut off once its secret is stored, as when the app is closed,
+/// has no wallet, and the next open deletes the secret.
+#[tokio::test]
+async fn an_import_cut_off_after_its_secret_leaves_none_behind() {
+    let path = crate::test_support::temp_path("spectra-import.db");
+    let secrets = std::sync::Arc::new(crate::secrets::backends::InMemorySecretStore::new());
+    let service = WalletService::new(vec![]).unwrap();
+    // The import's task ends there, its own clean-up included.
+    service.set_secret_store(std::sync::Arc::new(InterruptedSecrets {
+        inner: secrets.clone(),
+        after_save: Box::new(|| panic!("the import is cut off here")),
+    }));
+    service.opened(path.string()).await.unwrap();
+    let input = commit(crate::registry::Chain::Ethereum);
+    assert!(service.import_wallets(input.clone()).await.is_err());
+    // The device key, and the secret no wallet names.
+    assert_eq!(secrets.len(), 2);
+
+    let reopened = WalletService::new(vec![]).unwrap();
+    reopened.set_secret_store(secrets.clone());
+    let state = reopened.opened(path.string()).await.unwrap();
+    assert!(state.wallets.is_empty());
+    assert_eq!(secrets.len(), 1);
+
+    // A finished import's secret is not on the list the next open works off.
+    let wallet = reopened
+        .import_wallets(input)
+        .await
+        .unwrap()
+        .wallets
+        .remove(0);
+    let reopened = WalletService::new(vec![]).unwrap();
+    reopened.set_secret_store(secrets);
+    reopened.opened(path.string()).await.unwrap();
+    assert!(matches!(
+        reopened.reveal_seed_phrase(wallet.id, None).unwrap(),
+        crate::service::SeedPhraseReveal::Phrase { .. }
+    ));
+}
+
+/// Another process may open the store while an import runs, and delete the
+/// secrets of what looks cut off: the import is then refused, not saved as a
+/// wallet without its keys. One that read the list before an import finished
+/// deletes nothing of the saved wallet's.
+#[tokio::test]
+async fn an_import_another_process_cleans_up_is_refused() {
+    use crate::wallet_db::{WalletDatabase, complete_secret_deletion, pending_secret_deletions};
+    use std::sync::atomic::{AtomicBool, Ordering};
+    let path = crate::test_support::temp_path("spectra-import.db");
+    let secrets = std::sync::Arc::new(crate::secrets::backends::InMemorySecretStore::new());
+    let other = WalletDatabase::new(&path.string());
+    let listed = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let cleans_up = std::sync::Arc::new(AtomicBool::new(true));
+    let service = WalletService::new(vec![]).unwrap();
+    service.set_secret_store(std::sync::Arc::new(InterruptedSecrets {
+        inner: secrets.clone(),
+        after_save: Box::new({
+            let (other, listed, cleans_up) = (other.clone(), listed.clone(), cleans_up.clone());
+            move || {
+                let pending = pending_secret_deletions(&other).unwrap();
+                if cleans_up.load(Ordering::SeqCst) {
+                    for id in &pending {
+                        complete_secret_deletion(&other, id, || {
+                            Ok::<_, crate::wallet_db::error::DbError>(())
+                        })
+                        .unwrap();
+                    }
+                }
+                *listed.lock().unwrap() = pending;
+            }
+        }),
+    }));
+    service.opened(path.string()).await.unwrap();
+    let input = commit(crate::registry::Chain::Ethereum);
+    let refused = service.import_wallets(input.clone()).await.unwrap_err();
+    assert!(refused.to_string().contains("deleted before"), "{refused}");
+    assert!(service.app_state().await.wallets.is_empty());
+    assert_eq!(secrets.len(), 1);
+
+    cleans_up.store(false, Ordering::SeqCst);
+    let wallet = service
+        .import_wallets(input)
+        .await
+        .unwrap()
+        .wallets
+        .remove(0);
+    let stale = listed.lock().unwrap().clone();
+    assert_eq!(stale, std::slice::from_ref(&wallet.id));
+    complete_secret_deletion(&other, &wallet.id, || -> Result<(), _> {
+        Err(crate::wallet_db::error::DbError::Invalid(
+            "a saved wallet's secrets are kept".into(),
+        ))
+    })
+    .unwrap();
+}
+
 #[tokio::test]
 async fn default_wallet_names_are_allocated_under_the_import_writer() {
     let scratch = crate::test_support::temp_path("state.db");

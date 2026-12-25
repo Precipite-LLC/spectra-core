@@ -64,6 +64,22 @@ impl Chain {
         )
     }
 
+    /// Whether a pending send is cancelled by a transaction paid with the
+    /// same gas coins (`WalletService::build_send_cancel`): Sui, whose
+    /// validators run the first of the two that consensus orders and drop
+    /// the other. No fee puts one in the other's place.
+    pub(crate) fn cancels_with_gas_coins(self) -> bool {
+        self.mainnet_counterpart() == Chain::Sui
+    }
+
+    /// Whether a pending send is cancelled by a transaction that spends the
+    /// same outputs (`WalletService::build_send_cancel`), once no daemon
+    /// holds the send: Monero, whose daemons take no transaction with a key
+    /// image that their pool or a block holds, whatever fee it pays.
+    pub(crate) fn cancels_by_key_images(self) -> bool {
+        self.mainnet_counterpart() == Chain::Monero
+    }
+
     /// What a send of this network's coin takes beside its recipient and
     /// amount: Bitcoin's a fee rate, its coins and further recipients;
     /// a transparent Zcash send's its coins and further recipients, its fee
@@ -267,11 +283,11 @@ impl Chain {
             // sheet shows and validates against is the fee core will use.
             // None of them has a shared-path preview, and without a fallback
             // the generic submit refuses for want of an estimate.
-            Chain::Zcash | Chain::BitcoinGold | Chain::Kaspa => SendExecutionShape {
+            Chain::Zcash | Chain::BitcoinGold | Chain::Kaspa | Chain::Dash => SendExecutionShape {
                 fee_field: SendFeeField::FeeSats,
                 fee_fallback: Some("0.00001"),
             },
-            Chain::Decred | Chain::Dash => SendExecutionShape {
+            Chain::Decred => SendExecutionShape {
                 fee_field: SendFeeField::FeeSats,
                 fee_fallback: Some("0.00002"),
             },
@@ -355,10 +371,12 @@ impl Chain {
             Chain::Zcash => Some(10_000),
             Chain::Dogecoin => Some(1_000_000),
             Chain::Litecoin | Chain::BitcoinSV | Chain::BitcoinGold | Chain::Kaspa => Some(1_000),
-            Chain::BitcoinCash | Chain::Decred | Chain::Dash => Some(2_000),
-            // Per started kilobyte: Bitcoin ABC's minimum relay rate, which
-            // Cashtab pays.
-            Chain::Ecash => Some(1_000),
+            Chain::Decred => Some(2_000),
+            // Per started kilobyte: the nodes' minimum relay rate
+            // (`DEFAULT_MIN_RELAY_TX_FEE_PER_KB` of Bitcoin Cash Node,
+            // `DEFAULT_MIN_RELAY_TX_FEE` of Dash Core and Bitcoin ABC),
+            // which Cashtab pays on eCash.
+            Chain::BitcoinCash | Chain::Dash | Chain::Ecash => Some(1_000),
             _ => None,
         }
     }

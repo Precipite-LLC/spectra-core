@@ -28,6 +28,8 @@ pub(crate) struct SuiTransfer {
     pub gas: Vec<([u8; 32], u64, [u8; 32])>,
     pub gas_price: u64,
     pub gas_budget: u64,
+    /// The last epoch that can include it; `None` where none is the last.
+    pub last_epoch: Option<u64>,
 }
 
 impl SuiTransfer {
@@ -49,6 +51,7 @@ impl SuiTransfer {
             &coins,
             self.gas_price,
             self.gas_budget,
+            self.last_epoch,
         )
     }
 }
@@ -110,6 +113,11 @@ pub(crate) fn decode(bytes: &[u8]) -> Result<SuiTransfer, SendError> {
     let _owner: [u8; 32] = reader.array()?;
     let gas_price = reader.u64_le()?;
     let gas_budget = reader.u64_le()?;
+    let last_epoch = match reader.take(1)? {
+        [0] => None,
+        [1] => Some(reader.u64_le()?),
+        _ => return Err(unread()),
+    };
     let transfer = SuiTransfer {
         sender,
         recipient,
@@ -117,6 +125,7 @@ pub(crate) fn decode(bytes: &[u8]) -> Result<SuiTransfer, SendError> {
         gas,
         gas_price,
         gas_budget,
+        last_epoch,
     };
     if transfer.bytes() != bytes {
         return Err(unread());

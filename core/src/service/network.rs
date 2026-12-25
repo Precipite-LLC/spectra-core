@@ -73,14 +73,37 @@ impl WalletService {
 }
 
 impl WalletService {
-    // ── EVM reads that decide a send
+    // ── Reads that decide a send
 
-    /// What two of `chain`'s nodes that serve `required` give alike, or the
+    /// What two of `urls`, `chain`'s servers of `api`, give alike, or the
     /// only one there is ([`crate::api::http::agreed`]): for a value that
-    /// decides a send and that the network has one of. Each node is read as
-    /// soon as it is known to be on the network, so a send waits for the
-    /// second to answer and not for the slowest. Where core holds the value
-    /// itself, `known`, one node that gives it is enough.
+    /// decides a send and that the network has one of. Each is read as soon
+    /// as it is known to be on the network, so a send waits for the second
+    /// to answer and not for the slowest. Where core holds the value itself,
+    /// `known`, one that gives it is enough.
+    pub(super) async fn agreed_read<T, Fut>(
+        &self,
+        chain: Chain,
+        api: EndpointApi,
+        urls: &[String],
+        known: Option<T>,
+        same: impl Fn(&T, &T) -> bool,
+        read: impl Fn(Arc<Vec<String>>) -> Fut,
+    ) -> Result<T, SpectraBridgeError>
+    where
+        Fut: std::future::Future<Output = Result<T, crate::api::error::ApiError>>,
+    {
+        let read = &read;
+        Ok(
+            crate::api::http::agreed_with(urls, known, same, |url| async move {
+                self.on_network(chain, api, &url).await?;
+                read(Arc::new(vec![url])).await
+            })
+            .await?,
+        )
+    }
+
+    /// [`Self::agreed_read`] over `chain`'s EVM nodes that serve `required`.
     pub(super) async fn agreed_evm_read<T, Fut>(
         &self,
         chain: Chain,
@@ -94,14 +117,10 @@ impl WalletService {
     {
         let chain_id = chain.evm_chain_id()?;
         let urls = self.evm_node_urls(chain, required).await;
-        let read = &read;
-        Ok(
-            crate::api::http::agreed_with(&urls, known, same, |url| async move {
-                self.on_evm_network(chain, &url).await?;
-                read(EvmClient::new(Arc::new(vec![url]), chain_id)).await
-            })
-            .await?,
-        )
+        self.agreed_read(chain, EndpointApi::EvmJsonRpc, &urls, known, same, |url| {
+            read(EvmClient::new(url, chain_id))
+        })
+        .await
     }
 
     /// A client over `chain`'s nodes that serve `required`, for a read that
@@ -119,7 +138,7 @@ impl WalletService {
             &urls,
             crate::api::http::WEIGHED_WITHIN,
             |known: &[()], _| known.len() >= servers,
-            |url| async move { self.on_evm_network(chain, &url).await },
+            |url| async move { self.on_network(chain, EndpointApi::EvmJsonRpc, &url).await },
         )
         .await;
         if known.given.is_empty() {
@@ -160,13 +179,14 @@ impl WalletService {
             .collect()
     }
 
-    async fn on_evm_network(
+    async fn on_network(
         &self,
         chain: Chain,
+        api: EndpointApi,
         url: &str,
     ) -> Result<(), crate::api::error::ApiError> {
         let node = crate::api::endpoint::Endpoint {
-            api: EndpointApi::EvmJsonRpc,
+            api,
             url: url.to_owned(),
         };
         self.network_checks.names(chain, &node).await.map(|_| ())

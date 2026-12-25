@@ -256,7 +256,7 @@ fn real_daemon_fixture_keeps_keys_local_and_binds_reviewed_content() {
     .unwrap();
     let key = cache_key(
         fixture["wallet_id"].as_str().unwrap(),
-        &hex::decode(&private).unwrap()[32..],
+        &hex::decode(private.as_str()).unwrap()[32..],
     );
     let wallet: LocalWallet = serde_json::from_str(
         &crate::secrets::seed_envelope::decrypt(
@@ -296,6 +296,55 @@ fn real_daemon_fixture_keeps_keys_local_and_binds_reviewed_content() {
     locked.next_height = locked.restore_height + 1;
     assert_eq!(locked.balance().unwrap(), 0);
     assert!(prepared.sign(&private, &key, &locked).is_err());
+}
+
+/// A cancel spends every output of the send it cancels, in the same rings,
+/// back to the wallet, and is signed as any send. Rings of its own would
+/// share little with the send's but the outputs really spent.
+#[tokio::test]
+async fn a_cancel_spends_the_same_outputs_in_the_same_rings() {
+    let fixture: serde_json::Value =
+        serde_json::from_str(include_str!("../../../tests/fixtures/monero-local.json")).unwrap();
+    let private = fixture_private();
+    let view = &hex::decode(private.as_str()).unwrap()[32..];
+    let key = cache_key(fixture["wallet_id"].as_str().unwrap(), view);
+    let wallet = fixture_wallet();
+    let send: PreparedMoneroTransaction =
+        serde_json::from_value(fixture["prepared"].clone()).unwrap();
+    let pair = monero_local::ScanKeys::signing(Chain::Monero, &private)
+        .unwrap()
+        .view
+        .pair()
+        .unwrap();
+    let rate = ::monero_wallet::interface::FeeRate::new(20_000, 10_000).unwrap();
+    let cancel = monero_local::prepare_cancel(&wallet, pair, &send, rate, &key)
+        .await
+        .unwrap();
+    assert_eq!(cancel.input_key_images, send.input_key_images);
+    assert_eq!(cancel.payments[0].address, wallet.sender);
+    assert_eq!(
+        cancel.inputs(&key).unwrap().1,
+        send.inputs(&key).unwrap().1,
+        "each output, its decoys and their order"
+    );
+    let held: u64 = send
+        .inputs(&key)
+        .unwrap()
+        .1
+        .iter()
+        .map(|input| input.commitment().amount)
+        .sum();
+    let back = cancel.payments[0].amount;
+    assert!(back + cancel.fee <= held && back > held - 2 * cancel.fee);
+    let (raw, hash) = cancel.sign(&private, &key, &wallet).unwrap();
+    assert_ne!(hash, fixture["txid"]);
+    let raw = hex::decode(raw).unwrap();
+    let signed = ::monero_wallet::transaction::Transaction::read(&mut raw.as_slice()).unwrap();
+    let sent = hex::decode(fixture["accepted_raw"].as_str().unwrap()).unwrap();
+    let sent = ::monero_wallet::transaction::Transaction::read(&mut sent.as_slice()).unwrap();
+    assert_eq!(hash, hex::encode(signed.hash()));
+    assert_eq!(hex::encode(sent.hash()), fixture["txid"]);
+    assert_eq!(signed.prefix().inputs, sent.prefix().inputs);
 }
 
 /// The key derived from the stored plan is the one the daemon-accepted
@@ -370,10 +419,9 @@ fn the_tx_key_proves_the_payment_the_daemon_accepted() {
     );
 }
 
-fn fixture_wallet() -> LocalWallet {
-    let fixture: serde_json::Value =
-        serde_json::from_str(include_str!("../../../tests/fixtures/monero-local.json")).unwrap();
-    let private = crate::derivation::dispatch::derive_for_chain(
+/// [`fixture_wallet`]'s spend and view keys.
+fn fixture_private() -> zeroize::Zeroizing<String> {
+    crate::derivation::dispatch::derive_for_chain(
         crate::registry::Chain::Monero,
         crate::derivation::phrase::test_phrase(crate::registry::Chain::Monero),
         "",
@@ -384,7 +432,13 @@ fn fixture_wallet() -> LocalWallet {
     )
     .unwrap()
     .private_key_hex
-    .unwrap();
+    .unwrap()
+}
+
+fn fixture_wallet() -> LocalWallet {
+    let fixture: serde_json::Value =
+        serde_json::from_str(include_str!("../../../tests/fixtures/monero-local.json")).unwrap();
+    let private = fixture_private();
     let key = cache_key(
         fixture["wallet_id"].as_str().unwrap(),
         &hex::decode(&private).unwrap()[32..],
@@ -494,6 +548,101 @@ async fn quoting_daemon() -> MockServer {
     daemon
 }
 
+/// Mainnet's genesis block and its hash, as a daemon's `get_block` gives
+/// them.
+const GENESIS: &str = "0100000000000000000000000000000000000000000000000000000000000000\
+    00000010270000013c01ff0001ffffffffffff03029b2e4c0281c0b02e7c53291a94d1d0cbff8883f8024f51\
+    42ee494ffbbd08807121017767aafcde9be00dcfd098715ebcf7f410daebc582fda69d24a28e9d0bc890d100";
+const GENESIS_HASH: &str = "418015bb9ae982a1975da7d79277c2705727a56894ba0fb246adaabb1f4632e3";
+
+/// A daemon that holds one block, which it says hashes to `hash`. Where it
+/// does not `serve`, it fails when asked for the block itself or its pool.
+async fn one_block_daemon(hash: &str, serves: bool) -> MockServer {
+    let daemon = MockServer::start().await;
+    let hash = hash.to_string();
+    Mock::given(any())
+        .respond_with(move |request: &wiremock::Request| {
+            let answer = |body: serde_json::Value| ResponseTemplate::new(200).set_body_json(body);
+            match request.url.path() {
+                "/get_info" => {
+                    return answer(
+                        json!({"nettype": "mainnet", "synchronized": true, "height": 1}),
+                    );
+                }
+                "/get_transaction_pool_hashes" if serves => {
+                    return answer(json!({"status": "OK"}));
+                }
+                "/json_rpc" => {}
+                _ => return ResponseTemplate::new(404),
+            }
+            let body: serde_json::Value = request.body_json().unwrap();
+            let result = |id: &serde_json::Value, result: serde_json::Value| {
+                json!({"jsonrpc": "2.0", "id": id, "result": result})
+            };
+            // The batch the client asks a daemon's support with.
+            if let Some(batch) = body.as_array() {
+                return answer(
+                    batch
+                        .iter()
+                        .map(|call| result(&call["id"], json!("00".repeat(32))))
+                        .collect(),
+                );
+            }
+            match body["method"].as_str() {
+                Some("hard_fork_info") => answer(result(&body["id"], json!({"version": 16}))),
+                Some("on_get_block_hash") => answer(result(&body["id"], json!(hash))),
+                Some("get_block") if serves => {
+                    answer(result(&body["id"], json!({"blob": GENESIS})))
+                }
+                _ => ResponseTemplate::new(404),
+            }
+        })
+        .mount(&daemon)
+        .await;
+    daemon
+}
+
+/// What a scan finds is kept only where two daemons state its last block
+/// alike, and the block a wallet scanned to is given up only where two
+/// state another; a daemon that fails on the way gives way to the next.
+#[tokio::test]
+async fn a_scan_takes_two_daemons_that_state_the_same_block() {
+    let honest = one_block_daemon(GENESIS_HASH, true).await;
+    let failing = one_block_daemon(GENESIS_HASH, false).await;
+    let lying = one_block_daemon(&"07".repeat(32), true).await;
+    let agreeing = one_block_daemon(&"07".repeat(32), true).await;
+    let keys = monero_local::ScanKeys::signing(Chain::Monero, &fixture_private()).unwrap();
+    let scan = async |wallet: &mut LocalWallet, asked: [&MockServer; 2]| {
+        monero_local::scan(wallet, &asked.map(MockServer::uri), &keys, 0).await
+    };
+    let genesis: [u8; 32] = hex::decode(GENESIS_HASH).unwrap().try_into().unwrap();
+    let mut wallet = fixture_wallet();
+    wallet.restore_height = 0;
+    wallet.reset();
+
+    assert!(scan(&mut wallet, [&honest, &lying]).await.is_err());
+    assert_eq!((wallet.next_height, wallet.last_hash), (0, None));
+    // Two that state one block and serve another.
+    assert!(scan(&mut wallet, [&lying, &agreeing]).await.is_err());
+    assert_eq!((wallet.next_height, wallet.last_hash), (0, None));
+    scan(&mut wallet, [&failing, &honest]).await.unwrap();
+    assert_eq!((wallet.next_height, wallet.last_hash), (1, Some(genesis)));
+
+    // One daemon's other block changes nothing; two daemons' starts the scan
+    // over.
+    wallet.last_hash = Some([9; 32]);
+    assert!(scan(&mut wallet, [&honest, &lying]).await.is_err());
+    assert_eq!((wallet.next_height, wallet.last_hash), (1, Some([9; 32])));
+    scan(&mut wallet, [&honest, &failing]).await.unwrap();
+    assert_eq!((wallet.next_height, wallet.last_hash), (1, Some(genesis)));
+
+    // Two that hold less than was scanned are behind, and change nothing.
+    wallet.next_height = 5;
+    wallet.last_hash = Some([9; 32]);
+    scan(&mut wallet, [&honest, &failing]).await.unwrap();
+    assert_eq!((wallet.next_height, wallet.last_hash), (5, Some([9; 32])));
+}
+
 /// [`fixture_wallet`]'s phrase imported, with that wallet as its scan
 /// cache.
 async fn synced(service: &Arc<WalletService>) -> LocalWallet {
@@ -514,36 +663,13 @@ async fn synced(service: &Arc<WalletService>) -> LocalWallet {
     wallet
 }
 
-/// What a signed send spends is no longer in the balance, though no pool
-/// was seen to hold it, and is again once the send is discarded.
-#[tokio::test]
-async fn a_signed_send_s_outputs_leave_the_balance_until_it_is_discarded() {
+/// The fixture's send, signed from `wallet` and not submitted.
+fn signed_send(wallet: &LocalWallet) -> crate::send::stages::StoredSend {
     use crate::send::stages::*;
-    let daemon = quoting_daemon().await;
-    let (service, _database) = service(&daemon).await;
-    let wallet = synced(&service).await;
-    let id = wallet.wallet_id.clone();
     let fixture: serde_json::Value =
         serde_json::from_str(include_str!("../../../tests/fixtures/monero-local.json")).unwrap();
     let prepared: PreparedMoneroTransaction =
         serde_json::from_value(fixture["prepared"].clone()).unwrap();
-    let spent: u64 = wallet
-        .outputs
-        .iter()
-        .filter(|output| {
-            let image = output.key_image.as_ref();
-            image.is_some_and(|image| prepared.input_key_images.contains(image))
-        })
-        .map(|output| {
-            let encoded = hex::decode(&output.encoded).unwrap();
-            ::monero_wallet::WalletOutput::read(&mut encoded.as_slice())
-                .unwrap()
-                .commitment()
-                .amount
-        })
-        .sum();
-    assert!(spent > 0);
-
     let (recipient, amount) = (prepared.payments[0].address.clone(), "0.001".to_string());
     let network_fee = NetworkFee::of_units(Chain::Monero, prepared.fee.into(), FeeBound::Exact);
     let payload = crate::send::payload::SignedPayload::Hex(
@@ -556,7 +682,7 @@ async fn a_signed_send_s_outputs_leave_the_balance_until_it_is_discarded() {
             id: crate::store::new_id(),
             revision: 0,
             stage: SendStage::Signed,
-            wallet_id: id.clone(),
+            wallet_id: wallet.wallet_id.clone(),
             chain_id: Chain::Monero,
             sender: wallet.sender.clone(),
             recipient: recipient.clone(),
@@ -582,7 +708,7 @@ async fn a_signed_send_s_outputs_leave_the_balance_until_it_is_discarded() {
         },
         request: crate::send::SendExecutionRequest {
             chain_id: Chain::Monero,
-            wallet_id: id.clone(),
+            wallet_id: wallet.wallet_id.clone(),
             to_address: recipient,
             amount_str: amount,
             contract_address: None,
@@ -609,6 +735,39 @@ async fn a_signed_send_s_outputs_leave_the_balance_until_it_is_discarded() {
         icp_staking_receipts: vec![],
     };
     stored.view.review_digest = stored.digest().unwrap();
+    stored
+}
+
+/// What a signed send spends is no longer in the balance, though no pool
+/// was seen to hold it, and is again once the send is discarded.
+#[tokio::test]
+async fn a_signed_send_s_outputs_leave_the_balance_until_it_is_discarded() {
+    let daemon = quoting_daemon().await;
+    let (service, _database) = service(&daemon).await;
+    let wallet = synced(&service).await;
+    let id = wallet.wallet_id.clone();
+    let fixture: serde_json::Value =
+        serde_json::from_str(include_str!("../../../tests/fixtures/monero-local.json")).unwrap();
+    let prepared: PreparedMoneroTransaction =
+        serde_json::from_value(fixture["prepared"].clone()).unwrap();
+    let spent: u64 = wallet
+        .outputs
+        .iter()
+        .filter(|output| {
+            let image = output.key_image.as_ref();
+            image.is_some_and(|image| prepared.input_key_images.contains(image))
+        })
+        .map(|output| {
+            let encoded = hex::decode(&output.encoded).unwrap();
+            ::monero_wallet::WalletOutput::read(&mut encoded.as_slice())
+                .unwrap()
+                .commitment()
+                .amount
+        })
+        .sum();
+    assert!(spent > 0);
+
+    let stored = signed_send(&wallet);
     let balance = async || {
         service
             .monero_sync_status(id.clone())
@@ -623,6 +782,118 @@ async fn a_signed_send_s_outputs_leave_the_balance_until_it_is_discarded() {
     assert_eq!(balance().await, before - spent);
     service.discard_send(stored.view.id.clone()).await.unwrap();
     assert_eq!(balance().await, before);
+}
+
+/// A send's cancel takes over its key images. Neither of the two is failed
+/// before two daemons, or the only one, place the other ten blocks deep, and
+/// one that no block holds any more is pending again.
+#[tokio::test]
+async fn a_send_and_its_cancel_settle_once_one_is_ten_blocks_deep() {
+    use crate::send::stages::{PreparedPayload, WalletOperation};
+    use crate::store::persistence_models::{TransactionFailure, TransactionRecord};
+    use crate::store::wallet_domain::TransactionStatus as Status;
+    let cancel_hash = "cc".repeat(32);
+    for (height, mined, sent, cancelled) in [
+        (109, true, Status::Pending, Status::Confirmed),
+        (110, true, Status::Failed, Status::Confirmed),
+        (110, false, Status::Pending, Status::Pending),
+    ] {
+        let daemon = MockServer::start().await;
+        Mock::given(any())
+            .respond_with(move |request: &wiremock::Request| {
+                let answer = if request.url.path() == "/get_info" {
+                    json!({"nettype": "mainnet", "synchronized": true, "height": height})
+                } else {
+                    let body: serde_json::Value = request.body_json().unwrap();
+                    let hash = body["txs_hashes"][0].clone();
+                    if mined {
+                        json!({"status": "OK", "txs": [
+                            {"tx_hash": hash, "in_pool": false, "block_height": 100}]})
+                    } else {
+                        json!({"status": "OK", "missed_tx": [hash]})
+                    }
+                };
+                ResponseTemplate::new(200).set_body_json(answer)
+            })
+            .mount(&daemon)
+            .await;
+        let (service, _database) = service(&daemon).await;
+        let wallet = synced(&service).await;
+        let send = signed_send(&wallet);
+        let mut cancel = signed_send(&wallet);
+        cancel.view.id = crate::store::new_id();
+        cancel.view.operation = Some(WalletOperation::ReplaceTransaction {
+            replaced: send.view.transaction_hash.clone().unwrap(),
+            cancel: true,
+            asset: None,
+        });
+        cancel.view.recipient = wallet.sender.clone();
+        cancel.request.to_address = wallet.sender.clone();
+        let PreparedPayload::Monero(prepared) = &mut cancel.prepared else {
+            unreachable!()
+        };
+        prepared.payments[0].address = wallet.sender.clone();
+        cancel.view.prepared_fields =
+            crate::send::prepared_fields::prepared_fields(&cancel.prepared).unwrap();
+        cancel.view.transaction_hash = Some(cancel_hash.clone());
+        cancel.submission.as_mut().unwrap().transaction_hash = Some(cancel_hash.clone());
+        cancel.view.review_digest = cancel.digest().unwrap();
+        for (stored, status, block) in [(&send, "pending", None), (&cancel, "confirmed", Some(100))]
+        {
+            let reservations = stored.reservations().unwrap();
+            service
+                .save_send_artifact(stored, &reservations)
+                .await
+                .unwrap();
+            let kind = if stored.replaces_transaction() {
+                "cancelSend"
+            } else {
+                "send"
+            };
+            let record: TransactionRecord = serde_json::from_value(json!({
+                "id": stored.view.id, "walletId": wallet.wallet_id, "walletName": "Phrase",
+                "kind": kind, "status": status, "chainId": "monero", "symbol": "XMR",
+                "assetDisplayName": "Monero", "amount": "0.001", "address": stored.view.recipient,
+                "createdAtUnix": 1.0, "transactionHash": stored.view.transaction_hash,
+                "receiptBlockNumber": block,
+            }))
+            .unwrap();
+            service.upsert_history_records(vec![record]).await.unwrap();
+        }
+
+        service.settle_monero_cancels(Chain::Monero).await.unwrap();
+        let record = async |stored: &crate::send::stages::StoredSend| {
+            service
+                .transaction(stored.view.id.clone())
+                .await
+                .unwrap()
+                .unwrap()
+        };
+        let (send, cancel) = (record(&send).await, record(&cancel).await);
+        assert_eq!((send.status, cancel.status), (sent, cancelled));
+        let replaced = (sent == Status::Failed).then(|| TransactionFailure::Replaced {
+            transaction_hash: cancel_hash.clone(),
+        });
+        assert_eq!(send.failure_reason, replaced);
+        // What is pending can be cancelled, and the send paid again only
+        // once it is not.
+        let pending = [sent, cancelled]
+            .iter()
+            .filter(|status| **status == Status::Pending)
+            .count();
+        let offered = service.replaceable_sends().await.unwrap();
+        assert_eq!(offered.len(), pending);
+        assert!(
+            offered
+                .iter()
+                .all(|send| send.core_priced && !send.can_speed_up)
+        );
+        let unsettled = service
+            .cancelled_monero_sends(Chain::Monero, &wallet.wallet_id)
+            .await
+            .unwrap();
+        assert_eq!(unsettled.len(), usize::from(sent == Status::Pending));
+    }
 }
 
 /// A send at another priority, or with further recipients, is reviewed at

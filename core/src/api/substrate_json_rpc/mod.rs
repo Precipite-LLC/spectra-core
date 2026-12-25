@@ -406,12 +406,78 @@ impl SubstrateClient {
         account: &[u8; 32],
         number: u64,
     ) -> Result<Option<u32>, ApiError> {
+        self.verify_finalized(chain, number).await?;
+        self.nonce_at(chain, account, number).await
+    }
+
+    /// Refuse a node that is not on `chain`'s network, or has not finalized
+    /// block `number`, whose hash it could still replace.
+    async fn verify_finalized(&self, chain: Chain, number: u64) -> Result<(), ApiError> {
         self.verify_substrate_genesis(chain).await?;
         if self.finalized_head().await?.1 < number {
             return Err(ApiError::rejected(
                 "Substrate node has not finalized the block asked about",
             ));
         }
+        Ok(())
+    }
+
+    /// What became of the transaction `transaction_hash`, which `account`
+    /// signed with `nonce` on `chain`'s network and only the blocks after
+    /// `after` and through `last` can hold. `None` where none of them does:
+    /// the account's nonce is unused at `last`, or the block that used it
+    /// holds another transaction in its place. An error where this node has
+    /// not finalized `last`, or its state does not say.
+    pub(crate) async fn finalized_nonce_outcome(
+        &self,
+        chain: Chain,
+        transaction_hash: &str,
+        account: &[u8; 32],
+        nonce: u32,
+        after: u64,
+        last: u64,
+    ) -> Result<Option<SubstrateFinalizedOutcome>, ApiError> {
+        self.verify_finalized(chain, last).await?;
+        let unused = |held: Option<u32>| held.is_some_and(|held| held <= nonce);
+        let mut held = self.nonce_at(chain, account, last).await?;
+        if unused(held) {
+            return Ok(None);
+        }
+        if !unused(self.nonce_at(chain, account, after).await?) {
+            return Err(ApiError::rejected(
+                "Substrate history does not hold the nonce's use",
+            ));
+        }
+        let (mut before, mut by) = (after, last);
+        while before + 1 < by {
+            let middle = before + (by - before) / 2;
+            let there = self.nonce_at(chain, account, middle).await?;
+            if unused(there) {
+                before = middle;
+            } else {
+                (by, held) = (middle, there);
+            }
+        }
+        let (outcome, _) = self
+            .finalized_outcome(chain, transaction_hash, before, 1)
+            .await?;
+        // A record that is gone says that the account was removed, not that
+        // its nonce was used.
+        if outcome.is_none() && held.is_none() {
+            return Err(ApiError::rejected(
+                "Substrate account was removed before it used the nonce",
+            ));
+        }
+        Ok(outcome)
+    }
+
+    /// [`Self::finalized_nonce_at`], of a block known to be final.
+    async fn nonce_at(
+        &self,
+        chain: Chain,
+        account: &[u8; 32],
+        number: u64,
+    ) -> Result<Option<u32>, ApiError> {
         let hash = decode_hash(&self.rpc_call("chain_getBlockHash", json!([number])).await?)?;
         if self.header_number(&hash).await? != number {
             return Err(ApiError::decode(

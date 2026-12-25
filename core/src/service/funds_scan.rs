@@ -107,8 +107,9 @@ impl FundsScan {
     pub fn candidates(&self) -> Vec<FundsFinderCandidate> {
         self.candidates.to_vec()
     }
-    /// The endpoints the scan will send its candidate addresses to, by
-    /// network, for a front end to name before the first batch.
+    /// The endpoints the scan may send its candidate addresses to, by
+    /// network: those configured now, each asked only once it is found on its
+    /// network. The scan does not wait for a front end to name them.
     pub async fn endpoints(&self) -> Vec<FundsScanEndpoint> {
         let mut chains: Vec<crate::registry::Chain> = Vec::new();
         for candidate in self.candidates.iter() {

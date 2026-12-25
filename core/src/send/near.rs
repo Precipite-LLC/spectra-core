@@ -76,6 +76,26 @@ pub(crate) fn signed_transaction_hash(signed: &[u8]) -> Result<String, SendError
     Ok(bs58::encode(Sha256::digest(&signed[..end])).into_string())
 }
 
+/// The signer, Ed25519 public key, nonce and block hash a signed
+/// transaction's bytes state. `None` for bytes that are no such transaction.
+pub(crate) fn signed_reference(signed: &[u8]) -> Option<(&str, [u8; 32], u64, [u8; 32])> {
+    fn string(bytes: &[u8]) -> Option<(&[u8], &[u8])> {
+        let (length, rest) = bytes.split_first_chunk::<4>()?;
+        rest.split_at_checked(usize::try_from(u32::from_le_bytes(*length)).ok()?)
+    }
+    let (signer, rest) = string(signed)?;
+    let (public_key, rest) = rest.strip_prefix(&[0])?.split_first_chunk::<32>()?;
+    let (nonce, rest) = rest.split_first_chunk::<8>()?;
+    let (_, rest) = string(rest)?;
+    let (block_hash, _) = rest.split_first_chunk::<32>()?;
+    Some((
+        std::str::from_utf8(signer).ok()?,
+        *public_key,
+        u64::from_le_bytes(*nonce),
+        *block_hash,
+    ))
+}
+
 // ── NEAR transaction builder (BORSH)
 
 /// Build a signed NEAR Transfer transaction.

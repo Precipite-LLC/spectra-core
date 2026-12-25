@@ -84,8 +84,17 @@ async fn mismatched_missing_and_watch_only_wallets_are_refused() {
 
 #[tokio::test]
 async fn ambiguous_stored_material_is_refused_instead_of_preferring_a_key() {
+    use crate::secrets::store::{SecretClass, SecretStore as _};
     let (service, secrets) = wallet(ETH, None).await;
+    // Storing either kind removes the other, so the phrase is put back by
+    // hand.
+    let phrase = secrets
+        .load_secret(SecretClass::Seed, "w.seed".into())
+        .unwrap();
     store_private_key(&*secrets, "w", &format!("{:064x}", 1), None).unwrap();
+    secrets
+        .save_secret(SecretClass::Seed, "w.seed".into(), phrase)
+        .unwrap();
     assert!(
         service
             .send_identity_address("w".into(), crate::registry::Chain::Ethereum, None)

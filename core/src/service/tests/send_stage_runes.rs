@@ -1,7 +1,7 @@
 //! A rune's quote beside its build: both plan one transaction, so the quote
 //! states what the build pays, and a build that costs more is refused.
 use super::*;
-use crate::service::send_stage_support::{Secret, Wallet, refusal};
+use crate::service::send_stage_support::{Secret, Wallet, etching_answer, refusal};
 use serde_json::{Value, json};
 use std::sync::Mutex;
 use wiremock::{Mock, MockServer, Request, ResponseTemplate, matchers::any};
@@ -78,6 +78,9 @@ fn answer(chain: Chain, state: &Chainstate, request: &Request) -> ResponseTempla
             }
             other => panic!("unexpected Ordinals read {other:?}"),
         };
+    }
+    if let Some(etching) = etching_answer(chain, 2, &parts) {
+        return etching;
     }
     match parts.as_slice() {
         ["block-height", _] => text(identity),

@@ -420,6 +420,8 @@ token_standards = ["ERC-20", "BEP-20"]
 derivation_path = [
   { tag = "standard", path = "m/44'/60'/{account}'/0/0", is_default = true },
   { tag = "evm", path = "m/44'/60'/0'/0/{account}" },
+  # Trust Wallet's Smart Chain Legacy account (bsc in wallet-core's registry.json).
+  { tag = "legacy", path = "m/44'/714'/0'/0/{account}" },
 ]
 search_keywords = ["BNB Chain", "BNB"]
 popular_rank = 4
@@ -593,6 +595,8 @@ token_standards = ["ERC-20"]
 derivation_path = [
   { tag = "standard", path = "m/44'/60'/{account}'/0/0", is_default = true },
   { tag = "evm", path = "m/44'/60'/0'/0/{account}" },
+  # Sei's Cosmos wallets, whose key has its EVM address too (docs.sei.io, HD path coin types).
+  { tag = "legacy", path = "m/44'/118'/0'/0/{account}" },
 ]
 search_keywords = ["Sei", "SEI"]
 popular_rank = 37
@@ -610,6 +614,8 @@ token_standards = ["ERC-20"]
 derivation_path = [
   { tag = "standard", path = "m/44'/60'/{account}'/0/0", is_default = true },
   { tag = "evm", path = "m/44'/60'/0'/0/{account}" },
+  # Celo's SDK before version 7 (CELO_DERIVATION_PATH_BASE in @celo/base).
+  { tag = "legacy", path = "m/44'/52752'/0'/0/{account}" },
 ]
 search_keywords = ["Celo", "CELO"]
 popular_rank = 44
@@ -873,6 +879,8 @@ token_standards = ["ERC-20"]
 derivation_path = [
   { tag = "standard", path = "m/44'/60'/{account}'/0/0", is_default = true },
   { tag = "evm", path = "m/44'/60'/0'/0/{account}" },
+  # D'CENT's Klaytn account (its SDK's documentation).
+  { tag = "legacy", path = "m/44'/8217'/0'/0/{account}" },
 ]
 search_keywords = ["Kaia", "KAIA", "Klaytn", "KLAY"]
 popular_rank = 50
@@ -890,6 +898,8 @@ token_standards = ["ERC-20"]
 derivation_path = [
   { tag = "standard", path = "m/44'/60'/{account}'/0/0", is_default = true },
   { tag = "evm", path = "m/44'/60'/0'/0/{account}" },
+  # MyEtherWallet's XDC Network path (xdcnetwork in its configPaths.js).
+  { tag = "legacy", path = "m/44'/550'/0'/0/{account}" },
 ]
 search_keywords = ["XDC Network", "XDC", "XinFin"]
 popular_rank = 51

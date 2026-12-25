@@ -119,14 +119,14 @@ fn default_true() -> bool {
 /// Orbot's SOCKS5 port, which is what a user running their own proxy on a
 /// phone almost always has.
 fn default_tor_custom_proxy_address() -> String {
-    "socks5://127.0.0.1:9150".to_string()
+    "socks5://127.0.0.1:9050".to_string()
 }
 
 /// A SOCKS5 endpoint this app can actually hand to the HTTP layer: a
 /// `socks5://` or `socks5h://` URL with a host and a port.
 ///
 /// Validated here rather than at the toggle: a front end that stored
-/// "127.0.0.1:9150" or a typo would leave Tor enabled and every request going
+/// "127.0.0.1:9050" or a typo would leave Tor enabled and every request going
 /// out of a proxy that cannot be built. The HTTP layer fails closed on an
 /// unusable proxy, so the visible result is that nothing loads and nothing
 /// says why.

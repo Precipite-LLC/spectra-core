@@ -240,6 +240,19 @@ mod network_index_tests {
         }
     }
 
+    /// The HTTP client sends in the clear where a URL says to, so no row may.
+    /// A Litecoin peer's protocol has no TLS, and names no address.
+    #[test]
+    fn every_built_in_endpoint_but_a_litecoin_peer_is_https() {
+        for record in &catalog().records {
+            let scheme = match record.api {
+                EndpointApi::LitecoinP2p => "tcp://",
+                _ => "https://",
+            };
+            assert!(record.endpoint.starts_with(scheme), "{}", record.endpoint);
+        }
+    }
+
     #[test]
     fn every_record_belongs_to_exactly_its_network() {
         let catalog = catalog();

@@ -154,6 +154,23 @@ fn a_and_b_finish_bitcoinjs_transaction_byte_for_byte() {
     }
 }
 
+/// The estimate counts the account's own script, whose two counts take two
+/// bytes each above 16.
+#[test]
+fn a_script_of_more_than_sixteen_keys_is_counted_whole() {
+    let mut policy = case().policy;
+    let key = policy.cosigners[0].clone();
+    for (threshold, cosigners) in [(2, 3), (16, 16), (16, 17), (17, 20)] {
+        policy.threshold = threshold;
+        policy.cosigners = vec![key.clone(); cosigners];
+        assert_eq!(
+            policy.witness_script_len(),
+            policy.witness_script((0, 0)).unwrap().len(),
+            "{threshold} of {cosigners}"
+        );
+    }
+}
+
 /// An input that pays another script or names no key origin of the
 /// account, a witness script another place's, an output passing off a
 /// payment as change, a signature that does not verify, and a copy of

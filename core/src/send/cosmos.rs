@@ -260,6 +260,25 @@ impl PreparedCosmosTransfer {
     ) -> Result<(Vec<u8>, String), SendError> {
         self.transaction().sign(chain, key)
     }
+
+    /// The hash `signed`, the `TxRaw` [`Self::sign`] made, lands under.
+    /// `None` where it is not this transfer signed at its sequence.
+    pub(crate) fn hash_of_signed(&self, signed: &[u8]) -> Option<String> {
+        let raw = proto::TxRaw::decode(signed).ok()?;
+        let signers = proto::AuthInfo::decode(raw.auth_info_bytes.as_slice())
+            .ok()?
+            .signer_infos;
+        let [signer] = signers.as_slice() else {
+            return None;
+        };
+        (raw.body_bytes == self.transaction().body_bytes() && signer.sequence == self.sequence)
+            .then(|| signed_hash(signed))
+    }
+}
+
+/// The id of the `TxRaw` `signed`: its SHA-256, in uppercase hex.
+fn signed_hash(signed: &[u8]) -> String {
+    hex::encode_upper(sha2::Sha256::digest(signed))
 }
 
 /// A transaction of any messages from one signer, as its sign document
@@ -381,7 +400,7 @@ impl CosmosTransaction<'_> {
             signatures: vec![signature.to_vec()],
         }
         .encode_to_vec();
-        let hash = hex::encode_upper(sha2::Sha256::digest(&raw));
+        let hash = signed_hash(&raw);
         Ok((raw, hash))
     }
 }

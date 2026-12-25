@@ -70,6 +70,19 @@ fn signatures_verify_and_combine_as_the_sdk_does() {
     let transfer = decode(&bytes).unwrap();
     assert_eq!(transfer.amount, 1_000_000);
     assert_eq!(
+        transfer.last_epoch,
+        fixture["transaction"]["last_epoch"].as_u64()
+    );
+    let unending = &fixture["unending_transaction"];
+    let endless = base64::engine::general_purpose::STANDARD
+        .decode(unending["raw_base64"].as_str().unwrap())
+        .unwrap();
+    assert_eq!(decode(&endless).unwrap().last_epoch, None);
+    assert_eq!(
+        transaction_digest(&endless),
+        unending["digest"].as_str().unwrap()
+    );
+    assert_eq!(
         format!("0x{}", hex::encode(transfer.sender)),
         policy.address()
     );
@@ -140,8 +153,10 @@ fn foreign_signatures_and_unread_transactions_are_refused() {
     let first = member_signature(&policy, &bytes, signature).unwrap();
     assert!(combine(&policy, &[first.clone(), first.clone()]).is_err());
     assert!(combine(&policy, &[first]).is_err());
-    let mut expiring = bytes.clone();
-    *expiring.last_mut().unwrap() = 1;
-    assert!(decode(&expiring).is_err());
+    // `ValidDuring`, the expiration after `Epoch(u64)` in the enum.
+    let mut during = bytes.clone();
+    let tag = during.len() - 9;
+    during[tag] = 2;
+    assert!(decode(&during).is_err());
     assert!(decode(&bytes[..bytes.len() - 1]).is_err());
 }

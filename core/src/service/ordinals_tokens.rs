@@ -5,10 +5,64 @@
 
 use super::*;
 use crate::api::HeldToken;
+use crate::api::error::ApiError;
+use crate::api::unisat_open_api::UnisatOpenApiClient;
 use crate::registry::TokenStandard;
 use std::collections::BTreeMap;
 
+/// A rune's places (its divisibility) or a BRC-20 token's, as the Ordinals
+/// indexer states them.
+pub(super) async fn stated_decimals(
+    client: &UnisatOpenApiClient,
+    standard: TokenStandard,
+    contract: &str,
+) -> Result<u8, ApiError> {
+    match standard {
+        TokenStandard::Rune => {
+            let id = crate::send::runes::RuneId::parse(contract)
+                .ok_or_else(|| ApiError::invalid("invalid rune ID"))?;
+            Ok(client.fetch_rune_info(&id).await?.divisibility)
+        }
+        TokenStandard::Brc20 => client.fetch_brc20_decimals(contract).await,
+        _ => Err(ApiError::invalid("Not a token the Ordinals indexer reads")),
+    }
+}
+
 impl WalletService {
+    /// Refuse `divisibility`, the places the Ordinals indexer states of the
+    /// rune `contract`, unless they are those its etching gave it: the
+    /// transaction the rune's id names, which the network's own indexer
+    /// serves from its bytes.
+    pub(super) async fn check_etched_divisibility(
+        &self,
+        chain: Chain,
+        contract: &str,
+        divisibility: u8,
+    ) -> Result<(), SpectraBridgeError> {
+        use crate::send::runes::{RuneId, UNETCHED, etched_divisibility};
+        let id = RuneId::parse(contract).ok_or_else(|| ApiError::invalid("invalid rune ID"))?;
+        let etched = if id == UNETCHED {
+            0
+        } else {
+            let api = crate::api::endpoint::EndpointApi::Esplora;
+            let servers = self
+                .api_endpoints(chain, api, &[EndpointCapability::Verification])
+                .await?
+                .into_iter()
+                .map(|url| crate::api::endpoint::Endpoint { api, url })
+                .collect();
+            let etching = crate::api::utxo::UtxoClient::new(chain, servers)
+                .fetch_transaction_at(id.block, id.tx)
+                .await?;
+            etched_divisibility(&etching)
+                .ok_or_else(|| ApiError::decode("the transaction a rune's id names etches none"))?
+        };
+        if etched != divisibility {
+            return Err(crate::api::http::servers_disagree().into());
+        }
+        Ok(())
+    }
+
     /// Every rune and BRC-20 token `address` holds, summed over the
     /// addresses of the wallet whose address it is (or `address` alone for
     /// one no wallet holds); `None` with no Ordinals indexer enabled.
@@ -71,30 +125,6 @@ impl WalletService {
                 )
                 .collect(),
         ))
-    }
-
-    /// A rune's places (its divisibility) or a BRC-20 token's, as the
-    /// Ordinals indexer states them.
-    pub(super) async fn ordinals_token_decimals(
-        &self,
-        chain: Chain,
-        standard: TokenStandard,
-        contract: &str,
-    ) -> Result<u8, SpectraBridgeError> {
-        let client = self.ordinals_client(chain).await?;
-        Ok(match standard {
-            TokenStandard::Rune => {
-                let id = crate::send::runes::RuneId::parse(contract)
-                    .ok_or_else(|| SpectraBridgeError::invalid("invalid rune ID"))?;
-                client.fetch_rune_info(&id).await?.divisibility
-            }
-            TokenStandard::Brc20 => client.fetch_brc20_decimals(contract).await?,
-            _ => {
-                return Err(SpectraBridgeError::invalid(
-                    "Not a token the Ordinals indexer reads",
-                ));
-            }
-        })
     }
 
     /// The addresses of the wallet whose address on `chain` is `address`,

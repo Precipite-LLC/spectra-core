@@ -246,6 +246,12 @@ const PROFILES = {
 const metamask = ['evm', "m/44'/60'/0'/0/{account}", evm];
 for (const chain of EVM_CHAINS) PROFILES[chain] = [['standard', "m/44'/60'/{account}'/0/0", evm], metamask];
 for (const chain of ['ethereum-classic', 'ethereum-classic-mordor']) PROFILES[chain].push(metamask);
+// Another coin type wallets derived the network at: Trust Wallet's Smart Chain
+// Legacy, Sei's Cosmos wallets, Celo's SDK, D'CENT's Klaytn account and
+// MyEtherWallet's XDC Network path.
+for (const [chain, coin] of [['bnb', 714], ['sei', 118], ['celo', 52752], ['kaia', 8217], ['xdc', 550]]) {
+  PROFILES[chain].push(['legacy', `m/44'/${coin}'/0'/0/{account}`, evm]);
+}
 // Cosmos SDK accounts: the key's RIPEMD-160 of SHA-256 under the network's
 // prefix, or (Ethermint) its Ethereum address under it, at Keplr's paths. The
 // prefixes and coin types are each chain.json's bech32_prefix and slip44 in

@@ -6,6 +6,7 @@ use crate::api::error::{ApiError, OrDecode};
 use crate::api::evm_approvals::{Approval, ApprovalKind};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use std::collections::HashSet;
 
 use crate::api::http::{HttpClient, RetryProfile};
 
@@ -132,8 +133,8 @@ fn etherscan_result_rows(
     }
 }
 
-/// `Approval(address,address,uint256)`, the event an ERC-20 approval (and an
-/// ERC-721 one, which indexes its token id as a fourth topic) is logged under.
+/// `Approval(address,address,uint256)`, the event an ERC-20 approval, and an
+/// ERC-721 one, which indexes its token id as a fourth topic, is logged under.
 /// Each topic here is the `keccak256` of its event.
 pub(crate) const APPROVAL_TOPIC: &str =
     "0x8c5be1e5ebec7d5bd14f71427d1e84f3dd0314c0f7b2291e5b200ac8c7c3b925";
@@ -156,9 +157,13 @@ pub(crate) const PERMIT2_PERMIT_TOPIC: &str =
 const LOG_PAGE: usize = 1000;
 /// How many pages one scan reads before saying it stopped short.
 const LOG_PAGES: usize = 20;
+/// The most approvals of single NFTs one scan gives, the latest logged ones,
+/// before saying it stopped short: each takes two reads to confirm, and a
+/// transfer has cleared nearly every one a trading wallet logged.
+const NFT_APPROVALS: usize = 100;
 
-/// The approvals an owner has logged, each once, and whether the scan reached
-/// the end of them.
+/// The approvals an owner has logged, each once, and whether they are all of
+/// them.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ApprovalLogs {
     pub approvals: Vec<Approval>,
@@ -168,8 +173,8 @@ pub struct ApprovalLogs {
 /// One log an owner is the first indexed argument of.
 struct OwnerLog {
     contract: String,
-    /// The other indexed arguments, as addresses.
-    indexed: Vec<String>,
+    /// The other indexed arguments, each an ABI word.
+    indexed: Vec<[u8; 32]>,
 }
 
 pub struct BlockscoutClient {
@@ -236,47 +241,70 @@ impl BlockscoutClient {
         on_chain(crate::api::evm_json_rpc::parse_hex_u64(named)?)
     }
 
-    /// Every approval `owner` has logged: ERC-20 allowances, NFT
-    /// collections' operators, and allowances kept in the network's `permit2`
-    /// contract. An ERC-721 approval of one token is not among them.
+    /// Every approval `owner` has logged: ERC-20 allowances, allowances kept
+    /// in the network's `permit2` contract, NFT collections' operators, and
+    /// the last one of each single NFT, which has one at a time, unless that
+    /// one approves nobody.
     pub async fn fetch_approval_logs(
         &self,
         owner: &str,
         permit2: &str,
         base: &str,
     ) -> Result<ApprovalLogs, ApiError> {
+        let address = |word: &[u8; 32]| format!("0x{}", hex::encode(&word[12..]));
         let mut scan = ApprovalLogs {
             approvals: Vec::new(),
             complete: true,
         };
-        let mut seen = std::collections::HashSet::new();
-        for (kind, event) in [
-            (ApprovalKind::Allowance, APPROVAL_TOPIC),
-            (ApprovalKind::Permit2, PERMIT2_APPROVAL_TOPIC),
-            (ApprovalKind::Permit2, PERMIT2_PERMIT_TOPIC),
-            (ApprovalKind::Operator, APPROVAL_FOR_ALL_TOPIC),
+        let mut nfts = Vec::new();
+        let mut seen = HashSet::new();
+        for (event, emitter) in [
+            (APPROVAL_TOPIC, None),
+            (PERMIT2_APPROVAL_TOPIC, Some(permit2)),
+            (PERMIT2_PERMIT_TOPIC, Some(permit2)),
+            (APPROVAL_FOR_ALL_TOPIC, None),
         ] {
-            let emitter = (kind == ApprovalKind::Permit2).then_some(permit2);
             let (logs, complete) = self.fetch_owner_logs(owner, event, emitter, base).await?;
             scan.complete &= complete;
             for OwnerLog { contract, indexed } in logs {
-                let (token, spender) = match (kind, indexed.as_slice()) {
-                    (ApprovalKind::Permit2, [token, spender]) => (token.clone(), spender.clone()),
-                    (ApprovalKind::Allowance | ApprovalKind::Operator, [spender]) => {
-                        (contract, spender.clone())
+                let (kind, token, spender) = match (event, indexed.as_slice()) {
+                    (APPROVAL_TOPIC, [spender]) => (ApprovalKind::Allowance, contract, spender),
+                    (APPROVAL_TOPIC, [spender, id]) => {
+                        nfts.push((contract, *id, *spender));
+                        continue;
+                    }
+                    (PERMIT2_APPROVAL_TOPIC | PERMIT2_PERMIT_TOPIC, [token, spender]) => {
+                        (ApprovalKind::Permit2, address(token), spender)
+                    }
+                    (APPROVAL_FOR_ALL_TOPIC, [spender]) => {
+                        (ApprovalKind::Operator, contract, spender)
                     }
                     _ => continue,
                 };
                 let approval = Approval {
                     kind,
                     token,
-                    spender,
+                    spender: address(spender),
                 };
                 if seen.insert(approval.clone()) {
                     scan.approvals.push(approval);
                 }
             }
         }
+        let mut replaced = HashSet::new();
+        nfts.reverse();
+        nfts.retain(|(contract, id, _)| replaced.insert((contract.clone(), *id)));
+        nfts.retain(|(_, _, spender)| *spender != [0; 32]);
+        scan.complete &= nfts.len() <= NFT_APPROVALS;
+        nfts.truncate(NFT_APPROVALS);
+        scan.approvals
+            .extend(nfts.into_iter().rev().map(|(token, id, spender)| Approval {
+                kind: ApprovalKind::Nft {
+                    token_id: num_bigint::BigUint::from_bytes_be(&id).to_string(),
+                },
+                token,
+                spender: address(&spender),
+            }));
         Ok(scan)
     }
 
@@ -315,7 +343,7 @@ impl BlockscoutClient {
         );
         let emitted_by = emitter.map_or_else(String::new, |emitter| format!("&address={emitter}"));
         let mut logs = Vec::new();
-        let mut seen = std::collections::HashSet::new();
+        let mut seen = HashSet::new();
         let mut from_block = 0u64;
         for _ in 0..LOG_PAGES {
             let url = explorer_query_url(
@@ -352,9 +380,9 @@ impl BlockscoutClient {
                 }
                 let Some(indexed) = indexed
                     .iter()
-                    .map(|topic| {
-                        let address = topic.strip_prefix("0x")?.get(24..)?;
-                        (address.len() == 40).then(|| format!("0x{address}").to_ascii_lowercase())
+                    .map(|topic| -> Option<[u8; 32]> {
+                        let word = crate::api::json_rpc::decode_hex(topic).ok()?;
+                        word.try_into().ok()
                     })
                     .collect::<Option<Vec<_>>>()
                 else {
@@ -463,68 +491,40 @@ impl BlockscoutClient {
     /// contract's decimals.
     ///
     /// The two explorers spell this differently. Blockscout answers
-    /// `tokenlist` with the whole list at once; Routescan does not serve that
-    /// action and pages `addresstokenbalance` instead, answering as many rows
-    /// as `offset` asks up to its window of 10,000 (`page` × `offset`). A list
-    /// cut short would read every token past the cut as a zero balance, so a
-    /// holder with more pages than this will read is refused rather than
-    /// truncated. Routescan's order is undocumented and follows what the
-    /// holdings are worth, so it can change between two pages and leave a
-    /// token out of both; one then comes twice, and the list is refused.
+    /// `tokenlist` with the whole list; Routescan does not serve that action
+    /// and answers `addresstokenbalance` with as many rows as `offset` asks,
+    /// up to its window of 10,000. That is asked for in one answer: its order
+    /// follows what the holdings are worth, so between two pages a token that
+    /// moved up or dropped out would hide another. A list cut short would read
+    /// every token past the cut as a zero balance, so one that fills the
+    /// window, counting every row sent rather than the balances left once
+    /// some are dropped, is refused rather than truncated.
     pub async fn fetch_token_holdings(
         &self,
         address: &str,
         base: &str,
     ) -> Result<TokenList, ApiError> {
-        const PAGE_SIZE: usize = 1000;
-        const MAX_PAGES: usize = 10;
+        const WINDOW: usize = 10_000;
         let address = address.to_lowercase();
-        if !is_routescan(base) {
-            let url = explorer_query_url(
-                base,
-                &format!("module=account&action=tokenlist&address={address}"),
-            );
-            return parse_token_list(self.client.get_json(&url, RetryProfile::ChainRead).await?);
+        let routescan = is_routescan(base);
+        let query = if routescan {
+            format!(
+                "module=account&action=addresstokenbalance&address={address}&page=1&offset={WINDOW}"
+            )
+        } else {
+            format!("module=account&action=tokenlist&address={address}")
+        };
+        let response: Value = self
+            .client
+            .get_json(&explorer_query_url(base, &query), RetryProfile::ChainRead)
+            .await?;
+        let sent = response["result"].as_array().map_or(0, Vec::len);
+        if routescan && sent >= WINDOW {
+            return Err(ApiError::Rejected(format!(
+                "holds {WINDOW} tokens or more; the list cannot be read whole"
+            )));
         }
-        let mut list = TokenList::default();
-        let mut listed = std::collections::HashSet::new();
-        for page in 1..=MAX_PAGES {
-            let url = explorer_query_url(
-                base,
-                &format!(
-                    "module=account&action=addresstokenbalance&address={address}&page={page}&offset={PAGE_SIZE}"
-                ),
-            );
-            let response: Value = self.client.get_json(&url, RetryProfile::ChainRead).await?;
-            // Whether the page was full counts the rows the explorer sent,
-            // not the balances left once an NFT's or an unreadable row is
-            // dropped.
-            let sent = response["result"].as_array().map_or(0, Vec::len);
-            let contracts: std::collections::HashSet<String> = response["result"]
-                .as_array()
-                .into_iter()
-                .flatten()
-                .filter_map(|row| row["TokenAddress"].as_str())
-                .map(str::to_ascii_lowercase)
-                .collect();
-            if !listed.is_disjoint(&contracts) {
-                return Err(ApiError::decode(
-                    "the token list changed order between its pages",
-                ));
-            }
-            listed.extend(contracts);
-            let rows = parse_token_list(response)?;
-            list.held.extend(rows.held);
-            list.unread.extend(rows.unread);
-            let last = sent < PAGE_SIZE;
-            if last {
-                return Ok(list);
-            }
-        }
-        Err(ApiError::Rejected(format!(
-            "holds more than {} tokens; the list cannot be read whole",
-            PAGE_SIZE * MAX_PAGES
-        )))
+        parse_token_list(response)
     }
 
     /// One page of `address`'s ERC-20 transfers via Etherscan `tokentx`, and
@@ -1345,10 +1345,11 @@ mod approval_logs {
             .collect()
     }
 
-    /// An operator's grant is its collection's, and an allowance kept in
-    /// Permit2 is the token's it names, whether its owner set it or signed
-    /// it. The same events from a contract that is not Permit2 are no
-    /// approval, and neither is an ERC-721 approval of one token.
+    /// An operator's grant is its collection's, one that indexes a token id
+    /// is that NFT's alone, and an allowance kept in Permit2 is the token's it
+    /// names, whether its owner set it or signed it. The same events from a
+    /// contract that is not Permit2 are no approval. An NFT has the approval
+    /// logged last, and none once that is to the zero address.
     #[tokio::test]
     async fn each_event_is_read_as_the_approval_it_grants() {
         let owner = format!("0x{}", "11".repeat(20));
@@ -1360,13 +1361,22 @@ mod approval_logs {
                 "transactionHash": topic("1"), "topics": topics})
         };
         let collection = format!("0x{}", "44".repeat(20));
+        // 2^160 + 7: wider than an address.
+        let wide_id = format!("1{:040x}", 7);
+        let nft = |id: &str| ApprovalKind::Nft {
+            token_id: id.into(),
+        };
         let server = explorer(vec![
             log(1, PERMIT2, PERMIT2_APPROVAL_TOPIC, &[&token, &spender]),
             log(2, PERMIT2, PERMIT2_PERMIT_TOPIC, &[&token, "55"]),
             log(3, PERMIT2, PERMIT2_PERMIT_TOPIC, &[&token, &spender]),
             log(4, &collection, PERMIT2_PERMIT_TOPIC, &[&token, "66"]),
             log(5, &collection, APPROVAL_FOR_ALL_TOPIC, &[&spender]),
-            log(6, &collection, APPROVAL_TOPIC, &[&spender, "7"]),
+            log(6, &collection, APPROVAL_TOPIC, &[&spender, &wide_id]),
+            log(7, &collection, APPROVAL_TOPIC, &["66", "8"]),
+            log(8, &collection, APPROVAL_TOPIC, &["0", "8"]),
+            log(9, &collection, APPROVAL_TOPIC, &["66", "9"]),
+            log(10, &collection, APPROVAL_TOPIC, &[&spender, "9"]),
         ])
         .await;
         let logs = BlockscoutClient::new()
@@ -1385,9 +1395,42 @@ mod approval_logs {
                 approval(ApprovalKind::Permit2, &token, &spender),
                 approval(ApprovalKind::Permit2, &token, &format!("0x{:0>40}", "55")),
                 approval(ApprovalKind::Operator, &collection, &spender),
+                approval(
+                    nft("1461501637330902918203684832716283019655932542983"),
+                    &collection,
+                    &spender
+                ),
+                approval(nft("9"), &collection, &spender),
             ]
         );
         assert!(logs.complete);
+    }
+
+    /// A wallet that logged more approvals of single NFTs than are read gives
+    /// its latest ones and says there are more; its allowances are all there.
+    #[tokio::test]
+    async fn only_the_latest_approvals_of_single_nfts_are_given() {
+        let owner = format!("0x{}", "11".repeat(20));
+        let mut rows = approvals(&owner, 250);
+        for (index, row) in rows.iter_mut().enumerate().skip(1) {
+            let id = topic(&format!("{index:x}"));
+            row["topics"].as_array_mut().unwrap().push(json!(id));
+        }
+        let logs = BlockscoutClient::new()
+            .fetch_approval_logs(&owner, PERMIT2, &explorer(rows).await.uri())
+            .await
+            .unwrap();
+        assert!(!logs.complete);
+        let ids: Vec<u32> = logs
+            .approvals
+            .iter()
+            .map(|approval| match &approval.kind {
+                ApprovalKind::Nft { token_id } => token_id.parse().unwrap(),
+                _ => 0,
+            })
+            .collect();
+        let expected: Vec<u32> = std::iter::once(0).chain(150..250).collect();
+        assert_eq!(ids, expected);
     }
 
     /// The next page is read from the last block of a full one, which leads
@@ -1437,59 +1480,31 @@ mod approval_logs {
 
 #[cfg(test)]
 mod routescan_holdings {
-    use super::BlockscoutClient;
+    use super::{ApiError, BlockscoutClient, TokenList};
     use serde_json::json;
     use wiremock::{Mock, MockServer, Request, ResponseTemplate, matchers::any};
 
-    /// Routescan's token balances are read to the first page it sends short,
-    /// counting the rows it sent: a full page with an NFT's row among them
-    /// is followed by the next, where a tracked token may be.
-    #[tokio::test]
-    async fn a_full_page_is_followed_however_many_rows_are_balances() {
-        let row = |index: u64, kind: &str| {
-            json!({"TokenAddress": format!("0x{index:040x}"), "TokenQuantity": "1",
-                "TokenDivisor": "6", "type": kind})
-        };
+    /// What is read of a wallet holding `tokens` tokens and one NFT from an
+    /// explorer that answers the page asked for, and after its first answer
+    /// lists token 500 no more.
+    async fn read(tokens: usize) -> Result<TokenList, ApiError> {
+        let answered = std::sync::atomic::AtomicBool::new(false);
         let server = MockServer::start().await;
         Mock::given(any())
             .respond_with(move |request: &Request| {
                 let query: std::collections::HashMap<String, String> =
                     request.url.query_pairs().into_owned().collect();
-                let rows: Vec<_> = match query["page"].as_str() {
-                    "1" => (0..1000)
-                        .map(|index| row(index, if index == 7 { "ERC-721" } else { "ERC-20" }))
-                        .collect(),
-                    _ => vec![row(5000, "ERC-20")],
-                };
-                ResponseTemplate::new(200)
-                    .set_body_json(json!({"status": "1", "message": "OK", "result": rows}))
-            })
-            .mount(&server)
-            .await;
-        let held = BlockscoutClient::new()
-            .fetch_token_holdings("0xabc", &format!("{}/etherscan", server.uri()))
-            .await
-            .unwrap()
-            .held;
-        assert_eq!(held.len(), 1000);
-        assert!(
-            held.iter()
-                .any(|token| token.contract == format!("0x{:040x}", 5000))
-        );
-    }
-
-    /// A token on two pages means the order changed between them, and another
-    /// may then be on neither: the list is refused, not read as whole.
-    #[tokio::test]
-    async fn a_list_that_changes_order_between_pages_is_refused() {
-        let server = MockServer::start().await;
-        Mock::given(any())
-            .respond_with(move |request: &Request| {
-                let first = request.url.query().unwrap_or_default().contains("page=1&");
-                let rows: Vec<_> = if first { 0..1000 } else { 999..1200 }
+                let [page, offset]: [usize; 2] =
+                    ["page", "offset"].map(|key| query[key].parse().unwrap());
+                let later = answered.swap(true, std::sync::atomic::Ordering::SeqCst);
+                let rows: Vec<_> = (0..=tokens)
+                    .filter(|index| !later || *index != 500)
+                    .skip((page - 1) * offset)
+                    .take(offset)
                     .map(|index| {
+                        let kind = if index == 0 { "ERC-721" } else { "ERC-20" };
                         json!({"TokenAddress": format!("0x{index:040x}"), "TokenQuantity": "1",
-                            "TokenDivisor": "6"})
+                            "TokenDivisor": "6", "type": kind})
                     })
                     .collect();
                 ResponseTemplate::new(200)
@@ -1497,11 +1512,24 @@ mod routescan_holdings {
             })
             .mount(&server)
             .await;
-        assert!(
-            BlockscoutClient::new()
-                .fetch_token_holdings("0xabc", &format!("{}/etherscan", server.uri()))
-                .await
-                .is_err()
-        );
+        BlockscoutClient::new()
+            .fetch_token_holdings("0xabc", &format!("{}/etherscan", server.uri()))
+            .await
+    }
+
+    /// Every token is read in one answer. In two, one that drops out in
+    /// between would move another onto the page already read, unseen.
+    #[tokio::test]
+    async fn a_token_that_drops_out_hides_no_other() {
+        let held = read(1200).await.unwrap().held;
+        assert_eq!(held.len(), 1200);
+    }
+
+    /// A list as long as the explorer's window may go on past it, an NFT's row
+    /// among those counted.
+    #[tokio::test]
+    async fn a_list_that_fills_the_window_is_refused() {
+        assert_eq!(read(9_998).await.unwrap().held.len(), 9_998);
+        assert!(read(9_999).await.is_err());
     }
 }

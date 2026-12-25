@@ -4,13 +4,15 @@
 //! signed transaction, its receipt, and an address's history from the
 //! node's own transfer and event logs.
 
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::sync::Arc;
 
 use serde_json::{Value, json};
 
 use crate::api::error::{ApiError, OrDecode};
-use crate::api::history_page::{HistoryAmount, HistoryEntry, HistoryOutcome, HistoryPage};
+use crate::api::history_page::{
+    HistoryAmount, HistoryEntry, HistoryOutcome, HistoryPage, RowsRead,
+};
 use crate::api::http::{HttpClient, RetryProfile, race};
 use crate::api::transaction_status::TransactionStatus;
 use crate::registry::Chain;
@@ -329,13 +331,14 @@ impl ThorClient {
     /// contracts) from their `Transfer` events. Each source is read to the
     /// block the first page stopped at, so later blocks do not move the
     /// offsets of the pages after it. A reverted clause logs nothing, so
-    /// every entry here succeeded.
+    /// every entry here succeeded. Beside it, how many rows did not read and
+    /// were left out.
     pub(crate) async fn fetch_history_page(
         &self,
         address: &str,
         tokens: &[String],
         cursor: Option<&str>,
-    ) -> Result<HistoryPage<HistoryEntry>, ApiError> {
+    ) -> Result<(HistoryPage<HistoryEntry>, u32), ApiError> {
         let address = address.to_ascii_lowercase();
         let mut tokens: Vec<String> = tokens.iter().map(|t| t.to_ascii_lowercase()).collect();
         tokens.sort();
@@ -361,6 +364,7 @@ impl ThorClient {
         position.events_done |= tokens.is_empty();
         let range = json!({ "unit": "block", "from": 0, "to": to });
         let mut items = Vec::new();
+        let mut rows = RowsRead::default();
         if !position.transfers_done {
             let logs = self
                 .post(
@@ -375,7 +379,8 @@ impl ThorClient {
                 )
                 .await?;
             let logs = page(&logs)?;
-            items.extend(vet_entries(logs, &address)?);
+            let moved = transfers(logs, &mut rows, |log| vet_transfer(log, &address));
+            items.extend(entries(moved, &address, &HashMap::new(), &mut rows));
             position.transfers += logs.len() as u32;
             position.transfers_done = logs.len() < HISTORY_PAGE_SIZE as usize;
         }
@@ -403,14 +408,25 @@ impl ThorClient {
                 )
                 .await?;
             let logs = page(&logs)?;
-            let transfers = token_transfers(logs, &address, &tokens)?;
+            let moved = transfers(logs, &mut rows, |log| {
+                token_transfer(log, &address, &tokens)
+            });
+            let contracts: BTreeSet<String> = moved
+                .iter()
+                .filter_map(|transfer| transfer.contract.clone())
+                .collect();
             let mut decimals = HashMap::new();
-            for contract in transfers.iter().map(|transfer| &transfer.contract) {
-                if !decimals.contains_key(contract) {
-                    decimals.insert(contract.clone(), self.fetch_token_decimals(contract).await?);
+            for contract in contracts {
+                match self.fetch_token_decimals(&contract).await {
+                    Ok(places) => {
+                        decimals.insert(contract, places);
+                    }
+                    // The contract's own answer: its transfers are left out.
+                    Err(ApiError::Decode(_) | ApiError::Rejected(_)) => {}
+                    Err(error) => return Err(error),
                 }
             }
-            items.extend(token_entries(transfers, &address, &decimals)?);
+            items.extend(entries(moved, &address, &decimals, &mut rows));
             position.events += logs.len() as u32;
             position.events_done = logs.len() < HISTORY_PAGE_SIZE as usize;
         }
@@ -418,11 +434,12 @@ impl ThorClient {
             .then(|| serde_json::to_string(&position))
             .transpose()
             .map_err(ApiError::invalid)?;
-        Ok(HistoryPage {
+        let page = HistoryPage {
             items,
             next_cursor,
             truncated_before: None,
-        })
+        };
+        rows.beside(page, cursor.is_none())
     }
 }
 
@@ -651,207 +668,199 @@ fn log_meta(log: &Value) -> Result<LogMeta, ApiError> {
     })
 }
 
-/// A transaction's moves of one asset to and from the address, netted: a
-/// transaction may carry several clauses.
-struct Netted {
+/// One transfer to or from the address, as a log states it: VET's, or the
+/// token `contract`'s.
+struct Transfer {
     meta: LogMeta,
     contract: Option<String>,
-    received: u128,
-    sent: u128,
-    counterparty: String,
-}
-
-impl Netted {
-    fn add(&mut self, from: &str, to: &str, amount: u128, address: &str) -> Result<(), ApiError> {
-        let overflow = || ApiError::decode("VeChainThor history: amount overflows");
-        if to == address && from != address {
-            self.received = self.received.checked_add(amount).ok_or_else(overflow)?;
-            self.counterparty = from.to_string();
-        } else if from == address && to != address {
-            self.sent = self.sent.checked_add(amount).ok_or_else(overflow)?;
-            self.counterparty = to.to_string();
-        }
-        Ok(())
-    }
-
-    fn entry(self, amount: impl FnOnce(u128) -> HistoryAmount) -> Option<HistoryEntry> {
-        if self.received == self.sent {
-            return None;
-        }
-        Some(HistoryEntry {
-            txid: self.meta.txid,
-            contract: self.contract,
-            amount: amount(self.received.abs_diff(self.sent)),
-            incoming: self.received > self.sent,
-            outcome: HistoryOutcome::Confirmed,
-            block_height: Some(self.meta.block),
-            timestamp: Some(self.meta.timestamp as f64),
-            counterparty: self.counterparty,
-        })
-    }
-}
-
-/// Add one move to the transaction's netted entry, keeping the order the
-/// node listed them in.
-fn net(
-    netted: &mut Vec<Netted>,
-    meta: LogMeta,
-    contract: Option<String>,
-    (from, to, amount): (&str, &str, u128),
-    address: &str,
-) -> Result<(), ApiError> {
-    let index = match netted
-        .iter()
-        .position(|entry| entry.meta.txid == meta.txid && entry.contract == contract)
-    {
-        Some(index) => index,
-        None => {
-            netted.push(Netted {
-                meta,
-                contract,
-                received: 0,
-                sent: 0,
-                counterparty: String::new(),
-            });
-            netted.len() - 1
-        }
-    };
-    netted[index].add(from, to, amount, address)
-}
-
-/// The address's VET transfers, one entry per transaction.
-fn vet_entries(logs: &[Value], address: &str) -> Result<Vec<HistoryEntry>, ApiError> {
-    let mut netted = Vec::new();
-    for log in logs {
-        let party = |field: &str| {
-            log[field]
-                .as_str()
-                .map(str::to_ascii_lowercase)
-                .or_decode("VeChainThor transfer log: missing party")
-        };
-        let (sender, recipient) = (party("sender")?, party("recipient")?);
-        if sender != address && recipient != address {
-            return Err(ApiError::decode(
-                "VeChainThor transfer log: another address's",
-            ));
-        }
-        let amount = quantity(
-            log["amount"]
-                .as_str()
-                .or_decode("VeChainThor transfer log: missing amount")?,
-        )?;
-        net(
-            &mut netted,
-            log_meta(log)?,
-            None,
-            (&sender, &recipient, amount),
-            address,
-        )?;
-    }
-    Ok(netted
-        .into_iter()
-        .filter_map(|entry| entry.entry(HistoryAmount::Units))
-        .collect())
-}
-
-/// One token transfer from a `Transfer` event.
-struct TokenTransfer {
-    meta: LogMeta,
-    contract: String,
     from: String,
     to: String,
     amount: u128,
 }
 
-/// The `Transfer` events of `tokens` that moved the address's tokens: three
-/// topics and a 32-byte amount, as VIP-180 writes them.
-fn token_transfers(
-    logs: &[Value],
-    address: &str,
-    tokens: &[String],
-) -> Result<Vec<TokenTransfer>, ApiError> {
-    logs.iter()
-        .map(|log| {
-            let contract = log["address"]
-                .as_str()
-                .or_decode("VeChainThor event: missing address")?
-                .to_ascii_lowercase();
-            let topics = log["topics"]
-                .as_array()
-                .or_decode("VeChainThor event: missing topics")?;
-            let topic = |index: usize| {
-                topics[index]
-                    .as_str()
-                    .or_decode("VeChainThor event: bad topic")
-            };
-            if !tokens.contains(&contract)
-                || topics.len() != 3
-                || !topic(0)?.eq_ignore_ascii_case(TRANSFER_TOPIC)
-            {
-                return Err(ApiError::decode(
-                    "VeChainThor event: not a token transfer asked for",
-                ));
-            }
-            let (from, to) = (topic_address(topic(1)?)?, topic_address(topic(2)?)?);
-            if from != address && to != address {
-                return Err(ApiError::decode(
-                    "VeChainThor event: another address's transfer",
-                ));
-            }
-            let data = crate::api::json_rpc::decode_hex(
-                log["data"]
-                    .as_str()
-                    .or_decode("VeChainThor event: missing data")?,
-            )?;
-            if data.len() != 32 {
-                return Err(ApiError::decode(
-                    "VeChainThor event: amount is not one word",
-                ));
-            }
-            Ok(TokenTransfer {
-                meta: log_meta(log)?,
-                contract,
-                from,
-                to,
-                amount: abi_word(&data)?,
-            })
-        })
-        .collect()
+/// A transaction's moves of one asset to and from the address, netted: a
+/// transaction may carry several clauses. A total is `None` past a `u128`.
+struct Netted {
+    meta: LogMeta,
+    contract: Option<String>,
+    received: Option<u128>,
+    sent: Option<u128>,
+    counterparty: String,
 }
 
-/// The token transfers, one entry per transaction and token, at each
-/// token's own decimals.
-fn token_entries(
-    transfers: Vec<TokenTransfer>,
+impl Netted {
+    fn add(&mut self, from: String, to: String, amount: u128, address: &str) {
+        let plus = |total: Option<u128>| total.and_then(|total| total.checked_add(amount));
+        if to == address && from != address {
+            self.received = plus(self.received);
+            self.counterparty = from;
+        } else if from == address && to != address {
+            self.sent = plus(self.sent);
+            self.counterparty = to;
+        }
+    }
+
+    /// `None` where it moved nothing.
+    fn entry(self, decimals: &HashMap<String, u8>) -> Result<Option<HistoryEntry>, ApiError> {
+        let (received, sent) = self
+            .received
+            .zip(self.sent)
+            .or_decode("VeChainThor history: amount overflows")?;
+        if received == sent {
+            return Ok(None);
+        }
+        let units = received.abs_diff(sent);
+        let amount = match &self.contract {
+            None => HistoryAmount::Units(units),
+            Some(contract) => {
+                let places = *decimals
+                    .get(contract)
+                    .or_decode("VeChainThor history: token decimals unread")?;
+                HistoryAmount::Decimal(crate::amount::decimal::from_units(units, places.into()))
+            }
+        };
+        Ok(Some(HistoryEntry {
+            txid: self.meta.txid,
+            contract: self.contract,
+            amount,
+            incoming: received > sent,
+            outcome: HistoryOutcome::Confirmed,
+            block_height: Some(self.meta.block),
+            timestamp: Some(self.meta.timestamp as f64),
+            counterparty: self.counterparty,
+        }))
+    }
+}
+
+/// The transfers `read` makes of `logs`. A log it cannot read is left out
+/// with its transaction's others, whose net amount would lack it.
+fn transfers(
+    logs: &[Value],
+    rows: &mut RowsRead,
+    read: impl Fn(&Value) -> Result<Transfer, ApiError>,
+) -> Vec<Transfer> {
+    let (mut transfers, mut unread) = (Vec::new(), Vec::new());
+    for log in logs {
+        match rows.keep(read(log)) {
+            Some(transfer) => transfers.push(transfer),
+            None => unread.extend(
+                log["meta"]["txID"]
+                    .as_str()
+                    .and_then(|id| transaction_id(id).ok()),
+            ),
+        }
+    }
+    transfers.retain(|transfer| !unread.contains(&transfer.meta.txid));
+    transfers
+}
+
+/// `transfers` as the address's history shows them, one entry per transaction
+/// and asset, in the order the node listed them and at each token's own
+/// decimals.
+fn entries(
+    transfers: Vec<Transfer>,
     address: &str,
     decimals: &HashMap<String, u8>,
-) -> Result<Vec<HistoryEntry>, ApiError> {
-    let mut netted = Vec::new();
+    rows: &mut RowsRead,
+) -> Vec<HistoryEntry> {
+    let mut netted: Vec<Netted> = Vec::new();
     for transfer in transfers {
-        net(
-            &mut netted,
-            transfer.meta,
-            Some(transfer.contract),
-            (&transfer.from, &transfer.to, transfer.amount),
-            address,
-        )?;
+        let index = match netted.iter().position(|entry| {
+            entry.meta.txid == transfer.meta.txid && entry.contract == transfer.contract
+        }) {
+            Some(index) => index,
+            None => {
+                netted.push(Netted {
+                    meta: transfer.meta,
+                    contract: transfer.contract,
+                    received: Some(0),
+                    sent: Some(0),
+                    counterparty: String::new(),
+                });
+                netted.len() - 1
+            }
+        };
+        netted[index].add(transfer.from, transfer.to, transfer.amount, address);
     }
     netted
         .into_iter()
-        .filter_map(|entry| {
-            let Some(places) = entry.contract.as_ref().and_then(|c| decimals.get(c)) else {
-                return Some(Err(ApiError::decode(
-                    "VeChainThor history: token decimals unread",
-                )));
-            };
-            let places = u32::from(*places);
-            entry
-                .entry(|units| {
-                    HistoryAmount::Decimal(crate::amount::decimal::from_units(units, places))
-                })
-                .map(Ok)
-        })
+        .filter_map(|entry| rows.keep(entry.entry(decimals)).flatten())
         .collect()
+}
+
+/// A transfer of the address's VET, from the node's transfer log.
+fn vet_transfer(log: &Value, address: &str) -> Result<Transfer, ApiError> {
+    let party = |field: &str| {
+        log[field]
+            .as_str()
+            .map(str::to_ascii_lowercase)
+            .or_decode("VeChainThor transfer log: missing party")
+    };
+    let (from, to) = (party("sender")?, party("recipient")?);
+    if from != address && to != address {
+        return Err(ApiError::decode(
+            "VeChainThor transfer log: another address's",
+        ));
+    }
+    Ok(Transfer {
+        meta: log_meta(log)?,
+        contract: None,
+        from,
+        to,
+        amount: quantity(
+            log["amount"]
+                .as_str()
+                .or_decode("VeChainThor transfer log: missing amount")?,
+        )?,
+    })
+}
+
+/// A transfer of the address's tokens, from a `Transfer` event of one of
+/// `tokens`: three topics and a 32-byte amount, as VIP-180 writes them.
+fn token_transfer(log: &Value, address: &str, tokens: &[String]) -> Result<Transfer, ApiError> {
+    let contract = log["address"]
+        .as_str()
+        .or_decode("VeChainThor event: missing address")?
+        .to_ascii_lowercase();
+    let topics = log["topics"]
+        .as_array()
+        .or_decode("VeChainThor event: missing topics")?;
+    let topic = |index: usize| {
+        topics[index]
+            .as_str()
+            .or_decode("VeChainThor event: bad topic")
+    };
+    if !tokens.contains(&contract)
+        || topics.len() != 3
+        || !topic(0)?.eq_ignore_ascii_case(TRANSFER_TOPIC)
+    {
+        return Err(ApiError::decode(
+            "VeChainThor event: not a token transfer asked for",
+        ));
+    }
+    let (from, to) = (topic_address(topic(1)?)?, topic_address(topic(2)?)?);
+    if from != address && to != address {
+        return Err(ApiError::decode(
+            "VeChainThor event: another address's transfer",
+        ));
+    }
+    let data = crate::api::json_rpc::decode_hex(
+        log["data"]
+            .as_str()
+            .or_decode("VeChainThor event: missing data")?,
+    )?;
+    if data.len() != 32 {
+        return Err(ApiError::decode(
+            "VeChainThor event: amount is not one word",
+        ));
+    }
+    Ok(Transfer {
+        meta: log_meta(log)?,
+        contract: Some(contract),
+        from,
+        to,
+        amount: abi_word(&data)?,
+    })
 }
 
 #[cfg(test)]

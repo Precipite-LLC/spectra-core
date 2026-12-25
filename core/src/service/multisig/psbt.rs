@@ -10,11 +10,14 @@ use super::{
     MultisigAccount, MultisigInput, MultisigOutput, MultisigPermission, MultisigScheme,
     MultisigSigner, MultisigSpend, SessionBody, SessionReview, StoredSession,
 };
+use crate::api::utxo::Txid;
 use crate::derivation::multisig::{MultisigPolicy, Place, UtxoMultisigScript};
+use crate::send::account_utxo::valid_beside;
 use crate::send::p2sh_multisig::{self as p2sh, P2shSpend};
 use crate::send::payload::SignedPayload;
 use crate::send::psbt;
-use crate::send::stages::UtxoSendSource;
+use crate::send::stages::{ReviewWarning, UtxoPreparedInput, UtxoSendSource};
+use crate::service::send_stage::utxo::{LeftOut, Selection, Unlisted};
 use crate::store::state::{WalletSigning, WalletState};
 
 fn policy(wallet: &WalletState) -> Result<MultisigPolicy, SpectraBridgeError> {
@@ -91,6 +94,21 @@ pub(super) fn review_p2sh(
     change_within(&mut review, tracked);
     let data = p2sh::encode(&policy, wallet.chain_id, spend)?;
     Ok(session_review(&policy, review, data))
+}
+
+/// The warning that a session's transaction is valid on another network too,
+/// as a single-key review gives it.
+pub(super) fn replayable(stored: &StoredSession) -> Option<ReviewWarning> {
+    let SessionBody::P2sh(spend) = &stored.body else {
+        return None;
+    };
+    let outputs = &spend.transaction.output;
+    let networks = valid_beside(
+        stored.chain,
+        stored.newest_input,
+        outputs.iter().map(|output| output.script_pubkey.as_bytes()),
+    );
+    (!networks.is_empty()).then_some(ReviewWarning::Replayable { networks })
 }
 
 /// Keep an output as change only at an index below `tracked` on its branch.
@@ -240,7 +258,7 @@ type Holdings = (
 fn dust(chain: Chain, script: &[u8]) -> Result<u64, SpectraBridgeError> {
     Ok(match chain.mainnet_counterpart() {
         Chain::Litecoin => crate::send::litecoin::litecoin_dust_threshold(chain, script)?,
-        _ => crate::service::send_stage::utxo::change_dust(chain)?,
+        _ => crate::service::send_stage::utxo::change_dust(chain, script)?,
     })
 }
 
@@ -277,7 +295,9 @@ impl WalletService {
     /// A spend another coordinator or cosigner wrote, in the network's
     /// form, refused unless it is the wallet's; a Dogecoin transaction's
     /// inputs must be the wallet's unspent outputs, whose amounts it does
-    /// not carry. A copy of a transaction an open session holds joins it.
+    /// not carry. Where another network shares the account's coins, how old
+    /// the ones it spends are is read from the indexer. A copy of a
+    /// transaction an open session holds joins it.
     pub(super) async fn import_p2sh(
         &self,
         wallet: &WalletState,
@@ -319,6 +339,27 @@ impl WalletService {
                 change: &change,
             },
         )?;
+        let newest_input = if chain.networks_sharing(0).is_empty() {
+            None
+        } else {
+            let review = p2sh::review(&policy, chain, &imported)?;
+            let listed = self.listed_at_inputs(wallet, &policy, &review).await?.0;
+            let spent: Vec<(Txid, Option<u64>)> = review
+                .inputs
+                .iter()
+                .map(|input| {
+                    let height = listed
+                        .iter()
+                        .find(|held| {
+                            input.outpoint.txid == bitcoin::Txid::from(held.utxo.txid)
+                                && input.outpoint.vout == held.utxo.vout
+                        })
+                        .and_then(|held| held.height);
+                    (input.outpoint.txid.into(), height)
+                })
+                .collect();
+            self.agreed_newest_block(chain, &spent).await
+        };
         for mut stored in open {
             let SessionBody::P2sh(held) = &stored.body else {
                 continue;
@@ -329,9 +370,13 @@ impl WalletService {
             let mut held = held.clone();
             p2sh::combine(&policy, chain, &mut held, imported)?;
             stored.body = SessionBody::P2sh(held);
+            stored.newest_input = newest_input.or(stored.newest_input);
             return Ok(stored);
         }
-        Ok(StoredSession::new(wallet, SessionBody::P2sh(imported)))
+        Ok(StoredSession {
+            newest_input,
+            ..StoredSession::new(wallet, SessionBody::P2sh(imported))
+        })
     }
 
     /// The first index on the receive and the change branch past what the
@@ -403,6 +448,23 @@ impl WalletService {
         Ok((held_outputs, own_scripts))
     }
 
+    /// The confirmed outputs the indexer lists at the addresses of the
+    /// inputs reviewed, and those of them the Ordinals indexer does not.
+    async fn listed_at_inputs(
+        &self,
+        wallet: &WalletState,
+        policy: &MultisigPolicy,
+        review: &psbt::Review,
+    ) -> Result<(Vec<UtxoPreparedInput>, Unlisted), SpectraBridgeError> {
+        let mut sources: Vec<UtxoSendSource> = Vec::new();
+        for input in &review.inputs {
+            if sources.iter().all(|source| source.address != input.address) {
+                sources.push(multisig_source(wallet.chain_id, policy, input.place)?);
+            }
+        }
+        self.inputs_paying(wallet.chain_id, sources).await
+    }
+
     /// Every input still a confirmed output of its address, of the amount
     /// reviewed: what an indexer says, not what the PSBT claims.
     async fn psbt_inputs_unspent(
@@ -411,14 +473,16 @@ impl WalletService {
         policy: &MultisigPolicy,
         review: &psbt::Review,
     ) -> Result<(), SpectraBridgeError> {
-        let mut sources: Vec<UtxoSendSource> = Vec::new();
-        for input in &review.inputs {
-            if sources.iter().all(|source| source.address != input.address) {
-                sources.push(multisig_source(wallet.chain_id, policy, input.place)?);
-            }
-        }
-        let (inputs, _) = self.inputs_paying(wallet.chain_id, sources).await?;
-        let unspent: std::collections::HashSet<(bitcoin::Txid, u32, u64)> = inputs
+        let (mut listed, mut unlisted) = self.listed_at_inputs(wallet, policy, review).await?;
+        // A coin the Ordinals indexer did not list was read alone when the
+        // PSBT was built, and is again.
+        let reviewed: std::collections::BTreeSet<(Txid, u32)> = review
+            .inputs
+            .iter()
+            .map(|input| (input.outpoint.txid.into(), input.outpoint.vout))
+            .collect();
+        listed.extend(self.read_unlisted(&mut unlisted, &reviewed).await?);
+        let unspent: std::collections::HashSet<(bitcoin::Txid, u32, u64)> = listed
             .into_iter()
             .map(|input| (input.utxo.txid.into(), input.utxo.vout, input.utxo.value))
             .collect();
@@ -435,12 +499,13 @@ impl WalletService {
     /// A PSBT paying `spend` from the wallet's confirmed outputs, largest
     /// first and none another open session spends, its change to the
     /// account's next change address, at the spend's fee rate or the
-    /// network's.
+    /// network's. With it, the block the newest coin it spends was confirmed
+    /// in.
     pub(super) async fn create_psbt(
         &self,
         wallet: &WalletState,
         spend: &MultisigSpend,
-    ) -> Result<SessionBody, SpectraBridgeError> {
+    ) -> Result<(SessionBody, Option<u64>), SpectraBridgeError> {
         let policy = policy(wallet)?;
         let chain = wallet.chain_id;
         let to_address = spend.to_address.trim();
@@ -518,51 +583,60 @@ impl WalletService {
             .iter()
             .map(|(source, place)| (source.address.clone(), *place))
             .collect();
-        let (inputs, unlisted) = self
+        let (mut listed, unlisted) = self
             .inputs_paying(
                 chain,
                 sources.into_iter().map(|(source, _)| source).collect(),
             )
             .await?;
-        let mut candidates: Vec<(bitcoin::OutPoint, u64, Place)> = inputs
-            .into_iter()
+        let mut left_out = LeftOut {
+            signed: Default::default(),
+            unlisted,
+        };
+        let outpoint = |input: &UtxoPreparedInput| bitcoin::OutPoint {
+            txid: input.utxo.txid.into(),
+            vout: input.utxo.vout,
+        };
+        let spend = self
+            .select_reading_unlisted(&mut listed, &mut left_out, |mut coins| {
+                coins.retain(|input| !pending.contains(&outpoint(input)));
+                coins.sort_by_key(|input| std::cmp::Reverse(input.utxo.value));
+                let mut total = 0u64;
+                for count in 1..=coins.len() {
+                    total = total
+                        .checked_add(coins[count - 1].utxo.value)
+                        .ok_or_else(|| SpectraBridgeError::invalid("Input total overflow"))?;
+                    let change = total
+                        .checked_sub(amount)
+                        .and_then(|rest| rest.checked_sub(fee_for(count, true)))
+                        .filter(|change| *change >= change_dust)
+                        .unwrap_or(0);
+                    if change > 0 || total >= amount.saturating_add(fee_for(count, false)) {
+                        coins.truncate(count);
+                        return Ok(Selection {
+                            inputs: coins,
+                            fee: total - amount - change,
+                            change,
+                        });
+                    }
+                }
+                Err(crate::send::error::SendError::insufficient_funds().into())
+            })
+            .await?;
+        let heights: Vec<_> = spend
+            .inputs
+            .iter()
+            .map(|input| (input.utxo.txid, input.height))
+            .collect();
+        let selected: Vec<(bitcoin::OutPoint, u64, Place)> = spend
+            .inputs
+            .iter()
             .map(|input| {
-                let outpoint = bitcoin::OutPoint {
-                    txid: input.utxo.txid.into(),
-                    vout: input.utxo.vout,
-                };
-                (outpoint, input.utxo.value, places[&input.source.address])
+                let place = places[&input.source.address];
+                (outpoint(input), input.utxo.value, place)
             })
             .collect();
-        candidates.retain(|(outpoint, _, _)| !pending.contains(outpoint));
-        candidates.sort_by_key(|(_, value, _)| std::cmp::Reverse(*value));
-        let mut selected = Vec::new();
-        let mut total = 0u64;
-        let mut plan = None;
-        for candidate in candidates {
-            total = total
-                .checked_add(candidate.1)
-                .ok_or_else(|| SpectraBridgeError::invalid("Input total overflow"))?;
-            selected.push(candidate);
-            let with_change = fee_for(selected.len(), true);
-            if let Some(change) = total
-                .checked_sub(amount)
-                .and_then(|rest| rest.checked_sub(with_change))
-                .filter(|change| *change >= change_dust)
-            {
-                plan = Some(Some(change));
-                break;
-            }
-            if total >= amount.saturating_add(fee_for(selected.len(), false)) {
-                plan = Some(None);
-                break;
-            }
-        }
-        let change = plan.ok_or_else(|| {
-            unlisted
-                .shortfall()
-                .unwrap_or_else(|| crate::send::error::SendError::insufficient_funds().into())
-        })?;
+        let change = (spend.change > 0).then_some(spend.change);
         let change_place = (
             1,
             u32::try_from(
@@ -573,7 +647,7 @@ impl WalletService {
             .map_err(|_| SpectraBridgeError::failure("change index is out of range"))?,
         );
         let change = change.map(|value| (change_place, value));
-        Ok(match policy.script {
+        let body = match policy.script {
             UtxoMultisigScript::Wsh => SessionBody::Psbt {
                 psbt: psbt::encode(&psbt::build(
                     &policy,
@@ -589,7 +663,8 @@ impl WalletService {
                 &[(recipient, amount)],
                 change,
             )?),
-        })
+        };
+        Ok((body, self.agreed_newest_block(chain, &heights).await))
     }
 
     /// Sign every input as the cosigner whose phrase the wallet holds,

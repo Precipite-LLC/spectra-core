@@ -295,13 +295,36 @@ impl PreparedAptosTransfer {
             ));
         }
         let signed = self.signed_transaction(&public, &key.sign(&self.message))?;
-        let hash = Sha3_256::new()
-            .chain_update(Sha3_256::digest(b"APTOS::Transaction"))
-            .chain_update([0])
-            .chain_update(&signed)
-            .finalize();
-        Ok((signed, format!("0x{}", hex::encode(hash))))
+        let hash = signed_hash(&signed);
+        Ok((signed, hash))
     }
+
+    /// The hash `signed`, the BCS [`Self::sign`] made, lands under. `None`
+    /// where it is not this transaction signed, or this one's sender,
+    /// sequence number and expiration are not the ones its bytes state.
+    pub(crate) fn hash_of_signed(&self, signed: &[u8]) -> Option<String> {
+        /// What [`Self::signed_transaction`] adds: the authenticator's
+        /// variant, and the key and the signature, each with its length.
+        const AUTHENTICATOR: usize = 1 + (1 + 32) + (1 + 64);
+        let raw = self.raw().ok()?;
+        // The expiration is the last field but the chain id's one byte.
+        let expiration = raw.len().checked_sub(9)?;
+        (signed.len() == raw.len() + AUTHENTICATOR
+            && signed.starts_with(raw)
+            && raw.starts_with(&self.sender)
+            && raw.get(32..40)? == self.sequence.to_le_bytes()
+            && raw.get(expiration..expiration + 8)? == self.expiration.to_le_bytes())
+        .then(|| signed_hash(signed))
+    }
+}
+
+fn signed_hash(signed: &[u8]) -> String {
+    let hash = Sha3_256::new()
+        .chain_update(Sha3_256::digest(b"APTOS::Transaction"))
+        .chain_update([0])
+        .chain_update(signed)
+        .finalize();
+    format!("0x{}", hex::encode(hash))
 }
 
 /// The `delegation_pool` entry function a staking action calls.

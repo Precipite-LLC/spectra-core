@@ -1,6 +1,7 @@
 //! Proving that an endpoint serves the network it is configured for, through
 //! the client of the API it speaks: what the health probe reports, and what
-//! [`NetworkChecks`] requires of an endpoint before any request is sent to it.
+//! [`NetworkChecks`] requires of an endpoint before a wallet's request is sent
+//! to it, where its API can be asked.
 
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -291,12 +292,14 @@ async fn ended(mut outcome: tokio::sync::watch::Receiver<Option<Outcome>>) -> Ou
     })
 }
 
-/// Each endpoint's network, asked once per process before any request is
-/// sent to it.
+/// Each endpoint's network, asked once per process before any request for a
+/// wallet is sent to it. The health probe and a network's self-test ask an
+/// endpoint directly: its network is what they report, and they name no
+/// address.
 ///
-/// The first time an endpoint would be asked anything, it is asked its
-/// network through [`verify_network`], in a task of its own; every later
-/// request waits for that check or reads its outcome. An answer, as the
+/// The first time an endpoint would be asked anything for a wallet, it is
+/// asked its network through [`verify_network`], in a task of its own; every
+/// later request waits for that check or reads its outcome. An answer, as the
 /// network or as another, stands for the process. A check that got no answer
 /// (the endpoint was unreachable, refused the question or answered something
 /// else) is asked again the next time. An endpoint of an API that cannot name
@@ -337,7 +340,7 @@ impl NetworkChecks {
         chain: Chain,
         endpoints: Vec<Endpoint>,
     ) -> Result<Vec<Endpoint>, ApiError> {
-        self.admit_waiting(chain, endpoints, false).await
+        self.admit_waiting(chain, endpoints, 1).await
     }
 
     /// The endpoints in `endpoints` on `chain`'s network, in their order,
@@ -349,7 +352,7 @@ impl NetworkChecks {
         chain: Chain,
         endpoints: Vec<Endpoint>,
     ) -> Result<Vec<Endpoint>, ApiError> {
-        self.admit_waiting(chain, endpoints, true).await
+        self.admit_waiting(chain, endpoints, usize::MAX).await
     }
 
     /// [`Self::admit_every`] for a read that takes two servers' word where
@@ -362,7 +365,29 @@ impl NetworkChecks {
     pub(crate) async fn admit_agreeing(
         self: &Arc<Self>,
         chain: Chain,
+        endpoints: Vec<Endpoint>,
+    ) -> Result<Vec<Endpoint>, ApiError> {
+        self.admit_agreeing_waiting(chain, endpoints, usize::MAX)
+            .await
+    }
+
+    /// [`Self::admit_agreeing`] without waiting for the other checks once
+    /// two servers are known to be on the network: for a read made many
+    /// times over, which one that does not answer its check would hold up
+    /// each time.
+    pub(crate) async fn admit_two(
+        self: &Arc<Self>,
+        chain: Chain,
+        endpoints: Vec<Endpoint>,
+    ) -> Result<Vec<Endpoint>, ApiError> {
+        self.admit_agreeing_waiting(chain, endpoints, 2).await
+    }
+
+    async fn admit_agreeing_waiting(
+        self: &Arc<Self>,
+        chain: Chain,
         mut endpoints: Vec<Endpoint>,
+        wanted: usize,
     ) -> Result<Vec<Endpoint>, ApiError> {
         endpoints.retain(|endpoint| asks_network(endpoint.api));
         let servers = |endpoints: &[Endpoint]| {
@@ -380,7 +405,7 @@ impl NetworkChecks {
                 _ => None,
             }
         };
-        let mut admitted = self.admit_every(chain, endpoints.clone()).await?;
+        let mut admitted = self.admit_waiting(chain, endpoints.clone(), wanted).await?;
         admitted.retain(|endpoint| answer(endpoint) != Some(Ok(false)));
         let mut there = endpoints;
         there.retain(|endpoint| !matches!(answer(endpoint), Some(Err(_))));
@@ -402,14 +427,16 @@ impl NetworkChecks {
         }
     }
 
+    /// The endpoints admitted once they are on `wanted` servers, or every
+    /// check has ended.
     async fn admit_waiting(
         self: &Arc<Self>,
         chain: Chain,
         endpoints: Vec<Endpoint>,
-        every: bool,
+        wanted: usize,
     ) -> Result<Vec<Endpoint>, ApiError> {
         use futures::StreamExt;
-        let mut admitted = Vec::new();
+        let mut admitted: Vec<(usize, Endpoint)> = Vec::new();
         let mut refusals = Vec::new();
         let mut asking = futures::stream::FuturesUnordered::new();
         for (position, endpoint) in endpoints.into_iter().enumerate() {
@@ -421,7 +448,11 @@ impl NetworkChecks {
                 }
             }
         }
-        while every || admitted.is_empty() {
+        let servers = |admitted: &[(usize, Endpoint)]| {
+            let urls: Vec<String> = admitted.iter().map(|(_, e)| e.url.clone()).collect();
+            crate::api::http::servers(&urls)
+        };
+        while servers(&admitted) < wanted {
             let Some((position, endpoint, outcome)) = asking.next().await else {
                 break;
             };

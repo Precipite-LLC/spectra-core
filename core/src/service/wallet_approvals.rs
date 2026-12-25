@@ -3,13 +3,13 @@
 //!
 //! An approval lets a contract move the wallet's tokens without asking
 //! again, and outlives the dapp it was given to: an ERC-20's own allowance,
-//! an allowance kept in Permit2, or an operator over a whole NFT collection
-//! ([`ApprovalKind`]). Which approvals exist is not a node question: the
-//! wallet's logs of them come from an address indexer, and each is confirmed
-//! by a live read of the contract that keeps it, so a spent, lapsed or
-//! replaced approval is not shown. Revoking is that contract's own call,
-//! built, signed and broadcast through the ordinary send stages under its own
-//! operation ([`WalletOperation::RevokeApproval`]).
+//! an allowance kept in Permit2, one NFT's approval, or an operator over a
+//! whole NFT collection ([`ApprovalKind`]). Which approvals exist is not a
+//! node question: the wallet's logs of them come from an address indexer, and
+//! each is confirmed by a live read of the contract that keeps it, so a
+//! spent, lapsed or replaced approval is not shown. Revoking is that
+//! contract's own call, built, signed and broadcast through the ordinary send
+//! stages under its own operation ([`WalletOperation::RevokeApproval`]).
 
 use super::*;
 use crate::api::endpoint::EndpointApi;
@@ -38,7 +38,8 @@ pub struct TokenApproval {
     pub spender: String,
     /// What the spender may move, as an exact decimal of the token, or the
     /// raw integer where the token's decimals could not be read. `None` for
-    /// an operator, who may move every token of the collection.
+    /// the approval of one NFT, and for an operator, who may move every token
+    /// of the collection.
     pub allowance: Option<String>,
     /// Whether nothing effectively bounds what the spender may move: an
     /// allowance of 2⁹⁶ − 1 or more, or an operator.
@@ -125,7 +126,7 @@ impl WalletService {
             let (mut tokens, mut collections) = (Vec::new(), Vec::new());
             for (approval, _) in &standing {
                 let contracts = match approval.kind {
-                    ApprovalKind::Operator => &mut collections,
+                    ApprovalKind::Nft { .. } | ApprovalKind::Operator => &mut collections,
                     ApprovalKind::Allowance | ApprovalKind::Permit2 => &mut tokens,
                 };
                 if !contracts.contains(&approval.token) {
@@ -148,10 +149,10 @@ impl WalletService {
                     let Approval { kind, token, spender } = approval;
                     let meta = metadata.get(&token).cloned().flatten();
                     TokenApproval {
-                        unlimited: standing
-                            .allowance
-                            .as_ref()
-                            .is_none_or(is_unlimited_allowance),
+                        unlimited: match &standing.allowance {
+                            Some(allowance) => is_unlimited_allowance(allowance),
+                            None => kind == ApprovalKind::Operator,
+                        },
                         allowance: standing.allowance.map(|allowance| {
                             let units = allowance.to_string();
                             meta.as_ref()
@@ -221,13 +222,19 @@ impl WalletService {
             }
             let token = token.to_ascii_lowercase();
             let spender = spender.to_ascii_lowercase();
+            let approval = match approval {
+                ApprovalKind::Nft { token_id } => ApprovalKind::Nft {
+                    token_id: crate::api::evm_nft::parse_uint256(token_id.trim())?.to_string(),
+                },
+                approval => approval,
+            };
             let rpc = EvmClient::new(
                 this.endpoints_for(chain, &[EndpointCapability::TokenBalance])
                     .await?,
                 chain.evm_chain_id()?,
             );
             let granted = Approval {
-                kind: approval,
+                kind: approval.clone(),
                 token: token.clone(),
                 spender: spender.clone(),
             };

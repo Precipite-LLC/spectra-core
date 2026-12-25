@@ -54,6 +54,19 @@ fn xrp_deletion(
             [source.owner_count],
         ));
     }
+    if source.sponsoring {
+        return Err(SpectraBridgeError::invalid(
+            "The account sponsors reserves for other accounts. End those sponsorships first.",
+        ));
+    }
+    if let Some(sponsor) = &source.sponsor
+        && sponsor != destination
+    {
+        return Err(SpectraBridgeError::refused(
+            "%@ sponsors this account's reserve, so it can close only into that account.",
+            [sponsor],
+        ));
+    }
     let ledger = u64::from(state.ledger_index);
     let ready_at = (u64::from(source.sequence) + XRP_DELETION_LEDGER_GAP)
         .max(source.minted_nft_sequence.unwrap_or(0) + XRP_DELETION_LEDGER_GAP);
@@ -91,13 +104,13 @@ fn xrp_deletion(
             "The account's balance does not cover the fee to close it.",
         ));
     }
-    let reserve = u128::from(state.reserve_base)
-        + u128::from(source.owner_count) * u128::from(state.reserve_increment);
     Ok((
         source.balance_drops,
         source.sequence,
         source.owner_count,
-        reserve,
+        source
+            .count
+            .drops(state.reserve_base, state.reserve_increment),
         fee,
     ))
 }

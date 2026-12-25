@@ -17,6 +17,7 @@ mod hedera;
 mod icp;
 mod inscription;
 pub(super) mod litecoin;
+mod monero;
 mod near;
 mod nonce_replacement;
 mod peercoin;
@@ -627,7 +628,8 @@ impl WalletService {
     /// has not settled. The network may take both, each on its own coins or
     /// nonce, and the recipient would be paid twice. Not when the two
     /// consume one resource, as a replacement and what it replaces do: only
-    /// one of those can land.
+    /// one of those can land. A Monero send with a signed cancel counts as
+    /// unknown until one of the two settles.
     async fn refuse_unresolved_repeat(
         &self,
         stored: &StoredSend,
@@ -636,10 +638,14 @@ impl WalletService {
         let db = self.bound_database().await?;
         let chain = stored.view.chain_id;
         let wallet = stored.view.wallet_id.clone();
-        let unresolved = tokio::task::spawn_blocking(move || {
+        let mut unresolved = tokio::task::spawn_blocking(move || {
             crate::wallet_db::sends_of_unknown_outcome(&db, chain, &wallet)
         })
         .await??;
+        unresolved.extend(
+            self.cancelled_monero_sends(chain, &stored.view.wallet_id)
+                .await?,
+        );
         for earlier in unresolved {
             if earlier.view.id != stored.view.id
                 && super::send_execution::same_payment(&earlier, stored)
@@ -839,6 +845,8 @@ impl WalletService {
                         | PreparedPayload::Filecoin(_)
                         | PreparedPayload::Starknet(_)
                         | PreparedPayload::Hedera(_)
+                        | PreparedPayload::Sui(_)
+                        | PreparedPayload::SuiMerge(_)
                         | PreparedPayload::Near { .. }
                         | PreparedPayload::NearFunctionCall(_)
                         | PreparedPayload::NearDeleteKey(_)
@@ -989,6 +997,14 @@ impl WalletService {
             .map(i64::try_from)
             .transpose()
             .map_err(|_| SpectraBridgeError::failure("Nonce exceeds history range"))?;
+        // A Hedera endpoint is an address book, and any one of them leads to
+        // the same reviewed nodes. Two walks over those side by side could
+        // leave the transfer with two nodes, each of which is charged for
+        // (`api::hedera_hapi`), so one book is read: the first chosen.
+        let mut endpoints = endpoints;
+        if matches!(&stored.prepared, PreparedPayload::Hedera(_)) {
+            endpoints.truncate(1);
+        }
         // Every selected endpoint gets the payload at once. Each attempt is
         // saved as uncertain, with the history record, before anything is
         // sent, so a crash mid-way never loses the record of a submission.
@@ -1270,7 +1286,7 @@ impl WalletService {
             PreparedPayload::Solana(p) => p.message.clone(),
             PreparedPayload::Tron(p) => p.raw.clone(),
             PreparedPayload::Aptos(p) => p.message.clone(),
-            PreparedPayload::Algorand(p) => p.bytes_to_sign(),
+            PreparedPayload::Algorand(p) => p.bytes_to_sign()?,
             PreparedPayload::Vechain(p) => p.unsigned()?,
             PreparedPayload::Sui(p) => {
                 let mut bytes = vec![0, 0, 0];
@@ -1313,9 +1329,7 @@ impl WalletService {
         if let PreparedPayload::AccountTransfer(transfer) = &prepared {
             let networks = transfer.valid_beside(chain);
             if !networks.is_empty() {
-                review.warnings.push(ReviewWarning::Replayable {
-                    networks: networks.to_vec(),
-                });
+                review.warnings.push(ReviewWarning::Replayable { networks });
             }
             // An account transfer's fee is the prepared one, and what leaves
             // the wallet every payment and that fee. A rune's send pays its

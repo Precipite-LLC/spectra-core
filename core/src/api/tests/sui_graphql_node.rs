@@ -30,6 +30,13 @@ pub(crate) fn epoch(epoch: u64, gas_price: u64) -> Value {
     json!({"epoch": {"epochId": epoch, "referenceGasPrice": gas_price.to_string()}})
 }
 
+/// `Between`: a transaction's effects, the epoch, and the oldest one whose
+/// transactions are kept.
+pub(crate) fn between(effects: Value, epoch: u64, kept: u64) -> Value {
+    json!({"transactionEffects": effects, "epoch": {"epochId": epoch},
+        "serviceConfig": {"availableRange": {"first": {"epoch": {"epochId": kept}}}}})
+}
+
 /// `Balance`, all of it in coin objects.
 pub(crate) fn balance(total: u128) -> Value {
     json!({"address": {"balance": {"totalBalance": total.to_string(),

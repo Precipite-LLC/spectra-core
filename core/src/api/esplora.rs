@@ -62,13 +62,11 @@ struct EsploraOutspend {
     txid: Option<String>,
 }
 
-/// The parts of `GET /tx/{txid}` a replacement weighs: its fee and weight,
+/// The parts of `GET /tx/{txid}` a walk of what spends a transaction reads:
 /// its outputs' count and whether it is confirmed.
 #[derive(Debug, Deserialize)]
-pub(crate) struct EsploraTxFee {
+pub(crate) struct EsploraTxSummary {
     pub txid: String,
-    pub weight: u64,
-    pub fee: u64,
     pub vout: Vec<serde::de::IgnoredAny>,
     pub status: EsploraTxStatus,
 }
@@ -354,14 +352,14 @@ impl EsploraClient {
         .await
     }
 
-    /// A transaction's fee, weight, output count and status:
-    /// `GET /tx/{txid}`, refused unless it names the transaction asked for.
-    pub(crate) async fn fetch_fee(&self, txid: Txid) -> Result<EsploraTxFee, ApiError> {
+    /// A transaction's output count and status: `GET /tx/{txid}`, refused
+    /// unless it names the transaction asked for.
+    pub(crate) async fn fetch_summary(&self, txid: Txid) -> Result<EsploraTxSummary, ApiError> {
         let http = self.http.clone();
         race(&self.endpoints, |base| {
             let http = http.clone();
             async move {
-                let tx: EsploraTxFee = http
+                let tx: EsploraTxSummary = http
                     .get_json(&format!("{base}/tx/{txid}"), RetryProfile::ChainRead)
                     .await?;
                 if tx.txid.parse::<Txid>().ok() != Some(txid) {

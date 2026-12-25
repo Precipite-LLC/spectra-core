@@ -1,6 +1,9 @@
 //! Owned Polkadot nomination-pool intents use the normal persisted send stages.
 use super::*;
-use crate::api::substrate_json_rpc::{SubstrateClient, pools::PoolMember};
+use crate::api::substrate_json_rpc::{
+    SubstrateClient,
+    pools::{LedgerRoom, PoolMember, PoolRelease},
+};
 use crate::send::polkadot_pools::{PoolCall, encode_pool_call};
 use crate::send::stages::{PreparedPayload, StoredSend};
 use crate::staking::{StakingAction, StakingPosition, StakingPositionStatus, StakingRequest};
@@ -46,6 +49,24 @@ fn withdrawable(member: &PoolMember) -> bool {
             || member.unbonding_balance > 0
             || member.withdrawable_balance > 0)
 }
+/// Why staking would not release what `withdraw_unbonded` pays `member`, if
+/// it would not: slashes still to be applied fail the call, and an entry
+/// unlocked in an era whose funds staking still holds is cleared without
+/// being paid in full.
+fn withdrawal_held(member: &PoolMember, release: PoolRelease) -> Option<&'static str> {
+    if !release.slashes_applied {
+        return Some(UNAPPLIED_SLASHES);
+    }
+    member
+        .unbonding_eras
+        .iter()
+        .any(|era| *era > release.through_era && *era <= member.active_era)
+        .then_some(
+            "Staking is still processing offences reported before these funds unlocked; withdraw them once it has",
+        )
+}
+/// What an unbond and a withdrawal wait for alike.
+const UNAPPLIED_SLASHES: &str = "The network has staking slashes still to apply, which holds up this nomination pool; try again once they are applied";
 
 impl WalletService {
     pub(super) async fn prepare_substrate_staking(
@@ -89,21 +110,25 @@ impl WalletService {
             if member.points > 0 && rewards_payable {
                 available_actions.push(StakingAction::Stake);
             }
-            if member.active_balance > 0 && rewards_payable {
-                // Unstake is offered where some unbond can succeed: not to
-                // the depositor at or below its minimum bond until it may
-                // leave, nor to a member whose unbonding entries are full.
-                // A pool whose stake is at the nominator minimum while it
-                // nominates takes only an unbond of all of its stake.
-                let limit = client.pool_unbond_limit(&snapshot, &account).await?;
-                let partial = member.active_balance > limit.minimum_remaining
-                    && limit.pool_active > limit.pool_minimum;
-                let full = limit.full_unbond && limit.pool_allows(member.active_balance);
-                if limit.room && (partial || full) {
-                    available_actions.push(StakingAction::Unstake);
-                }
+            // Unstake is offered where some unbond can succeed: not to the
+            // depositor at or below its minimum bond until it may leave, nor
+            // to a member whose unbonding entries, or whose pool's, are full.
+            // A pool whose stake is at the nominator minimum while it
+            // nominates takes only an unbond of all of its stake.
+            let unstakable = if member.active_balance > 0 && rewards_payable {
+                client
+                    .pool_unbond_limit(&snapshot, &account)
+                    .await?
+                    .most(member.active_balance)
+            } else {
+                0
+            };
+            if unstakable > 0 {
+                available_actions.push(StakingAction::Unstake);
             }
-            if withdrawable(member) {
+            if withdrawable(member)
+                && withdrawal_held(member, client.pool_release(&snapshot).await?).is_none()
+            {
                 available_actions.push(StakingAction::Withdraw);
             }
             if member.pending_rewards > 0 && rewards_payable {
@@ -124,6 +149,8 @@ impl WalletService {
                     StakingPositionStatus::Inactive
                 },
                 staked_amount_smallest_unit: member.active_balance.to_string(),
+                unstakable_amount_smallest_unit: (unstakable < member.active_balance)
+                    .then(|| unstakable.to_string()),
                 unbonding_amount_smallest_unit: member.unbonding_balance.to_string(),
                 withdrawable_amount_smallest_unit: member.withdrawable_balance.to_string(),
                 claimable_rewards_smallest_unit: Some(member.pending_rewards.to_string()),
@@ -318,6 +345,15 @@ async fn prepare_pool_call(
                     "Nomination pool unbonding requests are at their limit; withdraw unlocked funds before unbonding more",
                 ));
             }
+            match limit.ledger_room {
+                LedgerRoom::Open => {}
+                LedgerRoom::UnappliedSlashes => return Err(refusal(UNAPPLIED_SLASHES)),
+                LedgerRoom::Full => {
+                    return Err(refusal(
+                        "The nomination pool has as many unbonding requests as the network allows; try again once its oldest one has unlocked",
+                    ));
+                }
+            }
             (
                 PoolCall::Unbond {
                     member: account,
@@ -335,6 +371,9 @@ async fn prepare_pool_call(
                 return Err(refusal(
                     "Nothing is left in this nomination pool position to withdraw",
                 ));
+            }
+            if let Some(held) = withdrawal_held(member, client.pool_release(&snapshot).await?) {
+                return Err(refusal(held));
             }
             (
                 PoolCall::Withdraw {
@@ -532,14 +571,17 @@ mod tests {
     fn entries(eras: impl IntoIterator<Item = u32>) -> Option<Vec<(u32, u128)>> {
         Some(eras.into_iter().map(|era| (era, 10_000_000_000)).collect())
     }
-    async fn actions(service: &WalletService) -> Vec<StakingAction> {
+    async fn position(service: &WalletService) -> StakingPosition {
         let owner = crate::derivation::primitives::encode_ss58(&[7; 32], 0);
-        let positions = service
+        let mut positions = service
             .fetch_substrate_staking_positions(&owner)
             .await
             .unwrap();
         assert_eq!(positions.len(), 1);
-        positions[0].available_actions.clone()
+        positions.remove(0)
+    }
+    async fn actions(service: &WalletService) -> Vec<StakingAction> {
+        position(service).await.available_actions
     }
 
     /// `MaxUnbonding` is 32 and an unbond in active era 10 goes to era 12:
@@ -594,6 +636,88 @@ mod tests {
         state.lock().unwrap().pool_nominating = false;
         prepare(&service, request(StakingAction::Unstake, Some("90"))).await;
         assert!(actions(&service).await.contains(&StakingAction::Unstake));
+    }
+
+    /// Staking releases nothing while slashes of this era or the last wait to
+    /// be applied, and nomination-pools' `withdraw_unbonded` always asks it
+    /// to; an `unbond` asks only when the pool's ledger holds all 32 chunks
+    /// it may, which without an unlocked one takes no more. Each is refused
+    /// for its reason, at review and again at signing, and not offered.
+    #[tokio::test]
+    async fn a_pool_call_staking_would_refuse_is_refused() {
+        const SLASHES: &str = "The network has staking slashes still to apply";
+        const LEDGER_FULL: &str =
+            "The nomination pool has as many unbonding requests as the network allows";
+        const OFFENCES: &str = "Staking is still processing offences";
+        let (_, state, server) = node().await;
+        let service = pool_service(&server);
+        let owner = crate::derivation::primitives::encode_ss58(&[7; 32], 0);
+        let withdraw = || request(StakingAction::Withdraw, None);
+        let unstake = || request(StakingAction::Unstake, Some("1"));
+        let offered = async |action| actions(&service).await.contains(&action);
+
+        let stored = reviewed(withdraw(), prepare(&service, withdraw()).await, &owner);
+        state.lock().unwrap().unapplied_slashes = vec![9];
+        let error = refused(&service, withdraw()).await;
+        assert!(error.contains(SLASHES), "{error}");
+        assert!(!offered(StakingAction::Withdraw).await);
+        let error = service
+            .validate_substrate_staking_state(&stored)
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains(SLASHES), "{error}");
+        // The pool's ledger has room, so an unbond needs nothing released.
+        prepare(&service, unstake()).await;
+        assert!(offered(StakingAction::Unstake).await);
+
+        // Full, with a chunk that would be released but for the slashes.
+        state.lock().unwrap().pool_chunks = (5..37).collect();
+        let error = refused(&service, unstake()).await;
+        assert!(error.contains(SLASHES), "{error}");
+        assert!(!offered(StakingAction::Unstake).await);
+        state.lock().unwrap().unapplied_slashes = Vec::new();
+        prepare(&service, unstake()).await;
+        assert!(offered(StakingAction::Unstake).await);
+        state.lock().unwrap().pool_chunks = (11..43).collect();
+        let error = refused(&service, unstake()).await;
+        assert!(error.contains(LEDGER_FULL), "{error}");
+        assert!(!offered(StakingAction::Unstake).await);
+        assert!(offered(StakingAction::Withdraw).await);
+
+        // Offences of era 60 hold what unlocks after era 59 + 28.
+        {
+            let mut state = state.lock().unwrap();
+            state.active_era = 100;
+            state.offence_eras = vec![60];
+            state.unbonding_eras = entries([87]);
+        }
+        prepare(&service, withdraw()).await;
+        state.lock().unwrap().unbonding_eras = entries([87, 88]);
+        let error = refused(&service, withdraw()).await;
+        assert!(error.contains(OFFENCES), "{error}");
+        assert!(!offered(StakingAction::Withdraw).await);
+    }
+
+    /// The position states the most one unbond takes where it is less than
+    /// the 90 DOT staked: what leaves a depositor its 50 DOT, or the pool's
+    /// 180 DOT its nominator minimum, and nothing where no unbond succeeds.
+    #[tokio::test]
+    async fn a_position_states_the_most_that_can_be_unstaked() {
+        let (_, state, server) = node().await;
+        let service = pool_service(&server);
+        let most = async || position(&service).await.unstakable_amount_smallest_unit;
+        assert_eq!(most().await, None);
+        state.lock().unwrap().min_nominator_bond = Some(1_000_000_000_000);
+        assert_eq!(most().await.as_deref(), Some("800000000000"));
+        {
+            let mut state = state.lock().unwrap();
+            state.min_nominator_bond = Some(250_000_000_000);
+            state.depositor = [7; 32];
+        }
+        assert_eq!(most().await.as_deref(), Some("400000000000"));
+        state.lock().unwrap().reward_free = 0;
+        assert_eq!(most().await.as_deref(), Some("0"));
     }
 
     /// `action` pays the member's 3 DOT of pending rewards from the pool's
@@ -858,10 +982,10 @@ mod tests {
                 coins: Vec::new(),
                 additional_payments: Vec::new(),
                 fee_priority: None,
+                expires_at: None,
             },
             prepared: PreparedPayload::Substrate(prepared),
             submission: None,
-            signed_digest: None,
             substrate_verified_through: None,
             icp_staking_receipts: vec![],
         }

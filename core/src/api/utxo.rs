@@ -216,14 +216,10 @@ pub(crate) struct VerifiedOutput {
 }
 
 /// A transaction spending an output of another, or of one of its spenders,
-/// as an indexer reports it: what a replacement of the first evicts with it.
+/// as indexers list it: what a replacement of the first evicts with it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct Descendant {
     pub txid: Txid,
-    /// The fee it pays, in the network's smallest unit.
-    pub fee: u64,
-    /// Its weight, in weight units.
-    pub weight: u64,
     /// The transactions of the walk, the first one included, whose outputs
     /// it spends.
     pub spends: std::collections::BTreeSet<Txid>,
@@ -592,20 +588,81 @@ impl UtxoClient {
         .await
     }
 
+    /// Whether an indexer lists `txid`, and then whether in a block: every
+    /// endpoint is asked, as each reads the mempool of its own nodes. `None`
+    /// where none lists it and one says it holds no such transaction; where
+    /// none answers at all, the read fails.
+    pub(crate) async fn fetch_listing(&self, txid: Txid) -> Result<Option<bool>, ApiError> {
+        let asked = self.endpoints.iter().map(|endpoint| {
+            let adapter = self.adapter(endpoint);
+            async move { adapter?.listing(txid).await }
+        });
+        let mut listed: Option<bool> = None;
+        let mut unlisted = false;
+        let mut failed = ApiError::NoEndpoint;
+        for answer in futures::future::join_all(asked).await {
+            match answer {
+                Ok(Some(confirmed)) => listed = Some(confirmed || listed == Some(true)),
+                Ok(None) => unlisted = true,
+                Err(error) => failed = error,
+            }
+        }
+        if listed.is_none() && !unlisted {
+            return Err(failed);
+        }
+        Ok(listed)
+    }
+
     /// Every transaction spending an output of `txid`, which has `outputs`
-    /// outputs, and every one spending theirs in turn, each with its fee,
-    /// its weight and which of them it spends. The walk stops at a confirmed
-    /// spender, which it answers last, and once it has found more than
-    /// `limit`. One endpoint answers the whole walk; only Esplora lists what
-    /// spends an output.
+    /// outputs, and every one spending theirs in turn, each with which of
+    /// them it spends: what two servers list alike, or the only one there is
+    /// lists, so that no one server adds to it ([`agreed_descendants`]).
+    /// Only Esplora lists what spends an output: a chain without one lists
+    /// nothing. A server that no longer knows `txid`, which left its
+    /// mempool, lists nothing spending it. Each server's walk stops at a
+    /// spender it lists as confirmed, and once it has found more than
+    /// `limit`. Where only one of several servers answers, an empty walk
+    /// adds nothing and stands, and any other fails.
     pub(crate) async fn fetch_descendants(
         &self,
         txid: Txid,
         outputs: usize,
         limit: usize,
     ) -> Result<Vec<Descendant>, ApiError> {
-        self.race(|adapter| async move { adapter.descendants(txid, outputs, limit).await })
-            .await
+        let listing: Vec<String> = self
+            .endpoints
+            .iter()
+            .filter(|endpoint| endpoint.api == EndpointApi::Esplora)
+            .map(|endpoint| endpoint.url.clone())
+            .collect();
+        if listing.is_empty() {
+            return Ok(Vec::new());
+        }
+        let needed = crate::api::http::servers(&listing).min(2);
+        let mut asked = crate::api::http::answers(
+            &listing,
+            OTHERS_WALK_WITHIN,
+            |walks: &[Vec<Descendant>], _| {
+                walks
+                    .iter()
+                    .any(|walk| walks.iter().filter(|other| *other == walk).count() >= needed)
+            },
+            |url| {
+                let client = EsploraClient::new(HttpClient::shared(), Arc::new(vec![url]));
+                async move { listed_descendants(&client, txid, outputs, limit).await }
+            },
+        )
+        .await;
+        if asked.given.len() >= needed {
+            return Ok(agreed_descendants(txid, &asked.given, needed));
+        }
+        match asked.given.pop() {
+            Some(walk) if walk.is_empty() => Ok(walk),
+            Some(_) => Err(asked.failed.pop().unwrap_or_else(|| {
+                ApiError::Transport("Only one server answered what spends the transaction".into())
+            })),
+            None => Err(asked.failure()),
+        }
     }
 
     /// Submit a signed transaction to every endpoint and answer with the
@@ -691,58 +748,27 @@ impl Adapter {
         }
     }
 
-    /// [`UtxoClient::fetch_descendants`] from this endpoint alone, breadth
-    /// first. Each transaction's spenders are one per output, so a list of
-    /// another length is refused rather than read as unspent. Every found
-    /// transaction's spenders are listed, so each one's `spends` holds all
-    /// of the walk it spends.
-    async fn descendants(
-        &self,
-        txid: Txid,
-        outputs: usize,
-        limit: usize,
-    ) -> Result<Vec<Descendant>, ApiError> {
-        let Adapter::Esplora(client) = self else {
-            return Err(ApiError::invalid(
-                "This indexer does not list the transactions spending an output",
-            ));
+    /// [`UtxoClient::fetch_listing`] from this endpoint alone. Esplora's
+    /// status answers an unknown transaction as an unconfirmed one, so its
+    /// bytes are asked for first there; UniSat's and BCH REST's answers for
+    /// an unknown one read as failures.
+    async fn listing(&self, txid: Txid) -> Result<Option<bool>, ApiError> {
+        let hash = txid.to_string();
+        let status = match self {
+            Adapter::Blockbook(c) => {
+                return Ok(c.find_transaction(&hash).await?.map(|s| s.confirmed));
+            }
+            Adapter::Esplora(c) => match c.fetch_raw_transaction(txid).await {
+                Ok(_) => c.fetch_tx_status(&hash).await,
+                Err(error) => Err(error),
+            },
+            _ => self.fetch_tx_status(&hash).await,
         };
-        let mut found: Vec<Descendant> = Vec::new();
-        let mut at: std::collections::BTreeMap<Txid, usize> = std::collections::BTreeMap::new();
-        let mut queue = std::collections::VecDeque::from([(txid, outputs)]);
-        while let Some((parent, outputs)) = queue.pop_front() {
-            let spenders = client.fetch_spenders(parent).await?;
-            if spenders.len() != outputs {
-                return Err(ApiError::decode(
-                    "a list of spenders of another length than the transaction's outputs",
-                ));
-            }
-            for spender in spenders.into_iter().flatten() {
-                if spender == txid {
-                    return Err(ApiError::decode(
-                        "a transaction spending its own descendant",
-                    ));
-                }
-                if let Some(&index) = at.get(&spender) {
-                    found[index].spends.insert(parent);
-                    continue;
-                }
-                let tx = client.fetch_fee(spender).await?;
-                at.insert(spender, found.len());
-                found.push(Descendant {
-                    txid: spender,
-                    fee: tx.fee,
-                    weight: tx.weight,
-                    spends: std::collections::BTreeSet::from([parent]),
-                    confirmed: tx.status.confirmed,
-                });
-                if tx.status.confirmed || found.len() > limit {
-                    return Ok(found);
-                }
-                queue.push_back((spender, tx.vout.len()));
-            }
+        match status {
+            Ok(status) => Ok(Some(status.confirmed)),
+            Err(ApiError::Status { status: 404, .. }) => Ok(None),
+            Err(error) => Err(error),
         }
-        Ok(found)
     }
 
     /// `balance` less what the listed outputs of `address` carrying a
@@ -891,6 +917,116 @@ impl Adapter {
         }
         Ok(outputs)
     }
+}
+
+/// How long the other servers have to list what spends a transaction once
+/// one has: a walk is two requests for each it finds.
+const OTHERS_WALK_WITHIN: std::time::Duration =
+    std::time::Duration::from_secs(if cfg!(test) { 1 } else { 10 });
+
+/// [`UtxoClient::fetch_descendants`] from one server alone, breadth first.
+/// Each transaction's spenders are one per output, so a list of another
+/// length is refused rather than read as unspent. Every found transaction's
+/// spenders are listed, so each one's `spends` holds all of the walk it
+/// spends.
+async fn listed_descendants(
+    client: &EsploraClient,
+    txid: Txid,
+    outputs: usize,
+    limit: usize,
+) -> Result<Vec<Descendant>, ApiError> {
+    let mut found: Vec<Descendant> = Vec::new();
+    let mut at: std::collections::BTreeMap<Txid, usize> = std::collections::BTreeMap::new();
+    let mut queue = std::collections::VecDeque::from([(txid, outputs)]);
+    while let Some((parent, outputs)) = queue.pop_front() {
+        let spenders = match client.fetch_spenders(parent).await {
+            Err(ApiError::Status { status: 404, .. })
+                if parent == txid
+                    && matches!(
+                        client.fetch_raw_transaction(txid).await,
+                        Err(ApiError::Status { status: 404, .. })
+                    ) =>
+            {
+                return Ok(Vec::new());
+            }
+            spenders => spenders?,
+        };
+        if spenders.len() != outputs {
+            return Err(ApiError::decode(
+                "a list of spenders of another length than the transaction's outputs",
+            ));
+        }
+        for spender in spenders.into_iter().flatten() {
+            if spender == txid {
+                return Err(ApiError::decode(
+                    "a transaction spending its own descendant",
+                ));
+            }
+            if let Some(&index) = at.get(&spender) {
+                found[index].spends.insert(parent);
+                continue;
+            }
+            let tx = client.fetch_summary(spender).await?;
+            at.insert(spender, found.len());
+            found.push(Descendant {
+                txid: spender,
+                spends: std::collections::BTreeSet::from([parent]),
+                confirmed: tx.status.confirmed,
+            });
+            if tx.status.confirmed || found.len() > limit {
+                return Ok(found);
+            }
+            queue.push_back((spender, tx.vout.len()));
+        }
+    }
+    Ok(found)
+}
+
+/// What at least `needed` of `walks`, each one server's, list alike of the
+/// transactions spending `txid`: that one spends another, each reached from
+/// `txid` through others so listed, and that one is confirmed. Nearest
+/// `txid` first.
+fn agreed_descendants(txid: Txid, walks: &[Vec<Descendant>], needed: usize) -> Vec<Descendant> {
+    use std::collections::{BTreeMap, BTreeSet};
+    let mut spends = BTreeMap::<(Txid, Txid), usize>::new();
+    let mut confirmed = BTreeMap::<Txid, usize>::new();
+    for descendant in walks.iter().flatten() {
+        for parent in &descendant.spends {
+            *spends.entry((descendant.txid, *parent)).or_default() += 1;
+        }
+        if descendant.confirmed {
+            *confirmed.entry(descendant.txid).or_default() += 1;
+        }
+    }
+    spends.retain(|_, servers| *servers >= needed);
+    let mut reached = BTreeSet::from([txid]);
+    let mut order: Vec<Txid> = Vec::new();
+    loop {
+        let next: BTreeSet<Txid> = spends
+            .keys()
+            .filter(|(child, parent)| reached.contains(parent) && !reached.contains(child))
+            .map(|(child, _)| *child)
+            .collect();
+        if next.is_empty() {
+            break;
+        }
+        order.extend(&next);
+        reached.extend(next);
+    }
+    order
+        .into_iter()
+        .map(|child| Descendant {
+            txid: child,
+            spends: spends
+                .keys()
+                .filter(|(spender, parent)| *spender == child && reached.contains(parent))
+                .map(|(_, parent)| *parent)
+                .collect(),
+            confirmed: confirmed
+                .get(&child)
+                .is_some_and(|servers| *servers >= needed),
+        })
+        .collect()
 }
 
 /// The first byte of the script field of a Bitcoin Cash output carrying a

@@ -313,7 +313,11 @@ impl Wallets {
     }
 
     async fn broadcast(&self, signed: &SendArtifact) -> Result<SendArtifact, String> {
-        let endpoints = self.service.send_endpoints(signed.chain_id).await.unwrap();
+        let endpoints = self
+            .service
+            .send_endpoints(signed.id.clone())
+            .await
+            .unwrap();
         self.service
             .broadcast_send(signed.id.clone(), endpoints)
             .await
@@ -488,6 +492,33 @@ async fn a_session_is_refused_once_the_safes_owners_or_threshold_change() {
         "The Safe's owners changed since this session was built; build it again."
     );
     assert!(node.lock().unwrap().sent.is_empty());
+}
+
+/// Two nodes must describe the Safe alike before an owner signs for it: not
+/// while one of them is a transaction behind. (The first to answer decided.)
+#[tokio::test]
+async fn a_safe_two_nodes_describe_differently_is_not_signed_for() {
+    let (server, _state) = node(safe()).await;
+    let (other, behind) = node(Safe { nonce: 6, ..safe() }).await;
+    let wallets = wallets(&server).await;
+    let session = wallets.create().await;
+    wallets
+        .service
+        .serve(vec![ChainEndpoints {
+            capabilities: EndpointCapability::ALL.to_vec(),
+            chain_id: CHAIN,
+            endpoints: vec![server.uri(), other.uri()],
+        }])
+        .await
+        .unwrap();
+    let refused = wallets
+        .sign(&session, &wallets.owners[0])
+        .await
+        .unwrap_err();
+    assert!(refused.contains("servers disagree"), "{refused}");
+    assert_eq!(wallets.signed_by(&session).await, 0);
+    behind.lock().unwrap().nonce = 7;
+    wallets.sign(&session, &wallets.owners[0]).await.unwrap();
 }
 
 /// An execution is its owner's own send: its review states the most its gas
@@ -1005,6 +1036,44 @@ async fn a_used_nonce_is_refused_and_a_new_session_takes_the_next_free_one() {
     assert_eq!(wallets.create().await.sequence.as_deref(), Some("9"));
 }
 
+/// An open session says that the Safe used its nonce, and takes no signature
+/// then, or that earlier transactions wait before it. A Safe that cannot be
+/// read leaves the page as it was.
+#[tokio::test]
+async fn an_open_session_says_where_its_nonce_stands() {
+    let (server, node) = node(safe()).await;
+    let wallets = wallets(&server).await;
+    let first = wallets.create().await;
+    let second = wallets.create().await;
+    let used = "The Safe already ran a transaction at this session's nonce, this one or another in its place, so it can no longer run. Check what the Safe paid before paying again.";
+    let waits = "The Safe runs nonce 7 next: its earlier transactions run before this one can.";
+    for (nonce, threshold, stands) in [
+        (7, 2, [(None, true), (Some(waits), true)]),
+        (8, 2, [(Some(used), false), (None, true)]),
+        (8, 0, [(None, true), (None, true)]),
+    ] {
+        {
+            let mut safe = node.lock().unwrap();
+            (safe.nonce, safe.threshold) = (nonce, threshold);
+        }
+        let listed = wallets
+            .service
+            .multisig_sessions(wallets.safe.clone())
+            .await
+            .unwrap();
+        for (session, (notice, takes_signatures)) in [&first, &second].into_iter().zip(stands) {
+            let listed = listed.iter().find(|one| one.id == session.id).unwrap();
+            for shown in [listed, &wallets.session(session).await] {
+                assert_eq!(
+                    shown.notice.as_ref().map(ToString::to_string).as_deref(),
+                    notice
+                );
+                assert_eq!(shown.takes_signatures, takes_signatures);
+            }
+        }
+    }
+}
+
 /// Sepolia's USDC, which the fixture's token transfer calls.
 const TOKEN: &str = "0x1c7d4b196cb0c7b01d743fbc6116a902379c7238";
 /// A contract no token list names.
@@ -1027,6 +1096,7 @@ fn told(output: &MultisigOutput) -> Vec<String> {
 fn shown(value: u128, data: Vec<u8>) -> Vec<MultisigOutput> {
     let address = |text: &str| safe::parse_address(text).unwrap();
     outputs(
+        CHAIN,
         &address(fixture()["safe"].as_str().unwrap()),
         &SafeTx::call(address(TOKEN), value, data, 7),
     )
@@ -1285,6 +1355,140 @@ fn a_call_that_is_not_decoded_is_warned_of() {
         assert_eq!(told(output), [warning]);
     }
     assert!(told(&shown(9, Vec::new())[0]).is_empty());
+}
+
+/// Protocol-kit's batch, its Permit2 calls viem's, shows each call as a
+/// single one is shown, the part that is not decoded as its data with a
+/// warning; and it is signed and executed as protocol-kit encodes it.
+#[tokio::test]
+async fn a_batch_shows_each_of_its_calls_and_executes_whole() {
+    let (server, node) = node(safe()).await;
+    let wallets = wallets(&server).await;
+    let vector = &fixture()["transactions"][3];
+    let mut data = wallets.proposed(TOKEN, 0, Vec::new()).await;
+    data.transaction = serde_json::from_value(json!({
+        "to": vector["to"], "value": vector["value"], "data": vector["data"],
+        "operation": vector["operation"], "safeTxGas": "0", "baseGas": "0", "gasPrice": "0",
+        "gasToken": vector["gas_token"], "refundReceiver": vector["refund_receiver"],
+        "nonce": vector["nonce"],
+    }))
+    .unwrap();
+    let session = wallets.import(&data).await.unwrap();
+    let chain = &vector["chains"][0];
+    assert_eq!(session.transaction_id, chain["safe_tx_hash"]);
+
+    let permit2 = CHAIN.permit2_contract();
+    let all = |spender: &str| {
+        format!(
+            "{spender} could take all this Safe holds of the token, now and later, without its owners signing again."
+        )
+    };
+    let largest = |bits: u32| ((num_bigint::BigUint::from(1u8) << bits) - 1u8).to_string();
+    let allowance = |spender: &str, token: &str, value: String, unlimited, expires_at| {
+        (
+            spender.to_string(),
+            Some(token.to_string()),
+            value,
+            true,
+            unlimited,
+            expires_at,
+        )
+    };
+    let coin =
+        |to: &str, value: &str| (to.to_string(), None, value.to_string(), false, false, None);
+    let expected = [
+        (
+            coin(
+                "0x000000000000000000000000000000000000dead",
+                "10000000000000000",
+            ),
+            vec![],
+        ),
+        (
+            allowance(permit2, TOKEN, largest(256), true, None),
+            vec![all(permit2)],
+        ),
+        (
+            allowance(SPENDER, TOKEN, "1234567".into(), false, Some(1_900_000_000)),
+            vec![],
+        ),
+        // Its expiration, the largest, is never.
+        (
+            allowance(SPENDER, TOKEN, largest(160), true, None),
+            vec![all(SPENDER)],
+        ),
+        (
+            allowance(SPENDER, TOKEN, "5".into(), false, None),
+            vec!["This allowance ends with the block that gives it.".into()],
+        ),
+        (
+            allowance(SPENDER, UNLISTED, "6".into(), false, Some(1_900_000_001)),
+            vec![format!(
+                "{UNLISTED} is not a token this wallet tracks: its amount is in its smallest unit, and what it is or does is not known here."
+            )],
+        ),
+        (
+            coin(UNLISTED, "7"),
+            vec![format!(
+                "Spectra does not decode this call to {UNLISTED}, which can move or give away what the Safe holds: sign only if you know what it does."
+            )],
+        ),
+    ];
+    let shown: Vec<_> = session
+        .outputs
+        .iter()
+        .map(|output| {
+            let row = (
+                output.address.clone(),
+                output.asset.clone(),
+                output.value.clone(),
+                output.is_allowance,
+                output.unlimited,
+                output.expires_at,
+            );
+            (row, told(output))
+        })
+        .collect();
+    assert_eq!(shown, expected);
+    assert_eq!(session.outputs[6].data.as_deref(), Some("0x010203"));
+
+    wallets.sign(&session, &wallets.owners[0]).await.unwrap();
+    let signed = wallets.sign(&session, &wallets.owners[1]).await.unwrap();
+    wallets.execute(&signed, &wallets.owners[0]).await;
+    let sent = node.lock().unwrap().sent.clone();
+    let execution = &chain["exec_transaction_p0_p1"].as_str().unwrap()[2..];
+    assert!(sent[0].contains(execution), "{sent:?}");
+}
+
+/// A Permit2 call is read only as the allowance the contract makes of it: a
+/// permit another account signed gives nothing of the Safe's, and a number
+/// wider than its type reverts.
+#[test]
+fn a_permit2_call_that_gives_no_allowance_of_the_safes_is_not_decoded() {
+    let fixture = fixture();
+    let calls = &fixture["transactions"][3]["calls"];
+    let data = |index: usize| hex::decode(&calls[index]["data"].as_str().unwrap()[2..]).unwrap();
+    let address = |text: &str| safe::parse_address(text).unwrap();
+    let rows = |data: Vec<u8>| {
+        outputs(
+            CHAIN,
+            &address(fixture["safe"].as_str().unwrap()),
+            &SafeTx::call(address(CHAIN.permit2_contract()), 0, data, 7),
+        )
+    };
+    // `permit`'s owner, and the top byte of `approve`'s amount and of its
+    // expiration.
+    for (index, byte) in [(3, 4 + 31), (4, 4 + 31), (2, 4 + 2 * 32), (2, 4 + 3 * 32)] {
+        assert!(rows(data(index)).iter().all(|row| row.is_allowance));
+        let mut altered = data(index);
+        altered[byte] ^= 1;
+        let altered = rows(altered);
+        let [row] = altered.as_slice() else {
+            panic!("{altered:?}");
+        };
+        assert!(!row.is_allowance && row.asset.is_none());
+        assert!(told(row)[0].starts_with("Spectra does not decode this call"));
+    }
 }
 
 /// A stored session is listed and discarded by its row's id, whatever its

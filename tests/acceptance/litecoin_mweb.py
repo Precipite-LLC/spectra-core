@@ -105,7 +105,8 @@ class Mweb:
         built = data.run('wallet', 'send-mweb', 'MWEB', '--to', outsider['mweb'], '--amount', '0.4')['artifact']
         assert (built['recipient'], built['amount'], built['operation']) == \
             (outsider['mweb'], '0.4', {'kind': 'shielded_payment', 'memo': None}), built
-        assert built['review']['network_fee'] == {'amount': '0.000039', 'bound': 'exact', 'value': None}, built['review']
+        assert built['review']['network_fee'] == {'amount': '0.000039', 'bound': 'exact', 'value': None,
+                                                  'ceiling': None}, built['review']
         assert [w['warning']['code'] for w in built['review']['warnings']] == ['new_address'], built['review']
         fields = prepared(built)
         inputs = [value for name, value in fields.items() if name.startswith('inputs.') and name.endswith('.value')]

@@ -718,7 +718,6 @@ of an earlier source or an on-chain read.
 | tUSDC | Linea Sepolia | `0xfece4462…0e16d9b7` | [developers.circle.com](https://developers.circle.com/stablecoins/usdc-contract-addresses.md) | 2026-11-30 |
 | tUSDC | Celo Sepolia | `0x01c5c012…739bc44e` | [developers.circle.com](https://developers.circle.com/stablecoins/usdc-contract-addresses.md) | 2026-11-30 |
 | tUSDC | Cronos EVM Testnet | `0xeb33dc5f…6ab59794` | [developers.circle.com](https://developers.circle.com/stablecoins/usdc-contract-addresses.md) | 2026-11-30 |
-| tUSDC | ZKsync Era Sepolia | `0xae045de5…f5a7f853` | [developers.circle.com](https://developers.circle.com/stablecoins/usdc-contract-addresses.md) | 2026-11-30 |
 | tUSDC | Sonic Testnet | `0x0ba30458…fd30bc51` | [developers.circle.com](https://developers.circle.com/stablecoins/usdc-contract-addresses.md) | 2026-11-30 |
 | tUSDC | Ink Sepolia | `0xfabab97d…326300ac` | [developers.circle.com](https://developers.circle.com/stablecoins/usdc-contract-addresses.md) | 2026-11-30 |
 | tUSDC | X Layer Testnet | `0xdec90b78…a2d4b9b3` | [developers.circle.com](https://developers.circle.com/stablecoins/usdc-contract-addresses.md) | 2026-11-30 |
@@ -740,3 +739,4 @@ of an earlier source or an on-chain read.
 | usdt0 (native face) | Stable | `0x779ded0c…be713736` | Not a catalog token: the network coin's ERC-20 face, checked against its issuer's page. | 2026-11-24 |
 | usd-coin (native face) | Arc | `0x36000000…00000000` | Not a catalog token: the network coin's ERC-20 face, checked against its issuer's page. | 2026-11-24 |
 | curve-dao-token | Ink | `0xac73671a…d1c2ccb3` | Removed from core/data/tokens.toml on 2026-11-30: no issuer or bridge list names it, and 1 CRV is in circulation. | 2026-11-30 |
+| usd-coin-testnet | ZKsync Era Sepolia | `0xae045de5…f5a7f853` | Removed with the network, chain 300, which is shut down; its replacement, chain 312, has no code at this address (../endpoints/notes.md). | 2026-12-25 |

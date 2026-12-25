@@ -454,7 +454,7 @@ fn an_output_spent_in_the_pool_leaves_the_balance() {
             .unwrap()
             .commitment()
             .amount;
-    wallet.pool_spent = vec![spent.key_image.clone().unwrap()];
+    wallet.in_use = vec![spent.key_image.clone().unwrap()];
     assert_eq!(wallet.balance().unwrap(), before - amount);
 }
 
@@ -494,16 +494,9 @@ async fn quoting_daemon() -> MockServer {
     daemon
 }
 
-/// A send at another priority, or with further recipients, is reviewed at
-/// the most the transaction they make can pay, which the build is held to
-/// and the warning goes by; the most it sends leaves out what they are paid.
-#[tokio::test]
-async fn a_monero_send_with_options_is_reviewed_at_the_fee_they_cost() {
-    use crate::send::monero_local::{accounts, fee_bound};
-    use crate::send::{FeePriority, SendOptions, SendPayment};
-    use ::monero_wallet::{address::SubaddressIndex, interface::prelude::FeeRate, send::Change};
-    let daemon = quoting_daemon().await;
-    let (service, _database) = service(&daemon).await;
+/// [`fixture_wallet`]'s phrase imported, with that wallet as its scan
+/// cache.
+async fn synced(service: &Arc<WalletService>) -> LocalWallet {
     let mut import = commit(Chain::Monero, WalletImportKind::Phrase, "Phrase");
     import.seed_phrase = Some(crate::derivation::phrase::test_phrase(Chain::Monero).to_string());
     import.password = Some(PASSWORD.into());
@@ -518,6 +511,132 @@ async fn a_monero_send_with_options_is_reviewed_at_the_fee_they_cost() {
         .unwrap();
     let key = cache_key(&id, &hex::decode(view.as_str()).unwrap());
     service.save_monero(None, &wallet, &key).await.unwrap();
+    wallet
+}
+
+/// What a signed send spends is no longer in the balance, though no pool
+/// was seen to hold it, and is again once the send is discarded.
+#[tokio::test]
+async fn a_signed_send_s_outputs_leave_the_balance_until_it_is_discarded() {
+    use crate::send::stages::*;
+    let daemon = quoting_daemon().await;
+    let (service, _database) = service(&daemon).await;
+    let wallet = synced(&service).await;
+    let id = wallet.wallet_id.clone();
+    let fixture: serde_json::Value =
+        serde_json::from_str(include_str!("../../../tests/fixtures/monero-local.json")).unwrap();
+    let prepared: PreparedMoneroTransaction =
+        serde_json::from_value(fixture["prepared"].clone()).unwrap();
+    let spent: u64 = wallet
+        .outputs
+        .iter()
+        .filter(|output| {
+            let image = output.key_image.as_ref();
+            image.is_some_and(|image| prepared.input_key_images.contains(image))
+        })
+        .map(|output| {
+            let encoded = hex::decode(&output.encoded).unwrap();
+            ::monero_wallet::WalletOutput::read(&mut encoded.as_slice())
+                .unwrap()
+                .commitment()
+                .amount
+        })
+        .sum();
+    assert!(spent > 0);
+
+    let (recipient, amount) = (prepared.payments[0].address.clone(), "0.001".to_string());
+    let network_fee = NetworkFee::of_units(Chain::Monero, prepared.fee.into(), FeeBound::Exact);
+    let payload = crate::send::payload::SignedPayload::Hex(
+        fixture["accepted_raw"].as_str().unwrap().to_string(),
+    );
+    let hash = fixture["txid"].as_str().map(str::to_string);
+    let prepared = PreparedPayload::Monero(prepared);
+    let mut stored = StoredSend {
+        view: SendArtifact {
+            id: crate::store::new_id(),
+            revision: 0,
+            stage: SendStage::Signed,
+            wallet_id: id.clone(),
+            chain_id: Chain::Monero,
+            sender: wallet.sender.clone(),
+            recipient: recipient.clone(),
+            amount: amount.clone(),
+            asset: "XMR".into(),
+            symbol: "XMR".into(),
+            staking: None,
+            operation: None,
+            created_at: 1.0,
+            review_digest: String::new(),
+            review: SendArtifactReview {
+                network_fee: Some(network_fee),
+                ..SendArtifactReview::default()
+            },
+            prepared_fields: crate::send::prepared_fields::prepared_fields(&prepared).unwrap(),
+            signing_payload_hex: String::new(),
+            signed_payload: Some(payload.to_string()),
+            transaction_hash: hash.clone(),
+            attempts: vec![],
+            selected_endpoints: vec![],
+            memo: None,
+            additional_payments: Vec::new(),
+        },
+        request: crate::send::SendExecutionRequest {
+            chain_id: Chain::Monero,
+            wallet_id: id.clone(),
+            to_address: recipient,
+            amount_str: amount,
+            contract_address: None,
+            token_standard: None,
+            token_decimals: None,
+            fee_rate_svb: None,
+            fee_sat: None,
+            gas_budget: None,
+            fee_amount: None,
+            evm_overrides: None,
+            memo: None,
+            coins: Vec::new(),
+            additional_payments: Vec::new(),
+            fee_priority: None,
+            expires_at: None,
+        },
+        prepared,
+        submission: Some(crate::send::payload::PreparedSubmission {
+            payload,
+            transaction_hash: hash,
+            nonce: None,
+        }),
+        substrate_verified_through: None,
+        icp_staking_receipts: vec![],
+    };
+    stored.view.review_digest = stored.digest().unwrap();
+    let balance = async || {
+        service
+            .monero_sync_status(id.clone())
+            .await
+            .unwrap()
+            .unwrap()
+            .unlocked_piconeros
+    };
+    let before = balance().await;
+    assert_eq!(before, wallet.balance().unwrap());
+    service.save_send_artifact(&stored, &[]).await.unwrap();
+    assert_eq!(balance().await, before - spent);
+    service.discard_send(stored.view.id.clone()).await.unwrap();
+    assert_eq!(balance().await, before);
+}
+
+/// A send at another priority, or with further recipients, is reviewed at
+/// the most the transaction they make can pay, which the build is held to
+/// and the warning goes by; the most it sends leaves out what they are paid.
+#[tokio::test]
+async fn a_monero_send_with_options_is_reviewed_at_the_fee_they_cost() {
+    use crate::send::monero_local::{accounts, fee_bound};
+    use crate::send::{FeePriority, SendOptions, SendPayment};
+    use ::monero_wallet::{address::SubaddressIndex, interface::prelude::FeeRate, send::Change};
+    let daemon = quoting_daemon().await;
+    let (service, _database) = service(&daemon).await;
+    let wallet = synced(&service).await;
+    let id = wallet.wallet_id.clone();
     let xmr = |units: u64| crate::amount::decimal::from_units(units.into(), 12);
     let holding = service
         .hold_coin(&id, &xmr(wallet.balance().unwrap()))
@@ -533,6 +652,7 @@ async fn a_monero_send_with_options_is_reviewed_at_the_fee_they_cost() {
             destination: other.into(),
             overrides: None,
             memo: None,
+            expires_at: None,
             options,
         })
     };

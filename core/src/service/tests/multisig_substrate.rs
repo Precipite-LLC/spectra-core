@@ -11,6 +11,9 @@ use super::*;
 use crate::derivation::substrate_multisig::SubstrateMultisig;
 use crate::secrets::backends::InMemorySecretStore;
 use crate::secrets::wallet::store_seed_phrase;
+use crate::service::multisig::record_tests::{poll, record, refused_discard};
+use crate::store::persistence_models::TransactionFailure;
+use crate::store::wallet_domain::TransactionStatus;
 use parity_scale_codec::{Compact, Decode, Encode};
 use serde_json::Value;
 use std::sync::Mutex;
@@ -618,6 +621,23 @@ async fn a_transfer_is_sent_once_its_block_shows_it_succeeded() {
     let executing = account.executing().await;
     assert!(executing.complete && executing.submitted_txid.is_none());
     assert_eq!(account.submitted().len(), 2);
+    // The approval that executes it is in the history, the first is not.
+    let history = account.service.fetch_all_history_records().await.unwrap();
+    let [sent] = history.as_slice() else {
+        panic!("{history:?}");
+    };
+    let raw = account.live.lock().unwrap().raw[1].clone();
+    let hash = blake2b_simd::Params::new()
+        .hash_length(32)
+        .hash(&hex::decode(raw.trim_start_matches("0x")).unwrap());
+    let hash = format!("0x{}", hex::encode(hash.as_bytes()));
+    assert_eq!(
+        (&sent.id, &sent.amount),
+        (&executing.id, &VECTOR_AMOUNT.to_string())
+    );
+    assert_eq!(sent.transaction_hash.as_ref(), Some(&hash));
+    assert!(poll(&account.service, CHAIN).await.is_empty());
+    refused_discard(&account.service, &executing).await;
 
     let refusal = account.sign(&executing, "s2").await.unwrap_err();
     assert!(
@@ -637,15 +657,12 @@ async fn a_transfer_is_sent_once_its_block_shows_it_succeeded() {
     account.finalize("executed");
     account.live.lock().unwrap().pending = None;
     let [sent] = <[_; 1]>::try_from(account.list().await).unwrap();
-    let raw = account.live.lock().unwrap().raw[1].clone();
-    let hash = blake2b_simd::Params::new()
-        .hash_length(32)
-        .hash(&hex::decode(raw.trim_start_matches("0x")).unwrap());
-    assert_eq!(
-        sent.submitted_txid,
-        Some(format!("0x{}", hex::encode(hash.as_bytes())))
-    );
+    assert_eq!(sent.submitted_txid, Some(hash));
     assert!(sent.complete);
+    assert_eq!(
+        poll(&account.service, CHAIN).await,
+        [TransactionStatus::Confirmed]
+    );
     let refusal = account.sign(&still, "s2").await.unwrap_err();
     assert!(refusal.contains("already submitted"), "{refusal}");
     assert_eq!(account.submitted().len(), 2);
@@ -667,6 +684,10 @@ async fn a_transfer_that_failed_on_execution_is_not_sent() {
     assert_eq!(reset.signed_weight, 0);
     assert_eq!(reset.deposit, Some(deposit().to_string()));
     assert!(noticed(&reset).contains("refused the transfer"));
+    assert_eq!(
+        poll(&account.service, CHAIN).await,
+        [TransactionStatus::Failed]
+    );
     // It can be approved again, from the start.
     let again = account.sign(&reset, "s0").await.unwrap();
     assert_eq!(again.notice, None);
@@ -707,8 +728,17 @@ async fn an_executing_approval_that_expired_sends_nothing() {
     assert!(current.submitted_txid.is_none() && !current.complete);
     assert_eq!(current.signed_weight, 1);
     assert_eq!(account.submitted().len(), 2);
+    assert_eq!(
+        poll(&account.service, CHAIN).await,
+        [TransactionStatus::Failed]
+    );
+    let closed = record(&account.service, &executing).await;
+    assert_eq!(closed.failure_reason, Some(TransactionFailure::Expired));
+    // The approval given again is followed under the same record.
     account.sign(&current, "s1").await.unwrap();
     assert_eq!(account.submitted().len(), 3);
+    let again = record(&account.service, &executing).await;
+    assert_eq!(again.status, TransactionStatus::Pending);
 }
 
 /// When the executing approval itself failed, the operation stands as the
@@ -729,9 +759,9 @@ async fn an_executing_approval_that_failed_sends_nothing() {
     );
 }
 
-/// Listing the sessions finds what came of the executing approval, and the
-/// session says so then and on every later read, until the next approval
-/// goes out; while the approval is out, it takes no other.
+/// Polling its record finds what came of the executing approval, as listing
+/// the sessions does, and the session says so on every later read, until the
+/// next approval goes out; while the approval is out, it takes no other.
 #[tokio::test]
 async fn why_an_approval_sent_nothing_outlives_the_read_that_found_it() {
     let account = account().await;
@@ -739,6 +769,10 @@ async fn why_an_approval_sent_nothing_outlives_the_read_that_found_it() {
     assert!(!executing.takes_signatures);
     assert!(noticed(&executing).contains("not in a finalized block yet"));
     account.finalize("failed");
+    assert_eq!(
+        poll(&account.service, CHAIN).await,
+        [TransactionStatus::Failed]
+    );
     for _ in 0..2 {
         let [current] = <[_; 1]>::try_from(account.list().await).unwrap();
         assert!(noticed(&current).contains("did not execute it"));
@@ -931,6 +965,7 @@ async fn a_session_that_cannot_be_reviewed_is_listed_and_only_discarded() {
             cost: ApprovalCost::default(),
             sent: Vec::new(),
             execution: None,
+            settled: None,
             ended: false,
             notice: None,
         }),

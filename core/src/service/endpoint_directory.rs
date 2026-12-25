@@ -112,9 +112,8 @@ impl CustomEndpoint {
     }
 }
 
-/// Refuse plain HTTP to a remote host in an endpoint a user names. The
-/// catalog's own rows are not asked: a plain-HTTP one is there because its
-/// network has no other (Monero Stagenet's daemons).
+/// Refuse plain HTTP to a remote host in an endpoint a user names. No row of
+/// the catalog is plain HTTP.
 fn require_private_transport(endpoint: &str) -> Result<(), SpectraBridgeError> {
     let in_the_clear = reqwest::Url::parse(endpoint).is_ok_and(|url| {
         url.scheme() == "http"
@@ -219,8 +218,7 @@ impl WalletService {
     }
 
     /// Read and send on `chain` through `urls`, for this service's life. A
-    /// URL configured for one of the network's APIs is used as configured, a
-    /// built-in plain-HTTP one included;
+    /// URL configured for one of the network's APIs is used as configured;
     /// any other speaks the network's first API, declared for everything
     /// Spectra's adapter for it does there. Those of the network's own APIs
     /// replace every configured one of them.
@@ -864,6 +862,17 @@ mod tests {
             .events,
             vec![StateEvent::AppSettingChanged]
         );
+        // The catalog's own would be asked their networks.
+        for chain_id in [Chain::Ethereum, Chain::Tron] {
+            let only = AppSettingUpdate::CustomEndpointsOnly {
+                chain_id,
+                value: true,
+            };
+            service
+                .apply_state_command(StateCommand::SetAppSetting { update: only })
+                .await
+                .unwrap();
+        }
         service
             .fetch_evm_history_page(
                 crate::registry::Chain::Ethereum,
@@ -996,7 +1005,7 @@ mod tests {
 
     /// Plain HTTP is taken for this device, a private network's address and
     /// an onion host, and refused for any other host wherever a user names
-    /// an endpoint; the catalog's own plain-HTTP rows still serve.
+    /// an endpoint; no row of the catalog is plain HTTP.
     #[tokio::test]
     async fn plain_http_to_a_remote_host_is_refused() {
         let chain = crate::registry::Chain::MoneroStagenet;
@@ -1031,20 +1040,9 @@ mod tests {
                 "{url}"
             );
         }
-        let built_in: Vec<String> = crate::catalog::endpoints::catalog()
-            .records
-            .iter()
-            .filter(|record| record.chain_id == chain && record.endpoint.starts_with("http://"))
-            .map(|record| record.endpoint.clone())
-            .collect();
-        assert!(!built_in.is_empty());
-        let configured = service.configured_urls(chain).await;
-        assert!(built_in.iter().all(|url| configured.contains(url)));
-        service
-            .use_only_endpoints(chain, built_in.clone())
-            .await
-            .unwrap();
-        assert_eq!(service.configured_urls(chain).await, built_in);
+        for record in &crate::catalog::endpoints::catalog().records {
+            require_private_transport(&record.endpoint).unwrap();
+        }
     }
 
     #[tokio::test]
@@ -1131,14 +1129,20 @@ mod tests {
         );
         assert!(
             !reopened
-                .send_endpoints(crate::registry::Chain::Ethereum)
+                .endpoints_for(
+                    crate::registry::Chain::Ethereum,
+                    &[EndpointCapability::Broadcast],
+                )
                 .await
                 .unwrap()
                 .contains(&balance.uri())
         );
         assert!(
             reopened
-                .send_endpoints(crate::registry::Chain::Ethereum)
+                .endpoints_for(
+                    crate::registry::Chain::Ethereum,
+                    &[EndpointCapability::Broadcast],
+                )
                 .await
                 .unwrap()
                 .contains(&broadcast.uri())
@@ -1152,7 +1156,10 @@ mod tests {
             .unwrap();
         assert!(
             reopened
-                .send_endpoints(crate::registry::Chain::Ethereum)
+                .endpoints_for(
+                    crate::registry::Chain::Ethereum,
+                    &[EndpointCapability::Broadcast],
+                )
                 .await
                 .unwrap()
                 .is_empty()
@@ -1370,8 +1377,11 @@ mod tests {
     async fn whatsonchain_broadcast_uses_adapter_base_not_operation_path() {
         let service = WalletService::new_catalog().unwrap();
         assert_eq!(
-            service
-                .send_endpoints(crate::registry::Chain::BitcoinSV)
+            *service
+                .endpoints_for(
+                    crate::registry::Chain::BitcoinSV,
+                    &[EndpointCapability::Broadcast],
+                )
                 .await
                 .unwrap(),
             ["https://api.whatsonchain.com/v1/bsv/main"]
@@ -1413,9 +1423,8 @@ mod a_chain_reads_through_its_own_apis {
         let service = WalletService::new_catalog().unwrap();
         let chain = crate::registry::Chain::Ethereum;
         let indexers = service
-            .api_endpoints(chain, EndpointApi::Blockscout, &[])
-            .await
-            .unwrap();
+            .configured_api_endpoints(chain, EndpointApi::Blockscout, &[])
+            .await;
         assert!(!indexers.is_empty());
         service
             .use_only_endpoints(chain, vec!["http://127.0.0.1:1/rpc".into()])
@@ -1433,9 +1442,8 @@ mod a_chain_reads_through_its_own_apis {
         );
         assert_eq!(
             service
-                .api_endpoints(chain, EndpointApi::Blockscout, &[])
-                .await
-                .unwrap(),
+                .configured_api_endpoints(chain, EndpointApi::Blockscout, &[])
+                .await,
             indexers
         );
         // An indexer named alone is used as configured, and leaves the

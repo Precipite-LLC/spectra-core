@@ -15,7 +15,9 @@ fn fixture() -> serde_json::Value {
 
 /// What the node says of the account, its resources and a token transfer's
 /// call, which accounts it does not hold, the multi-signature fee and
-/// bandwidth price it states, and what was broadcast to it.
+/// bandwidth price it states, when its newest solidified block was made, 40
+/// above the one sessions are built on and as empty as those between, and
+/// what was broadcast to it.
 struct Node {
     account: serde_json::Value,
     resources: serde_json::Value,
@@ -23,6 +25,7 @@ struct Node {
     absent: Vec<String>,
     multi_sign_fee: u64,
     bandwidth_price: u64,
+    solid_ms: u64,
     broadcasts: Vec<serde_json::Value>,
 }
 
@@ -58,6 +61,7 @@ async fn node() -> (MockServer, Shared) {
         absent: Vec::new(),
         multi_sign_fee: MULTI_SIGN_FEE,
         bandwidth_price: BANDWIDTH_PRICE,
+        solid_ms: 0,
         broadcasts: Vec::new(),
     }));
     let server = MockServer::start().await;
@@ -67,7 +71,20 @@ async fn node() -> (MockServer, Shared) {
             let body: serde_json::Value =
                 serde_json::from_slice(&request.body).unwrap_or(json!({}));
             let mut node = answering.lock().unwrap();
+            let solid = |at: u64| {
+                let tip = fixture["block"]["number"].as_u64().unwrap() + 40;
+                json!({"blockID": format!("{at:016x}{}", "aa".repeat(24)), "transactions": [],
+                    "block_header": {"raw_data": {"number": at,
+                        "timestamp": node.solid_ms.saturating_sub((tip - at) * 3_000)}}})
+            };
             let answer = match request.url.path() {
+                "/walletsolidity/getnowblock" => {
+                    solid(fixture["block"]["number"].as_u64().unwrap() + 40)
+                }
+                "/walletsolidity/getblockbynum" => solid(body["num"].as_u64().unwrap()),
+                "/walletsolidity/gettransactioninfobyid" | "/walletsolidity/gettransactionbyid" => {
+                    json!({})
+                }
                 "/wallet/getblockbynum" => {
                     json!({"blockID": Chain::Tron.tron_genesis_block_id().unwrap()})
                 }
@@ -89,6 +106,7 @@ async fn node() -> (MockServer, Shared) {
                 "/wallet/getaccount" => json!({"address": body["address"], "balance": 10_000_000}),
                 "/wallet/getaccountresource" => node.resources.clone(),
                 "/wallet/triggerconstantcontract" => node.call.clone(),
+                "/wallet/getnextmaintenancetime" => json!({"num": u64::MAX}),
                 "/wallet/getassetissuebyid" => json!({"id": body["value"],
                     "name": hex::encode("Token"), "abbr": hex::encode("TKN")}),
                 "/wallet/getchainparameters" => json!({"chainParameter": [
@@ -268,6 +286,7 @@ async fn an_ordinary_send_the_accounts_key_cannot_make_alone_is_refused_when_bui
             coins: Vec::new(),
             additional_payments: Vec::new(),
             fee_priority: None,
+            expires_at: None,
         })
         .await
         .unwrap_err()
@@ -700,14 +719,14 @@ async fn a_token_transfer_read_in_on_free_bandwidth_alone_holds_its_bandwidth() 
     let probe = wallets.import(&raw).await.unwrap();
     let bandwidth = bandwidth(&probe, 2) * BANDWIDTH_PRICE;
     wallets.service.discard_multisig(probe.id).await.unwrap();
-    let held = MULTI_SIGN_FEE + 64_285 * ENERGY_PRICE + bandwidth;
-    set_balance(&node, held - 1);
+    let burn = MULTI_SIGN_FEE + 64_285 * ENERGY_PRICE;
+    set_balance(&node, burn + bandwidth - 1);
     assert_eq!(
         wallets.import(&raw).await.unwrap_err(),
         format!(
-            "Insufficient TRX for the {} network fee ({} TRX).",
-            Chain::Tron.chain_display_name(),
-            trx(held)
+            "Insufficient TRX: this transfer burns {} TRX and must hold {} TRX more, which its bandwidth burns if the network's shared pool of free bandwidth is spent.",
+            trx(burn),
+            trx(bandwidth)
         )
     );
     node.lock().unwrap().resources = json!({"freeNetLimit": 600, "NetLimit": 1_000});
@@ -953,4 +972,49 @@ async fn a_session_past_its_deadline_is_neither_signed_nor_broadcast() {
     assert_eq!(wallets.submit(&session).await.unwrap_err(), passed);
     assert_eq!(wallets.signed_weight(&session).await, 0);
     assert!(node.lock().unwrap().broadcasts.is_empty());
+}
+
+/// A submission is recorded, and closes as expired on a single-key send's
+/// proof: the session's expiration is over by this device's clock and the
+/// newest solidified block, and the node holds the transaction in no block
+/// that could take it.
+#[tokio::test]
+async fn a_submission_closes_as_expired_only_on_its_sessions_proof() {
+    use crate::service::multisig::record_tests::{
+        closes_as_expired, poll, record, refile, refused_discard,
+    };
+    let (server, node) = node().await;
+    let wallets = wallets(&server).await;
+    let service = &wallets.service;
+    let created = wallets.create(None).await.unwrap();
+    wallets.sign(&created, 0).await.unwrap();
+    let session = wallets.sign(&created, 1).await.unwrap();
+    wallets.submit(&session).await.unwrap();
+    let sent = record(service, &session).await;
+    assert_eq!(
+        sent.transaction_hash.as_ref(),
+        Some(&session.transaction_id)
+    );
+    assert_eq!((sent.amount.as_str(), sent.failure_reason), ("1", None));
+    refused_discard(service, &session).await;
+    node.lock().unwrap().solid_ms = u64::MAX;
+    assert!(poll(service, Chain::Tron).await.is_empty());
+
+    // The same transfer, its minute ten minutes over.
+    let mut stored = service.multisig_load(&session.id).await.unwrap();
+    let SessionBody::Tron(held) = &mut stored.body else {
+        panic!("not a Tron session");
+    };
+    let mut decoded = tron::decode(&hex::decode(&held.raw).unwrap()).unwrap();
+    let expiration = (crate::store::now_unix() * 1000.0) as u64 - 600_000;
+    decoded.reference.expiration = expiration;
+    decoded.reference.timestamp = expiration - 60_000;
+    let raw = decoded.prepared().unwrap().0.raw;
+    held.raw = hex::encode(&raw);
+    held.signatures.clear();
+    refile(service, &stored, hex::encode(tron::transaction_id(&raw))).await;
+    node.lock().unwrap().solid_ms = expiration + 59_999;
+    assert!(poll(service, Chain::Tron).await.is_empty());
+    node.lock().unwrap().solid_ms = expiration + 60_000;
+    closes_as_expired(service, &session).await;
 }

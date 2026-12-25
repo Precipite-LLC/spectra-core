@@ -65,10 +65,13 @@ pub(crate) struct LocalWallet {
     /// its outputs where it knows their key images.
     #[serde(default)]
     pub pool: Vec<LocalTransfer>,
-    /// The key images of the wallet's outputs the pool's transactions
-    /// spend, which it spends no more.
+    /// The key images of outputs in use before a block says they are
+    /// spent, which the wallet counts and spends no more: those the pool's
+    /// transactions spend, as the last sync that reached the tip found
+    /// them, and those of the sends this device signed, which the service
+    /// adds when it loads the wallet and after each scan.
     #[serde(default)]
-    pub pool_spent: Vec<String>,
+    pub in_use: Vec<String>,
     /// The key images a view-only wallet imported, by the key of the
     /// output each belongs to: what its scan gives each output it finds,
     /// so it sees them spent.
@@ -93,7 +96,7 @@ impl LocalWallet {
                     && !o
                         .key_image
                         .as_ref()
-                        .is_some_and(|image| self.pool_spent.contains(image))
+                        .is_some_and(|image| self.in_use.contains(image))
             })
             .map(|o| {
                 WalletOutput::read(
@@ -132,7 +135,7 @@ impl LocalWallet {
         self.timestamps.clear();
         self.used_subaddresses.clear();
         self.pool.clear();
-        self.pool_spent.clear();
+        self.in_use.clear();
         self.next_height = self.restore_height;
         self.last_hash = None;
     }
@@ -255,7 +258,7 @@ pub(crate) async fn scan(
         scan_pool(wallet, rpc, keys, handed_out).await?;
     } else {
         wallet.pool.clear();
-        wallet.pool_spent.clear();
+        wallet.in_use.clear();
     }
     Ok(())
 }
@@ -399,7 +402,7 @@ async fn scan_pool(
         spent.extend(images);
     }
     wallet.pool = transfers;
-    wallet.pool_spent = spent;
+    wallet.in_use = spent;
     Ok(())
 }
 
@@ -1142,7 +1145,7 @@ mod window_tests {
             transfers: Vec::new(),
             used_subaddresses: used.iter().copied().collect(),
             pool: Vec::new(),
-            pool_spent: Vec::new(),
+            in_use: Vec::new(),
             imported_key_images: Default::default(),
         }
     }

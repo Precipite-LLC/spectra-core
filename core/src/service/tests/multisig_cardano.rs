@@ -77,8 +77,30 @@ async fn koios_at(address: String) -> (MockServer, Arc<Mutex<Koios>>) {
             live.paths.push(path.clone());
             let body = match path.as_str() {
                 "/genesis" => json!([{"networkmagic": "764824073", "networkid": "Mainnet"}]),
-                "/tip" => json!([{"abs_slot": live.slot}]),
+                "/tip" => json!([{"abs_slot": live.slot, "block_height": live.slot / 20}]),
+                // It takes no transaction and has none but the one that made
+                // the script's output, in block 7.
+                "/submittx" => return ResponseTemplate::new(400),
+                "/tx_info" => json!([]),
+                "/utxo_info" => json!([{"address": address, "tx_hash": "aa".repeat(32),
+                    "tx_index": 0, "value": INPUT.to_string(), "is_spent": !live.unspent,
+                    "asset_list": [], "block_height": 7}]),
+                "/tx_status" => {
+                    let query: Value = serde_json::from_slice(&request.body).unwrap();
+                    let rows: Vec<Value> = query["_tx_hashes"]
+                        .as_array()
+                        .unwrap()
+                        .iter()
+                        .map(|hash| {
+                            let since =
+                                (*hash == json!("aa".repeat(32))).then_some(live.slot / 20 - 7);
+                            json!({"tx_hash": hash, "num_confirmations": since})
+                        })
+                        .collect();
+                    json!(rows)
+                }
                 "/epoch_params" => json!([{"epoch_no": 660, "min_fee_a": 44, "min_fee_b": 155381,
+                    "min_fee_ref_script_cost_per_byte": 15,
                     "coins_per_utxo_size": "4310", "max_tx_size": 16384, "max_val_size": 5000}]),
                 "/address_utxos" => {
                     let query: Value = serde_json::from_slice(&request.body).unwrap();
@@ -388,6 +410,7 @@ async fn a_session_returns_every_native_asset_to_the_script() {
     let params = crate::api::koios::CardanoProtocolParams {
         fee_per_byte: 44,
         fee_fixed: 155_381,
+        fee_per_script_byte: 15,
         coins_per_utxo_byte: 4_310,
         max_tx_size: 16_384,
         max_value_size: 5_000,
@@ -461,6 +484,7 @@ async fn a_transaction_paying_out_or_dropping_a_native_asset_is_refused() {
         tx_index: 0,
         lovelace: INPUT,
         assets: Vec::new(),
+        script_size: 0,
     };
     let token = crate::send::cardano::CardanoAssetAmount {
         asset: format!("{POLICY}.746f6b656e"),
@@ -740,4 +764,34 @@ async fn a_spent_input_or_a_passed_last_slot_stops_a_witness_and_a_submission() 
     assert!(!live.lock().unwrap().paths.iter().any(|p| p == "/submittx"));
     let stored = service.multisig_session(created.id).await.unwrap();
     assert_eq!(stored.submitted_txid, None);
+}
+
+/// A submission is recorded before it is sent, and closes as expired on a
+/// single-key transaction's proof: the tip is the stability window past the
+/// session's last slot, and its input is still unspent.
+#[tokio::test]
+async fn a_submission_nobody_took_closes_as_expired_only_on_its_sessions_proof() {
+    use crate::service::multisig::record_tests::{closes_as_expired, poll, submit_unanswered};
+    let (server, live) = koios().await;
+    let (service, _database) = wallets(server.uri()).await;
+    let created = create(&service).await;
+    sign(&service, &created, "cosigner0").await.unwrap();
+    let session = sign(&service, &created, "cosigner2").await.unwrap();
+    assert!(session.complete);
+    submit_unanswered(&service, &session).await;
+    let stored = service.multisig_load(&session.id).await.unwrap();
+    let SessionBody::Cardano(held) = &stored.body else {
+        panic!("not a Cardano session");
+    };
+    // Three times the security parameter over the active slot coefficient.
+    let settled = held.transaction.ttl + 129_600;
+    for (slot, unspent) in [(settled - 1, true), (settled, false)] {
+        {
+            let mut live = live.lock().unwrap();
+            (live.slot, live.unspent) = (slot, unspent);
+        }
+        assert!(poll(&service, Chain::Cardano).await.is_empty());
+    }
+    live.lock().unwrap().unspent = true;
+    closes_as_expired(&service, &session).await;
 }

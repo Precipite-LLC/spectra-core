@@ -194,6 +194,15 @@ pub(crate) fn peercoin_minimum_fee(chain: Chain, bytes: u64) -> Result<u64, Send
         .ok_or_else(|| SendError::invalid("Peercoin fee exceeds MAX_MONEY"))
 }
 
+/// The fee of a transaction spending `inputs` to one output of `script`.
+pub(crate) fn sole_output_fee(
+    chain: Chain,
+    inputs: &[Input],
+    script: &[u8],
+) -> Result<u64, SendError> {
+    peercoin_minimum_fee(chain, estimate_bytes(inputs, script, None)?)
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) struct PeercoinFeeQuote {
     pub fee: u64,

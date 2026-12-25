@@ -6,15 +6,7 @@
 use super::*;
 use crate::api::substrate_json_rpc::multisig::{ApprovalOutcome, MultisigPallet, PendingMultisig};
 
-impl Metadata {
-    fn balance_type(chain: Chain) -> Result<TypeDefPrimitive, ApiError> {
-        match chain.substrate_balance_bytes() {
-            Some(8) => Ok(TypeDefPrimitive::U64),
-            Some(16) => Ok(TypeDefPrimitive::U128),
-            _ => Err(unsupported()),
-        }
-    }
-
+impl Layout {
     fn sequence_of_accounts(&self, id: u32) -> bool {
         self.peel(id).and_then(|id| self.ty(id)).is_ok_and(
             |t| matches!(&t.type_def, TypeDef::Sequence(s) if self.bytes(s.type_param.id, 32)),
@@ -53,34 +45,14 @@ impl Metadata {
                     .all(|field| self.compact(*field, TypeDefPrimitive::U64))
             })
     }
+}
 
-    fn balance_constant(
-        &self,
-        pallet: &PalletMetadata<PortableForm>,
-        name: &str,
-        balance_type: &TypeDefPrimitive,
-        balance_bytes: usize,
-    ) -> Result<u128, ApiError> {
-        let constant = pallet
-            .constants
-            .iter()
-            .find(|c| c.name == name)
-            .ok_or_else(unsupported)?;
-        if !self.primitive(constant.ty.id, balance_type.clone())
-            || constant.value.len() != balance_bytes
-        {
-            return Err(unsupported());
-        }
-        let mut word = [0u8; 16];
-        word[..balance_bytes].copy_from_slice(&constant.value);
-        Ok(u128::from_le_bytes(word))
-    }
-
+impl Metadata {
     /// The runtime's Multisig pallet: its `as_multi` and `approve_as_multi`
     /// calls laid out as the encoder writes them, reachable from the
     /// runtime's call enum, and its deposit and signatory constants.
     pub(crate) fn multisig_pallet(&self, chain: Chain) -> Result<MultisigPallet, ApiError> {
-        let balance_type = Self::balance_type(chain)?;
+        let balance_type = Layout::balance_type(chain)?;
         let balance_bytes = chain.substrate_balance_bytes().ok_or_else(unsupported)?;
         let pallet = self.pallet("Multisig")?;
         let calls = pallet.calls.as_ref().ok_or_else(unsupported)?.ty.id;
@@ -176,7 +148,9 @@ impl Metadata {
             ),
         })
     }
+}
 
+impl Layout {
     /// `Multisigs`: a double map from the account (`Twox64Concat`) and the
     /// call hash (`Blake2_128Concat`) to `{when, deposit, depositor,
     /// approvals}`.

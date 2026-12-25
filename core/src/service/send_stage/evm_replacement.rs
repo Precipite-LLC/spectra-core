@@ -1,9 +1,13 @@
-//! Settling a wallet's EVM sends that share a nonce. A speed-up or a cancel
-//! is a second transaction at the nonce of the send it replaces, and a
-//! network includes one transaction of an account at each nonce: one of them
-//! can be mined, or a transaction from outside the wallet, and never two.
+//! Settling a wallet's sends that share a nonce, on the EVM networks,
+//! Filecoin and Starknet. A speed-up or a cancel is a second transaction at
+//! the nonce of the send it replaces, and a network includes one transaction
+//! of an account at each nonce: one of them can be mined, or a transaction
+//! from outside the wallet, and never two.
 
 use super::*;
+use crate::api::lotus_json_rpc::LotusClient;
+use crate::api::starknet_json_rpc::StarknetClient;
+use crate::registry::PendingStatusPoll;
 use crate::send::flow::EvmReceiptClassification;
 use crate::send::stages::{PreparedPayload, StoredSend, SubmissionOutcome};
 use crate::store::TransactionStatusChange;
@@ -11,14 +15,15 @@ use crate::store::persistence_models::{TransactionFailure, TransactionRecord};
 use crate::store::wallet_domain::TransactionStatus;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
-/// One of a wallet's submitted EVM transactions.
+/// One of a wallet's submitted transactions.
 #[derive(Debug, Clone)]
-struct EvmSend {
-    /// Lowercase, `0x`-prefixed.
+struct NonceSend {
+    /// Lowercase: `0x`-prefixed, or a Filecoin message's CID.
     hash: String,
-    /// The max fee a gas it was signed with. `None` for one signed
-    /// elsewhere.
-    max_fee: Option<u128>,
+    /// What a node's pool compares it by with another at its nonce: the max
+    /// fee a gas it was signed with, on Filecoin the premium, on Starknet the
+    /// L2 gas price. `None` for one signed elsewhere.
+    bid: Option<u128>,
     /// Whether a node accepted it from here.
     accepted: bool,
     created_at: f64,
@@ -31,7 +36,7 @@ struct NonceGroup {
     /// The address and the nonce. `None` for a send signed elsewhere whose
     /// nonce no signed bytes have proven, which is alone in its group.
     at: Option<(String, u64)>,
-    sends: Vec<EvmSend>,
+    sends: Vec<NonceSend>,
 }
 
 /// Which groups a settlement weighs, and which it reads from the network.
@@ -47,11 +52,11 @@ enum Scope<'a> {
 }
 
 impl WalletService {
-    /// Settle the wallet's EVM sends on `chain` that share a nonce
+    /// Settle the wallets' sends on `chain` that share a nonce
     /// ([`settle_group`]), for the pending poll: after it has written what it
     /// read, with the further reads a group with a due record needs. `None`
     /// reads nothing: after a broadcast or a history merge.
-    pub(in crate::service) async fn settle_evm_sends(
+    pub(in crate::service) async fn settle_nonce_sends(
         &self,
         chain: Chain,
         due: Option<&HashSet<String>>,
@@ -112,7 +117,7 @@ impl WalletService {
         chain: Chain,
         scope: Scope<'_>,
     ) -> Result<Vec<TransactionStatusChange>, SpectraBridgeError> {
-        if !chain.is_evm() {
+        if !chain.is_evm() && !chain.replaces_at_nonce() {
             return Ok(Vec::new());
         }
         let records: Vec<TransactionRecord> = self
@@ -170,15 +175,10 @@ impl WalletService {
             if !asked || rows().any(is_mined) {
                 continue;
             }
-            let client = EvmClient::new(
-                self.endpoints_for(chain, &[EndpointCapability::Verification])
-                    .await?,
-                chain.evm_chain_id()?,
-            );
             let next = match used.get(sender) {
                 Some(next) => *next,
                 None => {
-                    let next = client.fetch_latest_nonce(sender).await.ok();
+                    let next = self.next_mined_nonce(chain, sender).await.ok();
                     used.insert(sender.clone(), next);
                     next
                 }
@@ -188,10 +188,7 @@ impl WalletService {
             }
             let mut unread = false;
             for send in &group.sends {
-                match self
-                    .evm_send_status(chain, Some(&group.wallet), &send.hash)
-                    .await
-                {
+                match self.nonce_send_status(chain, group, send, &records).await {
                     Ok(Some(receipt)) => {
                         receipts.insert(send.hash.clone(), receipt);
                         break;
@@ -206,6 +203,11 @@ impl WalletService {
                     .iter()
                     .any(|send| receipts.contains_key(&send.hash))
             {
+                continue;
+            }
+            // Only an EVM node can prove that a transaction from outside the
+            // wallet took the nonce.
+            if !chain.is_evm() {
                 continue;
             }
             let hashes: Vec<String> = group.sends.iter().map(|send| send.hash.clone()).collect();
@@ -261,10 +263,72 @@ impl WalletService {
         Ok(changes)
     }
 
+    /// The nonce `sender`'s next transaction takes, counting only those a
+    /// block holds.
+    async fn next_mined_nonce(
+        &self,
+        chain: Chain,
+        sender: &str,
+    ) -> Result<u64, SpectraBridgeError> {
+        let endpoints = self
+            .endpoints_for(chain, &[EndpointCapability::Verification])
+            .await?;
+        Ok(match chain.mainnet_counterpart() {
+            Chain::Filecoin => LotusClient::new(endpoints)
+                .fetch_actor(sender)
+                .await?
+                .map_or(0, |actor| actor.nonce),
+            Chain::Starknet => {
+                let sender = crate::derivation::starknet::decode_address(chain, sender)?;
+                StarknetClient::new(endpoints).fetch_nonce(&sender).await?
+            }
+            _ => {
+                EvmClient::new(endpoints, chain.evm_chain_id()?)
+                    .fetch_latest_nonce(sender)
+                    .await?
+            }
+        })
+    }
+
+    /// What became of `send`, of `group`, as the pending poll reads it, in
+    /// the shape of an EVM receipt: `None` while no block holds it.
+    async fn nonce_send_status(
+        &self,
+        chain: Chain,
+        group: &NonceGroup,
+        send: &NonceSend,
+        records: &[TransactionRecord],
+    ) -> Result<Option<EvmReceiptClassification>, SpectraBridgeError> {
+        use crate::api::transaction_status::TransactionStatus as Sent;
+        let PendingStatusPoll::TransactionStatus(api) = chain.pending_status_poll() else {
+            return self
+                .evm_send_status(chain, Some(&group.wallet), &send.hash)
+                .await;
+        };
+        let record = records
+            .iter()
+            .find(|record| is_of(record, group, send))
+            .ok_or_else(|| SpectraBridgeError::failure("Transaction not found."))?;
+        Ok(
+            match self
+                .fetch_pending_transaction_status(chain, api, record)
+                .await?
+            {
+                Sent::Pending => None,
+                Sent::Confirmed { succeeded, block } => Some(EvmReceiptClassification {
+                    is_confirmed: true,
+                    is_failed: !succeeded,
+                    block_number: block.and_then(|block| i64::try_from(block).ok()),
+                    cost: None,
+                }),
+            },
+        )
+    }
+
     /// `wallet`'s sends on `chain` that have a record among `records`, by
     /// sender and nonce. Both come from the bytes this wallet signed, stored
-    /// with the send, or for a send signed elsewhere from its record, which
-    /// has them only once its signed bytes proved them
+    /// with the send, or for an EVM send signed elsewhere from its record,
+    /// which has them only once its signed bytes proved them
     /// (`record_proven_nonce`).
     async fn nonce_groups(
         &self,
@@ -272,7 +336,6 @@ impl WalletService {
         wallet: String,
         records: &[TransactionRecord],
     ) -> Result<Vec<NonceGroup>, SpectraBridgeError> {
-        let chain_id = chain.evm_chain_id()?;
         let records: Vec<TransactionRecord> = records
             .iter()
             .filter(|record| {
@@ -284,10 +347,12 @@ impl WalletService {
             .collect();
         let database = self.bound_database().await?;
         tokio::task::spawn_blocking(move || {
-            let mut sends: BTreeMap<(String, u64), Vec<EvmSend>> = BTreeMap::new();
+            let mut sends: BTreeMap<(String, u64), Vec<NonceSend>> = BTreeMap::new();
             let mut signed_here = HashSet::new();
-            for stored in crate::wallet_db::signed_sends_for_wallet(&database, chain, &wallet)? {
-                let Some((at, send)) = signed_send(&stored, chain_id) else {
+            for stored in
+                crate::wallet_db::readable_signed_sends_for_wallet(&database, chain, &wallet)?
+            {
+                let Some((at, send)) = signed_send(&stored) else {
                     continue;
                 };
                 signed_here.insert(send.hash.clone());
@@ -295,7 +360,7 @@ impl WalletService {
                     sends.entry(at).or_default().push(send);
                 }
             }
-            for record in &records {
+            for record in records.iter().filter(|_| chain.is_evm()) {
                 let (Some(sender), Some(nonce)) = (
                     record.source_address.as_deref(),
                     record.nonce.and_then(|nonce| u64::try_from(nonce).ok()),
@@ -323,22 +388,39 @@ impl WalletService {
     }
 }
 
-/// A stored EVM send's sender and nonce, and what a settlement weighs of it,
-/// from its signed bytes. `None` for any other send, or bytes that are not
-/// a transaction of its hash on its network.
-fn signed_send(stored: &StoredSend, chain_id: u64) -> Option<((String, u64), EvmSend)> {
-    if !matches!(stored.prepared, PreparedPayload::Evm(_)) {
-        return None;
-    }
+/// A stored send's sender and nonce, and what a settlement weighs of it. An
+/// EVM send's are read from its signed bytes. `None` for a send of any other
+/// kind, or EVM bytes that are not a transaction of its hash on its network.
+fn signed_send(stored: &StoredSend) -> Option<((String, u64), NonceSend)> {
     let hash = stored.view.transaction_hash.as_deref()?;
-    let raw = crate::service::owned_send::signed_evm_bytes(stored, hash).ok()?;
-    let signed =
-        crate::send::evm_signed::decode(&raw).filter(|signed| signed.chain_id == chain_id)?;
+    let (at, bid) = match &stored.prepared {
+        PreparedPayload::Evm(_) => {
+            let chain_id = stored.view.chain_id.evm_chain_id().ok()?;
+            let raw = crate::service::owned_send::signed_evm_bytes(stored, hash).ok()?;
+            let signed = crate::send::evm_signed::decode(&raw)
+                .filter(|signed| signed.chain_id == chain_id)?;
+            (
+                (format!("0x{}", hex::encode(signed.sender)), signed.nonce),
+                signed.fees.max_fee_per_gas_wei,
+            )
+        }
+        PreparedPayload::Filecoin(message) => {
+            ((message.sender.clone(), message.nonce), message.gas_premium)
+        }
+        PreparedPayload::Starknet(transfer) => (
+            (
+                crate::derivation::starknet::felt_hex(&transfer.sender),
+                transfer.nonce,
+            ),
+            transfer.resource_bounds.l2_gas.max_price_per_unit,
+        ),
+        _ => return None,
+    };
     Some((
-        (format!("0x{}", hex::encode(signed.sender)), signed.nonce),
-        EvmSend {
+        at,
+        NonceSend {
             hash: hash.to_ascii_lowercase(),
-            max_fee: Some(signed.fees.max_fee_per_gas_wei),
+            bid: Some(bid),
             accepted: stored
                 .view
                 .attempts
@@ -349,10 +431,10 @@ fn signed_send(stored: &StoredSend, chain_id: u64) -> Option<((String, u64), Evm
     ))
 }
 
-fn foreign_send(record: &TransactionRecord) -> EvmSend {
-    EvmSend {
+fn foreign_send(record: &TransactionRecord) -> NonceSend {
+    NonceSend {
         hash: hash_of(record),
-        max_fee: None,
+        bid: None,
         accepted: false,
         created_at: record.created_at_unix,
     }
@@ -378,7 +460,7 @@ fn hash_of(record: &TransactionRecord) -> String {
 
 /// Whether `record` is one of `send`, of `group`. A self-transfer's receive
 /// is not.
-fn is_of(record: &TransactionRecord, group: &NonceGroup, send: &EvmSend) -> bool {
+fn is_of(record: &TransactionRecord, group: &NonceGroup, send: &NonceSend) -> bool {
     record.wallet_id.as_deref() == Some(&group.wallet)
         && record.kind.is_submitted()
         && hash_of(record) == send.hash
@@ -421,7 +503,7 @@ enum Outcome {
 ///   when it ran, and every other is failed, replaced by it.
 /// - None is, and `used_elsewhere`: every one is failed.
 /// - None is, and the nonce is not used: the one a node accepted at the
-///   highest fee stands, since a node's pool takes a transaction in another's
+///   highest bid stands, since a node's pool takes a transaction in another's
 ///   place only at a higher one, and each it outbids reads failed, replaced
 ///   by it. That is not final: the poll goes on reading them all while it is
 ///   pending.
@@ -432,12 +514,12 @@ fn settle_group(
     receipts: &BTreeMap<String, EvmReceiptClassification>,
     used_elsewhere: bool,
 ) -> Outcome {
-    let of = |send: &EvmSend| {
+    let of = |send: &NonceSend| {
         rows.iter()
             .filter(|row| is_of(row, group, send))
             .collect::<Vec<_>>()
     };
-    let mined: Vec<&EvmSend> = group
+    let mined: Vec<&NonceSend> = group
         .sends
         .iter()
         .filter(|send| receipts.contains_key(&send.hash) || of(send).into_iter().any(is_mined))
@@ -464,8 +546,8 @@ fn settle_group(
                     .iter()
                     .filter(|send| send.accepted)
                     .max_by(|one, other| {
-                        one.max_fee
-                            .cmp(&other.max_fee)
+                        one.bid
+                            .cmp(&other.bid)
                             .then(one.created_at.total_cmp(&other.created_at))
                     })
             else {
@@ -477,9 +559,9 @@ fn settle_group(
                     .sends
                     .iter()
                     .filter(|send| send.hash != standing.hash)
-                    .filter(|send| match send.max_fee {
-                        Some(_) => send.max_fee <= standing.max_fee,
-                        // Its fee is not known here; only a later send can
+                    .filter(|send| match send.bid {
+                        Some(_) => send.bid <= standing.bid,
+                        // Its bid is not known here; only a later send can
                         // have replaced it.
                         None => send.created_at < standing.created_at,
                     })

@@ -16,7 +16,7 @@ const FEE: u64 = 5_000;
 /// The slot the node reads its blockhash at, and that blockhash's last valid
 /// block height.
 const READ_AT: u64 = 50;
-const LAST_VALID: u64 = 100;
+const LAST_VALID: u64 = 200;
 /// The slot of the node's finalized block.
 const FINALIZED: u64 = 900;
 
@@ -243,12 +243,15 @@ async fn a_closure_is_signed_only_while_every_account_can_be_closed() {
 
 /// What the node says of a transfer's window: whether it takes the
 /// blockhash, its finalized block's height, the first slot its ledger holds,
-/// the slot its history reaches, and the transfer's outcome once
-/// `unfound_reads` lookups have found nothing.
+/// how many of the window's blocks that ledger misses, whether it has the
+/// statuses of the last one, the slot its history reaches, and the
+/// transfer's outcome once `unfound_reads` lookups have found nothing.
 struct Window {
     valid: bool,
     height: u64,
     ledger_from: u64,
+    missed: u64,
+    statuses: bool,
     history: u64,
     found: Option<bool>,
     unfound_reads: u32,
@@ -262,6 +265,8 @@ impl Window {
             valid: false,
             height: LAST_VALID + UNLANDED_MARGIN_BLOCKS + 1,
             ledger_from: READ_AT,
+            missed: 0,
+            statuses: true,
             history: FINALIZED,
             found: None,
             unfound_reads: 0,
@@ -307,6 +312,23 @@ async fn signed_transfer(
                 json!({"absoluteSlot": FINALIZED, "blockHeight": window.height})
             }
             "minimumLedgerSlot" => json!(window.ledger_from),
+            // A block in every second slot, from the blockhash's own.
+            "getBlocksWithLimit" => {
+                assert_eq!(params[0], READ_AT);
+                assert_eq!(params[2]["commitment"], "finalized");
+                (0..params[1].as_u64().unwrap())
+                    .map(|index| READ_AT + 2 * index)
+                    .collect()
+            }
+            "getBlock" if !window.statuses => {
+                return Some(json!({"jsonrpc": "2.0", "id": body["id"], "error": {
+                    "code": -32004, "message": "Block status not yet available for slot"}}));
+            }
+            "getBlock" => {
+                assert_eq!(params[1]["commitment"], "finalized");
+                let above = (params[0].as_u64().unwrap() - READ_AT) / 2;
+                json!({"blockHeight": LAST_VALID - 150 + above + window.missed})
+            }
             "getSignatureStatuses" => {
                 let row = match window.found {
                     _ if window.unfound_reads > 0 => {
@@ -374,12 +396,13 @@ async fn a_signed_transfer_expires_by_finalized_height_alone() {
 
 /// A transfer no status read finds closes as failed for its expiry once one
 /// node's finalized block is `UNLANDED_MARGIN_BLOCKS` past its blockhash's
-/// last valid height and the ledger that node holds, from the slot the
-/// blockhash was read at through that block, has no such signature. Not on
-/// a node still short of that height, though it calls the blockhash invalid,
-/// nor on one whose ledger starts later or whose history stops short, and
-/// not when the history holds the signature: then it takes its outcome,
-/// wherever the ledger starts.
+/// last valid height and the ledger that node holds has every block that
+/// could hold the transfer and no such signature. Not on a node still short
+/// of that height, though it calls the blockhash invalid, nor on one whose
+/// ledger starts later, misses a block of them, as after a restart from a
+/// later snapshot, or has not written their statuses, or whose history stops
+/// short, and not when the history holds the signature: then it takes its
+/// outcome, whatever the ledger lacks.
 #[tokio::test]
 async fn a_transfer_closes_as_expired_only_on_the_whole_proof() {
     use crate::store::persistence_models::TransactionFailure;
@@ -408,9 +431,11 @@ async fn a_transfer_closes_as_expired_only_on_the_whole_proof() {
                 .unwrap()
         };
         if found.is_none() {
-            let gaps: [fn(&mut Window); 3] = [
+            let gaps: [fn(&mut Window); 5] = [
                 |window| window.height -= 1,
                 |window| window.ledger_from += 1,
+                |window| window.missed += 1,
+                |window| window.statuses = false,
                 |window| window.history -= 1,
             ];
             for (index, gap) in gaps.into_iter().enumerate() {
@@ -421,6 +446,7 @@ async fn a_transfer_closes_as_expired_only_on_the_whole_proof() {
             }
         } else {
             window.lock().unwrap().ledger_from += 1;
+            window.lock().unwrap().missed += 1;
         }
         window.lock().unwrap().found = found;
         // The status read finds nothing; the read after the window does.

@@ -97,158 +97,177 @@ fn a_wallets_seqno_is_read_from_its_data() {
 /// A transfer no status read finds closes as failed for its expiry once its
 /// `valid_until` is a minute behind this device's clock and behind the
 /// block a node's state of the wallet is of, the wallet's seqno there still
-/// the transfer's. Not before, not while the seqno has moved on, and not
-/// when the indexer, asked after, finds the message: then it takes its
-/// outcome.
+/// the transfer's. Not before, and not while the seqno has moved on.
 #[tokio::test]
 async fn a_transfer_closes_as_expired_only_on_the_whole_proof() {
     use crate::derivation::ton::TonWalletVersion;
     use crate::service::send_stage_support::{Secret, Wallet, node_at};
     use crate::store::persistence_models::TransactionFailure;
     use std::sync::Mutex;
-    /// The wallet's seqno and the time of the block it is read at, and the
-    /// indexer's traces of the message once `unfound_reads` found none.
+    /// The wallet's seqno and the time of the block it is read at.
     struct Ledger {
         seqno: u32,
         time: u64,
-        trace: Value,
-        unfound_reads: u32,
     }
     let chain = Chain::Ton;
     let recipient = format!("0:{}", "33".repeat(32));
-    for found in [None, Some(true), Some(false)] {
-        let ledger = Arc::new(Mutex::new(Ledger {
-            seqno: 7,
-            time: u64::MAX,
-            trace: json!({"traces": []}),
-            unfound_reads: 0,
-        }));
-        let held = ledger.clone();
-        let server = node_at(move |url, body| {
-            let mut ledger = held.lock().unwrap();
-            Some(match url.path() {
-                "/getMasterchainInfo" => {
-                    let (root, file) = chain.ton_zero_state().unwrap();
-                    json!({"ok": true, "result": {"init": {"workchain": -1, "seqno": 0,
-                        "root_hash": root, "file_hash": file}}})
-                }
-                "/v3/masterchainInfo" => {
-                    let (id, root, file) = chain.ton_first_block().unwrap();
-                    json!({"first": {"workchain": -1, "shard": "8000000000000000", "seqno": 1,
-                        "global_id": id, "root_hash": root, "file_hash": file}})
-                }
-                "/getAddressBalance" => json!({"ok": true, "result": "1000000000"}),
-                "/getAddressInformation" => json!({"ok": true, "result": {
-                    "state": "active", "balance": "1000000000", "code": "",
-                    "data": STANDARD.encode(wallet_data(TonWalletVersion::W5, ledger.seqno)),
-                    "sync_utime": ledger.time,
-                }}),
-                "/runGetMethod" => json!({"ok": true, "result": {"exit_code": 0,
-                    "stack": [["num", format!("0x{:x}", ledger.seqno)]]}}),
-                "/v3/traces" => {
-                    if ledger.unfound_reads > 0 {
-                        ledger.unfound_reads -= 1;
-                        json!({"traces": []})
-                    } else {
-                        ledger.trace.clone()
-                    }
-                }
-                "/sendBocReturnHash" => {
-                    let raw = STANDARD.decode(body["boc"].as_str().unwrap()).unwrap();
-                    let hash = crate::derivation::ton::boc_root_hash(&raw).unwrap();
-                    json!({"ok": true, "result": {"hash": STANDARD.encode(hash)}})
-                }
-                other => panic!("unexpected TON request {other}"),
-            })
+    let ledger = Arc::new(Mutex::new(Ledger {
+        seqno: 7,
+        time: u64::MAX,
+    }));
+    let held = ledger.clone();
+    let server = node_at(move |url, body| {
+        let ledger = held.lock().unwrap();
+        Some(match url.path() {
+            "/getMasterchainInfo" => {
+                let (root, file) = chain.ton_zero_state().unwrap();
+                json!({"ok": true, "result": {"init": {"workchain": -1, "seqno": 0,
+                    "root_hash": root, "file_hash": file}}})
+            }
+            "/v3/masterchainInfo" => {
+                let (id, root, file) = chain.ton_first_block().unwrap();
+                json!({"first": {"workchain": -1, "shard": "8000000000000000", "seqno": 1,
+                    "global_id": id, "root_hash": root, "file_hash": file}})
+            }
+            "/getAddressBalance" => json!({"ok": true, "result": "1000000000"}),
+            "/getAddressInformation" => json!({"ok": true, "result": {
+                "state": "active", "balance": "1000000000", "code": "",
+                "data": STANDARD.encode(wallet_data(TonWalletVersion::W5, ledger.seqno)),
+                "sync_utime": ledger.time,
+            }}),
+            "/runGetMethod" => json!({"ok": true, "result": {"exit_code": 0,
+                "stack": [["num", format!("0x{:x}", ledger.seqno)]]}}),
+            "/v3/traces" => json!({"traces": []}),
+            "/sendBocReturnHash" => {
+                let raw = STANDARD.decode(body["boc"].as_str().unwrap()).unwrap();
+                let hash = crate::derivation::ton::boc_root_hash(&raw).unwrap();
+                json!({"ok": true, "result": {"hash": STANDARD.encode(hash)}})
+            }
+            other => panic!("unexpected TON request {other}"),
         })
+    })
+    .await;
+    let wallet = Wallet::import(chain, &server.uri(), Secret::Key(&"01".repeat(32))).await;
+    wallet
+        .add_endpoint("toncenter-v3", &format!("{}/v3", server.uri()))
         .await;
-        let wallet = Wallet::import(chain, &server.uri(), Secret::Key(&"01".repeat(32))).await;
-        wallet
-            .add_endpoint("toncenter-v3", &format!("{}/v3", server.uri()))
-            .await;
-        let built = wallet
-            .build(wallet.request(&recipient, "0.05"))
+    let built = wallet
+        .build(wallet.request(&recipient, "0.05"))
+        .await
+        .unwrap();
+    let signed = wallet.sign(&built).await.unwrap();
+    wallet.broadcast(&signed).await.unwrap();
+    let service = &wallet.service;
+    // The transfer as if its expiry had been `seconds` ago.
+    let expired = |seconds: u32| {
+        let id = signed.id.clone();
+        async move {
+            let mut stored = service.load_send_artifact(id).await.unwrap();
+            let at = crate::store::now_unix() as u32 - seconds;
+            let PreparedPayload::Ton { valid_until, .. } = &mut stored.prepared else {
+                panic!("not a TON transfer");
+            };
+            *valid_until = at;
+            stored.view.review_digest = stored.digest().unwrap();
+            stored.view.revision += 1;
+            service.save_send_artifact(&stored, &[]).await.unwrap();
+            u64::from(at)
+        }
+    };
+    let poll = || async {
+        for tracker in service.status_trackers.write().await.values_mut() {
+            tracker.next_check_at_unix = 0.0;
+        }
+        service.poll_pending_transactions(chain).await.unwrap()
+    };
+    let record = || async {
+        service
+            .transaction(built.id.clone())
             .await
-            .unwrap();
-        let signed = wallet.sign(&built).await.unwrap();
-        wallet.broadcast(&signed).await.unwrap();
-        let service = &wallet.service;
-        // The transfer as if its expiry had been `seconds` ago.
-        let expired = |seconds: u32| {
-            let id = signed.id.clone();
-            async move {
-                let mut stored = service.load_send_artifact(id).await.unwrap();
-                let at = crate::store::now_unix() as u32 - seconds;
-                let PreparedPayload::Ton { valid_until, .. } = &mut stored.prepared else {
-                    panic!("not a TON transfer");
-                };
-                *valid_until = at;
-                stored.view.review_digest = stored.digest().unwrap();
-                stored.view.revision += 1;
-                service.save_send_artifact(&stored, &[]).await.unwrap();
-                u64::from(at)
-            }
-        };
-        let poll = || async {
-            for tracker in service.status_trackers.write().await.values_mut() {
-                tracker.next_check_at_unix = 0.0;
-            }
-            service.poll_pending_transactions(chain).await.unwrap()
-        };
-        let record = || async {
-            service
-                .transaction(built.id.clone())
-                .await
-                .unwrap()
-                .unwrap()
-        };
-        if found.is_none() {
-            // Not a minute past on this device's clock, whatever the node says.
-            expired(50).await;
-            assert!(poll().await.is_empty());
-            assert_eq!(record().await.status, TransactionStatus::Pending);
-        }
-        let expiry = expired(600).await;
-        if found.is_none() {
-            for (seqno, time) in [(7, expiry + 59), (8, expiry + 60)] {
-                {
-                    let mut ledger = ledger.lock().unwrap();
-                    (ledger.seqno, ledger.time) = (seqno, time);
-                }
-                assert!(poll().await.is_empty(), "{seqno} {time}");
-                assert_eq!(record().await.status, TransactionStatus::Pending);
-            }
-        }
-        {
-            let mut ledger = ledger.lock().unwrap();
-            (ledger.seqno, ledger.time) = (7, expiry + 60);
-            if let Some(applied) = found {
-                let owner = crate::derivation::ton::parse_ton_address(&wallet.address).unwrap();
-                let owner = format!("{}:{}", owner.workchain, hex::encode(owner.account_id));
-                let hash = signed.transaction_hash.as_deref().unwrap();
-                ledger.trace = trace_of(&owner, &recipient, hash, applied);
-                // The status read finds nothing; the read after the window does.
-                ledger.unfound_reads = 1;
-            }
-        }
-        assert_eq!(poll().await.len(), 1);
-        let closed = record().await;
-        match found {
-            None => {
-                assert_eq!(closed.status, TransactionStatus::Failed);
-                assert_eq!(closed.failure_reason, Some(TransactionFailure::Expired));
-            }
-            Some(applied) => {
-                let status = if applied {
-                    TransactionStatus::Confirmed
-                } else {
-                    TransactionStatus::Failed
-                };
-                assert_eq!(closed.status, status);
-                assert_ne!(closed.failure_reason, Some(TransactionFailure::Expired));
-            }
-        }
+            .unwrap()
+            .unwrap()
+    };
+    // Not a minute past on this device's clock, whatever the node says.
+    expired(50).await;
+    assert!(poll().await.is_empty());
+    assert_eq!(record().await.status, TransactionStatus::Pending);
+    let expiry = expired(600).await;
+    for (seqno, time) in [(7, expiry + 59), (8, expiry + 60)] {
+        *ledger.lock().unwrap() = Ledger { seqno, time };
+        assert!(poll().await.is_empty(), "{seqno} {time}");
+        assert_eq!(record().await.status, TransactionStatus::Pending);
     }
+    *ledger.lock().unwrap() = Ledger {
+        seqno: 7,
+        time: expiry + 60,
+    };
+    assert_eq!(poll().await.len(), 1);
+    let closed = record().await;
+    assert_eq!(closed.status, TransactionStatus::Failed);
+    assert_eq!(closed.failure_reason, Some(TransactionFailure::Expired));
+}
+
+/// A send that pays a scanned code is over when the code is: its message
+/// says so where the code ends before core's own lifetime, and past it the
+/// send is neither built nor signed.
+#[tokio::test]
+async fn a_send_ends_with_the_code_it_pays() {
+    use crate::service::send_stage_support::{Secret, Wallet, node_at};
+    let chain = Chain::Ton;
+    let server = node_at(move |url, _| {
+        Some(match url.path() {
+            "/getMasterchainInfo" => {
+                let (root, file) = chain.ton_zero_state().unwrap();
+                json!({"ok": true, "result": {"init": {"workchain": -1, "seqno": 0,
+                    "root_hash": root, "file_hash": file}}})
+            }
+            "/getAddressBalance" => json!({"ok": true, "result": "1000000000"}),
+            "/getAddressInformation" => json!({"ok": true, "result": {"state": "active"}}),
+            "/runGetMethod" => json!({"ok": true, "result": {"exit_code": 0,
+                "stack": [["num", "0x7"]]}}),
+            other => panic!("unexpected TON request {other}"),
+        })
+    })
+    .await;
+    let wallet = Wallet::import(chain, &server.uri(), Secret::Key(&"01".repeat(32))).await;
+    let build = |expires_at: u64| {
+        wallet.build(crate::send::SendExecutionRequest {
+            expires_at: Some(expires_at),
+            ..wallet.request(&format!("0:{}", "33".repeat(32)), "0.05")
+        })
+    };
+    let now = crate::store::now_unix() as u64;
+    let error = build(now).await.unwrap_err().to_string();
+    assert!(error.contains("expired"), "{error}");
+    let valid_until = |details: Value| details["Ton"]["valid_until"].as_u64().unwrap();
+    let distant = build(now + 3_600).await.unwrap();
+    assert!(valid_until(wallet.service.prepared_json(&distant).await) <= now + 120);
+    let sooner = build(now + 40).await.unwrap();
+    assert_eq!(
+        valid_until(wallet.service.prepared_json(&sooner).await),
+        now + 40
+    );
+
+    // The same send, its code since expired.
+    let mut stored = wallet
+        .service
+        .load_send_artifact(sooner.id.clone())
+        .await
+        .unwrap();
+    let PreparedPayload::Ton { valid_until, .. } = &mut stored.prepared else {
+        panic!("not a TON transfer");
+    };
+    *valid_until = now as u32;
+    stored.request.expires_at = Some(now);
+    stored.view.review_digest = stored.digest().unwrap();
+    stored.view.revision += 1;
+    wallet
+        .service
+        .save_send_artifact(&stored, &[])
+        .await
+        .unwrap();
+    let error = wallet.sign(&stored.view).await.unwrap_err().to_string();
+    assert!(error.contains("scanned code has expired"), "{error}");
 }
 
 #[tokio::test]
@@ -320,6 +339,7 @@ async fn ton_prepared_expiry_matches_the_signed_deployment_and_active_wallet_mes
                 coins: Vec::new(),
                 additional_payments: Vec::new(),
                 fee_priority: None,
+                expires_at: None,
             })
             .await
             .unwrap();
@@ -463,6 +483,7 @@ async fn expired_uncertain_submission_queries_execution_before_refusing_rebroadc
             coins: Vec::new(),
             additional_payments: Vec::new(),
             fee_priority: None,
+            expires_at: None,
         };
         let prepared = PreparedPayload::Ton {
             seqno: 7,
@@ -487,7 +508,10 @@ async fn expired_uncertain_submission_queries_execution_before_refusing_rebroadc
                 operation: None,
                 created_at: f64::from(expiry) - 60.0,
                 review_digest: String::new(),
-                review: SendArtifactReview::default(),
+                review: SendArtifactReview {
+                    network_fee: Some(NetworkFee::of_units(chain, 7_000_000, FeeBound::Estimate)),
+                    ..SendArtifactReview::default()
+                },
                 prepared_fields: crate::send::prepared_fields::prepared_fields(&prepared).unwrap(),
                 signing_payload_hex: String::new(),
                 signed_payload: Some(payload.to_string()),
@@ -510,12 +534,10 @@ async fn expired_uncertain_submission_queries_execution_before_refusing_rebroadc
                 transaction_hash: Some(hash.clone()),
                 nonce: Some(7),
             }),
-            signed_digest: None,
             substrate_verified_through: None,
             icp_staking_receipts: vec![],
         };
         stored.view.review_digest = stored.digest().unwrap();
-        stored.signed_digest = stored.submission_digest().unwrap();
         service.save_send_artifact(&stored, &[]).await.unwrap();
         let mut record = service
             .begin_send_record(chain, &request, &sender)

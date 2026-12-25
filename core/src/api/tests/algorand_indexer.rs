@@ -140,18 +140,20 @@ fn a_transaction_is_refused_without_its_network_or_amount() {
     assert!(history_entry(&json!({"tx-type": "pay"}), ADDRESS).is_err());
 }
 
+/// A search says at which round it found nothing; one that does not, or
+/// that names another transaction, says nothing.
 #[test]
-fn a_round_is_counted_only_from_an_available_settled_database() {
-    let health = json!({
-        "round": 68078087, "db-available": true, "is-migrating": false,
-        "message": "68078087", "version": "3.8.0",
-    });
-    assert_eq!(health_round(&health).unwrap(), 68_078_087);
-    for (field, value) in [("db-available", false), ("is-migrating", true)] {
-        let mut unsettled = health.clone();
-        unsettled[field] = json!(value);
-        assert!(health_round(&unsettled).is_err(), "{field}");
-        unsettled.as_object_mut().unwrap().remove(field);
-        assert!(health_round(&unsettled).is_err(), "{field}");
-    }
+fn a_transaction_is_missing_only_at_a_round() {
+    let txid = "AYPBZGZCSGBSZVZ3R42DZC3CS7T7D5MVODOI4QVQULGCMU7Z2ITQ";
+    let read = |value: &Value| found_transaction(Chain::Algorand, value, txid);
+    let none = json!({"current-round": 68_202_994, "transactions": []});
+    assert_eq!(read(&none).unwrap(), (None, 68_202_994));
+    let found = |id: &str| {
+        let transaction = root(id, pay(FEE_SINK, ADDRESS, 1));
+        json!({"current-round": 68_202_994, "transactions": [transaction]})
+    };
+    assert_eq!(read(&found(txid)).unwrap(), (Some(67_257_669), 68_202_994));
+    assert!(read(&found("A")).is_err());
+    assert!(read(&json!({"transactions": []})).is_err());
+    assert!(read(&json!({"current-round": 68_202_994})).is_err());
 }

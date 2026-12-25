@@ -61,9 +61,12 @@ pub enum NetworkAccount {
         object_reserve: String,
         /// Base plus objects: what the account must keep.
         total_reserve: String,
+        /// What the account's open offers sell, which it holds and cannot
+        /// send: Stellar's selling liabilities. `None` where there is none,
+        /// and on XRP, whose offers hold nothing back.
+        offers_sell: Option<String>,
         /// What a send can move and pay fees with: the balance above the
-        /// total reserve, less on Stellar what the account's open offers
-        /// sell.
+        /// total reserve and what the offers sell.
         spendable: String,
     },
     /// A TON wallet's contract and state.
@@ -215,12 +218,9 @@ impl WalletService {
                 }
                 _ if chain.is_substrate() => {
                     let account = crate::derivation::polkadot::decode_ss58(chain, &address)?;
-                    let client = SubstrateClient::new(endpoints);
-                    let context = client.polkadot_context(chain).await?;
-                    let balance = client
-                        .fetch_balance_at(chain, &account, &context.block_hash)
+                    let (balance, deposit) = SubstrateClient::new(endpoints)
+                        .fetch_balance_and_deposit(chain, &account)
                         .await?;
-                    let deposit = context.runtime.existential_deposit;
                     NetworkAccount::Substrate {
                         free: coin(balance.free),
                         reserved: coin(balance.reserved),
@@ -325,14 +325,15 @@ fn tron_transfer_bytes(address: &str, now_ms: u64) -> Result<u64, SpectraBridgeE
 }
 
 /// An XRP or Stellar account's reserve: the base every account holds, and
-/// what each object the account owns adds, with what the account can spend.
-/// Amounts in the coin's smallest unit.
+/// what each object the account owns adds (`per_object` for each of
+/// `owned_objects`), with what its offers sell and what it can spend. Amounts in
+/// the coin's smallest unit.
 fn reserve_account(
     exists: bool,
     balance: u64,
     base_reserve: u128,
-    owned_objects: u64,
-    per_object: u64,
+    (owned_objects, per_object): (u64, u64),
+    offers_sell: u128,
     spendable: u128,
     decimals: u32,
 ) -> NetworkAccount {
@@ -345,6 +346,7 @@ fn reserve_account(
         owned_objects,
         object_reserve: coin(object_reserve),
         total_reserve: coin(base_reserve + object_reserve),
+        offers_sell: (offers_sell > 0).then(|| coin(offers_sell)),
         spendable: coin(spendable),
     }
 }
@@ -359,8 +361,8 @@ fn xrp_reserve_account(
         state.exists,
         state.balance_drops,
         u128::from(state.reserve_base),
-        state.owner_count,
-        state.reserve_increment,
+        (state.owner_count, state.reserve_increment),
+        0,
         state.spendable(),
         decimals,
     )
@@ -382,8 +384,8 @@ fn stellar_reserve_account(
             false,
             0,
             2 * u128::from(base_reserve),
+            (0, base_reserve),
             0,
-            base_reserve,
             0,
             decimals,
         ));
@@ -393,8 +395,8 @@ fn stellar_reserve_account(
         true,
         account.native_stroops.unsigned_abs(),
         u128::from(entry) * u128::from(base_reserve),
-        objects,
-        base_reserve,
+        (objects, base_reserve),
+        account.native_selling_liabilities.unsigned_abs().into(),
         account
             .spendable_native(base_reserve)?
             .unsigned_abs()

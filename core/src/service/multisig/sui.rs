@@ -11,6 +11,7 @@ use super::{
     MultisigSpend, SessionBody, SessionReview, StoredSession,
 };
 use crate::derivation::sui_multisig::{SuiMultisig, SuiScheme};
+use crate::send::payload::SignedPayload;
 use crate::send::sui_multisig::{self as sui, MemberSignature};
 use crate::store::state::WalletState;
 use base64::{Engine, engine::general_purpose::STANDARD};
@@ -318,32 +319,23 @@ impl WalletService {
         Ok((STANDARD.encode(bytes), STANDARD.encode(combined)))
     }
 
-    /// Execute the session with its combined signature, its gas unchanged.
-    /// The transaction digest.
-    pub(super) async fn execute_sui(
+    /// The session's transaction with its combined signature, and its
+    /// digest, its gas unchanged.
+    pub(super) async fn finished_sui(
         &self,
         wallet: &WalletState,
         session: &SuiSession,
-    ) -> Result<String, SpectraBridgeError> {
+    ) -> Result<(SignedPayload, String), SpectraBridgeError> {
         let (_, bytes, transfer, _) = read(wallet, session)?;
         self.sui_gas_unchanged(wallet, &transfer).await?;
         let (transaction, signature) = Self::finalize_sui(wallet, session)?;
-        let digest = sui::transaction_digest(&bytes);
-        let accepted = self
-            .broadcast_raw(
-                wallet.chain_id,
-                crate::send::payload::SignedPayload::Sui {
-                    transaction,
-                    signature,
-                },
-            )
-            .await?;
-        if accepted != digest {
-            return Err(SpectraBridgeError::failure(
-                "The network executed another transaction digest than the session's",
-            ));
-        }
-        Ok(digest)
+        Ok((
+            SignedPayload::Sui {
+                transaction,
+                signature,
+            },
+            sui::transaction_digest(&bytes),
+        ))
     }
 }
 

@@ -6,13 +6,18 @@
 //! names that key, which only signing has: its first transfer is limited by
 //! the protocol's own costs for a reveal and for a transfer to an implicit
 //! account, and is simulated with its key just before it is signed.
+//!
+//! Under a protocol `registry` does not list, what a node states is taken
+//! only where two servers state it alike, or the only one there is: the
+//! protocol's constants, held to the listed ones, and its forge of the exact
+//! operations, which must be the bytes `send::tezos` forges.
 use super::protocols::{StagedAmount, protocol_u64, require_reviewed_fee};
 use super::*;
 use crate::api::tezos_rpc::{
-    TezosAccount, TezosBlock, TezosClient, TezosConsumption, TezosContent,
+    TEZOS_UPGRADING, TezosAccount, TezosBlock, TezosClient, TezosConsumption, TezosContent,
 };
 use crate::derivation::tezos::decode_address;
-use crate::registry::{TezosNetwork, TezosProtocol};
+use crate::registry::{TezosConstants, TezosNetwork};
 use crate::send::payload::SignedPayload;
 use crate::send::preview_types::SendPreview;
 use crate::send::tezos::{PreparedTezosTransfer, TezosTransferTerms};
@@ -22,10 +27,10 @@ use crate::send::tezos::{PreparedTezosTransfer, TezosTransferTerms};
 /// it calls add to their storage, with headroom.
 fn storage_needed(
     network: &TezosNetwork,
-    protocol: &TezosProtocol,
+    constants: &TezosConstants,
     used: &TezosConsumption,
 ) -> Option<u64> {
-    let created = used.allocations.checked_mul(protocol.origination_size)?;
+    let created = used.allocations.checked_mul(constants.origination_size)?;
     let paid = match used.paid_storage {
         0 => 0,
         paid => paid.checked_add(network.storage_headroom)?,
@@ -34,57 +39,16 @@ fn storage_needed(
 }
 
 /// What a node says a transfer needs before it is built: the protocol it is
-/// forged for, its branch, the sender's account and the limits each of its
-/// operations takes.
+/// forged for and the constants it is held to under it, its branch, the
+/// sender's account and the limits each of its operations takes.
 struct TezosPlan {
-    protocol: &'static TezosProtocol,
+    protocol: String,
+    constants: TezosConstants,
     branch: TezosBlock,
     account: TezosAccount,
     reveal_gas_limit: Option<u64>,
     gas_limit: u64,
     storage_limit: u64,
-}
-
-/// The protocol a verified node runs, refused when `registry` does not
-/// list it or the next block will run another.
-async fn current_protocol(
-    client: &TezosClient,
-    network: &TezosNetwork,
-) -> Result<&'static TezosProtocol, SpectraBridgeError> {
-    let (protocol, next) = client.fetch_protocols().await?;
-    match network.protocol(&protocol) {
-        Some(known) if next == protocol => Ok(known),
-        _ => Err(SpectraBridgeError::refused(
-            "Tezos runs protocol %@, whose operations Spectra does not yet sign.",
-            [if next == protocol { protocol } else { next }],
-        )),
-    }
-}
-
-/// Plan a transfer of `amount` mutez from `sender` to `destination` on a
-/// verified node.
-async fn plan_transfer(
-    client: &TezosClient,
-    chain: Chain,
-    sender: &str,
-    destination: &str,
-    amount: u64,
-) -> Result<TezosPlan, SpectraBridgeError> {
-    let network = chain.tezos_network()?;
-    let protocol = current_protocol(client, network).await?;
-    let branch = client.fetch_block(network.branch_depth).await?;
-    let account = client.fetch_account(sender).await?;
-    let mut plan = TezosPlan {
-        protocol,
-        branch,
-        account,
-        reveal_gas_limit: None,
-        gas_limit: 0,
-        storage_limit: 0,
-    };
-    plan.limit(client, chain, sender, destination, amount)
-        .await?;
-    Ok(plan)
 }
 
 impl TezosPlan {
@@ -99,7 +63,7 @@ impl TezosPlan {
         amount: u64,
     ) -> Result<(), SpectraBridgeError> {
         let network = chain.tezos_network()?;
-        let protocol = self.protocol;
+        let constants = self.constants;
         let counter = self
             .account
             .counter
@@ -124,8 +88,8 @@ impl TezosPlan {
                         source: sender.to_string(),
                         fee: 0,
                         counter,
-                        gas_limit: protocol.hard_gas_limit_per_operation,
-                        storage_limit: protocol.hard_storage_limit_per_operation,
+                        gas_limit: constants.hard_gas_limit_per_operation,
+                        storage_limit: constants.hard_storage_limit_per_operation,
                         amount,
                         destination: destination.to_string(),
                     }],
@@ -136,7 +100,7 @@ impl TezosPlan {
                 .ok_or_else(|| SpectraBridgeError::failure("Tezos simulation answered nothing"))?;
             self.reveal_gas_limit = None;
             self.gas_limit = headroom(used.gas())?;
-            self.storage_limit = storage_needed(network, protocol, used)
+            self.storage_limit = storage_needed(network, &constants, used)
                 .ok_or_else(|| SpectraBridgeError::failure("Tezos storage overflows"))?;
             return Ok(());
         }
@@ -151,9 +115,10 @@ impl TezosPlan {
             ));
         }
         let empty = client.fetch_account(destination).await?.balance == 0;
+        let protocol = network.protocol_or_newest(&self.protocol);
         self.reveal_gas_limit = Some(headroom(protocol.reveal_gas)?);
         self.gas_limit = headroom(protocol.implicit_transfer_gas)?;
-        self.storage_limit = if empty { protocol.origination_size } else { 0 };
+        self.storage_limit = if empty { constants.origination_size } else { 0 };
         Ok(())
     }
 }
@@ -191,7 +156,8 @@ fn prepared_from(
             source: sender,
             destination,
             amount,
-            protocol: plan.protocol.hash,
+            protocol: &plan.protocol,
+            constants: &plan.constants,
             branch: &plan.branch.hash,
             branch_level: plan.branch.level,
             counter: plan.account.counter,
@@ -223,6 +189,140 @@ impl WalletService {
         Ok(TezosClient::new(self.endpoints_for(chain, needs).await?))
     }
 
+    /// What two of `chain`'s nodes give alike, or the only one there is
+    /// ([`crate::api::http::agreed`]).
+    async fn agreed_tezos_read<T, Fut>(
+        &self,
+        chain: Chain,
+        read: impl Fn(TezosClient) -> Fut,
+    ) -> Result<T, SpectraBridgeError>
+    where
+        T: PartialEq,
+        Fut: std::future::Future<Output = Result<T, crate::api::error::ApiError>>,
+    {
+        let nodes: Vec<String> = self
+            .configured_chain_endpoints(chain, &[EndpointCapability::Verification])
+            .await
+            .into_iter()
+            .map(|node| node.url)
+            .collect();
+        let read = &read;
+        Ok(crate::api::http::agreed(
+            &nodes,
+            |one, other| one == other,
+            |url| async move {
+                let node = TezosClient::new(Arc::new(vec![url]));
+                node.verify_network(chain).await?;
+                read(node).await
+            },
+        )
+        .await?)
+    }
+
+    /// The protocol a verified node runs and the constants a transfer is
+    /// held to under it. Refused when the next block will run another, and
+    /// when `registry` does not list it and its constants, as the network's
+    /// nodes state them, are not within those of the newest it lists.
+    async fn current_tezos_protocol(
+        &self,
+        client: &TezosClient,
+        chain: Chain,
+    ) -> Result<(String, TezosConstants), SpectraBridgeError> {
+        let network = chain.tezos_network()?;
+        let (protocol, next) = client.fetch_protocols("head").await?;
+        if next != protocol {
+            return Err(SpectraBridgeError::failure(TEZOS_UPGRADING));
+        }
+        if let Some(listed) = network.protocol(&protocol) {
+            return Ok((protocol, listed.constants));
+        }
+        let hash = protocol.as_str();
+        let stated = self
+            .agreed_tezos_read(
+                chain,
+                |node| async move { node.fetch_constants(hash).await },
+            )
+            .await?;
+        match network.unlisted(&stated) {
+            Some(constants) => Ok((protocol, constants)),
+            None => Err(SpectraBridgeError::refused(
+                "Tezos runs protocol %@, whose operations Spectra does not yet sign.",
+                [protocol],
+            )),
+        }
+    }
+
+    /// What the network's nodes forge `prepared` into with `public_key` in
+    /// its reveal, asked only under a protocol `registry` does not list
+    /// ([`PreparedTezosTransfer::forge_confirmed`]).
+    async fn tezos_forged(
+        &self,
+        chain: Chain,
+        prepared: &PreparedTezosTransfer,
+        public_key: &[u8; 32],
+    ) -> Result<Option<Vec<u8>>, SpectraBridgeError> {
+        if chain
+            .tezos_network()?
+            .protocol(&prepared.protocol)
+            .is_some()
+        {
+            return Ok(None);
+        }
+        let contents = prepared.contents(public_key);
+        let contents = contents.as_slice();
+        let forged = self
+            .agreed_tezos_read(chain, |node| async move {
+                node.fetch_forged(&prepared.protocol, &prepared.branch, contents)
+                    .await
+            })
+            .await?;
+        Ok(Some(forged))
+    }
+
+    /// Refuse a transfer whose bytes could not be signed. An unrevealed
+    /// sender's key is not at hand until signing, which checks the batch
+    /// with it: a reveal is laid out alike for every Ed25519 key, so zeros
+    /// stand in for it here.
+    async fn check_tezos_encoding(
+        &self,
+        chain: Chain,
+        prepared: &PreparedTezosTransfer,
+    ) -> Result<(), SpectraBridgeError> {
+        let key = [0; 32];
+        let forged = self.tezos_forged(chain, prepared, &key).await?;
+        prepared.forge_confirmed(chain, &key, forged.as_deref())?;
+        Ok(())
+    }
+
+    /// Plan a transfer of `amount` mutez from `sender` to `destination` on a
+    /// verified node.
+    async fn plan_tezos_transfer(
+        &self,
+        client: &TezosClient,
+        chain: Chain,
+        sender: &str,
+        destination: &str,
+        amount: u64,
+    ) -> Result<TezosPlan, SpectraBridgeError> {
+        let (protocol, constants) = self.current_tezos_protocol(client, chain).await?;
+        let branch = client
+            .fetch_block(chain.tezos_network()?.branch_depth)
+            .await?;
+        let account = client.fetch_account(sender).await?;
+        let mut plan = TezosPlan {
+            protocol,
+            constants,
+            branch,
+            account,
+            reveal_gas_limit: None,
+            gas_limit: 0,
+            storage_limit: 0,
+        };
+        plan.limit(client, chain, sender, destination, amount)
+            .await?;
+        Ok(plan)
+    }
+
     pub(super) async fn prepare_tezos(
         &self,
         chain: Chain,
@@ -248,8 +348,11 @@ impl WalletService {
             .await?;
         let decimals = u32::from(chain.native_decimals());
         let symbol = chain.coin_symbol();
-        let plan = plan_transfer(&client, chain, sender, &request.to_address, amount).await?;
+        let plan = self
+            .plan_tezos_transfer(&client, chain, sender, &request.to_address, amount)
+            .await?;
         let prepared = prepared_from(chain, &plan, sender, &request.to_address, staged.amount)?;
+        self.check_tezos_encoding(chain, &prepared).await?;
         let required = prepared.most_debited(chain)?;
         if plan.account.balance < required {
             let required = crate::amount::decimal::from_units(required, decimals);
@@ -288,8 +391,8 @@ impl WalletService {
                 ],
             )
             .await?;
-        let protocol = current_protocol(&client, chain.tezos_network()?).await?;
-        if protocol.hash != prepared.protocol {
+        let (protocol, _) = self.current_tezos_protocol(&client, chain).await?;
+        if protocol != prepared.protocol {
             return Err(SpectraBridgeError::failure(
                 "Tezos changed protocol; build and review again",
             ));
@@ -320,7 +423,8 @@ impl WalletService {
     }
 
     /// Simulate the exact batch, its reveal naming the signing key, and sign
-    /// it only when every operation fits the limits it was reviewed with.
+    /// it only when every operation fits the limits it was reviewed with
+    /// and its bytes may be signed.
     pub(super) async fn sign_staged_tezos(
         &self,
         chain: Chain,
@@ -330,7 +434,7 @@ impl WalletService {
         let PreparedPayload::Tezos(prepared) = &stored.prepared else {
             return Err(SpectraBridgeError::failure("Not a Tezos transaction"));
         };
-        let protocol = prepared.validate(chain)?;
+        let constants = prepared.validate(chain)?;
         let key = crate::send::keys::Ed25519Seed::from_hex(&signer.private_key_hex)?;
         let client = self
             .tezos_client(
@@ -339,11 +443,12 @@ impl WalletService {
             )
             .await?;
         let network = chain.tezos_network()?;
+        let public_key = key.public_key();
         let used = client
             .simulate(
                 network.chain_id,
                 &prepared.branch,
-                &prepared.contents(&key.public_key()),
+                &prepared.contents(&public_key),
             )
             .await?;
         let limits = prepared
@@ -351,7 +456,7 @@ impl WalletService {
             .iter()
             .chain(std::iter::once(&prepared.transaction));
         for (used, limits) in used.iter().zip(limits) {
-            let storage = storage_needed(network, protocol, used)
+            let storage = storage_needed(network, constants, used)
                 .ok_or_else(|| SpectraBridgeError::failure("Tezos storage overflows"))?;
             if used.gas() > limits.gas_limit || storage > limits.storage_limit {
                 return Err(SpectraBridgeError::failure(
@@ -359,7 +464,8 @@ impl WalletService {
                 ));
             }
         }
-        let (signed, hash) = prepared.sign(chain, &key)?;
+        let forged = self.tezos_forged(chain, prepared, &public_key).await?;
+        let (signed, hash) = prepared.sign(chain, &key, forged.as_deref())?;
         Ok((SignedPayload::Hex(hex::encode(signed)), Some(hash)))
     }
 
@@ -375,13 +481,13 @@ impl WalletService {
         let PreparedPayload::Tezos(prepared) = &stored.prepared else {
             return Ok(false);
         };
-        let client = self
-            .tezos_client(chain, &[EndpointCapability::Verification])
-            .await?;
-        let settled = client
-            .fetch_block(chain.tezos_network()?.branch_depth)
-            .await?;
-        Ok(settled.level >= last_including_level(prepared)?)
+        let depth = chain.tezos_network()?.branch_depth;
+        let last = last_including_level(prepared)?;
+        self.agreed_expiry(chain, |node| async move {
+            let settled = TezosClient::new(node).fetch_block(depth).await?;
+            Ok(settled.level >= last)
+        })
+        .await
     }
 
     /// Whether a signed transfer that a status read did not find landed: a
@@ -391,25 +497,16 @@ impl WalletService {
     /// below the batch's first, proves it never landed: a batch that pays
     /// its fees moves the counter to its last operation's, applied or
     /// failed, and the counter read is pinned to that block by its hash.
-    /// The indexer that reads status, asked next, finding it gives its
-    /// outcome. Open while the final block is short of that level, while
-    /// the counter has reached the batch's, and while no indexer answers.
+    /// Open while the final block is short of that level, and while the
+    /// counter has reached the batch's.
     pub(in crate::service) async fn tezos_unlanded(
         &self,
         chain: Chain,
         stored: &StoredSend,
     ) -> Result<crate::service::pending_status::UnlandedSend, SpectraBridgeError> {
         use crate::api::error::ApiError;
-        use crate::api::transaction_status::TransactionStatus;
         use crate::service::pending_status::UnlandedSend;
         let PreparedPayload::Tezos(prepared) = &stored.prepared else {
-            return Ok(UnlandedSend::Open);
-        };
-        let Some(hash) = stored
-            .submission
-            .as_ref()
-            .and_then(|submission| submission.transaction_hash.as_deref())
-        else {
             return Ok(UnlandedSend::Open);
         };
         let last = last_including_level(prepared)?;
@@ -420,8 +517,7 @@ impl WalletService {
         let nodes = self
             .endpoints_for(chain, &[EndpointCapability::Verification])
             .await?;
-        let proved = |_: &()| true;
-        crate::api::http::race_agreed(&nodes, proved, |endpoint| async move {
+        Ok(UnlandedSend::prove(&nodes, |endpoint| async move {
             let node = TezosClient::new(Arc::new(vec![endpoint]));
             let settled = node.fetch_block(depth).await?;
             if settled.level < last {
@@ -438,25 +534,9 @@ impl WalletService {
                     "Tezos source's counter reached the operation's",
                 ));
             }
-            Ok(())
+            Ok(UnlandedSend::Expired)
         })
-        .await?;
-        let indexers = self
-            .api_endpoints(
-                chain,
-                crate::api::endpoint::EndpointApi::Tzkt,
-                &[EndpointCapability::Verification],
-            )
-            .await?;
-        Ok(
-            match crate::api::tzkt::TzktClient::new(Arc::new(indexers))
-                .fetch_transaction_status(hash)
-                .await?
-            {
-                TransactionStatus::Pending => UnlandedSend::Expired,
-                status => UnlandedSend::Landed(status),
-            },
-        )
+        .await?)
     }
 
     /// A Tezos send's quote: what the transfer of the most `address` can
@@ -502,14 +582,21 @@ impl WalletService {
         let destination = named.unwrap_or(address);
         let cost_of = |plan: &mut TezosPlan, amount: u128| {
             if named.is_none() {
-                plan.storage_limit = plan.storage_limit.max(plan.protocol.origination_size);
+                plan.storage_limit = plan.storage_limit.max(plan.constants.origination_size);
             }
             network_cost(
                 chain,
                 &prepared_from(chain, plan, address, destination, amount)?,
             )
         };
-        let mut plan = plan_transfer(&client, chain, address, destination, 1).await?;
+        let mut plan = self
+            .plan_tezos_transfer(&client, chain, address, destination, 1)
+            .await?;
+        self.check_tezos_encoding(
+            chain,
+            &prepared_from(chain, &plan, address, destination, 1)?,
+        )
+        .await?;
         let balance = plan.account.balance;
         let least = cost_of(&mut plan, 1)?;
         let cost = match balance.saturating_sub(least) {

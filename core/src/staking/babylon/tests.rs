@@ -14,8 +14,8 @@ use serde_json::Value;
 use super::script::{DelegationKeys, timelock_script};
 use super::tx::{self, DelegationTerms, WithdrawalPath};
 use super::{
-    PreparedBabylonStake, PreparedRegistration, Staker, covenant_quorum, pop, registration,
-    stakes_from, terms,
+    PreparedBabylonStake, PreparedRegistration, Staker, covenant_quorum, hold_to_published, pop,
+    registration, stakes_from, terms,
 };
 use crate::api::cosmos_rest::{BabylonStakingParams, btc_delegation, staking_params};
 use crate::api::utxo::{Txid, UtxoInput};
@@ -113,6 +113,7 @@ fn prepared(fixture: &Value, case: &Value) -> PreparedBabylonStake {
                     value: coin["value"].as_u64().unwrap(),
                     script_pubkey: bytes(&coin["script_pubkey"]),
                 },
+                height: None,
             }
         })
         .collect();
@@ -142,6 +143,7 @@ fn prepared(fixture: &Value, case: &Value) -> PreparedBabylonStake {
             gas_limit: babylon["gas_limit"].as_u64().unwrap(),
             fee: text(&babylon["fee"]).parse().unwrap(),
         },
+        registered: false,
     }
 }
 
@@ -778,6 +780,33 @@ fn a_stake_that_does_not_add_up_or_leaves_the_bounds_is_refused() {
     let mut stake = prepared(&fixture, case);
     stake.inputs.clear();
     assert!(stake.validate().is_err());
+}
+
+/// A stake is locked only under parameters no worse than those Babylon has
+/// published, whatever its servers agree on: version 5, which was in force
+/// when the fixture was captured, is taken, and each change that would cost
+/// a staker more is refused.
+#[test]
+fn parameters_beyond_those_babylon_published_are_refused() {
+    let fixture = fixture();
+    let captured = staking_params(&fixture["captured"]["params"], 5).unwrap();
+    hold_to_published(&captured).unwrap();
+    let changes: [fn(&mut BabylonStakingParams); 7] = [
+        |params| params.covenant_quorum = 5,
+        |params| {
+            params.covenant_keys.pop();
+        },
+        |params| params.slashing_script = vec![0x51],
+        |params| params.slashing_rate = "0.0011".into(),
+        |params| params.slashing_rate = "NaN".into(),
+        |params| params.min_slashing_fee = 150_001,
+        |params| params.unbonding_fee = 64_001,
+    ];
+    for (index, change) in changes.into_iter().enumerate() {
+        let mut params = captured.clone();
+        change(&mut params);
+        assert!(hold_to_published(&params).is_err(), "change {index}");
+    }
 }
 
 #[test]

@@ -98,8 +98,8 @@ tower = "0.5"
 http = "1"
 # Litecoin MWEB: BLAKE3 hashes, the scrypt of a header's proof of work, and
 # secp256k1-zkp's bulletproofs through Grin's binding (the library Litecoin's
-# own fork descends from).
-blake3 = "1"
+# own fork descends from). `zeroize` wipes a hasher that read a secret.
+blake3 = { version = "1", features = ["zeroize"] }
 scrypt = { version = "0.11", default-features = false }
 grin_secp256k1zkp = "0.8"
 rand = "0.8"

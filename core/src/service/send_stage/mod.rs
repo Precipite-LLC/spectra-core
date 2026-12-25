@@ -11,13 +11,14 @@ pub(super) mod cardano;
 pub(super) mod cosmos;
 mod evm;
 mod evm_replacement;
-mod fee_bump;
+pub(super) mod fee_bump;
 mod filecoin;
 mod hedera;
 mod icp;
 mod inscription;
 pub(super) mod litecoin;
 mod near;
+mod nonce_replacement;
 mod peercoin;
 mod protocols;
 mod runes;
@@ -81,6 +82,8 @@ pub enum SendStatus {
 #[derive(Debug, Clone, Serialize, uniffi::Record)]
 pub struct SendProgress {
     pub artifact: SendArtifact,
+    /// What its history record is, or will be, listed as.
+    pub kind: crate::store::wallet_domain::TransactionKind,
     /// The history record, once the transaction was submitted.
     pub transaction: Option<crate::store::persistence_models::TransactionRecord>,
     pub status: SendStatus,
@@ -99,12 +102,42 @@ pub struct SendProgress {
     /// which goes first and spends none of the stake's coins, may have been.
     /// A rebuilt staking action's funding was: its record says so.
     pub can_discard: bool,
+    /// Signing it takes `sign_send`'s `registration_password` as well: a
+    /// Bitcoin stake whose registering wallet is under a password, unless
+    /// Babylon Genesis already holds the stake.
+    pub needs_registration_password: bool,
+}
+
+/// Every stored send, newest first.
+#[derive(Debug, Clone, Serialize, uniffi::Record)]
+pub struct StoredSends {
+    pub sends: Vec<SendProgress>,
+    pub unreadable: Vec<UnreadableSend>,
+}
+
+/// A stored send this build cannot read, or cannot show it stored: another
+/// build wrote it, the device's key is not the one it was stored under, or
+/// it was altered. It can be neither signed nor broadcast, and what it says
+/// of itself is not vouched for.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, uniffi::Record)]
+pub struct UnreadableSend {
+    pub id: String,
+    /// The wallet it names, where this device has it.
+    pub wallet_id: Option<String>,
+    pub chain_id: Option<Chain>,
+    /// It keeps a coin, nonce or sequence from every other send.
+    pub holds_reservations: bool,
+    /// Nothing was submitted of it, or the network is done with it, so
+    /// `discard_send` deletes it. Any other may be on the network, and stays
+    /// until its history record settles.
+    pub can_discard: bool,
 }
 
 impl SendProgress {
     pub(crate) fn of(
         artifact: SendArtifact,
         transaction: Option<crate::store::persistence_models::TransactionRecord>,
+        wallets: &[crate::store::state::WalletState],
     ) -> Self {
         let submitted = !artifact.attempts.is_empty();
         let recorded = transaction
@@ -156,7 +189,26 @@ impl SendProgress {
         let can_recheck = submitted
             && artifact.staking.is_some()
             && status.is_none_or(|status| status == TransactionStatus::Pending);
+        // A stake Babylon already holds pays for no registration, and signs none.
+        let registers = artifact
+            .review
+            .staking
+            .as_ref()
+            .and_then(|review| review.bitcoin_stake.as_ref())
+            .is_none_or(|terms| terms.registration_fee != "0");
+        let needs_registration_password = !signed
+            && registers
+            && artifact
+                .staking
+                .as_ref()
+                .and_then(|intent| intent.registration_wallet_id.as_ref())
+                .is_some_and(|id| {
+                    wallets
+                        .iter()
+                        .any(|wallet| wallet.id == *id && wallet.signing.requires_password())
+                });
         Self {
+            kind: artifact.kind(),
             artifact,
             transaction,
             status: shown,
@@ -165,6 +217,7 @@ impl SendProgress {
             can_repair,
             can_recheck,
             can_discard: !submitted && !recorded,
+            needs_registration_password,
         }
     }
 }
@@ -187,6 +240,15 @@ impl WalletService {
                 .preview
                 .as_ref()
                 .map(|preview| preview.estimated_network_fee.clone());
+            let ceiling = review
+                .preview
+                .as_ref()
+                .and_then(|preview| match &preview.terms {
+                    crate::send::preview_types::SendFeeTerms::Budget { maximum_fee } => {
+                        Some(maximum_fee.clone())
+                    }
+                    _ => None,
+                });
             let total = super::owned_send::send_total(
                 review
                     .request
@@ -200,6 +262,7 @@ impl WalletService {
                     amount,
                     bound: FeeBound::Estimate,
                     value: None,
+                    ceiling,
                 }),
                 total,
                 ..SendArtifactReview::of_transfer(
@@ -214,14 +277,39 @@ impl WalletService {
         .await
     }
 
-    pub async fn list_sends(&self) -> Result<Vec<SendArtifact>, SpectraBridgeError> {
+    /// Every stored send with where it stands, newest first, and every one
+    /// this build cannot read. What an app offers to resume, whatever it can
+    /// send from now.
+    pub async fn stored_sends(&self) -> Result<StoredSends, SpectraBridgeError> {
         let this = self.clone();
         crate::service::worker::run(async move {
             let this = &this;
+            let state = this.app_state().await;
             let db = this.bound_database().await?;
-            let stored =
-                tokio::task::spawn_blocking(move || crate::wallet_db::send_list(&db)).await??;
-            Ok(stored.into_iter().map(|s| s.view).collect())
+            tokio::task::spawn_blocking(move || {
+                let mut sends = Vec::new();
+                for stored in crate::wallet_db::send_list(&db)? {
+                    let record = crate::wallet_db::history_find(&db, &stored.view.id)?;
+                    let transaction =
+                        super::history_query::with_actions(&db, record.into_iter().collect())?
+                            .pop();
+                    sends.push(SendProgress::of(stored.view, transaction, &state.wallets));
+                }
+                let unreadable = crate::wallet_db::sends_unreadable(&db)?
+                    .into_iter()
+                    .map(|row| UnreadableSend {
+                        id: row.id,
+                        wallet_id: row
+                            .wallet_id
+                            .filter(|id| state.wallets.iter().any(|wallet| wallet.id == *id)),
+                        chain_id: row.chain_id.as_deref().and_then(Chain::from_str_id),
+                        holds_reservations: row.holds,
+                        can_discard: row.discardable,
+                    })
+                    .collect();
+                Ok::<_, SpectraBridgeError>(StoredSends { sends, unreadable })
+            })
+            .await?
         })
         .await
     }
@@ -254,7 +342,8 @@ impl WalletService {
             let this = &this;
             let artifact = this.load_send_artifact(id.clone()).await?.view;
             let transaction = this.transaction(id).await?;
-            Ok(SendProgress::of(artifact, transaction))
+            let wallets = this.app_state().await.wallets;
+            Ok(SendProgress::of(artifact, transaction, &wallets))
         })
         .await
     }
@@ -285,6 +374,10 @@ impl WalletService {
                     "Transaction already signed or review does not match; inspect it again",
                 ));
             }
+            crate::send::scanned_payment::refuse_expired(
+                stored.request.expires_at,
+                crate::store::now_unix() as u64,
+            )?;
             let chain = stored.view.chain_id;
             super::send_execution::send_chain_for(
                 &this.app_state().await,
@@ -369,7 +462,6 @@ impl WalletService {
             stored.view.signed_payload = Some(submission.payload.to_string());
             stored.view.transaction_hash = submission.transaction_hash.clone();
             stored.submission = Some(submission);
-            stored.signed_digest = stored.submission_digest()?;
             stored.view.revision += 1;
             // Frees what an expired one held; any other holder refuses the save.
             this.reserved_by(chain, &reservations).await?;
@@ -379,19 +471,19 @@ impl WalletService {
         .await
     }
 
-    /// Actual configured destinations, in the order the service will use them.
-    pub async fn send_endpoints(
-        &self,
-        chain: crate::registry::Chain,
-    ) -> Result<Vec<String>, SpectraBridgeError> {
+    /// The servers `broadcast_send` takes for the stored send `id`, whatever
+    /// it does, each found on its network: the network's own, an ICP stake's
+    /// replicas or a shielded Zcash transaction's lightwalletd servers.
+    pub async fn send_endpoints(&self, id: String) -> Result<Vec<String>, SpectraBridgeError> {
         let this = self.clone();
         crate::service::worker::run(async move {
             let this = &this;
-            Ok(this
-                .endpoints_for(chain, &[EndpointCapability::Broadcast])
-                .await?
-                .as_ref()
-                .clone())
+            let stored = this.load_send_artifact(id).await?;
+            let chain = stored.view.chain_id;
+            match broadcast_route(&stored.prepared) {
+                (Some(api), required) => this.api_endpoints(chain, api, required).await,
+                (None, required) => Ok(this.endpoints_for(chain, required).await?.to_vec()),
+            }
         })
         .await
     }
@@ -411,7 +503,41 @@ impl WalletService {
     }
 }
 
+fn submitted_refusal() -> SpectraBridgeError {
+    SpectraBridgeError::refused(
+        "This transaction was submitted and may be on the network, so what it spends is not free. It cannot be discarded.",
+        [] as [&str; 0],
+    )
+}
+
+/// The API whose servers take a stored send, where they are not its
+/// network's own, and what each server must be declared for. A replica
+/// answers an ICP stake's calls with the proofs its steps wait for, and a
+/// shielded transaction goes to the servers its wallet scans with.
+fn broadcast_route(
+    prepared: &PreparedPayload,
+) -> (Option<EndpointApi>, &'static [EndpointCapability]) {
+    match prepared {
+        PreparedPayload::ZcashShielded(_) => (
+            Some(EndpointApi::Lightwalletd),
+            &[EndpointCapability::Broadcast],
+        ),
+        PreparedPayload::IcpStaking(_) => (
+            Some(EndpointApi::IcpReplica),
+            &[EndpointCapability::Staking, EndpointCapability::Broadcast],
+        ),
+        _ => (None, &[EndpointCapability::Broadcast]),
+    }
+}
+
 impl WalletService {
+    /// The stored sends this build can read, newest first.
+    #[cfg(test)]
+    pub(crate) async fn list_sends(&self) -> Result<Vec<SendArtifact>, SpectraBridgeError> {
+        let stored = self.stored_sends().await?;
+        Ok(stored.sends.into_iter().map(|send| send.artifact).collect())
+    }
+
     pub async fn build_send(
         &self,
         request: crate::send::SendExecutionRequest,
@@ -537,7 +663,9 @@ impl WalletService {
     /// before it sends anything, so one that finds the send gone sends
     /// nothing, and a discard that finds it moved on deletes nothing.
     pub(super) async fn discard_stored_send(&self, id: String) -> Result<(), SpectraBridgeError> {
-        let initial = self.load_send_artifact(id.clone()).await?;
+        let Ok(initial) = self.load_send_artifact(id.clone()).await else {
+            return self.discard_unreadable_send(id).await;
+        };
         let chain = initial.view.chain_id;
         let _guard = self.lock_sender(chain, &initial.view.sender).await?;
         let stored = self.load_send_artifact(id.clone()).await?;
@@ -553,10 +681,7 @@ impl WalletService {
             && record.is_some_and(|record| record.status == TransactionStatus::Failed)
             && self.signed_send_expired(chain, &stored).await?;
         if submitted && !cannot_land {
-            return Err(SpectraBridgeError::refused(
-                "This transaction was submitted and may be on the network, so what it spends is not free. It cannot be discarded.",
-                [] as [&str; 0],
-            ));
+            return Err(submitted_refusal());
         }
         let _writer = self.state_writer.lock().await;
         let db = self.bound_database().await?;
@@ -564,6 +689,21 @@ impl WalletService {
             crate::wallet_db::send_discard(&db, &id, stored.view.revision, cannot_land)
         })
         .await??;
+        Ok(())
+    }
+
+    /// [`Self::discard_send`] for one this build cannot read, which no
+    /// broadcast of its own can be sending.
+    async fn discard_unreadable_send(&self, id: String) -> Result<(), SpectraBridgeError> {
+        let _writer = self.state_writer.lock().await;
+        let db = self.bound_database().await?;
+        let discarded = tokio::task::spawn_blocking(move || {
+            crate::wallet_db::send_discard_unreadable(&db, &id)
+        })
+        .await??;
+        if !discarded {
+            return Err(submitted_refusal());
+        }
         Ok(())
     }
 
@@ -607,26 +747,10 @@ impl WalletService {
         }
         let chain = stored.view.chain_id;
         let icp_staking = matches!(&stored.prepared, PreparedPayload::IcpStaking(_));
-        // A shielded transaction goes to the lightwalletd servers the wallet
-        // scans with.
         let shielded = matches!(&stored.prepared, PreparedPayload::ZcashShielded(_));
         // The endpoints configured to take it, whether or not their networks
         // are checked yet: each one chosen is checked below.
-        let (api, required) = if stored.view.staking.is_some()
-            && chain.staking_model() == Some(crate::registry::StakingModel::Neuron)
-        {
-            (
-                Some(EndpointApi::IcpReplica),
-                &[EndpointCapability::Staking, EndpointCapability::Broadcast][..],
-            )
-        } else if shielded {
-            (
-                Some(EndpointApi::Lightwalletd),
-                &[EndpointCapability::Broadcast][..],
-            )
-        } else {
-            (None, &[EndpointCapability::Broadcast][..])
-        };
+        let (api, required) = broadcast_route(&stored.prepared);
         let configured: Vec<String> = match api {
             Some(api) => self.configured_api_endpoints(chain, api, required).await,
             None => self
@@ -773,7 +897,8 @@ impl WalletService {
                     )
                     .await?;
             }
-        } else {
+        } else if !matches!(&stored.prepared, PreparedPayload::Babylon(_)) {
+            // A Bitcoin stake's registration is read with its state below.
             self.validate_signed_expiry(chain, &stored).await?;
         }
         // NEAR bytes do not cap the gas price. Pending retries must still fit
@@ -813,30 +938,20 @@ impl WalletService {
             }
         };
         history.id = stored.view.id.clone();
-        if let Some(intent) = &stored.view.staking {
-            history.kind = intent.action.transaction_kind();
-        }
+        history.kind = stored.view.kind();
         match &stored.view.operation {
-            Some(crate::send::stages::WalletOperation::RevokeApproval { .. }) => {
-                history.kind = crate::store::wallet_domain::TransactionKind::RevokeApproval;
-            }
-            Some(crate::send::stages::WalletOperation::DeleteAccessKey { .. }) => {
-                history.kind = crate::store::wallet_domain::TransactionKind::DeleteAccessKey;
-            }
-            Some(crate::send::stages::WalletOperation::MergeCoins { .. }) => {
-                history.kind = crate::store::wallet_domain::TransactionKind::MergeCoins;
-            }
-            Some(crate::send::stages::WalletOperation::CloseTokenAccounts { .. }) => {
-                history.kind = crate::store::wallet_domain::TransactionKind::CloseTokenAccounts;
-            }
-            Some(crate::send::stages::WalletOperation::RefundTokenStorage { .. }) => {
-                history.kind = crate::store::wallet_domain::TransactionKind::RefundTokenStorage;
-            }
-            Some(crate::send::stages::WalletOperation::TrustAsset { .. }) => {
-                history.kind = crate::store::wallet_domain::TransactionKind::TrustAsset;
-            }
-            Some(crate::send::stages::WalletOperation::RemoveTrustLine { .. }) => {
-                history.kind = crate::store::wallet_domain::TransactionKind::RemoveTrustLine;
+            // Of the token or collection whose approval goes, not of the coin
+            // the call moves none of. As in a provider's row, a contract no
+            // token list names is shown as itself.
+            Some(crate::send::stages::WalletOperation::RevokeApproval { token, .. }) => {
+                history.deployment_id =
+                    crate::catalog::tokens::deployment_id_for(chain, Some(token));
+                (history.symbol, history.asset_display_name) =
+                    super::send_records::send_asset_names(
+                        &self.app_state().await,
+                        chain,
+                        Some(token),
+                    );
             }
             // A transfer like any other, of an asset that is one token: an
             // EVM indexer's row for it has this identity, and replaces this
@@ -857,25 +972,7 @@ impl WalletService {
                     crate::catalog::tokens::nft_display_name(collection, token_id);
                 history.symbol = stored.view.symbol.clone();
             }
-            Some(crate::send::stages::WalletOperation::ShieldTransparent { .. }) => {
-                history.kind = crate::store::wallet_domain::TransactionKind::Shield;
-            }
-            Some(crate::send::stages::WalletOperation::ReplaceTransaction {
-                cancel: true, ..
-            }) => {
-                history.kind = crate::store::wallet_domain::TransactionKind::CancelSend;
-            }
-            Some(crate::send::stages::WalletOperation::ChildPaysForParent { .. }) => {
-                history.kind = crate::store::wallet_domain::TransactionKind::SpeedUp;
-            }
-            Some(
-                crate::send::stages::WalletOperation::CloseAccount { .. }
-                | crate::send::stages::WalletOperation::ExecuteSafe { .. }
-                | crate::send::stages::WalletOperation::ShieldedPayment { .. }
-                | crate::send::stages::WalletOperation::TransferNft { .. }
-                | crate::send::stages::WalletOperation::ReplaceTransaction { .. },
-            )
-            | None => {}
+            _ => {}
         }
         history.created_at_unix = stored.view.created_at;
         if icp_staking {
@@ -1015,8 +1112,8 @@ impl WalletService {
             };
             let replacement = history.transaction_hash.clone();
             self.save_send_record(history).await?;
-            // An EVM send a node accepted outbids the others at its nonce.
-            self.settle_evm_sends(chain, None).await?;
+            // A send a node accepted outbids the wallet's others at its nonce.
+            self.settle_nonce_sends(chain, None).await?;
             if let (
                 Some(crate::send::stages::WalletOperation::ReplaceTransaction { replaced, .. }),
                 Some(replacement),
@@ -1042,6 +1139,10 @@ impl WalletService {
             .as_ref()
             .map(|memo| memo.validated(chain))
             .transpose()?;
+        crate::send::scanned_payment::refuse_expired(
+            request.expires_at,
+            crate::store::now_unix() as u64,
+        )?;
         super::send_execution::validate_execution_amount(chain, &request)?;
         let state = self.app_state().await;
         if let Some(contract) = &request.contract_address {
@@ -1105,9 +1206,6 @@ impl WalletService {
             crate::send::flow::refuse_lost_payment(chain, address, token)?;
         }
         let prepared = if chain.is_evm() {
-            let endpoints = self
-                .endpoints_for(chain, &[EndpointCapability::Fee])
-                .await?;
             let mut overrides = request
                 .evm_overrides
                 .clone()
@@ -1140,25 +1238,10 @@ impl WalletService {
                     &request.amount_str,
                     request.contract_address.as_deref().zip(token_decimals),
                 )?;
+            let client = self.evm_build_client(chain).await?;
             PreparedPayload::Evm(
-                crate::api::http::race(&endpoints, |endpoint| {
-                    let sender = &sender;
-                    let to = &to;
-                    let data = &data;
-                    let overrides = &overrides;
-                    async move {
-                        crate::send::evm::prepare_transfer(
-                            &EvmClient::new(Arc::new(vec![endpoint]), chain.evm_chain_id()?),
-                            sender,
-                            to,
-                            value,
-                            data,
-                            overrides,
-                        )
-                        .await
-                    }
-                })
-                .await?,
+                crate::send::evm::prepare_transfer(&client, &sender, &to, value, &data, &overrides)
+                    .await?,
             )
         } else {
             self.prepare_staged_protocol(chain, &mut request, &sender)
@@ -1201,6 +1284,17 @@ impl WalletService {
             None => self.staged_send_review(&request).await?,
         };
         review.adopt_transfer_terms(prepared.transfer_terms(request.token_decimals));
+        if let PreparedPayload::Tron(transfer) = &prepared
+            && let Some(pool) = transfer.pool
+        {
+            review.warnings.push(ReviewWarning::SharedBandwidth {
+                burn: crate::amount::decimal::from_units(
+                    u128::from(pool.sun),
+                    u32::from(chain.native_decimals()),
+                ),
+                covered: pool.covered,
+            });
+        }
         // A stage that prices its own payload writes that fee back into the
         // request, and it is the one the review states: the quote's figure
         // was read earlier, from another answer, and the digest a signature
@@ -1217,6 +1311,12 @@ impl WalletService {
             );
         }
         if let PreparedPayload::AccountTransfer(transfer) = &prepared {
+            let networks = transfer.valid_beside(chain);
+            if !networks.is_empty() {
+                review.warnings.push(ReviewWarning::Replayable {
+                    networks: networks.to_vec(),
+                });
+            }
             // An account transfer's fee is the prepared one, and what leaves
             // the wallet every payment and that fee. A rune's send pays its
             // recipient the rune and the least output that carries it.
@@ -1225,6 +1325,7 @@ impl WalletService {
                 amount: crate::amount::decimal::from_units(u128::from(transfer.fee), decimals),
                 bound: FeeBound::Exact,
                 value: None,
+                ceiling: None,
             });
             match (&request.contract_address, request.token_decimals) {
                 (Some(_), Some(places)) => {
@@ -1266,6 +1367,7 @@ impl WalletService {
                 amount: crate::amount::decimal::from_units(u128::from(transaction.fee), decimals),
                 bound: FeeBound::Exact,
                 value: None,
+                ceiling: None,
             });
             let paid = transaction
                 .payments
@@ -1321,6 +1423,10 @@ impl WalletService {
         Ok(())
     }
 
+    /// Refuses a transaction the sender cannot pay for. One server's word
+    /// for a balance is enough: too high, and the network refuses the
+    /// transaction or reverts the transfer, paying no more than was
+    /// reviewed; too low, and nothing is sent.
     pub(super) async fn validate_evm_funds(
         &self,
         chain: Chain,

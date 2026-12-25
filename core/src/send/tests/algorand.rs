@@ -20,6 +20,7 @@ fn terms(vector: &serde_json::Value) -> AlgorandPaymentTerms<'_> {
         fee: number(vector, "fee"),
         first_valid: number(vector, "first_valid"),
         last_valid: number(vector, "last_valid"),
+        note: vector["note"].as_str().unwrap_or(""),
     }
 }
 
@@ -78,14 +79,15 @@ fn a_fee_per_byte_is_priced_as_algosdk_prices_it() {
         assert_eq!(fee, number(vector, "fee"), "{}", vector["txid"]);
         priced += 1;
     }
-    // One above the minimum, one at it.
-    assert_eq!(priced, 2);
+    // One above the minimum, one at it, one that pays for its note.
+    assert_eq!(priced, 3);
 }
 
 #[test]
 fn a_payment_the_network_would_refuse_is_not_built() {
     let vector = &vectors()[0];
     let base = || terms(vector);
+    let long = "n".repeat(1_025);
     for (why, terms) in [
         (
             "zero amount",
@@ -102,6 +104,13 @@ fn a_payment_the_network_would_refuse_is_not_built() {
             },
         ),
         ("no fee", AlgorandPaymentTerms { fee: 0, ..base() }),
+        (
+            "a note past 1,024 bytes",
+            AlgorandPaymentTerms {
+                note: &long,
+                ..base()
+            },
+        ),
         (
             "round zero",
             AlgorandPaymentTerms {

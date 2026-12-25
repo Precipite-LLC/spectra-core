@@ -13,15 +13,63 @@
 //!
 //! `core/tests/fixtures/mweb-mainnet.json` holds the mainnet blocks and the
 //! ltcd vector these are checked against.
+//!
+//! A secret here is a [`Secret`] or `Zeroizing` bytes, so every copy this
+//! module makes is wiped when it drops. What SHA-256 and the C libraries
+//! leave of one on their stack is out of reach.
 
 use std::sync::OnceLock;
 
 use num_bigint::BigUint;
 use secp256k1::{PublicKey, SECP256K1, Scalar, SecretKey};
 use sha2::{Digest, Sha256};
+use zeroize::{ZeroizeOnDrop, Zeroizing};
 
 pub(crate) use crate::api::litecoin_p2p::wire::{Commitment, RANGE_PROOF_SIZE, blake3};
+use crate::secrets::Redacted;
 use crate::send::error::SendError;
+
+/// A secret scalar — a key, a blinding factor or a nonce — nonzero and below
+/// the group order. `SecretKey` is `Copy` and never wiped, so one is held
+/// only in here: each clone is wiped when it drops, and `Debug` withholds it.
+#[derive(Clone)]
+pub(crate) struct Secret(SecretKey);
+
+impl Secret {
+    /// Move the key out of `key`, wiping it there.
+    pub(crate) fn take(key: &mut SecretKey) -> Self {
+        let taken = Self(*key);
+        key.non_secure_erase();
+        taken
+    }
+
+    pub(crate) fn random() -> Self {
+        Self(SecretKey::new(&mut rand::rngs::OsRng))
+    }
+
+    pub(crate) fn bytes(&self) -> &[u8; 32] {
+        self.0.as_ref()
+    }
+
+    /// `−key` modulo the group order.
+    pub(crate) fn negated(&self) -> Self {
+        Self(self.0.negate())
+    }
+}
+
+impl Drop for Secret {
+    fn drop(&mut self) {
+        self.0.non_secure_erase();
+    }
+}
+
+impl ZeroizeOnDrop for Secret {}
+
+impl std::fmt::Debug for Secret {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_tuple("Secret").field(&Redacted).finish()
+    }
+}
 
 /// The one-byte tags libmw hashes under.
 pub(crate) mod tag {
@@ -58,12 +106,21 @@ fn generator_j() -> &'static PublicKey {
     generator(GENERATOR_J, &J)
 }
 
-/// BLAKE3 of the tag byte, then `data`.
-pub(crate) fn hashed(tag: u8, data: &[u8]) -> [u8; 32] {
-    let mut hasher = ::blake3::Hasher::new();
+/// BLAKE3 of the tag byte, then `data`: what the protocol derives a secret
+/// from another with, so the hasher and the digest are wiped.
+pub(crate) fn hashed(tag: u8, data: &[u8]) -> Zeroizing<[u8; 32]> {
+    let mut hasher = Zeroizing::new(::blake3::Hasher::new());
     hasher.update(&[tag]);
     hasher.update(data);
-    *hasher.finalize().as_bytes()
+    let digest = Zeroizing::new(hasher.finalize());
+    Zeroizing::new(*digest.as_bytes())
+}
+
+/// The digest of a SHA-256 over a secret.
+pub(crate) fn secret_digest(hash: Sha256) -> Zeroizing<[u8; 32]> {
+    let mut digest = Zeroizing::new([0u8; 32]);
+    hash.finalize_into((&mut *digest).into());
+    digest
 }
 
 fn field_prime() -> &'static BigUint {
@@ -77,18 +134,6 @@ fn field_prime() -> &'static BigUint {
     })
 }
 
-/// The group order `n`.
-pub(crate) fn group_order() -> &'static BigUint {
-    static N: OnceLock<BigUint> = OnceLock::new();
-    N.get_or_init(|| {
-        BigUint::parse_bytes(
-            b"FFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFEBAAEDCE6AF48A03BBFD25E8CD0364141",
-            16,
-        )
-        .expect("the group order")
-    })
-}
-
 /// Euler's criterion: `y` is a nonzero square modulo `p`.
 fn is_quadratic_residue(y: &BigUint) -> bool {
     let p = field_prime();
@@ -99,14 +144,24 @@ fn y_of(point: &PublicKey) -> BigUint {
     BigUint::from_bytes_be(&point.serialize_uncompressed()[33..])
 }
 
-/// A 32-byte big-endian value below the group order, as a tweak.
-pub(crate) fn scalar(bytes: [u8; 32]) -> Result<Scalar, SendError> {
-    Scalar::from_be_bytes(bytes).map_err(|_| SendError::Internal("MWEB scalar out of range".into()))
+/// Run `f` with `bytes`, big-endian and below the group order, as a tweak,
+/// and wipe the tweak.
+fn tweaked<T>(
+    bytes: &[u8; 32],
+    f: impl FnOnce(&Scalar) -> Result<T, secp256k1::Error>,
+) -> Result<T, SendError> {
+    let mut tweak = Scalar::from_be_bytes(*bytes)
+        .map_err(|_| SendError::Internal("MWEB scalar out of range".into()))?;
+    let result = f(&tweak);
+    tweak.non_secure_erase();
+    result.map_err(internal)
 }
 
 /// A 32-byte big-endian value as a nonzero key below the group order.
-pub(crate) fn secret(bytes: [u8; 32]) -> Result<SecretKey, SendError> {
-    SecretKey::from_slice(&bytes).map_err(|_| SendError::Internal("MWEB key out of range".into()))
+pub(crate) fn secret(bytes: &[u8; 32]) -> Result<Secret, SendError> {
+    SecretKey::from_slice(bytes)
+        .map(Secret)
+        .map_err(|_| SendError::Internal("MWEB key out of range".into()))
 }
 
 fn internal(error: impl std::fmt::Display) -> SendError {
@@ -114,44 +169,49 @@ fn internal(error: impl std::fmt::Display) -> SendError {
 }
 
 pub(crate) fn mul(point: &PublicKey, by: &[u8; 32]) -> Result<PublicKey, SendError> {
-    point.mul_tweak(SECP256K1, &scalar(*by)?).map_err(internal)
+    tweaked(by, |by| point.mul_tweak(SECP256K1, by))
+}
+
+/// `by · point`, compressed: the point two sides of a key exchange share,
+/// which every secret of an output derives from.
+pub(crate) fn shared_point(point: &PublicKey, by: &Secret) -> Zeroizing<[u8; 33]> {
+    let xy = Zeroizing::new(secp256k1::ecdh::shared_secret_point(point, &by.0));
+    let mut compressed = Zeroizing::new([0u8; 33]);
+    compressed[0] = 0x02 | (xy[63] & 1);
+    compressed[1..].copy_from_slice(&xy[..32]);
+    compressed
 }
 
 pub(crate) fn add(a: &PublicKey, b: &PublicKey) -> Result<PublicKey, SendError> {
     a.combine(b).map_err(internal)
 }
 
-pub(crate) fn public(key: &SecretKey) -> PublicKey {
-    PublicKey::from_secret_key(SECP256K1, key)
+pub(crate) fn public(key: &Secret) -> PublicKey {
+    PublicKey::from_secret_key(SECP256K1, &key.0)
 }
 
 /// `a + b` modulo the group order.
-pub(crate) fn add_secrets(a: &SecretKey, b: &SecretKey) -> Result<SecretKey, SendError> {
-    a.add_tweak(&scalar(b.secret_bytes())?).map_err(internal)
+pub(crate) fn add_secrets(a: &Secret, b: &Secret) -> Result<Secret, SendError> {
+    tweaked(b.bytes(), |b| a.0.add_tweak(b)).map(Secret)
 }
 
 /// `a · b` modulo the group order.
-pub(crate) fn mul_secrets(a: &SecretKey, b: &[u8; 32]) -> Result<SecretKey, SendError> {
-    a.mul_tweak(&scalar(*b)?).map_err(internal)
+pub(crate) fn mul_secrets(a: &Secret, b: &[u8; 32]) -> Result<Secret, SendError> {
+    tweaked(b, |b| a.0.mul_tweak(b)).map(Secret)
 }
 
 /// `a − b` modulo the group order.
-pub(crate) fn sub_secrets(a: &SecretKey, b: &SecretKey) -> Result<SecretKey, SendError> {
-    a.add_tweak(&scalar(b.negate().secret_bytes())?)
-        .map_err(internal)
+pub(crate) fn sub_secrets(a: &Secret, b: &Secret) -> Result<Secret, SendError> {
+    add_secrets(a, &b.negated())
 }
 
 /// `key⁻¹ · point`: what the protocol writes `point / key`.
 pub(crate) fn div(point: &PublicKey, key: &[u8; 32]) -> Result<PublicKey, SendError> {
-    let n = group_order();
-    let k = BigUint::from_bytes_be(key);
-    if k == BigUint::default() || &k >= n {
-        return Err(SendError::Internal("MWEB scalar out of range".into()));
-    }
-    let inverse = k.modpow(&(n - 2u32), n).to_bytes_be();
-    let mut bytes = [0u8; 32];
-    bytes[32 - inverse.len()..].copy_from_slice(&inverse);
-    mul(point, &bytes)
+    let mut inverse = zkp_secret(key)?;
+    inverse
+        .inv_assign(zkp())
+        .map_err(|error| internal(format!("{error:?}")))?;
+    mul(point, &inverse.0)
 }
 
 /// A commitment to `point`: `0x08` when y is a quadratic residue, else
@@ -206,7 +266,7 @@ pub(crate) fn value_point(value: u64) -> Result<PublicKey, SendError> {
 }
 
 /// `blind·G + value·H`.
-pub(crate) fn commit(blind: &SecretKey, value: u64) -> Result<Commitment, SendError> {
+pub(crate) fn commit(blind: &Secret, value: u64) -> Result<Commitment, SendError> {
     let blinding = public(blind);
     let point = if value == 0 {
         blinding
@@ -217,15 +277,15 @@ pub(crate) fn commit(blind: &SecretKey, value: u64) -> Result<Commitment, SendEr
 }
 
 /// The switch-commitment blinding: `blind + SHA-256(commit(blind, v) ‖ blind·J)`.
-pub(crate) fn blind_switch(blind: &SecretKey, value: u64) -> Result<SecretKey, SendError> {
+pub(crate) fn blind_switch(blind: &Secret, value: u64) -> Result<Secret, SendError> {
     let mut hash = Sha256::new();
     hash.update(commit(blind, value)?.0);
-    hash.update(mul(generator_j(), &blind.secret_bytes())?.serialize());
-    add_secrets(&secret(hash.finalize().into())?, blind)
+    hash.update(mul(generator_j(), blind.bytes())?.serialize());
+    add_secrets(&secret(&secret_digest(hash))?, blind)
 }
 
 /// `commit(blind_switch(blind, value), value)`.
-pub(crate) fn switch_commit(blind: &SecretKey, value: u64) -> Result<Commitment, SendError> {
+pub(crate) fn switch_commit(blind: &Secret, value: u64) -> Result<Commitment, SendError> {
     commit(&blind_switch(blind, value)?, value)
 }
 
@@ -238,27 +298,27 @@ fn challenge(r: &[u8], key: &PublicKey, message: &[u8; 32]) -> [u8; 32] {
 }
 
 /// Sign `message` with `key`, deterministically.
-pub(crate) fn sign(key: &SecretKey, message: &[u8; 32]) -> Result<[u8; 64], SendError> {
+pub(crate) fn sign(key: &Secret, message: &[u8; 32]) -> Result<[u8; 64], SendError> {
     let mut nonce = Sha256::new();
-    nonce.update(key.secret_bytes());
+    nonce.update(key.bytes());
     nonce.update(message);
-    let mut k = secret(nonce.finalize().into())?;
+    let mut k = secret(&secret_digest(nonce))?;
     let r = public(&k);
     if !is_quadratic_residue(&y_of(&r)) {
-        k = k.negate();
+        k = k.negated();
     }
     let r_x = &r.serialize_uncompressed()[1..33];
     let e = challenge(r_x, &public(key), message);
     let s = add_secrets(&mul_secrets(key, &e)?, &k)?;
     let mut signature = [0u8; 64];
     signature[..32].copy_from_slice(r_x);
-    signature[32..].copy_from_slice(&s.secret_bytes());
+    signature[32..].copy_from_slice(s.bytes());
     Ok(signature)
 }
 
 /// Whether `signature` signs `message` under `key`.
 pub(crate) fn verify(key: &PublicKey, message: &[u8; 32], signature: &[u8; 64]) -> bool {
-    let Ok(s) = SecretKey::from_slice(&signature[32..]) else {
+    let Ok(s) = secret(signature[32..].try_into().expect("32 bytes")) else {
         return false;
     };
     let e = challenge(&signature[..32], key, message);
@@ -277,28 +337,26 @@ fn zkp() -> &'static secp256k1zkp::Secp256k1 {
     CONTEXT.get_or_init(|| secp256k1zkp::Secp256k1::with_caps(secp256k1zkp::ContextFlag::Commit))
 }
 
+/// `bytes` as secp256k1-zkp's own key, which is wiped when it drops.
+fn zkp_secret(bytes: &[u8; 32]) -> Result<secp256k1zkp::SecretKey, SendError> {
+    secp256k1zkp::SecretKey::from_slice(zkp(), bytes)
+        .map_err(|error| internal(format!("{error:?}")))
+}
+
 /// A bulletproof that the commitment to `value` under `blind` hides a value
 /// below 2^64, committing to `extra` (the output's message).
 pub(crate) fn prove_range(
     value: u64,
-    blind: &SecretKey,
+    blind: &Secret,
     extra: &[u8],
 ) -> Result<[u8; RANGE_PROOF_SIZE], SendError> {
-    let context = zkp();
-    let key = |bytes: [u8; 32]| {
-        secp256k1zkp::SecretKey::from_slice(context, &bytes)
-            .map_err(|error| internal(format!("{error:?}")))
-    };
-    let mut nonces = [[0u8; 32]; 2];
-    for nonce in &mut nonces {
-        rand::RngCore::fill_bytes(&mut rand::rngs::OsRng, nonce);
-    }
-    let proof = context
+    let (rewind_nonce, private_nonce) = (Secret::random(), Secret::random());
+    let proof = zkp()
         .bullet_proof(
             value,
-            key(blind.secret_bytes())?,
-            key(nonces[0])?,
-            key(nonces[1])?,
+            zkp_secret(blind.bytes())?,
+            zkp_secret(rewind_nonce.bytes())?,
+            zkp_secret(private_nonce.bytes())?,
             Some(extra.to_vec()),
             None,
         )

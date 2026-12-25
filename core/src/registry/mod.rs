@@ -40,14 +40,14 @@ pub(crate) use send::SUI_TRANSFER_GAS_BUDGET;
 pub(crate) use staking::StakingModel;
 pub(crate) use starknet::FEE_HEADROOM_PERCENT as STARKNET_FEE_HEADROOM_PERCENT;
 pub(crate) use substrate::SubstrateFeePayment;
-pub(crate) use tezos::{TezosNetwork, TezosProtocol};
+pub(crate) use tezos::{TezosConstants, TezosNetwork};
 #[cfg(test)]
 mod tests;
 mod tokens;
 mod utxo;
-pub(crate) use utxo::UtxoTransfer;
+pub(crate) use utxo::{UtxoReplacement, UtxoTransfer};
 mod vechain;
-pub(crate) use vechain::THOR_EXPIRATION_BLOCKS;
+pub(crate) use vechain::{THOR_BLOCK_INTERVAL_SECS, THOR_EXPIRATION_BLOCKS};
 
 pub(crate) mod cardano_asset;
 pub(crate) mod cip113;
@@ -192,7 +192,7 @@ declare_chains! {
     LineaSepolia,
     CeloSepolia,
     CronosTestnet,
-    ZkSyncEraSepolia,
+    ZkSyncEraTestnet,
     SonicTestnet,
     InkSepolia,
     XLayerTestnet,
@@ -261,6 +261,10 @@ pub enum RegistryError {
     NotIn { chain: Chain, family: &'static str },
     #[error("Zcash V5 is not active at height {0}")]
     ZcashV5Inactive(u32),
+    #[error(
+        "Zcash's upgrade at height {0} has not begun by this device's clock; check the clock and the network's endpoint"
+    )]
+    ZcashUpgradeAhead(u32),
     #[error("A Zcash transaction built at height {0} would expire past ZIP 203's bound")]
     ZcashExpiryOutOfRange(u32),
 }
@@ -592,8 +596,9 @@ pub enum PaymentMemoKind {
     /// XRP Ledger `DestinationTag`: an unsigned 32-bit integer.
     DestinationTag,
     /// A text memo: Stellar's `MEMO_TEXT`, a Cosmos or Hedera transaction's
-    /// memo and a Cardano transaction's CIP-20 message, up to the network's
-    /// `Chain::memo_text_limit` bytes of UTF-8.
+    /// memo, a Cardano transaction's CIP-20 message, a Bitcoin transaction's
+    /// `OP_RETURN` text and an Algorand transaction's note, up to the
+    /// network's `Chain::memo_text_limit` bytes of UTF-8.
     MemoText,
     /// Stellar `MEMO_ID`: an unsigned 64-bit integer.
     MemoId,

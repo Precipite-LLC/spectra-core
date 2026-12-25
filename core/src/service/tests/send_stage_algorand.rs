@@ -132,11 +132,6 @@ async fn node(ledger: Arc<Ledger>) -> MockServer {
                         "gh": "wGHE2Pwdvd7S12BL5FaOP20EGYesN73ktiC1qzkkit8=",
                     }}))
                 }
-                "/health" => reply(json!({
-                    "round": ledger.indexer_round.load(Ordering::SeqCst),
-                    "db-available": true, "is-migrating": false,
-                    "message": "", "version": "",
-                })),
                 "/v2/transactions/params" => reply(json!({
                     "fee": ledger.fee_per_byte.load(Ordering::SeqCst),
                     "min-fee": ledger.min_fee.load(Ordering::SeqCst),
@@ -144,6 +139,28 @@ async fn node(ledger: Arc<Ledger>) -> MockServer {
                     "genesis-hash": "wGHE2Pwdvd7S12BL5FaOP20EGYesN73ktiC1qzkkit8=",
                     "last-round": ledger.round.load(Ordering::SeqCst),
                 })),
+                // The indexer's search by id, dated by the last round it has
+                // read.
+                "/v2/transactions" if request.method.as_str() == "GET" => {
+                    let query: std::collections::HashMap<_, _> =
+                        request.url.query_pairs().into_owned().collect();
+                    let txid = query["txid"].as_str();
+                    let found = ledger.indexed.lock().unwrap().as_deref() == Some(txid);
+                    let transactions: Vec<_> = found
+                        .then(|| {
+                            json!({
+                                "id": txid, "confirmed-round": 67_257_650,
+                                "genesis-id": "mainnet-v1.0",
+                                "genesis-hash": "wGHE2Pwdvd7S12BL5FaOP20EGYesN73ktiC1qzkkit8=",
+                            })
+                        })
+                        .into_iter()
+                        .collect();
+                    reply(json!({
+                        "current-round": ledger.indexer_round.load(Ordering::SeqCst),
+                        "transactions": transactions,
+                    }))
+                }
                 "/v2/transactions" => {
                     assert_eq!(request.method.as_str(), "POST");
                     let txid = verified_txid(&request.body, &sender);
@@ -168,18 +185,6 @@ async fn node(ledger: Arc<Ledger>) -> MockServer {
                     let txid = path.trim_start_matches("/v2/transactions/pending/");
                     if ledger.committed.lock().unwrap().as_deref() == Some(txid) {
                         reply(json!({"confirmed-round": 67_257_700, "pool-error": "", "txn": {}}))
-                    } else {
-                        missing()
-                    }
-                }
-                _ if path.starts_with("/v2/transactions/") => {
-                    let txid = path.trim_start_matches("/v2/transactions/");
-                    if ledger.indexed.lock().unwrap().as_deref() == Some(txid) {
-                        reply(json!({"current-round": 67_300_000, "transaction": {
-                            "id": txid, "confirmed-round": 67_257_650,
-                            "genesis-id": "mainnet-v1.0",
-                            "genesis-hash": "wGHE2Pwdvd7S12BL5FaOP20EGYesN73ktiC1qzkkit8=",
-                        }}))
                     } else {
                         missing()
                     }
@@ -292,6 +297,64 @@ async fn a_bip39_wallet_signs_with_its_arc52_key() {
     assert!(ledger.submitted.lock().unwrap().is_some());
 }
 
+/// `request` with `note` in it.
+fn noted(
+    request: crate::send::SendExecutionRequest,
+    note: &str,
+) -> crate::send::SendExecutionRequest {
+    crate::send::SendExecutionRequest {
+        memo: Some(crate::send::payment_memo::PaymentMemo {
+            kind: crate::registry::PaymentMemoKind::MemoText,
+            value: note.into(),
+        }),
+        ..request
+    }
+}
+
+/// The note a payment is given is reviewed, signed and paid for by the byte
+/// where the network prices bytes, as its quote says.
+#[tokio::test]
+async fn a_payment_carries_its_note() {
+    let (phrase, address) = mnemonic(2);
+    let (_, recipient) = mnemonic(3);
+    let ledger = Ledger::new(&address);
+    ledger.fee_per_byte.store(25, Ordering::SeqCst);
+    let server = node(ledger.clone()).await;
+    let wallet = Wallet::import(Chain::Algorand, &server.uri(), Secret::Phrase(&phrase)).await;
+    let note = "deposit 104729";
+    let request = noted(wallet.request(&recipient, "1"), note);
+    let built = wallet.build(request).await.unwrap();
+    assert_eq!(
+        built.memo.as_ref().map(|memo| memo.value.as_str()),
+        Some(note)
+    );
+    let signed = wallet.sign(&built).await.unwrap();
+    wallet.broadcast(&signed).await.unwrap();
+    let submitted = ledger.submitted.lock().unwrap().clone().unwrap();
+    let field = [b"\xa4note\xc4\x0e".as_slice(), note.as_bytes()].concat();
+    assert!(submitted.windows(field.len()).any(|bytes| bytes == field));
+
+    // A payment of 1 ALGO takes 4 bytes fewer than the most one can pay,
+    // which is what a quote prices.
+    let fee = |bytes: &str| crate::send::payload::fee_units(bytes, 6).unwrap();
+    let quote = |note: &'static str| {
+        let service = wallet.service.clone();
+        let address = address.clone();
+        async move {
+            let quote = service
+                .preview_algorand_send(Chain::Algorand, &address, Some(note))
+                .await
+                .unwrap();
+            fee(&quote.estimated_network_fee)
+        }
+    };
+    let priced = quote(note).await;
+    // The note's key and value: `a4 note c4 0e` and its bytes.
+    assert_eq!(priced - quote("").await, 25 * (5 + 2 + 14));
+    let paid = built.review.network_fee.unwrap();
+    assert_eq!(fee(&paid.amount), priced - 25 * 4);
+}
+
 #[tokio::test]
 async fn what_the_network_would_refuse_is_refused_before_signing() {
     let (phrase, address) = mnemonic(2);
@@ -300,15 +363,12 @@ async fn what_the_network_would_refuse_is_refused_before_signing() {
     let server = node(ledger.clone()).await;
     let wallet = Wallet::import(Chain::Algorand, &server.uri(), Secret::Phrase(&phrase)).await;
 
-    // An asset, a memo, more than the account holds above its minimum.
+    // An asset, a note past its limit, more than the account holds above its
+    // minimum.
     let token = wallet.token_request(&recipient, "1", "31566704", 6);
     assert!(wallet.build(token).await.is_err());
-    let mut memo = wallet.request(&recipient, "1");
-    memo.memo = Some(crate::send::payment_memo::PaymentMemo {
-        kind: crate::registry::PaymentMemoKind::MemoText,
-        value: "deposit".into(),
-    });
-    assert!(wallet.build(memo).await.is_err());
+    let long = noted(wallet.request(&recipient, "1"), &"n".repeat(1_025));
+    assert!(refusal(wallet.build(long).await).contains("1 to 1024 bytes"));
     // 5 ALGO held, 0.1 kept: 4.9 less the fee is the most it sends.
     assert!(
         refusal(wallet.build(wallet.request(&recipient, "4.9")).await).contains("Insufficient")
@@ -506,6 +566,7 @@ async fn the_review_states_the_fee_the_payment_was_priced_at() {
             amount: "0.0004".into(),
             bound: FeeBound::Estimate,
             value: Some(1.0),
+            ceiling: None,
         }),
         total: Some("1.5004".into()),
         ..Default::default()
@@ -545,6 +606,7 @@ async fn the_review_states_the_fee_the_payment_was_priced_at() {
             amount: "0.001".into(),
             bound: FeeBound::Estimate,
             value: None,
+            ceiling: None,
         })
     );
     assert_eq!(built.review.total.as_deref(), Some("1.501"));
@@ -553,8 +615,10 @@ async fn the_review_states_the_fee_the_payment_was_priced_at() {
 /// A payment's first valid round is the last round a node states, held to
 /// the device's clock by the timestamp of that round's block from the same
 /// node: a round ahead of the clock has not happened, and a node a minute
-/// behind it has stopped following the chain. At signing, a node short of
-/// the first valid round by more than the round it builds next refuses it.
+/// behind it has stopped following the chain. A node that dates now a round
+/// the network has not reached is not taken where another answers with a
+/// lower one. At signing, a node short of the first valid round by more than
+/// the round it builds next refuses it.
 #[tokio::test]
 async fn a_round_away_from_the_clock_does_not_date_a_payment() {
     let (phrase, address) = mnemonic(2);
@@ -580,6 +644,20 @@ async fn a_round_away_from_the_clock_does_not_date_a_payment() {
     assert!(refusal(wallet.sign(&built).await).contains("has not reached"));
     ledger.round.store(67_257_602, Ordering::SeqCst);
     wallet.sign(&built).await.unwrap();
+
+    let other = Ledger::new(&address);
+    let other_server = node(other.clone()).await;
+    wallet.add_endpoint("algod", &other_server.uri()).await;
+    for (one, two) in [(67_257_603, 67_258_103), (67_258_103, 67_257_603)] {
+        ledger.round.store(one, Ordering::SeqCst);
+        other.round.store(two, Ordering::SeqCst);
+        let built = build().await.unwrap();
+        let prepared = wallet.service.prepared_json(&built).await;
+        assert_eq!(
+            prepared["Algorand"]["first_valid"], 67_257_603,
+            "{prepared}"
+        );
+    }
 }
 
 /// Store `id`'s artifact as if it had been built `seconds` earlier than it
@@ -612,6 +690,7 @@ fn a_window_lasts_at_least_its_rounds() {
                 fee: 1_000,
                 first_valid,
                 last_valid,
+                note: "",
             },
         )
         .unwrap()
@@ -622,9 +701,9 @@ fn a_window_lasts_at_least_its_rounds() {
     assert_eq!(earliest_expiry(built, &payment(10, 10)), 999_940);
 }
 
-/// A node and an indexer that state a payment's window has passed, the
-/// indexer with no such transaction, do not close it while the device's
-/// clock says the window cannot yet have passed; once it can, they do.
+/// An indexer that states a payment's window has passed, and holds no such
+/// transaction, does not close it while the device's clock says the window
+/// cannot yet have passed; once it can, it does.
 #[tokio::test]
 async fn servers_cannot_close_a_payment_before_its_window_can_have_passed() {
     use crate::store::persistence_models::TransactionFailure;
@@ -649,11 +728,9 @@ async fn servers_cannot_close_a_payment_before_its_window_can_have_passed() {
             .await
             .unwrap()
     };
-    let last_valid = 67_257_603 + 1_000;
-    ledger.round.store(last_valid, Ordering::SeqCst);
     ledger
         .indexer_round
-        .store(last_valid + 1_000, Ordering::SeqCst);
+        .store(67_257_603 + 2_000, Ordering::SeqCst);
 
     // Just built, and built half a minute short of the window: open.
     assert!(poll().await.is_empty());
@@ -675,9 +752,9 @@ async fn servers_cannot_close_a_payment_before_its_window_can_have_passed() {
 }
 
 /// An accepted payment that was never committed closes as failed for its
-/// expiry, once the device's clock allows it, a node is at its last valid
-/// round and an indexer that has read 20 rounds past it has no such
-/// transaction. Not before either, and not when that indexer has it.
+/// expiry, once the device's clock allows it and an indexer that has read
+/// its last valid round has no such transaction, in one answer. Not before
+/// either, and not when that indexer has it.
 #[tokio::test]
 async fn an_expired_payment_that_never_landed_closes_as_failed() {
     use crate::store::wallet_domain::TransactionStatus as Status;
@@ -715,26 +792,13 @@ async fn an_expired_payment_that_never_landed_closes_as_failed() {
     };
     let last_valid = 67_257_603 + 1_000;
 
-    // A round short of the last valid round: open, however far the indexer
-    // has read.
-    ledger.round.store(last_valid - 1, Ordering::SeqCst);
-    ledger
-        .indexer_round
-        .store(last_valid + 1_000, Ordering::SeqCst);
-    assert!(poll().await.is_empty());
-
-    // At it, with the indexer a round short of 20 past it: open.
-    ledger.round.store(last_valid, Ordering::SeqCst);
-    ledger
-        .indexer_round
-        .store(last_valid + 19, Ordering::SeqCst);
+    // An indexer a round short of the last valid round: open.
+    ledger.indexer_round.store(last_valid - 1, Ordering::SeqCst);
     assert!(poll().await.is_empty());
     assert_eq!(record(&ids[0]).await.status, Status::Pending);
 
-    // 20 past it, with the second payment indexed: the first closes.
-    ledger
-        .indexer_round
-        .store(last_valid + 20, Ordering::SeqCst);
+    // At it, with the second payment indexed: the first closes.
+    ledger.indexer_round.store(last_valid, Ordering::SeqCst);
     *ledger.indexed.lock().unwrap() = record(&ids[1]).await.transaction_hash;
     assert_eq!(poll().await.len(), 2);
     let closed = record(&ids[0]).await;

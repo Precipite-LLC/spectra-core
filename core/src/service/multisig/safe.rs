@@ -20,7 +20,9 @@ use super::{
     MultisigAccount, MultisigOutput, MultisigPermission, MultisigScheme, MultisigSigner,
     MultisigSpend, SessionBody, SessionReview, StoredSession,
 };
+use crate::api::evm_approvals::{NEVER_LAPSES, SEL_PERMIT2_APPROVE};
 use crate::api::evm_safe::{EvmAddress, SafeState};
+use crate::error::LocalizableMessage;
 use crate::send::safe::{self, SafePolicy, SafeReview, SafeSessionData, SafeTx};
 use crate::send::stages::{
     NewArtifact, PreparedPayload, SendArtifact, SendArtifactReview, StoredSend, WalletOperation,
@@ -68,11 +70,12 @@ const SEL_INCREASE_ALLOWANCE: [u8; 4] = [0x39, 0x50, 0x93, 0x51];
 /// `setApprovalForAll(address,bool)`.
 const SEL_SET_APPROVAL_FOR_ALL: [u8; 4] = [0xa2, 0x2c, 0xb4, 0x65];
 
-/// The least allowance taken as one without limit, 2⁹⁶ − 1, as in
-/// [`TokenApproval::unlimited`].
-fn unlimited_from() -> num_bigint::BigUint {
-    (num_bigint::BigUint::from(1u8) << 96u32) - 1u8
-}
+/// Permit2's `permit(address,((address,uint160,uint48,uint48),address,
+/// uint256),bytes)`.
+const SEL_PERMIT2_PERMIT: [u8; 4] = [0x2b, 0x67, 0xb5, 0x70];
+/// Permit2's `permit(address,((address,uint160,uint48,uint48)[],address,
+/// uint256),bytes)`.
+const SEL_PERMIT2_PERMIT_BATCH: [u8; 4] = [0x2a, 0x2d, 0x80, 0xd1];
 
 /// `data`'s selector and its `N` argument words, or `None` where it is any
 /// other length: what a contract makes of bytes missing or left over is its
@@ -93,12 +96,103 @@ fn address_argument(word: &[u8]) -> Option<EvmAddress> {
     address.try_into().ok()
 }
 
+/// The number a word of `BYTES` significant bytes holds, or `None` where
+/// the bytes above them are not zero.
+fn uint_argument<const BYTES: usize>(word: &[u8]) -> Option<num_bigint::BigUint> {
+    let (padding, number) = word.split_at_checked(word.len().checked_sub(BYTES)?)?;
+    padding
+        .iter()
+        .all(|byte| *byte == 0)
+        .then(|| num_bigint::BigUint::from_bytes_be(number))
+}
+
+/// Mark `output` as letting its address take `amount` of its asset.
+fn allow(output: &mut MultisigOutput, amount: &num_bigint::BigUint) {
+    output.is_allowance = true;
+    output.unlimited = crate::service::wallet_approvals::is_unlimited_allowance(amount);
+    if output.unlimited {
+        output.warnings.push(LocalizableMessage::new(
+            "%@ could take all this Safe holds of the token, now and later, without its owners signing again.",
+            [output.address.as_str()],
+        ));
+    }
+}
+
+/// The allowances the call `tx` to Permit2 gives over the Safe's tokens, one
+/// a token: `approve`, and a `permit` the Safe itself signed. `None` for any
+/// other call. Offsets are followed as the contract follows them.
+fn permit2_allowances(safe: &EvmAddress, tx: &SafeTx) -> Option<Vec<MultisigOutput>> {
+    let row = |token: &[u8],
+               spender: &[u8],
+               amount: &[u8],
+               expiration: &[u8]|
+     -> Option<MultisigOutput> {
+        let amount = uint_argument::<20>(amount)?;
+        let expiration = u64::try_from(&uint_argument::<6>(expiration)?).ok()?;
+        let mut output = MultisigOutput {
+            address: safe::address_text(&address_argument(spender)?),
+            value: amount.to_string(),
+            data: Some(format!("0x{}", hex::encode(&tx.data))),
+            asset: Some(safe::address_text(&address_argument(token)?)),
+            expires_at: (1..NEVER_LAPSES)
+                .contains(&expiration)
+                .then_some(expiration),
+            ..Default::default()
+        };
+        allow(&mut output, &amount);
+        if expiration == 0 {
+            output.warnings.push(LocalizableMessage::sentence(
+                "This allowance ends with the block that gives it.",
+            ));
+        }
+        Some(output)
+    };
+    if let Some((SEL_PERMIT2_APPROVE, [token, spender, amount, expiration])) =
+        arguments::<4>(&tx.data)
+    {
+        return Some(vec![row(token, spender, amount, expiration)?]);
+    }
+    let (selector, arguments) = tx.data.split_first_chunk::<4>()?;
+    let word = |start: usize, index: usize| {
+        let start = start.checked_add(index.checked_mul(32)?)?;
+        arguments.get(start..start.checked_add(32)?)
+    };
+    let offset = |word: &[u8]| usize::try_from(&num_bigint::BigUint::from_bytes_be(word)).ok();
+    if address_argument(word(0, 0)?)? != *safe {
+        return None;
+    }
+    match *selector {
+        SEL_PERMIT2_PERMIT => Some(vec![row(
+            word(0, 1)?,
+            word(0, 5)?,
+            word(0, 2)?,
+            word(0, 3)?,
+        )?]),
+        SEL_PERMIT2_PERMIT_BATCH => {
+            let permit = offset(word(0, 1)?)?;
+            let spender = word(permit, 1)?;
+            let details = permit.checked_add(offset(word(permit, 0)?)?)?;
+            let count = offset(word(details, 0)?)?;
+            // Every row is four words of the call's own data.
+            if count == 0 || count > arguments.len() / 128 {
+                return None;
+            }
+            (0..count)
+                .map(|index| {
+                    let detail = |part: usize| word(details, 1 + index * 4 + part);
+                    row(detail(0)?, spender, detail(1)?, detail(2)?)
+                })
+                .collect()
+        }
+        _ => None,
+    }
+}
+
 /// What the call `tx` makes of a token, read from its data alone: the
 /// tokens it moves or the allowance it gives, `None` where it is no such
 /// call. That the contract is a token is the wallet's token list's to say.
 fn token_call(safe: &EvmAddress, tx: &SafeTx) -> Option<MultisigOutput> {
     use crate::api::evm_json_rpc::{SEL_APPROVE, SEL_TRANSFER};
-    use crate::error::LocalizableMessage;
     let row = |to: EvmAddress, amount: &[u8]| MultisigOutput {
         address: safe::address_text(&to),
         value: num_bigint::BigUint::from_bytes_be(amount).to_string(),
@@ -122,14 +216,7 @@ fn token_call(safe: &EvmAddress, tx: &SafeTx) -> Option<MultisigOutput> {
     match selector {
         SEL_TRANSFER => {}
         SEL_APPROVE | SEL_INCREASE_ALLOWANCE => {
-            output.is_allowance = true;
-            output.unlimited = num_bigint::BigUint::from_bytes_be(amount) >= unlimited_from();
-            if output.unlimited {
-                output.warnings.push(LocalizableMessage::new(
-                    "%@ could take all this Safe holds of the token, now and later, without its owners signing again.",
-                    [output.address.as_str()],
-                ));
-            }
+            allow(&mut output, &num_bigint::BigUint::from_bytes_be(amount));
             if selector == SEL_INCREASE_ALLOWANCE {
                 output.warnings.push(LocalizableMessage::new(
                     "This adds to what %@ may already take.",
@@ -142,11 +229,10 @@ fn token_call(safe: &EvmAddress, tx: &SafeTx) -> Option<MultisigOutput> {
     Some(output)
 }
 
-/// What `tx` does, as its signers see it: the coin it pays, and the token
-/// its data moves or lets another take. A call core does not decode is its
-/// contract, coin and data, with a warning.
-fn outputs(safe: &EvmAddress, tx: &SafeTx) -> Vec<MultisigOutput> {
-    use crate::error::LocalizableMessage;
+/// What the call `tx`, alone or one of a batch, does, as its signers see it:
+/// the coin it pays, and the tokens its data moves or lets another take. A
+/// call core does not decode is its contract, coin and data, with a warning.
+fn outputs(chain: Chain, safe: &EvmAddress, tx: &SafeTx) -> Vec<MultisigOutput> {
     let mut coin = MultisigOutput {
         address: safe::address_text(&tx.to),
         value: tx.value.to_string(),
@@ -155,12 +241,17 @@ fn outputs(safe: &EvmAddress, tx: &SafeTx) -> Vec<MultisigOutput> {
     if tx.data.is_empty() {
         return vec![coin];
     }
-    if let Some(token) = token_call(safe, tx) {
-        return if tx.value == num_bigint::BigUint::ZERO {
-            vec![token]
-        } else {
-            vec![coin, token]
-        };
+    let tokens = if coin.address == chain.permit2_contract() {
+        permit2_allowances(safe, tx)
+    } else {
+        token_call(safe, tx).map(|token| vec![token])
+    };
+    if let Some(tokens) = tokens {
+        return (tx.value != num_bigint::BigUint::ZERO)
+            .then_some(coin)
+            .into_iter()
+            .chain(tokens)
+            .collect();
     }
     coin.data = Some(format!("0x{}", hex::encode(&tx.data)));
     coin.warnings.push(match operator_of_all(tx) {
@@ -212,7 +303,12 @@ pub(super) fn review(
         threshold: session.policy.threshold,
         signers: signers(&session.policy, &signed),
         inputs: Vec::new(),
-        outputs: outputs(&safe, &reviewed.tx),
+        outputs: reviewed
+            .tx
+            .calls()?
+            .iter()
+            .flat_map(|call| outputs(wallet.chain_id, &safe, call))
+            .collect(),
         // The executing owner pays the gas, outside the Safe: its own
         // transaction's review states it.
         fee: "0".into(),
@@ -265,27 +361,28 @@ pub(super) fn finalize(
 }
 
 impl WalletService {
-    /// The Safe's state, read from the first endpoint on the right network
-    /// that answers.
+    /// The Safe's state, which two nodes must give alike but for its
+    /// balance: that decides nothing the network does not check again, and a
+    /// payment to the Safe changes it between two honest answers.
     async fn safe_state(
         &self,
         chain: Chain,
         safe: &EvmAddress,
     ) -> Result<SafeState, SpectraBridgeError> {
-        let endpoints = self
-            .endpoints_for(chain, &[EndpointCapability::Verification])
-            .await?;
-        let safe = safe::address_text(safe);
-        crate::api::http::race(&endpoints, |endpoint| {
-            let safe = &safe;
-            async move {
-                Ok::<_, SpectraBridgeError>(
-                    EvmClient::new(Arc::new(vec![endpoint]), chain.evm_chain_id()?)
-                        .fetch_safe(safe)
-                        .await?,
-                )
-            }
-        })
+        let safe = &safe::address_text(safe);
+        self.agreed_evm_read(
+            chain,
+            EndpointCapability::Verification,
+            None,
+            |one: &SafeState, other| {
+                let balance_wei = other.balance_wei;
+                SafeState {
+                    balance_wei,
+                    ..one.clone()
+                } == *other
+            },
+            |node| async move { node.fetch_safe(safe).await },
+        )
         .await
     }
 
@@ -311,6 +408,19 @@ impl WalletService {
             return Ok(state);
         };
         Err(SpectraBridgeError::invalid(changed))
+    }
+
+    /// The nonce `wallet`'s Safe runs next.
+    pub(super) async fn safe_next_nonce(
+        &self,
+        wallet: &WalletState,
+    ) -> Result<u64, SpectraBridgeError> {
+        let state = self
+            .safe_state(wallet.chain_id, &safe_address(wallet)?)
+            .await?;
+        // A contract that is no Safe has no nonce to go by.
+        safe::policy(&state)?;
+        Ok(state.nonce)
     }
 
     pub(super) async fn safe_account(
@@ -366,7 +476,8 @@ impl WalletService {
             .iter()
             .filter_map(|session| session.data.transaction.parse().ok())
             .filter(|tx| tx.nonce >= state.nonce)
-            .filter_map(|tx| u128::try_from(&tx.value).ok())
+            .flat_map(|tx| tx.calls().unwrap_or_default())
+            .filter_map(|call| u128::try_from(&call.value).ok())
             .fold(0, u128::saturating_add);
         if state.balance_wei < value.saturating_add(committed) {
             return Err(crate::send::error::SendError::insufficient_funds().into());
@@ -440,9 +551,10 @@ impl WalletService {
                 data: safe::session_data(&safe, chain_id, &policy, &held.tx, &signatures),
                 policy,
             }));
+            stored.next_nonce = Some(state.nonce);
             return Ok(stored);
         }
-        Ok(StoredSession::new(
+        let mut stored = StoredSession::new(
             wallet,
             SessionBody::Safe(Box::new(SafeSession {
                 data: safe::session_data(
@@ -454,7 +566,9 @@ impl WalletService {
                 ),
                 policy,
             })),
-        ))
+        );
+        stored.next_nonce = Some(state.nonce);
+        Ok(stored)
     }
 
     /// An owner wallet on the Safe's network and its key: refused for a
@@ -541,6 +655,7 @@ impl WalletService {
             data: safe::session_data(&safe, chain_id, &session.policy, &reviewed.tx, &signatures),
             policy: session.policy.clone(),
         }));
+        stored.next_nonce = Some(state.nonce);
         Ok(())
     }
 
@@ -667,24 +782,10 @@ impl WalletService {
             nonce: Some(self.next_send_nonce(chain, &sender).await?),
             ..Default::default()
         };
-        let endpoints = self
-            .endpoints_for(chain, &[EndpointCapability::Fee])
-            .await?;
-        let prepared = crate::api::http::race(&endpoints, |endpoint| {
-            let (sender, safe, calldata, overrides) = (&sender, &safe, &calldata, &overrides);
-            async move {
-                crate::send::evm::prepare_transfer(
-                    &EvmClient::new(Arc::new(vec![endpoint]), chain.evm_chain_id()?),
-                    sender,
-                    safe,
-                    0,
-                    calldata,
-                    overrides,
-                )
-                .await
-            }
-        })
-        .await?;
+        let client = self.evm_build_client(chain).await?;
+        let prepared =
+            crate::send::evm::prepare_transfer(&client, &sender, &safe, 0, &calldata, &overrides)
+                .await?;
         self.validate_evm_funds(chain, &sender, &prepared).await?;
         // What the fee is out of proportion to is what the Safe pays: the
         // executing transaction itself sends nothing.
@@ -717,6 +818,31 @@ impl WalletService {
             prepared: PreparedPayload::Evm(prepared),
         })
         .await
+    }
+}
+
+/// What is said of an open session, and whether it takes signatures, where
+/// its Safe runs the nonce `next`.
+pub(super) fn queued(
+    session: &SafeSession,
+    next: Option<u64>,
+) -> (Option<LocalizableMessage>, bool) {
+    let nonce = session.data.transaction.parse().ok().map(|tx| tx.nonce);
+    match (nonce, next) {
+        (Some(nonce), Some(next)) if nonce < next => (
+            Some(LocalizableMessage::sentence(
+                "The Safe already ran a transaction at this session's nonce, this one or another in its place, so it can no longer run. Check what the Safe paid before paying again.",
+            )),
+            false,
+        ),
+        (Some(nonce), Some(next)) if nonce > next => (
+            Some(LocalizableMessage::new(
+                "The Safe runs nonce %@ next: its earlier transactions run before this one can.",
+                [next],
+            )),
+            true,
+        ),
+        _ => (None, true),
     }
 }
 

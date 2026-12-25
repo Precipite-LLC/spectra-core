@@ -3,7 +3,9 @@
 //
 // Three BIP-39 test phrases own a Safe at a fixed address, each through its
 // EVM account at m/44'/60'/0'/0/0 (viem's mnemonicToAccount). For a native
-// payment, an ERC-20 transfer and a DELEGATECALL, on Sepolia and Ethereum:
+// payment, an ERC-20 transfer, a DELEGATECALL and a MultiSendCallOnly batch
+// (protocol-kit's encodeMultiSendData; its ERC-20 and Permit2 calls encoded by
+// viem from the functions' signatures), on Sepolia and Ethereum:
 // the EIP-712 domain separator, the SafeTx struct hash and the safeTxHash,
 // each owner's EIP-712 signature (v 27/28) and eth_sign signature (v 31/32),
 // the owner-ascending signature bytes for two and three owners and the
@@ -15,7 +17,8 @@
 // encodeTransactionData) for 1.3.0 and 1.4.1, which hash alike; every
 // signature is RFC 6979 and is recovered the way checkNSignatures recovers it.
 // The singleton addresses are safe-deployments' Safe and SafeL2 for 1.3.0 and
-// 1.4.1, every deployment type, per chain id.
+// 1.4.1, every deployment type, per chain id, and the batch contracts its
+// MultiSend and MultiSendCallOnly for the same.
 const fs = require('node:fs');
 const protocolKit = require('@safe-global/protocol-kit');
 const deployments = require('@safe-global/safe-deployments');
@@ -23,12 +26,12 @@ const viem = require('viem');
 const { mnemonicToAccount } = require('viem/accounts');
 
 const {
-  EthSafeSignature, SafeProvider, buildSignatureBytes, generateEIP712Signature, generateSignature,
+  EthSafeSignature, SafeProvider, buildSignatureBytes, encodeMultiSendData, generateEIP712Signature, generateSignature,
   generateTypedData, preimageSafeTransactionHash,
 } = protocolKit;
 const {
   concat, encodeAbiParameters, encodeFunctionData, erc20Abi, getAddress, hashMessage, hashTypedData, keccak256,
-  recoverAddress, toHex,
+  parseAbi, recoverAddress, toHex,
 } = viem;
 
 const PHRASES = [
@@ -54,6 +57,40 @@ function transaction({ to, value, data, operation, nonce }) {
   return { to, value, data, operation, safeTxGas: '0', baseGas: '0', gasPrice: '0', gasToken: ZERO,
     refundReceiver: ZERO, nonce };
 }
+
+// A batch's calls: coin, an ERC-20 approval of Permit2, and what Permit2 then
+// lets a spender take (Uniswap/permit2 src/interfaces/IAllowanceTransfer.sol).
+const TOKEN = getAddress('0x1c7D4B196Cb0C7B01d743Fbc6116a902379C7238');
+const OTHER_TOKEN = getAddress('0x6666666666666666666666666666666666666666');
+const SPENDER = getAddress('0x7777777777777777777777777777777777777777');
+const PERMIT2 = getAddress('0x000000000022D473030F116dDEE9F6B43aC78BA3');
+const PERMIT2_ABI = parseAbi([
+  'struct PermitDetails { address token; uint160 amount; uint48 expiration; uint48 nonce; }',
+  'struct PermitSingle { PermitDetails details; address spender; uint256 sigDeadline; }',
+  'struct PermitBatch { PermitDetails[] details; address spender; uint256 sigDeadline; }',
+  'function approve(address token, address spender, uint160 amount, uint48 expiration)',
+  'function permit(address owner, PermitSingle permitSingle, bytes signature)',
+  'function permit(address owner, PermitBatch permitBatch, bytes signature)',
+]);
+const MAX_UINT160 = 2n ** 160n - 1n;
+const MAX_UINT48 = 2 ** 48 - 1;
+const permit2 = (functionName, args) => encodeFunctionData({ abi: PERMIT2_ABI, functionName, args });
+const BATCH = [
+  { to: DEAD, value: '10000000000000000', data: '0x' },
+  { to: TOKEN, value: '0',
+    data: encodeFunctionData({ abi: erc20Abi, functionName: 'approve', args: [PERMIT2, 2n ** 256n - 1n] }) },
+  { to: PERMIT2, value: '0', data: permit2('approve', [TOKEN, SPENDER, 1234567n, 1900000000]) },
+  { to: PERMIT2, value: '0', data: permit2('permit', [SAFE,
+    { details: { token: TOKEN, amount: MAX_UINT160, expiration: MAX_UINT48, nonce: 0 }, spender: SPENDER,
+      sigDeadline: 1900000000n }, '0x1234']) },
+  { to: PERMIT2, value: '0', data: permit2('permit', [SAFE,
+    { details: [{ token: TOKEN, amount: 5n, expiration: 0, nonce: 1 },
+      { token: OTHER_TOKEN, amount: 6n, expiration: 1900000001, nonce: 0 }], spender: SPENDER,
+    sigDeadline: 1900000000n }, '0x']) },
+  { to: OTHER_TOKEN, value: '7', data: '0x010203' },
+].map((call) => ({ ...call, operation: 0 }));
+
+const batchContract = deployments.getMultiSendCallOnlyDeployment({ version: '1.4.1', network: '1' }).defaultAddress;
 const TRANSACTIONS = [
   { name: 'native', signed: true,
     tx: transaction({ to: DEAD, value: '10000000000000000', data: '0x', operation: 0, nonce: 7 }) },
@@ -63,6 +100,10 @@ const TRANSACTIONS = [
       operation: 0, nonce: 8 }) },
   { name: 'delegatecall', signed: false,
     tx: transaction({ to: DEAD, value: '10000000000000000', data: '0x', operation: 1, nonce: 7 }) },
+  { name: 'batch', signed: true, calls: BATCH,
+    tx: transaction({ to: getAddress(batchContract), value: '0', data: encodeFunctionData({
+      abi: parseAbi(['function multiSend(bytes transactions)']), functionName: 'multiSend',
+      args: [encodeMultiSendData(BATCH)] }), operation: 1, nonce: 7 }) },
 ];
 
 // Safe.sol's getTransactionHash, written out.
@@ -132,13 +173,27 @@ function singletons() {
   return { byChain, kinds };
 }
 
+function batchContracts() {
+  const kinds = {};
+  for (const version of VERSIONS) {
+    for (const [contract, accessor] of [['MultiSend', deployments.getMultiSendDeployment],
+      ['MultiSendCallOnly', deployments.getMultiSendCallOnlyDeployment]]) {
+      for (const [type, { address }] of Object.entries(accessor({ version, released: true }).deployments)) {
+        check(getAddress(address) === address, `${address} is not checksummed`);
+        kinds[address] = { version, contract, type };
+      }
+    }
+  }
+  return kinds;
+}
+
 async function main() {
   const abis = Object.fromEntries(VERSIONS.map((version) => [version,
     deployments.getSafeSingletonDeployment({ version, released: true }).abi]));
   const transactions = [];
-  for (const { name, signed, tx } of TRANSACTIONS) {
+  for (const { name, signed, calls, tx } of TRANSACTIONS) {
     const entry = { name, ...Object.fromEntries(Object.entries(tx).map(([key, value]) =>
-      [key.replace(/[A-Z]/g, (c) => `_${c.toLowerCase()}`), value])), chains: [] };
+      [key.replace(/[A-Z]/g, (c) => `_${c.toLowerCase()}`), value])), ...(calls && { calls }), chains: [] };
     for (const chainId of CHAIN_IDS) {
       const manual = solidityHash(chainId, tx);
       const byVersion = {};
@@ -216,6 +271,7 @@ async function main() {
     transactions,
     singletons: byChain,
     singleton_kinds: kinds,
+    batch_contracts: batchContracts(),
   }, null, 2) + '\n');
 }
 

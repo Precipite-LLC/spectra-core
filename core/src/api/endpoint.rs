@@ -414,8 +414,8 @@ pub fn endpoint_capability_options(
         // A Hedera mirror node: account keys and balances, transfers, results
         // and the exchange rate a fee bound is priced at.
         HederaMirror => &[Balance, History, Fee, Verification],
-        // A mirror node's address book, whose consensus nodes take a signed
-        // transaction over gRPC.
+        // A mirror node's address book: where the reviewed consensus nodes
+        // take a signed transaction over gRPC now.
         HederaHapi => &[Broadcast],
         // An `Assets` pallet account answers for one asset id the caller names.
         SubstrateJsonRpc => &[Balance, Fee, Broadcast, Verification, Staking, TokenBalance],

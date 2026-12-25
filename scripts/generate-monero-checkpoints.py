@@ -14,8 +14,8 @@ Usage: generate-monero-checkpoints.py > core/data/monero-checkpoints.json
 import datetime, json, sys, urllib.request
 
 NODES = {
-    'monero': ['http://node.monerodevs.org:18089', 'http://node.sethforprivacy.com:18089'],
-    'monero-stagenet': ['http://node.monerodevs.org:38089', 'http://stagenet.xmr-tw.org:38081'],
+    'monero': ['https://node.sethforprivacy.com', 'https://xmr-node.cakewallet.com:18081'],
+    'monero-stagenet': ['https://stage.monero.raubritter.org', 'https://stagenet.xmr.kernal.eu:38089'],
 }
 # A height before November 2021 on each network, and the spacing: 21,600
 # blocks is 30 days at Monero's two-minute target.

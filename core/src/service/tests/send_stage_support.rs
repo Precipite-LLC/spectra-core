@@ -172,11 +172,20 @@ impl Wallet {
             })
             .await
             .unwrap();
-        assert_eq!(
-            self.service
-                .configured_api_endpoints(self.chain, api_kind, &[])
-                .await,
-            [url.trim_end_matches('/')]
+        // With the wallet's own where that serves the API too, and none of
+        // the catalog's.
+        let served = self
+            .service
+            .configured_api_endpoints(self.chain, api_kind, &[])
+            .await;
+        assert!(
+            served
+                .iter()
+                .any(|served| served == url.trim_end_matches('/'))
+                && served
+                    .iter()
+                    .all(|url| url.starts_with("http://127.0.0.1:")),
+            "{served:?}"
         );
     }
 
@@ -239,6 +248,7 @@ impl Wallet {
             coins: Vec::new(),
             additional_payments: Vec::new(),
             fee_priority: None,
+            expires_at: None,
         }
     }
 
@@ -282,7 +292,7 @@ impl Wallet {
         &self,
         artifact: &SendArtifact,
     ) -> Result<SendArtifact, SpectraBridgeError> {
-        let endpoints = self.service.send_endpoints(self.chain).await?;
+        let endpoints = self.service.send_endpoints(artifact.id.clone()).await?;
         self.service
             .broadcast_send(artifact.id.clone(), endpoints)
             .await

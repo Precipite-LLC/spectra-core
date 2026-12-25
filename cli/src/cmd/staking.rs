@@ -31,8 +31,6 @@ pub enum StakingCommand {
     Recheck(RecheckArgs),
     /// Verify an interrupted ICP stake and prepare unfunded recovery for review.
     Repair(RecheckArgs),
-    /// Broadcast endpoints that accept this network's staking protocol.
-    BroadcastEndpoints(ValidatorsArgs),
 }
 
 #[derive(Args)]
@@ -133,22 +131,7 @@ pub fn run(ctx: &Ctx, out: Out, command: StakingCommand) -> CliResult<()> {
         StakingCommand::Endpoints(args) => {
             let chain = resolve_chain(&args.chain)?;
             let endpoints = ctx.rt.block_on(ctx.service()?.staking_endpoints(chain))?;
-            out.report(&EndpointsReport {
-                chain,
-                endpoints,
-                capabilities: vec![EndpointCapability::Staking],
-            })
-        }
-        StakingCommand::BroadcastEndpoints(args) => {
-            let chain = resolve_chain(&args.chain)?;
-            let endpoints = ctx
-                .rt
-                .block_on(ctx.service()?.staking_broadcast_endpoints(chain))?;
-            out.report(&EndpointsReport {
-                chain,
-                endpoints,
-                capabilities: vec![EndpointCapability::Broadcast],
-            })
+            out.report(&EndpointsReport { chain, endpoints })
         }
         StakingCommand::Positions(args) => positions(ctx, out, args),
         StakingCommand::Build(args) => build(ctx, out, args),
@@ -181,23 +164,20 @@ impl Report for ChainsReport {
     }
 }
 
-/// The endpoints staking on a network reads from or broadcasts to.
+/// The endpoints staking on a network reads from.
 #[derive(Serialize)]
 struct EndpointsReport {
     chain: Chain,
     endpoints: Vec<String>,
-    #[serde(skip)]
-    capabilities: Vec<EndpointCapability>,
 }
 
 impl Report for EndpointsReport {
     fn render(&self) {
         println!();
-        let capabilities: Vec<&str> = self.capabilities.iter().map(|c| c.as_str()).collect();
         println!(
             "  {}  {}",
             out::chain(self.chain).bold(),
-            out::hint(&capabilities.join(" · "))
+            out::hint(EndpointCapability::Staking.as_str())
         );
         for endpoint in &self.endpoints {
             println!("  {endpoint}");
@@ -237,6 +217,9 @@ impl Report for PositionsReport {
                 amount(&position.unbonding_amount_smallest_unit),
                 amount(&position.withdrawable_amount_smallest_unit),
             );
+            if let Some(most) = &position.unstakable_amount_smallest_unit {
+                println!("     can unstake {} {symbol} now", amount(most));
+            }
             if let Some(rewards) = &position.claimable_rewards_smallest_unit {
                 println!("     rewards {} {symbol}", amount(rewards));
             }

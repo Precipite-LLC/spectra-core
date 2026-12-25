@@ -4,6 +4,7 @@ fn params() -> CardanoProtocolParams {
     CardanoProtocolParams {
         fee_per_byte: 44,
         fee_fixed: 155_381,
+        fee_per_script_byte: 15,
         coins_per_utxo_byte: 4310,
         max_tx_size: 16_384,
         max_value_size: 5000,
@@ -71,6 +72,7 @@ fn extended_witness_matches_independent_emurgo_transaction() {
             tx_index: 0,
             lovelace: 1_170_000,
             assets: vec![],
+            script_size: 0,
         }],
         outputs: vec![CardanoOutput {
             address: to,
@@ -125,6 +127,7 @@ fn native_asset_transactions_match_csl() {
                     tx_index: input["tx_index"].as_u64().unwrap() as u32,
                     lovelace: number(&input["lovelace"]),
                     assets: assets(&input["assets"]),
+                    script_size: 0,
                 })
                 .collect(),
             outputs: case["outputs"]
@@ -255,6 +258,7 @@ fn a_token_quote_carries_the_minimum_of_the_output_built() {
                 tx_index: input["tx_index"].as_u64().unwrap() as u32,
                 lovelace: number(&input["lovelace"]),
                 assets: assets(&input["assets"]),
+                script_size: 0,
             })
             .collect();
         let output = &case["outputs"][0];
@@ -366,6 +370,7 @@ fn utxo(n: u8, lovelace: u64, held: &[(&str, u64)]) -> CardanoInput {
                 quantity: *quantity,
             })
             .collect(),
+        script_size: 0,
     }
 }
 
@@ -629,6 +634,7 @@ fn cip20_messages_match_csl() {
                 tx_index: 0,
                 lovelace: number(&case["input"]["lovelace"]),
                 assets: Vec::new(),
+                script_size: 0,
             }],
             outputs: vec![
                 CardanoOutput {
@@ -756,6 +762,7 @@ fn staking_transactions_match_csl() {
                 tx_index: 0,
                 lovelace: number(&fixture["input"]["lovelace"]),
                 assets: Vec::new(),
+                script_size: 0,
             }],
             outputs: vec![CardanoOutput {
                 address: text(&fixture["sender"]),
@@ -872,4 +879,39 @@ fn a_staking_transaction_returns_its_refunds_and_rewards_as_change() {
         )
         .is_err()
     );
+}
+
+/// Conway charges a spend for the reference scripts its inputs carry, as CSL
+/// prices them; more than one transaction may carry is refused.
+#[test]
+fn spending_a_reference_script_pays_for_its_bytes() {
+    let fixture: serde_json::Value =
+        serde_json::from_str(include_str!("../../../tests/fixtures/cardano-assets.json")).unwrap();
+    let mut transaction =
+        plan(&[utxo(1, 90_000_000, &[])], CardanoTransfer::Ada(2_000_000)).unwrap();
+    let without = transaction.minimum_fee(&params()).unwrap();
+    for case in fixture["reference_script_fees"].as_array().unwrap() {
+        transaction.inputs[0].script_size = case["size"].as_u64().unwrap();
+        assert_eq!(
+            transaction.minimum_fee(&params()).unwrap() - without,
+            number(&case["fee"]),
+            "{case}"
+        );
+    }
+    transaction.inputs[0].script_size = MAX_REFERENCE_SCRIPT_BYTES + 1;
+    assert!(transaction.minimum_fee(&params()).is_err());
+}
+
+/// An output that carries a reference script is spent only where the others
+/// fall short, whatever it holds.
+#[test]
+fn a_reference_script_is_spent_only_when_needed() {
+    let mut carrying = utxo(2, 50_000_000, &[]);
+    carrying.script_size = 25_601;
+    let utxos = [carrying, utxo(1, 3_000_000, &[])];
+    let transaction = plan(&utxos, CardanoTransfer::Ada(1_500_000)).unwrap();
+    assert_eq!(transaction.inputs, utxos[1..]);
+    let transaction = plan(&utxos, CardanoTransfer::Ada(10_000_000)).unwrap();
+    assert_eq!(transaction.inputs.len(), 2);
+    assert!(transaction.fee > params().fee_fixed + 384_018);
 }

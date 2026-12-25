@@ -12,6 +12,7 @@ use serde::{Deserialize, Serialize};
 
 use super::keys::{self, StealthAddress, ViewKeys};
 use super::output::OwnedOutput;
+use super::primitives::Secret;
 use super::transaction::{self, MAX_STANDARD_INPUTS, PEGOUT_FEE_PER_KB, Plan, Spend};
 use crate::api::litecoin_p2p::wire::{MwebTx, PegOut, pegin_script};
 use crate::registry::Chain;
@@ -193,7 +194,7 @@ pub(crate) fn sign_spend(
     prepared: &PreparedMwebSpend,
     coins: &HashMap<[u8; 32], OwnedOutput>,
     view: &ViewKeys,
-    spend_secret: &[u8; 32],
+    spend_secret: &Secret,
 ) -> Result<Signed, SendError> {
     let destination = prepared.check(chain)?;
     let mut spends = Vec::new();

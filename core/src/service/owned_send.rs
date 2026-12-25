@@ -117,6 +117,8 @@ fn owned_preview(
     preview.spendable_balance = cut(&preview.spendable_balance, asset_decimals)?;
     preview.max_sendable = cut(&preview.max_sendable, asset_decimals)?;
     let network_fee = preview.estimated_network_fee.clone();
+    // The network takes no send the wallet cannot pay at its most.
+    let maximum_fee = preview.maximum_fee().to_string();
     let network_fee_value = super::valuation::display_value_of(state, &fee_asset, &network_fee);
     let amount_value = super::valuation::display_value_of(state, holding, amount);
     // No fallback to the portfolio's balance: a quote without a maximum
@@ -144,7 +146,7 @@ fn owned_preview(
                     chain_id: chain,
                     symbol: holding.symbol.clone(),
                     amount: amount.to_string(),
-                    network_fee,
+                    network_fee: maximum_fee,
                     holding_balance: holding.amount.clone(),
                     gas_balance: gas_balance(wallet, &fee_asset),
                 },
@@ -514,6 +516,14 @@ impl WalletService {
                     self.preview_ton_send(chain, &address, &destination, true, memo.as_ref())
                         .await?
                 }
+                Chain::Sui => {
+                    let sent =
+                        crate::amount::input::parse_raw_amount(&amount, u32::from(real_decimals))?;
+                    priced_for(&destination, |named| {
+                        self.preview_sui_send(chain, &address, named, Some(&token.contract), sent)
+                    })
+                    .await?
+                }
                 _ if chain.carries_ordinals() => {
                     self.preview_rune_send(
                         chain,
@@ -662,6 +672,13 @@ impl WalletService {
                 })
                 .await?
             }
+            Chain::Sui => {
+                let sent = crate::amount::input::parse_raw_amount(&amount, decimals)?;
+                priced_for(&destination, |named| {
+                    self.preview_sui_send(chain, &address, named, None, sent)
+                })
+                .await?
+            }
             // The memo entered, none being the empty text; one the build
             // refuses is priced as the longest.
             _ if chain.is_cosmos() => {
@@ -671,6 +688,10 @@ impl WalletService {
                     self.preview_cosmos_send(chain, &address, named.map(|to| (to, sent)), memo)
                 })
                 .await?
+            }
+            Chain::Algorand => {
+                let note = crate::send::payment_memo::PaymentMemo::text(memo.as_ref(), chain).ok();
+                self.preview_algorand_send(chain, &address, note).await?
             }
             _ => self.fetch_shared_send_preview(chain, address).await?,
         };
@@ -741,6 +762,7 @@ impl WalletService {
             overrides,
             memo,
             options,
+            expires_at,
         } = input;
         let preflight = self
             .send_submit_preflight(
@@ -789,7 +811,7 @@ impl WalletService {
         let shape = chain.send_execution_shape();
         let fee = preview
             .as_ref()
-            .map(|preview| preview.estimated_network_fee.clone())
+            .map(|preview| preview.maximum_fee().to_string())
             .or_else(|| shape.fee_fallback.map(str::to_string))
             .or_else(|| {
                 (shape.fee_field == crate::registry::SendFeeField::None).then(|| "0".into())
@@ -830,7 +852,8 @@ impl WalletService {
         };
         use crate::registry::SendFeeField;
         // The fee the build is held to: a signed transaction pays at most
-        // this, all a send costs beside its amount. Sui signs its own budget.
+        // this, all a send costs beside its amount. Sui signs the most the
+        // quote states as its gas budget.
         let holds_fee = (preview.is_some() || shape.fee_field != SendFeeField::None)
             && shape.fee_field != SendFeeField::GasBudget;
         let mut request = crate::send::SendExecutionRequest {
@@ -863,6 +886,7 @@ impl WalletService {
             coins: Vec::new(),
             additional_payments: Vec::new(),
             fee_priority: None,
+            expires_at,
         };
         if let Some(options) = options.filter(|options| !options.is_empty()) {
             options.apply(&mut request)?;
@@ -960,7 +984,7 @@ impl WalletService {
                 })?;
             if !pending.chain_id.is_evm() {
                 return Err(SpectraBridgeError::invalid(
-                    "A Bitcoin send is replaced at a fee rate, with build_bitcoin_replacement",
+                    "Only an EVM send is replaced from a draft of its fees",
                 ));
             }
             let state = this.app_state().await;
@@ -1045,7 +1069,7 @@ impl WalletService {
     /// misnames turns a speed-up into a second send. The proven nonce of a
     /// send signed elsewhere is kept in its record: once it is replaced no
     /// node need answer for it, and its settlement
-    /// ([`Self::settle_evm_sends`]) goes by its nonce.
+    /// ([`Self::settle_nonce_sends`]) goes by its nonce.
     async fn replaced_evm_transaction(
         &self,
         pending: &crate::service::history_derived::ReplaceableSend,
@@ -1280,21 +1304,20 @@ impl WalletService {
         self.is_own_address(chain, &destination).await
     }
 
-    /// Whether `destination` is an address of the user's on `chain`, compared
-    /// in the chain's normal form — which lowercases an all-caps bech32
-    /// address, so one typed in caps is still recognised.
+    /// Whether `destination` is an address of the user's on `chain`, however
+    /// either is spelled.
     pub(super) async fn is_own_address(
         &self,
         chain: Chain,
         destination: &str,
     ) -> Result<bool, SpectraBridgeError> {
-        let normalize = |address: &str| crate::send::flow::normalize_address(chain, address);
-        let destination = normalize(destination);
+        let account = |address: &str| crate::send::flow::account_spelling(chain, address);
+        let destination = account(destination);
         Ok(self
             .send_owned_addresses(chain)
             .await?
             .iter()
-            .any(|address| normalize(address) == destination))
+            .any(|address| account(address) == destination))
     }
 
     pub(super) async fn send_owned_addresses(

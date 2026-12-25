@@ -8,7 +8,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use crate::api::endpoint::EndpointApi;
-use crate::api::http::{HttpClient, RetryProfile, race};
+use crate::api::http::{HttpClient, RetryProfile, WEIGHED_WITHIN, answers, race};
 use crate::api::json_rpc::decode_hex;
 use crate::registry::NftStandard;
 
@@ -62,7 +62,6 @@ pub(crate) const SEL_SYMBOL: [u8; 4] = [0x95, 0xd8, 0x9b, 0x41]; // symbol()
 const SEL_NAME: [u8; 4] = [0x06, 0xfd, 0xde, 0x03]; // name()
 pub(crate) const SEL_TRANSFER: [u8; 4] = [0xa9, 0x05, 0x9c, 0xbb]; // transfer(address,uint256)
 pub(crate) const SEL_APPROVE: [u8; 4] = [0x09, 0x5e, 0xa7, 0xb3]; // approve(address,uint256)
-pub(crate) const SEL_ALLOWANCE: [u8; 4] = [0xdd, 0x62, 0xed, 0x3e]; // allowance(address,address)
 
 // ── ENS: the registry and the resolver methods a primary name is read with
 const ENS_REGISTRY: &str = "0x00000000000c2e074ec69a0dfb2997ba6c7d2e1e";
@@ -169,6 +168,15 @@ impl EvmClient {
             endpoints,
             chain_id,
             client: HttpClient::shared(),
+        }
+    }
+
+    /// This client over one of its endpoints.
+    fn node(&self, url: String) -> Self {
+        Self {
+            endpoints: std::sync::Arc::new(vec![url]),
+            chain_id: self.chain_id,
+            client: std::sync::Arc::clone(&self.client),
         }
     }
 
@@ -283,8 +291,12 @@ const SETTLED_DEPTH: u64 = 64;
 // receipts, tx nonce by hash, ENS resolution, ERC-20 balance + metadata,
 // Keyless explorer history + token transfers.
 
-/// What a fee history says a transaction pays a gas: the next block's base
-/// fee, and the tip Spectra suggests from the blocks it covers.
+/// How many servers' fees a send is priced from, where there are as many.
+pub(crate) const FEE_SERVERS: usize = 3;
+
+/// What one server says a transaction pays a gas: the next block's base fee,
+/// none on a legacy network, and the tip Spectra suggests from the blocks
+/// its fee history covers, or a legacy network's gas price.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct SuggestedFees {
     base_fee_wei: u128,
@@ -542,8 +554,42 @@ impl EvmClient {
     /// The next nonce counting only mined transactions, where
     /// [`EvmClient::fetch_nonce`] counts the pool's too.
     pub(crate) async fn fetch_latest_nonce(&self, address: &str) -> Result<u64, ApiError> {
+        self.weighed_transaction_count(address, "latest").await
+    }
+
+    /// `address`'s transaction count at `block`, which honest servers give
+    /// differently as their blocks and pools do: the highest two of them
+    /// reach, or the only answer there is. One server's word does not raise
+    /// it, since a nonce past the account's next strands the send until the
+    /// gap fills; one too low is refused by the network as used, and a send
+    /// takes its own past this wallet's pending ones.
+    async fn weighed_transaction_count(&self, address: &str, block: &str) -> Result<u64, ApiError> {
+        let mut asked = answers(
+            &self.endpoints,
+            WEIGHED_WITHIN,
+            |given: &[u64], _| {
+                given
+                    .iter()
+                    .max()
+                    .is_some_and(|most| given.iter().filter(|count| *count == most).count() > 1)
+            },
+            |url| {
+                let node = self.node(url);
+                async move { node.transaction_count(address, block).await }
+            },
+        )
+        .await;
+        asked.given.sort_unstable();
+        let reached = match asked.given[..] {
+            [.., reached, _] | [reached] => Some(reached),
+            [] => None,
+        };
+        reached.ok_or_else(|| asked.failure())
+    }
+
+    async fn transaction_count(&self, address: &str, block: &str) -> Result<u64, ApiError> {
         let result = self
-            .call("eth_getTransactionCount", json!([address, "latest"]))
+            .call("eth_getTransactionCount", json!([address, block]))
             .await?;
         parse_hex_u64(
             result
@@ -565,11 +611,7 @@ impl EvmClient {
     ) -> Result<bool, ApiError> {
         use crate::api::http::{server, servers};
         let answers = futures::future::join_all(self.endpoints.iter().map(|url| async move {
-            let node = Self {
-                endpoints: std::sync::Arc::new(vec![url.clone()]),
-                chain_id: self.chain_id,
-                client: std::sync::Arc::clone(&self.client),
-            };
+            let node = self.node(url.clone());
             node.verify_network().await?;
             if node.fetch_settled_nonce(address).await? <= nonce {
                 return Ok(false);
@@ -606,45 +648,66 @@ impl EvmClient {
     /// where a node refuses that tag, in the block [`SETTLED_DEPTH`] below
     /// its latest.
     async fn fetch_settled_nonce(&self, address: &str) -> Result<u64, ApiError> {
-        let at = |block: String| async move {
-            let result = self
-                .call("eth_getTransactionCount", json!([address, block]))
-                .await?;
-            parse_hex_u64(
-                result
-                    .as_str()
-                    .or_decode("eth_getTransactionCount: expected string")?,
-            )
-        };
-        match at("finalized".into()).await {
+        match self.transaction_count(address, "finalized").await {
             Err(ApiError::Rejected(_) | ApiError::Status { .. } | ApiError::Decode(_)) => {
                 let block = self
                     .fetch_block_number()
                     .await?
                     .saturating_sub(SETTLED_DEPTH);
-                at(format!("0x{block:x}")).await
+                self.transaction_count(address, &format!("0x{block:x}"))
+                    .await
             }
             answer => answer,
         }
     }
 
+    /// The next nonce, counting what the pools hold.
     pub async fn fetch_nonce(&self, address: &str) -> Result<u64, ApiError> {
-        let result = self
-            .call("eth_getTransactionCount", json!([address, "pending"]))
-            .await?;
-        let hex = result
-            .as_str()
-            .or_decode("eth_getTransactionCount: expected string")?;
-        parse_hex_u64(hex)
+        self.weighed_transaction_count(address, "pending").await
     }
 
-    /// The fees a transaction on this network is priced at. A legacy-only
-    /// network has one gas price, `eth_gasPrice`, which fills both fields;
-    /// the rest read the fee history of the last four blocks, its block
-    /// count a hex quantity as the method defines it (XDC and Somnia nodes
-    /// refuse a JSON number). Each is refused above the network's ceiling.
+    /// The fees a transaction on this network is priced at, from up to
+    /// [`FEE_SERVERS`] servers' suggestions, which honest ones give
+    /// differently a block apart: each part is the middle of three, the
+    /// lower of two or the only one there is, so that no one server raises
+    /// what is signed. One too low leaves the send waiting, to be sped up;
+    /// one too high is paid. Refused above the network's ceiling.
     pub async fn fetch_fee_estimate(&self) -> Result<EvmFeeEstimate, ApiError> {
         let chain = self.chain()?;
+        let asked = answers(
+            &self.endpoints,
+            WEIGHED_WITHIN,
+            |given: &[SuggestedFees], _| given.len() >= FEE_SERVERS,
+            |url| {
+                let node = self.node(url);
+                async move { node.fetch_suggested_fees(chain).await }
+            },
+        )
+        .await;
+        if asked.given.is_empty() {
+            return Err(asked.failure());
+        }
+        let middle = |part: fn(&SuggestedFees) -> u128| {
+            let mut parts: Vec<u128> = asked.given.iter().map(part).collect();
+            parts.sort_unstable();
+            parts[(parts.len() - 1) / 2]
+        };
+        let base_fee_wei = middle(|fees| fees.base_fee_wei);
+        within_ceiling(
+            chain,
+            (!chain.evm_legacy_transactions()).then_some(base_fee_wei),
+            middle(|fees| fees.priority_fee_wei),
+        )
+    }
+
+    /// What the server suggests. A legacy-only network has one gas price,
+    /// `eth_gasPrice`, and no base fee; the rest read the fee history of the
+    /// last four blocks, its block count a hex quantity as the method
+    /// defines it (XDC and Somnia nodes refuse a JSON number).
+    async fn fetch_suggested_fees(
+        &self,
+        chain: crate::registry::Chain,
+    ) -> Result<SuggestedFees, ApiError> {
         if chain.evm_legacy_transactions() {
             let result = self.call("eth_gasPrice", json!([])).await?;
             let price =
@@ -652,24 +715,15 @@ impl EvmClient {
             if price == 0 {
                 return Err(ApiError::Decode("eth_gasPrice: zero gas price".into()));
             }
-            return within_ceiling(chain, None, price);
+            return Ok(SuggestedFees {
+                base_fee_wei: 0,
+                priority_fee_wei: price,
+            });
         }
         let result = self
             .call("eth_feeHistory", json!(["0x4", "latest", [25, 75]]))
             .await?;
-        let fees = parse_fee_history(&result, chain.evm_min_priority_fee_wei())?;
-        within_ceiling(chain, Some(fees.base_fee_wei), fees.priority_fee_wei)
-    }
-
-    /// An ERC-20's raw balance and validated decimal count.
-    pub async fn fetch_erc20_balance(
-        &self,
-        contract: &str,
-        holder: &str,
-    ) -> Result<(u128, u8), ApiError> {
-        let raw = self.fetch_erc20_balance_of(contract, holder).await?;
-        let metadata = self.fetch_erc20_metadata(contract).await?;
-        Ok((raw, metadata.decimals))
+        parse_fee_history(&result, chain.evm_min_priority_fee_wei())
     }
 
     /// `balanceOf(holder)` and `decimals()` for each contract, in input order.
@@ -1119,46 +1173,6 @@ impl EvmClient {
 }
 
 impl EvmClient {
-    /// What `owner` lets each `(token, spender)` pair move, live: one
-    /// `allowance` call per pair, batched, each answering on its own.
-    pub async fn fetch_erc20_allowances(
-        &self,
-        owner: &str,
-        pairs: &[(String, String)],
-    ) -> Result<Vec<Result<num_bigint::BigUint, ApiError>>, ApiError> {
-        let word = |address: &str| {
-            format!(
-                "{:0>64}",
-                address.trim_start_matches("0x").to_ascii_lowercase()
-            )
-        };
-        let mut answers = Vec::with_capacity(pairs.len());
-        for chunk in pairs.chunks(MAX_BATCH_CALLS) {
-            let requests = chunk
-                .iter()
-                .map(|(token, spender)| {
-                    (
-                        "eth_call",
-                        json!([{
-                            "to": token,
-                            "data": format!("0x{}{}{}", hex::encode(SEL_ALLOWANCE), word(owner), word(spender)),
-                        }, "latest"]),
-                    )
-                })
-                .collect();
-            for answer in self.call_batch_each(requests).await? {
-                answers.push(answer.and_then(|value| {
-                    let bytes = decode_hex(value.as_str().or_decode("allowance: expected hex")?)?;
-                    if bytes.len() != 32 {
-                        return Err(ApiError::Decode("allowance: not one word".into()));
-                    }
-                    Ok(num_bigint::BigUint::from_bytes_be(&bytes))
-                }));
-            }
-        }
-        Ok(answers)
-    }
-
     /// Each token's symbol and decimals, batched, `None` for a contract that
     /// does not answer as an ERC-20.
     pub async fn fetch_erc20_metadata_many(
@@ -1611,6 +1625,71 @@ mod fee_history_tests {
             priced(42161, history(u128::MAX)).await,
             Err(ApiError::Rejected(_))
         ));
+    }
+
+    /// One server's fees do not price a send where there are others: each
+    /// part is the lower of two servers' and the middle of three's. (The
+    /// first answer was priced.)
+    #[tokio::test]
+    async fn a_send_is_priced_across_its_servers() {
+        let gwei: u128 = 1_000_000_000;
+        for (suggested, base, tip) in [
+            (&[(10, 1)][..], 10, 1),
+            (&[(10, 400), (90, 2)][..], 10, 2),
+            (&[(10, 400), (90, 2), (11, 3)][..], 11, 3),
+        ] {
+            let mut nodes = Vec::new();
+            for (base, tip) in suggested {
+                let quantity = |part: u128| format!("0x{:x}", part * gwei);
+                let history =
+                    json!({"baseFeePerGas": [quantity(*base)], "reward": [[quantity(*tip)]]});
+                nodes.push(fee_node("eth_feeHistory", history).await);
+            }
+            let urls = nodes.iter().map(|node| node.uri()).collect();
+            let fees = EvmClient::new(std::sync::Arc::new(urls), 1)
+                .fetch_fee_estimate()
+                .await
+                .unwrap();
+            assert_eq!(
+                (fees.max_fee_per_gas_wei, fees.priority_fee_wei),
+                ((2 * base + tip) * gwei, tip * gwei)
+            );
+        }
+    }
+
+    /// An account's nonce is the highest two servers reach, so that one
+    /// server cannot strand a send past a gap, or the only server's. (The
+    /// first answer was signed.)
+    #[tokio::test]
+    async fn a_nonce_goes_no_higher_than_two_servers_count() {
+        use wiremock::{Mock, MockServer, ResponseTemplate, matchers::body_partial_json};
+        for (counts, nonce) in [
+            (&[7][..], 7),
+            (&[9, 7][..], 7),
+            (&[9, 7, 9][..], 9),
+            (&[99, 7, 8][..], 8),
+        ] {
+            let mut nodes = Vec::new();
+            for count in counts {
+                let server = MockServer::start().await;
+                Mock::given(body_partial_json(json!({
+                    "method": "eth_getTransactionCount", "params": ["0x11", "pending"]
+                })))
+                .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                    "jsonrpc": "2.0", "id": 1, "result": format!("0x{count:x}")
+                })))
+                .mount(&server)
+                .await;
+                nodes.push(server);
+            }
+            let urls = nodes.iter().map(|node| node.uri()).collect();
+            let client = EvmClient::new(std::sync::Arc::new(urls), 1);
+            assert_eq!(
+                client.fetch_nonce("0x11").await.unwrap(),
+                nonce,
+                "{counts:?}"
+            );
+        }
     }
 
     /// A legacy network's gas price is held to the same ceiling.

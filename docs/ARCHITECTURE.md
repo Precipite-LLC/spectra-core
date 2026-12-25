@@ -97,15 +97,17 @@ the quote's own `amount` says what it priced.
 
 A staged transaction's review is one ordered list of `ReviewWarning`s and one
 `NetworkFee` marked as an estimate, exactly what is paid, or the most it can
-cost; a wallet operation's fee is read from, and validated against, its
+cost, with that most beside it where it is another figure (a Sui transfer's gas
+budget); a wallet operation's fee is read from, and validated against, its
 prepared payload. A transfer built without a quote states the fee its prepared
 payload carries. A fee of a tenth or more of everything sent is one of the
 warnings, decided by `ReviewWarning::high_fee`. Every page that reviews an
 artifact words that list and that fee the same way. What may be done next is
 `send_progress`: the next step (sign, broadcast, rebroadcast or done) and
-whether a rebroadcast, a staking repair or a status recheck applies, read from
-the artifact and its history record together. Front ends adopt it with every
-artifact they take and never derive a step from the stage.
+whether a rebroadcast, a staking repair, a status recheck or a stake's
+registration password applies, read from the artifact and its history record
+together. It names what the send does by its history record's kind. Front ends
+adopt it with every artifact they take and never derive a step from the stage.
 
 The platform registers a cache directory with `configure_network_runtime`.
 Thereafter core reconciles Tor transports on committed settings changes and
@@ -141,14 +143,34 @@ wallet removal also removes its artifacts. A signed artifact derives its
 reservations from its own prepared content (`StoredSend::reservations`), each
 spelled one way per resource, so two artifacts consuming one input or nonce
 cannot both be stored. `discard_send` deletes one that was never submitted, or
-that failed and provably expired, and gives back what it held. A reviewed
-digest commits to the exact prepared content. Signing may validate freshness
-but never changes that content; broadcast never rebuilds or signs. An attempt
-and its history record are on disk before the first request leaves. Unknown
-submission outcomes retain the same payload for inspection and explicit retry.
-On-chain status remains history's responsibility. A front end displays these
-records and forwards explicit actions; its selected checkboxes and navigation
-are view state.
+that failed and provably expired, and gives back what it held. Building a
+wallet operation again replaces the unsigned artifact of the same operation.
+
+Each row is stored with a MAC of its id, revision and content, under a key
+derived from the device key (`wallet_db/send_key.rs`), and is read only when
+it verifies: a row this device did not store is neither shown as reviewed,
+signed nor broadcast. The review digest commits to the exact prepared content
+and is what a person's confirmation names; it does not say who wrote the row.
+The MAC does not tell a row from an earlier copy of the same send. A database
+needs the platform's `SecretStore` to read or write a send, whether or not the
+wallet has a secret.
+
+`stored_sends` lists every artifact with its `send_progress`, whatever the
+wallets can send now, and apart from them each row that cannot be read, with
+what it holds and whether `discard_send` deletes it. `send_endpoints` answers
+the servers a stored send goes to by its id, for a shielded Zcash transaction
+and an ICP stake as for any other. Opening the store deletes an artifact a week
+after its last submission once its record is confirmed or failed for good
+(`sends_prune`). It is kept while another submitted send of the wallet on that
+network is unsettled, and always for a staking action, a Monero or an MWEB
+payment, and a Safe execution whose wallet has a session.
+
+Signing may validate freshness but never changes the prepared content;
+broadcast never rebuilds or signs. An attempt and its history record are on
+disk before the first request leaves. Unknown submission outcomes retain the
+same payload for inspection and explicit retry. On-chain status remains
+history's responsibility. A front end displays these records and forwards
+explicit actions; its selected checkboxes and navigation are view state.
 
 The CLI exposes `send build`, `sign`, `inspect`, `list`, `broadcast-signed`,
 `discard` and `configured-endpoints`. Unsupported protocol stages are refused
@@ -308,7 +330,7 @@ nothing else sits at the root. `registry/` is `Chain` with one `impl Chain` sibl
 (`NftStandard` in `tokens`, `xrpl_amount`, `stellar_asset`,
 `cardano_asset`), which `catalog/`, `api/` and `send/` share; `catalog/` parses the embedded `core/data/` files (chains
 with their staking copy, tokens and test-network tokens, endpoints,
-explorers, donations and restore heights);
+explorers, donations, restore heights and Hedera's consensus nodes);
 `amount/` holds exact decimals, typed input, optional presentation and
 `units_u128`, the decimal string a serialized `u128` amount is written as,
 which `api/` and `send/` share;
@@ -384,8 +406,10 @@ is a build defect.
   only under the `id` it asked with.
   `litecoin_p2p::wire` holds MWEB's wire format, which `send::litecoin_mweb`
   builds with. `price` reads market quotes and fiat rates from their
-  keyless providers, and `zcash_parameters` downloads the Sapling proving
-  parameters. A request's body is the adapter's to write: `send` hands it
+  keyless providers without telling one which of the catalog's coins are held
+  ([CHAIN-SUPPORT.md](CHAIN-SUPPORT.md#prices) lists what each is sent), and
+  `zcash_parameters` downloads the Sapling proving parameters. A request's
+  body is the adapter's to write: `send` hands it
   signed bytes or a typed transaction (`kaspa_rest::KaspaTransaction`), never
   a document in the service's schema. `send`, `staking` and `service` call `api`, never the
   other way round. It may use what sits below them: `registry`, `catalog`,
@@ -399,18 +423,29 @@ is a build defect.
   serialized to be read back by field name.
 - `api/network.rs` proves an endpoint is the network it is configured for,
   through the `verify_network` of the client of the API it speaks;
-  `asks_network` says which APIs can be asked. Its `NetworkChecks` asks each
+  `asks_network` says which APIs can be asked, all but two. Its `NetworkChecks` asks each
   endpoint once per process, before any request goes to it, and keeps the
   answer; a client never asks again before it reads. The health probe in
-  `api/health.rs` asks afresh, and reads an API's own routes only where it
-  cannot be asked. Neither decides policy: `service/network.rs` runs the
+  `api/health.rs` asks afresh, and reads an API's own routes only where the
+  endpoint names no network. Neither decides policy: `service/network.rs` runs the
   probes and records them, and a broadcast decides that only a built-in
-  endpoint may skip a network core cannot ask. Its siblings
+  endpoint may name none. Its siblings
   `network_balance`, `network_tokens`, `network_history` and `network_prices`
   own the corresponding reads and dispatch. `network_tokens::token_decimals`
   is the one reader of a token's decimals: a send asks it
   `MetadataRead::Fresh`, while a balance read may reuse the TRC-20 metadata
   other balance reads cached.
+- `api/http.rs` holds how several servers' answers make one. `race` takes the
+  first. `agreed` takes one that two servers give alike, or the only server
+  there is gives, for a value the network has one of: an ENS address, an EVM
+  token's decimals, a Safe's state (`WalletService::agreed_evm_read`).
+  `answers` collects one from each server for a rule of the caller's own, as
+  the EVM nonce and fee have in `api/evm_json_rpc.rs` and a signed send's
+  expiry has in `service/send_stage/protocols.rs`, and the newest block a
+  VeChainThor or Algorand transaction is built on (`lowest_of_two` there). Two
+  URLs of one host and port are one server. A host known to limit callers
+  without a key (`Turns::known`) is sent requests one at a time, its spacing
+  apart, in the order they were made.
 - `service/endpoint_directory.rs` routes every request. A network's
   endpoints are `EndpointRecord`s: the user's own, then the service's
   built-in ones (the catalog's; a test's loopback nodes) unless the user
@@ -458,7 +493,11 @@ is a build defect.
   `service/multisig/mod.rs` owns the records, the `multisig_sessions` table
   and the dispatch; each scheme's rules are in its
   `service/multisig/<scheme>.rs` child, which reads the network again before
-  a signature or a submission.
+  a signature or a submission. `submit_recorded` there is the one way a
+  session's transaction, or the approval that executes it, is sent: under a
+  history record whose id is the session's, stored first, which
+  `service/pending_status.rs` polls and `multisig_unlanded` closes on the
+  session's own expiry proof.
 - `send/bitcoin_wire.rs` contains only Bitcoin-format serialization.
   Other UTXO protocols must establish byte compatibility before reusing it.
   Kaspa owns its own hash preimage encoding. Solana compiles a unique account
@@ -479,7 +518,8 @@ is a build defect.
   what a scan with a wallet's own key finds — a Monero wallet's outputs, a
   Litecoin wallet's MWEB outputs — encrypted under a key derived from that
   scan key, which the SecretStore keeps device-sealed as
-  `{wallet id}.scan-key`.
+  `{wallet id}.scan-key`. librustzcash's database is plain SQLite, the
+  account's full viewing key included.
 - dApps: `send/cardano_dapp.rs` reads a Cardano dApp's transaction and
   weighs it against the wallet's addresses and keys without I/O, and
   `send/bitcoin_dapp.rs` reads a Bitcoin dApp's PSBT and signs the wallet's

@@ -189,8 +189,8 @@ pub(crate) struct TronAccountResources {
     /// The account's daily free bandwidth and what of it is used, recovered
     /// to the head block. A send counts it as paying, though it pays only
     /// while the network's shared pool of free bandwidth lasts, which no
-    /// node reports; the quote states what the send burns once that is
-    /// spent ([`crate::send::tron::bandwidth_burn_if_pool_spent`]).
+    /// node reports; the quote and the review state what the send burns once
+    /// that is spent ([`crate::send::tron::bandwidth_burn_if_pool_spent`]).
     pub free_bandwidth_limit: u64,
     pub free_bandwidth_used: u64,
     pub staked_bandwidth_limit: u64,
@@ -227,11 +227,21 @@ pub(crate) struct TronTransferCosts {
     pub token_call: Option<TokenCall>,
 }
 
+/// A token transfer to price: the contract, who it pays, the amount in base
+/// units, and the Unix time in milliseconds it can land until.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct TokenTransfer<'a> {
+    pub contract: &'a str,
+    pub to: &'a str,
+    pub amount: u128,
+    pub lands_by_ms: u64,
+}
+
 /// What a node's constant call of a token transfer found.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum TokenCall {
-    /// It completes, using this much energy, the dynamic energy model's
-    /// penalty included.
+    /// It completes, using at most this much energy until it can no longer
+    /// land, the dynamic energy model's penalty included ([`raised_energy`]).
     Uses(u64),
     /// It reverts or fails: sent, it would fail and still burn its fee.
     Fails,
@@ -262,6 +272,40 @@ fn token_call(answer: &Value) -> Result<TokenCall, ApiError> {
         .filter(|energy| (1..=i64::MAX as u64).contains(energy))
         .map(TokenCall::Uses)
         .or_decode("Tron energy estimate missing")
+}
+
+/// How finely the dynamic energy model counts a factor, java-tron's
+/// `DYNAMIC_ENERGY_FACTOR_DECIMAL`.
+const ENERGY_FACTOR_ONE: u128 = 10_000;
+
+/// The most a call that `answer` says uses `energy` can use once a
+/// maintenance has passed.
+///
+/// java-tron charges a contract's instructions their energy times its
+/// factor, whose excess over one is the `energy_penalty` of the answer
+/// (`VM.play`). The factor holds between maintenances; at one it grows by at
+/// most `getDynamicEnergyIncreaseFactor` of itself, to an excess of
+/// `getDynamicEnergyMaxFactor` at most
+/// (`ContractStateCapsule.catchUpToCycle`). A contract already there, as
+/// mainnet's USDT is, costs no more after one.
+fn raised_energy(energy: u64, answer: &Value, parameters: &Value) -> Result<u64, ApiError> {
+    let parameter = |name: &str| chain_parameter(parameters, name).map(u128::from);
+    // Protobuf omits a zero.
+    let penalty = match answer.get("energy_penalty") {
+        None => 0,
+        Some(penalty) => penalty
+            .as_u64()
+            .filter(|penalty| *penalty <= energy)
+            .or_decode("Invalid Tron energy penalty")?,
+    };
+    let grown =
+        u128::from(energy) * (ENERGY_FACTOR_ONE + parameter("getDynamicEnergyIncreaseFactor")?);
+    let highest = u128::from(energy - penalty)
+        * (ENERGY_FACTOR_ONE + parameter("getDynamicEnergyMaxFactor")?);
+    let raised = grown.min(highest).div_ceil(ENERGY_FACTOR_ONE);
+    Ok(u64::try_from(raised)
+        .map_err(|_| ApiError::decode("Tron energy estimate overflow"))?
+        .max(energy))
 }
 
 /// An account's resources, from its `getaccountresource` answer, and the
@@ -792,14 +836,15 @@ impl TronHttpClient {
     }
 
     /// What a transfer from `owner` costs, read from one verified node: to
-    /// `recipient` when one is named, and for a token what its call does,
-    /// `token` naming the contract, the address it pays and the amount in
-    /// base units.
+    /// `recipient` when one is named, and for a `token` what its call does.
+    /// Where the network's next maintenance comes before the token transfer
+    /// can no longer land, its call is priced at the most that maintenance
+    /// can make it use ([`raised_energy`]).
     pub(crate) async fn fetch_transfer_costs(
         &self,
         owner: &str,
         recipient: Option<&str>,
-        token: Option<(&str, &str, u128)>,
+        token: Option<TokenTransfer<'_>>,
     ) -> Result<TronTransferCosts, ApiError> {
         race(&self.endpoints, |endpoint| async move {
             let node = Self::new(std::sync::Arc::new(vec![endpoint]));
@@ -816,15 +861,27 @@ impl TronHttpClient {
                     }
                 },
                 async {
-                    match token {
-                        Some((contract, to, amount)) => node
-                            .trc20_transfer_call(contract, owner, to, amount)
-                            .await
-                            .map(Some),
+                    match &token {
+                        Some(token) => tokio::try_join!(
+                            node.trc20_transfer_call(owner, token),
+                            node.next_maintenance_ms(),
+                        )
+                        .map(Some),
                         None => Ok(None),
                     }
                 },
             )?;
+            let token_call = match (&token, token_call) {
+                (Some(token), Some((answer, maintenance_ms))) => {
+                    Some(match self::token_call(&answer)? {
+                        TokenCall::Uses(energy) if maintenance_ms < token.lands_by_ms => {
+                            TokenCall::Uses(raised_energy(energy, &answer, &parameters)?)
+                        }
+                        call => call,
+                    })
+                }
+                _ => None,
+            };
             let recipient_activated = match (recipient, recipient_account) {
                 (Some(recipient), Some(answer)) => {
                     account_balance(&answer, recipient)?;
@@ -853,29 +910,36 @@ impl TronHttpClient {
         .await
     }
 
-    /// A node's constant call of `contract`'s `transfer(to, amount)` from
-    /// `owner`, against the chain as it stands.
+    /// A node's answer to a constant call of the contract's
+    /// `transfer(to, amount)` from `owner`, against the chain as it stands.
     async fn trc20_transfer_call(
         &self,
-        contract: &str,
         owner: &str,
-        to: &str,
-        amount: u128,
-    ) -> Result<TokenCall, ApiError> {
-        let to = tron_base58_to_evm_hex(to).map_err(ApiError::invalid)?;
-        let answer = self
-            .post(
-                "/wallet/triggerconstantcontract",
-                &json!({
-                    "owner_address": owner,
-                    "contract_address": contract,
-                    "function_selector": "transfer(address,uint256)",
-                    "parameter": format!("{to:0>64}{amount:064x}"),
-                    "visible": true
-                }),
-            )
-            .await?;
-        token_call(&answer)
+        token: &TokenTransfer<'_>,
+    ) -> Result<Value, ApiError> {
+        let to = tron_base58_to_evm_hex(token.to).map_err(ApiError::invalid)?;
+        let amount = token.amount;
+        self.post(
+            "/wallet/triggerconstantcontract",
+            &json!({
+                "owner_address": owner,
+                "contract_address": token.contract,
+                "function_selector": "transfer(address,uint256)",
+                "parameter": format!("{to:0>64}{amount:064x}"),
+                "visible": true
+            }),
+        )
+        .await
+    }
+
+    /// When the network's next maintenance is due, in Unix milliseconds: the
+    /// first block dated then or later runs it (`Manager.processBlock`).
+    async fn next_maintenance_ms(&self) -> Result<u64, ApiError> {
+        self.post("/wallet/getnextmaintenancetime", &json!({}))
+            .await?
+            .get("num")
+            .and_then(Value::as_u64)
+            .or_decode("Tron names no next maintenance")
     }
 
     /// An account's owner and active permissions and its balance, read
@@ -1553,6 +1617,55 @@ mod transfer_cost_tests {
         }
     }
 
+    /// When the node's next maintenance is due.
+    const MAINTENANCE_MS: u64 = 1_798_178_400_000;
+
+    /// A transfer of 7 to the recipient that can land until `lands_by_ms`.
+    fn token(lands_by_ms: u64) -> TokenTransfer<'static> {
+        TokenTransfer {
+            contract: CONTRACT,
+            to: RECIPIENT,
+            amount: 7,
+            lands_by_ms,
+        }
+    }
+
+    /// The energy a maintenance can raise a call to: a fifth more, its factor
+    /// growing by a fifth, but no more than its own energy at the highest
+    /// factor, where mainnet's USDT already is; never less than it uses now.
+    #[test]
+    fn a_maintenance_raises_a_call_s_energy_to_at_most_the_highest_factor() {
+        let parameters = json!({"chainParameter": [
+            {"key": "getDynamicEnergyIncreaseFactor", "value": 2_000},
+            {"key": "getDynamicEnergyMaxFactor", "value": 34_000}]});
+        for (answer, raised) in [
+            (json!({"energy_used": 64_285}), Some(77_142)),
+            // Three times its own energy, and near 4.4 times.
+            (
+                json!({"energy_used": 30_000, "energy_penalty": 20_000}),
+                Some(36_000),
+            ),
+            (
+                json!({"energy_used": 40_000, "energy_penalty": 30_000}),
+                Some(44_000),
+            ),
+            // Mainnet's USDT.
+            (
+                json!({"energy_used": 64_285, "energy_penalty": 49_635}),
+                Some(64_460),
+            ),
+            (json!({"energy_used": 100, "energy_penalty": 90}), Some(100)),
+            (json!({"energy_used": 100, "energy_penalty": 101}), None),
+        ] {
+            let energy = answer["energy_used"].as_u64().unwrap();
+            assert_eq!(
+                raised_energy(energy, &answer, &parameters).ok(),
+                raised,
+                "{answer}"
+            );
+        }
+    }
+
     /// A node answering for `recipient`'s account with `answer`, and for the
     /// owner's, its resources, the network's prices and the token call.
     async fn node(recipient: Value) -> MockServer {
@@ -1573,7 +1686,9 @@ mod transfer_cost_tests {
                         {"key": "getEnergyFee", "value": 100},
                         {"key": "getCreateAccountFee", "value": 100_000},
                         {"key": "getCreateNewAccountBandwidthRate", "value": 1},
-                        {"key": "getCreateNewAccountFeeInSystemContract", "value": 1_000_000}]}),
+                        {"key": "getCreateNewAccountFeeInSystemContract", "value": 1_000_000},
+                        {"key": "getDynamicEnergyIncreaseFactor", "value": 2_000},
+                        {"key": "getDynamicEnergyMaxFactor", "value": 34_000}]}),
                     "/wallet/triggerconstantcontract" => {
                         // `transfer(RECIPIENT, 7)` from the owner, nothing else.
                         assert_eq!(body["owner_address"], OWNER);
@@ -1590,6 +1705,7 @@ mod transfer_cost_tests {
                         json!({"result": {"result": true}, "energy_used": 64_285,
                             "transaction": {"ret": [{}]}})
                     }
+                    "/wallet/getnextmaintenancetime" => json!({"num": MAINTENANCE_MS}),
                     other => panic!("unexpected Tron request {other}"),
                 })
             })
@@ -1613,7 +1729,7 @@ mod transfer_cost_tests {
             let server = node(answer.clone()).await;
             let client = TronHttpClient::new(Arc::new(vec![server.uri()]));
             let costs = client
-                .fetch_transfer_costs(OWNER, Some(RECIPIENT), Some((CONTRACT, RECIPIENT, 7)))
+                .fetch_transfer_costs(OWNER, Some(RECIPIENT), Some(token(MAINTENANCE_MS)))
                 .await;
             let Some(activated) = activated else {
                 assert!(costs.is_err(), "{answer}");
@@ -1642,6 +1758,14 @@ mod transfer_cost_tests {
                 (100_000, 1, 1_000_000)
             );
         }
+        let server = node(json!({})).await;
+        let client = TronHttpClient::new(Arc::new(vec![server.uri()]));
+        // One that can still land once the maintenance has run.
+        let costs = client
+            .fetch_transfer_costs(OWNER, None, Some(token(MAINTENANCE_MS + 1)))
+            .await
+            .unwrap();
+        assert_eq!(costs.token_call, Some(TokenCall::Uses(77_142)));
         let server = node(json!({})).await;
         let costs = TronHttpClient::new(Arc::new(vec![server.uri()]))
             .fetch_transfer_costs(OWNER, None, None)

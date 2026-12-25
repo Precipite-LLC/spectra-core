@@ -183,21 +183,23 @@ impl WalletService {
         chain: Chain,
         stored: &StoredSend,
     ) -> Result<bool, SpectraBridgeError> {
-        let endpoints = self
-            .endpoints_for(chain, &[EndpointCapability::Verification])
-            .await?;
-        Ok(match &stored.prepared {
-            PreparedPayload::Cardano(prepared) => {
-                KoiosClient::new(endpoints).fetch_latest_slot().await? >= prepared.ttl
-            }
-            _ => false,
+        let PreparedPayload::Cardano(prepared) = &stored.prepared else {
+            return Ok(false);
+        };
+        self.agreed_expiry(chain, |node| async move {
+            Ok(KoiosClient::new(node).fetch_latest_slot().await? >= prepared.ttl)
         })
+        .await
     }
 
     /// Whether a signed transaction that a status read did not find landed:
     /// a verified node whose tip is [`STABILITY_WINDOW_SLOTS`] past its
-    /// `ttl`, and which holds one of its inputs unspent, proves it never
-    /// did. A block takes a transaction only in a slot before its `ttl`
+    /// `ttl`, which holds one of its inputs unspent and has no such
+    /// transaction, proves it never did. The confirmations it counts of the
+    /// transaction that made that input, in the answer that says it has no
+    /// record of this one, put the chain it read at that tip or past it,
+    /// whichever server behind the address answered. A block takes a
+    /// transaction only in a slot before its `ttl`
     /// (`inInterval` of the ledger's `ValidityInterval`), a transaction that
     /// lands spends every input it names, and no block that old is rolled
     /// back. The same node holding the transaction gives its outcome. Open
@@ -208,7 +210,6 @@ impl WalletService {
         chain: Chain,
         stored: &StoredSend,
     ) -> Result<crate::service::pending_status::UnlandedSend, SpectraBridgeError> {
-        use crate::api::transaction_status::TransactionStatus;
         use crate::service::pending_status::UnlandedSend;
         let PreparedPayload::Cardano(prepared) = &stored.prepared else {
             return Ok(UnlandedSend::Open);
@@ -220,6 +221,19 @@ impl WalletService {
         else {
             return Ok(UnlandedSend::Open);
         };
+        self.cardano_expired(chain, prepared, hash).await
+    }
+
+    /// [`Self::cardano_unlanded`], of a transaction with no stored send, as
+    /// a multisig session's is.
+    pub(in crate::service) async fn cardano_expired(
+        &self,
+        chain: Chain,
+        prepared: &crate::send::cardano::PreparedCardanoTransaction,
+        hash: &str,
+    ) -> Result<crate::service::pending_status::UnlandedSend, SpectraBridgeError> {
+        use crate::api::transaction_status::TransactionStatus;
+        use crate::service::pending_status::UnlandedSend;
         let closes = prepared.ttl.saturating_add(STABILITY_WINDOW_SLOTS);
         let inputs: Vec<String> = prepared
             .inputs
@@ -233,7 +247,8 @@ impl WalletService {
             let inputs = &inputs;
             async move {
                 let node = KoiosClient::new(Arc::new(vec![endpoint]));
-                if node.fetch_latest_slot().await? < closes {
+                let (slot, height) = node.fetch_tip().await?;
+                if slot < closes {
                     return Err(ApiError::rejected(
                         "Cardano node's tip has not settled the transaction's expiry",
                     ));
@@ -242,17 +257,18 @@ impl WalletService {
                     TransactionStatus::Pending => {}
                     status => return Ok(UnlandedSend::Landed(status)),
                 }
-                if node
-                    .fetch_outputs(inputs)
-                    .await?
-                    .iter()
-                    .any(|(_, spent)| !spent)
-                {
-                    Ok(UnlandedSend::Expired)
-                } else {
-                    Err(ApiError::rejected(
+                let Some((source, mined)) = node.fetch_unspent_source(inputs).await? else {
+                    return Err(ApiError::rejected(
                         "Cardano node holds none of the transaction's inputs unspent",
-                    ))
+                    ));
+                };
+                match node.fetch_confirmations([hash, &source]).await? {
+                    [None, Some(since)] if mined.saturating_add(since) >= height => {
+                        Ok(UnlandedSend::Expired)
+                    }
+                    _ => Err(ApiError::rejected(
+                        "Cardano node has not read the block that settles the transaction's expiry",
+                    )),
                 }
             }
         })
@@ -357,13 +373,10 @@ impl WalletService {
     /// account's used addresses, with the assets each holds and where its
     /// key is: those a transaction may spend, then those held back.
     ///
-    /// An output that carries a reference script is held back. Conway charges
-    /// every transaction that spends one for the script's bytes, 15 lovelace
-    /// each and a fifth more for each 25,600 (`getConwayMinFeeTx`), beside
-    /// the linear fee [`crate::send::cardano`] prices, and Koios gives no size
-    /// for a native script. Whoever put a script there meant it to stay, and
-    /// anyone can send such an output to any address, so one is never spent
-    /// rather than have the node refuse the send it was selected for.
+    /// Spending an output that carries a reference script pays for the
+    /// script's bytes, so one is held back where Koios's answer does not
+    /// prove how many they are, or where they and those of the outputs before
+    /// it are more than one transaction may carry.
     async fn cardano_unspent(
         &self,
         chain: Chain,
@@ -382,15 +395,26 @@ impl WalletService {
         let owned = self
             .cardano_owned_addresses(&client, chain, address)
             .await?;
-        let (held_back, spendable): (Vec<_>, Vec<_>) = client
+        let mut script_bytes = 0;
+        let (mut spendable, mut held_back) = (Vec::new(), Vec::new());
+        for utxo in client
             .fetch_utxos(&crate::service::cardano_account::addresses(&owned))
             .await?
-            .into_iter()
-            .partition(|utxo| utxo.reference_script);
-        let inputs = |utxos: Vec<crate::api::koios::CardanoUtxo>| {
+        {
+            match utxo.script_size {
+                Some(size)
+                    if size <= crate::send::cardano::MAX_REFERENCE_SCRIPT_BYTES - script_bytes =>
+                {
+                    script_bytes += size;
+                    spendable.push((utxo, size));
+                }
+                size => held_back.push((utxo, size.unwrap_or_default())),
+            }
+        }
+        let inputs = |utxos: Vec<(crate::api::koios::CardanoUtxo, u64)>| {
             utxos
                 .into_iter()
-                .map(|utxo| {
+                .map(|(utxo, script_size)| {
                     let path = owned
                         .iter()
                         .find(|owned| owned.address == utxo.address)
@@ -411,6 +435,7 @@ impl WalletService {
                         tx_hash: utxo.tx_hash,
                         tx_index: utxo.tx_index,
                         lovelace: utxo.lovelace,
+                        script_size,
                     })
                 })
                 .collect::<Result<Vec<_>, SpectraBridgeError>>()

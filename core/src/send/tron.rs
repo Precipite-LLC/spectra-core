@@ -39,7 +39,8 @@ fn fee_overflow() -> SendError {
 /// `getaccountresource` answers an `AccountResourceMessage`, which has no
 /// field for it, and `getchainparameters` does not list it. Where free
 /// bandwidth is counted, [`bandwidth_burn_if_pool_spent`] is what the
-/// transaction burns once the pool is spent, which its quote states.
+/// transaction burns once the pool is spent, which its quote and its review
+/// state.
 pub(crate) fn bandwidth_burn(costs: &TronTransferCosts, bytes: u64) -> Result<u64, SendError> {
     let resources = &costs.resources;
     let staked = resources
@@ -288,6 +289,49 @@ pub(crate) fn token_funds_required(
         .ok_or_else(fee_overflow)
 }
 
+/// Refuse a balance short of what a TRC-20 transfer must hold
+/// ([`token_funds_required`]) beside `other_fees`, naming the bandwidth it
+/// holds in reserve apart from the fee it burns.
+pub(crate) fn require_token_funds(
+    chain: crate::registry::Chain,
+    costs: &TronTransferCosts,
+    bytes: u64,
+    energy: u64,
+    other_fees: u64,
+) -> Result<(), SendError> {
+    let required = token_funds_required(costs, bytes, energy)?
+        .checked_add(other_fees)
+        .ok_or_else(fee_overflow)?;
+    if costs.balance_sun >= required {
+        return Ok(());
+    }
+    let coin = |sun: u64| {
+        crate::amount::decimal::from_units(u128::from(sun), u32::from(chain.native_decimals()))
+    };
+    let symbol = chain.coin_symbol();
+    Err(match bandwidth_burn_if_pool_spent(costs, bytes)? {
+        Some(reserve) => SendError::refused(
+            "Insufficient %@: this transfer burns %@ %@ and must hold %@ %@ more, which its bandwidth burns if the network's shared pool of free bandwidth is spent.",
+            [
+                symbol,
+                coin(required - reserve).as_str(),
+                symbol,
+                coin(reserve).as_str(),
+                symbol,
+            ],
+        ),
+        None => SendError::refused(
+            "Insufficient %@ for the %@ network fee (%@ %@).",
+            [
+                symbol,
+                chain.chain_display_name(),
+                coin(required).as_str(),
+                symbol,
+            ],
+        ),
+    })
+}
+
 /// The bandwidth `transfer` from `from` takes, signed under `permission_id`
 /// with a timestamp of `timestamp_ms`: its size before a block is read, as
 /// a block reference's own fields are of fixed size.
@@ -395,6 +439,20 @@ pub(crate) struct PreparedTronTransfer {
     owner: [u8; 21],
     pub(crate) raw: Vec<u8>,
     pub(crate) reference: RawReference,
+    /// What an ordinary send's review states beside its fee, where free
+    /// bandwidth pays for its bandwidth.
+    pub(crate) pool: Option<PoolBurn>,
+}
+
+/// What a transfer whose bandwidth free bandwidth pays for burns beside its
+/// fee once the network's shared pool of free bandwidth is spent
+/// ([`bandwidth_burn_if_pool_spent`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub(crate) struct PoolBurn {
+    pub sun: u64,
+    /// Whether the balance pays it too. A TRX transfer whose balance does
+    /// not is dropped unsent, and a token transfer is refused.
+    pub covered: bool,
 }
 
 fn address(value: &str) -> Result<[u8; 21], SendError> {
@@ -602,6 +660,7 @@ pub(crate) fn encode_with_json(
             owner,
             raw,
             reference: *reference,
+            pool: None,
         },
         body,
     ))

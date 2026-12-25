@@ -48,7 +48,7 @@ impl WalletService {
             inputs.iter().map(|input| input.utxo.value),
         )?;
         if inputs.is_empty() {
-            return Err(match held.is_empty() {
+            return Err(match held.signed.is_empty() {
                 true => SpectraBridgeError::failure("No spendable inputs"),
                 false => utxo::short_of_held(
                     crate::send::error::SendError::insufficient_funds().into(),
@@ -273,6 +273,22 @@ fn canonical_fee(
         return Err(SpectraBridgeError::invalid("Invalid fee rate"));
     }
     Ok(fee)
+}
+
+/// The fee of a transparent transaction spending `inputs` to one output of
+/// `script`: the network's static fee, at least 1 sat/vB, as
+/// [`canonical_fee`] prices one without a reviewed rate.
+pub(super) fn sole_output_fee(
+    chain: Chain,
+    inputs: &[UtxoPreparedInput],
+    script: &[u8],
+) -> Result<u64, SpectraBridgeError> {
+    let vsize = crate::send::litecoin::estimate_ltc_vsize(
+        inputs.iter().map(|i| i.utxo.script_pubkey.as_slice()),
+        script.len(),
+        None,
+    )?;
+    Ok(super::utxo::fee_or_static(chain, None)?.max(vsize))
 }
 
 /// Exact decimal sat/vB multiplication, rounded up once to whole satoshis.

@@ -29,6 +29,7 @@ fn an_xrp_reserve_is_its_base_and_an_increment_per_object() {
             owned_objects: 3,
             object_reserve: "0.6".into(),
             total_reserve: "1.6".into(),
+            offers_sell: None,
             spendable: "23.4".into(),
         }
     );
@@ -96,10 +97,17 @@ fn a_stellar_reserve_counts_sponsorships() {
 }
 
 /// Stellar: what the account's open offers sell from its lumens is not
-/// spendable either, as stellar-core's available balance keeps it (before,
-/// the page showed the balance above the reserve alone).
+/// spendable either, as stellar-core's available balance keeps it, and has
+/// its own line, so that the balance less the reserve and that line is what
+/// the page calls spendable. An account whose offers sell none has no line.
 #[test]
 fn a_stellar_account_spends_nothing_its_offers_sell() {
+    let offers = |liabilities| match stellar(200_000_000, liabilities, (3, 0, 0), false).unwrap() {
+        NetworkAccount::Reserve { offers_sell, .. } => offers_sell,
+        _ => unreachable!(),
+    };
+    assert_eq!(offers(125_000_000).as_deref(), Some("12.5"));
+    assert_eq!(offers(0), None);
     // 20 XLM, an offer among its three subentries selling 12.5 of them.
     assert_eq!(
         reserve(stellar(200_000_000, 125_000_000, (3, 0, 0), false).unwrap()),

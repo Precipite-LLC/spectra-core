@@ -149,8 +149,8 @@ fn a_reviewed_session_executes_as_protocol_kit_encodes_it() {
     );
 }
 
-/// Refused: another Safe, network or version, a delegate call, a gas
-/// refund, a signature by someone who is no owner, one named for another
+/// Refused: another Safe, network or version, a delegate call to an account
+/// that is no batch contract, a gas refund, a signature by someone who is no owner, one named for another
 /// owner, an owner twice, and approved-hash or contract signatures.
 #[test]
 fn foreign_and_unverifiable_sessions_are_refused() {
@@ -264,6 +264,98 @@ fn a_call_to_the_safe_itself_is_refused() {
     assert!(reviewed(&SafeTx::call(safe, 0, Vec::new(), 7)).is_ok());
     // protocol-kit's ERC-20 transfer, to the token's contract.
     assert!(reviewed(&tx(&fixture["transactions"][1])).is_ok());
+}
+
+/// A delegate call to any of Safe's own batch contracts is the plain calls
+/// protocol-kit packed into it. One to another contract, one that carries a
+/// value, one with a delegate call inside, one that calls the Safe itself and
+/// one not written as the ABI has it are refused.
+#[test]
+fn a_batch_is_the_plain_calls_it_makes_or_is_refused() {
+    let fixture = fixture();
+    let safe = parse_address(fixture["safe"].as_str().unwrap()).unwrap();
+    let vector = &fixture["transactions"][3];
+    let batch = tx(vector);
+    let expected: Vec<SafeTx> = vector["calls"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|call| {
+            let to = parse_address(call["to"].as_str().unwrap()).unwrap();
+            let value = text(&call["value"]).parse().unwrap();
+            SafeTx::call(to, value, bytes(&call["data"]), batch.nonce)
+        })
+        .collect();
+    let contracts = fixture["batch_contracts"].as_object().unwrap();
+    assert_eq!(contracts.len(), BATCH_CONTRACTS.len());
+    for contract in contracts.keys() {
+        let to = parse_address(contract).unwrap();
+        let batch = SafeTx {
+            to,
+            ..batch.clone()
+        };
+        assert_eq!(batch.calls().unwrap(), expected, "{contract}");
+        // Called rather than delegated to, it runs nothing as the Safe.
+        let called = SafeTx {
+            operation: 0,
+            ..batch
+        };
+        assert_eq!(called.calls().unwrap(), std::slice::from_ref(&called));
+    }
+
+    let chain_id = 11_155_111;
+    let policy = policy(&fixture, "1.4.1");
+    let refusal = |tx: &SafeTx| {
+        let data = session_data(&safe, chain_id, &policy, tx, &[]);
+        review(&policy, &safe, chain_id, &data)
+            .unwrap_err()
+            .to_string()
+    };
+    let foreign = SafeTx {
+        to: [0x11; 20],
+        ..batch.clone()
+    };
+    let paying = SafeTx {
+        value: BigUint::from(1u8),
+        ..batch.clone()
+    };
+    assert!(refusal(&foreign).contains("A delegate call"));
+    assert!(refusal(&paying).contains("A delegate call"));
+    let with = |alter: &dyn Fn(&mut Vec<u8>)| {
+        let mut altered = batch.clone();
+        alter(&mut altered.data);
+        altered
+    };
+    // The first call starts after the selector, the offset and the length.
+    const FIRST: usize = 4 + 64;
+    let delegating = with(&|data: &mut Vec<u8>| data[FIRST] = 1);
+    assert!(refusal(&delegating).contains("A delegate call"));
+    // The second call, which carries data, follows the first's 85 bytes.
+    let inward = with(&|data: &mut Vec<u8>| data[FIRST + 86..FIRST + 106].copy_from_slice(&safe));
+    assert!(refusal(&inward).contains("A call to the Safe itself"));
+    let malformed: [(&str, &dyn Fn(&mut Vec<u8>)); 6] = [
+        ("cut short", &|data: &mut Vec<u8>| {
+            data.truncate(data.len() - 32)
+        }),
+        ("bytes after it", &|data: &mut Vec<u8>| {
+            data.extend([0u8; 32])
+        }),
+        ("padding that is not zero", &|data: &mut Vec<u8>| {
+            *data.last_mut().unwrap() = 1
+        }),
+        ("another offset", &|data: &mut Vec<u8>| data[4 + 31] = 64),
+        ("a call longer than the batch", &|data: &mut Vec<u8>| {
+            data[FIRST + 84] = 255
+        }),
+        ("no call", &|data: &mut Vec<u8>| {
+            data.truncate(FIRST);
+            data[4 + 32..].fill(0);
+        }),
+    ];
+    for (what, alter) in malformed {
+        let refused = with(alter).calls();
+        assert!(refused.is_err(), "{what}: {refused:?}");
+    }
 }
 
 /// Only an official proxy's code is one, and only the listed singletons

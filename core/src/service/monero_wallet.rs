@@ -161,7 +161,7 @@ impl WalletService {
                             transfers: Vec::new(),
                             used_subaddresses: Default::default(),
                             pool: Vec::new(),
-                            pool_spent: Vec::new(),
+                            in_use: Vec::new(),
                             imported_key_images: Default::default(),
                         },
                         cache_key(&wallet_id, keys.view.view.as_slice()),
@@ -176,6 +176,7 @@ impl WalletService {
             this.save_monero(revision, &cached, &key).await?;
             this.rotate_monero_receive(&wallet_id, chain, &cached)
                 .await?;
+            this.hold_signed_monero(&mut cached).await?;
             status(&cached, spends_known)
         })
         .await
@@ -334,6 +335,8 @@ impl WalletService {
             .cloned()
             .ok_or_else(|| crate::api::error::ApiError::NoEndpoint.into())
     }
+    /// The wallet as its last scan left it, less what this device has
+    /// signed away since.
     pub(super) async fn load_monero(
         &self,
         wallet_id: &str,
@@ -362,7 +365,7 @@ impl WalletService {
             payload.as_bytes(),
             &key,
         )?);
-        let wallet: LocalWallet = serde_json::from_str(&plaintext)?;
+        let mut wallet: LocalWallet = serde_json::from_str(&plaintext)?;
 
         if wallet.wallet_id != wallet_id
             || wallet.chain_id != owner.chain_id
@@ -372,6 +375,7 @@ impl WalletService {
                 "Monero scan cache identity mismatch",
             ));
         }
+        self.hold_signed_monero(&mut wallet).await?;
         Ok((revision, wallet, key))
     }
     pub(super) async fn save_monero(
@@ -403,41 +407,24 @@ impl WalletService {
         )?;
         Ok(())
     }
-    /// The wallet as a send sees it, under its sender lock: what Spectra
-    /// has signed and not yet seen spent counts as spent.
-    async fn monero_spendable(
-        &self,
-        wallet_id: &str,
-    ) -> Result<(LocalWallet, Zeroizing<Vec<u8>>), SpectraBridgeError> {
-        let (_, mut wallet, key) = self.load_monero(wallet_id).await?;
+    /// Add what the sends this device signed spend to what the pool's
+    /// transactions do: a daemon may hold one this one's pool lacks. A
+    /// discarded send's outputs are free at the next load, since the scan
+    /// saves what it found alone.
+    async fn hold_signed_monero(&self, wallet: &mut LocalWallet) -> Result<(), SpectraBridgeError> {
         let chain = wallet.chain_id;
         let db = self.bound_database().await?;
-        let id = wallet_id.to_string();
-        let saved_sends = tokio::task::spawn_blocking(move || {
+        let id = wallet.wallet_id.clone();
+        let signed = tokio::task::spawn_blocking(move || {
             crate::wallet_db::signed_sends_for_wallet(&db, chain, &id)
         })
         .await??;
-        let reserved: std::collections::HashSet<_> = saved_sends
-            .into_iter()
-            .filter_map(|saved| {
-                if let crate::send::stages::PreparedPayload::Monero(p) = saved.prepared {
-                    Some(p.input_key_images)
-                } else {
-                    None
-                }
-            })
-            .flatten()
-            .collect();
-        for output in &mut wallet.outputs {
-            if output
-                .key_image
-                .as_ref()
-                .is_some_and(|image| reserved.contains(image))
-            {
-                output.spent = true;
+        for stored in signed {
+            if let crate::send::stages::PreparedPayload::Monero(prepared) = stored.prepared {
+                wallet.in_use.extend(prepared.input_key_images);
             }
         }
-        Ok((wallet, key))
+        Ok(())
     }
 
     async fn monero_daemon(
@@ -471,7 +458,7 @@ impl WalletService {
         priority: crate::send::FeePriority,
         further: &[crate::send::SendPayment],
     ) -> Result<crate::send::preview_types::SendPreview, SpectraBridgeError> {
-        let (wallet, _) = self.monero_spendable(wallet_id).await?;
+        let (_, wallet, _) = self.load_monero(wallet_id).await?;
         if wallet.next_height < wallet.target_height {
             return Err(SpectraBridgeError::failure(
                 "Monero local wallet must finish syncing before building",
@@ -587,7 +574,7 @@ impl WalletService {
         let (_, initial, _) = self.load_monero(&request.wallet_id).await?;
         let chain = initial.chain_id;
         let _guard = self.lock_sender(chain, &initial.sender).await?;
-        let (wallet, key) = self.monero_spendable(&request.wallet_id).await?;
+        let (_, wallet, key) = self.load_monero(&request.wallet_id).await?;
         let decimals = u32::from(chain.native_decimals());
         let mut payments = vec![monero_local::MoneroPayment {
             address: request.to_address.clone(),
@@ -646,6 +633,7 @@ impl WalletService {
         self.save_monero(Some(revision), &wallet, &key).await?;
         self.rotate_monero_receive(wallet_id, chain, &wallet)
             .await?;
+        self.hold_signed_monero(&mut wallet).await?;
         if wallet.next_height < wallet.target_height {
             return Err(SpectraBridgeError::failure(
                 "Monero sync is behind; finish syncing before signing",

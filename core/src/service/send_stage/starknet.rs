@@ -5,6 +5,7 @@ use std::sync::Arc;
 
 use starknet_crypto::Felt;
 
+use super::nonce_replacement::NONCE_USED;
 use super::protocols::{StagedAmount, fee_within_review};
 use super::*;
 use crate::api::starknet_json_rpc::{FeeEstimate, ResourceBounds, StarknetClient};
@@ -145,6 +146,40 @@ fn wallet_public_key(
         .and_then(|wallet| wallet.starknet_public_key.clone())
 }
 
+/// Refuse where the account cannot pay `prepared`: what it moves of its
+/// token, and in STRK the most its fees can be.
+async fn require_funds(
+    client: &StarknetClient,
+    chain: Chain,
+    prepared: &PreparedStarknetTransfer,
+) -> Result<(), SpectraBridgeError> {
+    let fee_token = parse_felt(chain.starknet_network()?.fee_token)
+        .ok_or_else(|| SpectraBridgeError::failure("Invalid Starknet fee token"))?;
+    let held = client
+        .fetch_token_balance(&prepared.token, &prepared.sender)
+        .await?;
+    let strk = if prepared.token == fee_token {
+        held
+    } else {
+        client.fetch_balance(chain, &prepared.sender).await?
+    };
+    let required = prepared
+        .max_fee()?
+        .checked_add(if prepared.token == fee_token {
+            prepared.amount
+        } else {
+            0
+        })
+        .ok_or_else(|| SpectraBridgeError::failure("Amount overflow"))?;
+    if held < prepared.amount || strk < required {
+        return Err(SpectraBridgeError::failed(
+            "Insufficient %@ for the amount plus the network fee.",
+            [chain.coin_symbol()],
+        ));
+    }
+    Ok(())
+}
+
 impl WalletService {
     async fn starknet_client(
         &self,
@@ -246,6 +281,76 @@ impl WalletService {
         Ok(PreparedPayload::Starknet(prepared))
     }
 
+    /// `transfer`, pending, again at its nonce, or for a `cancel` a transfer
+    /// of no STRK from its sender to itself there: at the fees a node
+    /// estimates now, and L2 gas prices that outbid every one of `held`, the
+    /// wallet's signed sends, at that nonce. One that deploys its account
+    /// does so again, until the deployment has run.
+    pub(super) async fn replace_starknet(
+        &self,
+        chain: Chain,
+        wallet_id: &str,
+        transfer: &PreparedStarknetTransfer,
+        held: &[StoredSend],
+        cancel: bool,
+    ) -> Result<PreparedStarknetTransfer, SpectraBridgeError> {
+        let client = self
+            .starknet_client(
+                chain,
+                &[
+                    EndpointCapability::Verification,
+                    EndpointCapability::Balance,
+                    EndpointCapability::Fee,
+                ],
+            )
+            .await?;
+        let mut unpriced = transfer.clone();
+        unpriced.resource_bounds = ResourceBounds::ZERO;
+        let public_key = wallet_public_key(&self.app_state().await, wallet_id);
+        let account =
+            sending_account(&client, chain, &transfer.sender, public_key.as_deref()).await?;
+        match (account, &mut unpriced.deployment) {
+            (StarknetAccount::Undeployed { public_key }, Some(deployment))
+                if deployment.public_key == public_key =>
+            {
+                deployment.resource_bounds = ResourceBounds::ZERO;
+            }
+            (StarknetAccount::Deployed { nonce }, deployment) if nonce == transfer.nonce => {
+                *deployment = None;
+            }
+            _ => return Err(SpectraBridgeError::failure(NONCE_USED)),
+        }
+        if cancel {
+            unpriced.token = parse_felt(chain.starknet_network()?.fee_token)
+                .ok_or_else(|| SpectraBridgeError::failure("Invalid Starknet fee token"))?;
+            unpriced.recipient = unpriced.sender;
+            unpriced.amount = 0;
+        }
+        // A simulated transfer of more than the balance only fails.
+        if client
+            .fetch_token_balance(&unpriced.token, &unpriced.sender)
+            .await?
+            < unpriced.amount
+        {
+            return Err(crate::send::error::SendError::insufficient_funds().into());
+        }
+        let (mut prepared, _) = estimate(&client, &unpriced)
+            .await?
+            .priced(&unpriced, HEADROOM_PERCENT)?;
+        for held in held {
+            if let PreparedPayload::Starknet(held) = &held.prepared
+                && held.sender == prepared.sender
+                && held.nonce == prepared.nonce
+            {
+                prepared
+                    .bid_over(held)
+                    .ok_or_else(|| SpectraBridgeError::failure("Starknet fee bounds overflow"))?;
+            }
+        }
+        require_funds(&client, chain, &prepared).await?;
+        Ok(prepared)
+    }
+
     /// Recheck a prepared transfer against the chain: the same network, an
     /// account still undeployed where the transfer deploys it or still at
     /// the transfer's nonce where it does not, and the funds for the
@@ -289,31 +394,7 @@ impl WalletService {
                 ));
             }
         }
-        let fee_token = parse_felt(network.fee_token)
-            .ok_or_else(|| SpectraBridgeError::failure("Invalid Starknet fee token"))?;
-        let held = client
-            .fetch_token_balance(&prepared.token, &prepared.sender)
-            .await?;
-        let strk = if prepared.token == fee_token {
-            held
-        } else {
-            client.fetch_balance(chain, &prepared.sender).await?
-        };
-        let required = prepared
-            .max_fee()?
-            .checked_add(if prepared.token == fee_token {
-                prepared.amount
-            } else {
-                0
-            })
-            .ok_or_else(|| SpectraBridgeError::failure("Amount overflow"))?;
-        if held < prepared.amount || strk < required {
-            return Err(SpectraBridgeError::failed(
-                "Insufficient %@ for the amount plus the network fee.",
-                [chain.coin_symbol()],
-            ));
-        }
-        Ok(())
+        require_funds(&client, chain, prepared).await
     }
 
     pub(super) async fn sign_staged_starknet(
@@ -343,10 +424,11 @@ impl WalletService {
         let PreparedPayload::Starknet(prepared) = &stored.prepared else {
             return Ok(false);
         };
-        let client = self
-            .starknet_client(chain, &[EndpointCapability::Verification])
-            .await?;
-        Ok(client.fetch_nonce(&prepared.sender).await? > prepared.nonce)
+        self.agreed_expiry(chain, |node| async move {
+            let client = StarknetClient::new(node);
+            Ok(client.fetch_nonce(&prepared.sender).await? > prepared.nonce)
+        })
+        .await
     }
 
     /// A Starknet send's quote: the most the transfer of `amount` of `token`

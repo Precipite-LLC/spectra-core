@@ -446,6 +446,20 @@ impl WalletService {
                 .ordinals_token_decimals(chain, standard, contract)
                 .await;
         }
+        // A send's amount is scaled by this, so no one node decides it. The
+        // catalog's figure was read from the contract, so for a token it lists
+        // one node that gives the same is enough.
+        if chain.is_evm() && matches!(read, MetadataRead::Fresh) {
+            return self
+                .agreed_evm_read(
+                    chain,
+                    crate::api::endpoint::EndpointCapability::TokenBalance,
+                    crate::catalog::tokens::listed_decimals(chain, standard, contract),
+                    |one: &u8, other| one == other,
+                    |node| async move { Ok(node.fetch_erc20_metadata(contract).await?.decimals) },
+                )
+                .await;
+        }
         let endpoints = self
             .endpoints_for(
                 chain,

@@ -1,37 +1,56 @@
-//! The ERC-20 allowances an EVM wallet has granted, and revoking one; and
-//! an Ethereum wallet's ENS primary name.
+//! The approvals an EVM wallet has granted, and revoking one; and an
+//! Ethereum wallet's ENS primary name.
 //!
-//! An allowance lets a contract move the wallet's tokens without asking
-//! again, and outlives the dapp it was given to. Which allowances exist is
-//! not a node question: the wallet's `Approval` logs come from an address
-//! indexer, and each is confirmed by a live `allowance` read, so a spent or
-//! replaced approval is not shown. Revoking is `approve(spender, 0)` on the
-//! token, built, signed and broadcast through the ordinary send stages under
-//! its own operation ([`WalletOperation::RevokeApproval`]).
+//! An approval lets a contract move the wallet's tokens without asking
+//! again, and outlives the dapp it was given to: an ERC-20's own allowance,
+//! an allowance kept in Permit2, or an operator over a whole NFT collection
+//! ([`ApprovalKind`]). Which approvals exist is not a node question: the
+//! wallet's logs of them come from an address indexer, and each is confirmed
+//! by a live read of the contract that keeps it, so a spent, lapsed or
+//! replaced approval is not shown. Revoking is that contract's own call,
+//! built, signed and broadcast through the ordinary send stages under its own
+//! operation ([`WalletOperation::RevokeApproval`]).
 
 use super::*;
 use crate::api::endpoint::EndpointApi;
+pub use crate::api::evm_approvals::ApprovalKind;
+use crate::api::evm_approvals::{Approval, StandingApproval};
 use crate::send::stages::{PreparedPayload, SendArtifact, SendArtifactReview, WalletOperation};
 
-/// One allowance the wallet has granted.
+/// Whether an allowance is effectively without limit: 2⁹⁶ − 1 or more, where
+/// the maximum allowances wallets grant sit. Permit2's largest, 2¹⁶⁰ − 1, is
+/// one.
+pub(in crate::service) fn is_unlimited_allowance(allowance: &num_bigint::BigUint) -> bool {
+    *allowance >= (num_bigint::BigUint::from(1u8) << 96u32) - 1u8
+}
+
+/// One approval the wallet has granted.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, uniffi::Record)]
 #[serde(rename_all = "camelCase")]
 pub struct TokenApproval {
+    pub kind: ApprovalKind,
+    /// The token's contract, or the NFT collection's.
     pub token: String,
-    /// The token's symbol, or empty where the contract gives none.
+    /// The token's or collection's symbol, or empty where the contract gives
+    /// none.
     pub symbol: String,
+    /// Who may move it.
     pub spender: String,
     /// What the spender may move, as an exact decimal of the token, or the
-    /// raw integer where the token's decimals could not be read.
-    pub allowance: String,
-    /// Whether it is effectively without limit: 2⁹⁶ − 1 or more, where the
-    /// maximum allowances wallets grant sit.
+    /// raw integer where the token's decimals could not be read. `None` for
+    /// an operator, who may move every token of the collection.
+    pub allowance: Option<String>,
+    /// Whether nothing effectively bounds what the spender may move: an
+    /// allowance of 2⁹⁶ − 1 or more, or an operator.
     pub unlimited: bool,
+    /// The Unix second a Permit2 allowance lapses after; `None` where the
+    /// approval stands until it is revoked.
+    pub expires_at: Option<u64>,
 }
 
-/// The allowances a wallet has granted, and whether the list holds every
-/// approval the wallet logged: the indexer's scan reached the end of them
-/// and each one's allowance was read.
+/// The approvals a wallet has granted, and whether the list holds every one
+/// the wallet logged: the indexer's scan reached the end of them and each
+/// was read from the contract keeping it.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, uniffi::Record)]
 #[serde(rename_all = "camelCase")]
 pub struct TokenApprovals {
@@ -42,7 +61,7 @@ pub struct TokenApprovals {
 
 #[uniffi::export(async_runtime = "tokio")]
 impl WalletService {
-    /// The ERC-20 allowances the wallet has granted and that still stand.
+    /// The approvals the wallet has granted and that still stand.
     /// A network with no address indexer is refused rather than answered
     /// with an empty list, which would read as "none".
     pub async fn wallet_token_approvals(
@@ -70,51 +89,47 @@ impl WalletService {
                 let owner = &owner;
                 async move {
                     client
-                        .fetch_approval_logs(owner, &base)
+                        .fetch_approval_logs(owner, chain.permit2_contract(), &base)
                         .await
                 }
             })
             .await?;
-            let mut pairs: Vec<(String, String)> = Vec::new();
-            for log in logs.logs {
-                let pair = (log.token, log.spender);
-                if !pairs.contains(&pair) {
-                    pairs.push(pair);
-                }
-            }
+            let granted = logs.approvals;
             let rpc = EvmClient::new(
                 this.endpoints_for(chain, &[EndpointCapability::TokenBalance]).await?,
                 chain.evm_chain_id()?,
             );
-            let mut allowances = rpc.fetch_erc20_allowances(&owner, &pairs).await?;
+            let mut reads = rpc.fetch_standing_approvals(chain, &owner, &granted).await?;
             // A read that failed is asked once more.
-            let failed: Vec<usize> = (0..allowances.len())
-                .filter(|index| allowances[*index].is_err())
+            let failed: Vec<usize> = (0..reads.len())
+                .filter(|index| reads[*index].is_err())
                 .collect();
             if !failed.is_empty() {
-                let again: Vec<(String, String)> =
-                    failed.iter().map(|index| pairs[*index].clone()).collect();
-                if let Ok(answers) = rpc.fetch_erc20_allowances(&owner, &again).await {
+                let again: Vec<Approval> =
+                    failed.iter().map(|index| granted[*index].clone()).collect();
+                if let Ok(answers) = rpc.fetch_standing_approvals(chain, &owner, &again).await {
                     for (index, answer) in failed.into_iter().zip(answers) {
-                        allowances[index] = answer;
+                        reads[index] = answer;
                     }
                 }
             }
-            // Only a live read says an approval stands, so one whose
-            // allowance cannot be read is not shown; the list then says it
-            // is incomplete, since that approval may stand unlimited.
-            let unread = allowances.iter().any(Result::is_err);
-            let unlimited_from = (num_bigint::BigUint::from(1u8) << 96u32) - 1u8;
-            let standing: Vec<((String, String), num_bigint::BigUint)> = pairs
+            // Only a live read says an approval stands, so one that cannot be
+            // read is not shown; the list then says it is incomplete, since
+            // that approval may stand unlimited.
+            let unread = reads.iter().any(Result::is_err);
+            let standing: Vec<(Approval, StandingApproval)> = granted
                 .into_iter()
-                .zip(allowances)
-                .filter_map(|(pair, allowance)| allowance.ok().map(|allowance| (pair, allowance)))
-                .filter(|(_, allowance)| *allowance != num_bigint::BigUint::ZERO)
+                .zip(reads)
+                .filter_map(|(approval, read)| Some((approval, read.ok()??)))
                 .collect();
-            let mut tokens: Vec<String> = Vec::new();
-            for ((token, _), _) in &standing {
-                if !tokens.contains(token) {
-                    tokens.push(token.clone());
+            let (mut tokens, mut collections) = (Vec::new(), Vec::new());
+            for (approval, _) in &standing {
+                let contracts = match approval.kind {
+                    ApprovalKind::Operator => &mut collections,
+                    ApprovalKind::Allowance | ApprovalKind::Permit2 => &mut tokens,
+                };
+                if !contracts.contains(&approval.token) {
+                    contracts.push(approval.token.clone());
                 }
             }
             let metadata: HashMap<String, Option<crate::api::evm_json_rpc::Erc20Metadata>> = tokens
@@ -122,23 +137,40 @@ impl WalletService {
                 .cloned()
                 .zip(rpc.fetch_erc20_metadata_many(&tokens).await?)
                 .collect();
+            let symbols: HashMap<String, String> = collections
+                .iter()
+                .cloned()
+                .zip(rpc.fetch_symbols(&collections).await?)
+                .collect();
             let approvals = standing
                 .into_iter()
-                .map(|((token, spender), allowance)| {
+                .map(|(approval, standing)| {
+                    let Approval { kind, token, spender } = approval;
                     let meta = metadata.get(&token).cloned().flatten();
                     TokenApproval {
-                        allowance: match &meta {
-                            Some(meta) => crate::amount::decimal::from_unit_digits(
-                                &allowance.to_string(),
-                                u32::from(meta.decimals),
-                            )
-                            .unwrap_or_else(|| allowance.to_string()),
-                            None => allowance.to_string(),
-                        },
-                        unlimited: allowance >= unlimited_from,
-                        symbol: meta.map(|meta| meta.symbol).unwrap_or_default(),
+                        unlimited: standing
+                            .allowance
+                            .as_ref()
+                            .is_none_or(is_unlimited_allowance),
+                        allowance: standing.allowance.map(|allowance| {
+                            let units = allowance.to_string();
+                            meta.as_ref()
+                                .and_then(|meta| {
+                                    crate::amount::decimal::from_unit_digits(
+                                        &units,
+                                        u32::from(meta.decimals),
+                                    )
+                                })
+                                .unwrap_or(units)
+                        }),
+                        symbol: meta
+                            .map(|meta| meta.symbol)
+                            .or_else(|| symbols.get(&token).cloned())
+                            .unwrap_or_default(),
+                        kind,
                         token,
                         spender,
+                        expires_at: standing.expires_at,
                     }
                 })
                 .collect();
@@ -151,15 +183,16 @@ impl WalletService {
         .await
     }
 
-    /// Build the transaction that sets the wallet's allowance for `spender`
-    /// on `token` back to zero: `approve(spender, 0)`, prepared and stored
-    /// like any send, to be signed and broadcast through the same stages.
-    /// Refuses an allowance that is already zero.
+    /// Build the transaction that takes back the wallet's `approval` of
+    /// `token` to `spender`, prepared and stored like any send, to be signed
+    /// and broadcast through the same stages. Refuses one that no longer
+    /// stands.
     pub async fn build_approval_revocation(
         &self,
         wallet_id: String,
         token: String,
         spender: String,
+        approval: ApprovalKind,
     ) -> Result<SendArtifact, SpectraBridgeError> {
         let this = self.clone();
         crate::service::worker::run(async move {
@@ -193,20 +226,26 @@ impl WalletService {
                     .await?,
                 chain.evm_chain_id()?,
             );
+            let granted = Approval {
+                kind: approval,
+                token: token.clone(),
+                spender: spender.clone(),
+            };
             let standing = rpc
-                .fetch_erc20_allowances(&owner, &[(token.clone(), spender.clone())])
+                .fetch_standing_approvals(chain, &owner, std::slice::from_ref(&granted))
                 .await?
                 .pop()
-                .ok_or_else(|| SpectraBridgeError::failure("allowance read returned nothing"))??;
-            if standing == num_bigint::BigUint::ZERO {
+                .ok_or_else(|| SpectraBridgeError::failure("approval read returned nothing"))??;
+            if standing.is_none() {
                 return Err(SpectraBridgeError::invalid(
-                    "Nothing to revoke: this spender's allowance is already zero.",
+                    "Nothing to revoke: this approval no longer stands.",
                 ));
             }
+            let keeper = approval.keeper(chain, &token).to_string();
             let request = crate::send::SendExecutionRequest {
                 chain_id: chain,
                 wallet_id: wallet_id.clone(),
-                to_address: token.clone(),
+                to_address: keeper.clone(),
                 amount_str: "0".into(),
                 contract_address: None,
                 token_standard: None,
@@ -220,39 +259,23 @@ impl WalletService {
                 coins: Vec::new(),
                 additional_payments: Vec::new(),
                 fee_priority: None,
+                expires_at: None,
             };
-            let data = crate::send::evm::encode_erc20_approve(&spender, 0)?;
+            let data = approval.revocation_call(&token, &spender)?;
             let overrides = crate::send::evm::EvmSendOverrides {
                 nonce: Some(this.next_send_nonce(chain, &owner).await?),
                 ..Default::default()
             };
-            let endpoints = this
-                .endpoints_for(chain, &[EndpointCapability::Fee])
-                .await?;
-            let prepared = crate::api::http::race(&endpoints, |endpoint| {
-                let owner = &owner;
-                let token = &token;
-                let data = &data;
-                let overrides = &overrides;
-                async move {
-                    crate::send::evm::prepare_transfer(
-                        &EvmClient::new(Arc::new(vec![endpoint]), chain.evm_chain_id()?),
-                        owner,
-                        token,
-                        0,
-                        data,
-                        overrides,
-                    )
-                    .await
-                }
-            })
-            .await?;
+            let client = this.evm_build_client(chain).await?;
+            let prepared =
+                crate::send::evm::prepare_transfer(&client, &owner, &keeper, 0, &data, &overrides)
+                    .await?;
             this.validate_evm_funds(chain, &owner, &prepared).await?;
             let symbol = rpc
-                .fetch_erc20_metadata(&token)
+                .fetch_symbols(std::slice::from_ref(&token))
                 .await
-                .map(|meta| meta.symbol)
                 .ok()
+                .and_then(|mut symbols| symbols.pop())
                 .filter(|symbol| !symbol.is_empty())
                 .unwrap_or_else(|| {
                     super::send_records::send_asset_names(&state, chain, Some(&token)).0
@@ -267,7 +290,11 @@ impl WalletService {
                 asset: token.clone(),
                 symbol,
                 staking: None,
-                operation: Some(WalletOperation::RevokeApproval { token, spender }),
+                operation: Some(WalletOperation::RevokeApproval {
+                    token,
+                    spender,
+                    approval,
+                }),
                 review: SendArtifactReview::default(),
                 signing_payload_hex,
                 request,

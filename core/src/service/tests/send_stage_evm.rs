@@ -224,6 +224,7 @@ fn request(to: &str, amount: &str) -> SendExecutionRequest {
         coins: Vec::new(),
         additional_payments: Vec::new(),
         fee_priority: None,
+        expires_at: None,
     }
 }
 
@@ -387,16 +388,17 @@ async fn an_altered_stored_send_is_refused_wherever_it_is_read() {
     assert!(
         refused
             .to_string()
-            .contains("Transaction artifact content was altered"),
+            .contains("Prepared transaction was altered"),
         "{refused}"
     );
     assert!(submitted(&accepts).await.is_empty());
 }
 
 /// The review digest is not a secret: whatever rewrites a stored send can
-/// recompute it. A payload paying someone else, or a view showing someone
-/// else, under a recomputed digest is refused when it is signed, and
-/// nothing is signed or sent.
+/// recompute it. A payload paying someone else, a view showing someone
+/// else, or both, which agree with each other, are refused under a
+/// recomputed digest when they are signed: the row's MAC is of what this
+/// device stored. Nothing is signed or sent.
 #[tokio::test]
 async fn a_send_rewritten_with_its_digest_recomputed_is_not_signed() {
     let chain = Arc::new(std::sync::Mutex::new(ChainView {
@@ -411,7 +413,7 @@ async fn a_send_rewritten_with_its_digest_recomputed_is_not_signed() {
         .await
         .unwrap();
     let other = format!("0x{}", "66".repeat(20));
-    let rewrites: [(&str, &dyn Fn(&mut crate::send::stages::StoredSend)); 2] = [
+    let rewrites: [(&str, &dyn Fn(&mut crate::send::stages::StoredSend)); 3] = [
         ("payload recipient", &|stored| match &mut stored.prepared {
             crate::send::stages::PreparedPayload::Evm(prepared) => prepared.to.clone_from(&other),
             _ => unreachable!(),
@@ -419,6 +421,16 @@ async fn a_send_rewritten_with_its_digest_recomputed_is_not_signed() {
         ("view recipient", &|stored| {
             stored.view.recipient.clone_from(&other);
             stored.request.to_address.clone_from(&other);
+        }),
+        ("payload, view and request together", &|stored| {
+            stored.view.recipient.clone_from(&other);
+            stored.request.to_address.clone_from(&other);
+            let crate::send::stages::PreparedPayload::Evm(prepared) = &mut stored.prepared else {
+                unreachable!()
+            };
+            prepared.to.clone_from(&other);
+            stored.view.review_digest = stored.digest().unwrap();
+            stored.validate().unwrap();
         }),
     ];
     for (what, rewrite) in rewrites {
@@ -438,7 +450,7 @@ async fn a_send_rewritten_with_its_digest_recomputed_is_not_signed() {
         assert!(
             refused
                 .to_string()
-                .contains("Transaction identity was altered"),
+                .contains("Prepared transaction was altered"),
             "{what}: {refused}"
         );
         store.restore(&built.id, &original);
@@ -880,6 +892,7 @@ mod evm_funds_tests {
             coins: Vec::new(),
             additional_payments: Vec::new(),
             fee_priority: None,
+            expires_at: None,
         };
 
         service.network_checks.forget();

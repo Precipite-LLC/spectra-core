@@ -33,6 +33,7 @@ fn input(index: u8, value: u64, script: &[u8]) -> UtxoPreparedInput {
             value,
             script.to_vec(),
         ),
+        height: None,
     }
 }
 
@@ -291,8 +292,7 @@ fn a_reviewed_fee_pays_for_the_transaction_built() {
 
 /// Each network's fee follows its size: Bitcoin's rate times the virtual
 /// size, the legacy networks' fee per started kilobyte, ZIP-317's logical
-/// actions, Decred's ten atoms a byte and Kaspa's mass, each at least the
-/// network's static fee.
+/// actions and Decred's ten atoms a byte, at least the network's static fee.
 #[test]
 fn fees_follow_each_networks_rule() {
     let shape = |inputs: usize| Shape {
@@ -319,18 +319,102 @@ fn fees_follow_each_networks_rule() {
         FeePolicy::Decred(1_000_000).fee(&shape(1)).unwrap(),
         1_000_000
     );
-    // rusty-kaspa's estimated serialized size, field by field, then its
-    // compute mass over it. Sized under it, a spend's fee is below the
-    // gram-per-byte minimum and no node relays it.
-    let kaspa = FeePolicy::Kaspa(1_000);
-    let overhead = 2 + 8 + 8 + 8 + 20 + 8 + 32 + 8;
-    let input = (32 + 4) + 8 + 66 + 8;
-    let output = 8 + 2 + 8 + 34;
-    assert_eq!(
-        fee(&kaspa, 2),
-        overhead + 2 * input + 2 * output + 10 * 2 * 27 + 2 * 1_000
-    );
-    assert_eq!(fee(&kaspa, 2), 94 + 236 + 104 + 540 + 2_000);
+}
+
+/// A Kaspa fee is the 100 sompi a gram rusty-kaspa relays at (`100_000` a
+/// kilogram, `mining/src/mempool/config.rs` at 2607c462) over the compute
+/// mass kaspa-wasm's calculator counts for the spend, signed by one Schnorr
+/// key an input (`account-utxo-transactions.json`).
+#[test]
+fn kaspa_fees_cover_the_mass_kaspa_wasm_counts() {
+    let fixtures: Value = serde_json::from_str(include_str!(
+        "../../../tests/fixtures/account-utxo-transactions.json"
+    ))
+    .unwrap();
+    let masses = fixtures["kaspa_masses"].as_array().unwrap();
+    let coin = [0x20; 34];
+    for case in masses {
+        let inputs = case["inputs"].as_u64().unwrap() as usize;
+        let shape = Shape {
+            inputs: vec![coin.as_slice(); inputs],
+            outputs: case["outputs"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|script| script.as_str().unwrap().len() / 2)
+                .collect(),
+        };
+        let fee = FeePolicy::Kaspa(1_000).fee(&shape).unwrap();
+        assert_eq!(fee, case["mass"].as_u64().unwrap() * 100, "{case}");
+    }
+}
+
+/// What a network is paid without an indexer's rate is relayed: the
+/// registry's fee, or its lowest rate, is at least the node's default minimum
+/// relay fee over the signed size, and the smallest output at least the
+/// node's dust limit for a P2PKH one, both read from the node's source.
+#[tokio::test]
+async fn registry_fees_and_dust_meet_each_nodes_relay_policy() {
+    // A dust rate per kilobyte over the 182 bytes that create a P2PKH output
+    // and spend it (`GetDustThreshold`).
+    let dust = |per_kilobyte: u64| per_kilobyte * (34 + 148) / 1_000;
+    // (network, minimum relay fee per kilobyte, smallest P2PKH output): the
+    // nodes' DEFAULT_MIN_RELAY_TX_FEE and DUST_RELAY_TX_FEE.
+    let nodes = [
+        // dashpay/dash src/policy/policy.h at b4bb84a2.
+        (Chain::Dash, 1_000, dust(3_000)),
+        // bitcoin-cash-node/bitcoin-cash-node src/validation.h and
+        // src/policy/policy.h at 07576013; its policy.cpp triples the rate.
+        (Chain::BitcoinCash, 1_000, dust(3 * 1_000)),
+        // bitcoin-sv/bitcoin-sv src/validation.h, and the one satoshi of
+        // src/primitives/transaction.h, at 6504a3af.
+        (Chain::BitcoinSV, 250, 1),
+        // BTCGPU/BTCGPU src/validation.h and src/policy/policy.h at 1b85f095.
+        (Chain::BitcoinGold, 1_000, dust(3_000)),
+        // Bitcoin-ABC/bitcoin-abc src/policy/policy.h at 9dd46a82.
+        (Chain::Ecash, 1_000, dust(3_000)),
+        // dogecoin/dogecoin src/validation.h, a tenth of
+        // RECOMMENDED_MIN_TX_FEE, and DEFAULT_DUST_LIMIT in
+        // src/policy/policy.h, at 13ab626e.
+        (Chain::Dogecoin, 100_000, 1_000_000),
+        // qtumproject/qtum src/policy/policy.h at 493ab77f.
+        (Chain::Qtum, 400_000, dust(400_000)),
+        // DigiByte-Core/digibyte src/policy/policy.h at c5449487.
+        (Chain::Digibyte, 100_000, dust(30_000)),
+        // fractal-bitcoin/fractald src/policy/policy.h at 8c22167f.
+        (Chain::FractalBitcoin, 100, dust(3_000)),
+        // decred/dcrd internal/mempool/policy.go at fb1f4b70:
+        // DefaultMinRelayTxFee, and in `isDust` three times it over a
+        // 36-byte output and the 165 bytes that spend it.
+        (Chain::Decred, 10_000, 3 * (36 + 165) * 10),
+    ];
+    let service = WalletService::new(Vec::new()).unwrap();
+    for (chain, relay, smallest) in nodes {
+        let lowest = chain.min_fee_rate().map(|rate| rate.to_string());
+        let policy = service
+            .account_fee_policy(chain, lowest.as_deref())
+            .await
+            .unwrap();
+        for inputs in [1usize, 2, 7, 100] {
+            let count = inputs as u64;
+            // P2PKH coins to two P2PKH outputs. Decred's size is dcrwallet's
+            // EstimateSerializeSize (decred/dcrwallet
+            // wallet/txsizes/size.go at 54b85b33).
+            let size = if chain == Chain::Decred {
+                15 + 166 * count + 2 * 36
+            } else {
+                10 + 148 * count + 2 * 34
+            };
+            let fee = policy
+                .fee(&Shape {
+                    inputs: vec![P2PKH.as_slice(); inputs],
+                    outputs: vec![25, 25],
+                })
+                .unwrap();
+            assert!(fee * 1_000 >= relay * size, "{chain}: {fee} for {size}");
+        }
+        assert!(change_dust(chain).unwrap() >= smallest, "{chain}");
+    }
 }
 
 /// A Kaspa spend is relayed only within KIP-9's storage mass limit, which
@@ -439,12 +523,15 @@ struct Ledger {
     lagging: bool,
     /// The one output it lists in block 2, above the block 1 it has indexed.
     unindexed: Option<(String, u32)>,
+    /// How many of an address's available outputs it pages, where it counts
+    /// more than it lists.
+    listed: Option<usize>,
     /// Transactions of one output each that Esplora lists spending another
     /// output: txid, the outpoint spent, fee, weight and whether confirmed.
     spenders: Vec<(String, (String, u32), u64, u64, bool)>,
-    /// Transactions Esplora no longer knows, as once a replacement evicted
-    /// them: it answers each read of one "Transaction not found", but its
-    /// status, which it answers unconfirmed.
+    /// Transactions the indexer no longer knows, as once a replacement
+    /// evicted them. Esplora answers each read of one "Transaction not
+    /// found", but its status, which it answers unconfirmed.
     gone: HashSet<String>,
 }
 
@@ -537,9 +624,34 @@ fn indexer_response(chain: Chain, ledger: &mut Ledger, request: &Request) -> Res
             ResponseTemplate::new(200)
                 .set_body_bytes(crate::api::chronik::script_utxos_answer(script, &outputs))
         }
+        (EndpointApi::Blockbook, ["api", "v2", "tx", txid]) if ledger.gone.contains(*txid) => {
+            ResponseTemplate::new(400)
+                .set_body_json(json!({"error": format!("Transaction '{txid}' not found")}))
+        }
         (EndpointApi::Blockbook, ["api", "v2", "tx", txid]) => {
             let (hex, _) = &ledger.transactions[*txid];
             ResponseTemplate::new(200).set_body_json(json!({"txid": txid, "hex": hex}))
+        }
+        (EndpointApi::Blockcypher, ["txs", "push"]) => {
+            let body: Value = serde_json::from_slice(&request.body).unwrap();
+            ledger.submitted.push(body["tx"].as_str().unwrap().into());
+            ResponseTemplate::new(201).set_body_json(json!({"tx": {"hash": ledger.accepted_hash}}))
+        }
+        (EndpointApi::Whatsonchain, ["tx", "raw"]) => {
+            let body: Value = serde_json::from_slice(&request.body).unwrap();
+            ledger
+                .submitted
+                .push(body["txhex"].as_str().unwrap().into());
+            ResponseTemplate::new(200).set_body_json(json!(ledger.accepted_hash))
+        }
+        (EndpointApi::Whatsonchain, ["tx", "hash", txid]) => {
+            if ledger.gone.contains(*txid) || !ledger.transactions.contains_key(*txid) {
+                return ResponseTemplate::new(404);
+            }
+            ResponseTemplate::new(200).set_body_json(json!({"txid": txid}))
+        }
+        (EndpointApi::Chronik, ["tx", txid]) => {
+            ResponseTemplate::new(200).set_body_bytes(crate::api::chronik::pending_tx_answer(txid))
         }
         (EndpointApi::Esplora, ["tx", txid, "hex"]) => match ledger.transactions.get(*txid) {
             Some((hex, _)) => ResponseTemplate::new(200).set_body_string(hex.clone()),
@@ -600,20 +712,22 @@ fn ordinals_answer(
     }
     Some(match parts {
         ["address", address, "available-utxo-data"] => {
-            crate::api::unisat_open_api::available_answer(
-                chain,
-                address,
-                &ledger
-                    .held(chain, address)
-                    .into_iter()
-                    .filter(|(txid, vout, _)| {
-                        let outpoint = (txid.clone(), *vout);
-                        !ledger.inscribed.contains(&outpoint)
-                            && !ledger.runes.contains_key(&outpoint)
-                            && inscriptions_of(&outpoint).is_empty()
-                    })
-                    .collect::<Vec<_>>(),
-            )
+            let mut plain = ledger.held(chain, address);
+            plain.retain(|(txid, vout, _)| {
+                let outpoint = (txid.clone(), *vout);
+                !ledger.inscribed.contains(&outpoint)
+                    && !ledger.runes.contains_key(&outpoint)
+                    && inscriptions_of(&outpoint).is_empty()
+            });
+            let total = plain.len();
+            if let Some(listed) = ledger.listed {
+                let (_, cursor) = request.url.query_pairs().find(|(key, _)| key == "cursor")?;
+                plain.truncate(listed);
+                plain.drain(..plain.len().min(cursor.parse().ok()?));
+            }
+            let mut body = crate::api::unisat_open_api::available_answer(chain, address, &plain);
+            body["data"]["total"] = json!(total);
+            body
         }
         ["address", address, "inscription-utxo-data"] => {
             let utxo: Vec<Value> = ledger
@@ -749,7 +863,7 @@ fn indexer_answer(chain: Chain, ledger: &mut Ledger, request: &Request) -> Value
             let mut status = json!({
                 "blockbook": {"coin": chain.chain_display_name(),
                     "decimals": chain.native_decimals(), "bestHeight": height},
-                "backend": {"blocks": height},
+                "backend": {"blocks": height, "chain": "livenet"},
             });
             if chain.mainnet_counterpart() == Chain::Zcash {
                 status["backend"]["consensus"] =
@@ -1033,7 +1147,11 @@ impl Account {
         use bitcoin::hashes::Hash as _;
         let value = second.1;
         let tx = bitcoin::Transaction {
-            version: bitcoin::transaction::Version::TWO,
+            // An earlier version of Peercoin's holds a timestamp.
+            version: match self.chain.mainnet_counterpart() {
+                Chain::Peercoin => bitcoin::transaction::Version(3),
+                _ => bitcoin::transaction::Version::TWO,
+            },
             lock_time: bitcoin::absolute::LockTime::ZERO,
             input: vec![bitcoin::TxIn {
                 previous_output: bitcoin::OutPoint {
@@ -1173,6 +1291,7 @@ impl Account {
             coins: Vec::new(),
             additional_payments: Vec::new(),
             fee_priority: None,
+            expires_at: None,
         }
     }
 }
@@ -1453,6 +1572,56 @@ async fn an_output_carrying_an_inscription_or_a_rune_is_never_spent() {
     }
 }
 
+/// Coins past what the Ordinals indexer pages of an address are in no send,
+/// and the quote and a refusal for want of them say what they are worth.
+#[tokio::test]
+async fn coins_the_ordinals_indexer_does_not_list_are_named_not_passed_over() {
+    use crate::send::preview_types::SendFeeTerms;
+    let chain = Chain::Bitcoin;
+    let account = Account::new(chain).await;
+    let outputs = [(1u8, 300_000u64), (2, 200_000)]
+        .map(|(n, value)| (format!("{n:064x}"), 0, value))
+        .to_vec();
+    {
+        let mut ledger = account.ledger.lock().unwrap();
+        ledger.outputs.insert(account.root.clone(), outputs);
+        ledger.listed = Some(1);
+    }
+    let quote = async || {
+        account
+            .service
+            .preview_account_send(chain, "w", "0.001", "", None)
+            .await
+            .unwrap()
+    };
+    let unlisted = |terms: SendFeeTerms| match terms {
+        SendFeeTerms::Utxo {
+            unlisted_balance, ..
+        } => unlisted_balance,
+        terms => panic!("{terms:?}"),
+    };
+    let short = quote().await;
+    assert_eq!(short.spendable_balance, "0.003");
+    assert_eq!(unlisted(short.terms).as_deref(), Some("0.002"));
+    let refused = account
+        .service
+        .build_send(account.request(chain, 400_000))
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(refused.contains("the other 0.002 BTC"), "{refused}");
+    account
+        .service
+        .build_send(account.request(chain, 100_000))
+        .await
+        .unwrap();
+
+    account.ledger.lock().unwrap().listed = None;
+    let whole = quote().await;
+    assert_eq!(whole.spendable_balance, "0.005");
+    assert_eq!(unlisted(whole.terms), None);
+}
+
 /// A coin mined above what the Ordinals indexer has indexed is listed as
 /// plain whatever it carries, and is not spent until the indexer has its
 /// block.
@@ -1579,6 +1748,31 @@ async fn an_output_carrying_a_cash_token_is_not_spent() {
     let prepared = prepared_transfer(&account, &built.id).await;
     assert_eq!(prepared.inputs.len(), 1);
     assert_eq!(prepared.inputs[0].source.address, account.root);
+}
+
+/// Bitcoin Cash, Bitcoin SV and eCash sign alike, so a spend of nothing but
+/// coins from before they split is valid on each: its review names the
+/// others.
+#[tokio::test]
+async fn a_spend_of_coins_older_than_a_split_names_the_networks_it_is_valid_on() {
+    for (chain, others) in [
+        (Chain::BitcoinCash, vec![Chain::BitcoinSV, Chain::Ecash]),
+        (Chain::BitcoinSV, vec![Chain::BitcoinCash, Chain::Ecash]),
+        (Chain::Ecash, vec![Chain::BitcoinCash, Chain::BitcoinSV]),
+    ] {
+        let account = Account::new(chain).await;
+        // Blockbook puts a coin five blocks under this tip, in the last
+        // block all three share; the other indexers here, in block 1.
+        account.ledger.lock().unwrap().height = 556_771;
+        account.fund(&account.root, 1, 100_000);
+        let built = account
+            .service
+            .build_send(account.request(chain, 50_000))
+            .await
+            .unwrap();
+        let warning = crate::send::stages::ReviewWarning::Replayable { networks: others };
+        assert!(built.review.warnings.contains(&warning), "{chain}");
+    }
 }
 
 /// A coin the user freezes is spent by no send until thawed.
@@ -1914,6 +2108,7 @@ async fn a_bitcoin_send_pays_each_recipient_its_memo_from_the_coins_chosen() {
             amount: units(prepared.fee),
             bound: FeeBound::Exact,
             value: None,
+            ceiling: None,
         })
     );
     assert_eq!(built.review.total, Some(units(70_000 + prepared.fee)));
@@ -2173,6 +2368,7 @@ async fn a_zcash_send_pays_each_recipient_from_the_coins_chosen_as_librustzcash_
             amount: "0.00015".into(),
             bound: FeeBound::Exact,
             value: None,
+            ceiling: None,
         })
     );
     assert_eq!(built.additional_payments, request().additional_payments);
@@ -2517,15 +2713,13 @@ async fn sign_and_broadcast(
     account: &Account,
     built: crate::send::stages::SendArtifact,
 ) -> crate::send::stages::SendArtifact {
-    let PreparedPayload::AccountTransfer(prepared) = account
+    let prepared = account
         .service
         .load_send_artifact(built.id.clone())
         .await
         .unwrap()
-        .prepared
-    else {
-        panic!("not an account transfer")
-    };
+        .prepared;
+    let spent = prepared.spent_coins().expect("coins to spend").inputs;
     let signed = account
         .service
         .sign_send(built.id, built.review_digest, None, None)
@@ -2538,7 +2732,7 @@ async fn sign_and_broadcast(
         ledger
             .transactions
             .insert(hash, (signed.signed_payload.clone().unwrap(), 0));
-        for input in &prepared.inputs {
+        for input in spent {
             for outputs in ledger.outputs.values_mut() {
                 outputs.retain(|(txid, vout, _)| {
                     (txid.as_str(), *vout)
@@ -3167,6 +3361,7 @@ async fn a_pending_bitcoin_send_is_sped_up_then_cancelled() {
         Some(WalletOperation::ReplaceTransaction {
             replaced: original.transaction_hash.clone().unwrap(),
             cancel: false,
+            asset: None,
         })
     );
     let sped_up = sign_and_broadcast(&account, built).await;
@@ -3675,6 +3870,7 @@ async fn a_replaced_send_is_settled_after_a_restart() {
         endpoints: vec![account.server.uri()],
     }])
     .unwrap();
+    reopened.set_secret_store(account.service.secrets().unwrap());
     reopened.opened(account._database.string()).await.unwrap();
     let change = reopened
         .recheck_transaction_status(replacement.id.clone())
@@ -3908,6 +4104,7 @@ async fn two_endpoints_confirm_a_replaced_send() {
         endpoints: vec![account.server.uri(), server.uri()],
     }])
     .unwrap();
+    service.set_secret_store(account.service.secrets().unwrap());
     service.opened(account._database.string()).await.unwrap();
     let confirm = |ledger: &Mutex<Ledger>| {
         ledger
@@ -4005,6 +4202,53 @@ async fn a_replaced_send_is_not_rebroadcast() {
         status(&account, &replacement.id).await,
         (TransactionStatus::Pending, None)
     );
+}
+
+/// A spender one of two servers lists does not raise what a replacement
+/// pays, whichever answers first; where it is the only server, it does.
+#[tokio::test]
+async fn one_server_of_two_cannot_raise_what_a_replacement_pays() {
+    let chain = Chain::BitcoinTestnet;
+    let account = Account::new(chain).await;
+    account.fund(&account.root, 1, 100_000);
+    let mut request = account.request(chain, 60_000);
+    request.fee_rate_svb = Some("2".into());
+    let original =
+        sign_and_broadcast(&account, account.service.build_send(request).await.unwrap()).await;
+    let honest = {
+        let ledger = account.ledger.lock().unwrap();
+        Arc::new(Mutex::new(Ledger {
+            transactions: ledger.transactions.clone(),
+            outputs: ledger.outputs.clone(),
+            ..Default::default()
+        }))
+    };
+    let hash = original.transaction_hash.clone().unwrap();
+    account.spender(&[(hash, 0)], 30_000, 440);
+    // The honest server answers last, so the other's answer is never passed
+    // over for being late.
+    let server = MockServer::start().await;
+    Mock::given(any())
+        .respond_with(move |request: &Request| {
+            indexer_response(chain, &mut honest.lock().unwrap(), request)
+                .set_delay(std::time::Duration::from_millis(100))
+        })
+        .mount(&server)
+        .await;
+    let service = WalletService::serving(vec![ChainEndpoints {
+        capabilities: EndpointCapability::ALL.to_vec(),
+        chain_id: chain,
+        endpoints: vec![account.server.uri(), server.uri()],
+    }])
+    .unwrap();
+    service.set_secret_store(account.service.secrets().unwrap());
+    service.opened(account._database.string()).await.unwrap();
+    for (service, builds) in [(&account.service, false), (&service, true)] {
+        let built = service
+            .build_bitcoin_replacement(original.id.clone(), "10".into(), false)
+            .await;
+        assert_eq!(built.is_ok(), builds, "{built:?}");
+    }
 }
 
 /// A transaction the indexer made up, spending the replaced send beside an
@@ -4672,10 +4916,31 @@ async fn an_inscription_is_sent_whole_to_its_recipient_first() {
     );
     let refused = account
         .service
-        .build_bitcoin_replacement(sent.id, "20".into(), false)
+        .build_bitcoin_replacement(sent.id.clone(), "20".into(), false)
         .await
         .unwrap_err();
     assert!(refused.to_string().contains("sped up"), "{refused}");
+
+    // Its cancel, and a cancel of that, return the inscribed coin whole to
+    // the script it was at, the fee paid by the plain coin alone.
+    let at = crate::send::account_utxo::source_script(chain, &account.receive.0).unwrap();
+    let spent = spent_by(&account, &sent.id).await;
+    let mut cancelled = (sent, prepared.fee);
+    for _ in 0..2 {
+        let built = account
+            .service
+            .build_send_cancel(cancelled.0.id.clone())
+            .await
+            .unwrap();
+        assert_eq!(spent_by(&account, &built.id).await, spent);
+        let cancel = prepared_transfer(&account, &built.id).await;
+        assert!(cancel.fee > cancelled.1);
+        assert_eq!(
+            cancel.outputs,
+            [(at.clone(), 546), (change.clone(), 100_000 - cancel.fee)]
+        );
+        cancelled = (sign_and_broadcast(&account, built).await, cancel.fee);
+    }
 }
 
 /// A wallet's runes and BRC-20 tokens are the sum over its addresses. A
@@ -4683,7 +4948,9 @@ async fn an_inscription_is_sent_whole_to_its_recipient_first() {
 /// that holds an inscription too: its runestone moves the amount to the
 /// recipient's output and every other rune those outputs hold back to the
 /// wallet's, each output the network's least; the fee is the wallet's
-/// plain coins'. A send of a rune is not sped up.
+/// plain coins'. A send of a rune is not sped up; its cancel has no
+/// runestone, and its first output, which ord gives every rune of the
+/// inputs, is the wallet's.
 #[tokio::test]
 async fn a_rune_is_sent_by_its_runestone_and_the_rest_comes_back() {
     let chain = Chain::BitcoinTestnet;
@@ -4873,10 +5140,121 @@ async fn a_rune_is_sent_by_its_runestone_and_the_rest_comes_back() {
     );
     let refused = account
         .service
-        .build_bitcoin_replacement(sent.id, "20".into(), false)
+        .build_bitcoin_replacement(sent.id.clone(), "20".into(), false)
         .await
         .unwrap_err();
     assert!(refused.to_string().contains("sped up"), "{refused}");
+
+    let built = account
+        .service
+        .build_send_cancel(sent.id.clone())
+        .await
+        .unwrap();
+    assert_eq!(built.recipient, account.root);
+    let cancel = prepared_transfer(&account, &built.id).await;
+    assert_eq!(
+        cancel.outputs,
+        [
+            (own.clone(), 546),
+            (own.clone(), 546 + 100_000 - cancel.fee)
+        ]
+    );
+    sign_and_broadcast(&account, built).await;
+}
+
+/// The wallet's pending send on each network of Bitcoin's family is
+/// cancelled by spending every coin it spends back to the wallet, which
+/// settles it as replaced. Where nodes replace by fee, its inputs signal
+/// for that and the cancel pays its fee and their relay fee; where they
+/// keep the first transaction they saw, one is neither built nor signed
+/// while the indexer lists the send.
+#[tokio::test]
+async fn a_pending_send_is_cancelled_as_its_nodes_allow() {
+    use crate::registry::UtxoReplacement;
+    use crate::store::wallet_domain::TransactionStatus;
+    let networks = account_networks()
+        .chain([(Chain::Litecoin, 1), (Chain::Peercoin, 1)])
+        .filter(|(chain, _)| !chain.is_testnet())
+        .filter_map(|(chain, scale)| Some((chain, scale, chain.utxo_replacement()?)));
+    for (chain, scale, replacement) in networks {
+        let account = Account::new(chain).await;
+        account.fund(&account.root, 1, 900_000 * scale);
+        let coins = account.ledger.lock().unwrap().outputs.clone();
+        let request = account.request(chain, 600_000 * scale);
+        let original =
+            sign_and_broadcast(&account, account.service.build_send(request).await.unwrap()).await;
+        let hash = original.transaction_hash.clone().unwrap();
+        let listed = account.service.replaceable_sends().await.unwrap();
+        assert_eq!(listed.len(), 1, "{chain}");
+        let rated = chain == Chain::Bitcoin;
+        assert_eq!(
+            (listed[0].can_speed_up, listed[0].core_priced),
+            (rated, !rated),
+            "{chain}"
+        );
+
+        let cancel = || account.service.build_send_cancel(original.id.clone());
+        let first_seen = replacement == UtxoReplacement::FirstSeen;
+        if first_seen {
+            let refused = cancel().await.unwrap_err().to_string();
+            assert!(refused.contains("keep the first"), "{chain}: {refused}");
+            // The nodes drop it, and its coin is unspent again.
+            let mut ledger = account.ledger.lock().unwrap();
+            ledger.gone.insert(hash.clone());
+            ledger.outputs = coins;
+        }
+        let built = cancel().await.unwrap();
+        let own = crate::derivation::utxo_address::parse_utxo_address(chain, &account.root)
+            .unwrap()
+            .script_pubkey();
+        let paid = |stored: &crate::send::stages::StoredSend| match &stored.prepared {
+            PreparedPayload::AccountTransfer(p) => (p.outputs.clone(), p.fee),
+            PreparedPayload::Litecoin(p) | PreparedPayload::Peercoin(p) => {
+                (vec![(p.recipient_script.clone(), p.amount)], p.fee)
+            }
+            _ => panic!("{chain}: not a spend of coins"),
+        };
+        let load = |id: &str| account.service.load_send_artifact(id.to_string());
+        let (_, replaced_fee) = paid(&load(&original.id).await.unwrap());
+        let (outputs, fee) = paid(&load(&built.id).await.unwrap());
+        assert_eq!(outputs, [(own, 900_000 * scale - fee)], "{chain}");
+
+        if first_seen {
+            // A node that lists it again keeps its cancel out.
+            account.ledger.lock().unwrap().gone.remove(&hash);
+            let (id, digest) = (built.id.clone(), built.review_digest.clone());
+            let refused = account.service.sign_send(id, digest, None, None).await;
+            let refused = refused.unwrap_err().to_string();
+            assert!(refused.contains("keep the first"), "{chain}: {refused}");
+            account.ledger.lock().unwrap().gone.insert(hash.clone());
+        }
+        let signed = sign_and_broadcast(&account, built).await;
+        if let UtxoReplacement::ByFee { relay_per_kvb } = replacement {
+            let read = |send: &crate::send::stages::SendArtifact| -> bitcoin::Transaction {
+                let raw = send.signed_payload.as_deref().unwrap();
+                bitcoin::consensus::encode::deserialize_hex(raw).unwrap()
+            };
+            let signals = read(&original);
+            assert!(signals.input.iter().all(|i| i.sequence.is_rbf()), "{chain}");
+            let vsize = read(&signed).vsize() as u64;
+            assert!(
+                (fee - replaced_fee) * 1_000 >= relay_per_kvb * vsize,
+                "{chain}: {fee} over {replaced_fee}"
+            );
+        }
+        assert_eq!(
+            status(&account, &original.id).await,
+            (
+                TransactionStatus::Failed,
+                Some(
+                    crate::store::persistence_models::TransactionFailure::Replaced {
+                        transaction_hash: signed.transaction_hash.unwrap()
+                    }
+                )
+            ),
+            "{chain}"
+        );
+    }
 }
 
 /// A rune is not sent from an address whose inscribed coins the Ordinals
@@ -5482,6 +5860,7 @@ fn with_options(
         destination: request.to_address,
         overrides: None,
         memo: None,
+        expires_at: None,
         options: Some(options),
     }
 }
@@ -5561,6 +5940,7 @@ async fn a_send_with_options_is_reviewed_at_the_fee_they_cost() {
             fee_rate_sat_vb: 21,
             selected_input_count: 1,
             uses_change_output: true,
+            unlisted_balance: None,
         }
     );
     assert_eq!(priced.request.fee_amount.as_ref(), Some(&fee));

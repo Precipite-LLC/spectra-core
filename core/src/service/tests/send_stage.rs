@@ -58,7 +58,7 @@ fn record(id: &str, status: &str, rebroadcast: bool) -> TransactionRecord {
 }
 
 fn next(artifact: SendArtifact, record: Option<TransactionRecord>) -> SendNextStep {
-    SendProgress::of(artifact, record).next
+    SendProgress::of(artifact, record, &[]).next
 }
 
 #[test]
@@ -97,7 +97,7 @@ fn each_stage_has_one_next_step() {
 #[test]
 fn each_progress_has_one_status() {
     use SubmissionOutcome::{Accepted, Uncertain};
-    let status = |artifact, record| SendProgress::of(artifact, record).status;
+    let status = |artifact, record| SendProgress::of(artifact, record, &[]).status;
     let pending = || Some(record("send", "pending", true));
     assert_eq!(
         status(artifact(SendStage::Prepared, &[]), None),
@@ -148,7 +148,11 @@ fn a_record_does_not_speak_for_an_unsubmitted_rebuild() {
         (SendStage::Prepared, SendNextStep::Sign),
         (SendStage::Signed, SendNextStep::Broadcast),
     ] {
-        let progress = SendProgress::of(artifact(stage, &[]), Some(record("send", "failed", true)));
+        let progress = SendProgress::of(
+            artifact(stage, &[]),
+            Some(record("send", "failed", true)),
+            &[],
+        );
         assert!(progress.transaction.is_none());
         assert_eq!(progress.next, next);
         assert!(!progress.can_rebroadcast);
@@ -162,7 +166,7 @@ fn a_record_does_not_speak_for_an_unsubmitted_rebuild() {
 fn only_what_was_never_submitted_is_offered_to_be_discarded() {
     use SubmissionOutcome::*;
     let can = |stage: &SendStage, outcomes: &[SubmissionOutcome], record| {
-        SendProgress::of(artifact(stage.clone(), outcomes), record).can_discard
+        SendProgress::of(artifact(stage.clone(), outcomes), record, &[]).can_discard
     };
     for stage in [SendStage::Prepared, SendStage::Signed] {
         assert!(can(&stage, &[], None));
@@ -186,6 +190,7 @@ fn only_the_artifacts_own_record_counts() {
     let progress = SendProgress::of(
         artifact(SendStage::Signed, &[SubmissionOutcome::Uncertain]),
         Some(record("other", "confirmed", true)),
+        &[],
     );
     assert!(progress.transaction.is_none());
     assert_eq!(progress.next, SendNextStep::Rebroadcast);
@@ -196,7 +201,7 @@ fn only_the_artifacts_own_record_counts() {
 fn a_rebroadcast_needs_a_submission_and_its_records_consent() {
     use SubmissionOutcome::*;
     let can = |stage, outcomes: &[SubmissionOutcome], record| {
-        SendProgress::of(artifact(stage, outcomes), record).can_rebroadcast
+        SendProgress::of(artifact(stage, outcomes), record, &[]).can_rebroadcast
     };
     assert!(can(
         SendStage::Signed,
@@ -243,11 +248,97 @@ fn staking(chain: Chain, action: StakingAction, outcomes: &[SubmissionOutcome]) 
     }
 }
 
+/// The list says which staged stake asks for a second password: an unsigned
+/// one whose registering wallet is under one, and which Babylon does not hold
+/// yet, since signing that one registers nothing.
+#[test]
+fn a_stake_registered_by_a_wallet_under_a_password_asks_for_it() {
+    use crate::store::state::{WalletSigning, WalletState};
+    let mut registering = WalletState::single_address(
+        "babylon",
+        "Babylon",
+        Chain::Babylon,
+        "bbn1registering",
+        None,
+        false,
+    );
+    let asks = |stage: SendStage, fee: &str, registering: &WalletState| {
+        let mut stake = staking(Chain::Bitcoin, StakingAction::Stake, &[]);
+        stake.stage = stage;
+        stake.review.staking = Some(crate::staking::StakingReview {
+            fee_is_deducted_from_amount: false,
+            funding_already_completed: false,
+            refundable_deposit: None,
+            lockup_seconds: None,
+            reward_payout_is_delayed: false,
+            bitcoin_stake: Some(crate::staking::BitcoinStakeTerms {
+                staking_blocks: 64_000,
+                unbonding_blocks: 301,
+                unbonding_fee: "0.00032".into(),
+                covenant_quorum: 6,
+                covenant_members: 9,
+                slashing_rate: "0.001".into(),
+                slashed_amount: "0.0000005".into(),
+                slashing_fee: "0.0015".into(),
+                registration_address: "bbn1registering".into(),
+                registration_fee: fee.into(),
+            }),
+        });
+        stake.staking.as_mut().unwrap().registration_wallet_id = Some("babylon".into());
+        let progress = SendProgress::of(stake, None, std::slice::from_ref(registering));
+        assert_eq!(
+            progress.kind,
+            crate::store::wallet_domain::TransactionKind::Stake
+        );
+        progress.needs_registration_password
+    };
+    assert!(!asks(SendStage::Prepared, "0.01", &registering));
+    registering.signing = WalletSigning::SeedPhrase {
+        password_protected: true,
+    };
+    assert!(asks(SendStage::Prepared, "0.01", &registering));
+    assert!(!asks(SendStage::Prepared, "0", &registering));
+    assert!(!asks(SendStage::Signed, "0.01", &registering));
+}
+
+/// A stored send goes to the servers that take what it is, whichever page
+/// resumes it.
+#[test]
+fn a_stored_send_goes_to_the_servers_of_its_own_operation() {
+    let (_, neuron) = crate::send::icp_staking::tests::new_neuron_fixture();
+    assert_eq!(
+        broadcast_route(&PreparedPayload::IcpStaking(neuron)),
+        (
+            Some(EndpointApi::IcpReplica),
+            &[EndpointCapability::Staking, EndpointCapability::Broadcast][..]
+        )
+    );
+    let shielded =
+        PreparedPayload::ZcashShielded(crate::send::zcash_shielded::PreparedZcashShielded {
+            proposal_hex: "00".into(),
+            payments: vec![],
+            fee_zat: 15_000,
+            transparent_in_zat: 50_000_000,
+            shielded_in_zat: 0,
+            change_zat: 49_985_000,
+            ephemeral_zat: 0,
+            spends_sapling: false,
+            uses_sapling: false,
+        });
+    assert_eq!(
+        broadcast_route(&shielded),
+        (
+            Some(EndpointApi::Lightwalletd),
+            &[EndpointCapability::Broadcast][..]
+        )
+    );
+}
+
 /// Only a submitted new ICP neuron that has not confirmed is rebuilt.
 #[test]
 fn repair_is_for_an_interrupted_icp_stake() {
     use SubmissionOutcome::*;
-    let can = |artifact, record| SendProgress::of(artifact, record).can_repair;
+    let can = |artifact, record| SendProgress::of(artifact, record, &[]).can_repair;
     let pending = || Some(record("send", "pending", false));
     assert!(can(
         staking(Chain::Icp, StakingAction::Stake, &[Uncertain]),
@@ -281,7 +372,7 @@ fn repair_is_for_an_interrupted_icp_stake() {
 #[test]
 fn recheck_is_for_an_unsettled_staking_submission() {
     use SubmissionOutcome::*;
-    let can = |artifact, record| SendProgress::of(artifact, record).can_recheck;
+    let can = |artifact, record| SendProgress::of(artifact, record, &[]).can_recheck;
     let stake =
         |outcomes: &[SubmissionOutcome]| staking(Chain::Solana, StakingAction::Stake, outcomes);
     assert!(can(stake(&[Accepted]), None));

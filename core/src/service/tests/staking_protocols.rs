@@ -838,10 +838,11 @@ async fn an_aptos_delegation_that_would_move_another_amount_is_refused() {
 }
 
 /// An Aptos stake, unlock or withdrawal is signed for the gas a simulation
-/// with nobody paying measures, half as much again and at most 20,000
-/// units, at the node's gas unit price; a price above 10,000 octas is
-/// refused, and so is an answer saying more gas was used than the
-/// simulation carried, and nothing is stored.
+/// with nobody paying measures and half as much again, at the node's gas
+/// unit price, and one whose half again is past 60,000 units is refused
+/// rather than signed for less; a price above 10,000 octas is refused, and
+/// so is an answer saying more gas was used than the simulation carried, and
+/// nothing is stored. (One using more than 13,333 was signed for 20,000.)
 #[tokio::test]
 async fn an_aptos_staking_action_is_signed_for_its_measured_gas_within_the_ceilings() {
     for (action, amount) in [
@@ -849,7 +850,7 @@ async fn an_aptos_staking_action_is_signed_for_its_measured_gas_within_the_ceili
         (StakingAction::Unstake, "10"),
         (StakingAction::Withdraw, "10"),
     ] {
-        for (used, signed) in [(10_000, 15_000), (19_000, 20_000)] {
+        for (used, signed) in [(10_000, 15_000), (19_000, 28_500), (40_000, 60_000)] {
             let staking = Staking::new(Chain::Aptos).await;
             staking.set(|node| {
                 node.unlocked = true;
@@ -867,8 +868,16 @@ async fn an_aptos_staking_action_is_signed_for_its_measured_gas_within_the_ceili
         let staking = Staking::new(Chain::Aptos).await;
         staking.set(|node| {
             node.unlocked = true;
-            node.gas_used = 20_001;
+            node.gas_used = 40_001;
         });
+        staking
+            .refused(
+                action,
+                amount,
+                "This transaction pays for up to 60001 gas units, above the 60000 Spectra signs for at most.",
+            )
+            .await;
+        staking.set(|node| node.gas_used = 60_001);
         staking
             .refused(
                 action,

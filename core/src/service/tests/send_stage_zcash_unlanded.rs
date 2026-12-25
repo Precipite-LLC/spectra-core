@@ -427,7 +427,6 @@ async fn a_shielded_send_closes_as_expired_on_two_servers() {
         transaction_hash: Some(txid.clone()),
         nonce: None,
     });
-    stored.signed_digest = stored.submission_digest().unwrap();
     service.save_send_artifact(&stored, &[]).await.unwrap();
     let id = stored.view.id.clone();
     let record = serde_json::from_value(json!({

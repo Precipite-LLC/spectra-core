@@ -1,7 +1,6 @@
 //! Read-only checks against the endpoint actually configured: that it is the
 //! network it is configured for, asked through its API's client as a send
-//! asks it, and, where its API cannot say, that it answers the API's own
-//! reads.
+//! asks it, and, where it does not say, that it answers the API's own reads.
 use crate::api::endpoint::{Endpoint, EndpointApi, EndpointCapability};
 use crate::api::error::ApiError;
 use crate::api::http::{HttpClient, RetryProfile};
@@ -12,8 +11,6 @@ const ZERO_EVM: &str = "0x0000000000000000000000000000000000000000";
 const ZERO_TRON: &str = "T9yD14Nj9j7xAB4dbGeiX9h8unkKHxuWwb";
 
 enum Response {
-    /// A positive block height, bare.
-    Height,
     /// An Etherscan-style account listing: `status` 0 or 1 over an array.
     History,
     /// An ICP replica's CBOR status, read by its client.
@@ -55,7 +52,6 @@ impl Check {
             return Err("API error");
         }
         let valid = match self.response {
-            Response::Height => value.as_u64().is_some_and(|height| height > 0),
             Response::History => {
                 value["result"].is_array() && matches!(value["status"].as_str(), Some("0" | "1"))
             }
@@ -70,25 +66,27 @@ impl Check {
     }
 }
 
-/// The reads that show an endpoint of an API that cannot name its network
-/// is serving that API. An API that can name it is checked by
+/// The reads that show an endpoint that named no network is serving its API.
+/// One that named it is checked by
 /// [`crate::api::network::verify_network`] instead.
-fn reads(endpoint: &Endpoint, capabilities: &[EndpointCapability]) -> Vec<Check> {
+fn reads(chain: Chain, endpoint: &Endpoint, capabilities: &[EndpointCapability]) -> Vec<Check> {
     use EndpointApi::*;
     let base = endpoint.url.trim_end_matches('/');
     let get = |suffix: &str, field| Check::get(format!("{base}{suffix}"), Response::Field(field));
     match endpoint.api {
-        Esplora => vec![Check::get(
-            format!("{base}/blocks/tip/height"),
-            Response::Height,
-        )],
-        Blockbook => vec![get("/api/v2", "/blockbook/bestHeight")],
-        Blockcypher => vec![get("", "/height")],
         Whatsonchain => vec![get("/chain/info", "/blocks")],
         BchRestV2 => vec![get("/blockchain/getBlockchainInfo", "/blocks")],
-        UnisatOpenApi => vec![get("/v1/indexer/blockchain/info", "/data/blocks")],
         Insight => vec![get("/status", "/blocks")],
-        KaspaRest => vec![get("/info/network", "/networkName")],
+        // The address of an all-zero key, which every network has.
+        KaspaRest => chain
+            .kaspa_address_hrp()
+            .ok()
+            .and_then(|prefix| {
+                crate::derivation::kaspa::encode_kaspa_address(0, &[0; 32], prefix).ok()
+            })
+            .map(|address| get(&format!("/addresses/{address}/balance"), "/balance"))
+            .into_iter()
+            .collect(),
         Blockscout => [
             ("txlist", EndpointCapability::History),
             ("tokentx", EndpointCapability::TokenHistory),
@@ -135,7 +133,7 @@ pub(crate) async fn probe(
         Err(error) => return (true, false, format!("network: {error}")),
         Ok(false) => {}
     }
-    let checks = reads(endpoint, capabilities);
+    let checks = reads(chain, endpoint, capabilities);
     if checks.is_empty() {
         return (
             false,
@@ -155,11 +153,7 @@ pub(crate) async fn probe(
             return (true, false, format!("{}: {error}", check.url));
         }
     }
-    (
-        true,
-        true,
-        "answered; its API cannot name its network".into(),
-    )
+    (true, true, "answered; it does not name its network".into())
 }
 
 #[cfg(test)]

@@ -470,15 +470,14 @@ impl WalletService {
         chain: Chain,
         stored: &StoredSend,
     ) -> Result<bool, SpectraBridgeError> {
-        let endpoints = self
-            .endpoints_for(chain, &[EndpointCapability::Verification])
-            .await?;
         let Some(block_hash) = near_block_hash(&stored.prepared) else {
             return Ok(false);
         };
-        Ok(!NearClient::new(endpoints)
-            .transaction_block_is_valid(block_hash)
-            .await?)
+        self.agreed_expiry(chain, |node| async move {
+            let client = NearClient::new(node);
+            Ok(!client.transaction_block_is_valid(block_hash).await?)
+        })
+        .await
     }
 
     /// Whether a signed transaction that a status read did not find landed:

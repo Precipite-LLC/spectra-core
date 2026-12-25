@@ -266,9 +266,11 @@ impl WalletService {
                     // A wallet's first message expires like any other. One
                     // signed with the all-ones expiry stays valid for as
                     // long as the wallet has sent nothing: whoever kept it
-                    // could deliver it whenever the address is next funded.
+                    // could deliver it whenever the address is next funded. A
+                    // scanned code that expires sooner is not paid after it.
                     valid_until: u32::try_from(
-                        crate::store::now_unix() as u64 + chain.ton_message_lifetime_secs()?,
+                        (crate::store::now_unix() as u64 + chain.ton_message_lifetime_secs()?)
+                            .min(request.expires_at.unwrap_or(u64::MAX)),
                     )
                     .map_err(|_| SpectraBridgeError::failure("TON expiry overflow"))?,
                     jetton,
@@ -352,17 +354,13 @@ impl WalletService {
     /// the block's time and its seqno is the stored one, which they raise
     /// and commit before they send; the times of the blocks an account is in
     /// never go back. State, seqno and time are one answer, so no lagging
-    /// node can pair an old seqno with a new time. The indexer that reads
-    /// status, asked next, finding the message gives its outcome. Open until
-    /// then, while the wallet holds another seqno, and while no indexer
-    /// answers. `record` is `stored`'s.
+    /// node can pair an old seqno with a new time. Open until
+    /// then, and while the wallet holds another seqno.
     pub(in crate::service) async fn ton_unlanded(
         &self,
         chain: Chain,
         stored: &StoredSend,
-        record: &crate::store::persistence_models::TransactionRecord,
     ) -> Result<crate::service::pending_status::UnlandedSend, SpectraBridgeError> {
-        use crate::api::transaction_status::TransactionStatus;
         use crate::service::pending_status::UnlandedSend;
         let PreparedPayload::Ton {
             seqno, valid_until, ..
@@ -370,40 +368,44 @@ impl WalletService {
         else {
             return Ok(UnlandedSend::Open);
         };
-        let closes = u64::from(*valid_until).saturating_add(UNLANDED_MARGIN_SECS);
+        self.ton_expired(chain, &stored.view.sender, *seqno, *valid_until)
+            .await
+    }
+
+    /// [`Self::ton_unlanded`] of a message with no stored send, as a multisig
+    /// order's approval is: `sender`'s, taking `seqno` until `valid_until`.
+    pub(in crate::service) async fn ton_expired(
+        &self,
+        chain: Chain,
+        sender: &str,
+        seqno: u32,
+        valid_until: u32,
+    ) -> Result<crate::service::pending_status::UnlandedSend, SpectraBridgeError> {
+        use crate::service::pending_status::UnlandedSend;
+        let closes = u64::from(valid_until).saturating_add(UNLANDED_MARGIN_SECS);
         if crate::store::now_unix() < closes as f64 {
             return Ok(UnlandedSend::Open);
         }
         let nodes = self
             .endpoints_for(chain, &[EndpointCapability::Verification])
             .await?;
-        let proved = |_: &()| true;
-        crate::api::http::race_agreed(&nodes, proved, |endpoint| async move {
+        Ok(UnlandedSend::prove(&nodes, |endpoint| async move {
             let (state, time) = ToncenterV2Client::new(Arc::new(vec![endpoint]))
-                .fetch_dated_account_state(&stored.view.sender)
+                .fetch_dated_account_state(sender)
                 .await?;
             if time < closes {
                 return Err(ApiError::rejected(
                     "TON node's account state is not past the message's expiry",
                 ));
             }
-            if wallet_seqno(&state)? != *seqno {
+            if wallet_seqno(&state)? != seqno {
                 return Err(ApiError::rejected(
                     "TON wallet's seqno is not the message's",
                 ));
             }
-            Ok(())
+            Ok(UnlandedSend::Expired)
         })
-        .await?;
-        Ok(
-            match self
-                .fetch_pending_transaction_status(chain, EndpointApi::ToncenterV3, record)
-                .await?
-            {
-                TransactionStatus::Pending => UnlandedSend::Expired,
-                status => UnlandedSend::Landed(status),
-            },
-        )
+        .await?)
     }
 
     /// Whether a signed TON transaction can no longer land.

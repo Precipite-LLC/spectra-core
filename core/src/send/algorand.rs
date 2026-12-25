@@ -7,8 +7,8 @@
 //! The transaction id is the base32 of SHA-512/256 over the signed bytes,
 //! and a signed transaction is the map `{sig, txn}`. The validity window
 //! (`fv`..`lv`) gives a signed transaction its expiry; the genesis id and
-//! hash (`gen`, `gh`) bind it to its network. A payment carries no note:
-//! no exchange asks for one on ALGO deposits.
+//! hash (`gen`, `gh`) bind it to its network. A payment's `note` is the
+//! text a recipient that shares its address asks for, in UTF-8.
 
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha512_256};
@@ -39,6 +39,8 @@ pub(crate) struct PreparedAlgorandPayment {
     pub(crate) genesis_id: String,
     #[serde(with = "hex::serde")]
     pub(crate) genesis_hash: [u8; 32],
+    /// The note, empty for none.
+    pub(crate) note: String,
 }
 
 /// The terms a payment is built from.
@@ -49,12 +51,14 @@ pub(crate) struct AlgorandPaymentTerms<'a> {
     pub fee: u64,
     pub first_valid: u64,
     pub last_valid: u64,
+    /// The note's text, empty for none.
+    pub note: &'a str,
 }
 
 /// A payment on `chain`, refused before anything is signed where the
 /// network would refuse it: an address that is not Algorand's, a zero
-/// amount or one past `u64`, no fee, and a validity window that is empty or
-/// longer than the network's 1,000 rounds.
+/// amount or one past `u64`, no fee, a validity window that is empty or
+/// longer than the network's 1,000 rounds, and a note past its 1,024 bytes.
 pub(crate) fn prepare_payment(
     chain: Chain,
     terms: AlgorandPaymentTerms<'_>,
@@ -82,6 +86,11 @@ pub(crate) fn prepare_payment(
             "An Algorand transaction is valid for one to 1,000 rounds",
         ));
     }
+    if terms.note.len() > chain.memo_text_limit().unwrap_or(0) {
+        return Err(SendError::invalid(
+            "An Algorand note is at most 1,024 bytes",
+        ));
+    }
     Ok(PreparedAlgorandPayment {
         sender: canonical(terms.sender)?,
         receiver: canonical(terms.receiver)?,
@@ -91,13 +100,15 @@ pub(crate) fn prepare_payment(
         last_valid: terms.last_valid,
         genesis_id: network.genesis_id.to_string(),
         genesis_hash: network.genesis_hash,
+        note: terms.note.to_string(),
     })
 }
 
 /// The fee a payment of `terms` pays when the network asks `fee_per_byte`
 /// and at least `min_fee`: the per-byte fee over the transaction's size once
-/// signed, as algosdk prices it, never under the minimum. A payment's fee
-/// field holds the per-byte fee while it is measured.
+/// signed, its note included, as algosdk prices it, never under the
+/// minimum, which a note does not raise. A payment's fee field holds the
+/// per-byte fee while it is measured.
 pub(crate) fn fee_for(
     chain: Chain,
     terms: AlgorandPaymentTerms<'_>,
@@ -154,9 +165,15 @@ fn text(out: &mut Vec<u8>, value: &str) {
     out.extend(value.as_bytes());
 }
 
-/// Bytes, fewer than 256 of them: a key, a hash or a signature.
+/// Bytes, fewer than 65,536 of them: a key, a hash, a signature or a note.
 fn bytes(out: &mut Vec<u8>, value: &[u8]) {
-    out.extend([0xc4, value.len() as u8]);
+    match value.len() {
+        0..=0xff => out.extend([0xc4, value.len() as u8]),
+        length => {
+            out.push(0xc5);
+            out.extend((length as u16).to_be_bytes());
+        }
+    }
     out.extend(value);
 }
 
@@ -164,7 +181,10 @@ fn bytes(out: &mut Vec<u8>, value: &[u8]) {
 enum Field<'a> {
     Uint(u64),
     Text(&'a str),
+    /// Bytes of a fixed length: at its zero when all of them are.
     Bytes(&'a [u8]),
+    /// Bytes of any length: at its zero when there are none.
+    Slice(&'a [u8]),
 }
 
 impl Field<'_> {
@@ -173,6 +193,7 @@ impl Field<'_> {
             Self::Uint(value) => *value == 0,
             Self::Text(value) => value.is_empty(),
             Self::Bytes(value) => value.iter().all(|byte| *byte == 0),
+            Self::Slice(value) => value.is_empty(),
         }
     }
 }
@@ -190,7 +211,7 @@ fn map(out: &mut Vec<u8>, fields: &[(&str, Field<'_>)]) {
         match value {
             Field::Uint(value) => uint(out, *value),
             Field::Text(value) => text(out, value),
-            Field::Bytes(value) => bytes(out, value),
+            Field::Bytes(value) | Field::Slice(value) => bytes(out, value),
         }
     }
 }
@@ -201,8 +222,8 @@ fn key_of(address: &str) -> Result<[u8; 32], SendError> {
 }
 
 impl PreparedAlgorandPayment {
-    /// The transaction's canonical msgpack: `amt fee fv gen gh lv rcv snd
-    /// type`, the order go-algorand sorts them in.
+    /// The transaction's canonical msgpack: `amt fee fv gen gh lv note rcv
+    /// snd type`, the order go-algorand sorts them in.
     pub(crate) fn transaction_bytes(&self) -> Vec<u8> {
         let receiver = key_of(&self.receiver).unwrap_or_default();
         let sender = key_of(&self.sender).unwrap_or_default();
@@ -216,6 +237,7 @@ impl PreparedAlgorandPayment {
                 ("gen", Field::Text(&self.genesis_id)),
                 ("gh", Field::Bytes(&self.genesis_hash)),
                 ("lv", Field::Uint(self.last_valid)),
+                ("note", Field::Slice(self.note.as_bytes())),
                 ("rcv", Field::Bytes(&receiver)),
                 ("snd", Field::Bytes(&sender)),
                 ("type", Field::Text("pay")),

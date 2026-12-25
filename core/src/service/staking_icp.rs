@@ -272,6 +272,7 @@ fn position(neuron: &Neuron, owner: &str, now: u64) -> Result<StakingPosition, S
         vote_delegate_identifier: None,
         status,
         staked_amount_smallest_unit: stake.to_string(),
+        unstakable_amount_smallest_unit: None,
         unbonding_amount_smallest_unit: unbonding.to_string(),
         withdrawable_amount_smallest_unit: withdrawable.to_string(),
         claimable_rewards_smallest_unit: Some(neuron.maturity_e8s_equivalent.to_string()),
@@ -1035,7 +1036,6 @@ impl WalletService {
         );
         stored.prepared = PreparedPayload::IcpStaking(prepared);
         stored.submission = None;
-        stored.signed_digest = None;
         stored.view.stage = crate::send::stages::SendStage::Prepared;
         stored.view.signed_payload = None;
         stored.view.transaction_hash = None;

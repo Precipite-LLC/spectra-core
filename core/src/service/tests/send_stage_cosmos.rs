@@ -424,6 +424,7 @@ async fn the_composers_quote_is_priced_on_the_memo_entered() {
         destination: RECIPIENT.into(),
         overrides: None,
         memo: memo("104857600"),
+        expires_at: None,
         options: None,
     };
     let review = wallet

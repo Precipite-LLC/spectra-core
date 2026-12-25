@@ -380,6 +380,9 @@ fn rejection_text(reason: AddressBookRejection) -> &'static str {
     match reason {
         AddressBookRejection::EmptyName => "a contact name cannot be empty",
         AddressBookRejection::InvalidAddress => "that address is not valid for this chain",
+        AddressBookRejection::UnspendableAddress => {
+            "that address belongs to no one: what is sent to it is destroyed"
+        }
         AddressBookRejection::DuplicateAddress => "that address is already saved",
     }
 }

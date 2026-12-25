@@ -100,6 +100,35 @@ pub(crate) fn prepare_transfer(
     if terms.value == 0 {
         return Err(SendError::invalid("Amount must be greater than zero"));
     }
+    priced_message(terms)
+}
+
+/// The message that cancels the one `sender` signed at `nonce`: nothing,
+/// sent to itself at that nonce.
+pub(crate) fn prepare_cancel(
+    chain: Chain,
+    sender: &str,
+    nonce: u64,
+    gas: FilecoinGas,
+) -> Result<PreparedFilecoinMessage, SendError> {
+    if decode_address(chain, sender)?.protocol() != FilecoinProtocol::Secp256k1 {
+        return Err(SendError::invalid(
+            "A Filecoin transfer is signed from a secp256k1 (f1 or t1) account",
+        ));
+    }
+    priced_message(FilecoinTransferTerms {
+        sender,
+        recipient: sender,
+        value: 0,
+        method: METHOD_SEND,
+        nonce,
+        gas,
+    })
+}
+
+/// The message of `terms`, refused at gas the network would refuse or that
+/// costs more than [`MAX_FEE`].
+fn priced_message(terms: FilecoinTransferTerms<'_>) -> Result<PreparedFilecoinMessage, SendError> {
     let gas = terms.gas;
     if gas.limit == 0
         || gas.limit > BLOCK_GAS_LIMIT
@@ -126,6 +155,16 @@ pub(crate) fn prepare_transfer(
         gas_fee_cap: gas.fee_cap,
         gas_premium: gas.premium,
     })
+}
+
+/// The least premium a message takes the place of one at `held` in a node's
+/// pool with, at the same nonce: a quarter more and one attoFIL, what Lotus
+/// replaces its own messages at (`ComputeRBF` at
+/// `ReplaceByFeePercentageDefault`). Its pool refuses less than a tenth more
+/// and one (`ComputeMinRBF`), and so does Forest's; neither compares the fee
+/// cap, which only has to cover the premium.
+pub(crate) fn replacement_premium(held: u128) -> Option<u128> {
+    held.checked_mul(125)?.checked_div(100)?.checked_add(1)
 }
 
 /// The unsigned message a node estimates gas for: `value` from `sender` to
@@ -173,6 +212,15 @@ impl PreparedFilecoinMessage {
     /// fee cap, and its value.
     pub(crate) fn maximum_cost(&self) -> Option<u128> {
         self.maximum_fee()?.checked_add(self.value)
+    }
+
+    /// Whether the message takes `held`'s place in a node's pool: from the
+    /// same account at the same nonce, at the premium that asks
+    /// ([`replacement_premium`]).
+    pub(crate) fn outbids(&self, held: &Self) -> bool {
+        self.sender == held.sender
+            && self.nonce == held.nonce
+            && replacement_premium(held.gas_premium).is_some_and(|least| self.gas_premium >= least)
     }
 
     /// The most its gas can cost: its limit at its fee cap.

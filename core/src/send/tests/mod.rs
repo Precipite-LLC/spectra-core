@@ -428,6 +428,7 @@ fn signed_transaction(chain: Chain, to: &str) -> ::bitcoin::Transaction {
             }],
             &outputs,
             fork_id,
+            ::bitcoin::Sequence::MAX,
         )
     };
     let result = match chain.mainnet_counterpart() {
@@ -775,6 +776,44 @@ fn a_recipient_no_one_can_hold_is_refused() {
     assert!(flow::refuse_unspendable(Chain::Xrp, genesis).is_ok());
 }
 
+/// One account compares as one, whichever way its network writes it: TON's
+/// raw, bounceable and non-bounceable forms, and the Base58 and CashAddr of
+/// the CashAddr specification's own examples. Two accounts do not, and what
+/// is sent keeps the spelling it was given.
+#[test]
+fn one_account_compares_as_one_in_every_spelling() {
+    for (chain, spellings) in [
+        (
+            Chain::Ton,
+            [
+                "EQCxE6mUtQJKFnGfaROTKOt1lZbDiiX1kCixRv7Nw2Id_sDs",
+                "UQCxE6mUtQJKFnGfaROTKOt1lZbDiiX1kCixRv7Nw2Id_p0p",
+                "0:b113a994b5024a16719f69139328eb759596c38a25f59028b146fecdc3621dfe",
+            ],
+        ),
+        (
+            Chain::BitcoinCash,
+            [
+                "1BpEi6DfDAUFd7GtittLSdBeYJvcoaVggu",
+                "bitcoincash:qpm2qsznhks23z7629mms6s4cwef74vcwvy22gdx6a",
+                "qpm2qsznhks23z7629mms6s4cwef74vcwvy22gdx6a",
+            ],
+        ),
+    ] {
+        let account = flow::account_spelling(chain, spellings[0]);
+        for spelling in spellings {
+            assert_eq!(flow::account_spelling(chain, spelling), account);
+            assert!(flow::names_one_account(chain, spellings[0], spelling));
+        }
+        assert_eq!(flow::normalize_address(chain, spellings[0]), spellings[0]);
+    }
+    assert!(!flow::names_one_account(
+        Chain::BitcoinCash,
+        "1BpEi6DfDAUFd7GtittLSdBeYJvcoaVggu",
+        "bitcoincash:ppm2qsznhks23z7629mms6s4cwef74vcwvn0h829pq",
+    ));
+}
+
 /// A token sent to itself is refused on every network whose tokens have an
 /// address of their own, however either is spelled. An issuer, a policy or a
 /// publisher is another account, and is not.
@@ -990,6 +1029,7 @@ fn send_options_carry_where_the_network_offers_them() {
         coins: Vec::new(),
         additional_payments: Vec::new(),
         fee_priority: None,
+        expires_at: None,
     };
     let options = SendOptions {
         fee_rate: Some("2.50".into()),

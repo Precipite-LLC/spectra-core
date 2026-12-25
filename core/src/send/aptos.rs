@@ -48,6 +48,28 @@ pub(crate) fn signed_gas(used: u64) -> u64 {
     (used.saturating_mul(3) / 2).min(MAX_GAS)
 }
 
+/// The most gas a delegation-pool call is signed for, and the maximum its
+/// measuring simulation carries: four times the most a sampled one used on
+/// 2026-12-25, 14,825 units for an `add_stake` and 13,390 for an `unlock`
+/// that also withdrew, rounded up. Such a call opens more storage than a
+/// transfer does, so [`MAX_GAS`] left it no headroom.
+pub(crate) const MAX_DELEGATION_GAS: u64 = 60_000;
+
+/// The gas a delegation-pool call whose simulation used `used` is signed
+/// for: half as much again, as [`signed_gas`], and refused where that is
+/// above [`MAX_DELEGATION_GAS`] rather than signed for less, since a call
+/// that runs out of gas moves nothing and pays for all of it.
+pub(crate) fn delegation_gas(used: u64) -> Result<u64, SpectraBridgeError> {
+    let gas = used.saturating_mul(3) / 2;
+    if gas > MAX_DELEGATION_GAS {
+        return Err(SpectraBridgeError::refused(
+            "This transaction pays for up to %@ gas units, above the %@ Spectra signs for at most.",
+            [gas, MAX_DELEGATION_GAS],
+        ));
+    }
+    Ok(gas)
+}
+
 /// The gas `simulation` used, refused with the node's reason when it did
 /// not execute.
 pub(crate) fn executed(simulation: AptosSimulation) -> Result<u64, SpectraBridgeError> {

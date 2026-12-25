@@ -51,11 +51,14 @@ struct Order {
 }
 
 /// What the loopback toncenter holds: the multisig's balance, its order 5
-/// once deployed, and every external message sent, base64.
+/// once deployed, every external message sent, base64, whether it refuses
+/// the next, and the traces its indexer answers.
 struct Toncenter {
     balance: u64,
     order: Option<Order>,
     sent: Vec<String>,
+    refuses: bool,
+    traces: Vec<Value>,
 }
 
 /// Order 5's data as the Order contract keeps it.
@@ -93,6 +96,8 @@ async fn toncenter() -> (MockServer, Arc<Mutex<Toncenter>>) {
         balance: 3 * TON,
         order: None,
         sent: Vec::new(),
+        refuses: false,
+        traces: Vec::new(),
     }));
     let state = live.clone();
     let fixture = fixture();
@@ -132,11 +137,30 @@ async fn toncenter() -> (MockServer, Arc<Mutex<Toncenter>>) {
                             "code": "", "data": ""}),
                     }
                 } else {
-                    // A signer's wallet.
+                    // A signer's W5 wallet, its next seqno 4.
+                    let mut held = Cell::default();
+                    held.uint(1, 1).unwrap().uint(4, 32).unwrap();
+                    held.uint(0, 32).unwrap().bytes(&[7; 32]).unwrap();
+                    held.uint(0, 1).unwrap();
                     json!({"state": "active", "balance": (2 * TON).to_string(),
-                        "code": "", "data": ""})
+                        "code": "", "data": STANDARD.encode(held.to_boc().unwrap()),
+                        "sync_utime": u32::MAX})
                 }
             };
+            let indexed = match request.url.path() {
+                "/v3/masterchainInfo" => {
+                    let (id, root, file) = Chain::Ton.ton_first_block().unwrap();
+                    Some(
+                        json!({"first": {"workchain": -1, "shard": "8000000000000000",
+                        "seqno": 1, "global_id": id, "root_hash": root, "file_hash": file}}),
+                    )
+                }
+                "/v3/traces" => Some(json!({ "traces": live.traces })),
+                _ => None,
+            };
+            if let Some(answer) = indexed {
+                return ResponseTemplate::new(200).set_body_json(answer);
+            }
             let result = match request.url.path() {
                 "/getMasterchainInfo" => json!({"init": {"workchain": -1, "seqno": 0,
                     "root_hash": root_hash, "file_hash": file_hash}}),
@@ -146,9 +170,13 @@ async fn toncenter() -> (MockServer, Arc<Mutex<Toncenter>>) {
                     assert_eq!(body["method"], "seqno");
                     json!({"exit_code": 0, "stack": [["num", "0x4"]]})
                 }
+                "/sendBocReturnHash" if live.refuses => return ResponseTemplate::new(400),
                 "/sendBocReturnHash" => {
-                    live.sent.push(body["boc"].as_str().unwrap().into());
-                    json!({"hash": STANDARD.encode([live.sent.len() as u8; 32])})
+                    let sent = body["boc"].as_str().unwrap();
+                    live.sent.push(sent.into());
+                    let message = STANDARD.decode(sent).unwrap();
+                    json!({"hash": STANDARD.encode(
+                        crate::derivation::ton::boc_root_hash(&message).unwrap())})
                 }
                 other => panic!("unexpected {other}"),
             };
@@ -279,6 +307,51 @@ async fn sign(
         )
         .await
         .map_err(|error| error.to_string())
+}
+
+/// Order 5 as the multisig deploys it on signer 0's proposal.
+fn deployed(proposed: &MultisigSession) -> Order {
+    let shared: Value = serde_json::from_str(&proposed.data).unwrap();
+    let order = STANDARD.decode(shared["order"].as_str().unwrap()).unwrap();
+    Order {
+        approvals: vec![0],
+        sent: false,
+        expiration: proposed.expires_at.unwrap(),
+        order: cell_from_boc(&order).unwrap(),
+    }
+}
+
+/// The indexer's committed trace of the external message `hash` to the first
+/// of `accounts`: each sends the next `nanotons`, and the last sends nothing.
+fn trace_through(hash: &str, accounts: &[TonAccount], nanotons: u64) -> Value {
+    let message = |to: usize| match to.checked_sub(1) {
+        None => json!({"hash": hash, "source": null, "destination": raw(&accounts[to])}),
+        Some(from) => json!({"hash": STANDARD.encode([to as u8; 32]),
+            "source": raw(&accounts[from]), "destination": raw(&accounts[to]),
+            "value": nanotons.to_string(), "bounce": true, "bounced": false}),
+    };
+    let transactions: serde_json::Map<String, Value> = (0..accounts.len())
+        .map(|at| {
+            let sends = if at + 1 < accounts.len() {
+                vec![message(at + 1)]
+            } else {
+                Vec::new()
+            };
+            let transaction = json!({
+                "account": raw(&accounts[at]), "mc_block_seqno": 90, "emulated": false,
+                "finality": "finalized", "in_msg": message(at), "out_msgs": sends,
+                "description": {"aborted": false,
+                    "compute_ph": {"skipped": false, "success": true, "exit_code": 0},
+                    "action": {"success": true, "valid": true, "no_funds": false,
+                        "result_code": 0, "skipped_actions": 0}},
+            });
+            (STANDARD.encode([0x80 + at as u8; 32]), transaction)
+        })
+        .collect();
+    json!({"external_hash": hash, "is_incomplete": false,
+        "trace": {"tx_hash": STANDARD.encode([0x80; 32])},
+        "trace_info": {"trace_state": "complete", "pending_messages": 0},
+        "transactions": transactions})
 }
 
 #[tokio::test]
@@ -481,15 +554,7 @@ async fn a_signer_proposes_and_approves_only_what_the_contract_would_take() {
     // Until the multisig deploys it, there is nothing to approve.
     let refusal = sign(&service, &created, "t2").await.unwrap_err();
     assert!(refusal.contains("not on the network yet"), "{refusal}");
-    let shared: Value = serde_json::from_str(&proposed.data).unwrap();
-    let order =
-        cell_from_boc(&STANDARD.decode(shared["order"].as_str().unwrap()).unwrap()).unwrap();
-    live.lock().unwrap().order = Some(Order {
-        approvals: vec![0],
-        sent: false,
-        expiration: proposed.expires_at.unwrap(),
-        order,
-    });
+    live.lock().unwrap().order = Some(deployed(&proposed));
     let refusal = sign(&service, &created, "t0").await.unwrap_err();
     assert!(refusal.contains("already approved"), "{refusal}");
     for refusal in [
@@ -576,16 +641,109 @@ async fn an_order_states_and_must_afford_what_forwarding_it_costs() {
         .await
         .unwrap();
     let proposed = sign(&service, &created, "t0").await.unwrap();
-    let shared: Value = serde_json::from_str(&proposed.data).unwrap();
-    live.lock().unwrap().order = Some(Order {
-        approvals: vec![0],
-        sent: false,
-        expiration: proposed.expires_at.unwrap(),
-        order: cell_from_boc(&STANDARD.decode(shared["order"].as_str().unwrap()).unwrap()).unwrap(),
-    });
+    live.lock().unwrap().order = Some(deployed(&proposed));
     live.lock().unwrap().balance -= 1;
     let refusal = sign(&service, &created, "t2").await.unwrap_err();
     assert!(refusal.contains("cannot pay this"), "{refusal}");
     live.lock().unwrap().balance += 1;
     assert!(sign(&service, &created, "t2").await.unwrap().complete);
+}
+
+/// The approval that executes an order is in the history before it is sent,
+/// and followed through the contracts: the order takes no other from here
+/// until the multisig paid the recipient, or the message expired unused or
+/// was refused on its way, which leaves the order open to another. What a
+/// signer's own message attaches is stated for as long as one is taken.
+#[tokio::test]
+async fn an_executing_approval_is_followed_through_the_contracts() {
+    use crate::service::multisig::record_tests::{poll, record, refused_discard};
+    use crate::store::persistence_models::TransactionFailure;
+    use crate::store::state::{AppSettingUpdate, StateCommand};
+    use crate::store::wallet_domain::TransactionStatus;
+    let (service, server, live, _database) = wallets().await;
+    service
+        .apply_state_command(StateCommand::SetAppSetting {
+            update: AppSettingUpdate::AddCustomEndpoint {
+                chain_id: Chain::Ton,
+                api: crate::api::endpoint::EndpointApi::ToncenterV3,
+                endpoint: format!("{}/v3", server.uri()),
+                capabilities: vec![EndpointCapability::Verification],
+            },
+        })
+        .await
+        .unwrap();
+    let created = service
+        .create_multisig("vault".into(), spend(1))
+        .await
+        .unwrap();
+    assert_eq!(created.attached.as_deref(), Some("200000000"));
+    let proposed = sign(&service, &created, "t0").await.unwrap();
+    assert_eq!(proposed.attached.as_deref(), Some("100000000"));
+    // A proposal spends nothing from the account.
+    let history = service.fetch_all_history_records().await.unwrap();
+    assert!(history.is_empty(), "{history:?}");
+    live.lock().unwrap().order = Some(deployed(&proposed));
+
+    live.lock().unwrap().refuses = true;
+    sign(&service, &created, "t2").await.unwrap_err();
+    let sent = record(&service, &created).await;
+    assert_eq!(
+        (sent.status, sent.failure_reason),
+        (
+            TransactionStatus::Pending,
+            Some(TransactionFailure::SubmissionOutcomeUnknown)
+        )
+    );
+    let shown = service.multisig_session(created.id.clone()).await.unwrap();
+    assert_eq!(shown.notice, Some(unresolved()));
+    assert!(!shown.takes_signatures && shown.submitted_txid.is_none());
+    assert_eq!(shown.attached, None);
+    assert!(poll(&service, Chain::Ton).await.is_empty());
+    refused_discard(&service, &created).await;
+
+    // As if the signer's wallet had stopped accepting it ten minutes ago,
+    // its seqno still the message's.
+    let mut stored = service.multisig_load(&created.id).await.unwrap();
+    let SessionBody::Ton(session) = &mut stored.body else {
+        panic!("not a TON session");
+    };
+    session.execution.as_mut().unwrap().valid_until = crate::store::now_unix() as u32 - 600;
+    service.multisig_save(&stored).await.unwrap();
+    assert_eq!(
+        poll(&service, Chain::Ton).await,
+        [TransactionStatus::Failed]
+    );
+    assert_eq!(
+        record(&service, &created).await.failure_reason,
+        Some(TransactionFailure::Expired)
+    );
+    let reopened = service.multisig_session(created.id.clone()).await.unwrap();
+    assert_eq!(reopened.notice, Some(failed()));
+    assert!(reopened.takes_signatures && reopened.submitted_txid.is_none());
+    assert_eq!(reopened.signed_weight, 1);
+
+    // Another approval the order refuses reaches no further than it; the
+    // next has the multisig pay.
+    live.lock().unwrap().refuses = false;
+    let fixture = fixture();
+    let multisig = account(fixture["multisig"]["raw"].as_str().unwrap());
+    let way = [
+        account(fixture["signers"][2]["raw"].as_str().unwrap()),
+        ton::order_address(&multisig, 5).unwrap(),
+        multisig,
+        destination(),
+    ];
+    for (reached, status) in [
+        (2, TransactionStatus::Failed),
+        (4, TransactionStatus::Confirmed),
+    ] {
+        let approved = sign(&service, &created, "t2").await.unwrap();
+        let message = approved.submitted_txid.unwrap();
+        live.lock().unwrap().traces = vec![trace_through(&message, &way[..reached], TON)];
+        assert_eq!(poll(&service, Chain::Ton).await, [status]);
+    }
+    let paid = service.multisig_session(created.id.clone()).await.unwrap();
+    assert!(paid.submitted_txid.is_some() && !paid.takes_signatures);
+    assert_eq!((paid.notice, paid.attached), (None, None));
+    assert_eq!(service.fetch_all_history_records().await.unwrap().len(), 1);
 }

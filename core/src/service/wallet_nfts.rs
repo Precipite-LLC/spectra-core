@@ -194,26 +194,10 @@ impl WalletService {
                 nonce: Some(this.next_send_nonce(chain, &owner).await?),
                 ..Default::default()
             };
-            let endpoints = this
-                .endpoints_for(chain, &[EndpointCapability::Fee])
-                .await?;
-            let prepared = crate::api::http::race(&endpoints, |endpoint| {
-                let owner = &owner;
-                let contract = &contract;
-                let data = &data;
-                let overrides = &overrides;
-                async move {
-                    crate::send::evm::prepare_transfer(
-                        &EvmClient::new(Arc::new(vec![endpoint]), chain.evm_chain_id()?),
-                        owner,
-                        contract,
-                        0,
-                        data,
-                        overrides,
-                    )
-                    .await
-                }
-            })
+            let client = this.evm_build_client(chain).await?;
+            let prepared = crate::send::evm::prepare_transfer(
+                &client, &owner, &contract, 0, &data, &overrides,
+            )
             .await?;
             this.validate_evm_funds(chain, &owner, &prepared).await?;
             // Display only: a collection without `name()` or `symbol()` is
@@ -240,6 +224,7 @@ impl WalletService {
                 coins: Vec::new(),
                 additional_payments: Vec::new(),
                 fee_priority: None,
+                expires_at: None,
             };
             let prepared = PreparedPayload::Evm(prepared);
             this.save_prepared_send(crate::send::stages::NewArtifact {
@@ -393,6 +378,7 @@ impl WalletService {
             coins: Vec::new(),
             additional_payments: Vec::new(),
             fee_priority: None,
+            expires_at: None,
         };
         self.save_prepared_send(crate::send::stages::NewArtifact {
             sender: owner.to_string(),

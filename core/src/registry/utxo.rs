@@ -28,6 +28,20 @@ pub(crate) enum UtxoTransfer {
     Kaspa,
 }
 
+/// What a network's nodes do with a transaction spending a coin that one in
+/// their mempool already spends.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum UtxoReplacement {
+    /// They take it in the other's place where the other signals for it
+    /// (BIP-125: a sequence below 0xfffffffe, as every send here has) and it
+    /// pays the fees of all it evicts and `relay_per_kvb`, in the network's
+    /// smallest unit, for each 1,000 virtual bytes of its own.
+    ByFee { relay_per_kvb: u64 },
+    /// They refuse it and keep the first they saw, so it reaches a block
+    /// only once none of them holds that one.
+    FirstSeen,
+}
+
 impl Chain {
     /// How a transparent transfer on this network is built and signed;
     /// `None` on a network that is not an account UTXO network.
@@ -54,6 +68,26 @@ impl Chain {
         match self.utxo_transfer() {
             Some(UtxoTransfer::ForkId(fork_id)) => Some(fork_id),
             _ => None,
+        }
+    }
+
+    /// The other networks a coin this one confirmed in block `height` is on
+    /// too: Bitcoin Cash, Bitcoin SV and eCash are one chain to the blocks
+    /// they split after, 556,766 (Bitcoin Cash and SV) and 661,647 (Bitcoin
+    /// Cash and eCash; Bitcoin ABC's `magneticAnomalyHeight` and
+    /// `axionHeight`). All three check SIGHASH_ALL|FORKID, what core signs
+    /// under, with fork id 0 and the same preimage, so a transaction spending
+    /// only such coins is valid on every one that still holds them.
+    pub(crate) fn networks_sharing(self, height: u64) -> &'static [Chain] {
+        const SV_SPLIT: u64 = 556_766;
+        const ECASH_SPLIT: u64 = 661_647;
+        match self {
+            Self::BitcoinCash if height <= SV_SPLIT => &[Self::BitcoinSV, Self::Ecash],
+            Self::BitcoinCash if height <= ECASH_SPLIT => &[Self::Ecash],
+            Self::BitcoinSV if height <= SV_SPLIT => &[Self::BitcoinCash, Self::Ecash],
+            Self::Ecash if height <= SV_SPLIT => &[Self::BitcoinCash, Self::BitcoinSV],
+            Self::Ecash if height <= ECASH_SPLIT => &[Self::BitcoinCash],
+            _ => &[],
         }
     }
 
@@ -143,11 +177,51 @@ impl Chain {
     }
 
     /// Whether a send chooses its coins and takes a fee rate, a pending send
-    /// is sped up or cancelled by a replacement and a pending coin by a
-    /// child, and a payment carries `OP_RETURN` text: Bitcoin and its test
-    /// networks.
+    /// is sped up by a replacement and a pending coin by a child, and a
+    /// payment carries `OP_RETURN` text: Bitcoin and its test networks.
     pub fn takes_utxo_send_options(self) -> bool {
         self.mainnet_counterpart() == Self::Bitcoin
+    }
+
+    /// How this network's nodes meet a cancel of a pending send, one that
+    /// spends the same coins back to the wallet, by the defaults of its node
+    /// software; `None` where core builds none. Whatever they do, a block
+    /// holds only one of the two.
+    ///
+    /// By fee: Bitcoin Core before 29.1, whose `DEFAULT_INCREMENTAL_RELAY_FEE`
+    /// is 1,000 sat per 1,000 vB (100 since), and Fractal Bitcoin's, the same
+    /// or 100 by release; Bitcoin Gold's, 1,000; Dogecoin's, 10,000 koinu
+    /// (`DEFAULT_ENABLE_REPLACEMENT` is true there); DigiByte's and Qtum's,
+    /// 10,000. First seen: Litecoin, whose `DEFAULT_ENABLE_REPLACEMENT` is
+    /// false; and Dash, Bitcoin Cash Node, Bitcoin SV, Bitcoin ABC (eCash)
+    /// and Peercoin, which answer `txn-mempool-conflict` to any such
+    /// transaction. None: a Zcash send expires; Kaspa's nodes replace only
+    /// a transaction submitted as a replacement, which core does not do; and
+    /// neither Kaspa nor Decred has a read two servers agree on to settle a
+    /// conflict by (`UtxoClient::fetch_agreed_tx_status`).
+    pub(crate) fn utxo_replacement(self) -> Option<UtxoReplacement> {
+        Some(match self.mainnet_counterpart() {
+            Self::Bitcoin | Self::FractalBitcoin | Self::BitcoinGold => UtxoReplacement::ByFee {
+                relay_per_kvb: 1_000,
+            },
+            Self::Dogecoin | Self::Digibyte | Self::Qtum => UtxoReplacement::ByFee {
+                relay_per_kvb: 10_000,
+            },
+            Self::Litecoin
+            | Self::Dash
+            | Self::BitcoinCash
+            | Self::BitcoinSV
+            | Self::Ecash
+            | Self::Peercoin => UtxoReplacement::FirstSeen,
+            _ => return None,
+        })
+    }
+
+    /// Whether this network's nodes take one transaction in the place of
+    /// another by fee ([`Self::utxo_replacement`]), so that every input of a
+    /// send signals for it.
+    pub(crate) fn replaces_by_fee(self) -> bool {
+        matches!(self.utxo_replacement(), Some(UtxoReplacement::ByFee { .. }))
     }
 
     /// The prefix of the silent payment addresses (BIP-352) a send on this
@@ -262,6 +336,19 @@ impl Chain {
             Self::Digibyte => {
                 Ok("7497ea1b465eb39f1c8f507bc877078fe016d6fcb6dfad3a64c98dcc6e1e8496".into())
             }
+            // Dogecoin Core's and Dash Core's chainparams.
+            Self::Dogecoin => {
+                Ok("1a91e3dace36e2be3bf030a65679fe821aa1d6ef92e7c9902eb318182c355691".into())
+            }
+            Self::DogecoinTestnet => {
+                Ok("bb0a78264637406b6360aad926284d544d7049f45189db5664f3c4d07350559e".into())
+            }
+            Self::Dash => {
+                Ok("00000ffd590b1485b3caadc19b22e6379c733355108f107a430458cdf3407ab6".into())
+            }
+            Self::DashTestnet => {
+                Ok("00000bafbc94add76cb75e2ec92894837288a481e5c005f6563d91623bf8bc2c".into())
+            }
             _ => self
                 .bitcoin_network()
                 .map(|network| {
@@ -269,7 +356,7 @@ impl Chain {
                         .block_hash()
                         .to_string()
                 })
-                .ok_or_else(|| self.not_in("Bitcoin, Litecoin or Zcash")),
+                .ok_or_else(|| self.not_in("Bitcoin, Litecoin, Dogecoin, Dash or Zcash")),
         }
     }
 
@@ -277,10 +364,14 @@ impl Chain {
     /// indexer of its API could serve, as `(height, hash)`: what a UTXO
     /// indexer is checked against before core sends it anything else.
     ///
-    /// Usually the genesis block. Fractal Bitcoin and eCash start from
-    /// Bitcoin's genesis block, so theirs is a later one: Fractal's block 1
-    /// (its chainparams' `BIP34Hash`) and eCash's block 896,800 (Bitcoin
-    /// ABC's assumeutxo snapshot, after its 2020 split from Bitcoin Cash).
+    /// Usually the genesis block. Fractal Bitcoin, eCash, Bitcoin Cash and
+    /// Bitcoin Gold start from Bitcoin's genesis block, so theirs is a later
+    /// one: Fractal's block 1 (its chainparams' `BIP34Hash`), eCash's block
+    /// 896,800 (Bitcoin ABC's assumeutxo snapshot, after its 2020 split from
+    /// Bitcoin Cash), Bitcoin Cash's block 661,648 (the first after that
+    /// split) and its testnet's block 1,421,482, and Bitcoin Gold's block
+    /// 640,650, the last three from Bitcoin Cash Node's and BTCGPU's
+    /// checkpoints.
     /// Bitcoin's own is its block 1, so a Fractal indexer, which names
     /// Bitcoin's genesis block, is not taken for a Bitcoin one.
     pub(crate) fn identity_block(self) -> Result<(u64, String), RegistryError> {
@@ -296,6 +387,18 @@ impl Chain {
             Self::Ecash => (
                 896_800,
                 "0000000000000000297efb200794348b44bff4bfb31716cf64dc45bac0a251ea".into(),
+            ),
+            Self::BitcoinCash => (
+                661_648,
+                "0000000000000000029e471c41818d24b8b74c911071c4ef0b4a0509f9b5a8ce".into(),
+            ),
+            Self::BitcoinCashTestnet => (
+                1_421_482,
+                "0000000023e0680a8a062b3cc289a4a341124ce7fcb6340ede207e194d73b60a".into(),
+            ),
+            Self::BitcoinGold => (
+                640_650,
+                "000000059ec8884fa4fbbdbe46c09cfb4ecba281dfa2351a05084e817c1200ae".into(),
             ),
             _ => (0, self.genesis_block_hash()?),
         })
@@ -461,6 +564,36 @@ impl Chain {
             &network,
             BlockHeight::from_u32(height),
         )))
+    }
+
+    /// Refuse `height`, one a server states, under an upgrade that has not
+    /// begun by `now`, this device's clock in Unix seconds: a transaction
+    /// signed for its branch would be refused now and valid once it begins.
+    /// The newest upgrade of librustzcash's schedule begins at the time of
+    /// its first block, and one a later version adds does not compile here
+    /// until it is given the earliest it can begin.
+    pub(crate) fn zcash_upgrade_begun(self, height: u32, now: i64) -> Result<(), RegistryError> {
+        use zcash_protocol::consensus::{BlockHeight, BranchId as Branch};
+        let begins = match Branch::for_height(&self.zcash_network()?, BlockHeight::from_u32(height))
+        {
+            Branch::Sprout
+            | Branch::Overwinter
+            | Branch::Sapling
+            | Branch::Blossom
+            | Branch::Heartwood
+            | Branch::Canopy
+            | Branch::Nu5
+            | Branch::Nu6
+            | Branch::Nu6_1
+            | Branch::Nu6_2
+            | Branch::Nu6_3 => return Ok(()),
+            Branch::Nu7 if self == Self::ZcashTestnet => 1_791_138_105,
+            Branch::Nu7 => 1_793_932_442,
+        };
+        if now < begins {
+            return Err(RegistryError::ZcashUpgradeAhead(height));
+        }
+        Ok(())
     }
 
     /// The height a transaction built on `tip` expires at, as librustzcash

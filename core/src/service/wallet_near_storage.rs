@@ -263,6 +263,7 @@ impl WalletService {
                 coins: Vec::new(),
                 additional_payments: Vec::new(),
                 fee_priority: None,
+                expires_at: None,
             };
             let signing_payload_hex = hex::encode(&prepared.message);
             let prepared = PreparedPayload::NearFunctionCall(prepared);

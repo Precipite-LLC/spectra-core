@@ -677,7 +677,13 @@ impl WalletService {
             _ => {}
         }
         let client = self.dapp_client(context.chain).await?;
-        let utxos = || self.cardano_inputs(context.chain, &context.address);
+        // `encode_unspent_output` writes no reference script, and a dApp has
+        // to price the one an output carries: such an output is left out.
+        let utxos = || async {
+            let mut utxos = self.cardano_inputs(context.chain, &context.address).await?;
+            utxos.retain(|utxo| utxo.script_size == 0);
+            Ok::<_, SpectraBridgeError>(utxos)
+        };
         let encoded = |inputs: Vec<&CardanoInput>| -> Result<Value, PageError> {
             inputs
                 .into_iter()

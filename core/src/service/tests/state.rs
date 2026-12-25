@@ -534,6 +534,70 @@ async fn owned_alert_evaluation_uses_quotes_and_fires_once_across_reopen() {
     assert!(reopened.evaluate_price_alerts().await.unwrap().is_empty());
 }
 
+/// A payment code names the address core holds for the wallet, on the
+/// wallet's own network, and reserves it as showing it does.
+#[tokio::test]
+async fn a_payment_code_asks_for_the_wallets_own_address() {
+    use crate::registry::Chain;
+    let service = service();
+    let scratch = database();
+    service.opened(scratch.string()).await.unwrap();
+    // The addresses are EIP-55's own examples.
+    for (id, chain, address) in [
+        (
+            "main",
+            Chain::Ethereum,
+            "0x5aaeb6053f3e94c9b9a09f33669435e7ef1beaed",
+        ),
+        (
+            "test",
+            Chain::EthereumSepolia,
+            "0xfb6916095ca1df60bb79ce92ce3ea74c37c5d359",
+        ),
+    ] {
+        service
+            .upsert_wallet(crate::store::state::WalletState::single_address(
+                id, id, chain, address, None, true,
+            ))
+            .await
+            .unwrap();
+    }
+    for (id, address, uri) in [
+        (
+            "main",
+            "0x5aAeb6053F3E94C9b9A09f33669435E7Ef1BeAed",
+            "ethereum:0x5aaeb6053f3e94c9b9a09f33669435e7ef1beaed@1?value=1500000000000000000",
+        ),
+        (
+            "test",
+            "0xfB6916095ca1df60bB79Ce92cE3Ea74c37c5d359",
+            "ethereum:0xfb6916095ca1df60bb79ce92ce3ea74c37c5d359@11155111?value=1500000000000000000",
+        ),
+    ] {
+        let request = service
+            .wallet_payment_request(id.into(), Chain::Ethereum, Some("1.5".into()), None)
+            .await
+            .unwrap();
+        assert_eq!(
+            (request.address.as_str(), request.uri.as_str()),
+            (address, uri)
+        );
+        assert_eq!(
+            service
+                .owned_addresses_for_wallet(id.into(), None)
+                .await
+                .len(),
+            1
+        );
+    }
+    assert!(
+        service
+            .wallet_payment_request("main".into(), Chain::Bitcoin, None, None)
+            .await
+            .is_err()
+    );
+}
+
 #[tokio::test]
 async fn owned_receive_validates_scope_and_keeps_display_reads_read_only() {
     use crate::store::state::WalletState;

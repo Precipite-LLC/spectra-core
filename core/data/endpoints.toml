@@ -17,7 +17,10 @@
 # `history` is address history for the native coin; `token-history` is
 # fungible-token transfers, not approvals or arbitrary contract activity.
 # `token-discovery` enumerates holdings without a caller-supplied token list;
-# `token-balance` answers about a specified token, including its metadata.
+# `token-balance` answers about a specified token, including its metadata. Its
+# EVM reads go ten calls to a batch, so a node that refuses one does not claim
+# it: dRPC's takes three, Sentio's five, and thirdweb's and some others' limit
+# the calls a second.
 #
 # Address history is the part that needs care. An EVM node cannot serve it — there is
 # no `eth_getTransactionsByAddress`, because a node indexes transactions by
@@ -41,6 +44,13 @@ endpoint = "https://rpc.plasma.to"
 capabilities = ["balance", "fee", "broadcast", "token-balance", "verification"]
 
 [[endpoints]]
+id = "plasma.rpc.thirdweb"
+api = "evm-json-rpc"
+chain_id = "plasma"
+endpoint = "https://9745.rpc.thirdweb.com"
+capabilities = ["balance", "fee", "broadcast", "verification"]
+
+[[endpoints]]
 id = "monad.rpc.quicknode"
 api = "evm-json-rpc"
 chain_id = "monad"
@@ -60,6 +70,13 @@ api = "evm-json-rpc"
 chain_id = "world-chain"
 endpoint = "https://worldchain-mainnet.g.alchemy.com/public"
 capabilities = ["balance", "fee", "broadcast", "token-balance", "verification"]
+
+[[endpoints]]
+id = "world-chain.rpc.thirdweb"
+api = "evm-json-rpc"
+chain_id = "world-chain"
+endpoint = "https://480.rpc.thirdweb.com"
+capabilities = ["balance", "fee", "broadcast", "verification"]
 
 # The keyless account txlist, tokentx and tokenlist methods all answer.
 [[endpoints]]
@@ -81,6 +98,13 @@ endpoint = "https://public-en.node.kaia.io"
 capabilities = ["balance", "fee", "broadcast", "token-balance", "verification"]
 
 [[endpoints]]
+id = "kaia.rpc.pocket"
+api = "evm-json-rpc"
+chain_id = "kaia"
+endpoint = "https://kaia.api.pocket.network"
+capabilities = ["balance", "fee", "broadcast", "token-balance", "verification"]
+
+[[endpoints]]
 id = "xdc.rpc.xinfin"
 api = "evm-json-rpc"
 chain_id = "xdc"
@@ -99,6 +123,13 @@ id = "robinhood-chain.rpc.official"
 api = "evm-json-rpc"
 chain_id = "robinhood-chain"
 endpoint = "https://rpc.mainnet.chain.robinhood.com"
+capabilities = ["balance", "fee", "broadcast", "token-balance", "verification"]
+
+[[endpoints]]
+id = "robinhood-chain.rpc.pinax"
+api = "evm-json-rpc"
+chain_id = "robinhood-chain"
+endpoint = "https://robinhood.rpc.pinax.network"
 capabilities = ["balance", "fee", "broadcast", "token-balance", "verification"]
 
 [[endpoints]]
@@ -144,6 +175,13 @@ endpoint = "https://rpc.stable.xyz"
 capabilities = ["balance", "fee", "broadcast", "token-balance", "verification"]
 
 [[endpoints]]
+id = "stable.rpc.sentio"
+api = "evm-json-rpc"
+chain_id = "stable"
+endpoint = "https://stable-mainnet.rpc.sentio.xyz"
+capabilities = ["balance", "fee", "broadcast", "verification"]
+
+[[endpoints]]
 id = "arc.rpc.official"
 api = "evm-json-rpc"
 chain_id = "arc"
@@ -163,6 +201,13 @@ api = "evm-json-rpc"
 chain_id = "manta-pacific"
 endpoint = "https://pacific-rpc.manta.network/http"
 capabilities = ["balance", "fee", "broadcast", "token-balance", "verification"]
+
+[[endpoints]]
+id = "manta-pacific.rpc.drpc"
+api = "evm-json-rpc"
+chain_id = "manta-pacific"
+endpoint = "https://manta-pacific.drpc.org"
+capabilities = ["balance", "fee", "broadcast", "verification"]
 
 [[endpoints]]
 id = "manta-pacific.history.blockscout"
@@ -200,6 +245,13 @@ endpoint = "https://flare-api.flare.network/ext/C/rpc"
 capabilities = ["balance", "fee", "broadcast", "token-balance", "verification"]
 
 [[endpoints]]
+id = "flare.rpc.quicknode"
+api = "evm-json-rpc"
+chain_id = "flare"
+endpoint = "https://stylish-light-theorem.flare-mainnet.quiknode.pro/ext/bc/C/rpc"
+capabilities = ["balance", "fee", "broadcast", "token-balance", "verification"]
+
+[[endpoints]]
 id = "flare.history.blockscout"
 api = "blockscout"
 chain_id = "flare"
@@ -214,10 +266,24 @@ endpoint = "https://rpc.katana.network"
 capabilities = ["balance", "fee", "broadcast", "token-balance", "verification"]
 
 [[endpoints]]
+id = "katana.rpc.drpc"
+api = "evm-json-rpc"
+chain_id = "katana"
+endpoint = "https://katana.drpc.org"
+capabilities = ["balance", "fee", "broadcast", "verification"]
+
+[[endpoints]]
 id = "megaeth.rpc.official"
 api = "evm-json-rpc"
 chain_id = "megaeth"
 endpoint = "https://mainnet.megaeth.com/rpc"
+capabilities = ["balance", "fee", "broadcast", "token-balance", "verification"]
+
+[[endpoints]]
+id = "megaeth.rpc.globalstake"
+api = "evm-json-rpc"
+chain_id = "megaeth"
+endpoint = "https://rpc-megaeth-mainnet.globalstake.io"
 capabilities = ["balance", "fee", "broadcast", "token-balance", "verification"]
 
 [[endpoints]]
@@ -233,6 +299,13 @@ api = "evm-json-rpc"
 chain_id = "merlin"
 endpoint = "https://rpc.merlinchain.io"
 capabilities = ["balance", "fee", "broadcast", "token-balance", "verification"]
+
+[[endpoints]]
+id = "merlin.rpc.thirdweb"
+api = "evm-json-rpc"
+chain_id = "merlin"
+endpoint = "https://4200.rpc.thirdweb.com"
+capabilities = ["balance", "fee", "broadcast", "verification"]
 
 [[endpoints]]
 id = "merlin.history.blockscout"
@@ -260,6 +333,13 @@ id = "somnia.rpc.official"
 api = "evm-json-rpc"
 chain_id = "somnia"
 endpoint = "https://api.infra.mainnet.somnia.network"
+capabilities = ["balance", "fee", "broadcast", "token-balance", "verification"]
+
+[[endpoints]]
+id = "somnia.rpc.publicnode"
+api = "evm-json-rpc"
+chain_id = "somnia"
+endpoint = "https://somnia-rpc.publicnode.com"
 capabilities = ["balance", "fee", "broadcast", "token-balance", "verification"]
 
 [[endpoints]]
@@ -372,8 +452,18 @@ chain_id = "hedera"
 endpoint = "https://mainnet-public.mirrornode.hedera.com"
 capabilities = ["balance", "history", "fee", "verification"]
 
+# A mirror node of LinkPool's, which Hedera's documentation names among its
+# community providers.
+[[endpoints]]
+id = "hedera.mirror.linkpool"
+api = "hedera-mirror"
+chain_id = "hedera"
+endpoint = "https://hedera-mirror.linkpool.pro"
+capabilities = ["balance", "history", "fee", "verification"]
+
 # The address book of the same mirror node: transactions go to the consensus
-# nodes it names, over gRPC with TLS pinned to each node's certificate hash.
+# nodes of hedera-nodes.toml it lists, over gRPC with TLS pinned to each
+# node's certificate hash there.
 [[endpoints]]
 id = "hedera.hapi.address-book"
 api = "hedera-hapi"
@@ -569,6 +659,7 @@ endpoint = "https://blockbook.zec.zelcore.io"
 capabilities = ["balance", "history", "utxo", "broadcast", "verification"]
 
 # Lightwalletd: the compact blocks a Zcash shielded wallet scans, over gRPC.
+# Each server is another operator's, so what two of them say is two words.
 [[endpoints]]
 id = "zcash.lightwalletd.zec-rocks"
 api = "lightwalletd"
@@ -577,17 +668,17 @@ endpoint = "https://zec.rocks:443"
 capabilities = ["history", "broadcast", "verification"]
 
 [[endpoints]]
-id = "zcash.lightwalletd.zec-rocks-na"
+id = "zcash.lightwalletd.stardust"
 api = "lightwalletd"
 chain_id = "zcash"
-endpoint = "https://na.zec.rocks:443"
+endpoint = "https://us.zec.stardust.rest:443"
 capabilities = ["history", "broadcast", "verification"]
 
 [[endpoints]]
-id = "zcash.lightwalletd.zec-rocks-eu"
+id = "zcash.lightwalletd.cake"
 api = "lightwalletd"
 chain_id = "zcash"
-endpoint = "https://eu.zec.rocks:443"
+endpoint = "https://zec-node.cakewallet.com:443"
 capabilities = ["history", "broadcast", "verification"]
 
 [[endpoints]]
@@ -595,6 +686,13 @@ id = "zcash-testnet.lightwalletd.zec-rocks"
 api = "lightwalletd"
 chain_id = "zcash-testnet"
 endpoint = "https://testnet.zec.rocks:443"
+capabilities = ["history", "broadcast", "verification"]
+
+[[endpoints]]
+id = "zcash-testnet.lightwalletd.cipherscan"
+api = "lightwalletd"
+chain_id = "zcash-testnet"
+endpoint = "https://lightwalletd.testnet.cipherscan.app:443"
 capabilities = ["history", "broadcast", "verification"]
 
 # Litecoin nodes, peer to peer: the MWEB outputs a wallet scans. A DNS seed
@@ -999,6 +1097,13 @@ chain_id = "polkadot-westend"
 endpoint = "https://westend-asset-hub-rpc.polkadot.io"
 capabilities = ["balance", "fee", "broadcast", "verification", "token-balance"]
 
+[[endpoints]]
+id = "polkadot.westend.rpc.dwellir"
+api = "substrate-json-rpc"
+chain_id = "polkadot-westend"
+endpoint = "https://asset-hub-westend-rpc.n.dwellir.com"
+capabilities = ["balance", "fee", "broadcast", "verification"]
+
 # Kusama Asset Hub and Astar, verified 2026-11-24: genesis, runtime version
 # and identical runtime metadata at one block, System.Account, nonce,
 # payment_queryInfo for a signed transfer, finalized heads, and
@@ -1067,24 +1172,31 @@ endpoint = "https://xmr-node.cakewallet.com:18081"
 capabilities = ["fee", "broadcast", "verification"]
 
 [[endpoints]]
-id = "monero.stagenet.xmrtw"
+id = "monero.daemon.sethforprivacy"
 api = "monero-daemon-rpc"
-chain_id = "monero-stagenet"
-endpoint = "http://stagenet.xmr-tw.org:38081"
+chain_id = "monero"
+endpoint = "https://node.sethforprivacy.com"
 capabilities = ["fee", "broadcast", "verification"]
 
 [[endpoints]]
-id = "monero.stagenet.monerodevs"
+id = "monero.daemon.stackwallet"
 api = "monero-daemon-rpc"
-chain_id = "monero-stagenet"
-endpoint = "http://node.monerodevs.org:38089"
+chain_id = "monero"
+endpoint = "https://monero.stackwallet.com:18081"
 capabilities = ["fee", "broadcast", "verification"]
 
 [[endpoints]]
-id = "monero.stagenet.monerodevs2"
+id = "monero.stagenet.raubritter"
 api = "monero-daemon-rpc"
 chain_id = "monero-stagenet"
-endpoint = "http://node2.monerodevs.org:38089"
+endpoint = "https://stage.monero.raubritter.org"
+capabilities = ["fee", "broadcast", "verification"]
+
+[[endpoints]]
+id = "monero.stagenet.kernal"
+api = "monero-daemon-rpc"
+chain_id = "monero-stagenet"
+endpoint = "https://stagenet.xmr.kernal.eu:38089"
 capabilities = ["fee", "broadcast", "verification"]
 
 [[endpoints]]
@@ -1109,6 +1221,13 @@ endpoint = "https://ethereum-rpc.publicnode.com"
 capabilities = ["balance", "fee", "broadcast", "token-balance", "verification"]
 
 [[endpoints]]
+id = "ethereum.rpc.nodies"
+api = "evm-json-rpc"
+chain_id = "ethereum"
+endpoint = "https://ethereum-public.nodies.app"
+capabilities = ["balance", "fee", "broadcast", "token-balance", "verification"]
+
+[[endpoints]]
 id = "ethereum.explorer.blockscout"
 api = "blockscout"
 chain_id = "ethereum"
@@ -1121,6 +1240,13 @@ id = "ethereum.sepolia.rpc.publicnode"
 api = "evm-json-rpc"
 chain_id = "ethereum-sepolia"
 endpoint = "https://ethereum-sepolia-rpc.publicnode.com"
+capabilities = ["balance", "fee", "broadcast", "token-balance", "verification"]
+
+[[endpoints]]
+id = "ethereum.sepolia.rpc.ethpandaops"
+api = "evm-json-rpc"
+chain_id = "ethereum-sepolia"
+endpoint = "https://rpc.sepolia.ethpandaops.io"
 capabilities = ["balance", "fee", "broadcast", "token-balance", "verification"]
 
 [[endpoints]]
@@ -1145,6 +1271,13 @@ endpoint = "https://etc.etcdesktop.com"
 # Replaced geth-at.etc-network.info, which stopped answering. Returns
 # chain id 0x3d.
 capabilities = ["balance", "fee", "broadcast", "verification"]
+
+[[endpoints]]
+id = "ethereum-classic.rpc.etcmc"
+api = "evm-json-rpc"
+chain_id = "ethereum-classic"
+endpoint = "https://rpc.etcmc.xyz"
+capabilities = ["balance", "fee", "broadcast", "token-balance", "verification"]
 
 [[endpoints]]
 id = "ethereumclassic.explorer.blockscout"
@@ -1196,6 +1329,13 @@ endpoint = "https://arbitrum-sepolia-rpc.publicnode.com"
 capabilities = ["balance", "fee", "broadcast", "token-balance", "verification"]
 
 [[endpoints]]
+id = "arbitrum.sepolia.rpc.official"
+api = "evm-json-rpc"
+chain_id = "arbitrum-sepolia"
+endpoint = "https://sepolia-rollup.arbitrum.io/rpc"
+capabilities = ["balance", "fee", "broadcast", "token-balance", "verification"]
+
+[[endpoints]]
 id = "optimism.rpc.mainnet"
 api = "evm-json-rpc"
 chain_id = "optimism"
@@ -1221,6 +1361,13 @@ id = "optimism.sepolia.rpc.publicnode"
 api = "evm-json-rpc"
 chain_id = "optimism-sepolia"
 endpoint = "https://optimism-sepolia-rpc.publicnode.com"
+capabilities = ["balance", "fee", "broadcast", "token-balance", "verification"]
+
+[[endpoints]]
+id = "optimism.sepolia.rpc.official"
+api = "evm-json-rpc"
+chain_id = "optimism-sepolia"
+endpoint = "https://sepolia.optimism.io"
 capabilities = ["balance", "fee", "broadcast", "token-balance", "verification"]
 
 [[endpoints]]
@@ -1273,6 +1420,13 @@ endpoint = "https://bsc-testnet-rpc.publicnode.com"
 capabilities = ["balance", "fee", "broadcast", "token-balance", "verification"]
 
 [[endpoints]]
+id = "bnb.testnet.rpc.official"
+api = "evm-json-rpc"
+chain_id = "bnb-testnet"
+endpoint = "https://bsc-testnet-dataseed.bnbchain.org"
+capabilities = ["balance", "fee", "broadcast", "token-balance", "verification"]
+
+[[endpoints]]
 id = "avalanche.rpc.primary"
 api = "evm-json-rpc"
 chain_id = "avalanche"
@@ -1298,6 +1452,13 @@ id = "avalanche.fuji.rpc.publicnode"
 api = "evm-json-rpc"
 chain_id = "avalanche-fuji"
 endpoint = "https://avalanche-fuji-c-chain-rpc.publicnode.com"
+capabilities = ["balance", "fee", "broadcast", "token-balance", "verification"]
+
+[[endpoints]]
+id = "avalanche.fuji.rpc.official"
+api = "evm-json-rpc"
+chain_id = "avalanche-fuji"
+endpoint = "https://api.avax-test.network/ext/bc/C/rpc"
 capabilities = ["balance", "fee", "broadcast", "token-balance", "verification"]
 
 [[endpoints]]
@@ -1361,6 +1522,13 @@ id = "base.sepolia.rpc.publicnode"
 api = "evm-json-rpc"
 chain_id = "base-sepolia"
 endpoint = "https://base-sepolia-rpc.publicnode.com"
+capabilities = ["balance", "fee", "broadcast", "token-balance", "verification"]
+
+[[endpoints]]
+id = "base.sepolia.rpc.official"
+api = "evm-json-rpc"
+chain_id = "base-sepolia"
+endpoint = "https://sepolia.base.org"
 capabilities = ["balance", "fee", "broadcast", "token-balance", "verification"]
 
 [[endpoints]]
@@ -1441,10 +1609,24 @@ endpoint = "https://polygon-amoy-bor-rpc.publicnode.com"
 capabilities = ["balance", "fee", "broadcast", "token-balance", "verification"]
 
 [[endpoints]]
+id = "polygon.amoy.rpc.nodies"
+api = "evm-json-rpc"
+chain_id = "polygon-amoy"
+endpoint = "https://polygon-amoy-public.nodies.app"
+capabilities = ["balance", "fee", "broadcast", "token-balance", "verification"]
+
+[[endpoints]]
 id = "linea.sepolia.rpc.publicnode"
 api = "evm-json-rpc"
 chain_id = "linea-sepolia"
 endpoint = "https://linea-sepolia-rpc.publicnode.com"
+capabilities = ["balance", "fee", "broadcast", "token-balance", "verification"]
+
+[[endpoints]]
+id = "linea.sepolia.rpc.official"
+api = "evm-json-rpc"
+chain_id = "linea-sepolia"
+endpoint = "https://rpc.sepolia.linea.build"
 capabilities = ["balance", "fee", "broadcast", "token-balance", "verification"]
 
 [[endpoints]]
@@ -1455,6 +1637,13 @@ endpoint = "https://forno.celo-sepolia.celo-testnet.org"
 capabilities = ["balance", "fee", "broadcast", "token-balance", "verification"]
 
 [[endpoints]]
+id = "celo.sepolia.rpc.drpc"
+api = "evm-json-rpc"
+chain_id = "celo-sepolia"
+endpoint = "https://celo-sepolia.drpc.org"
+capabilities = ["balance", "fee", "broadcast", "verification"]
+
+[[endpoints]]
 id = "cronos.testnet.rpc.primary"
 api = "evm-json-rpc"
 chain_id = "cronos-testnet"
@@ -1462,11 +1651,25 @@ endpoint = "https://evm-t3.cronos.org"
 capabilities = ["balance", "fee", "broadcast", "token-balance", "verification"]
 
 [[endpoints]]
-id = "zksync-era.sepolia.rpc.primary"
+id = "cronos.testnet.rpc.drpc"
 api = "evm-json-rpc"
-chain_id = "zksync-era-sepolia"
-endpoint = "https://sepolia.era.zksync.dev"
+chain_id = "cronos-testnet"
+endpoint = "https://cronos-testnet.drpc.org"
+capabilities = ["balance", "fee", "broadcast", "verification"]
+
+[[endpoints]]
+id = "zksync-era.testnet.rpc.official"
+api = "evm-json-rpc"
+chain_id = "zksync-era-testnet"
+endpoint = "https://rpc.zksync-era-testnet.zksync.dev"
 capabilities = ["balance", "fee", "broadcast", "token-balance", "verification"]
+
+[[endpoints]]
+id = "zksync-era.testnet.rpc.drpc"
+api = "evm-json-rpc"
+chain_id = "zksync-era-testnet"
+endpoint = "https://zksync-sepolia.drpc.org"
+capabilities = ["balance", "fee", "broadcast", "verification"]
 
 [[endpoints]]
 id = "sonic.testnet.rpc.primary"
@@ -1474,6 +1677,13 @@ api = "evm-json-rpc"
 chain_id = "sonic-testnet"
 endpoint = "https://rpc.testnet.soniclabs.com"
 capabilities = ["balance", "fee", "broadcast", "token-balance", "verification"]
+
+[[endpoints]]
+id = "sonic.testnet.rpc.drpc"
+api = "evm-json-rpc"
+chain_id = "sonic-testnet"
+endpoint = "https://sonic-testnet-v2.drpc.org"
+capabilities = ["balance", "fee", "broadcast", "verification"]
 
 [[endpoints]]
 id = "ink.sepolia.rpc.primary"
@@ -1519,7 +1729,7 @@ id = "0g-galileo.rpc.drpc"
 api = "evm-json-rpc"
 chain_id = "0g-galileo"
 endpoint = "https://0g-galileo-testnet.drpc.org"
-capabilities = ["balance", "fee", "broadcast", "token-balance", "verification"]
+capabilities = ["balance", "fee", "broadcast", "verification"]
 
 [[endpoints]]
 id = "0g-galileo.rpc.thirdweb"
@@ -1758,10 +1968,24 @@ endpoint = "https://rpc.xlayer.tech"
 capabilities = ["balance", "fee", "broadcast", "token-balance", "verification"]
 
 [[endpoints]]
+id = "x-layer.rpc.drpc"
+api = "evm-json-rpc"
+chain_id = "x-layer"
+endpoint = "https://xlayer.drpc.org"
+capabilities = ["balance", "fee", "broadcast", "verification"]
+
+[[endpoints]]
 id = "bittensor.mainnet.opentensor"
 api = "substrate-json-rpc"
 chain_id = "bittensor"
 endpoint = "https://entrypoint-finney.opentensor.ai"
+capabilities = ["balance", "fee", "broadcast", "verification"]
+
+[[endpoints]]
+id = "bittensor.rpc.onfinality"
+api = "substrate-json-rpc"
+chain_id = "bittensor"
+endpoint = "https://bittensor-finney.api.onfinality.io/public"
 capabilities = ["balance", "fee", "broadcast", "verification"]
 
 # Verified keyless address-history services; shared by routing and diagnostics.
@@ -1785,13 +2009,6 @@ id = "celo.history.keyless"
 api = "blockscout"
 chain_id = "celo"
 endpoint = "https://celo.blockscout.com"
-capabilities = ["history", "token-discovery", "token-history"]
-
-[[endpoints]]
-id = "zksync-era.history.keyless"
-api = "blockscout"
-chain_id = "zksync-era"
-endpoint = "https://zksync.blockscout.com"
 capabilities = ["history", "token-discovery", "token-history"]
 
 [[endpoints]]
@@ -1872,13 +2089,6 @@ endpoint = "https://celo-sepolia.blockscout.com"
 capabilities = ["history", "token-discovery", "token-history"]
 
 [[endpoints]]
-id = "zksync-era-sepolia.history.keyless"
-api = "blockscout"
-chain_id = "zksync-era-sepolia"
-endpoint = "https://zksync-sepolia.blockscout.com"
-capabilities = ["history", "token-discovery", "token-history"]
-
-[[endpoints]]
 id = "ink-sepolia.history.keyless"
 api = "blockscout"
 chain_id = "ink-sepolia"
@@ -1938,6 +2148,13 @@ id = "celestia.rest.polkachu"
 api = "cosmos-rest"
 chain_id = "celestia"
 endpoint = "https://celestia-api.polkachu.com"
+capabilities = ["balance", "fee", "broadcast", "verification"]
+
+[[endpoints]]
+id = "celestia.rest.nodestake"
+api = "cosmos-rest"
+chain_id = "celestia"
+endpoint = "https://api.celestia.nodestake.org"
 capabilities = ["balance", "fee", "broadcast", "verification"]
 
 [[endpoints]]

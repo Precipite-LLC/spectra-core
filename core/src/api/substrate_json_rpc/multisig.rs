@@ -181,7 +181,7 @@ impl SubstrateClient {
             };
             // The parent's runtime executed the block.
             let parent = decode_hash(&block["block"]["header"]["parentHash"])?;
-            let metadata = self.metadata_at(&parent).await?;
+            let metadata = self.layout_at(&parent).await?;
             let events = self
                 .rpc_call("state_getStorage", json!([SYSTEM_EVENTS_KEY, hash]))
                 .await?;

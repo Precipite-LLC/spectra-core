@@ -137,8 +137,15 @@ fn matches_identity(
 ) -> bool {
     // The asset is its deployment — chain, standard and contract — never its
     // ticker: two tokens may share a symbol, and a transaction can move
-    // several assets under one hash.
-    if existing.deployment_id != incoming.deployment_id {
+    // several assets under one hash. A revocation is recorded under the token
+    // whose approval goes, and a provider's row of it is the coin's.
+    let recorded = match existing.kind {
+        TransactionKind::RevokeApproval => {
+            crate::catalog::tokens::deployment_id_for(chain_id, None)
+        }
+        _ => existing.deployment_id.clone(),
+    };
+    if recorded != incoming.deployment_id {
         return false;
     }
     if existing.chain_id != chain_id
@@ -184,6 +191,8 @@ fn merge_record(
         incoming.kind = existing.kind;
         incoming.amount = existing.amount.clone();
         incoming.address = existing.address.clone();
+        incoming.asset_display_name = existing.asset_display_name.clone();
+        incoming.symbol = existing.symbol.clone();
     }
     match strategy {
         HistoryFamily::Utxo => merge_utxo(existing, incoming),
@@ -447,6 +456,41 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// An explorer lists a revocation as a call that moves none of the coin.
+    /// That row confirms the one recorded under the token, which stays the
+    /// token's, and is not a second one.
+    #[test]
+    fn a_revocation_stays_its_tokens_when_the_explorer_lists_the_call() {
+        use crate::registry::Chain;
+        let mut existing = sample_transaction(Chain::Ethereum);
+        existing.kind = TransactionKind::RevokeApproval;
+        existing.amount = "0".into();
+        existing.deployment_id = Some("ethereum:erc-20:0xusdc".into());
+        existing.symbol = "USDC".into();
+        existing.asset_display_name = "USD Coin".into();
+        let mut incoming = existing.clone();
+        incoming.kind = TransactionKind::Send;
+        incoming.status = TransactionStatus::Confirmed;
+        incoming.deployment_id = Some("ethereum:native".into());
+        incoming.symbol = "ETH".into();
+        incoming.asset_display_name = "Ethereum".into();
+        let result = merge_transactions(TransactionMergeRequest {
+            existing_transactions: vec![existing.clone()],
+            incoming_transactions: vec![incoming],
+            strategy: HistoryFamily::Evm,
+            chain_id: Chain::Ethereum,
+            preserve_created_at_sentinel_unix: None,
+        });
+        assert_eq!(result.len(), 1);
+        assert_eq!(result[0].status, TransactionStatus::Confirmed);
+        assert_eq!(result[0].kind, TransactionKind::RevokeApproval);
+        assert_eq!(result[0].deployment_id, existing.deployment_id);
+        assert_eq!(
+            (&result[0].symbol, &result[0].asset_display_name),
+            (&existing.symbol, &existing.asset_display_name)
+        );
     }
 
     #[test]

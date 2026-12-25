@@ -238,43 +238,56 @@ async fn only_a_controlled_neuron_is_acted_on_and_its_rewards_arrive_later() {
     assert!(claim.review.staking.unwrap().reward_payout_is_delayed);
 }
 
+/// Each command core builds carries what governance's own types carry for it:
+/// the SDK's argument, read as core's types and encoded again, is core's
+/// argument. The dissolve delay counts from the call's execution.
 #[test]
-fn one_second_dissolve_delay_uses_execution_relative_official_sdk_argument() {
-    let fixture: serde_json::Value = serde_json::from_str(include_str!(
-        "../../../tests/fixtures/icp-staking-vectors.json"
-    ))
-    .unwrap();
-    let mut calls = vec![];
-    let governance = candid::Principal::from_text(Chain::Icp.icp_governance_id().unwrap()).unwrap();
-    add_manage(
-        &mut calls,
-        &governance,
-        NeuronSelector::Subaccount(hex::decode(fixture["subaccount"].as_str().unwrap()).unwrap()),
+fn every_governance_command_carries_what_the_official_types_do() {
+    let fixture = fixture();
+    let owner = fixture["owner"].as_str().unwrap();
+    let subaccount = hex::decode(fixture["subaccount"].as_str().unwrap()).unwrap();
+    let calls = fixture["calls"].as_array().unwrap();
+    let official =
+        |index: usize| hex::decode(calls[index]["argument_hex"].as_str().unwrap()).unwrap();
+    let claim: ClaimNeuron = candid::decode_one(&official(0)).unwrap();
+    assert_eq!((claim.memo, claim.controller), (42, None));
+    let neuron = Neuron {
+        id: Some(NeuronId { id: 42 }),
+        controller: None,
+        account: subaccount.clone(),
+        cached_neuron_stake_e8s: 200_000_000,
+        neuron_fees_e8s: 10_000,
+        maturity_e8s_equivalent: 200_000_000,
+        staked_maturity_e8s_equivalent: None,
+        dissolve_state: Some(DissolveState::DissolveDelaySeconds(0)),
+        spawn_at_timestamp_seconds: None,
+        maturity_disbursements_in_progress: None,
+    };
+    let commands = [
         increase_delay(1).unwrap(),
-        IcpStakingCallKind::Configure,
-        None,
-    )
-    .unwrap();
-    // Candid permits different type-table ordering across implementations.
-    // Decode the independently encoded SDK value and the local value into
-    // the same official argument shape rather than pinning a table order.
-    for argument in [
-        calls[0].argument_hex.as_str(),
-        fixture["calls"][1]["argument_hex"].as_str().unwrap(),
-    ] {
-        let command: ManageNeuron = candid::decode_one(&hex::decode(argument).unwrap()).unwrap();
-        let Some(ManageCommand::Configure(Configure {
-            operation: Some(ConfigureOperation::IncreaseDissolveDelay(delay)),
-        })) = command.command
-        else {
-            panic!("relative dissolve delay")
+        ManageCommand::Configure(Configure {
+            operation: Some(ConfigureOperation::StartDissolving(Empty {})),
+        }),
+        ManageCommand::Follow(Follow {
+            topic: 0,
+            followees: vec![NeuronId { id: 1 }],
+        }),
+        withdraw_command(&neuron, owner, Some(100_000_000)).unwrap(),
+        claim_maturity_command(owner).unwrap(),
+    ];
+    assert_eq!(calls.len(), commands.len() + 1);
+    for (index, command) in commands.into_iter().enumerate() {
+        let read: ManageNeuron = candid::decode_one(&official(index + 1)).unwrap();
+        let built = ManageNeuron {
+            id: None,
+            neuron_id_or_subaccount: Some(NeuronSelector::Subaccount(subaccount.clone())),
+            command: Some(command),
         };
-        assert_eq!(delay.additional_dissolve_delay_seconds, 1);
-        let Some(NeuronSelector::Subaccount(account)) = command.neuron_id_or_subaccount else {
-            panic!("derived neuron selector")
-        };
-        assert_eq!(hex::encode(account), fixture["subaccount"]);
-        assert!(command.id.is_none());
+        assert_eq!(
+            candid::encode_one(read).unwrap(),
+            candid::encode_one(built).unwrap(),
+            "command {index}"
+        );
     }
     assert!(increase_delay(0).is_err());
     assert!(increase_delay(63_115_201).is_err());

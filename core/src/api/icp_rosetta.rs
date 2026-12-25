@@ -7,6 +7,10 @@ use serde_json::Value;
 
 use crate::api::http::{HttpClient, RetryProfile, race};
 
+/// The ledger blocks one listing asks for: several hours of the ledger, and
+/// about a megabyte.
+const LISTED_BLOCKS: u64 = 1_000;
+
 // ── Public result types
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -114,24 +118,81 @@ impl IcpClient {
         icp_transaction_status(&response, hash)
     }
 
-    /// When the newest ledger block Rosetta has verified was made, in Unix
-    /// milliseconds. Refused where Rosetta has dropped blocks, which it says
-    /// by naming the oldest it keeps: what it does not find proves nothing.
-    pub(crate) async fn fetch_whole_ledger_time(&self) -> Result<u64, ApiError> {
-        let status: Value = self
-            .rosetta_post(
-                "/network/status",
-                &json!({"network_identifier": network_identifier()}),
-            )
-            .await?;
-        if !status["oldest_block_identifier"].is_null() {
+    /// What the ledger says of `hash`, a transaction it can only have made
+    /// from `opens` until `closes` (Unix nanoseconds), read from its blocks
+    /// rather than from a search by hash, whose empty answer does not say
+    /// how much of the ledger it searched. Every block is a transaction, and
+    /// none is dated before the last, so one listing that runs from a block
+    /// at or past `closes` down to one before `opens` holds every block the
+    /// transaction could be, whichever of an endpoint's servers gave it.
+    /// Refused where there is no such listing: the ledger has not reached
+    /// `closes`, or the endpoint dropped its older blocks.
+    pub(crate) async fn fetch_transaction_status_between(
+        &self,
+        hash: &str,
+        opens: u64,
+        closes: u64,
+    ) -> Result<crate::api::transaction_status::TransactionStatus, ApiError> {
+        crate::api::transaction_status::validate_hex_hash(hash)?;
+        let unlisted = || ApiError::rejected("ICP Rosetta does not list the transfer's window");
+        let mut blocks = self.fetch_blocks(None, LISTED_BLOCKS).await?;
+        let newest = &blocks[0];
+        if newest.timestamp_ns < closes {
+            return Err(unlisted());
+        }
+        if blocks[blocks.len() - 1].timestamp_ns >= opens {
+            // The window is further down: list from the first block past it.
+            let (mut before, mut past) = (0, newest.index);
+            while before + 1 < past {
+                let middle = before + (past - before) / 2;
+                if self.fetch_blocks(Some(middle), 1).await?[0].timestamp_ns < closes {
+                    before = middle;
+                } else {
+                    past = middle;
+                }
+            }
+            blocks = self.fetch_blocks(Some(past), LISTED_BLOCKS).await?;
+        }
+        if blocks[0].timestamp_ns < closes || blocks[blocks.len() - 1].timestamp_ns >= opens {
+            return Err(unlisted());
+        }
+        let found = blocks
+            .into_iter()
+            .filter(|block| block.hash.eq_ignore_ascii_case(hash));
+        let rows: Vec<Value> = found.map(|block| block.row).collect();
+        icp_transaction_status(&json!({"transactions": rows}), hash)
+    }
+
+    /// The `limit` blocks up to `newest`, or up to the ledger's tip, newest
+    /// first: at least one, and each the one below the last.
+    async fn fetch_blocks(
+        &self,
+        newest: Option<u64>,
+        limit: u64,
+    ) -> Result<Vec<LedgerBlock>, ApiError> {
+        let mut request = json!({"network_identifier": network_identifier(), "limit": limit});
+        if let Some(newest) = newest {
+            request["max_block"] = json!(newest);
+        }
+        let response: Value = self.rosetta_post("/search/transactions", &request).await?;
+        let blocks = response["transactions"]
+            .as_array()
+            .or_decode("ICP blocks: missing transactions")?
+            .iter()
+            .map(LedgerBlock::read)
+            .collect::<Result<Vec<_>, _>>()?;
+        let whole = blocks
+            .first()
+            .is_some_and(|first| newest.is_none_or(|newest| newest == first.index))
+            && blocks
+                .windows(2)
+                .all(|pair| pair[1].index.checked_add(1) == Some(pair[0].index));
+        if !whole {
             return Err(ApiError::rejected(
-                "ICP Rosetta does not hold the whole ledger",
+                "ICP Rosetta does not list the ledger blocks asked for",
             ));
         }
-        status["current_block_timestamp"]
-            .as_u64()
-            .or_decode("ICP network status: missing block timestamp")
+        Ok(blocks)
     }
 
     pub async fn fetch_balance(&self, account_address: &str) -> Result<IcpBalance, ApiError> {
@@ -200,6 +261,35 @@ impl IcpClient {
             items: icp_history_from_transactions(&txs, account_address)?,
             next_cursor,
             truncated_before: None,
+        })
+    }
+}
+
+/// One ledger block as Rosetta lists it: the transaction it is.
+struct LedgerBlock {
+    index: u64,
+    timestamp_ns: u64,
+    hash: String,
+    row: Value,
+}
+
+impl LedgerBlock {
+    fn read(row: &Value) -> Result<Self, ApiError> {
+        Ok(Self {
+            index: row
+                .pointer("/block_identifier/index")
+                .and_then(Value::as_u64)
+                .or_decode("ICP block index")?,
+            timestamp_ns: row
+                .pointer("/transaction/metadata/timestamp")
+                .and_then(Value::as_u64)
+                .or_decode("ICP block timestamp")?,
+            hash: row
+                .pointer("/transaction/transaction_identifier/hash")
+                .and_then(Value::as_str)
+                .or_decode("ICP block transaction")?
+                .to_string(),
+            row: row.clone(),
         })
     }
 }

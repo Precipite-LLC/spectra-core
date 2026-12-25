@@ -21,11 +21,13 @@ fn sign_vector(vector: &serde_json::Value, swap: bool) -> Result<Vec<u8>, SendEr
             .collect::<Vec<_>>(),
         &outputs,
         fork_id,
+        bitcoin::Sequence(vector["sequence"].as_u64().unwrap() as u32),
     )
 }
 
-/// Dogecoin and Dash's legacy hash, Bitcoin Cash and SV's fork id 0 and
-/// Bitcoin Gold's 79: bitcoinjs-lib's signed bytes, three inputs on two keys.
+/// Dash's and Dogecoin's legacy hash, over final and replaceable inputs,
+/// Bitcoin Cash and SV's fork id 0 and Bitcoin Gold's 79: bitcoinjs-lib's
+/// signed bytes, three inputs on two keys.
 #[test]
 fn legacy_and_forkid_spends_match_bitcoinjs_byte_for_byte() {
     for vector in fixtures()["legacy"].as_array().unwrap() {

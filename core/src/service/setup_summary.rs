@@ -321,7 +321,7 @@ mod tests {
                 .any(|url| catalog.iter().any(|record| record.endpoint == *url))
         };
         let history = || {
-            service.api_endpoints(
+            service.configured_api_endpoints(
                 chain,
                 EndpointApi::Blockscout,
                 &[EndpointCapability::History],
@@ -336,7 +336,7 @@ mod tests {
                 .collect::<Vec<_>>()
         };
         assert!(reaches_catalog(&own().await));
-        assert!(reaches_catalog(&history().await.unwrap()));
+        assert!(reaches_catalog(&history().await));
         service
             .apply_state_command(set(AppSettingUpdate::CustomEndpointsOnly {
                 chain_id: chain,
@@ -345,7 +345,7 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(own().await, ["http://127.0.0.1:1/rpc"]);
-        assert_eq!(history().await.unwrap(), ["http://127.0.0.1:1/scout"]);
+        assert_eq!(history().await, ["http://127.0.0.1:1/scout"]);
         let summary = service.wallet_setup_summary(chain).await;
         assert!(summary.custom_endpoints_only);
         assert!(

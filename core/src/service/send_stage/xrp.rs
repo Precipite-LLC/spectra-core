@@ -482,13 +482,11 @@ impl WalletService {
             return Ok(false);
         };
         let last = crate::send::xrp::last_ledger_sequence(submission.payload.raw_hex()?)?;
-        Ok(XrplClient::new(
-            self.endpoints_for(chain, &[EndpointCapability::Verification])
-                .await?,
-        )
-        .fetch_validated_ledger_index()
-        .await?
-            >= last)
+        self.agreed_expiry(chain, |node| async move {
+            let client = XrplClient::new(node);
+            Ok(client.fetch_validated_ledger_index().await? >= last)
+        })
+        .await
     }
 }
 

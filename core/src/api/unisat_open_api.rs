@@ -26,7 +26,8 @@ const HISTORY_PAGE: usize = 20;
 /// Outputs, inputs or unspent outputs asked for at once.
 const LIST_PAGE: usize = 64;
 /// The furthest into a list the API pages: past its 500th item a page of
-/// `available-utxo-data` is empty while `total` counts more.
+/// `available-utxo-data` is empty while `total` counts more. `utxo-data`
+/// pages on, but lists outputs holding runes with nothing to tell them by.
 const LIST_WINDOW: usize = 500;
 
 #[derive(Debug, Deserialize)]

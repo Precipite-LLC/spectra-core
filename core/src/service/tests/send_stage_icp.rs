@@ -5,6 +5,7 @@ use crate::secrets::backends::InMemorySecretStore;
 use crate::secrets::wallet::store_seed_phrase;
 use crate::send::SendExecutionRequest;
 use crate::store::state::WalletState;
+use serde_json::Value;
 use std::sync::atomic::{AtomicU64, Ordering};
 use wiremock::{Mock, MockServer, Request, ResponseTemplate, matchers::any};
 
@@ -87,6 +88,7 @@ async fn an_icp_transfer_is_built_only_at_the_ledger_fee_to_a_checksummed_accoun
         coins: Vec::new(),
         additional_payments: Vec::new(),
         fee_priority: None,
+        expires_at: None,
     };
 
     let refused = service.build_send(request(&address)).await.unwrap_err();
@@ -118,44 +120,65 @@ async fn an_icp_transfer_is_built_only_at_the_ledger_fee_to_a_checksummed_accoun
 }
 
 /// A transfer no status read finds closes as failed for its expiry once its
-/// ingress expiry is a minute behind this device's clock and behind the
-/// newest block of a Rosetta node holding the whole ledger, which does not
-/// find it. Not before, not when Rosetta has dropped blocks, and not when
-/// it finds the transfer: then it takes its outcome.
+/// ingress expiry is a minute behind this device's clock and Rosetta lists
+/// the ledger's blocks from before the transfer was made to a minute past
+/// that expiry, however far back, without it. Not before, not when Rosetta
+/// has dropped blocks of that time, and not when one of them is the
+/// transfer: then it takes its outcome.
 #[tokio::test]
 async fn a_transfer_closes_as_expired_only_on_the_whole_proof() {
     use crate::service::send_stage_support::{Secret, Wallet, node};
     use crate::store::persistence_models::TransactionFailure;
     use crate::store::wallet_domain::TransactionStatus as Status;
     use std::sync::Mutex;
-    /// When Rosetta's newest block was made, the oldest it keeps if it
-    /// dropped any, whether it has the transfer once `unfound_reads`
-    /// searches found nothing, and the hash it accepted.
+    const TIP: u64 = 100_000;
+    /// When Rosetta's newest block was made, each other one three seconds
+    /// before the next, the oldest it keeps, which of its blocks is the
+    /// transfer, and the hash it accepted. A search by hash finds nothing.
     #[derive(Default)]
     struct Rosetta {
         time: u64,
-        oldest: Option<u64>,
-        found: bool,
-        unfound_reads: u32,
+        oldest: u64,
+        landed: Option<u64>,
         accepted: String,
     }
-    for found in [false, true] {
+    impl Rosetta {
+        fn listed(&self, body: &Value) -> Value {
+            let newest = body["max_block"].as_u64().unwrap_or(TIP).min(TIP);
+            let limit = body["limit"].as_u64().unwrap();
+            let oldest = (newest + 1).saturating_sub(limit).max(self.oldest);
+            let rows: Vec<Value> = (oldest..=newest)
+                .rev()
+                .map(|index| {
+                    let hash = match self.landed {
+                        Some(landed) if landed == index => self.accepted.clone(),
+                        _ => format!("{index:064x}"),
+                    };
+                    json!({"block_identifier": {"index": index}, "transaction": {
+                        "transaction_identifier": {"hash": hash},
+                        "operations": [{"status": "COMPLETED"}],
+                        "metadata": {"timestamp":
+                            (self.time - (TIP - index) * 3_000) * 1_000_000}}})
+                })
+                .collect();
+            json!({"transactions": rows, "total_count": TIP + 1})
+        }
+    }
+    // Right after its expiry, and ten hours of blocks later.
+    for (found, later) in [
+        (false, 60_000),
+        (false, 36_000_000),
+        (true, 60_000),
+        (true, 36_000_000),
+    ] {
         let held = Arc::new(Mutex::new(Rosetta::default()));
         let rosetta = held.clone();
         let server = node(move |path, body| {
-            let mut rosetta = rosetta.lock().unwrap();
+            let rosetta = rosetta.lock().unwrap();
             Some(match path {
                 "/network/list" => json!({"network_identifiers": [
                     crate::api::icp_rosetta::network_identifier()
                 ]}),
-                "/network/status" => {
-                    let mut status = json!({"current_block_identifier": {"index": 9, "hash": "09"},
-                        "current_block_timestamp": rosetta.time, "peers": []});
-                    if let Some(index) = rosetta.oldest {
-                        status["oldest_block_identifier"] = json!({"index": index, "hash": "05"});
-                    }
-                    status
-                }
                 "/construction/preprocess" => json!({"required_public_keys": []}),
                 "/construction/metadata" => json!({"suggested_fee": [{"value": "10000",
                     "currency": {"symbol": "ICP", "decimals": 8}}]}),
@@ -163,17 +186,13 @@ async fn a_transfer_closes_as_expired_only_on_the_whole_proof() {
                     json!({"transaction_identifier": {"hash": rosetta.accepted}})
                 }
                 "/account/balance" => json!({"balances": [{"value": "1000000000"}]}),
-                "/search/transactions" if body["transaction_identifier"].is_null() => {
-                    json!({"transactions": [], "total_count": 0})
+                "/search/transactions"
+                    if body["transaction_identifier"].is_null()
+                        && body["account_identifier"].is_null() =>
+                {
+                    rosetta.listed(body)
                 }
-                "/search/transactions" if !rosetta.found || rosetta.unfound_reads > 0 => {
-                    rosetta.unfound_reads = rosetta.unfound_reads.saturating_sub(1);
-                    json!({"transactions": [], "total_count": 0})
-                }
-                "/search/transactions" => json!({"transactions": [{
-                    "block_identifier": {"index": 7},
-                    "transaction": {"transaction_identifier": body["transaction_identifier"],
-                        "operations": [{"status": "COMPLETED"}]}}]}),
+                "/search/transactions" => json!({"transactions": [], "total_count": 0}),
                 other => panic!("unexpected Rosetta request {other}"),
             })
         })
@@ -198,6 +217,7 @@ async fn a_transfer_closes_as_expired_only_on_the_whole_proof() {
                     panic!("not an ICP transfer");
                 };
                 prepared.ingress_expiry_ns = at * 1_000_000;
+                prepared.created_at_time_ns = (at - 240_000) * 1_000_000;
                 stored.view.review_digest = stored.digest().unwrap();
                 stored.view.revision += 1;
                 service.save_send_artifact(&stored, &[]).await.unwrap();
@@ -226,20 +246,20 @@ async fn a_transfer_closes_as_expired_only_on_the_whole_proof() {
         }
         let expiry = expired(600).await;
         if !found {
-            for (time, oldest) in [(expiry + 59_999, None), (expiry + 60_000, Some(5))] {
+            for (time, oldest) in [(expiry + 59_999, 0), (expiry + 60_000, TIP - 10)] {
                 {
                     let mut rosetta = held.lock().unwrap();
                     (rosetta.time, rosetta.oldest) = (time, oldest);
                 }
-                assert!(poll().await.is_empty(), "{time} {oldest:?}");
+                assert!(poll().await.is_empty(), "{time} {oldest}");
                 assert_eq!(record().await.status, Status::Pending);
             }
         }
         {
             let mut rosetta = held.lock().unwrap();
-            (rosetta.time, rosetta.oldest) = (expiry + 60_000, None);
-            // The status read finds nothing; the read after the window does.
-            (rosetta.found, rosetta.unfound_reads) = (found, u32::from(found));
+            (rosetta.time, rosetta.oldest) = (expiry + later, 0);
+            // The last block dated no later than the expiry.
+            rosetta.landed = found.then_some(TIP - later / 3_000);
         }
         assert_eq!(poll().await.len(), 1);
         let closed = record().await;

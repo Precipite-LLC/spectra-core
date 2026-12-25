@@ -72,12 +72,16 @@ impl WalletService {
                     return Ok(service.wallet_state.read().await.clone());
                 }
 
-                let database = crate::wallet_db::WalletDatabase::new(&database_path);
+                let database = crate::wallet_db::WalletDatabase::with_secrets(
+                    &database_path,
+                    service.secret_store.clone(),
+                );
                 let cleanup_error = service
                     .finish_secret_deletions(database.clone())
                     .await
                     .err();
                 let source = database.clone();
+                let now = crate::store::now_unix();
                 let StoredState {
                     state: loaded,
                     keypool,
@@ -96,6 +100,7 @@ impl WalletService {
                     if is_new {
                         crate::wallet_db::app_state_save(&source, &stored.state)?;
                     }
+                    crate::wallet_db::sends_prune(&source, now)?;
                     Ok::<_, crate::wallet_db::error::DbError>(stored)
                 })
                 .await
@@ -784,7 +789,7 @@ fn unreadable_on_open(error: crate::wallet_db::error::DbError) -> SpectraBridgeE
     let fault = match &error {
         DbError::Corrupt(message) => Some(message.clone()),
         DbError::Sqlite(source) | DbError::Open { source, .. } => content_fault(source),
-        DbError::Invalid(_) => None,
+        DbError::Invalid(_) | DbError::Secrets(_) => None,
     };
     match fault {
         Some(reason) => SpectraBridgeError::StoreUnreadable { reason },

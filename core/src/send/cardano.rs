@@ -3,7 +3,8 @@
 //! included; the change returns every asset the inputs carried that the
 //! transfer does not send; every output holds the protocol's minimum ADA for
 //! its size; the fee is the protocol's linear fee for the signed size, with
-//! a witness for each address the inputs come from. A transfer may carry a
+//! a witness for each address the inputs come from, and its charge for the
+//! reference scripts those inputs carry. A transfer may carry a
 //! CIP-20 message. A staking transaction carries the stake key's
 //! certificates and reward withdrawal, and the stake key's witness. A
 //! minimal CBOR encoder and the extended-key witnesses.
@@ -34,6 +35,9 @@ pub(crate) struct CardanoInput {
     pub tx_index: u32,
     pub lovelace: u64,
     pub assets: Vec<CardanoAssetAmount>,
+    /// The bytes of the reference script it carries, zero for none: its
+    /// spend pays for them.
+    pub script_size: u64,
 }
 
 /// An output the transaction creates.
@@ -378,13 +382,39 @@ pub(crate) fn minimum_ada(
     required_ada(&output, params)
 }
 
+/// The most bytes of reference scripts one transaction's inputs may carry
+/// (`ppMaxRefScriptSizePerTxG`).
+pub(crate) const MAX_REFERENCE_SCRIPT_BYTES: u64 = 200 * 1_024;
+
+/// Conway's charge for `size` bytes of reference scripts, at most
+/// [`MAX_REFERENCE_SCRIPT_BYTES`]: `per_byte` lovelace each, a fifth more for
+/// each 25,600 before them, summed exactly and rounded down
+/// (`tierRefScriptFee`).
+fn reference_script_fee(size: u64, per_byte: u64) -> Option<u64> {
+    const STRIDE: u128 = 25_600;
+    // The sum so far and the price of a byte, over `scale`.
+    let (mut sum, mut price, mut scale) = (0u128, u128::from(per_byte), 1u128);
+    let mut left = u128::from(size);
+    while left > STRIDE {
+        sum = sum
+            .checked_add(price.checked_mul(STRIDE)?)?
+            .checked_mul(5)?;
+        price = price.checked_mul(6)?;
+        scale = scale.checked_mul(5)?;
+        left -= STRIDE;
+    }
+    sum = sum.checked_add(price.checked_mul(left)?)?;
+    u64::try_from(sum / scale).ok()
+}
+
 impl PreparedCardanoTransaction {
     /// Choose inputs from `utxos` for `transfer` to `recipient`, returning
     /// the change to `sender`, under `params`.
     ///
     /// Inputs that hold the sent asset come first, largest first; then
     /// outputs of ADA alone, then outputs holding other assets, each largest
-    /// first, until the outputs, their minimum ADA and the fee are covered.
+    /// first, until the outputs, their minimum ADA and the fee are covered;
+    /// one that carries a reference script only where the rest fall short.
     /// Change too small to stand as an output takes more inputs until it
     /// stands, and joins the fee only where none let it stand for less fee.
     pub(crate) fn plan(
@@ -471,13 +501,43 @@ impl PreparedCardanoTransaction {
         )
     }
 
+    /// The transaction the outputs without a reference script make or, only
+    /// where they fall short, the one all of them make: whoever put a script
+    /// on an output meant others to refer to it there.
+    fn select(
+        utxos: &[CardanoInput],
+        params: &CardanoProtocolParams,
+        sender: &str,
+        recipient: Option<&CardanoOutput>,
+        sent_asset: Option<&str>,
+        ttl: u64,
+        script: Option<&CardanoScriptSpend>,
+        message: &[String],
+        staking: Option<&CardanoStaking>,
+    ) -> Result<Self, SendError> {
+        let from = |utxos: &[CardanoInput]| {
+            Self::select_from(
+                utxos, params, sender, recipient, sent_asset, ttl, script, message, staking,
+            )
+        };
+        let plain: Vec<CardanoInput> = utxos
+            .iter()
+            .filter(|input| input.script_size == 0)
+            .cloned()
+            .collect();
+        match from(&plain) {
+            Err(SendError::InsufficientFunds(_)) if plain.len() < utxos.len() => from(utxos),
+            selected => selected,
+        }
+    }
+
     /// Inputs that hold the sent asset first, largest first; then outputs of
     /// ADA alone, then outputs holding other assets, each largest first,
     /// until the transaction balances. Where the first inputs that balance
     /// can only pay their change into the fee, the next ones in that order
     /// are added until the change stands as an output, and that transaction
     /// is taken if its fee is less than paying the change away costs.
-    fn select(
+    fn select_from(
         utxos: &[CardanoInput],
         params: &CardanoProtocolParams,
         sender: &str,
@@ -509,6 +569,7 @@ impl PreparedCardanoTransaction {
             };
             (
                 tier,
+                input.script_size > 0,
                 std::cmp::Reverse(size),
                 input.tx_hash.clone(),
                 input.tx_index,
@@ -668,13 +729,26 @@ impl PreparedCardanoTransaction {
     }
 
     /// The protocol's fee for this transaction signed by every key it may
-    /// carry.
+    /// carry (`getConwayMinFeeTx`): linear in its size, and the charge for
+    /// the reference scripts its inputs carry, each input's counted.
     pub(crate) fn minimum_fee(&self, params: &CardanoProtocolParams) -> Result<u64, SendError> {
         let size = self.encode_signed(&self.sizing_witnesses())?.len() as u64;
+        let scripts = self
+            .inputs
+            .iter()
+            .fold(0u64, |sum, input| sum.saturating_add(input.script_size));
+        if scripts > MAX_REFERENCE_SCRIPT_BYTES {
+            return Err(refused(
+                "The Cardano transaction would be too large; send from fewer outputs",
+            ));
+        }
         params
             .fee_per_byte
             .checked_mul(size)
             .and_then(|fee| fee.checked_add(params.fee_fixed))
+            .and_then(|fee| {
+                fee.checked_add(reference_script_fee(scripts, params.fee_per_script_byte)?)
+            })
             .ok_or_else(|| refused("Cardano fee overflow"))
     }
 

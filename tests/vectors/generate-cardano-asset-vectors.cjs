@@ -146,6 +146,12 @@ for (const { name, inputs, outputs, fee } of cases) {
   check(sum(inputs) === sum(outputs) + BigInt(fee), `${name}: conserves`);
 }
 
+// What Conway adds to the fee for the bytes of reference scripts the inputs
+// carry, at 15 lovelace each: a fifth more for each 25,600 before them.
+const perScriptByte = C.UnitInterval.new(C.BigNum.from_str('15'), C.BigNum.from_str('1'));
+const reference_script_fees = [32, 25599, 25600, 25601, 60001, 204800]
+  .map(size => ({ size, fee: C.min_ref_script_fee(size, perScriptByte).to_str() }));
+
 fs.writeFileSync('core/tests/fixtures/cardano-assets.json', JSON.stringify({
   provenance: '@emurgo/cardano-serialization-lib-nodejs 17.0.0',
   params,
@@ -153,4 +159,5 @@ fs.writeFileSync('core/tests/fixtures/cardano-assets.json', JSON.stringify({
   recipient: recipient.toString('hex'),
   byron,
   cases,
+  reference_script_fees,
 }, null, 2) + '\n');

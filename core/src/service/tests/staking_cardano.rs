@@ -57,6 +57,7 @@ impl Staking {
             let chain = live.lock().unwrap().clone();
             Some(match url.path() {
                 "/epoch_params" => json!([{"epoch_no": 660, "min_fee_a": 44, "min_fee_b": 155381,
+                    "min_fee_ref_script_cost_per_byte": 15,
                     "coins_per_utxo_size": "4310", "max_tx_size": 16384, "max_val_size": 5000,
                     "key_deposit": DEPOSIT.to_string()}]),
                 "/genesis" => json!([{"networkmagic": "764824073", "networkid": "Mainnet"}]),

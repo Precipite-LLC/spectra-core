@@ -7,6 +7,7 @@ use crate::registry::PaymentMemoKind;
 use crate::secrets::backends::InMemorySecretStore;
 use crate::secrets::wallet::store_seed_phrase;
 use crate::send::payment_memo::PaymentMemo;
+use crate::service::multisig::record_tests::poll;
 use crate::store::wallet_domain::TransactionStatus;
 use serde_json::Value;
 use std::sync::Mutex;
@@ -316,6 +317,7 @@ async fn an_ordinary_send_is_refused_before_it_is_built_once_the_master_key_is_d
             coins: Vec::new(),
             additional_payments: Vec::new(),
             fee_priority: None,
+            expires_at: None,
         })
         .await
         .unwrap_err()
@@ -627,21 +629,6 @@ async fn complete(service: &WalletService) -> MultisigSession {
     sign(service, &by_p1, "p2").await.unwrap()
 }
 
-/// Poll the network's records now, whatever their schedule: the status
-/// changes made.
-async fn poll(service: &WalletService) -> Vec<TransactionStatus> {
-    for tracker in service.status_trackers.write().await.values_mut() {
-        tracker.next_check_at_unix = 0.0;
-    }
-    service
-        .poll_pending_transactions(Chain::Xrp)
-        .await
-        .unwrap()
-        .into_iter()
-        .map(|change| change.new_status)
-        .collect()
-}
-
 /// A submission is in the history before it is sent, so one no node
 /// answered is followed: until its outcome is known the session takes no
 /// more signatures, which would make it another transaction, and is
@@ -713,10 +700,13 @@ async fn a_submission_is_recorded_and_followed() {
         "This session was already submitted."
     );
 
-    assert!(poll(&service).await.is_empty());
+    assert!(poll(&service, Chain::Xrp).await.is_empty());
     live.lock().unwrap().found = Some(json!({"hash": id, "ledger_index": 95_000_010,
         "validated": true, "meta": {"TransactionResult": "tesSUCCESS"}}));
-    assert_eq!(poll(&service).await, [TransactionStatus::Confirmed]);
+    assert_eq!(
+        poll(&service, Chain::Xrp).await,
+        [TransactionStatus::Confirmed]
+    );
 }
 
 /// A submission nothing finds closes as expired by its own session's
@@ -750,7 +740,7 @@ async fn a_submission_closes_as_expired_only_on_its_sessions_proof() {
         }
     };
     backdate(1_700.0).await;
-    assert!(poll(&service).await.is_empty());
+    assert!(poll(&service, Chain::Xrp).await.is_empty());
     backdate(60.0).await;
     let gaps: [(fn(&mut Ledger), fn(&mut Ledger)); 2] = [
         (|ledger| ledger.ledger -= 1, |ledger| ledger.ledger += 1),
@@ -758,7 +748,7 @@ async fn a_submission_closes_as_expired_only_on_its_sessions_proof() {
     ];
     for (gap, whole) in gaps {
         gap(&mut other.lock().unwrap());
-        assert!(poll(&service).await.is_empty());
+        assert!(poll(&service, Chain::Xrp).await.is_empty());
         whole(&mut other.lock().unwrap());
     }
     let record = || async { service.history_record(&session.id).await.unwrap().unwrap() };
@@ -766,7 +756,7 @@ async fn a_submission_closes_as_expired_only_on_its_sessions_proof() {
     let mut of_another = own.clone();
     of_another.transaction_hash = Some("AB".repeat(32));
     service.save_send_record(of_another).await.unwrap();
-    assert!(poll(&service).await.is_empty());
+    assert!(poll(&service, Chain::Xrp).await.is_empty());
     service.save_send_record(own).await.unwrap();
     let refusal = service
         .discard_multisig(session.id.clone())
@@ -775,7 +765,10 @@ async fn a_submission_closes_as_expired_only_on_its_sessions_proof() {
         .to_string();
     assert!(refusal.contains("cannot be discarded"), "{refusal}");
 
-    assert_eq!(poll(&service).await, [TransactionStatus::Failed]);
+    assert_eq!(
+        poll(&service, Chain::Xrp).await,
+        [TransactionStatus::Failed]
+    );
     assert_eq!(
         record().await.failure_reason,
         Some(TransactionFailure::Expired)

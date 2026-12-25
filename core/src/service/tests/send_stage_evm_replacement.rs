@@ -105,6 +105,7 @@ struct Account {
     service: Arc<WalletService>,
     view: Shared,
     server: MockServer,
+    secrets: Arc<InMemorySecretStore>,
 }
 
 impl Account {
@@ -116,7 +117,10 @@ impl Account {
         }
         let server = node(view.clone()).await;
         let database = crate::test_support::temp_path("evm-replacement.sqlite");
-        let service = Self::open(&database, &[&server]).await;
+        let secrets = Arc::new(InMemorySecretStore::new());
+        crate::secrets::wallet::store_seed_phrase(&*secrets, "w", SEED, &Default::default(), None)
+            .unwrap();
+        let service = Self::open(&database, &secrets, &[&server]).await;
         let mut wallet = WalletState::single_address(
             "w",
             "Wallet",
@@ -134,12 +138,15 @@ impl Account {
             service,
             view,
             server,
+            secrets,
         }
     }
 
-    /// A service on `database`, as the app opens it when it starts.
+    /// A service on `database` and the device's `secrets`, as the app opens
+    /// them when it starts.
     async fn open(
         database: &crate::test_support::TempPath,
+        secrets: &Arc<InMemorySecretStore>,
         nodes: &[&MockServer],
     ) -> Arc<WalletService> {
         let service = WalletService::serving(vec![ChainEndpoints {
@@ -148,10 +155,7 @@ impl Account {
             endpoints: nodes.iter().map(|node| node.uri()).collect(),
         }])
         .unwrap();
-        let secrets = Arc::new(InMemorySecretStore::new());
-        crate::secrets::wallet::store_seed_phrase(&*secrets, "w", SEED, &Default::default(), None)
-            .unwrap();
-        service.set_secret_store(secrets);
+        service.set_secret_store(secrets.clone());
         service.opened(database.string()).await.unwrap();
         service
     }
@@ -212,6 +216,7 @@ impl Account {
             coins: Vec::new(),
             additional_payments: Vec::new(),
             fee_priority: None,
+            expires_at: None,
         };
         let built = self.service.build_send(request).await.unwrap();
         self.submit(built).await
@@ -380,7 +385,12 @@ async fn a_nonce_used_outside_the_wallet_closes_every_send_at_it() {
         (lagging.latest, lagging.finalized) = (NONCE + 1, Some(NONCE));
     }
     let second = node(lagging.clone()).await;
-    let service = Account::open(&account.database, &[&account.server, &second]).await;
+    let service = Account::open(
+        &account.database,
+        &account.secrets,
+        &[&account.server, &second],
+    )
+    .await;
     let poll = || async {
         service.status_trackers.write().await.clear();
         service
@@ -424,7 +434,7 @@ async fn one_node_of_two_does_not_close_a_send_whose_nonce_is_used() {
         (vec![&account.server, &refusing], false),
         (vec![&account.server], true),
     ] {
-        let service = Account::open(&account.database, &nodes).await;
+        let service = Account::open(&account.database, &account.secrets, &nodes).await;
         service
             .poll_pending_transactions(Chain::Ethereum)
             .await
@@ -446,7 +456,7 @@ async fn a_replaced_send_is_settled_after_a_restart() {
     let account = Account::new().await;
     let (original, replacement) = account.replaced().await;
     account.mine(&original, true);
-    let reopened = Account::open(&account.database, &[&account.server]).await;
+    let reopened = Account::open(&account.database, &account.secrets, &[&account.server]).await;
     let change = reopened
         .recheck_transaction_status(replacement.id.clone())
         .await
@@ -559,6 +569,7 @@ async fn a_stuck_revocation_is_cancelled_and_not_sped_up() {
             "w".into(),
             format!("0x{}", "aa".repeat(20)),
             format!("0x{}", "11".repeat(20)),
+            crate::service::ApprovalKind::Allowance,
         )
         .await
         .unwrap();

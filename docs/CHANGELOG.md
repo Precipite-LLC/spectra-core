@@ -1,5 +1,529 @@
 # Changelog
 
+## Beta 300: Cancel more pending sends; decide on two servers' word; authenticate stored sends
+
+- **A pending send on Bitcoin's family can be cancelled**
+  (`send_stage/fee_bump.rs`, `Chain::utxo_replacement`, `build_send_cancel`,
+  `spectra send cancel`; before: only a Bitcoin payment could)
+  - The cancel spends every coin the send spends back to the wallet, at a fee
+    core sets.
+  - On Dogecoin, Fractal Bitcoin, DigiByte, Qtum and Bitcoin Gold it pays the
+    send's fee and the nodes' incremental relay fee.
+  - On Litecoin, Dash, Bitcoin Cash, BSV, eCash and Peercoin, whose nodes keep
+    the first transaction they saw, it is refused while an indexer lists the
+    send.
+  - A Bitcoin child, and an inscription's or a rune's send, is cancelled too;
+    the inscribed coin or the runes return to the wallet in an output of their
+    own (`WalletOperation::ReplaceTransaction.asset`).
+  - `ReplaceableSend` lists these sends, with `core_priced` and no
+    `recorded_nonce`.
+- **Dogecoin and Bitcoin Gold sends signal replace-by-fee**
+  (`send/legacy_p2pkh.rs`; before: final sequences, which their nodes never
+  replace).
+- **A fee bump's evicted set takes two servers' word** (`api/utxo.rs`; before:
+  the first Esplora server's to answer, which could raise the minimum fee)
+  - With one of several servers answering, a listed spender refuses the bump.
+  - With no Esplora endpoint only the wallet's own sends count (before: the
+    bump was refused).
+- **A pending Filecoin or Starknet send can be sped up or cancelled**
+  (`send_stage/nonce_replacement.rs`, new; `build_nonce_replacement`,
+  `spectra send outbid`; before: only the same bytes could be sent again)
+  - It is built from the stored send, at its nonce. A cancel sends nothing of
+    the network's coin to the wallet itself, and can only be cancelled again.
+  - A Filecoin message offers a premium a quarter and one attoFIL above every
+    message the wallet signed at the nonce (`send/filecoin.rs`).
+  - A Starknet transfer offers an L2 gas price a tenth above each, and raises
+    its account's deployment alike while that has not run (`send/starknet.rs`).
+  - A nonce already used is refused, and so is a Filecoin message behind one
+    the node lacks.
+  - The replacement takes over the reservation of the send it outbids
+    (`wallet_db/sends.rs`).
+- **Filecoin and Starknet sends at one nonce are settled together**
+  (`send_stage/evm_replacement.rs`): the one a block holds is confirmed and
+  the others fail, replaced by it.
+  - Any outcome of a send that shares its nonce takes two servers' word
+    (`service/pending_status.rs`).
+- **`ReplaceableSend.core_priced` says that core prices the replacement**
+  (`service/history_derived.rs`), so no fee is asked for.
+- **A Starknet transaction reported rejected stays pending**
+  (`api/starknet_json_rpc.rs`; before: failed): it used no nonce, and can be
+  sent again or replaced.
+- **One set says which Monero outputs are in use** (`LocalWallet.in_use`,
+  `service/monero_wallet.rs`; before: the pool's spends in the scan cache and
+  a second lookup of the signed sends)
+  - The balance leaves out what a signed send spends, as a send already did
+    (before: counted until the daemon's pool showed it).
+  - Signing refuses an output another signed send spends before it signs.
+  - A stored scan cache still loads; the pool's spends in it are read again at
+    the next sync.
+- **A Bitcoin stake takes what two Babylon Genesis servers say alike**
+  (`service/staking_babylon.rs`, `api/cosmos_rest/babylon.rs`; before: the
+  first server's answer)
+  - It covers the staking parameters, the finality provider's standing and the
+    delegation, at build, at signing and at broadcast. With one server
+    configured, that one is enough; with two, both have to answer.
+  - Parameters outside those Babylon has published for `bbn-1` are refused:
+    six of nine covenant members, slashed coins burned, a slashing rate of at
+    most 0.001, and fees of at most 150,000 satoshis for a slashing and 64,000
+    for an unbonding (`staking::babylon::hold_to_published`).
+- **A stake's bitcoin is sent only once its committee has signed**
+  (`service/staking_babylon.rs`; before: on any status but pending)
+  - The status has to be `VERIFIED`, with a quorum of signatures over the
+    unbonding transaction that verify under the committee's keys.
+  - The delegation has to be the reviewed stake in every term, registering
+    address and parameters version included (before: its transaction alone).
+- **A stake's review states its covenant committee and what a slashing costs**
+  (`BitcoinStakeTerms`: `covenant_quorum`, `covenant_members`, `slashed_amount`,
+  `slashing_fee`), and the CLI prints a stake's terms
+  (`cli/src/cmd/send/mod.rs`; before: only in `--json`).
+- **A stake discarded after Babylon registered it goes on from that
+  registration** (`PreparedBabylonStake.registered`; before: refused as one
+  Babylon already holds)
+  - The same coins, amount and fee are staked without a second registration,
+    its fee or the registering wallet's password.
+  - Where another wallet or other terms registered it, the refusal says to
+    stake another amount.
+- **A stake that can no longer register frees its coins**
+  (`send_stage/protocols.rs`; before: only once discarded), when two Babylon
+  servers show its registration overtaken and two Bitcoin servers have not
+  seen its transaction.
+- **A stake short of coins a signed send holds names that send** (before:
+  insufficient funds alone).
+- **A stored send is read only as this device stored it**
+  (`wallet_db/{send_key,sends}.rs`, `secrets/device_key.rs`; before: a row
+  whose view, request, payload and digest were rewritten together passed)
+  - Each row has a MAC of its id, revision and content under a key derived
+    from the device key, in the new table `send_macs`.
+  - No send an earlier build stored loads: it has none, is listed as
+    unreadable, and can be discarded unless it may be on the network.
+  - `StoredSend.signed_digest` is gone.
+- **A Substrate transfer is held to its review** (`send/stages.rs`; before:
+  its call was not compared): recipient, amount, asset and fee.
+- **A transfer whose network fee is not known is not built**
+  (`StoredSend::prepared`; before: built with no bound on its fee), and
+  Litecoin, a peg-in included, Peercoin, VeChain and Tezos transfers are held
+  to the reviewed fee.
+- **A finished send is deleted a week after its last submission**
+  (`sends_prune`, when the store opens; before: kept until its wallet was
+  removed)
+  - Its history record stays. A rebroadcast then says that the signed
+    transaction is not kept on this device.
+  - One is kept while another submitted send of its wallet on that network is
+    unsettled, and a staking action, a Monero or MWEB payment and a Safe
+    execution whose wallet has a session are kept.
+- **A stored send that cannot be read is listed and can be discarded**
+  (`stored_sends`, `discard_send`; before: skipped, while what it reserved
+  stayed held)
+  - Discarding it is refused while what was submitted of it has not settled.
+  - The wallet's other sends settle beside it (before: one that had been
+    submitted stopped them).
+- **A stored send goes to its own servers** (`send_endpoints`, by the send's
+  id; before: by its network, so a resumed shielded Zcash send or ICP stake
+  was offered servers that do not take it)
+  - `staking_broadcast_endpoints` and `zcash_shielded_broadcast_endpoints` are
+    gone, and `spectra send configured-endpoints` takes a transaction's id.
+    `spectra staking broadcast-endpoints` is gone.
+- **The list of stored sends says what each does** (`stored_sends`, in place
+  of `list_sends`)
+  - Each has its progress, its `kind`, and whether signing takes a stake's
+    registration password.
+  - `spectra send list --json` answers `sends` and `unreadable` (before: an
+    array of artifacts).
+- **Building a wallet operation again replaces its unsigned draft**
+  (`send_save`; before: both stayed listed).
+- **Two spellings of one account are one recipient** (`account_spelling` in
+  `send/flow.rs`; before: compared as text on TON and Bitcoin Cash): in the
+  check for a repeated payment, the new-address warning, the address book's
+  duplicates, a multisig's signers and an address's history.
+- **The address book refuses an address no one can spend from**
+  (`AddressBookRejection::UnspendableAddress`; before: saved, and refused by a
+  send).
+- **What decides an EVM send takes two servers that agree**
+  (`api/http.rs`, `service/network.rs`; before: the first to answer), or the
+  only one the network has; servers that disagree refuse it
+  - The address an ENS name resolves to.
+  - A token's decimals when a send is quoted and built
+    (`service/network_tokens.rs`), or one server's where it is what the
+    built-in catalog lists; a balance refresh still takes the first answer.
+  - A Safe's owners, threshold, nonce, version, modules and guard
+    (`multisig/safe.rs`), its balance left out of the comparison.
+- **An EVM nonce is the highest two servers count** (`api/evm_json_rpc.rs`;
+  before: the first answer), or the only one given within two seconds of the
+  first.
+- **An EVM send is priced across up to three servers** (`api/evm_json_rpc.rs`;
+  before: the first answer): the base fee and the tip, or a legacy network's gas
+  price, are each the middle of three, the lower of two or the only one.
+- **A signed send expires on two servers' word** (`send_stage/protocols.rs`;
+  before: the first to answer), or the only one the network has, on Zcash, the
+  XRP Ledger, Cosmos SDK networks, Algorand, VeChainThor, Filecoin, Tezos,
+  Starknet, Hedera, Solana, Cardano, Substrate networks and NEAR
+  - One server's word that it has not expired is enough to hold it.
+- **An Aptos delegation-pool call is signed for half again its simulated gas or
+  refused** (`send/aptos.rs`, `service/staking_protocols.rs`; before: cut to
+  20,000 units, so one that used more than 13,333 lost headroom): the most it is
+  signed for is 60,000 units.
+- **Every endpoint is asked its network but FastNEAR's and an IC replica's**
+  (`asks_network` in `api/network.rs`; before: Blockscout, TronGrid,
+  NearBlocks, Filfox and four coins' indexers were read unasked)
+  - Bitcoin Cash, Bitcoin Gold, Dash and Dogecoin indexers must name their
+    network's identity block (`identity_block` in `registry/utxo.rs`), so one
+    a person adds can take sends on a test network, and a Dogecoin multisig
+    session.
+  - Blockscout is asked its chain id, TronGrid the genesis block of the node
+    API beside its account API, NearBlocks and Filfox their network's genesis
+    block.
+  - A Routescan URL that names another chain id is refused.
+  - An API that cannot be asked counts in no agreement of two servers.
+- **A Kaspa server that names no network passes the health probe when it gives
+  a balance** (`api/health.rs`; before: it failed, though it was read from).
+- **A Hedera transfer goes only to reviewed consensus nodes**
+  (`core/data/hedera-nodes.toml`, `catalog/hedera_nodes.rs`,
+  `api/hedera_hapi.rs`; before: to whatever node the mirror's address book
+  named)
+  - The address book adds hosts to those nodes, held to the reviewed
+    certificate hash.
+  - A node it lists under another certificate is skipped, and the send fails
+    when none is left.
+- **An imported Hedera key's account takes two mirror nodes' word** where the
+  network has two (`resolve_key_account` in `service/wallet_import.rs`;
+  before: the first's).
+- **An expired send is proved from answers that state what they were read at**
+  (`service/send_stage/`; before: from several requests a balancing endpoint
+  could answer from servers at different heights)
+  - Algorand: the indexer's own answer states a round at or past the last
+    valid one (before: a node's last round, and 20 rounds of margin).
+  - Hedera: the mirror node's list of the sender's transactions is dated by
+    the balance beside it.
+  - Cardano: the answer without the transaction counts an input's
+    confirmations up to the tip.
+  - Internet Computer: Rosetta lists every ledger block the transfer could be
+    (`fetch_transaction_status_between` in `api/icp_rosetta.rs`).
+  - TON and Tezos: the indexer is not asked; the node's dated state is the
+    proof.
+- **Every built-in EVM network has two servers**
+  (`core/data/endpoints.toml`; before: 26 were on one, whose word alone said
+  that a send never landed)
+  - Hedera, Bittensor, Celestia, Westend Asset Hub and Zcash Testnet's
+    shielded funds gained a second operator too.
+  - Shielded Zcash reads three operators' servers (before: three hosts of
+    one).
+  - 0G Galileo's dRPC row no longer claims token balances: it refuses a batch
+    of ten calls.
+- **ZKsync Era Testnet (chain 312) replaces ZKsync Era Sepolia (chain 300)**,
+  which is shut down (`chains.toml`, `endpoints.toml`, `explorers.toml`,
+  `testnet-tokens.toml`, `registry::Chain`).
+  - The chain id is `zksync-era-testnet`; nothing stored under the old id is
+    migrated.
+  - It has no faucet and no USDC: neither exists on the new chain.
+- **ZKsync's two Blockscout endpoints are gone** (`endpoints.toml`): one
+  answers 404, the other a bot challenge. History on ZKsync needs a
+  configured indexer.
+- **Monero has three mainnet daemons and two Stagenet ones, all over HTTPS**
+  (`endpoints.toml`, `scripts/generate-monero-checkpoints.py`; before: one,
+  and three over plain HTTP). No built-in endpoint is plain HTTP.
+- **EVM tip ceilings rest on four-block medians**
+  (`Chain::evm_max_priority_fee_wei`).
+  - Raised: Polygon PoS to 10,000 gwei (before: 5,000), Monad to 5,000
+    (1,000), Sei to 100,000 (50,000).
+  - Lowered: Mantle to 5,000 (50,000), Berachain and Polygon Amoy to 5,000
+    (10,000), Arc to 2,000 (10,000), 0G Galileo to 20,000 (50,000), and Celo
+    (20,000), BNB testnet (10,000) and Cronos EVM Testnet (1,000) to 500.
+- **Every multisig submission has a history record** that is polled and closed
+  as a send's is
+  (`service/multisig/{mod,stellar,tron,sui,cardano,psbt,substrate,ton}.rs`;
+  before: only an XRP Ledger, Aptos MultiKey or Safe one)
+  - The record is stored before anything is sent, under the session's id and
+    the transaction id core computes; a server that names another id is an
+    error.
+  - Stellar, Tron and Cardano sessions close as expired on the proof their
+    single-key sends use (`send_stage/{stellar,tron,cardano,ton}.rs`), taken
+    from the session's own transaction.
+  - For Substrate and TON the record follows the approval that executes. TON's
+    is confirmed by its trace through the multisig and the order
+    (`TonTransferExpectation.via`, `api/toncenter_v3.rs`).
+  - A TON order whose executing message failed or expired takes a signature
+    again (before: shown as submitted for good).
+  - A session submitted again after a failure is polled again (before: its
+    finished tracker was kept until the next launch).
+- **A Safe batch is reviewed call by call** (`send/safe.rs`,
+  `multisig/safe.rs`; before: every delegate call was refused)
+  - `MultiSend` and `MultiSendCallOnly` 1.3.0 and 1.4.1 are read at the
+    addresses safe-deployments lists; a delegate call inside, or a batch not
+    written as the ABI has it, is refused.
+  - Permit2's `approve`, `permit` and batch `permit` show each token, the
+    spender, the allowance and when it ends (`MultisigOutput.expires_at`).
+  - The allowance taken as unlimited is written once
+    (`wallet_approvals::is_unlimited_allowance`).
+- **An open Safe session says where its nonce stands**
+  (`multisig/safe.rs`; before: only signing or executing said so): used
+  already, and then it takes no signature, or behind earlier transactions. A
+  Safe that cannot be read leaves the page without it.
+- **A TON session states what the next signature attaches**
+  (`MultisigSession.attached`, `spectra multisig`): 0.2 TON for a proposal,
+  0.1 TON for an approval, the signer's network fee on top.
+- **The approvals list covers Permit2 and NFT operators**
+  (`api/evm_approvals.rs`, `api/blockscout.rs`, `service/wallet_approvals.rs`;
+  before: ERC-20 `approve` alone)
+  - Permit2 allowances are found by its `Approval` and `Permit` events and
+    collection operators by `ApprovalForAll`, each confirmed by a live read.
+  - A Permit2 allowance carries when it expires, and one that has expired by
+    the latest block's time is not shown.
+  - Each is revoked by its own call: `approve(spender, 0)`, Permit2's
+    `approve(token, spender, 0, 0)` or `setApprovalForAll(operator, false)`
+    (`build_approval_revocation` takes the kind; `spectra wallet` takes
+    `--permit2` and `--operator`).
+  - A full page of logs that does not run oldest first ends the scan and marks
+    the list incomplete (before: the order was assumed).
+- **A revocation's history row is the token's or collection's**
+  (`send_stage/mod.rs`, `store/transaction_merge.rs`; before: the network's
+  coin), and stays so when the explorer lists the call.
+- **EVM accounts numbered as MetaMask numbers them are found and imported**
+  (`data/chains.toml`, `derivation/funds_finder.rs`): the profile `evm`,
+  `m/44'/60'/0'/0/{account}`, on every EVM network. The default path is
+  unchanged.
+  - The funds scan lists a path two profiles share once.
+- **A Bitcoin send says what coins the Ordinals indexer did not list are
+  worth** (`send_stage/utxo.rs`, `multisig/psbt.rs`; before: left out with
+  nothing said)
+  - The quote carries it (`SendFeeTerms::Utxo.unlisted_balance`), and
+    `spectra send` prints it.
+  - A send, a Bitcoin stake or a multisig PSBT short of funds for want of them
+    says so.
+- **A Routescan token list that names a token on two pages is refused**
+  (`api/blockscout.rs`; before: read as if its order held).
+- **A scanned code's expiry holds the send that pays it**
+  (`send/scanned_payment.rs`, `SendReviewInput.expires_at`,
+  `SendExecutionRequest.expires_at`; before: checked at the scan alone)
+  - A send past it is neither built nor signed, and a TON message's
+    `valid_until` is the expiry where that is sooner than its own.
+  - A Bitcoin Cash code's `e` is read as one.
+  - `spectra send scan` prints it, and the send commands take `--expires-at`.
+- **A `bitcoin:` code is paid where its query says** (before: `bc`, `tb` and
+  `sp` were passed over, or refused without a body)
+  - A silent payment address comes first, then a segwit one, then the body; a
+    rune and an address field take an on-chain one first.
+  - A bare silent payment address is read, and another Bitcoin network's
+    parameter refuses the code.
+- **A Bitcoin Cash code that asks for a CashToken is refused** (before: read as
+  a request for plain BCH, which the payee would not have credited).
+- **A SEP-7 code that names an `origin_domain` is refused, signed or not**
+  (before: a signed one was read with its signature unchecked).
+- **A scanned token amount is filled in**
+  (`WalletService::read_scanned_payment`,
+  in place of the free function; before: left to the payer)
+  - EIP-681's `uint256` and a TON code's jetton `amount` are converted with the
+    decimals of the token the wallet tracks, and left to the payer for one it
+    does not.
+- **An Algorand payment carries a note** (`send/algorand.rs`; before: refused)
+  - Up to 1,024 bytes of text, through the memo field, counted in the fee.
+  - An ARC-26 code's `note` or `xnote` fills it (before: `xnote` refused the
+    code and `note` was dropped); `ScannedPayment.memo_locked` says the payer
+    may not change an `xnote`.
+  - An unescaped `#` in an `algorand:` code is refused unless it starts the
+    code's list of ARCs.
+- **A Cardano output that carries a reference script is spent when the others
+  fall short** (`send/cardano.rs`, `api/koios.rs`; before: never)
+  - The fee holds Conway's charge for the script's bytes, which are counted
+    from what hashes to the script's hash. A script that does not hash so is
+    still held back.
+  - Koios's `min_fee_ref_script_cost_per_byte` is required, and refused above
+    the constitution's 1,000 lovelace.
+- **A Bitcoin Cash, BSV or eCash send of coins older than their split says
+  where else it is valid** (`ReviewWarning::Replayable`,
+  `Chain::networks_sharing`).
+- **A Sui transfer states what it is charged, and the most it can cost beside
+  it** (`send_stage/sui.rs`, `send/sui.rs`; before: the 0.01 SUI gas budget as
+  the fee)
+  - The quote and the build simulate the transfer and state computation and
+    storage less the storage rebate; one the simulation refuses, or charges
+    more than its budget, is not built.
+  - `NetworkFee.ceiling` holds the signed budget in a review, and
+    `SendFeeTerms::Budget` in a quote; what a wallet can afford is still
+    reckoned on the budget.
+  - A stored Sui transfer whose budget is above the ceiling its review states
+    is refused when it is read (before: only rebuilt before signing).
+  - `spectra send` prints it as `max fee`.
+- **A Solana send closes as expired only on a ledger with every block that
+  could hold it** (`send_stage/solana.rs`, `api/solana_json_rpc.rs`; before: a
+  node restarted from a later snapshot, or whose history trailed, could pass
+  for one that never saw it)
+  - The node lists the 152 finalized blocks from the blockhash's slot and gives
+    the height of the last; any other height leaves the send pending.
+- **A Tron review states what a spent bandwidth pool burns**
+  (`send_stage/tron.rs`, `ReviewWarning::SharedBandwidth`; before: only the
+  quote did)
+  - It names the burn beside the fee, and whether the balance pays that too: a
+    TRX transfer whose balance does not is dropped unsent.
+  - A transfer whose bandwidth would burn more than its review states is
+    refused at signing and broadcast.
+- **A TRC-20 transfer short of its bandwidth reserve is refused by name**
+  (`require_token_funds` in `send/tron.rs`; before: the reserve was called
+  part of the network fee), in a multisig session too.
+- **A TRC-20 transfer that can land after a maintenance is priced for it**
+  (`raised_energy` in `api/tron_http.rs`): its energy is the most the dynamic
+  energy model can raise it to at one maintenance, in the fee, the balance
+  check and the 100 TRX limit.
+- **An expired Tron send closes after a run of empty blocks**
+  (`send_stage/tron.rs`; before: more than 20 left it pending)
+  - The node must index the first transaction of the lowest and of the highest
+    non-empty block among those that could hold the send (before: of the block
+    it references and of the newest one).
+  - Where every one of those blocks is empty, they are the proof; 100 empty in
+    a row leave it pending.
+- **A VeChainThor or Algorand transaction is built on the lower of two
+  servers' newest blocks** (`lowest_of_two` in `send_stage/protocols.rs`;
+  before: on the first to answer), so one server cannot post-date it.
+- **A VeChainThor block reference is held to the device's clock**
+  (`send_stage/vechain.rs`; before: to nothing)
+  - The block is dated within 60 seconds of the clock, and its number is no
+    more than the ten-second slots since launch.
+  - Signing refuses a reference more than six blocks above the best block.
+- **A Zcash tip under an upgrade that has not begun is refused**
+  (`zcash_upgrade_begun` in `registry/utxo.rs`): a new upgrade in librustzcash
+  does not compile until it has a date.
+- **Requests to a host that limits callers without a key take turns**
+  (`Turns` in `api/http.rs`; before: sent at once, and refused with 429)
+  - TON Center's hosts 1.25 seconds apart, BlockCypher's 0.4, retries
+    included.
+- **The Account page says what open offers hold back**
+  (`service/wallet_network_account.rs`, `NetworkAccount::Reserve.offers_sell`;
+  before: a Stellar account's spendable figure was less than balance less
+  reserve with no reason shown). XRP states none: its offers hold nothing
+  back.
+- **A pool call staking would refuse is refused before signing**
+  (`service/staking_substrate.rs`, `api/substrate_json_rpc/pools.rs`; before:
+  signed, and failed on chain with its fee kept)
+  - An unbond is refused, and Unstake not offered, while the pool's staking
+    ledger holds `MaxUnlockingChunks` entries and staking would release none:
+    before the oldest unlocks, and while slashes are still to be applied.
+  - A withdrawal is refused, and not offered, while such slashes are.
+  - A withdrawal is refused while staking's offence queue has not passed the
+    era its funds unlocked in.
+  - `StakingPosition.unstakable_amount_smallest_unit` states the most one
+    unstake takes where that is less than the stake, and `spectra staking`
+    prints it.
+- **A Substrate balance is read by whichever stable metadata a runtime
+  serves** (`api/substrate_json_rpc/{mod,assets,multisig}.rs`, `metadata/`;
+  before: V15 alone)
+  - V15 is asked for first, then V16 or V14 of those
+    `Metadata_metadata_versions` lists, then `state_getMetadata`. One that
+    does not decode whole, or lays `System.Account` out otherwise, is refused.
+  - An asset's holding and decimals, a transaction's finalized events and a
+    multisig approval's outcome are read so too.
+  - What is signed still takes V15.
+- **A Tezos send survives a protocol change that keeps its encoding**
+  (`send/tezos.rs`, `send_stage/tezos.rs`, `api/tezos_rpc.rs`,
+  `registry/tezos.rs`; before: every send refused until a release)
+  - Under a protocol the registry does not list, two nodes, or the only one
+    there is, must state the same constants and forge the exact operations
+    into core's own bytes, at the build and again at signing.
+  - A cost per byte or an origination size above the newest listed protocol's,
+    or an operation life over twice its, is refused; the burn is reviewed at
+    the listed cost, gas and storage limits are the lower of the two, and an
+    operation is never taken to expire sooner than the listed 600 blocks.
+  - At the block between two protocols a send is refused with "The Tezos
+    network is changing protocol; try again in a minute" (before: as an
+    unsupported protocol).
+- **A Litecoin MWEB scan and spend wipe their secrets**
+  (`send/litecoin_mweb/`, `service/litecoin_mweb.rs`; before: plain arrays
+  and `SecretKey`s, which are copied freely and never cleared)
+  - Scan and spend keys, blindings and nonces are a `Secret`, wiped when it
+    drops and redacted in `Debug`; shared secrets, digests and preimages are
+    `Zeroizing`.
+  - An owned output and an output's masks are wiped when they drop.
+  - The scan cache is serialized into one buffer that is wiped
+    (`secrets::wiped_json`), and its key is wiped.
+  - `point / key` inverts the key in secp256k1-zkp (before: a big-integer
+    power, which left the key in freed memory).
+- **A price request does not say which coins are held** (`api/price.rs`;
+  before: CoinGecko was sent the ids of the held coins)
+  - It names every coin of the catalog, at most 515 ids a request, and after
+    them only the ids of held tokens the user added.
+- **The second fiat rate table is asked for by its day's version**
+  (`api/price.rs`; before: `@latest`): today's by UTC, else yesterday's, else
+  the day before's.
+  - A table that names another day is refused.
+- **A payment code is made for a wallet, at the address core holds**
+  (`WalletService::wallet_payment_request`, returning `PaymentRequest`;
+  before: `payment_request_uri` encoded any address the app passed)
+  - It reserves the receive address as showing it does, and is on the
+    wallet's own network.
+  - `spectra send request` takes a wallet (before: `--chain` and
+    `--address`).
+- **Test vectors take their layouts from SDKs and node sources**
+  (`tests/vectors/`; before: written by hand under an SDK's name)
+  - Solana stake instructions are @solana/web3.js's `StakeProgram`, less the
+    sysvar accounts the current stake interface drops, and account closing is
+    @solana/spl-token's `CloseAccount`; core's bytes agree with both.
+  - ICP governance calls and replies use DFINITY's generated Candid binding
+    (`icp/governance.idl.mjs`), every field and operation included; account
+    identifiers and neuron subaccounts are held to DFINITY's own test values
+    (`icp/accounts.cjs`).
+  - Starknet transaction bodies are the ones starknet.js's RPC channel posts,
+    and Ready's key derivation is held to argent-x's own test keys.
+  - Version bytes, address prefixes and Bitcoin Gold's fork id are read from
+    each network's node, with file and commit (`utxo-networks.cjs`); Tron
+    addresses come from TronWeb and Hedera keys from @hashgraph/sdk.
+- **An ICP transfer's signed envelope is held to the DFINITY SDKs**
+  (`generate-icp-transfer-vector.cjs`; before: to a hash of core's own output)
+- **An EIP-1559 call with an access list is held to ethers.js**
+  (`evm-signed-transactions.json`; before: no vector carried one)
+- **Fees and dust are held to each node's relay policy**
+  (`service/tests/send_stage_utxo.rs`; before: to core's own constants) on
+  Dash, Bitcoin Cash, BSV, Bitcoin Gold, eCash, Dogecoin, Qtum, DigiByte,
+  Fractal and Decred, and Kaspa's mass to kaspa-wasm's `MassCalculator`.
+- **A Kaspa send pays the 100 sompi a gram nodes relay at**
+  (`send_stage/utxo.rs`; before: one, which rusty-kaspa refuses since 2.0.0)
+  - An output to an ECDSA or P2SH address is sized at its script's 35 bytes
+    (before: 34, a gram under the node's count).
+
+Measured:
+
+- 2026-12-25, read-only: every built-in endpoint added or replaced here names
+  its network and answers what its row claims, broadcast aside
+  ([audits/endpoints](../audits/endpoints/notes.md)).
+- 2026-12-25, read-only: the highest four-block median tip of each EVM network
+  whose ceiling changed ([audits/networks](../audits/networks/notes.md)).
+
+Tests: 94 new, 1 removed
+
+- Stored sends and their reviews 14: a stored send altered on disk, a token
+  payment that differs from its review, a signed send that cannot be read
+  forgotten.
+- Answers of two servers and endpoints 12: one server naming a recipient, a
+  nonce, a price or a consensus node; an endpoint of another network.
+- Fees 12: a charge above the review's, a send below its nodes' relay policy,
+  coins left out with nothing said.
+- Multisig 10: a submission lost or closed on one's word, a batch's call not
+  shown.
+- Recipients and scanned codes 9: a code paid where or when it does not say,
+  one account taken for two.
+- Replacements 8: a pending send that cannot be cancelled, a replacement above
+  what core prices.
+- Approvals 6: an allowance missed, or revoked by the wrong call.
+- Bitcoin staking 5: bitcoin sent before its committee signed, terms one
+  server made up.
+- Substrate 4: a pool call that fails with its fee kept, a balance lost to a
+  metadata version.
+- Secrets and privacy 4: a secret left in memory, held coins told to a price
+  service.
+- Tezos 3 and expiry 3: a send signed as one node forges it, one closed or
+  dated on one server's word.
+- MetaMask accounts, Monero outputs, access lists and dates 1 each.
+
+Docs: `CHAIN-SUPPORT.md` (payment codes, send review, multisig, endpoints,
+  prices, and the sections of the networks above), `ARCHITECTURE.md`
+  (ownership, persistent send stages, core module boundaries),
+  `tests/README.md`, `OPEN-ITEMS.md`, and `audits/` for endpoints, explorers,
+  faucets, networks, security and tokens.
+
+Total: 260 .rs files changed (5 new), +16,042 −4,308 lines; data:
+  `core/data/` `chains.toml`, `endpoints.toml`, `explorers.toml`,
+  `testnet-tokens.toml` and `hedera-nodes.toml` (new), test fixtures and their
+  generators, 12 acceptance files, three string tables (55 sentences added, 5
+  removed, one reworded); dependencies unchanged but for blake3's `zeroize`
+  feature (`core/Cargo.toml`); `cargo test` passing 2430 → 2523.
+
 ## Beta 299: Quote sends with options; fail sends on two servers' word; salvage unreadable stores
 
 - **A send with options is quoted at what it costs**

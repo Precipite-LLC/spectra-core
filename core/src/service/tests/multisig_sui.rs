@@ -8,7 +8,7 @@ use crate::secrets::backends::InMemorySecretStore;
 use crate::secrets::wallet::store_seed_phrase;
 use serde_json::Value;
 use std::sync::Mutex;
-use wiremock::{Mock, MockServer, Request, matchers::any};
+use wiremock::{Mock, MockServer, Request, ResponseTemplate, matchers::any};
 
 const OUTSIDER: &str = "zoo zoo zoo zoo zoo zoo zoo zoo zoo zoo zoo wrong";
 
@@ -27,15 +27,18 @@ fn policy() -> String {
 }
 
 /// What the loopback node holds: the version of the account's one gas coin,
-/// and every method asked.
+/// a transaction's effects once it executed one, and every method asked. It
+/// refuses to execute any itself.
 struct Node {
     version: u64,
+    effects: Value,
     operations: Vec<String>,
 }
 
 async fn node() -> (MockServer, Arc<Mutex<Node>>) {
     let live = Arc::new(Mutex::new(Node {
         version: 7,
+        effects: Value::Null,
         operations: Vec::new(),
     }));
     let state = live.clone();
@@ -49,6 +52,8 @@ async fn node() -> (MockServer, Arc<Mutex<Node>>) {
             graphql::respond(match operation.as_str() {
                 "Chain" => graphql::chain(Chain::Sui),
                 "Epoch" => graphql::epoch(10, 1000),
+                "Status" => json!({"transactionEffects": live.effects}),
+                "Execute" => return ResponseTemplate::new(400),
                 "Objects" => {
                     assert_eq!(variables["owner"], account);
                     graphql::objects(
@@ -162,16 +167,16 @@ async fn a_member_key_a_wallet_here_holds_is_named_by_that_wallet() {
     assert_eq!(account.signer_wallet_ids, ["signer0"]);
 }
 
-#[tokio::test]
-async fn a_transfer_whose_gas_coin_changed_is_neither_signed_nor_executed() {
-    let (server, live) = node().await;
-    let (service, _database) = wallets(server.uri()).await;
-    let fixture = fixture();
-    let created = service
+/// The session of the transaction the SDK signed.
+async fn create(service: &WalletService) -> MultisigSession {
+    service
         .create_multisig(
             "vault".into(),
             MultisigSpend {
-                to_address: fixture["transaction"]["recipient"].as_str().unwrap().into(),
+                to_address: fixture()["transaction"]["recipient"]
+                    .as_str()
+                    .unwrap()
+                    .into(),
                 amount: "0.001".into(),
                 fee_rate: None,
                 expires_in_secs: None,
@@ -179,17 +184,49 @@ async fn a_transfer_whose_gas_coin_changed_is_neither_signed_nor_executed() {
             },
         )
         .await
-        .unwrap();
-    let sign = || {
-        service.sign_multisig(
-            created.id.clone(),
-            created.review_digest.clone(),
+        .unwrap()
+}
+
+/// Sign `session` as its Ed25519 member.
+async fn sign(
+    service: &WalletService,
+    session: &MultisigSession,
+) -> Result<MultisigSession, SpectraBridgeError> {
+    service
+        .sign_multisig(
+            session.id.clone(),
+            session.review_digest.clone(),
             Some("signer0".into()),
             None,
         )
-    };
+        .await
+}
+
+/// The secp256k1 member's signature of `session`, made by the SDK, which
+/// completes it.
+async fn join(service: &WalletService, session: &MultisigSession) -> MultisigSession {
+    let fixture = fixture();
+    let joined = service
+        .import_multisig(
+            "vault".into(),
+            json!({"transaction": fixture["transaction"]["raw_base64"],
+                "signatures": [fixture["partial_signatures"][1]["signature"]]})
+            .to_string(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(joined.id, session.id);
+    assert!(joined.complete);
+    joined
+}
+
+#[tokio::test]
+async fn a_transfer_whose_gas_coin_changed_is_neither_signed_nor_executed() {
+    let (server, live) = node().await;
+    let (service, _database) = wallets(server.uri()).await;
+    let created = create(&service).await;
     live.lock().unwrap().version = 8;
-    let refusal = sign().await.unwrap_err().to_string();
+    let refusal = sign(&service, &created).await.unwrap_err().to_string();
     assert!(refusal.contains("gas object"), "{refusal}");
     assert_eq!(
         service
@@ -200,19 +237,8 @@ async fn a_transfer_whose_gas_coin_changed_is_neither_signed_nor_executed() {
         0
     );
     live.lock().unwrap().version = 7;
-    sign().await.unwrap();
-    // The secp256k1 member's signature, made by the SDK, completes it.
-    let joined = service
-        .import_multisig(
-            "vault".into(),
-            json!({"transaction": fixture["transaction"]["raw_base64"],
-                "signatures": [fixture["partial_signatures"][1]["signature"]]})
-            .to_string(),
-        )
-        .await
-        .unwrap();
-    assert_eq!(joined.id, created.id);
-    assert!(joined.complete);
+    sign(&service, &created).await.unwrap();
+    join(&service, &created).await;
     live.lock().unwrap().version = 8;
     let refusal = service
         .submit_multisig(created.id.clone())
@@ -230,4 +256,29 @@ async fn a_transfer_whose_gas_coin_changed_is_neither_signed_nor_executed() {
     );
     let stored = service.multisig_session(created.id).await.unwrap();
     assert_eq!(stored.submitted_txid, None);
+}
+
+/// A submission is recorded before it is sent and followed by its digest,
+/// though no server answered it. Sui gives a transaction no end, so one not
+/// found stays pending.
+#[tokio::test]
+async fn a_submission_nobody_answered_is_followed_by_its_digest() {
+    use crate::service::multisig::record_tests::{poll, submit_unanswered};
+    use crate::store::wallet_domain::TransactionStatus;
+    let (server, live) = node().await;
+    let (service, _database) = wallets(server.uri()).await;
+    let created = create(&service).await;
+    sign(&service, &created).await.unwrap();
+    let session = join(&service, &created).await;
+    submit_unanswered(&service, &session).await;
+    assert!(poll(&service, Chain::Sui).await.is_empty());
+    live.lock().unwrap().effects = json!({"digest": session.transaction_id,
+        "status": "SUCCESS", "checkpoint": {"sequenceNumber": 9}});
+    assert_eq!(
+        poll(&service, Chain::Sui).await,
+        [TransactionStatus::Confirmed]
+    );
+    let shown = service.multisig_session(session.id).await.unwrap();
+    assert_eq!(shown.submitted_txid, Some(session.transaction_id));
+    assert_eq!(shown.notice, None);
 }

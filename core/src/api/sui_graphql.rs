@@ -246,7 +246,11 @@ impl SuiClient {
     /// What `owner` holds of `coin_type`: in coin objects and its address
     /// balance together, and in coin objects alone. Zero for a type it never
     /// held.
-    async fn balance(&self, owner: &str, coin_type: &str) -> Result<(u128, u128), ApiError> {
+    pub(crate) async fn balance(
+        &self,
+        owner: &str,
+        coin_type: &str,
+    ) -> Result<(u128, u128), ApiError> {
         let data = self
             .query(BALANCE, json!({"owner": owner, "coinType": coin_type}))
             .await?;

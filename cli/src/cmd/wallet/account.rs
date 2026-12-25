@@ -6,8 +6,9 @@ use clap::Args;
 use colored::Colorize as _;
 use serde::Serialize;
 use spectra_core::service::{
-    EmptyTokenAccounts, MoneroPaymentProof, NearAccessKeys, NearStorageDeposits, SuiCoinType,
-    TokenApprovals, WalletHeldToken, WalletNetworkAccount, WalletNfts, WalletTrustLines,
+    ApprovalKind, EmptyTokenAccounts, MoneroPaymentProof, NearAccessKeys, NearStorageDeposits,
+    SuiCoinType, TokenApprovals, WalletHeldToken, WalletNetworkAccount, WalletNfts,
+    WalletTrustLines,
 };
 
 use crate::cmd::send::{ArtifactReport, MemoArgs};
@@ -19,12 +20,18 @@ use crate::out::{self, Out, Report};
 pub struct RevokeArgs {
     #[command(flatten)]
     wallet: WalletArg,
-    /// The token contract.
+    /// The token contract, or the NFT collection's.
     #[arg(long)]
     token: String,
-    /// The spender whose allowance goes to zero.
+    /// The spender or operator who may no longer move it.
     #[arg(long)]
     spender: String,
+    /// Revoke the allowance Permit2 keeps, not the token's own.
+    #[arg(long, conflicts_with = "operator")]
+    permit2: bool,
+    /// Revoke an operator of the whole NFT collection.
+    #[arg(long)]
+    operator: bool,
 }
 
 #[derive(Args)]
@@ -186,19 +193,28 @@ impl Report for ApprovalsReport {
     fn render(&self) {
         println!();
         if self.approvals.approvals.is_empty() {
-            println!("  {}", out::hint("no allowance stands"));
+            println!("  {}", out::hint("no approval stands"));
         }
         for approval in &self.approvals.approvals {
+            let may_move = match &approval.allowance {
+                Some(allowance) if !approval.unlimited => allowance.as_str(),
+                Some(_) => "unlimited",
+                None => "every NFT",
+            };
+            let kept = match approval.kind {
+                ApprovalKind::Allowance => String::new(),
+                ApprovalKind::Permit2 => match approval.expires_at {
+                    Some(time) => format!("  in Permit2, until {time} (Unix seconds)"),
+                    None => "  in Permit2".into(),
+                },
+                ApprovalKind::Operator => "  operator".into(),
+            };
             println!(
-                "  {} {}  {}  {}",
+                "  {} {}  {}  {may_move}{}",
                 out::info(&approval.token),
                 approval.symbol,
                 out::hint(&approval.spender),
-                if approval.unlimited {
-                    "unlimited"
-                } else {
-                    &approval.allowance
-                }
+                out::hint(&kept)
             );
         }
         if !self.approvals.complete {
@@ -501,10 +517,18 @@ pub fn prove_payment(ctx: &Ctx, out: Out, args: ProvePaymentArgs) -> CliResult<(
 
 pub fn revoke(ctx: &Ctx, out: Out, args: RevokeArgs) -> CliResult<()> {
     let wallet = args.wallet.find(ctx)?;
+    let approval = if args.permit2 {
+        ApprovalKind::Permit2
+    } else if args.operator {
+        ApprovalKind::Operator
+    } else {
+        ApprovalKind::Allowance
+    };
     let artifact = ctx.rt.block_on(ctx.service()?.build_approval_revocation(
         wallet.id,
         args.token,
         args.spender,
+        approval,
     ))?;
     out.report(&ArtifactReport { artifact })
 }

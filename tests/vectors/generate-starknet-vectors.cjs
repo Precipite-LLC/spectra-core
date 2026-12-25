@@ -3,14 +3,15 @@
 // wallet's ArgentSigner derives them, their counterfactual addresses as
 // @argent/x-shared computes them for account class 0.4.0, and STRK and ETH
 // transfers signed by starknet.js as an INVOKE v3, with the DEPLOY_ACCOUNT v3
-// an undeployed account sends first, on mainnet and on Sepolia.
+// an undeployed account sends first, on mainnet and on Sepolia. The bodies of
+// both transactions are the ones starknet.js's RPC channel posts.
 // node tests/vectors/generate-starknet-vectors.cjs
 const crypto = require('node:crypto');
 const fs = require('node:fs');
 const { HDNodeWallet, Mnemonic } = require('ethers');
 const { HDKey } = require('@scure/bip32');
 const {
-  CairoCustomEnum, CairoOption, CairoOptionVariant, CallData, Signer, constants, ec, encode, getChecksumAddress, hash, num, transaction,
+  CairoCustomEnum, CairoOption, CairoOptionVariant, CallData, RpcProvider, Signer, constants, ec, encode, getChecksumAddress, hash, num, transaction,
 } = require('starknet');
 
 const MNEMONIC = 'abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon about';
@@ -34,12 +35,22 @@ const padded = (value) => encode.addHexPrefix(encode.removeHexPrefix(num.toHex(v
 // The wallet secret is the phrase's Ethereum key, as ethers' HDNodeWallet
 // reads it (argent-x WalletCryptoSharedService); ArgentSigner turns it into a
 // BIP-32 seed through num.toHex, which drops its leading zero bytes.
-function readyKey(mnemonic, passphrase, index) {
-  const secret = HDNodeWallet.fromPhrase(mnemonic, passphrase).privateKey;
+function argentSigner(secret, index) {
   const seedHex = encode.sanitizeBytes(encode.removeHexPrefix(num.toHex(secret)), 2);
   const child = HDKey.fromMasterSeed(Buffer.from(seedHex, 'hex')).derive(`${READY_PATH}/${index}`);
   const privateKey = encode.addHexPrefix(ec.starkCurve.grindKey(child.privateKey));
   return { secret, privateKey, publicKey: ec.starkCurve.getStarkKey(privateKey) };
+}
+const readyKey = (mnemonic, passphrase, index) => argentSigner(HDNodeWallet.fromPhrase(mnemonic, passphrase).privateKey, index);
+// The Stark keys argent-x's own test expects of its signer:
+// packages/extension/test/keyDerivation.test.ts in argentlabs/argent-x at
+// e3545daa417d6b60332b6112816d5e3b13c34358.
+for (const [index, expected] of [
+  [5, '0x05c7c65bfda7a85af0681c85c9c440f0aa6825feef6f9c96e55fb2ce08c8d4bc'],
+  [7, '0x0605d5a0ece3b316f0d72221228acb7f01dcb34db74e0c02790db156741f5a86'],
+]) {
+  const { publicKey } = argentSigner('0xe6904d63affe7a13cd30345b000c9b1ffc087832332d7303cf237ffda8a177d0', index);
+  if (padded(publicKey) !== expected) throw new Error(`ArgentSigner key ${index}`);
 }
 
 // @argent/x-shared buildConstructorCalldata for a multi-signer class: the
@@ -89,12 +100,14 @@ const bounds = (l1, l2, data) => ({
   l2_gas: { max_amount: BigInt(l2[0]), max_price_per_unit: BigInt(l2[1]) },
   l1_data_gas: { max_amount: BigInt(data[0]), max_price_per_unit: BigInt(data[1]) },
 });
-const boundsJson = (b) => Object.fromEntries(Object.entries(b).map(([name, bound]) => [name, {
-  max_amount: hex(bound.max_amount), max_price_per_unit: hex(bound.max_price_per_unit),
-}]));
 const v3 = {
   version: '0x3', tip: 0, paymasterData: [], accountDeploymentData: [], nonceDataAvailabilityMode: 'L1', feeDataAvailabilityMode: 'L1',
 };
+
+// The body starknet.js's RPC channel builds for a signed transaction. Nothing
+// is sent: the node's address is never asked.
+const { channel } = new RpcProvider({ nodeUrl: 'http://127.0.0.1:0' });
+const body = (invocation) => channel.buildTransaction({ ...v3, ...invocation });
 
 async function transfer(sender, terms) {
   const chain = terms.chain || 'starknet';
@@ -115,7 +128,11 @@ async function transfer(sender, terms) {
   }));
   const signature = await signer.signTransaction(calls, details);
   if (!ec.starkCurve.verify(signature, invokeHash, ec.starkCurve.getPublicKey(sender.private_key))) throw new Error('invoke signature');
-  const invokeSignature = [hex(signature.r), hex(signature.s)];
+  // An account hands the channel its address as given; here it is a felt
+  // without leading zeros, as the spec's FELT pattern has it.
+  const invoke = await body({
+    type: 'INVOKE', contractAddress: hex(sender.address), calldata, signature, nonce: terms.nonce, resourceBounds: terms.bounds,
+  });
   const result = {
     name: terms.name,
     chain,
@@ -127,18 +144,11 @@ async function transfer(sender, terms) {
     recipient: padded(terms.recipient),
     amount: terms.amount,
     nonce: terms.nonce,
-    resource_bounds: boundsJson(terms.bounds),
+    resource_bounds: invoke.resource_bounds,
     calldata,
     transaction_hash: invokeHash,
-    signature: invokeSignature,
-    // As starknet.js's RPC channel writes the request (buildTransaction),
-    // which passes the sender through as given: here as `num.toHex` writes
-    // a felt, without leading zeros, as the spec's FELT pattern has it.
-    invoke_transaction: {
-      type: 'INVOKE', sender_address: hex(sender.address), calldata, signature: invokeSignature, nonce: hex(terms.nonce),
-      resource_bounds: boundsJson(terms.bounds), tip: '0x0', paymaster_data: [], nonce_data_availability_mode: 'L1',
-      fee_data_availability_mode: 'L1', account_deployment_data: [], version: '0x3',
-    },
+    signature: invoke.signature,
+    invoke_transaction: invoke,
     deployment: null,
   };
   if (terms.deploy) {
@@ -154,20 +164,18 @@ async function transfer(sender, terms) {
     }));
     const deploySignature = await signer.signDeployAccountTransaction(deployDetails);
     if (!ec.starkCurve.verify(deploySignature, deployHash, ec.starkCurve.getPublicKey(sender.private_key))) throw new Error('deploy signature');
-    const signatureHex = [hex(deploySignature.r), hex(deploySignature.s)];
+    const deploy = await body({
+      type: 'DEPLOY_ACCOUNT', constructorCalldata: constructor, classHash: ACCOUNT_CLASS_HASH, addressSalt: sender.public_key,
+      signature: deploySignature, nonce: 0, resourceBounds: terms.deploy,
+    });
     result.deployment = {
       class_hash: ACCOUNT_CLASS_HASH,
       contract_address_salt: sender.public_key,
       constructor_calldata: constructor.map(hex),
-      resource_bounds: boundsJson(terms.deploy),
+      resource_bounds: deploy.resource_bounds,
       transaction_hash: deployHash,
-      signature: signatureHex,
-      deploy_account_transaction: {
-        type: 'DEPLOY_ACCOUNT', constructor_calldata: constructor.map(hex), class_hash: hex(ACCOUNT_CLASS_HASH),
-        contract_address_salt: hex(sender.public_key), signature: signatureHex, nonce: '0x0',
-        resource_bounds: boundsJson(terms.deploy), tip: '0x0', paymaster_data: [], nonce_data_availability_mode: 'L1',
-        fee_data_availability_mode: 'L1', version: '0x3',
-      },
+      signature: deploy.signature,
+      deploy_account_transaction: deploy,
     };
   }
   return result;

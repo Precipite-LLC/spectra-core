@@ -48,6 +48,43 @@ impl NearblocksClient {
         }
     }
 
+    /// Whether every server named `chain`'s network
+    /// ([`named_as`](crate::api::network::named_as)): the hash of the block
+    /// at its genesis height (`GET /blocks/{height}`), which is null on a
+    /// network that starts later.
+    pub(crate) async fn verify_network(
+        &self,
+        chain: crate::registry::Chain,
+    ) -> Result<bool, ApiError> {
+        if self.endpoints.is_empty() {
+            return Err(ApiError::NoEndpoint);
+        }
+        let (height, expected) = chain.near_genesis_block()?;
+        let mut all = true;
+        for url in self.endpoints.iter() {
+            let answer: Result<Value, ApiError> = self
+                .client
+                .get_path(std::slice::from_ref(url), &format!("/blocks/{height}"))
+                .await;
+            let named = match answer {
+                Ok(answer) => {
+                    let block = answer.get("data").or_decode("NEAR block")?;
+                    if block.is_null() {
+                        return Err(ApiError::wrong_network(format!(
+                            "{url} has no block {height}, the first of {}",
+                            chain.chain_display_name()
+                        )));
+                    }
+                    let hash = block["block_hash"].as_str().or_decode("NEAR block hash")?;
+                    Ok(Some(hash.to_string()))
+                }
+                Err(error) => Err(error),
+            };
+            all &= crate::api::network::named_as(chain, url, named, expected)?;
+        }
+        Ok(all)
+    }
+
     /// The tokens the account holds, from its complete FT inventory.
     pub async fn fetch_ft_holdings(
         &self,

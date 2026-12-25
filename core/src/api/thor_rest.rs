@@ -25,12 +25,13 @@ pub(crate) const TRANSFER_TOPIC: &str =
 const HISTORY_PAGE_SIZE: u32 = 50;
 
 /// The block a transaction is built on: its number, its id, whose first
-/// eight bytes are a transaction's block reference, and its base fee, which
-/// every block carries since the Galactica fork.
+/// eight bytes are a transaction's block reference, its time in Unix seconds,
+/// and its base fee, which every block carries since the Galactica fork.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct ThorBlock {
     pub number: u32,
     pub id: [u8; 32],
+    pub timestamp: i64,
     pub base_fee_per_gas: Option<u128>,
 }
 
@@ -502,6 +503,9 @@ fn block_from(block: &Value) -> Result<ThorBlock, ApiError> {
             "VeChainThor block: id does not carry its number",
         ));
     }
+    let timestamp = block["timestamp"]
+        .as_i64()
+        .or_decode("VeChainThor block: missing timestamp")?;
     let base_fee_per_gas = match &block["baseFeePerGas"] {
         Value::Null => None,
         fee => Some(quantity(
@@ -511,6 +515,7 @@ fn block_from(block: &Value) -> Result<ThorBlock, ApiError> {
     Ok(ThorBlock {
         number,
         id,
+        timestamp,
         base_fee_per_gas,
     })
 }

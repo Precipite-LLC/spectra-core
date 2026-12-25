@@ -33,8 +33,9 @@ fn hex_address(address: &str) -> String {
 /// The ledger the node reads from: the token's precision, what the owner
 /// holds of it and of TRX, and what the recipient holds of it; the owner's
 /// free bandwidth used today of its 600, its staked bandwidth and its staked
-/// energy left; whether the recipient is on the network; and the energy a
-/// TRC-20 transfer to it uses, `None` where the contract reverts it.
+/// energy left; whether the recipient is on the network; the energy a
+/// TRC-20 transfer to it uses, `None` where the contract reverts it; and
+/// how many milliseconds from now the network's next maintenance is due.
 struct Ledger {
     decimals: u8,
     balance: u64,
@@ -45,20 +46,20 @@ struct Ledger {
     energy: u64,
     recipient_on_network: bool,
     transfer_energy: Option<u64>,
+    maintenance_in_ms: u64,
     solid: Solid,
 }
 
-/// The one transaction in the solidified blocks up to the one a send
-/// references, and the one in those above it.
-const REFERENCE_TRANSACTION: &str =
-    "b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1";
-const TIP_TRANSACTION: &str = "c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2";
+/// The first and the last transaction in the solidified blocks above the one
+/// a send references.
+const FIRST_TRANSACTION: &str = "b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1";
+const LAST_TRANSACTION: &str = "c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2";
 
 /// What the node's solidity API holds: how many blocks above the reference
 /// its newest is and when that was made, one block a slot before it, when
 /// the reference was where that is not the time its place gives it, whether
-/// the reference is the block sends were built on, how many blocks from the
-/// reference and from the newest down are empty, which transactions its
+/// the reference is the block sends were built on, how far above the
+/// reference the two blocks are that are not empty, which transactions its
 /// receipts name, whether it holds the send itself, and the send's receipt
 /// once `unfound_reads` lookups have found none.
 #[derive(Clone)]
@@ -67,8 +68,7 @@ struct Solid {
     time: u64,
     reference_time: Option<u64>,
     same_reference: bool,
-    empty_reference: u64,
-    empty_tip: u64,
+    busy: Option<(u64, u64)>,
     indexed: Vec<&'static str>,
     held: bool,
     succeeded: Option<bool>,
@@ -78,13 +78,13 @@ struct Solid {
 impl Default for Solid {
     fn default() -> Self {
         Self {
-            above: 200,
+            // A minute to the send's expiration, and the minute after it.
+            above: 40,
             time: 0,
             reference_time: None,
             same_reference: true,
-            empty_reference: 0,
-            empty_tip: 0,
-            indexed: vec![REFERENCE_TRANSACTION, TIP_TRANSACTION],
+            busy: Some((1, 20)),
+            indexed: vec![FIRST_TRANSACTION, LAST_TRANSACTION],
             held: false,
             succeeded: None,
             unfound_reads: 0,
@@ -97,7 +97,7 @@ impl Default for Solid {
 fn solidity(solid: &mut Solid, reference: &Value, path: &str, body: &Value) -> Value {
     let number = reference["number"].as_u64().unwrap();
     let tip = number + solid.above;
-    let (low, high) = (number - solid.empty_reference, tip - solid.empty_tip);
+    let busy = solid.busy.map(|(low, high)| (number + low, number + high));
     let block = |at: u64| {
         let id = if at == number && solid.same_reference {
             reference["id"].as_str().unwrap().into()
@@ -108,9 +108,9 @@ fn solidity(solid: &mut Solid, reference: &Value, path: &str, body: &Value) -> V
             .reference_time
             .filter(|_| at == number)
             .unwrap_or_else(|| solid.time.saturating_sub((tip - at) * 3_000));
-        let transactions = match at {
-            at if at == low => json!([{"txID": REFERENCE_TRANSACTION}]),
-            at if at == high => json!([{"txID": TIP_TRANSACTION}]),
+        let transactions = match busy {
+            Some((low, _)) if at == low => json!([{"txID": FIRST_TRANSACTION}]),
+            Some((_, high)) if at == high => json!([{"txID": LAST_TRANSACTION}]),
             _ => json!([]),
         };
         json!({"blockID": id, "transactions": transactions,
@@ -121,12 +121,13 @@ fn solidity(solid: &mut Solid, reference: &Value, path: &str, body: &Value) -> V
         "getblockbynum" => block(body["num"].as_u64().unwrap()),
         "gettransactioninfobyid" => {
             let id = body["value"].as_str().unwrap();
-            if id == REFERENCE_TRANSACTION || id == TIP_TRANSACTION {
-                return if solid.indexed.contains(&id) {
-                    let at = if id == TIP_TRANSACTION { high } else { low };
-                    json!({"id": id, "blockNumber": at})
-                } else {
-                    json!({})
+            if id == FIRST_TRANSACTION || id == LAST_TRANSACTION {
+                return match busy {
+                    Some((low, high)) if solid.indexed.contains(&id) => {
+                        let at = if id == LAST_TRANSACTION { high } else { low };
+                        json!({"id": id, "blockNumber": at})
+                    }
+                    _ => json!({}),
                 };
             }
             match solid.succeeded {
@@ -157,6 +158,7 @@ impl Default for Ledger {
             energy: 0,
             recipient_on_network: true,
             transfer_energy: Some(64_285),
+            maintenance_in_ms: 6 * 3_600_000,
             solid: Solid::default(),
         }
     }
@@ -236,7 +238,11 @@ async fn tron(ledger: Arc<Mutex<Ledger>>) -> wiremock::MockServer {
                 {"key": "getEnergyFee", "value": 100},
                 {"key": "getCreateAccountFee", "value": 100_000},
                 {"key": "getCreateNewAccountBandwidthRate", "value": 1},
-                {"key": "getCreateNewAccountFeeInSystemContract", "value": 1_000_000}]}),
+                {"key": "getCreateNewAccountFeeInSystemContract", "value": 1_000_000},
+                {"key": "getDynamicEnergyIncreaseFactor", "value": 2_000},
+                {"key": "getDynamicEnergyMaxFactor", "value": 34_000}]}),
+            "/wallet/getnextmaintenancetime" => json!({"num":
+                (crate::store::now_unix() * 1000.0) as u64 + ledger.maintenance_in_ms}),
             "/wallet/triggerconstantcontract" if body["contract_address"] == TRC20 => trc20_call(
                 &ledger,
                 body["function_selector"].as_str().unwrap(),
@@ -568,7 +574,7 @@ async fn a_trc20_send_burns_the_energy_it_lacks_and_one_the_network_would_fail_i
         ),
         (
             |l| l.native = 6_428_499,
-            "Insufficient TRX for the TRON network fee (6.7735 TRX).",
+            "Insufficient TRX: this transfer burns 6.4285 TRX and must hold 0.345 TRX more, which its bandwidth burns if the network's shared pool of free bandwidth is spent.",
             "",
         ),
     ];
@@ -606,12 +612,12 @@ async fn a_trc20_send_burns_the_energy_it_lacks_and_one_the_network_would_fail_i
 /// lands a call that runs out of it. A balance from the burn up to that much
 /// more is refused at build, and at signing and broadcast once it falls
 /// there; with staked bandwidth paying it builds, as does a balance holding
-/// both. Its review states the burn alone.
+/// both. Its review states the burn as the fee, and warns of the rest.
 #[tokio::test]
 async fn a_trc20_send_on_free_bandwidth_alone_holds_its_bandwidth_beside_its_burn() {
     let (wallet, server, ledger) = wallet().await;
     let send = || wallet.token_request(&receiver(), "0.01", TRC20, 6);
-    let short = "Insufficient TRX for the TRON network fee (6.7735 TRX).";
+    let short = "Insufficient TRX: this transfer burns 6.4285 TRX and must hold 0.345 TRX more, which its bandwidth burns if the network's shared pool of free bandwidth is spent.";
     for native in [6_428_500, 6_773_499] {
         ledger.lock().unwrap().native = native;
         assert_eq!(refusal(wallet.build(send()).await), short, "{native}");
@@ -639,6 +645,80 @@ async fn a_trc20_send_on_free_bandwidth_alone_holds_its_bandwidth_beside_its_bur
             .iter()
             .all(|request| request.url.path() != "/wallet/broadcasthex")
     );
+}
+
+/// A review whose fee rests on free bandwidth says what the transfer burns
+/// beside it once the network's shared pool of free bandwidth is spent, and
+/// whether the balance pays that too; not where staked bandwidth pays, the
+/// points are burned anyway or the transfer creates its recipient. One built
+/// on staked bandwidth is reviewed again once that is spent.
+#[tokio::test]
+async fn a_review_resting_on_free_bandwidth_states_its_burn_once_the_shared_pool_is_spent() {
+    use crate::send::stages::ReviewWarning;
+    let (wallet, _server, ledger) = wallet().await;
+    let trx = |amount: &str| wallet.request(&receiver(), amount);
+    let usdt = || wallet.token_request(&receiver(), "0.01", TRC20, 6);
+    let warned = |built: &SendArtifact| {
+        built
+            .review
+            .warnings
+            .iter()
+            .find_map(|warning| match warning {
+                ReviewWarning::SharedBandwidth { burn, covered } => Some((burn.clone(), *covered)),
+                _ => None,
+            })
+    };
+    let states = |burn: &str, covered| Some((burn.to_string(), covered));
+    let whole = wallet.build(trx("10")).await.unwrap();
+    assert_eq!(warned(&whole), states("0.268", false));
+    let part = wallet.build(trx("9")).await.unwrap();
+    assert_eq!(warned(&part), states("0.268", true));
+    let token = wallet.build(usdt()).await.unwrap();
+    assert_eq!(warned(&token), states("0.345", true));
+
+    type Change = fn(&mut Ledger);
+    let unwarned: [Change; 3] = [
+        |l| l.free_bandwidth_used = 600,
+        |l| l.recipient_on_network = false,
+        |l| l.staked_bandwidth = 1_000,
+    ];
+    let mut staked = None;
+    for change in unwarned {
+        *ledger.lock().unwrap() = Ledger::default();
+        change(&mut ledger.lock().unwrap());
+        let built = wallet.build(trx("1")).await.unwrap();
+        assert_eq!(warned(&built), None);
+        staked = Some(built);
+    }
+    let staked = staked.unwrap();
+    ledger.lock().unwrap().staked_bandwidth = 0;
+    assert_eq!(
+        refusal(wallet.sign(&staked).await),
+        "Network fee changed; build and review again"
+    );
+}
+
+/// A TRC-20 transfer that can still land after the network's next
+/// maintenance is priced at the fifth more energy its call can use by then,
+/// in what it burns and in what the 100 TRX fee limit must pay for; one that
+/// cannot is priced as it is.
+#[tokio::test]
+async fn a_trc20_send_across_a_maintenance_is_priced_at_what_its_call_can_rise_to() {
+    let (wallet, _server, ledger) = wallet().await;
+    let send = || wallet.token_request(&receiver(), "0.01", TRC20, 6);
+    ledger.lock().unwrap().maintenance_in_ms = 30_000;
+    let built = wallet.build(send()).await.unwrap();
+    assert_eq!(fee(&wallet, &built).await, "7.7142");
+    assert_eq!(preview(&wallet, "USDT", TRC20).await.1, "15.6342");
+    ledger.lock().unwrap().transfer_energy = Some(900_000);
+    assert_eq!(
+        refusal(wallet.build(send()).await),
+        "This transfer would use energy worth 108 TRX, more than the 100 TRX a token transfer may burn."
+    );
+    ledger.lock().unwrap().maintenance_in_ms = 120_000;
+    ledger.lock().unwrap().transfer_energy = Some(64_285);
+    let built = wallet.build(send()).await.unwrap();
+    assert_eq!(fee(&wallet, &built).await, "6.4285");
 }
 
 /// A reviewed TRC-20 transfer is refused at signing once its call would
@@ -736,6 +816,7 @@ async fn a_trx_quote_prices_the_recipient_named() {
         destination: receiver(),
         overrides: None,
         memo: None,
+        expires_at: None,
         options: None,
     };
     let review = wallet
@@ -965,7 +1046,6 @@ async fn expired_before(wallet: &Wallet, id: &str, seconds: u64) -> u64 {
     submission.transaction_hash = Some(hash.clone());
     stored.view.signed_payload = Some(payload.to_string());
     stored.view.transaction_hash = Some(hash.clone());
-    stored.signed_digest = stored.submission_digest().unwrap();
     stored.view.revision += 1;
     service.save_send_artifact(&stored, &[]).await.unwrap();
     let mut history = service.transaction(id.to_string()).await.unwrap().unwrap();
@@ -976,20 +1056,25 @@ async fn expired_before(wallet: &Wallet, id: &str, seconds: u64) -> u64 {
 
 /// A send no status read finds closes as failed for its expiration once
 /// that is a minute behind this device's clock and behind the node's newest
-/// solidified block, and the node, whose indexes hold a transaction from
-/// before every block the send could be in and one from after them, holds
-/// the send in neither: also where the reference block or the newest is
-/// empty, and where the network dropped the block the send references. Not
-/// before, not while any part of that is missing, and not when the node
-/// finds it: then it takes its outcome.
+/// solidified block, and the node, whose receipts hold the first and the last
+/// transaction of the blocks the send could be in, holds the send in none of
+/// its indexes: also where most of those blocks are empty, or every one is
+/// and no receipt is needed, and where the network dropped the block the send
+/// references. Not before, not while any part of that is missing, and not
+/// when the node finds it: then it takes its outcome.
 #[tokio::test]
 async fn a_send_closes_as_expired_only_on_the_whole_proof() {
     use crate::store::persistence_models::TransactionFailure;
     use crate::store::state::{AppSettingUpdate, StateCommand};
     use crate::store::wallet_domain::TransactionStatus as Status;
+    let quiet = Solid {
+        busy: Some((9, 9)),
+        indexed: vec![FIRST_TRANSACTION],
+        ..Solid::default()
+    };
     let empty = Solid {
-        empty_reference: 3,
-        empty_tip: 5,
+        busy: None,
+        indexed: Vec::new(),
         ..Solid::default()
     };
     let dropped = Solid {
@@ -998,6 +1083,7 @@ async fn a_send_closes_as_expired_only_on_the_whole_proof() {
     };
     for (found, chain) in [
         (None, Solid::default()),
+        (None, quiet),
         (None, empty),
         (None, dropped),
         (Some(true), Solid::default()),
@@ -1036,7 +1122,7 @@ async fn a_send_closes_as_expired_only_on_the_whole_proof() {
         }
         let expiration = expired_before(&wallet, &signed.id, 600).await;
         let whole = Solid {
-            time: expiration + 60_000 + chain.empty_tip * 3_000,
+            time: expiration + 60_000,
             ..chain
         };
         if found.is_none() {
@@ -1063,23 +1149,18 @@ async fn a_send_closes_as_expired_only_on_the_whole_proof() {
                     },
                 ),
                 (
-                    "a receipt from before the send",
+                    "a receipt from the first of its blocks",
                     Solid {
-                        indexed: vec![TIP_TRANSACTION],
+                        busy: Some((1, 20)),
+                        indexed: vec![LAST_TRANSACTION],
                         ..whole.clone()
                     },
                 ),
                 (
-                    "a receipt of the newest block",
+                    "a receipt from the last of its blocks",
                     Solid {
-                        indexed: vec![REFERENCE_TRANSACTION],
-                        ..whole.clone()
-                    },
-                ),
-                (
-                    "a transaction in a block past the expiration",
-                    Solid {
-                        empty_tip: whole.empty_tip + 1,
+                        busy: Some((1, 20)),
+                        indexed: vec![FIRST_TRANSACTION],
                         ..whole.clone()
                     },
                 ),

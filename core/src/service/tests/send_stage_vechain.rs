@@ -21,6 +21,9 @@ const BEST_ID: &str = "0x019457919ffa9de1528c77d107e94b18c9a110db1af40a0f4fda622
 struct Ledger {
     genesis: &'static str,
     best: u64,
+    /// How far the best block's timestamp is from the device's clock, in
+    /// seconds.
+    best_offset: i64,
     base_fee: Option<u128>,
     /// The tip `/fees/priority` suggests.
     tip: u128,
@@ -46,6 +49,7 @@ impl Default for Ledger {
         Self {
             genesis: "0x00000000851caf3cfdb6e899cf5958bfb1ac3413d346d43539627e6be7ec1b4a",
             best: 26_498_961,
+            best_offset: 0,
             base_fee: Some(10_000_000_000_000),
             tip: 500_000_000_000,
             vet: 2_000 * VTHO,
@@ -121,7 +125,8 @@ async fn thor(ledger: Arc<Mutex<Ledger>>) -> wiremock::MockServer {
             "/blocks/0" => json!({"number": 0, "id": ledger.genesis}),
             "/blocks/best" => {
                 let id = format!("0x{:08x}{}", ledger.best, &BEST_ID[10..]);
-                let mut block = json!({"number": ledger.best, "id": id, "isTrunk": true});
+                let mut block = json!({"number": ledger.best, "id": id, "isTrunk": true,
+                    "timestamp": crate::wallet_db::now_secs() + ledger.best_offset});
                 if let Some(fee) = ledger.base_fee {
                     block["baseFeePerGas"] = json!(format!("0x{fee:x}"));
                 }
@@ -129,7 +134,7 @@ async fn thor(ledger: Arc<Mutex<Ledger>>) -> wiremock::MockServer {
             }
             "/blocks/finalized" => {
                 let id = format!("0x{:08x}{}", ledger.finalized, "fa".repeat(28));
-                json!({"number": ledger.finalized, "id": id})
+                json!({"number": ledger.finalized, "id": id, "timestamp": 1_530_316_800})
             }
             path if path.ends_with("/receipt") => {
                 // The status read, on the best chain, never finds the send.
@@ -248,6 +253,55 @@ async fn a_vet_transfer_is_priced_in_vtho_signed_and_accepted() {
         hex::encode(transfer.unsigned().unwrap())
     );
     sign_and_broadcast(&wallet, &ledger, &built).await;
+}
+
+/// A transfer's block reference is the best block a node states, held to the
+/// device's clock by that block's timestamp and to the ten seconds between
+/// blocks by its number, and to the lower of two servers' where two answer. At
+/// signing, a node short of it by more than a minute's blocks refuses it.
+#[tokio::test]
+async fn a_block_the_network_has_not_reached_does_not_date_a_transfer() {
+    let ledger = Arc::new(Mutex::new(Ledger::default()));
+    let (wallet, _server) = imported(&ledger).await;
+    let best = ledger.lock().unwrap().best;
+    let build = || wallet.build(wallet.request(RECIPIENT, "1"));
+    for offset in [62, -62] {
+        ledger.lock().unwrap().best_offset = offset;
+        assert!(refusal(build().await).contains("network time; check the clock"));
+    }
+    ledger.lock().unwrap().best_offset = 0;
+    let slots = (crate::wallet_db::now_secs() - 1_530_316_800) as u64 / 10;
+    ledger.lock().unwrap().best = slots + 10;
+    assert_eq!(
+        refusal(build().await),
+        "VeChainThor node states a block the network cannot have reached"
+    );
+    assert!(wallet.built_nothing().await);
+
+    let other = Arc::new(Mutex::new(Ledger::default()));
+    let server = thor(Arc::clone(&other)).await;
+    wallet.add_endpoint("thor-rest", &server.uri()).await;
+    for (one, two) in [(best, best + 500), (best + 500, best)] {
+        ledger.lock().unwrap().best = one;
+        other.lock().unwrap().best = two;
+        let built = build().await.unwrap();
+        let PreparedPayload::Vechain(transfer) = wallet.service.prepared_payload(&built).await
+        else {
+            panic!("not a VeChainThor transfer");
+        };
+        assert_eq!(transfer.first_block(), best);
+    }
+
+    ledger.lock().unwrap().best = best;
+    other.lock().unwrap().best = best;
+    let built = build().await.unwrap();
+    other.lock().unwrap().best = best - 7;
+    assert_eq!(
+        refusal(wallet.sign(&built).await),
+        "VeChainThor transaction is valid only from a block the network has not reached; build and review again"
+    );
+    other.lock().unwrap().best = best - 6;
+    wallet.sign(&built).await.unwrap();
 }
 
 /// VTHO has 18 places, so a fee past about 18.4 of it does not fit a `u64`,

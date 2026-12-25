@@ -155,11 +155,6 @@ impl WalletService {
         }
         .resolve(chain_id)?;
         let chain = super::network::evm_network(chain_id)?;
-        let eps = self
-            .endpoints_for(chain, &[EndpointCapability::Fee])
-            .await?;
-        let client = EvmClient::new(eps, chain.evm_chain_id()?);
-
         // An ERC-20 transfer is addressed to the token contract, so the
         // destination *is* the token whose balance this send spends.
         let token_contract = (call.value == 0
@@ -168,28 +163,27 @@ impl WalletService {
                 .starts_with(&crate::api::evm_json_rpc::SEL_TRANSFER))
         .then_some(call.to.as_str());
 
-        let verification = EvmClient::new(
-            self.endpoints_for(chain, &[EndpointCapability::Verification])
-                .await?,
-            chain.evm_chain_id()?,
-        );
-        let balances = EvmClient::new(
-            self.endpoints_for(chain, &[EndpointCapability::Balance])
-                .await?,
-            chain.evm_chain_id()?,
-        );
-        let tokens = EvmClient::new(
-            self.endpoints_for(chain, &[EndpointCapability::TokenBalance])
-                .await?,
-            chain.evm_chain_id()?,
-        );
+        let (client, verification, balances, tokens) = tokio::try_join!(
+            self.evm_build_client(chain),
+            self.evm_nonce_client(chain),
+            self.endpoints_for(chain, &[EndpointCapability::Balance]),
+            self.endpoints_for(chain, &[EndpointCapability::TokenBalance]),
+        )?;
+        let balances = EvmClient::new(balances, chain.evm_chain_id()?);
+        let tokens = EvmClient::new(tokens, chain.evm_chain_id()?);
         let (nonce_res, fee_res, bal_res, token_res) = tokio::join!(
             verification.fetch_nonce(&from),
             client.fetch_fee_estimate(),
             balances.fetch_balance(&from),
             async {
                 match token_contract {
-                    Some(contract) => Some(tokens.fetch_erc20_balance(contract, &from).await),
+                    Some(contract) => Some(tokio::try_join!(
+                        async {
+                            let raw = tokens.fetch_erc20_balance_of(contract, &from).await?;
+                            Ok::<_, SpectraBridgeError>(raw)
+                        },
+                        self.token_decimals(chain, contract, MetadataRead::Fresh),
+                    )),
                     None => None,
                 }
             }
@@ -222,11 +216,9 @@ impl WalletService {
         // whole balance — would be decided against a number nobody read.
         let token_balance = token_res
             .map(|token| {
-                token
-                    .map(|(raw, decimals)| {
-                        crate::amount::decimal::from_units(raw, u32::from(decimals))
-                    })
-                    .map_err(SpectraBridgeError::from)
+                token.map(|(raw, decimals)| {
+                    crate::amount::decimal::from_units(raw, u32::from(decimals))
+                })
             })
             .transpose()?;
         Ok(crate::send::ethereum::evm_send_preview(
@@ -403,7 +395,16 @@ impl WalletService {
             None => (NEW_TOKEN_HOLDER, raw.min(1)),
         };
         let costs = client
-            .fetch_transfer_costs(&address, None, Some((&contract_address, to, amount)))
+            .fetch_transfer_costs(
+                &address,
+                None,
+                Some(crate::api::tron_http::TokenTransfer {
+                    contract: &contract_address,
+                    to,
+                    amount,
+                    lands_by_ms: now_ms + 60_000,
+                }),
+            )
             .await?;
         let energy = crate::send::tron::token_energy(chain, &costs, fee_limit)?;
         let permission = costs
@@ -516,14 +517,14 @@ impl WalletService {
         }
         let decimals = u32::from(chain.native_decimals());
         let units = |amount: u128| crate::amount::decimal::from_units(amount, decimals);
-        // No recipient or memo is named here: Cosmos SDK networks and
-        // Filecoin quote the costliest transfer.
+        // No recipient or memo is named here: Cosmos SDK networks, Algorand
+        // and Filecoin quote the costliest transfer.
         if chain.is_cosmos() {
             return self.preview_cosmos_send(chain, &address, None, None).await;
         }
         match chain.mainnet_counterpart() {
             Chain::Near => return self.preview_near_send(chain, &address, "", 0, None).await,
-            Chain::Algorand => return self.preview_algorand_send(chain, &address).await,
+            Chain::Algorand => return self.preview_algorand_send(chain, &address, None).await,
             // The account's reserve stays: only what is above it is spendable.
             Chain::Xrp => return self.preview_xrp_send(chain, &address).await,
             Chain::Stellar => return self.preview_stellar_send(chain, &address).await,
@@ -543,6 +544,8 @@ impl WalletService {
             Chain::Hedera => return self.preview_hedera_send(chain, &address).await,
             Chain::Solana => return self.preview_solana_send(chain, &address).await,
             Chain::Aptos => return self.preview_aptos_send(chain, &address, None, None).await,
+            // The smallest amount, to the address itself.
+            Chain::Sui => return self.preview_sui_send(chain, &address, None, None, 1).await,
             _ if chain.is_substrate() => {
                 let endpoints = self
                     .endpoints_for(

@@ -17,6 +17,9 @@ pub enum DbError {
     /// The write was refused: a missing owner row or a reservation conflict.
     #[error("{0}")]
     Invalid(String),
+    /// The key that authenticates stored sends could not be read.
+    #[error(transparent)]
+    Secrets(#[from] crate::secrets::wallet::WalletSecretError),
 }
 
 impl From<serde_json::Error> for DbError {
@@ -33,7 +36,7 @@ impl From<DbError> for crate::error::SpectraBridgeError {
                 reason: message.into(),
             },
             DbError::Corrupt(_) => Self::Decode { reason: message },
-            DbError::Open { .. } | DbError::Sqlite(_) => Self::Failure {
+            DbError::Open { .. } | DbError::Sqlite(_) | DbError::Secrets(_) => Self::Failure {
                 reason: message.into(),
             },
         }

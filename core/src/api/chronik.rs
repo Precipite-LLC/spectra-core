@@ -541,6 +541,18 @@ pub(crate) fn block_answer(height: i32, hash: &str) -> Vec<u8> {
     .encode_to_vec()
 }
 
+/// Chronik's answer for the transaction `txid`, in its mempool.
+#[cfg(test)]
+pub(crate) fn pending_tx_answer(txid: &str) -> Vec<u8> {
+    let mut txid = hex::decode(txid).expect("a hex txid");
+    txid.reverse();
+    Tx {
+        txid,
+        ..Default::default()
+    }
+    .encode_to_vec()
+}
+
 /// The raw transaction a broadcast request carries, and Chronik's answer
 /// accepting it under its txid.
 #[cfg(test)]

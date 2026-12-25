@@ -44,6 +44,7 @@ pub use wallets::*;
 #[cfg(test)]
 mod tests;
 
+mod send_key;
 mod sends;
 pub(crate) use sends::*;
 

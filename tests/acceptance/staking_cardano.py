@@ -10,7 +10,7 @@ from harness import ABANDON, Handler, Spectra, checked, fixture, scratch, serve
 
 vectors = fixture('cardano-staking.json')
 SENDER, STAKE, POOL = vectors['sender'], vectors['stake_address'], vectors['pool']
-PARAMS = dict(epoch_no=660, min_fee_a=44, min_fee_b=155381, coins_per_utxo_size='4310', max_tx_size=16384,
+PARAMS = dict(epoch_no=660, min_fee_a=44, min_fee_b=155381, min_fee_ref_script_cost_per_byte=15, coins_per_utxo_size='4310', max_tx_size=16384,
               max_val_size=5000, key_deposit='2000000')
 REWARDS = 1500000
 

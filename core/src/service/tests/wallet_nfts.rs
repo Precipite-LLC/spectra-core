@@ -539,6 +539,7 @@ async fn a_cardano_wallet_lists_its_nfts_apart_from_its_tokens_and_sends_one() {
     let server = node_at(move |url, body| {
         Some(match url.path() {
             "/epoch_params" => json!([{"epoch_no": 660, "min_fee_a": 44, "min_fee_b": 155381,
+                "min_fee_ref_script_cost_per_byte": 15,
                 "coins_per_utxo_size": "4310", "max_tx_size": 16384, "max_val_size": 5000}]),
             "/genesis" => json!([{"networkmagic": "764824073", "networkid": "Mainnet"}]),
             "/tip" => json!([{"abs_slot": 0}]),

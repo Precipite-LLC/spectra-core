@@ -15,7 +15,7 @@ ACCOUNT = vectors['accounts'][0]
 ADDRESSES = {(a['role'], a['index']): a['address'] for a in ACCOUNT['addresses']}
 OWN, OTHER, FRANKEN = ADDRESSES[(0, 0)], ADDRESSES[(1, 3)], vectors['franken']
 RECIPIENT = vectors['accounts'][1]['addresses'][0]['address']
-PARAMS = [dict(epoch_no=660, min_fee_a=44, min_fee_b=155381, coins_per_utxo_size='4310', max_tx_size=16384,
+PARAMS = [dict(epoch_no=660, min_fee_a=44, min_fee_b=155381, min_fee_ref_script_cost_per_byte=15, coins_per_utxo_size='4310', max_tx_size=16384,
                max_val_size=5000)]
 HELD = {OWN: ('00' * 32, '1170000'), OTHER: ('01' * 32, '3000000'), FRANKEN: ('02' * 32, '9000000')}
 

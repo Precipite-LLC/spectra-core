@@ -487,7 +487,7 @@ impl WalletService {
                 .await?;
             changes.extend(this.close_unlanded(chain, unlanded).await?);
             changes.extend(this.settle_replacements(chain, Some(&due)).await?);
-            changes.extend(this.settle_evm_sends(chain, Some(&due)).await?);
+            changes.extend(this.settle_nonce_sends(chain, Some(&due)).await?);
             Ok(changes)
         })
         .await
@@ -585,7 +585,7 @@ impl WalletService {
                 self.near_unlanded(chain, &stored).await
             }
             crate::send::stages::PreparedPayload::Ton { .. } => {
-                self.ton_unlanded(chain, &stored, record).await
+                self.ton_unlanded(chain, &stored).await
             }
             crate::send::stages::PreparedPayload::Solana(_)
             | crate::send::stages::PreparedPayload::SolanaAccountClosure(_) => {
@@ -627,19 +627,19 @@ impl WalletService {
         if !found.unpaid() {
             return Ok(found);
         }
-        let own = self
-            .configured_chain_endpoints(chain, &[EndpointCapability::Verification])
-            .await;
-        self.network_checks.admit_agreeing(chain, own).await?;
-        // An Algorand payment is proved at the indexers.
-        let (indexer, capability) = match api {
-            EndpointApi::Algod => (EndpointApi::AlgorandIndexer, EndpointCapability::History),
-            _ => (api, EndpointCapability::Verification),
+        let servers = match api {
+            // An Algorand payment is proved at the indexers.
+            EndpointApi::Algod => {
+                let (indexer, history) =
+                    (EndpointApi::AlgorandIndexer, EndpointCapability::History);
+                self.api_servers(chain, indexer, history).await
+            }
+            _ => {
+                self.configured_chain_endpoints(chain, &[EndpointCapability::Verification])
+                    .await
+            }
         };
-        if !chain.endpoint_apis().contains(&indexer) {
-            let indexers = self.api_servers(chain, indexer, capability).await;
-            self.network_checks.admit_agreeing(chain, indexers).await?;
-        }
+        self.network_checks.admit_agreeing(chain, servers).await?;
         self.unlanded_send(chain, api, record).await
     }
 
@@ -846,7 +846,7 @@ pub(super) fn contested_hashes(
 ) -> Result<std::collections::HashSet<String>, crate::wallet_db::error::DbError> {
     use crate::wallet_db::error::DbError;
     let mut contested = std::collections::HashSet::new();
-    if !chain.is_evm() && !chain.takes_utxo_send_options() {
+    if !chain.is_evm() && chain.utxo_replacement().is_none() && !chain.replaces_at_nonce() {
         return Ok(contested);
     }
     // Each send's hash, the hash it replaces, its sender and its nonce.
@@ -1028,16 +1028,29 @@ impl WalletService {
         chain: Chain,
         txid: &str,
     ) -> Result<crate::api::utxo::UtxoTxStatus, SpectraBridgeError> {
+        Ok(self
+            .agreeing_utxo_client(chain)
+            .await?
+            .fetch_agreed_tx_status(txid)
+            .await?)
+    }
+
+    /// The UTXO family's client over the servers that can be asked to agree:
+    /// two of the network's at least, or the only one it has
+    /// ([`crate::api::network::NetworkChecks::admit_agreeing`]).
+    pub(super) async fn agreeing_utxo_client(
+        &self,
+        chain: Chain,
+    ) -> Result<crate::api::utxo::UtxoClient, SpectraBridgeError> {
         let configured = self
             .configured_chain_endpoints(chain, &[EndpointCapability::Verification])
             .await;
-        let endpoints = self
-            .network_checks
-            .admit_agreeing(chain, configured)
-            .await?;
-        Ok(crate::api::utxo::UtxoClient::new(chain, endpoints)
-            .fetch_agreed_tx_status(txid)
-            .await?)
+        Ok(crate::api::utxo::UtxoClient::new(
+            chain,
+            self.network_checks
+                .admit_agreeing(chain, configured)
+                .await?,
+        ))
     }
 
     /// Where `wallet`'s EVM send `hash` has got to: `None` while the first
@@ -1112,7 +1125,12 @@ impl WalletService {
             self.api_servers(chain, api, EndpointCapability::Verification)
                 .await
         };
-        let ton = if api == Api::ToncenterV3 {
+        let ton = if api == Api::ToncenterV3
+            && let Some(execution) = self.ton_session_execution(&record.id, &hash).await?
+        {
+            // A multisig's order, followed through its contracts.
+            Some(execution)
+        } else if api == Api::ToncenterV3 {
             let stored = self.load_send_artifact(record.id.clone()).await?;
             stored.validate()?;
             if stored.view.chain_id != chain
@@ -1144,6 +1162,7 @@ impl WalletService {
             };
             Some(crate::api::toncenter_v3::TonTransferExpectation {
                 owner: raw(&stored.view.sender)?,
+                via: Vec::new(),
                 recipient: raw(&stored.request.to_address)?,
                 amount: *amount,
                 jetton: jetton
@@ -1176,8 +1195,11 @@ impl WalletService {
         if first == TransactionStatus::Pending {
             return Ok(first);
         }
-        // One server says it failed and another does not have it: pending,
-        // so that its window is asked about once it has passed.
+        let contested = self
+            .is_contested(chain, record.wallet_id.as_deref(), &sent.hash)
+            .await?;
+        // One server says what became of it and another does not have it:
+        // pending, so that its window is asked about once it has passed.
         let unheld = std::sync::atomic::AtomicBool::new(false);
         let unheld = &unheld;
         let agreed = self
@@ -1185,7 +1207,7 @@ impl WalletService {
                 chain,
                 configured,
                 first,
-                false,
+                contested,
                 |status| {
                     matches!(
                         status,
@@ -1220,6 +1242,10 @@ impl WalletService {
         hash: &str,
     ) -> Result<Option<crate::api::substrate_json_rpc::SubstrateFinalizedOutcome>, SpectraBridgeError>
     {
+        // A multisig session follows the approval that executes it itself.
+        if let Some(outcome) = self.multisig_execution_outcome(id, hash).await? {
+            return Ok(outcome);
+        }
         let mut stored = self.load_send_artifact(id.to_string()).await?;
         let finalized_number = match &stored.prepared {
             crate::send::stages::PreparedPayload::Substrate(prepared) => prepared.finalized_number,
@@ -2210,12 +2236,13 @@ mod tests {
             fee_rate_svb: None,
             fee_sat: None,
             gas_budget: None,
-            fee_amount: None,
+            fee_amount: Some("0.0001".into()),
             evm_overrides: None,
             memo: None,
             coins: Vec::new(),
             additional_payments: Vec::new(),
             fee_priority: None,
+            expires_at: None,
         };
         let mut replacement = StoredSend::prepared(
             NewArtifact {
@@ -2241,6 +2268,7 @@ mod tests {
         replacement.view.operation = Some(WalletOperation::ReplaceTransaction {
             replaced: "33".repeat(32),
             cancel: false,
+            asset: None,
         });
         let payload = serde_json::to_string(&replacement).unwrap();
         service

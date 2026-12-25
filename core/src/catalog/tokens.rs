@@ -653,6 +653,18 @@ pub fn protocol_deployment_id(
     Some(deployment_id(chain, Some(standard), &identifier))
 }
 
+/// The decimals the built-in catalog lists a token under; `None` for one it
+/// does not list.
+pub(crate) fn listed_decimals(
+    chain: crate::registry::Chain,
+    standard: crate::registry::TokenStandard,
+    identifier: &str,
+) -> Option<u8> {
+    let id = protocol_deployment_id(chain, standard, identifier)?;
+    let token = catalog().iter().find(|token| token.deployment_id == id)?;
+    u8::try_from(token.decimals).ok()
+}
+
 /// A deployment's id: `ethereum:native` for a network's own coin, and
 /// `ethereum:erc-20:0xa0b8…` for a token — its network, its protocol and its
 /// normalized identifier. The one place the format is spelled; `contract` is

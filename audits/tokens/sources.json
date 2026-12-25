@@ -30373,33 +30373,6 @@
   },
   {
    "token_id": "usd-coin-testnet",
-   "chain_id": "zksync-era-sepolia",
-   "identifier": "0xae045de5638162fa134807cb558e15a3f5a7f853",
-   "checks": [
-    {
-     "checked": "2026-11-30",
-     "check": "source check",
-     "token_id": "usd-coin-testnet",
-     "chain_id": "zksync-era-sepolia",
-     "standard": "ERC-20",
-     "identifier": "0xae045de5638162fa134807cb558e15a3f5a7f853",
-     "catalog": "testnet-tokens.toml",
-     "role": "sourced (no earlier record)",
-     "sources": [
-      {
-       "url": "https://developers.circle.com/stablecoins/usdc-contract-addresses.md",
-       "pinned": false,
-       "read": "curl",
-       "excerpt": "…000000000000000000000000000.rHuGNhqTG32mfmAvWA8hUyWRLV3tCSwKQt`](https://testnet.xrpl.org/token/5553444300000000000000000000000000000000.rHuGNhqTG32mfmAvWA8hUyWRLV3tCSwKQt) | | ZKsync Era Testnet | [`0xAe045DE5638162fa134807Cb558E15A3F5A7F853`](https://sepolia.explorer.zksync.io/ad…"
-      }
-     ]
-    }
-   ],
-   "in_catalog": "testnet-tokens.toml",
-   "latest_checked": "2026-11-30"
-  },
-  {
-   "token_id": "usd-coin-testnet",
    "chain_id": "sonic-testnet",
    "identifier": "0x0ba304580ee7c9a980cf72e55f5ed2e9fd30bc51",
    "checks": [
@@ -31153,6 +31126,50 @@
    ],
    "in_catalog": false,
    "latest_checked": "2026-11-30"
+  },
+  {
+   "token_id": "usd-coin-testnet",
+   "chain_id": "zksync-era-sepolia",
+   "identifier": "0xae045de5638162fa134807cb558e15a3f5a7f853",
+   "checks": [
+    {
+     "checked": "2026-12-25",
+     "check": "network shut down",
+     "token_id": "usd-coin-testnet",
+     "chain_id": "zksync-era-sepolia",
+     "standard": "ERC-20",
+     "identifier": "0xae045de5638162fa134807cb558e15a3f5a7f853",
+     "role": "removed",
+     "sources": [
+      {
+       "url": "https://www.zksync.io/blog/zksync-era-testnet-chain-312",
+       "pinned": false,
+       "read": "curl"
+      }
+     ],
+     "note": "Chain 300 is shut down; chain 312, its replacement, has no code at this address."
+    },
+    {
+     "checked": "2026-11-30",
+     "check": "source check",
+     "token_id": "usd-coin-testnet",
+     "chain_id": "zksync-era-sepolia",
+     "standard": "ERC-20",
+     "identifier": "0xae045de5638162fa134807cb558e15a3f5a7f853",
+     "catalog": "testnet-tokens.toml",
+     "role": "sourced (no earlier record)",
+     "sources": [
+      {
+       "url": "https://developers.circle.com/stablecoins/usdc-contract-addresses.md",
+       "pinned": false,
+       "read": "curl",
+       "excerpt": "…000000000000000000000000000.rHuGNhqTG32mfmAvWA8hUyWRLV3tCSwKQt`](https://testnet.xrpl.org/token/5553444300000000000000000000000000000000.rHuGNhqTG32mfmAvWA8hUyWRLV3tCSwKQt) | | ZKsync Era Testnet | [`0xAe045DE5638162fa134807Cb558E15A3F5A7F853`](https://sepolia.explorer.zksync.io/ad…"
+      }
+     ]
+    }
+   ],
+   "in_catalog": false,
+   "latest_checked": "2026-12-25"
   }
  ]
 }

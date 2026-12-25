@@ -48,6 +48,56 @@ mod token_decimals_come_from_the_contract {
     }
 }
 
+/// A recipient paid the same again is the same payment, whichever way TON
+/// spells its account.
+#[test]
+fn a_repeat_to_the_other_spelling_of_one_account_is_the_same_payment() {
+    use crate::send::stages::{
+        FeeBound, NetworkFee, NewArtifact, PreparedPayload, SendArtifactReview, StoredSend,
+    };
+    let chain = crate::registry::Chain::Ton;
+    let paying = |recipient: &str| {
+        let mut request = request_fixture::req(chain);
+        request.to_address = recipient.into();
+        StoredSend::prepared(
+            NewArtifact {
+                request,
+                prepared: PreparedPayload::Ton {
+                    seqno: 3,
+                    amount: 1_500_000_000,
+                    valid_until: 100,
+                    jetton: None,
+                },
+                sender: format!("0:{}", "11".repeat(32)),
+                asset: chain.coin_symbol().into(),
+                symbol: chain.coin_symbol().into(),
+                staking: None,
+                operation: None,
+                review: SendArtifactReview {
+                    network_fee: Some(NetworkFee::of_units(
+                        chain,
+                        chain.static_fee_units().unwrap(),
+                        FeeBound::Estimate,
+                    )),
+                    ..SendArtifactReview::default()
+                },
+                signing_payload_hex: String::new(),
+            },
+            |_, _| Default::default(),
+        )
+        .unwrap()
+    };
+    let first = paying("EQCxE6mUtQJKFnGfaROTKOt1lZbDiiX1kCixRv7Nw2Id_sDs");
+    for spelling in [
+        "UQCxE6mUtQJKFnGfaROTKOt1lZbDiiX1kCixRv7Nw2Id_p0p",
+        "0:b113a994b5024a16719f69139328eb759596c38a25f59028b146fecdc3621dfe",
+    ] {
+        assert!(same_payment(&first, &paying(spelling)), "{spelling}");
+    }
+    let another = format!("0:{}", "33".repeat(32));
+    assert!(!same_payment(&first, &paying(&another)));
+}
+
 pub(super) mod request_fixture {
     use crate::send::SendExecutionRequest;
     pub(in crate::service::send_execution) fn req(
@@ -70,6 +120,7 @@ pub(super) mod request_fixture {
             coins: Vec::new(),
             additional_payments: Vec::new(),
             fee_priority: None,
+            expires_at: None,
         }
     }
 }
@@ -204,7 +255,6 @@ async fn saved_signature_expiry_is_checked_again_before_submission() {
             jetton: None,
         },
         submission: None,
-        signed_digest: None,
         substrate_verified_through: None,
         icp_staking_receipts: vec![],
     };
@@ -321,6 +371,7 @@ async fn stored_wallets_reach_solana_sui_aptos_and_tron_submission() {
                 return graphql::respond(match operation {
                     "Epoch" => graphql::epoch(10, 1000),
                     "Chain" => graphql::chain(Chain::Sui),
+                    "Simulate" => graphql::simulated(true, [1_000_000, 1_976_000, 978_120]),
                     "Objects" => graphql::objects(variables["owner"].as_str().unwrap(), vec![graphql::coin(
                         &format!("0x{}", "33".repeat(32)),
                         7,
@@ -416,6 +467,7 @@ async fn stored_wallets_reach_solana_sui_aptos_and_tron_submission() {
                     assert_eq!(decoded.owner_address(), v["tron"]["from"].as_str().unwrap());
                     json!({"result":true})
                 },
+                "/wallet/getnextmaintenancetime" => json!({"num":u64::MAX}),
                 "/wallet/triggerconstantcontract" if body["function_selector"]=="transfer(address,uint256)" => {
                     json!({"result":{"result":true},"constant_result":[format!("{:064x}",1)],"energy_used":64_285,"transaction":{"ret":[{}]}})
                 },
@@ -516,6 +568,7 @@ async fn stored_wallets_reach_solana_sui_aptos_and_tron_submission() {
             coins: Vec::new(),
             additional_payments: Vec::new(),
             fee_priority: None,
+            expires_at: None,
         };
         let prepared = service.build_send(request).await.unwrap();
         let signed = service
@@ -579,6 +632,7 @@ async fn stored_wallets_reach_solana_sui_aptos_and_tron_submission() {
         assert_eq!(history.len(), 1);
         assert_eq!(history[0].transaction_hash, result.transaction_hash);
         let reopened = WalletService::new(vec![]).unwrap();
+        reopened.set_secret_store(secrets.clone());
         reopened.opened(db.to_string_lossy().into()).await.unwrap();
         let restored = reopened.inspect_send(signed.id).await.unwrap();
         assert_eq!(restored.signed_payload, signed.signed_payload);
@@ -632,6 +686,7 @@ async fn nonce_journal_survives_response_loss_restart_and_concurrent_sends() {
     let lose_response = Arc::new(AtomicBool::new(true));
     let fault = lose_response.clone();
     let database = db.clone();
+    let registered = service.secret_store.clone();
     Mock::given(any())
         .respond_with(move |r: &Request| {
             let body: Value = r.body_json().unwrap();
@@ -648,7 +703,10 @@ async fn nonce_journal_survives_response_loss_restart_and_concurrent_sends() {
                         "0x{}",
                         hex::encode(sha3::Keccak256::digest(hex::decode(&raw[2..]).unwrap()))
                     );
-                    let database = crate::wallet_db::WalletDatabase::new(&database);
+                    let database = crate::wallet_db::WalletDatabase::with_secrets(
+                        &database,
+                        registered.clone(),
+                    );
                     let records = crate::wallet_db::history_fetch_all(&database).unwrap();
                     records
                         .iter()
@@ -1268,6 +1326,7 @@ fn request(chain_id: Chain, token_standard: Option<&str>) -> SendExecutionReques
         coins: Vec::new(),
         additional_payments: Vec::new(),
         fee_priority: None,
+        expires_at: None,
     }
 }
 

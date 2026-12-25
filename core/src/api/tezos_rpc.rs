@@ -1,10 +1,11 @@
-//! A Tezos node's RPC: the network's chain id and protocol, the block an
-//! operation is branched from, an implicit account's balance, counter and
-//! revealed key, a simulation of manager operations, and injection of a
-//! signed operation.
+//! A Tezos node's RPC: the network's chain id, protocol and its constants,
+//! the block an operation is branched from, an implicit account's balance,
+//! counter and revealed key, a simulation of manager operations, and
+//! injection of a signed operation.
 //!
 //! What is signed is forged locally (`send::tezos`); a node's `forge` RPC is
-//! never asked. A simulation is a read: it takes the operations as JSON with
+//! asked only for bytes to compare with those, under a protocol `registry`
+//! does not list. A simulation is a read: it takes the operations as JSON with
 //! a signature of zeros, which it does not check, so no signed operation
 //! reaches a node before it is broadcast.
 
@@ -15,7 +16,7 @@ use serde_json::{Value, json};
 use crate::api::error::{ApiError, OrDecode};
 use crate::api::http::{HttpClient, RetryProfile, race};
 use crate::derivation::tezos::{base58check, decode_base58check, prefix};
-use crate::registry::Chain;
+use crate::registry::{Chain, TezosConstants};
 
 /// A block an operation can be branched from.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -129,6 +130,10 @@ impl TezosConsumption {
     }
 }
 
+/// What a send is refused with at the block between two protocols.
+pub(crate) const TEZOS_UPGRADING: &str =
+    "The Tezos network is changing protocol; try again in a minute";
+
 /// The signature a simulated operation carries: 64 zero bytes, which a
 /// node does not check, as Taquito sends them.
 fn simulation_signature() -> String {
@@ -177,10 +182,32 @@ impl TezosClient {
         .await
     }
 
-    /// The protocol the head was applied with, and the one the next block
-    /// will be: different only at the last block before an upgrade.
-    pub(crate) async fn fetch_protocols(&self) -> Result<(String, String), ApiError> {
-        let answer = self.get("/chains/main/blocks/head/protocols").await?;
+    /// POST `body` to `path` on every endpoint, and take the first answer.
+    async fn post(
+        &self,
+        path: &str,
+        body: Value,
+        profile: RetryProfile,
+    ) -> Result<Value, ApiError> {
+        let body = Arc::new(body);
+        race(&self.endpoints, |base| {
+            let client = self.client.clone();
+            let body = Arc::clone(&body);
+            async move {
+                let url = format!("{}{path}", base.trim_end_matches('/'));
+                client.post_json(&url, &*body, profile).await
+            }
+        })
+        .await
+    }
+
+    /// The protocol `block` (`head`, or a hash) was applied with, and the
+    /// one the block after it will be: different only at the last block
+    /// before an upgrade.
+    pub(crate) async fn fetch_protocols(&self, block: &str) -> Result<(String, String), ApiError> {
+        let answer = self
+            .get(&format!("/chains/main/blocks/{block}/protocols"))
+            .await?;
         let read = |field: &str| {
             answer[field]
                 .as_str()
@@ -188,6 +215,53 @@ impl TezosClient {
                 .or_decode("Tezos protocols: missing protocol")
         };
         Ok((read("protocol")?, read("next_protocol")?))
+    }
+
+    /// Refuse a `block` that `protocol` did not apply, or that another one
+    /// follows.
+    async fn verify_protocol(&self, protocol: &str, block: &str) -> Result<(), ApiError> {
+        let (applied, next) = self.fetch_protocols(block).await?;
+        if applied != protocol || next != protocol {
+            return Err(ApiError::rejected(TEZOS_UPGRADING));
+        }
+        Ok(())
+    }
+
+    /// The constants `protocol` runs with. For a client of one node: the
+    /// node must itself run `protocol`.
+    pub(crate) async fn fetch_constants(&self, protocol: &str) -> Result<TezosConstants, ApiError> {
+        self.verify_protocol(protocol, "head").await?;
+        let answer = self
+            .get("/chains/main/blocks/head/context/constants")
+            .await?;
+        constants_from(&answer)
+    }
+
+    /// The bytes `protocol`'s own encoder forges `contents` into, branched
+    /// from `branch`, the hash of a block it applied; nothing is signed or
+    /// injected. For a client of one node, which must itself hold that
+    /// block.
+    pub(crate) async fn fetch_forged(
+        &self,
+        protocol: &str,
+        branch: &str,
+        contents: &[TezosContent],
+    ) -> Result<Vec<u8>, ApiError> {
+        self.verify_protocol(protocol, branch).await?;
+        let answer = self
+            .post(
+                &format!("/chains/main/blocks/{branch}/helpers/forge/operations"),
+                json!({
+                    "branch": branch,
+                    "contents": contents.iter().map(TezosContent::to_json).collect::<Vec<_>>(),
+                }),
+                RetryProfile::GatewayRead,
+            )
+            .await?;
+        answer
+            .as_str()
+            .and_then(|forged| hex::decode(forged).ok())
+            .or_decode("Tezos forge: not bytes")
     }
 
     /// The block `depth` levels below the head.
@@ -260,59 +334,38 @@ impl TezosClient {
         branch: &str,
         contents: &[TezosContent],
     ) -> Result<Vec<TezosConsumption>, ApiError> {
-        let body = Arc::new(json!({
+        let body = json!({
             "operation": {
                 "branch": branch,
                 "contents": contents.iter().map(TezosContent::to_json).collect::<Vec<_>>(),
                 "signature": simulation_signature(),
             },
             "chain_id": chain_id,
-        }));
-        let answer: Value = race(&self.endpoints, |base| {
-            let client = self.client.clone();
-            let body = Arc::clone(&body);
-            async move {
-                client
-                    .post_json(
-                        &format!(
-                            "{}/chains/main/blocks/head/helpers/scripts/simulate_operation",
-                            base.trim_end_matches('/')
-                        ),
-                        &*body,
-                        RetryProfile::GatewayRead,
-                    )
-                    .await
-            }
-        })
-        .await
-        .map_err(|error| match error {
-            ApiError::Status { status: 500, body } => refusal_from(&body),
-            error => error,
-        })?;
+        });
+        let answer = self
+            .post(
+                "/chains/main/blocks/head/helpers/scripts/simulate_operation",
+                body,
+                RetryProfile::GatewayRead,
+            )
+            .await
+            .map_err(|error| match error {
+                ApiError::Status { status: 500, body } => refusal_from(&body),
+                error => error,
+            })?;
         consumption_from(&answer, contents)
     }
 
     /// Inject a signed operation and answer the hash the node accepted it
     /// under.
     pub(crate) async fn broadcast(&self, signed_hex: &str) -> Result<String, ApiError> {
-        let body = Arc::new(Value::String(signed_hex.to_string()));
-        let answer: Value = race(&self.endpoints, |base| {
-            let client = self.client.clone();
-            let body = Arc::clone(&body);
-            async move {
-                client
-                    .post_json(
-                        &format!(
-                            "{}/injection/operation?chain=main",
-                            base.trim_end_matches('/')
-                        ),
-                        &*body,
-                        RetryProfile::ChainWrite,
-                    )
-                    .await
-            }
-        })
-        .await?;
+        let answer = self
+            .post(
+                "/injection/operation?chain=main",
+                Value::String(signed_hex.to_string()),
+                RetryProfile::ChainWrite,
+            )
+            .await?;
         let hash = answer
             .as_str()
             .or_decode("Tezos injection: no operation hash")?;
@@ -329,6 +382,26 @@ fn mutez(value: &Value) -> Option<u128> {
         .filter(|digits| !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit()))?
         .parse()
         .ok()
+}
+
+/// A protocol's constants, which it writes as JSON numbers or, the 64-bit
+/// ones, as strings of digits.
+fn constants_from(answer: &Value) -> Result<TezosConstants, ApiError> {
+    let read = |field: &str| {
+        let value = &answer[field];
+        value
+            .as_u64()
+            .or_else(|| u64::try_from(mutez(value)?).ok())
+            .or_decode("Tezos constants: missing constant")
+    };
+    Ok(TezosConstants {
+        max_operations_ttl: read("max_operations_time_to_live")?,
+        cost_per_byte: read("cost_per_byte")?,
+        origination_size: read("origination_size")?,
+        hard_gas_limit_per_operation: read("hard_gas_limit_per_operation")?,
+        hard_storage_limit_per_operation: read("hard_storage_limit_per_operation")?,
+        hard_gas_limit_per_block: read("hard_gas_limit_per_block")?,
+    })
 }
 
 fn block_from(header: &Value) -> Result<TezosBlock, ApiError> {

@@ -88,6 +88,7 @@ pub(crate) fn quote_inputs(
             fee_rate_sat_vb: rate,
             selected_input_count: i64::try_from(inputs.len()).map_err(SendError::invalid)?,
             uses_change_output: uses_change,
+            unlisted_balance: None,
         },
     }))
 }
@@ -119,6 +120,7 @@ mod tests {
                 script_pubkey: script.clone(),
             },
             utxo: crate::api::utxo::UtxoInput::fixture(&"11".repeat(32), 0, value, script),
+            height: None,
         }
     }
 

@@ -24,6 +24,7 @@ fn transfer(
                         script_pubkey: utxo.script_pubkey.clone(),
                     },
                     utxo,
+                    height: None,
                 })
                 .collect(),
             outputs,
@@ -51,8 +52,14 @@ fn each_protocol_signs_its_vector_through_the_transfer() {
 
     for vector in fixtures["legacy"].as_array().unwrap() {
         let fork_id = vector["fork_id"].as_u64().map(|id| id as u32);
+        let chain = match vector["name"].as_str().unwrap() {
+            "legacy" => Chain::Dash,
+            "legacy-replaceable" => Chain::Dogecoin,
+            "forkid-0" => Chain::BitcoinCash,
+            _ => Chain::BitcoinGold,
+        };
         let (prepared, keys) = transfer(vector, AccountProtocol::LegacyP2pkh { fork_id });
-        let signed = prepared.sign(Chain::Bitcoin, &keys).unwrap();
+        let signed = prepared.sign(chain, &keys).unwrap();
         assert_eq!(
             signed.payload.raw_hex().unwrap(),
             vector["raw"].as_str().unwrap()
@@ -107,6 +114,7 @@ fn a_decred_transfer_carries_its_signers_transaction_id() {
                 script_pubkey: script,
             },
             utxo: utxo.clone(),
+            height: None,
         }],
         outputs: outputs.clone(),
         fee: 10_000,
@@ -162,7 +170,7 @@ fn each_network_signs_its_own_addresses_vector() {
         {
             output.0 = recipient_script(chain, fixture["address"].as_str().unwrap()).unwrap();
         }
-        let signed = prepared.sign(Chain::Bitcoin, &keys).unwrap();
+        let signed = prepared.sign(chain, &keys).unwrap();
         assert_eq!(
             signed.payload.raw_hex().unwrap(),
             vector["raw"].as_str().unwrap(),

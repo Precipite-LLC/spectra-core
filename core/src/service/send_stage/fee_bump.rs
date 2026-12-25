@@ -1,17 +1,20 @@
-//! Speeding up and cancelling pending Bitcoin transactions. A replacement
-//! (BIP-125) of the wallet's own send spends all of its inputs again at a
-//! higher fee; a child spends an unconfirmed output paying the wallet back
-//! to it, at a fee that lifts its parent with it. Each is a staged send:
-//! reviewed, signed and broadcast like any other.
+//! Speeding up and cancelling pending transactions of Bitcoin's family. A
+//! replacement of the wallet's own send spends all of its inputs again, so
+//! no block holds both: where nodes replace by fee (BIP-125) at a fee they
+//! take it at, and where they keep the first transaction they saw only once
+//! none of them holds the send. A child spends an unconfirmed output paying
+//! the wallet back to it, at a fee that lifts its parent with it. Each is a
+//! staged send: reviewed, signed and broadcast like any other.
 
 use super::utxo::{FeePolicy, change_dust, select};
 use super::*;
 use crate::api::utxo::{Txid, UtxoInput, UtxoTxStatus};
+use crate::registry::{NftStandard, UtxoReplacement};
 use crate::send::account_utxo::{AccountProtocol, PreparedAccountTransfer};
 use crate::send::reservation::Reservation;
 use crate::send::stages::{
-    NewArtifact, PreparedPayload, SendArtifactReview, SendStage, StoredSend, SubmissionOutcome,
-    UtxoPreparedInput, WalletOperation,
+    NewArtifact, PreparedAccountUtxoTransaction, PreparedPayload, SendArtifactReview, SendStage,
+    StoredSend, SubmissionOutcome, UtxoPreparedInput, WalletOperation,
 };
 use crate::store::TransactionStatusChange;
 use crate::store::persistence_models::{TransactionFailure, TransactionRecord};
@@ -19,11 +22,12 @@ use crate::store::wallet_domain::TransactionStatus;
 use futures::{StreamExt, TryStreamExt};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
-/// Bitcoin Core's incremental relay fee before version 29.1, in sat/vB: a
-/// replacement pays at least the fees it evicts and this much again for
-/// each of its own virtual bytes. Version 29.1 lowered its default to 0.1;
-/// the older floor relays on both.
-const INCREMENTAL_RELAY_FEE: u64 = 1;
+/// Bitcoin Core's incremental relay fee before version 29.1, in sat per
+/// 1,000 vB: a replacement pays at least the fees it evicts and this much
+/// again for its own size. Version 29.1 lowered its default to 100; the
+/// older floor relays on both. Another network's is
+/// [`UtxoReplacement::ByFee`]'s.
+const INCREMENTAL_RELAY_FEE: u64 = 1_000;
 
 /// The most transactions one replacement evicts, the replaced one and its
 /// unconfirmed descendants together: Bitcoin Core's
@@ -40,7 +44,12 @@ const MAX_WEIGHED_TRANSACTIONS: usize = 500;
 /// What a replacement evicts: the replaced transaction first, then every
 /// unconfirmed transaction spending it, directly or through another.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(in crate::service) struct Evicted(Vec<EvictedTransaction>);
+pub(in crate::service) struct Evicted {
+    transactions: Vec<EvictedTransaction>,
+    /// What the network's nodes ask a replacement to pay beside the evicted
+    /// fees, for each 1,000 virtual bytes of its own.
+    relay_per_kvb: u64,
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct EvictedTransaction {
@@ -53,18 +62,29 @@ struct EvictedTransaction {
 impl Evicted {
     /// The replaced transaction alone, paying `fee` over `weight` units.
     pub(super) fn alone(fee: u64, weight: u64) -> Self {
-        Self(vec![EvictedTransaction {
-            fee,
-            weight,
-            spends: Vec::new(),
-        }])
+        Self {
+            transactions: vec![EvictedTransaction {
+                fee,
+                weight,
+                spends: Vec::new(),
+            }],
+            relay_per_kvb: INCREMENTAL_RELAY_FEE,
+        }
+    }
+
+    /// At the incremental relay fee of `chain`'s nodes.
+    fn on(mut self, chain: Chain) -> Self {
+        if let Some(UtxoReplacement::ByFee { relay_per_kvb }) = chain.utxo_replacement() {
+            self.relay_per_kvb = relay_per_kvb;
+        }
+        self
     }
 
     /// With one more, paying `fee` over `weight` units and spending outputs
     /// of those at `spends`: 0 is the replaced transaction, and each one
     /// added takes the next position.
     pub(super) fn with(mut self, fee: u64, weight: u64, spends: &[usize]) -> Self {
-        self.0.push(EvictedTransaction {
+        self.transactions.push(EvictedTransaction {
             fee,
             weight,
             spends: spends.to_vec(),
@@ -74,7 +94,7 @@ impl Evicted {
 
     /// Every evicted fee together.
     fn fee(&self) -> u128 {
-        self.0.iter().map(|tx| u128::from(tx.fee)).sum()
+        self.transactions.iter().map(|tx| u128::from(tx.fee)).sum()
     }
 
     /// The fee and weight of the evicted set paying the most per weight unit
@@ -86,7 +106,7 @@ impl Evicted {
     /// none gains.
     fn best_chunk(&self) -> (u128, u128) {
         let total = |set: &[bool]| {
-            self.0
+            self.transactions
                 .iter()
                 .zip(set)
                 .filter(|(_, held)| **held)
@@ -94,15 +114,19 @@ impl Evicted {
                     (fee + u128::from(tx.fee), weight + u128::from(tx.weight))
                 })
         };
-        let mut best = total(&vec![true; self.0.len()]);
+        let mut best = total(&vec![true; self.transactions.len()]);
         loop {
             let (fee, weight) = (best.0 as i128, best.1 as i128);
             let gains: Vec<i128> = self
-                .0
+                .transactions
                 .iter()
                 .map(|tx| i128::from(tx.fee) * weight - i128::from(tx.weight) * fee)
                 .collect();
-            let spends: Vec<&[usize]> = self.0.iter().map(|tx| tx.spends.as_slice()).collect();
+            let spends: Vec<&[usize]> = self
+                .transactions
+                .iter()
+                .map(|tx| tx.spends.as_slice())
+                .collect();
             let found = total(&max_closure(&gains, &spends));
             if found.0 * best.1 <= best.0 * found.1 {
                 return best;
@@ -186,6 +210,23 @@ impl WalletService {
         .await
     }
 
+    /// Build the cancel of the wallet's own pending send whose history
+    /// record is `transaction_id`, on a network of Bitcoin's family: a
+    /// transaction spending every coin the send spends back to the wallet,
+    /// at the fee core sets. A block holds only one of the two. Where nodes
+    /// replace by fee it pays what they ask to take it in the send's place;
+    /// where they keep the first transaction they saw it is refused while an
+    /// indexer lists the send, as no node holding that one would take it.
+    /// An inscription's or a rune's send is cancelled with the coins holding
+    /// it returned in an output of their own.
+    pub async fn build_send_cancel(
+        &self,
+        transaction_id: String,
+    ) -> Result<SendArtifact, SpectraBridgeError> {
+        let this = self.clone();
+        crate::service::worker::run(async move { this.send_cancel(&transaction_id).await }).await
+    }
+
     /// Build a child of the pending transaction `txid` that spends its
     /// output `vout`, which pays the wallet `wallet_id`, back to the wallet,
     /// adding the wallet's confirmed coins if that output cannot pay the
@@ -235,7 +276,8 @@ fn rate_of(fee: u64, vsize: u64) -> String {
 
 /// The least fee a replacement of `vsize` pays for what it evicts for
 /// Bitcoin Core 29, 30 and 31 to relay it (`MemPoolAccept::ReplacementChecks`
-/// and `policy/rbf.cpp`):
+/// and `policy/rbf.cpp`), and the nodes of the networks that kept the rules
+/// of BIP-125, each at its own incremental relay fee:
 ///
 /// - every evicted fee, the descendants' included, and the incremental
 ///   relay fee over its own size (BIP-125 rules 3 and 4, on all three);
@@ -253,8 +295,9 @@ fn rate_of(fee: u64, vsize: u64) -> String {
 /// the replaced transaction, E what the replacement R evicts, A the rest of
 /// C, and L the node's order of C, whose chunks are the diagram before: the
 /// upper hull of the points (weight, fee) of L's prefixes. R spends the
-/// replaced transaction's inputs, confirmed when that was built, and
-/// confirmed coins (`account_inputs`), so R is a cluster of its own. The
+/// replaced transaction's inputs, confirmed when that was built unless it is
+/// a child, and confirmed coins (`account_inputs`), so R is a cluster of its
+/// own. The
 /// node keeps L's order of what remains of A when it splits it, and its
 /// relinearization never returns a worse order (`Linearize`,
 /// `PostLinearize`), so the diagram after is at least the merge of R's
@@ -264,8 +307,8 @@ fn rate_of(fee: u64, vsize: u64) -> String {
 /// at most R's, and its fee at most E's, so below R's. R's chunk, or as
 /// much of it as P ∩ E weighs, beside L's order of A up to P ∩ A therefore
 /// reaches fee(P) at P's weight: the diagram after is nowhere below the one
-/// before, and above it at its end. Where R has unconfirmed parents, after
-/// a reorganization, the same holds as long as the node orders R's cluster
+/// before, and above it at its end. Where R has unconfirmed parents, as a
+/// child's cancel has or after a reorganization, the same holds as long as the node orders R's cluster
 /// optimally, as it does each cluster it finishes within its cost budget:
 /// P ∩ A in L's order, then R, then the rest of A, is one order of it.
 /// Where E is the whole cluster and the node's order of it is optimal, its
@@ -277,13 +320,83 @@ fn rate_of(fee: u64, vsize: u64) -> String {
 /// most what nodes weigh them by.
 pub(super) fn replacement_minimum_fee(evicted: &Evicted, vsize: u64) -> u64 {
     let vsize = u128::from(vsize);
-    let relay = evicted.fee() + vsize * u128::from(INCREMENTAL_RELAY_FEE);
-    let replaced = &evicted.0[0];
+    let relay = evicted.fee() + (vsize * u128::from(evicted.relay_per_kvb)).div_ceil(1_000);
+    let replaced = &evicted.transactions[0];
     let per_kvb = u128::from(replaced.fee) * 1_000 / u128::from(replaced.weight.div_ceil(4).max(1));
     let higher_rate = ((per_kvb + 1) * vsize).div_ceil(1_000);
     let (chunk_fee, chunk_weight) = evicted.best_chunk();
     let diagram = (chunk_fee * 4 * vsize).div_ceil(chunk_weight.max(1));
     u64::try_from(relay.max(higher_rate).max(diagram)).unwrap_or(u64::MAX)
+}
+
+/// The refusal of a replacement of what is not a pending send the wallet
+/// signed, or not one its kind of replacement is built for.
+fn not_replaceable() -> SpectraBridgeError {
+    SpectraBridgeError::invalid("Only a pending send signed here can be replaced")
+}
+
+/// Whether a cancel of `send` is built: of a payment, an inscription's or a
+/// rune's send, a child, or an earlier replacement, on a network whose sends
+/// are replaced ([`Chain::utxo_replacement`]).
+pub(in crate::service) fn cancellable(send: &StoredSend) -> bool {
+    send.view.chain_id.utxo_replacement().is_some()
+        && send.prepared.spent_coins().is_some()
+        && send.view.staking.is_none()
+        && matches!(
+            send.view.operation,
+            None | Some(
+                WalletOperation::ReplaceTransaction { .. }
+                    | WalletOperation::ChildPaysForParent { .. }
+                    | WalletOperation::TransferNft {
+                        standard: NftStandard::Ordinals,
+                        ..
+                    }
+            )
+        )
+}
+
+/// What the coins `send` spends hold beside the network's coin, an
+/// inscription's id or a rune's, and the first output of its cancel, which
+/// returns it to the wallet; `own` is the script of the wallet's own
+/// address.
+///
+/// - An inscription's coin is the first input, as in its send, and the
+///   output pays all of it to the script it was at. ord hands the satoshis
+///   of the inputs to the outputs in order, so each satoshi of the coin,
+///   the inscribed one included, stays in one output of the same value.
+/// - ord hands the runes of all the inputs to the first output that is not
+///   an `OP_RETURN` where a transaction has no runestone, which a cancel
+///   has not (`rune_updater.rs`): the output is the wallet's, with
+///   `postage`.
+fn returned_whole(
+    send: &StoredSend,
+    prepared: &PreparedAccountTransfer,
+    own: &[u8],
+    postage: u64,
+) -> Option<(String, (Vec<u8>, u64))> {
+    match &send.view.operation {
+        Some(WalletOperation::TransferNft { contract, .. }) => {
+            let coin = &prepared.inputs.first()?.utxo;
+            Some((contract.clone(), (coin.script_pubkey.clone(), coin.value)))
+        }
+        Some(WalletOperation::ReplaceTransaction { asset, .. }) => {
+            Some((asset.clone()?, prepared.outputs.first()?.clone()))
+        }
+        None => {
+            let rune = send.request.contract_address.clone()?;
+            Some((rune, (own.to_vec(), postage)))
+        }
+        Some(_) => None,
+    }
+}
+
+/// The virtual size of a transfer once signed, at most: over the fields of
+/// its own network's signer.
+fn signed_vsize(prepared: &PreparedAccountTransfer) -> Result<u64, SpectraBridgeError> {
+    match prepared.protocol {
+        AccountProtocol::Bitcoin => estimated_vsize(prepared),
+        _ => super::utxo::legacy_size(prepared.inputs.len(), prepared.outputs.len()),
+    }
 }
 
 /// The virtual size of a Bitcoin account transfer once signed, at most.
@@ -335,7 +448,11 @@ impl WalletService {
         };
         let cancelled = match &original.view.operation {
             None => false,
-            Some(WalletOperation::ReplaceTransaction { cancel, .. }) => *cancel,
+            Some(WalletOperation::ReplaceTransaction {
+                cancel,
+                asset: None,
+                ..
+            }) => *cancel,
             Some(_) => return Err(refused()),
         };
         let hash = original.view.transaction_hash.clone().ok_or_else(refused)?;
@@ -393,7 +510,7 @@ impl WalletService {
         // The coins are chosen as paying both the rate and what the
         // replacement evicts, over the size of the transaction each builds.
         let policy = FeePolicy::Replacement {
-            rate: rate.clone(),
+            base: Box::new(FeePolicy::Rate(rate.clone())),
             evicted: evicted.clone(),
         };
         let selection = select(
@@ -461,6 +578,7 @@ impl WalletService {
             operation: Some(WalletOperation::ReplaceTransaction {
                 replaced: hash.to_ascii_lowercase(),
                 cancel,
+                asset: None,
             }),
             review: SendArtifactReview {
                 total: Some(units(paid + prepared.fee)),
@@ -471,6 +589,216 @@ impl WalletService {
             prepared: PreparedPayload::AccountTransfer(prepared),
         })
         .await
+    }
+
+    async fn send_cancel(&self, transaction_id: &str) -> Result<SendArtifact, SpectraBridgeError> {
+        let original = self.load_send_artifact(transaction_id.to_string()).await?;
+        let chain = original.view.chain_id;
+        let hash = original
+            .view
+            .transaction_hash
+            .clone()
+            .filter(|_| original.view.stage == SendStage::Signed && cancellable(&original))
+            .ok_or_else(not_replaceable)?;
+        let spent = original
+            .prepared
+            .spent_coins()
+            .ok_or_else(not_replaceable)?;
+        if self
+            .history_record(transaction_id)
+            .await?
+            .is_none_or(|record| record.status != TransactionStatus::Pending)
+        {
+            return Err(not_replaceable());
+        }
+        self.refuse_unreplaceable(chain, &hash).await?;
+        let sender = original.view.sender.clone();
+        let (prepared, returned, fee, asset) = match &original.prepared {
+            PreparedPayload::AccountTransfer(replaced) => {
+                let own = crate::send::account_utxo::source_script(chain, &sender)?;
+                let kept = returned_whole(&original, replaced, &own, change_dust(chain)?);
+                let base = self.account_fee_policy(chain, None).await?;
+                let policy = if chain.replaces_by_fee() {
+                    FeePolicy::Replacement {
+                        base: Box::new(base),
+                        evicted: self.evicted_by_replacing(&original).await?,
+                    }
+                } else {
+                    base
+                };
+                // The coins holding an asset are not spent on the fee, which
+                // the wallet's plain ones pay where the send's do not.
+                let (candidates, payments) = match &kept {
+                    Some((_, output)) => (
+                        self.account_inputs(chain, &original.view.wallet_id).await?,
+                        vec![output.clone()],
+                    ),
+                    None => Default::default(),
+                };
+                let selection = select(
+                    replaced.inputs.clone(),
+                    candidates,
+                    &payments,
+                    &policy,
+                    &own,
+                    change_dust(chain)?,
+                    None,
+                )?;
+                let mut outputs = payments;
+                if selection.change > 0 {
+                    outputs.push((own, selection.change));
+                }
+                let prepared = PreparedAccountTransfer {
+                    inputs: selection.inputs,
+                    outputs,
+                    fee: selection.fee,
+                    protocol: replaced.protocol,
+                    silent_payments: Vec::new(),
+                };
+                prepared.validate()?;
+                let returned: u64 = prepared.outputs.iter().map(|(_, value)| value).sum();
+                let fee = prepared.fee;
+                (
+                    PreparedPayload::AccountTransfer(prepared),
+                    returned,
+                    fee,
+                    kept.map(|(asset, _)| asset),
+                )
+            }
+            // Litecoin's and Peercoin's, whose signers pay one output.
+            _ => {
+                let own = crate::derivation::utxo_address::parse_utxo_address(chain, &sender)?
+                    .script_pubkey();
+                let inputs = spent.inputs.to_vec();
+                let total = inputs
+                    .iter()
+                    .try_fold(0u64, |sum, input| sum.checked_add(input.utxo.value))
+                    .ok_or_else(|| SpectraBridgeError::invalid("input total overflow"))?;
+                let peercoin = matches!(original.prepared, PreparedPayload::Peercoin(_));
+                let (fee, least) = if peercoin {
+                    let utxos: Vec<_> = inputs.iter().map(|input| input.utxo.clone()).collect();
+                    (
+                        crate::send::peercoin::sole_output_fee(chain, &utxos, &own)?,
+                        chain.peercoin_min_output_units()?,
+                    )
+                } else {
+                    (
+                        super::litecoin::sole_output_fee(chain, &inputs, &own)?,
+                        crate::send::litecoin::litecoin_dust_threshold(chain, &own)?,
+                    )
+                };
+                let amount = total
+                    .checked_sub(fee)
+                    .filter(|amount| *amount >= least)
+                    .ok_or_else(crate::send::error::SendError::insufficient_funds)?;
+                let prepared = PreparedAccountUtxoTransaction {
+                    inputs,
+                    amount,
+                    fee,
+                    recipient_script: own,
+                };
+                let prepared = if peercoin {
+                    PreparedPayload::Peercoin(prepared)
+                } else {
+                    PreparedPayload::Litecoin(prepared)
+                };
+                (prepared, amount, fee, None)
+            }
+        };
+        let units = |units: u64| {
+            crate::amount::decimal::from_units(
+                u128::from(units),
+                u32::from(chain.native_decimals()),
+            )
+        };
+        let request = crate::send::SendExecutionRequest {
+            chain_id: chain,
+            wallet_id: original.view.wallet_id.clone(),
+            to_address: sender.clone(),
+            amount_str: units(returned),
+            contract_address: None,
+            token_standard: None,
+            token_decimals: None,
+            fee_rate_svb: None,
+            fee_sat: None,
+            gas_budget: None,
+            fee_amount: None,
+            evm_overrides: None,
+            memo: None,
+            coins: Vec::new(),
+            additional_payments: Vec::new(),
+            fee_priority: None,
+            expires_at: None,
+        };
+        let symbol = super::send_records::send_asset_names(&self.app_state().await, chain, None).0;
+        self.save_prepared_send(NewArtifact {
+            sender,
+            asset: chain.coin_symbol().into(),
+            symbol,
+            staking: None,
+            operation: Some(WalletOperation::ReplaceTransaction {
+                replaced: hash.to_ascii_lowercase(),
+                cancel: true,
+                asset,
+            }),
+            review: SendArtifactReview {
+                total: Some(units(fee)),
+                ..SendArtifactReview::default()
+            },
+            signing_payload_hex: String::new(),
+            request,
+            prepared,
+        })
+        .await
+    }
+
+    /// Refuse a replacement of the transaction `hash` that no node would
+    /// take: one of a confirmed transaction, and, where nodes keep the first
+    /// transaction they saw, one of a transaction an indexer lists. What an
+    /// indexer says only decides whether the replacement is worth sending:
+    /// the two spend the same coins whatever it answers.
+    async fn refuse_unreplaceable(
+        &self,
+        chain: Chain,
+        hash: &str,
+    ) -> Result<(), SpectraBridgeError> {
+        let listed = if chain.replaces_by_fee() {
+            match self.fetch_utxo_tx_status(chain, hash.to_string()).await {
+                Ok(status) => Some(status.confirmed),
+                // Read again where it is no longer known, which some
+                // indexers answer as an error.
+                Err(error) => self.utxo_listing(chain, hash).await.map_err(|_| error)?,
+            }
+        } else {
+            self.utxo_listing(chain, hash).await?
+        };
+        match listed {
+            Some(true) => Err(SpectraBridgeError::failure(
+                "The transaction is confirmed; there is nothing to replace",
+            )),
+            Some(false) if !chain.replaces_by_fee() => Err(SpectraBridgeError::refused(
+                "%@ nodes keep the first transaction they see that spends a coin, and one still holds this send, so none would take its cancel. It can be cancelled once no node lists it.",
+                [chain.chain_display_name()],
+            )),
+            _ => Ok(()),
+        }
+    }
+
+    /// Whether an indexer of `chain` lists the transaction `hash`, and then
+    /// whether in a block ([`crate::api::utxo::UtxoClient::fetch_listing`]).
+    async fn utxo_listing(
+        &self,
+        chain: Chain,
+        hash: &str,
+    ) -> Result<Option<bool>, SpectraBridgeError> {
+        let txid = hash
+            .parse()
+            .map_err(|_| SpectraBridgeError::invalid("Invalid txid"))?;
+        Ok(self
+            .utxo_client(chain, &[EndpointCapability::Verification])
+            .await?
+            .fetch_listing(txid)
+            .await?)
     }
 
     async fn bitcoin_child_pays_for_parent(
@@ -573,6 +901,7 @@ impl WalletService {
                 script_pubkey: source.script_pubkey.clone(),
             },
             source: source.clone(),
+            height: None,
         }];
         let sender = wallet
             .address_on(chain)
@@ -622,6 +951,7 @@ impl WalletService {
             coins: Vec::new(),
             additional_payments: Vec::new(),
             fee_priority: None,
+            expires_at: None,
         };
         let symbol = super::send_records::send_asset_names(&self.app_state().await, chain, None).0;
         self.save_prepared_send(NewArtifact {
@@ -731,19 +1061,16 @@ impl WalletService {
             return Ok(BTreeSet::new());
         };
         match &stored.view.operation {
+            // Where no node may hold the replaced one, its inputs are listed
+            // unspent and checked as any send's.
+            Some(WalletOperation::ReplaceTransaction { .. }) if !chain.replaces_by_fee() => {
+                Ok(BTreeSet::new())
+            }
             Some(WalletOperation::ReplaceTransaction { replaced, .. }) => {
                 let txid: Txid = replaced
                     .parse()
                     .map_err(|_| SpectraBridgeError::invalid("Invalid txid"))?;
-                if self
-                    .fetch_utxo_tx_status(chain, replaced.clone())
-                    .await?
-                    .confirmed
-                {
-                    return Err(SpectraBridgeError::failure(
-                        "The transaction is confirmed; there is nothing to replace",
-                    ));
-                }
+                self.refuse_unreplaceable(chain, replaced).await?;
                 // The replaced send's own signed bytes: an indexer that no
                 // longer knows it, as once it left the mempools, cannot
                 // serve them.
@@ -758,11 +1085,7 @@ impl WalletService {
                             .and_then(|hash| hash.parse::<Txid>().ok())
                             == Some(txid)
                     })
-                    .ok_or_else(|| {
-                        SpectraBridgeError::invalid(
-                            "Only a pending Bitcoin send can be sped up or cancelled",
-                        )
-                    })?;
+                    .ok_or_else(not_replaceable)?;
                 let spent: BTreeSet<(Txid, u32)> = signed_transaction(&original)?
                     .input
                     .iter()
@@ -820,19 +1143,32 @@ impl WalletService {
     /// Once a node has taken the replacement, an indexer that has not yet
     /// dropped the replaced transaction may list more spending it than
     /// nodes held: a signed replacement the indexer already serves has
-    /// replaced it, and passes. Any other send passes.
+    /// replaced it, and passes. Where nodes keep the first transaction they
+    /// saw, the replaced one is still listed by no indexer
+    /// ([`Self::refuse_unreplaceable`]), or the replacement is. Any other
+    /// send passes.
     pub(super) async fn validate_replacement_state(
         &self,
         stored: &StoredSend,
     ) -> Result<(), SpectraBridgeError> {
-        let (
-            PreparedPayload::AccountTransfer(prepared),
-            Some(WalletOperation::ReplaceTransaction { replaced, .. }),
-        ) = (&stored.prepared, &stored.view.operation)
+        let Some(WalletOperation::ReplaceTransaction { replaced, .. }) = &stored.view.operation
         else {
             return Ok(());
         };
         let chain = stored.view.chain_id;
+        if !chain.replaces_by_fee() {
+            let checked = self.refuse_unreplaceable(chain, replaced).await;
+            if checked.is_err()
+                && let Some(hash) = &stored.view.transaction_hash
+                && matches!(self.utxo_listing(chain, hash).await, Ok(Some(_)))
+            {
+                return Ok(());
+            }
+            return checked;
+        }
+        let PreparedPayload::AccountTransfer(prepared) = &stored.prepared else {
+            return Ok(());
+        };
         let sends = self.signed_sends(&stored.view.wallet_id, chain).await?;
         let original = sends
             .iter()
@@ -842,11 +1178,7 @@ impl WalletService {
                     .as_deref()
                     .is_some_and(|hash| hash.eq_ignore_ascii_case(replaced))
             })
-            .ok_or_else(|| {
-                SpectraBridgeError::invalid(
-                    "Only a pending Bitcoin send can be sped up or cancelled",
-                )
-            })?;
+            .ok_or_else(not_replaceable)?;
         let evicted = match self.evicted_by_replacing(original).await {
             Ok(evicted) => evicted,
             Err(error) => {
@@ -864,7 +1196,7 @@ impl WalletService {
                 return Err(error);
             }
         };
-        if prepared.fee < replacement_minimum_fee(&evicted, estimated_vsize(prepared)?) {
+        if prepared.fee < replacement_minimum_fee(&evicted, signed_vsize(prepared)?) {
             return Err(SpectraBridgeError::invalid(
                 "Network fee changed; build and review again",
             ));
@@ -873,52 +1205,32 @@ impl WalletService {
     }
 
     /// What replacing `original`'s transaction evicts: it, every unconfirmed
-    /// transaction the indexer lists spending it in turn, and every pending
-    /// send of the wallet's own doing so, which an indexer may not list yet;
-    /// each with its fee, its weight and which of the others it spends. The
-    /// wallet's own are read from what it signed and the others from their
-    /// own bytes ([`listed_from_bytes`]): the indexer's word is taken only
-    /// for which transactions spend an output and whether one is confirmed.
-    /// An indexer that no longer knows the transaction, which left the
-    /// mempools, lists nothing spending it. A replacement that would evict
-    /// more than nodes relay is refused, as is one of a transaction a
-    /// confirmed one spends.
+    /// transaction two servers list spending it in turn, or the only one the
+    /// network has, and every pending send of the wallet's own doing so,
+    /// which an indexer may not list yet; each with its fee, its weight and
+    /// which of the others it spends. The wallet's own are read from what it
+    /// signed and the others from their own bytes ([`listed_from_bytes`]):
+    /// the indexers' word is taken only for which transactions spend an
+    /// output and whether one is confirmed, and no one server's raises the
+    /// fee ([`crate::api::utxo::UtxoClient::fetch_descendants`]). Where the
+    /// network has no indexer that lists spenders, only the wallet's own
+    /// count: a replacement short of what another's ask is refused by the
+    /// nodes. One that would evict more than nodes relay is refused, as is
+    /// one of a transaction a confirmed one spends.
     async fn evicted_by_replacing(
         &self,
         original: &StoredSend,
     ) -> Result<Evicted, SpectraBridgeError> {
         let chain = original.view.chain_id;
         let PreparedPayload::AccountTransfer(replaced) = &original.prepared else {
-            return Err(SpectraBridgeError::invalid(
-                "Only a pending Bitcoin send can be sped up or cancelled",
-            ));
+            return Err(not_replaceable());
         };
         let signed = signed_transaction(original)?;
         let txid: Txid = signed.compute_txid().into();
-        let client = self.utxo_client(chain, &[EndpointCapability::Utxo]).await?;
-        let not_found = |error: &crate::api::error::ApiError| {
-            matches!(
-                error,
-                crate::api::error::ApiError::Status { status: 404, .. }
-            )
-        };
-        let listed = match client
+        let client = self.agreeing_utxo_client(chain).await?;
+        let listed = client
             .fetch_descendants(txid, signed.output.len(), MAX_REPLACEMENT_CANDIDATES - 1)
-            .await
-        {
-            Ok(listed) => listed,
-            Err(error)
-                if not_found(&error)
-                    && client
-                        .fetch_verified_transaction(txid)
-                        .await
-                        .as_ref()
-                        .is_err_and(not_found) =>
-            {
-                Vec::new()
-            }
-            Err(error) => return Err(error.into()),
-        };
+            .await?;
         if listed.iter().any(|descendant| descendant.confirmed) {
             return Err(SpectraBridgeError::failure(
                 "The transaction is confirmed; there is nothing to replace",
@@ -958,7 +1270,7 @@ impl WalletService {
             .map(|(position, txid)| (txid, position))
             .collect();
         Ok(descendants.into_values().fold(
-            Evicted::alone(replaced.fee, signed.weight().to_wu()),
+            Evicted::alone(replaced.fee, signed.weight().to_wu()).on(chain),
             |evicted, (fee, weight, spends)| {
                 let spends: Vec<usize> = spends
                     .iter()
@@ -1062,7 +1374,7 @@ impl WalletService {
         Ok(())
     }
 
-    /// Settle the wallet's replaced Bitcoin sends on `chain` for the pending
+    /// Settle the wallet's replaced sends on `chain` for the pending
     /// poll ([`Settlement::conflict`]): from what the store holds, after the poll
     /// has written what it read, and with a read of each replaced send of a
     /// conflict one of whose records the poll found due (`due`), the pending
@@ -1079,7 +1391,7 @@ impl WalletService {
     }
 
     /// An explicit recheck of `record` where it is one of a conflict of the
-    /// wallet's Bitcoin sends, the replaced and their replacements: every
+    /// wallet's sends, the replaced and their replacements: every
     /// send of the conflict not confirmed is read, and the conflict settled
     /// ([`Settlement::conflict`]). `None` for any other record. A failed read of
     /// `record` itself leaves everything as it was; a pending answer resumes
@@ -1098,7 +1410,7 @@ impl WalletService {
         ) else {
             return Ok(None);
         };
-        if !chain.takes_utxo_send_options() {
+        if chain.utxo_replacement().is_none() {
             return Ok(None);
         }
         let records = self.chain_records(chain).await?;
@@ -1164,7 +1476,7 @@ impl WalletService {
         chain: Chain,
         scope: Settle<'_>,
     ) -> Result<Vec<TransactionStatusChange>, SpectraBridgeError> {
-        if !chain.takes_utxo_send_options() {
+        if chain.utxo_replacement().is_none() {
             return Ok(Vec::new());
         }
         let records = self.chain_records(chain).await?;
@@ -1327,19 +1639,20 @@ impl WalletService {
             .collect())
     }
 
-    /// The wallet's signed Bitcoin transfers on `chain` that carry a
-    /// transaction id.
+    /// The wallet's signed sends on `chain` that spend coins and carry a
+    /// transaction id, of those this build can read.
     async fn own_sends(
         &self,
         wallet_id: &str,
         chain: Chain,
     ) -> Result<Vec<OwnSend>, SpectraBridgeError> {
-        Ok(self
-            .signed_sends(wallet_id, chain)
-            .await?
-            .iter()
-            .filter_map(OwnSend::of)
-            .collect())
+        let db = self.bound_database().await?;
+        let wallet = wallet_id.to_string();
+        let sends = tokio::task::spawn_blocking(move || {
+            crate::wallet_db::readable_signed_sends_for_wallet(&db, chain, &wallet)
+        })
+        .await??;
+        Ok(sends.iter().filter_map(OwnSend::of).collect())
     }
 }
 
@@ -1362,7 +1675,7 @@ enum Settle<'a> {
     },
 }
 
-/// One of a wallet's signed Bitcoin transfers, as a settlement weighs it.
+/// One of a wallet's signed sends of coins, as a settlement weighs it.
 #[derive(Debug, Clone)]
 struct OwnSend {
     /// Its stored send's id, which is its history record's.
@@ -1380,9 +1693,7 @@ struct OwnSend {
 
 impl OwnSend {
     fn of(send: &StoredSend) -> Option<Self> {
-        let PreparedPayload::AccountTransfer(prepared) = &send.prepared else {
-            return None;
-        };
+        let spent = send.prepared.spent_coins()?;
         let replaces = match &send.view.operation {
             Some(WalletOperation::ReplaceTransaction { replaced, .. }) => {
                 Some(replaced.parse().ok()?)
@@ -1392,12 +1703,8 @@ impl OwnSend {
         Some(Self {
             id: send.view.id.clone(),
             txid: send.view.transaction_hash.as_deref()?.parse().ok()?,
-            parents: prepared
-                .inputs
-                .iter()
-                .map(|input| input.utxo.txid)
-                .collect(),
-            outpoints: prepared
+            parents: spent.inputs.iter().map(|input| input.utxo.txid).collect(),
+            outpoints: spent
                 .inputs
                 .iter()
                 .map(|input| (input.utxo.txid, input.utxo.vout))

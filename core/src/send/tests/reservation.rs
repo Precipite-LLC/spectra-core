@@ -9,8 +9,9 @@ use crate::send::stages::{
     PreparedAccountUtxoTransaction, SendArtifact, SendArtifactReview, SendStage, UtxoSendSource,
 };
 use crate::wallet_db::{
-    WalletDatabase, history_fetch_all, send_begin_submission, send_discard, send_exists,
-    send_held_sequences, send_reservation_holders, send_save,
+    WalletDatabase, history_fetch_all, send_begin_submission, send_discard,
+    send_discard_unreadable, send_exists, send_held_sequences, send_list, send_load,
+    send_reservation_holders, send_save, sends_prune, sends_unreadable,
 };
 
 const TXID: &str = "00ab11cd22ef33aa44bb55cc66dd77ee88ff99aabbccddeeff00112233445566";
@@ -25,6 +26,7 @@ fn spending(txid: &str) -> Vec<UtxoPreparedInput> {
             script_pubkey: script.clone(),
         },
         utxo: UtxoInput::fixture(txid, 3, 50_000, script),
+        height: None,
     }]
 }
 
@@ -102,6 +104,7 @@ fn signed(id: &str, chain: Chain, prepared: PreparedPayload) -> StoredSend {
             coins: Vec::new(),
             additional_payments: Vec::new(),
             fee_priority: None,
+            expires_at: None,
         },
         prepared,
         submission: Some(PreparedSubmission {
@@ -109,12 +112,10 @@ fn signed(id: &str, chain: Chain, prepared: PreparedPayload) -> StoredSend {
             transaction_hash: None,
             nonce: None,
         }),
-        signed_digest: None,
         substrate_verified_through: None,
         icp_staking_receipts: vec![],
     };
     stored.view.review_digest = stored.digest().unwrap();
-    stored.signed_digest = stored.submission_digest().unwrap();
     stored
 }
 
@@ -259,24 +260,20 @@ fn execute(db: &WalletDatabase, sql: &str) {
     .unwrap();
 }
 
-/// A broadcast stores its attempts over the revision it read before it sends
-/// anything, and a discard deletes only the revision it read: whichever
-/// commits first, the other is refused, in another process too. A send that
-/// was submitted is deleted only on proof that it cannot land.
-#[test]
-fn a_discard_and_a_submission_of_one_send_exclude_each_other() {
-    let db = WalletDatabase::new(":memory:");
-    execute(
-        &db,
-        "INSERT INTO wallets(id, name, sort_index, payload, updated_at)
-         VALUES ('wallet', 'W', 0, '{}', 0)",
-    );
-    let first = bitcoin("first");
-    let reservations = first.reservations().unwrap();
-    let held = keys(&first);
-    let holders = || send_reservation_holders(&db, &held).unwrap();
-    let mut submitting = first.clone();
-    submitting.view.revision = 1;
+/// The row of the wallet every fixture is of.
+const WALLET: &str = "INSERT INTO wallets(id, name, sort_index, payload, updated_at)
+    VALUES ('wallet', 'W', 0, '{}', 0)";
+
+/// `stored` as its first submission saves it, at one second past the epoch,
+/// and the pending record saved with it.
+fn submission(
+    stored: &StoredSend,
+) -> (
+    StoredSend,
+    crate::store::persistence_models::TransactionRecord,
+) {
+    let mut submitting = stored.clone();
+    submitting.view.revision += 1;
     submitting
         .view
         .attempts
@@ -288,11 +285,27 @@ fn a_discard_and_a_submission_of_one_send_exclude_each_other() {
             detail: String::new(),
         });
     let record = serde_json::from_value(serde_json::json!({
-        "id": "first", "walletId": "wallet", "walletName": "W", "kind": "send",
+        "id": stored.view.id, "walletId": "wallet", "walletName": "W", "kind": "send",
         "chainId": "bitcoin", "symbol": "BTC", "assetDisplayName": "Bitcoin",
         "status": "pending", "amount": "1", "address": "recipient", "createdAtUnix": 1.0,
     }))
     .unwrap();
+    (submitting, record)
+}
+
+/// A broadcast stores its attempts over the revision it read before it sends
+/// anything, and a discard deletes only the revision it read: whichever
+/// commits first, the other is refused, in another process too. A send that
+/// was submitted is deleted only on proof that it cannot land.
+#[test]
+fn a_discard_and_a_submission_of_one_send_exclude_each_other() {
+    let db = WalletDatabase::new(":memory:");
+    execute(&db, WALLET);
+    let first = bitcoin("first");
+    let reservations = first.reservations().unwrap();
+    let held = keys(&first);
+    let holders = || send_reservation_holders(&db, &held).unwrap();
+    let (submitting, record) = submission(&first);
 
     send_save(&db, &first, &reservations).unwrap();
     send_discard(&db, "first", 0, false).unwrap();
@@ -356,4 +369,147 @@ fn an_unreadable_send_keeps_what_it_reserves_only_when_it_may_be_on_the_network(
             "{attempts}"
         );
     }
+}
+
+/// A row says what is signed and broadcast, and only this device's own rows
+/// are believed: one rewritten whole, with a digest that matches, one copied
+/// under another id, and every row under another device's key are refused.
+#[test]
+fn a_send_this_device_did_not_store_is_not_read() {
+    use crate::secrets::{backends::InMemorySecretStore, store::SecretStore};
+    use std::sync::{Arc, RwLock};
+    let scratch = crate::test_support::temp_path("stored-send-macs.sqlite");
+    let path = scratch.string();
+    let device = || {
+        let store: Arc<dyn SecretStore> = Arc::new(InMemorySecretStore::new());
+        Arc::new(RwLock::new(Some(store)))
+    };
+    let slot = device();
+    let db = WalletDatabase::with_secrets(&path, slot.clone());
+    let first = bitcoin("first");
+    send_save(&db, &first, &first.reservations().unwrap()).unwrap();
+
+    let mut rewritten = first.clone();
+    rewritten.view.created_at = 2.0;
+    rewritten.view.review_digest = rewritten.digest().unwrap();
+    rewritten.validate().unwrap();
+    let write = |stored: &StoredSend| {
+        execute(
+            &db,
+            &format!(
+                "UPDATE send_artifacts SET payload = '{}' WHERE id = 'first'",
+                serde_json::to_string(stored).unwrap()
+            ),
+        );
+    };
+    write(&rewritten);
+    let refused = |id: &str| send_load(&db, id).err().map(|error| error.to_string());
+    let altered = Some("Prepared transaction was altered; build and review again".to_string());
+    assert_eq!(refused("first"), altered);
+    assert!(send_list(&db).unwrap().is_empty());
+
+    write(&first);
+    execute(
+        &db,
+        "INSERT INTO send_artifacts SELECT 'copy', revision, payload FROM send_artifacts;
+         INSERT INTO send_macs SELECT 'copy', mac FROM send_macs;",
+    );
+    assert_eq!(refused("first"), None);
+    assert_eq!(refused("copy"), altered);
+
+    let same = WalletDatabase::with_secrets(&path, slot);
+    assert_eq!(send_list(&same).unwrap().len(), 1);
+    let another = device();
+    let minted = WalletDatabase::with_secrets(":memory:", another.clone());
+    send_save(&minted, &first, &[]).unwrap();
+    let elsewhere = WalletDatabase::with_secrets(&path, another);
+    assert!(send_list(&elsewhere).unwrap().is_empty());
+    assert_eq!(sends_unreadable(&elsewhere).unwrap().len(), 2);
+}
+
+/// A finished send goes a week after it was last submitted, with what it
+/// reserves, and its record stays. One that may still land stays, and so
+/// does a finished one beside another whose fate it may settle.
+#[test]
+fn a_finished_send_is_deleted_once_nothing_needs_it() {
+    const WEEK: f64 = 7.0 * 86_400.0;
+    let failed = |reason: &str| {
+        format!("'$.status', 'failed', '$.failureReason', json('{{\"kind\":\"{reason}\"}}')")
+    };
+    for (settled, finished) in [
+        ("'$.status', 'pending'".to_string(), false),
+        ("'$.status', 'confirmed'".to_string(), true),
+        (failed("expired"), true),
+        (failed("submissionOutcomeUnknown"), false),
+    ] {
+        let db = WalletDatabase::new(":memory:");
+        execute(&db, WALLET);
+        let first = bitcoin("first");
+        let reservations = first.reservations().unwrap();
+        send_save(&db, &first, &reservations).unwrap();
+        let (submitting, record) = submission(&first);
+        send_begin_submission(&db, &submitting, &record).unwrap();
+        execute(
+            &db,
+            &format!("UPDATE history_records SET payload = json_set(payload, {settled})"),
+        );
+        sends_prune(&db, WEEK).unwrap();
+        assert!(send_exists(&db, "first").unwrap(), "{settled}: too soon");
+
+        // Another send of the wallet's, submitted and not settled.
+        let mut other = bitcoin("second");
+        other.view.attempts.clone_from(&submitting.view.attempts);
+        send_save(&db, &other, &[]).unwrap();
+        sends_prune(&db, WEEK + 2.0).unwrap();
+        assert!(send_exists(&db, "first").unwrap(), "{settled}: one is open");
+        execute(&db, "DELETE FROM send_artifacts WHERE id = 'second'");
+
+        sends_prune(&db, WEEK + 2.0).unwrap();
+        assert_eq!(send_exists(&db, "first").unwrap(), !finished, "{settled}");
+        let holders = send_reservation_holders(&db, &keys(&first)).unwrap();
+        assert_eq!(holders.is_empty(), finished, "{settled}");
+        assert_eq!(history_fetch_all(&db).unwrap().len(), 1, "{settled}");
+    }
+}
+
+/// A row this build cannot read is named, with whether it holds anything,
+/// and is deleted by the rule every send is: never while what was submitted
+/// of it has not settled.
+#[test]
+fn an_unreadable_send_is_named_and_discarded_unless_it_may_be_on_the_network() {
+    let db = WalletDatabase::new(":memory:");
+    execute(&db, WALLET);
+    let first = bitcoin("first");
+    send_save(&db, &first, &first.reservations().unwrap()).unwrap();
+    assert!(send_discard_unreadable(&db, "first").is_err(), "it is read");
+    assert!(sends_unreadable(&db).unwrap().is_empty());
+    let (submitting, record) = submission(&first);
+    send_begin_submission(&db, &submitting, &record).unwrap();
+    execute(&db, "DELETE FROM send_macs");
+
+    let listed = |discardable| {
+        let unreadable = sends_unreadable(&db).unwrap();
+        let [row] = unreadable.as_slice() else {
+            panic!("{unreadable:?}")
+        };
+        assert_eq!(
+            (row.id.as_str(), row.wallet_id.as_deref(), row.holds),
+            ("first", Some("wallet"), true)
+        );
+        assert_eq!(row.chain_id.as_deref(), Some("bitcoin"));
+        assert_eq!(row.discardable, discardable);
+    };
+    listed(false);
+    assert!(!send_discard_unreadable(&db, "first").unwrap());
+    assert!(send_exists(&db, "first").unwrap());
+
+    execute(
+        &db,
+        "UPDATE history_records SET payload = json_set(payload, '$.status', 'confirmed')",
+    );
+    listed(true);
+    assert!(send_discard_unreadable(&db, "first").unwrap());
+    assert!(!send_exists(&db, "first").unwrap());
+    let holders = send_reservation_holders(&db, &keys(&first)).unwrap();
+    assert!(holders.is_empty());
 }

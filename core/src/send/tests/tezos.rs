@@ -73,7 +73,7 @@ fn operations_forge_sign_and_hash_as_taquito_does() {
             operation["forged"].as_str().unwrap(),
             "{name}"
         );
-        let (signed, hash) = transfer.sign(Chain::Tezos, &key).unwrap();
+        let (signed, hash) = transfer.sign(Chain::Tezos, &key, None).unwrap();
         assert_eq!(
             hex::encode(&signed),
             operation["signed"].as_str().unwrap(),
@@ -131,6 +131,7 @@ fn terms<'a>(source: &'a str, destination: &'a str, reveal: bool) -> TezosTransf
         destination,
         amount: 1_500_000,
         protocol: "PtUSHuaiA2pg9vB3Lruk6qkuvu55J41qxECxUuNRXj3HDFmykQy",
+        constants: &Chain::Tezos.tezos_network().unwrap().protocols[0].constants,
         branch: "BLXuuBECtE1bYReydLQTSD1FgYwmgg6VbEBSRf6nHwxrhdNvff5",
         branch_level: 15_953_140,
         counter: 41,
@@ -198,13 +199,6 @@ fn a_transfer_the_network_would_refuse_is_not_built() {
     // Only a tz1 account signs here; a contract signs nothing.
     assert!(refused(base(), |t| t.source = tz2));
     assert!(refused(base(), |t| t.source = kt1));
-    // Another protocol, the one this one replaced included.
-    assert!(refused(base(), |t| {
-        t.protocol = "PtTALLiNtPec7mE7yY4m3k26J8Qukef3E3ehzhfXgFZKGtDdAXu"
-    }));
-    assert!(refused(base(), |t| {
-        t.protocol = "PsUshuai9QapM5TGj1JpuVGkdxz5GykdnEvS6Rh8SUVrARvZLCY"
-    }));
     assert!(refused(base(), |t| {
         t.branch = "BLXuuBECtE1bYReydLQTSD1FgYwmgg6VbEBSRf6nHwxrhdNvff6"
     }));
@@ -226,22 +220,86 @@ fn a_key_for_another_account_or_network_is_refused() {
     let (transfer, _) = prepared(operation);
     let key = account_key(&fixture, &transfer.source);
     let other = Ed25519Seed::from_hex(&"07".repeat(32)).unwrap();
-    assert!(transfer.sign(Chain::Tezos, &other).is_err());
-    assert!(transfer.sign(Chain::Solana, &key).is_err());
+    assert!(transfer.sign(Chain::Tezos, &other, None).is_err());
+    assert!(transfer.sign(Chain::Solana, &key, None).is_err());
     // The same operation bound to Shadownet signs only as Shadownet's: an
     // operation's signature names no chain, so the chain id is the check.
     let mut moved = transfer.clone();
     moved.chain_id = "NetXsqzbfFenSTS".into();
-    assert!(moved.sign(Chain::Tezos, &key).is_err());
-    assert!(moved.sign(Chain::TezosShadownet, &key).is_ok());
-    assert!(transfer.sign(Chain::TezosShadownet, &key).is_err());
+    assert!(moved.sign(Chain::Tezos, &key, None).is_err());
+    assert!(moved.sign(Chain::TezosShadownet, &key, None).is_ok());
+    assert!(transfer.sign(Chain::TezosShadownet, &key, None).is_err());
     let mut underpaid = transfer.clone();
     underpaid.transaction.fee = 100;
-    assert!(underpaid.sign(Chain::Tezos, &key).is_err());
+    assert!(underpaid.sign(Chain::Tezos, &key, None).is_err());
     let mut misordered = prepared(&fixture["operations"][1]).0;
     misordered.transaction.counter += 1;
     let unrevealed = account_key(&fixture, &misordered.source);
-    assert!(misordered.sign(Chain::Tezos, &unrevealed).is_err());
+    assert!(misordered.sign(Chain::Tezos, &unrevealed, None).is_err());
+}
+
+/// Under a protocol the registry does not list, the one 026 replaced
+/// included, a transfer is signed only where the network forged the same
+/// bytes, and what is signed is what it is under a listed one.
+#[test]
+fn an_unlisted_protocols_transfer_is_signed_only_as_the_network_forges_it() {
+    let fixture = fixture();
+    let operation = &fixture["operations"][0];
+    let forged = hex::decode(operation["forged"].as_str().unwrap()).unwrap();
+    let mut other = forged.clone();
+    other.push(0);
+    for protocol in [
+        "PtTALLiNtPec7mE7yY4m3k26J8Qukef3E3ehzhfXgFZKGtDdAXu",
+        "PsUshuai9QapM5TGj1JpuVGkdxz5GykdnEvS6Rh8SUVrARvZLCY",
+    ] {
+        let mut transfer = prepared(operation).0;
+        transfer.protocol = protocol.into();
+        let key = account_key(&fixture, &transfer.source);
+        for by_network in [None, Some(other.as_slice())] {
+            let refused = transfer.sign(Chain::Tezos, &key, by_network).unwrap_err();
+            assert!(refused.to_string().contains(protocol), "{refused}");
+        }
+        let (signed, _) = transfer.sign(Chain::Tezos, &key, Some(&forged)).unwrap();
+        assert_eq!(hex::encode(signed), operation["signed"].as_str().unwrap());
+    }
+}
+
+/// What nodes state of an unlisted protocol never raises a transfer's burn
+/// or limits past the listed ones, nor shortens the time it is taken to
+/// live; past the bounds it is refused.
+#[test]
+fn an_unlisted_protocols_constants_are_held_to_the_listed_ones() {
+    let network = Chain::Tezos.tezos_network().unwrap();
+    let listed = network.protocols[0].constants;
+    let held = |edit: fn(&mut TezosConstants)| {
+        let mut stated = listed;
+        edit(&mut stated);
+        network.unlisted(&stated)
+    };
+    assert_eq!(held(|_| ()), Some(listed));
+    assert_eq!(held(|c| c.cost_per_byte = 251), None);
+    assert_eq!(held(|c| c.origination_size = 258), None);
+    assert_eq!(held(|c| c.max_operations_ttl = 1_201), None);
+    // A cheaper byte, a shorter life or a higher limit changes nothing.
+    assert_eq!(
+        held(|c| {
+            c.cost_per_byte = 125;
+            c.max_operations_ttl = 300;
+            c.hard_gas_limit_per_operation = u64::MAX;
+        }),
+        Some(listed)
+    );
+    assert_eq!(
+        held(|c| {
+            c.max_operations_ttl = 900;
+            c.hard_gas_limit_per_block = 800_000;
+        }),
+        Some(TezosConstants {
+            max_operations_ttl: 900,
+            hard_gas_limit_per_block: 800_000,
+            ..listed
+        })
+    );
 }
 
 #[test]

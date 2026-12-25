@@ -143,7 +143,7 @@ if __name__ == '__main__':
         # original's record marked replaced.
         bumped = spectra.run('send', 'bump-fee', signed['id'], '--fee-rate', '20')['artifact']
         assert bumped['operation'] == {'kind': 'replace_transaction', 'replaced': signed['transaction_hash'],
-                                       'cancel': False}, bumped
+                                       'cancel': False, 'asset': None}, bumped
         resigned = spectra.run('send', 'sign', bumped['id'], '--review-digest', bumped['review_digest'])['artifact']
         spectra.run('send', 'broadcast-signed', resigned['id'], '--endpoint', node.url, '--yes')
         assert node.state['broadcasts'] == [raw, resigned['signed_payload']]

@@ -199,7 +199,7 @@ async fn prepare_aptos_staking(
     amount: u128,
     public: [u8; 32],
 ) -> Result<PreparedPayload, SpectraBridgeError> {
-    use crate::send::aptos::{self as aptos, MAX_GAS, gas_unit_price, signed_gas};
+    use crate::send::aptos::{self as aptos, MAX_DELEGATION_GAS, delegation_gas, gas_unit_price};
     let chain = request.chain_id;
     let amount = u64::try_from(amount).map_err(SpectraBridgeError::invalid)?;
     validate_aptos_position(&client, owner, target, request.action, amount).await?;
@@ -222,17 +222,16 @@ async fn prepare_aptos_staking(
     };
     let function = aptos::delegation_function(request.action)?;
     // Measured with no account paying its gas, as a transfer's is, so what
-    // the owner holds does not limit it, and signed for half as much again
-    // within the ceiling a transfer is.
+    // the owner holds does not limit it, and signed for half as much again.
     let (used, moved) = client
         .simulate_staking(
-            &delegation(MAX_GAS)?.sponsored_simulation()?,
+            &delegation(MAX_DELEGATION_GAS)?.sponsored_simulation()?,
             function,
-            MAX_GAS,
+            MAX_DELEGATION_GAS,
         )
         .await?;
     delegation_moves_the_amount(request.chain_id, request.action, amount, moved)?;
-    let gas = signed_gas(used);
+    let gas = delegation_gas(used)?;
     require_balance(
         u128::from(client.fetch_balance(owner).await?.octas),
         if request.action == StakingAction::Stake {
@@ -503,6 +502,7 @@ impl WalletService {
                             validator_identifier: stake.validator.unwrap_or(stake.object.pool_id),
                             vote_delegate_identifier: None,
                             staked_amount_smallest_unit: stake.object.principal.to_string(),
+                            unstakable_amount_smallest_unit: None,
                             unbonding_amount_smallest_unit: "0".into(),
                             withdrawable_amount_smallest_unit: "0".into(),
                             claimable_rewards_smallest_unit: None,
@@ -558,6 +558,7 @@ impl WalletService {
                                                 staked_amount_smallest_unit: value
                                                     .active
                                                     .to_string(),
+                                                unstakable_amount_smallest_unit: None,
                                                 unbonding_amount_smallest_unit: unlocked
                                                     .saturating_sub(value.withdrawable)
                                                     .to_string(),
@@ -623,6 +624,7 @@ impl WalletService {
                                                 StakingPositionStatus::Active
                                             },
                                             staked_amount_smallest_unit: active.to_string(),
+                                            unstakable_amount_smallest_unit: None,
                                             unbonding_amount_smallest_unit: if ready {
                                                 "0".into()
                                             } else {
@@ -970,6 +972,7 @@ fn solana_position(
             StakingPositionStatus::Active
         },
         staked_amount_smallest_unit: if delegated { staked } else { 0 }.to_string(),
+        unstakable_amount_smallest_unit: None,
         unbonding_amount_smallest_unit: if delegated { 0 } else { staked }
             .saturating_add(locked)
             .to_string(),

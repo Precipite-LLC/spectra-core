@@ -418,7 +418,6 @@ impl WalletService {
         chain: Chain,
         stored: &StoredSend,
     ) -> Result<crate::service::pending_status::UnlandedSend, SpectraBridgeError> {
-        use crate::api::horizon::StellarExpiry;
         use crate::service::pending_status::UnlandedSend;
         let sequence = match &stored.prepared {
             PreparedPayload::Stellar { sequence, .. }
@@ -438,8 +437,24 @@ impl WalletService {
         let envelope = STANDARD
             .decode(envelope)
             .map_err(|_| SpectraBridgeError::failure("Malformed signed transaction"))?;
-        let closes =
-            crate::send::stellar::max_time(&envelope)?.saturating_add(UNLANDED_MARGIN_SECS);
+        let max_time = crate::send::stellar::max_time(&envelope)?;
+        self.stellar_expired(chain, &stored.view.sender, hash, sequence, max_time)
+            .await
+    }
+
+    /// [`Self::stellar_unlanded`], of a transaction with no stored send, as
+    /// a multisig session's is.
+    pub(in crate::service) async fn stellar_expired(
+        &self,
+        chain: Chain,
+        account: &str,
+        hash: &str,
+        sequence: u64,
+        max_time: u64,
+    ) -> Result<crate::service::pending_status::UnlandedSend, SpectraBridgeError> {
+        use crate::api::horizon::StellarExpiry;
+        use crate::service::pending_status::UnlandedSend;
+        let closes = max_time.saturating_add(UNLANDED_MARGIN_SECS);
         if crate::store::now_unix() < closes as f64 {
             return Ok(UnlandedSend::Open);
         }
@@ -447,7 +462,7 @@ impl WalletService {
             self.endpoints_for(chain, &[EndpointCapability::Verification])
                 .await?,
         )
-        .fetch_expiry(&stored.view.sender, hash, sequence, closes)
+        .fetch_expiry(account, hash, sequence, closes)
         .await?;
         Ok(match expiry {
             StellarExpiry::Expired => UnlandedSend::Expired,

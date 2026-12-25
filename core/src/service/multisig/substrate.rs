@@ -20,18 +20,25 @@
 //! it, whose events tell an approval that failed from an operation since
 //! ended. Why one did not count stays on the session until the next goes
 //! out.
+//!
+//! The approval that executes is the one that spends from the account: a
+//! history record under the session's id follows it, written before it is
+//! sent, and settles on what the session reads came of it.
 use super::*;
 use super::{
     MultisigAccount, MultisigOutput, MultisigPermission, MultisigScheme, MultisigSigner,
     MultisigSpend, SessionBody, SessionReview, StoredSession,
 };
+use crate::api::substrate_json_rpc::SubstrateFinalizedOutcome;
 use crate::api::substrate_json_rpc::multisig::{
     ApprovalOutcome, MultisigSnapshot, PendingMultisig,
 };
 use crate::derivation::substrate_multisig::SubstrateMultisig;
 use crate::error::LocalizableMessage;
+use crate::send::payload::SignedPayload;
 use crate::send::polkadot::PreparedPolkadotTransaction;
 use crate::send::substrate_multisig::{self as substrate, MultisigTransfer, Timepoint};
+use crate::service::pending_status::UnlandedSend;
 use crate::store::state::WalletState;
 
 /// How many finalized blocks one look for an approval reads.
@@ -63,6 +70,9 @@ pub(crate) struct SubstrateSession {
     /// The approval that executes the transfer, once submitted, until its
     /// block shows what came of it.
     pub execution: Option<Execution>,
+    /// What came of the last approval that was to execute the transfer,
+    /// for the history record that follows it.
+    pub settled: Option<Settled>,
     /// The network no longer holds the operation the session's approvals
     /// went to: it was executed or cancelled, and takes no further approval.
     pub ended: bool,
@@ -158,6 +168,41 @@ pub(crate) struct Execution {
     /// The last block that can hold it: once that block is finalized
     /// without it, it never lands.
     pub last_valid: u64,
+}
+
+/// What came of an approval that was to execute the transfer.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub(crate) struct Settled {
+    /// Its extrinsic hash.
+    pub extrinsic: String,
+    /// The finalized block that holds it; none where it can no longer land.
+    pub block: Option<u64>,
+    /// Whether the transfer was made.
+    pub executed: bool,
+}
+
+/// What the session read of the approval `hash` that was to execute its
+/// transfer: whether it did and in which block. `None` while it is out, and
+/// where it never landed ([`unlanded`]).
+pub(super) fn outcome(session: &SubstrateSession, hash: &str) -> Option<SubstrateFinalizedOutcome> {
+    let settled = session.settled.as_ref()?;
+    (settled.extrinsic == hash)
+        .then_some(settled.block)?
+        .map(|block_number| SubstrateFinalizedOutcome {
+            succeeded: settled.executed,
+            block_number,
+        })
+}
+
+/// Whether the session read that the approval `hash` can no longer land.
+pub(super) fn unlanded(session: &SubstrateSession, hash: &str) -> UnlandedSend {
+    match &session.settled {
+        Some(settled) if settled.extrinsic == hash && settled.block.is_none() => {
+            UnlandedSend::Expired
+        }
+        _ => UnlandedSend::Open,
+    }
 }
 
 fn policy(wallet: &WalletState) -> Result<SubstrateMultisig, SpectraBridgeError> {
@@ -537,6 +582,7 @@ async fn observed(
         approvals,
         sent,
         execution: None,
+        settled: prior.and_then(|prior| prior.settled.clone()),
         ended,
         notice: in_flight
             .notice
@@ -546,14 +592,15 @@ async fn observed(
 
 /// What one read of the network made of a session's approvals in flight.
 enum Look {
-    /// The executing approval's block shows the transfer succeeded.
-    Executed,
+    /// The executing approval's block, this one, shows the transfer
+    /// succeeded.
+    Executed(u64),
     /// No finalized block read holds the executing approval, and later ones
     /// still can: the last block read.
     Waiting(u64),
     /// The session as the network shows it now, and why an approval that was
     /// out came to nothing, where this read found it did.
-    Current(SubstrateSession, Option<Notice>),
+    Current(Box<SubstrateSession>, Option<Notice>),
 }
 
 /// What signing reads from the network before an approval goes out.
@@ -943,45 +990,58 @@ impl WalletService {
         let key = zeroize::Zeroizing::new(hex::decode(identity.private_key_hex.as_str())?);
         let raw = prepared.sign(&key, &signatory)?;
         let last_valid = prepared.last_valid_block();
-        let sent = SubstrateClient::new(
-            self.endpoints_for(chain, &[EndpointCapability::Broadcast])
-                .await?,
-        )
-        .submit_extrinsic_hex(&format!("0x{}", hex::encode(raw)))
-        .await?;
-        // The one that executes is read from its block's events; the others
-        // from the operation's record, once a block holds them.
-        let (sent, execution) = if executes {
-            (
-                Vec::new(),
-                Some(Execution {
-                    extrinsic: sent,
-                    signatory: sender,
-                    through: finalized,
-                    last_valid,
-                }),
-            )
-        } else {
-            carried.push(Sent {
-                extrinsic: sent,
-                signatory: sender,
-                through: finalized,
-                nonce: prepared.nonce,
-                last_valid,
-            });
-            (carried, None)
-        };
-        stored.body = SessionBody::Substrate(SubstrateSession {
+        let signed = format!("0x{}", hex::encode(&raw));
+        let mut current = SubstrateSession {
             call: session.call.clone(),
             indices: session.indices,
             timepoint,
             approvals,
             cost: next,
-            sent,
-            execution,
+            sent: Vec::new(),
+            execution: None,
+            settled: session.settled.clone(),
             ended: false,
             notice: None,
+        };
+        // The one that executes is read from its block's events; the others
+        // from the operation's record, once a block holds them.
+        if executes {
+            let extrinsic = format!(
+                "0x{}",
+                hex::encode(crate::derivation::primitives::blake2b::<32>(&[&raw]))
+            );
+            current.execution = Some(Execution {
+                extrinsic: extrinsic.clone(),
+                signatory: sender,
+                through: finalized,
+                last_valid,
+            });
+            current.settled = None;
+            // It spends from the account, so the session and its record
+            // hold it before it is sent: one no node answered may land.
+            self.require_broadcast_server(chain).await?;
+            stored.body = SessionBody::Substrate(current);
+            let submitted = self.multisig_view(wallet, stored).await?;
+            self.multisig_save(stored).await?;
+            self.submit_recorded(wallet, &submitted, SignedPayload::Hex(signed), extrinsic)
+                .await?;
+            return Ok(());
+        }
+        let extrinsic = SubstrateClient::new(
+            self.endpoints_for(chain, &[EndpointCapability::Broadcast])
+                .await?,
+        )
+        .submit_extrinsic_hex(&signed)
+        .await?;
+        carried.push(Sent {
+            extrinsic,
+            signatory: sender,
+            through: finalized,
+            nonce: prepared.nonce,
+            last_valid,
         });
+        current.sent = carried;
+        stored.body = SessionBody::Substrate(current);
         Ok(())
     }
 
@@ -1034,7 +1094,7 @@ impl WalletService {
                 &self.substrate_endpoints(chain).await?,
                 |endpoint| async move {
                     let client = SubstrateClient::new(Arc::new(vec![endpoint]));
-                    let mut outcome = None;
+                    let (mut outcome, mut settled) = (None, None);
                     if let Some(execution) = &session.execution {
                         let approving = signatory_key(policy, &execution.signatory)?;
                         let (found, through) = client
@@ -1049,11 +1109,20 @@ impl WalletService {
                             )
                             .await?;
                         match found {
-                            Some(ApprovalOutcome::Executed(true)) => return Ok(Look::Executed),
+                            Some(ApprovalOutcome::Executed(true)) => {
+                                return Ok(Look::Executed(through));
+                            }
                             None if through < execution.last_valid => {
                                 return Ok(Look::Waiting(through));
                             }
-                            found => outcome = Some(found),
+                            found => {
+                                settled = Some(Settled {
+                                    extrinsic: execution.extrinsic.clone(),
+                                    block: found.is_some().then_some(through),
+                                    executed: false,
+                                });
+                                outcome = Some(found);
+                            }
                         }
                     }
                     let snapshot = client.multisig_snapshot(chain, account, hash).await?;
@@ -1089,23 +1158,32 @@ impl WalletService {
                     )
                     .await?;
                     current.notice = notice.or(current.notice);
-                    Ok::<_, SpectraBridgeError>(Look::Current(current, notice))
+                    current.settled = settled.or(current.settled);
+                    Ok::<_, SpectraBridgeError>(Look::Current(Box::new(current), notice))
                 },
             )
             .await?
         };
         let (updated, submitted, notice) = match look {
-            Look::Executed => (
-                SubstrateSession {
-                    execution: None,
-                    ..session.clone()
-                },
-                session
+            Look::Executed(block) => {
+                let extrinsic = session
                     .execution
                     .as_ref()
-                    .map(|execution| execution.extrinsic.clone()),
-                None,
-            ),
+                    .map(|execution| execution.extrinsic.clone());
+                (
+                    SubstrateSession {
+                        execution: None,
+                        settled: extrinsic.clone().map(|extrinsic| Settled {
+                            extrinsic,
+                            block: Some(block),
+                            executed: true,
+                        }),
+                        ..session.clone()
+                    },
+                    extrinsic,
+                    None,
+                )
+            }
             Look::Waiting(through) => {
                 let mut waiting = session.clone();
                 if let Some(execution) = &mut waiting.execution {
@@ -1113,7 +1191,7 @@ impl WalletService {
                 }
                 (waiting, None, None)
             }
-            Look::Current(current, notice) => (current, None, notice),
+            Look::Current(current, notice) => (*current, None, notice),
         };
         if updated != session || submitted.is_some() {
             stored.body = SessionBody::Substrate(updated);

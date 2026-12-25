@@ -31,9 +31,10 @@ fn wei(value: &Value) -> u128 {
 }
 
 /// Every type a wallet's send can be, legacy under EIP-155, EIP-2930,
-/// EIP-1559 (a transfer and a contract creation) and EIP-7702, gives back
-/// its network, nonce, fees, what it calls and pays, and the account viem
-/// recovers, and the fields a node gives for it rebuild its exact bytes.
+/// EIP-1559 (a transfer, a call with an access list and a contract
+/// creation) and EIP-7702, gives back its network, nonce, fees, what it
+/// calls and pays, and the account viem recovers, and the fields a node
+/// gives for it rebuild its exact bytes.
 #[test]
 fn each_type_a_wallet_sends_is_read_and_rebuilt_from_its_fields() {
     let fixture = signed_transactions();
@@ -41,6 +42,7 @@ fn each_type_a_wallet_sends_is_read_and_rebuilt_from_its_fields() {
         "legacy",
         "access-list",
         "eip1559",
+        "eip1559-access-list",
         "eip1559-creation",
         "set-code",
         "eip1559-other-signer",

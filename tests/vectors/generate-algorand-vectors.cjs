@@ -3,7 +3,8 @@
 // along Pera's Universal Wallet derivation (ARC-52, BIP32-Ed25519 with
 // Peikert's amendment, m/44'/283'/{account}'/0/0) derived and signed by the
 // Algorand Foundation's xhd-wallet-api. Most pay on mainnet; two pay on
-// TestNet, whose genesis id and hash every transaction binds instead.
+// TestNet, whose genesis id and hash every transaction binds instead. The
+// last four carry a note.
 // node tests/vectors/generate-algorand-vectors.cjs
 const fs = require('node:fs');
 const crypto = require('node:crypto');
@@ -92,8 +93,8 @@ const seedOf = (label) => crypto.createHash('sha256').update(label).digest();
     fee: BigInt(fee), flatFee, minFee: BigInt(minFee), firstValid: BigInt(firstValid), lastValid: BigInt(firstValid) + 1000n,
     genesisID: GENESIS[chain][0], genesisHash: algosdk.base64ToBytes(GENESIS[chain][1]),
   });
-  const pay = (sender, receiver, amount, suggestedParams) => algosdk.makePaymentTxnWithSuggestedParamsFromObject({
-    sender, receiver, amount: BigInt(amount), suggestedParams,
+  const pay = (sender, receiver, amount, suggestedParams, note) => algosdk.makePaymentTxnWithSuggestedParamsFromObject({
+    sender, receiver, amount: BigInt(amount), suggestedParams, ...(note && { note: new TextEncoder().encode(note) }),
   });
   const record = (txn, signed, extra) => ({
     chain: Object.keys(GENESIS).find((chain) => GENESIS[chain][0] === txn.genesisID),
@@ -159,6 +160,19 @@ const seedOf = (label) => crypto.createHash('sha256').update(label).digest();
     transfers.push(record(txn, txn.attachSignature(row.address, signature), {
       kind: 'bip39', phrase: PHRASE, account: 0, path: row.path, extended_key: row.extended_key,
     }));
+  }
+
+  // Notes: a short one, one of zero bytes alone, one whose length takes two
+  // bytes and the longest the network takes, that one priced per byte.
+  for (const [note, fee, flatFee, extra] of [
+    ['deposit 104729 / é', 1000, true, {}],
+    ['\0\0', 1000, true, {}],
+    ['n'.repeat(256), 1000, true, {}],
+    ['n'.repeat(1024), 25, false, { fee_per_byte: '25', min_fee: '1000' }],
+  ]) {
+    const from = mnemonicAccount(2);
+    const txn = pay(from.addr, mnemonics[3].address, 1234567, params(fee, flatFee, 1000, 67257603), note);
+    transfers.push(record(txn, txn.signTxn(from.sk), { kind: 'mnemonic', mnemonic: mnemonics[2].mnemonic, note, ...extra }));
   }
 
   const versions = (name) => JSON.parse(fs.readFileSync(`${__dirname}/node_modules/${name}/package.json`, 'utf8')).version;

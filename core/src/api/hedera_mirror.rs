@@ -267,37 +267,43 @@ impl HederaMirrorClient {
             Err(ApiError::Status { status: 404, .. }) => return Ok(TransactionStatus::Pending),
             Err(error) => return Err(error),
         };
-        // The user transaction itself, not a child it caused or a
-        // scheduled one under the same id.
-        let results = response["transactions"]
-            .as_array()
-            .into_iter()
-            .flatten()
-            .filter(|transaction| {
-                transaction["transaction_id"].as_str() == Some(transaction_id)
-                    && transaction["scheduled"].as_bool() == Some(false)
-                    && transaction["nonce"].as_u64().unwrap_or(0) == 0
-            })
-            .map(|transaction| {
-                transaction["result"]
-                    .as_str()
-                    .or_decode("Hedera transaction: missing result")
-            })
-            .collect::<Result<Vec<_>, _>>()?;
-        match results
-            .iter()
-            .find(|result| **result != DUPLICATE && !NODE_FAILURES.contains(result))
-        {
-            Some(result) => Ok(TransactionStatus::Confirmed {
-                succeeded: *result == "SUCCESS",
-                block: None,
-            }),
-            // A duplicate is of one that ran, which this node leaves out.
-            None if results.contains(&DUPLICATE) => Err(ApiError::decode(
-                "Hedera transaction: only its duplicates are listed",
-            )),
-            None => Ok(TransactionStatus::Pending),
+        listed_status(&response, transaction_id)
+    }
+
+    /// What became of `transaction_id`, a transfer of `payer`'s valid from
+    /// the second `start`, and the consensus time the mirror node had read
+    /// when it looked.
+    ///
+    /// Both are one answer: the payer's transfers since `start`, and its
+    /// balance at the newest snapshot since then, which the mirror node
+    /// finds before it looks the transfers up (hiero-mirror-node's
+    /// `getOneAccount`). Two requests could be answered by two servers
+    /// behind one address, one of which lags the other's time.
+    pub(crate) async fn fetch_dated_status(
+        &self,
+        payer: HederaAccountId,
+        transaction_id: &str,
+        start: i64,
+    ) -> Result<(TransactionStatus, HederaTimestamp), ApiError> {
+        let response = self
+            .get(&format!(
+                "/api/v1/accounts/{payer}?timestamp=gte:{start}&transactiontype=CRYPTOTRANSFER&limit=100&order=asc"
+            ))
+            .await?;
+        if account_from(&response)?.id != payer {
+            return Err(ApiError::decode("Hedera account: another account"));
         }
+        let status = listed_status(&response, transaction_id)?;
+        if status == TransactionStatus::Pending && next_link(&response)?.is_some() {
+            return Err(ApiError::rejected(
+                "Hedera account has more transfers than one answer lists",
+            ));
+        }
+        let read = response["balance"]["timestamp"]
+            .as_str()
+            .and_then(HederaTimestamp::parse)
+            .or_decode("Hedera account: missing balance timestamp")?;
+        Ok((status, read))
     }
 
     /// One page of the account's history: its HBAR transfers, newest first,
@@ -346,6 +352,42 @@ impl HederaMirrorClient {
             next_cursor: Some(path),
             truncated_before: None,
         })
+    }
+}
+
+/// The status of `transaction_id` by the rows an answer lists; pending where
+/// none is its own.
+fn listed_status(response: &Value, transaction_id: &str) -> Result<TransactionStatus, ApiError> {
+    // The user transaction itself, not a child it caused or a scheduled one
+    // under the same id.
+    let results = response["transactions"]
+        .as_array()
+        .or_decode("Hedera transactions: missing list")?
+        .iter()
+        .filter(|transaction| {
+            transaction["transaction_id"].as_str() == Some(transaction_id)
+                && transaction["scheduled"].as_bool() == Some(false)
+                && transaction["nonce"].as_u64().unwrap_or(0) == 0
+        })
+        .map(|transaction| {
+            transaction["result"]
+                .as_str()
+                .or_decode("Hedera transaction: missing result")
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    match results
+        .iter()
+        .find(|result| **result != DUPLICATE && !NODE_FAILURES.contains(result))
+    {
+        Some(result) => Ok(TransactionStatus::Confirmed {
+            succeeded: *result == "SUCCESS",
+            block: None,
+        }),
+        // A duplicate is of one that ran, which this node leaves out.
+        None if results.contains(&DUPLICATE) => Err(ApiError::decode(
+            "Hedera transaction: only its duplicates are listed",
+        )),
+        None => Ok(TransactionStatus::Pending),
     }
 }
 

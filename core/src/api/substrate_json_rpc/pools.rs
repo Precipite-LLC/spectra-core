@@ -25,6 +25,8 @@ pub struct NominationPool {
 #[derive(Debug, Clone)]
 pub struct PoolMember {
     pub pool_id: u32,
+    /// Staking's active era, which its unbonding entries are read against.
+    pub active_era: u32,
     pub points: u128,
     pub active_balance: u128,
     pub pending_rewards: u128,
@@ -41,9 +43,36 @@ pub struct PoolMember {
     pub pool_needs_migration: bool,
     pub pending_slash: u128,
 }
+/// What staking releases from a pool's bonded account, as staking-async's
+/// `do_withdraw_unbonded` decides. A member's `withdraw_unbonded` always
+/// calls it, and an `unbond` once the pool's ledger is at its limit.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PoolRelease {
+    /// Whether no slash of the active era or of the one before it is still to
+    /// be applied: with one the call fails (`UnappliedSlashesInPreviousEra`,
+    /// `UnappliedSlashesInActiveEra`). Staking applies an era's slashes one a
+    /// block from its start; one left over from an earlier era waits for
+    /// anyone's `apply_slash`.
+    pub slashes_applied: bool,
+    /// The last era whose unlocking chunks it releases: the active one, or an
+    /// earlier one while offences reported that long ago are unprocessed
+    /// (`calculate_earliest_withdrawal_era`).
+    pub through_era: u32,
+}
+/// Whether the ledger of a pool's stake takes another `unbond`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LedgerRoom {
+    Open,
+    /// It holds `MaxUnlockingChunks` chunks, and slashes still to be applied
+    /// keep staking from releasing one.
+    UnappliedSlashes,
+    /// It holds `MaxUnlockingChunks` chunks, none of them unlocked
+    /// (`NoMoreChunks`).
+    Full,
+}
 /// How far `unbond` lets a member unbond its own points, as
 /// pallet-nomination-pools' `ok_to_unbond_with` decides for the member
-/// signing for itself.
+/// signing for itself, and as the pool's own stake allows.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct UnbondLimit {
     /// The least balance a partial unbond may leave bonded: `MinJoinBond`,
@@ -63,6 +92,11 @@ pub struct UnbondLimit {
     /// short its life: an existing entry for the current unbond era is not
     /// room.
     pub room: bool,
+    /// Whether the pool's own ledger has room for it. Staking's `unbond`
+    /// releases the unlocked chunks of a ledger at `MaxUnlockingChunks`
+    /// before it adds to it, and only then. A chunk for the current unbond
+    /// era is not room.
+    pub ledger_room: LedgerRoom,
     /// The pool's active stake: its bonded account's `Staking::Ledger`
     /// `active`, which `unbond` lowers by the balance the points stand for.
     pub pool_active: u128,
@@ -78,6 +112,20 @@ impl UnbondLimit {
     /// less than `pool_minimum` fails with `InsufficientBond`.
     pub fn pool_allows(&self, balance: u128) -> bool {
         balance >= self.pool_active || self.pool_active - balance >= self.pool_minimum
+    }
+    /// The most of a member's `balance` one `unbond` takes now: all of it
+    /// where that is allowed, else what leaves both the member's and the
+    /// pool's minimum bonded; zero where none succeeds.
+    pub fn most(&self, balance: u128) -> u128 {
+        if !self.room || self.ledger_room != LedgerRoom::Open {
+            0
+        } else if self.full_unbond && self.pool_allows(balance) {
+            balance
+        } else {
+            balance
+                .saturating_sub(self.minimum_remaining)
+                .min(self.pool_active.saturating_sub(self.pool_minimum))
+        }
     }
 }
 
@@ -419,6 +467,7 @@ impl SubstrateClient {
             minimum_join,
             member: Some(PoolMember {
                 pool_id,
+                active_era: era,
                 points,
                 active_balance,
                 pending_rewards,
@@ -463,6 +512,47 @@ impl SubstrateClient {
         self.pool_runtime("points_to_balance", &(pool, points).encode(), at)
             .await
     }
+    /// What staking releases from the bonded account of the pool of the
+    /// member in `snapshot`, at its block.
+    pub async fn pool_release(&self, snapshot: &PoolsSnapshot) -> Result<PoolRelease, ApiError> {
+        let active = snapshot.member.as_ref().ok_or_else(invalid)?.active_era;
+        let metadata = &snapshot.metadata;
+        let at = &snapshot.context.block_hash;
+        // The era before is checked from era 2 on.
+        let previous = (active > 1).then(|| active - 1);
+        let mut slashes_applied = true;
+        for era in previous.into_iter().chain([active]) {
+            let prefix = metadata.first_key_prefix("Staking", "UnappliedSlashes", &era.encode())?;
+            let keys = self
+                .rpc_call("state_getKeysPaged", json!([prefix, 1, Value::Null, at]))
+                .await?;
+            for key in keys.as_array().ok_or_else(invalid)? {
+                if key.as_str().is_none_or(|key| !key.starts_with(&prefix)) {
+                    return Err(invalid());
+                }
+                slashes_applied = false;
+            }
+        }
+        let offences = self
+            .storage_value(metadata, "Staking", "OffenceQueueEras", &[], at)
+            .await?;
+        // The eras with unprocessed offences, earliest first.
+        let earliest = match &offences {
+            Some(eras) => eras.as_array().ok_or_else(invalid)?.first(),
+            None => None,
+        };
+        let processed = earliest
+            .map(u32_number)
+            .transpose()?
+            .unwrap_or(active)
+            .saturating_sub(1);
+        Ok(PoolRelease {
+            slashes_applied,
+            through_era: processed
+                .saturating_add(metadata.u32_constant("Staking", "BondingDuration")?)
+                .min(active),
+        })
+    }
     /// What `unbond` lets `account`, the member in `snapshot`, unbond from
     /// its pool at `snapshot`'s block, as nomination-pools and staking-async
     /// check it. The depositor's minimum bond is the largest of staking's
@@ -496,6 +586,22 @@ impl SubstrateClient {
             return Err(invalid());
         }
         let pool_active = number(&ledger["active"])?;
+        let chunks = ledger["unlocking"].as_array().ok_or_else(invalid)?;
+        let ledger_room =
+            if chunks.len() < metadata.u32_constant("Staking", "MaxUnlockingChunks")? as usize {
+                LedgerRoom::Open
+            } else {
+                let release = self.pool_release(snapshot).await?;
+                let mut unlocked = false;
+                for chunk in chunks {
+                    unlocked |= u32_number(&chunk["era"])? <= release.through_era;
+                }
+                match (release.slashes_applied, unlocked) {
+                    (false, _) => LedgerRoom::UnappliedSlashes,
+                    (true, true) => LedgerRoom::Open,
+                    (true, false) => LedgerRoom::Full,
+                }
+            };
         // A pool's bonded account nominates or is chilled; it never validates.
         let nominating = self
             .storage_value(metadata, "Staking", "Nominators", &bonded, at)
@@ -505,6 +611,7 @@ impl SubstrateClient {
             minimum_remaining: snapshot.minimum_join,
             full_unbond: true,
             room,
+            ledger_room,
             pool_active,
             pool_minimum: if nominating {
                 minimum_nominator_bond

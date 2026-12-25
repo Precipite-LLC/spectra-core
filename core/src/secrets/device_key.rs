@@ -1,4 +1,5 @@
 //! The device key: the outer seal on every stored seed phrase and private key.
+//! The key that authenticates stored sends derives from it ([`derived`]).
 //!
 //! Signing material is sealed in a [`seed_envelope`](super::seed_envelope)
 //! under this 32-byte key before it reaches the platform store, whether or not
@@ -87,6 +88,35 @@ fn for_sealing(store: &dyn SecretStore) -> Result<Zeroizing<Vec<u8>>, WalletSecr
         )
         .map_err(unavailable)?;
     stored(store)?.ok_or_else(|| unavailable("the store did not keep the one it was given"))
+}
+
+/// The key `purpose` derives from the device `key`: one block of HKDF's
+/// expansion (RFC 5869, 2.3) with `purpose` as its `info`. What seals signing
+/// material is never itself the key of anything else.
+fn derive(key: &[u8], purpose: &str) -> Zeroizing<[u8; 32]> {
+    use hmac::Mac;
+    let mut mac =
+        hmac::Hmac::<sha2::Sha256>::new_from_slice(key).expect("HMAC takes a key of any length");
+    mac.update(purpose.as_bytes());
+    mac.update(&[1]);
+    Zeroizing::new(mac.finalize().into_bytes().into())
+}
+
+/// The key this device derives for `purpose`, or `None` when it holds no
+/// device key, and so authenticated nothing. Never mints one.
+pub(crate) fn derived(
+    store: &dyn SecretStore,
+    purpose: &str,
+) -> Result<Option<Zeroizing<[u8; 32]>>, WalletSecretError> {
+    Ok(stored(store)?.map(|key| derive(&key, purpose)))
+}
+
+/// [`derived`], with the device key minted where the store holds none.
+pub(crate) fn derived_for_writing(
+    store: &dyn SecretStore,
+    purpose: &str,
+) -> Result<Zeroizing<[u8; 32]>, WalletSecretError> {
+    Ok(derive(&for_sealing(store)?, purpose))
 }
 
 /// Seal `material` for the store, as what `binding` says it is.

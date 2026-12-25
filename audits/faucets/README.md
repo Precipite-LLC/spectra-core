@@ -36,7 +36,7 @@ that each test network's faucet is the one listed there.
 | Linea Sepolia (`linea-sepolia`) | https://ethfaucet.com/networks/linea | ETH Faucet by BringID | 2026-10-07 |
 | Celo Sepolia (`celo-sepolia`) | https://cloud.google.com/application/web3/faucet/celo/sepolia | Google Cloud Web3 | 2026-11-30 |
 | Cronos EVM Testnet (`cronos-testnet`) | https://faucet.cronos.com/ | Cronos | 2026-10-07 |
-| ZKsync Era Sepolia (`zksync-era-sepolia`) | https://www.alchemy.com/faucets/zksync-sepolia | Alchemy | 2026-10-07 |
+| ZKsync Era Testnet (`zksync-era-testnet`) | none confirmed | ZKsync | 2026-12-25 |
 | Sonic Testnet (`sonic-testnet`) | https://testnet.soniclabs.com/account | Sonic Labs | 2026-10-07 |
 | Ink Sepolia (`ink-sepolia`) | https://console.optimism.io/faucet | OP Labs (Superchain Faucet) | 2026-10-07 |
 | X Layer Testnet (`x-layer-testnet`) | https://web3.okx.com/xlayer/faucet | OKX | 2026-10-07 |

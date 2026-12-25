@@ -332,10 +332,14 @@ mod scan_tests {
         Mock::given(method("POST"))
             .respond_with(move |request: &Request| {
                 let body: serde_json::Value = serde_json::from_slice(&request.body).unwrap();
-                let funded = body["params"][0].as_str().unwrap().ends_with('2');
-                ResponseTemplate::new(200).set_body_json(
-                    json!({"jsonrpc":"2.0","id":1,"result": if funded { "0x5" } else { "0x0" }}),
-                )
+                let result = match body["params"][0].as_str() {
+                    Some(address) if address.ends_with('2') => "0x5",
+                    Some(_) => "0x0",
+                    // The indexer's own `eth_chainId`.
+                    None => "0x1",
+                };
+                ResponseTemplate::new(200)
+                    .set_body_json(json!({"jsonrpc":"2.0","id":1,"result": result}))
             })
             .mount(&server)
             .await;

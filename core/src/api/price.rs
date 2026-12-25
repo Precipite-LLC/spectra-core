@@ -11,9 +11,14 @@
 //!
 //! Fiat rates follow the same shape: provider → `HashMap<currency, rate>`
 //! where every rate is USD-relative (`USD == 1.0`).
+//!
+//! No provider is told what the wallet holds: CoinGecko is asked for every
+//! coin of the catalog (`coingecko_requests`), and the others send one table
+//! of all they quote.
 
 use crate::api::error::ApiError;
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
+use std::sync::LazyLock;
 
 use serde::{Deserialize, Serialize};
 
@@ -69,11 +74,16 @@ pub type PriceQuoteMap = HashMap<String, f64>;
 // ── Market-data endpoints (mirror ChainBackendRegistry)
 
 const COINGECKO_SIMPLE_PRICE_URL: &str = "https://api.coingecko.com/api/v3/simple/price";
+/// The most ids CoinGecko prices in one request.
+const COINGECKO_IDS_PER_REQUEST: usize = 515;
 const COINPAPRIKA_TICKERS_URL: &str = "https://api.coinpaprika.com/v1/tickers";
 
 const OPEN_ER_LATEST_USD_URL: &str = "https://open.er-api.com/v6/latest/USD";
-const FAWAZ_AHMED_USD_RATES_URL: &str =
-    "https://cdn.jsdelivr.net/npm/@fawazahmed0/currency-api@latest/v1/currencies/usd.json";
+/// The npm package fawazahmed0's tables are published in, one version a day.
+const FAWAZ_AHMED_PACKAGE_URL: &str = "https://cdn.jsdelivr.net/npm/@fawazahmed0/currency-api";
+/// How many days' tables are tried, the newest first: a day's is published
+/// some hours into it, and now and then a day has none.
+const FAWAZ_AHMED_DAYS: i64 = 3;
 
 // ── Public entry points
 
@@ -162,6 +172,32 @@ struct CoinGeckoQuoteEntry {
 /// CoinGecko response shape: `{"bitcoin": {"usd": 1234.5}, ...}`.
 type CoinGeckoResponse = HashMap<String, CoinGeckoQuoteEntry>;
 
+/// Every CoinGecko id of the catalog, in order.
+static CATALOG_COINGECKO_IDS: LazyLock<Vec<String>> = LazyLock::new(|| {
+    crate::catalog::tokens::catalog()
+        .iter()
+        .map(|token| token.coingecko_id.trim().to_lowercase())
+        .filter(|id| !id.is_empty())
+        .collect::<BTreeSet<_>>()
+        .into_iter()
+        .collect()
+});
+
+/// The ids each request of one refresh names, comma-separated. They are the
+/// whole catalog's, the same from every wallet, so a request does not say
+/// which coins are held. Only an id the catalog lacks, a token's the user
+/// added, has to be named, and comes after them.
+fn coingecko_requests<'a>(wanted: impl Iterator<Item = &'a String>) -> Vec<String> {
+    let catalog = &*CATALOG_COINGECKO_IDS;
+    let added: BTreeSet<&String> = wanted
+        .filter(|id| catalog.binary_search(id).is_err())
+        .collect();
+    let ids: Vec<&str> = catalog.iter().chain(added).map(String::as_str).collect();
+    ids.chunks(COINGECKO_IDS_PER_REQUEST)
+        .map(|batch| batch.join(","))
+        .collect()
+}
+
 async fn fetch_coingecko_quotes(coins: &[PriceRequestCoin]) -> Result<PriceQuoteMap, ApiError> {
     // Group by normalized gecko id; skip coins without one.
     let mut grouped: HashMap<String, Vec<&PriceRequestCoin>> = HashMap::new();
@@ -176,24 +212,23 @@ async fn fetch_coingecko_quotes(coins: &[PriceRequestCoin]) -> Result<PriceQuote
         return Ok(PriceQuoteMap::new());
     }
 
-    let mut ids: Vec<String> = grouped.keys().cloned().collect();
-    ids.sort();
-    let ids_csv = ids.join(",");
-
-    let url = format!(
-        "{COINGECKO_SIMPLE_PRICE_URL}?ids={ids}&vs_currencies=usd",
-        ids = urlencoding_csv(&ids_csv),
-    );
     let mut headers: HashMap<&str, &str> = HashMap::new();
     headers.insert("Accept", "application/json");
 
-    let resp = HttpClient::shared()
-        .get_json_with_headers::<CoinGeckoResponse>(&url, &headers, RetryProfile::ChainRead)
-        .await
-        .map_err(|e| ApiError::Decode(format!("coingecko: {e}")))?;
+    let mut quotes = CoinGeckoResponse::new();
+    for ids in coingecko_requests(grouped.keys()) {
+        // An id is letters, digits, `-` and `_`: nothing to encode.
+        let url = format!("{COINGECKO_SIMPLE_PRICE_URL}?ids={ids}&vs_currencies=usd");
+        quotes.extend(
+            HttpClient::shared()
+                .get_json_with_headers::<CoinGeckoResponse>(&url, &headers, RetryProfile::ChainRead)
+                .await
+                .map_err(|e| ApiError::Decode(format!("coingecko: {e}")))?,
+        );
+    }
 
     let mut resolved = PriceQuoteMap::new();
-    for (id, entry) in resp {
+    for (id, entry) in quotes {
         let Some(usd) = entry.usd else { continue };
         if usd <= 0.0 {
             continue;
@@ -205,12 +240,6 @@ async fn fetch_coingecko_quotes(coins: &[PriceRequestCoin]) -> Result<PriceQuote
         }
     }
     Ok(resolved)
-}
-
-/// URL-encode just the comma-separated id list (no full percent encoding
-/// needed for alnum + `-`, which is the CoinGecko slug shape).
-fn urlencoding_csv(csv: &str) -> String {
-    csv.replace(' ', "%20")
 }
 
 // ── CoinPaprika
@@ -281,6 +310,8 @@ struct OpenERResponse {
 
 #[derive(Debug, Deserialize)]
 struct FawazAhmedResponse {
+    /// The day the table is of, `YYYY-MM-DD`.
+    date: String,
     usd: HashMap<String, f64>,
 }
 
@@ -291,12 +322,52 @@ async fn fetch_open_er_rates(currencies: &[String]) -> Result<HashMap<String, f6
     Ok(filter_rates(resp.rates, currencies))
 }
 
+/// The date `day`, in days after 1970-01-01, and where its table is: under
+/// its own version, which npm lets no one publish twice, so the table cannot
+/// change once it is out. `@latest` names whichever was published last.
+fn fawaz_ahmed_table(day: i64) -> (String, String) {
+    let (year, month, day) = crate::api::time::civil_from_days(day);
+    (
+        format!("{year:04}-{month:02}-{day:02}"),
+        format!("{FAWAZ_AHMED_PACKAGE_URL}@{year}.{month}.{day}/v1/currencies/usd.json"),
+    )
+}
+
+/// The newest table of the last [`FAWAZ_AHMED_DAYS`] days, by UTC. Older
+/// ones are not looked for: the last good rates are as current.
 async fn fetch_fawaz_ahmed_rates(currencies: &[String]) -> Result<HashMap<String, f64>, ApiError> {
-    let resp: FawazAhmedResponse = HttpClient::shared()
-        .get_json(FAWAZ_AHMED_USD_RATES_URL, RetryProfile::ChainRead)
-        .await?;
+    let today = (crate::store::now_unix() / 86_400.0).floor() as i64;
+    for age in 0..FAWAZ_AHMED_DAYS {
+        let (date, url) = fawaz_ahmed_table(today - age);
+        match HttpClient::shared()
+            .get_json(&url, RetryProfile::ChainRead)
+            .await
+        {
+            Ok(table) => return rates_of(table, &date, currencies),
+            // Not published yet, or never.
+            Err(ApiError::Status { status: 404, .. }) => {}
+            Err(error) => return Err(error),
+        }
+    }
+    Err(ApiError::Rejected(format!(
+        "currency-api has no table of the last {FAWAZ_AHMED_DAYS} days"
+    )))
+}
+
+/// The rates of `table`, which must be the one of `date`.
+fn rates_of(
+    table: FawazAhmedResponse,
+    date: &str,
+    currencies: &[String],
+) -> Result<HashMap<String, f64>, ApiError> {
+    if table.date != date {
+        return Err(ApiError::Decode(format!(
+            "currency-api answered for {} with the table of {}",
+            date, table.date
+        )));
+    }
     // Fawaz uses lower-case currency keys — normalize upward.
-    let normalized: HashMap<String, f64> = resp
+    let normalized: HashMap<String, f64> = table
         .usd
         .into_iter()
         .map(|(k, v)| (k.to_uppercase(), v))
@@ -491,5 +562,54 @@ mod explicit_provider_tests {
         assert_eq!(prices.get("0"), Some(&2.5));
         assert_eq!(prices.get("1"), Some(&2.5));
         assert!(!prices.contains_key("no-paprika"));
+    }
+}
+
+#[cfg(test)]
+mod what_a_request_says {
+    use super::*;
+
+    /// Two wallets that hold different coins send CoinGecko the same
+    /// requests: every coin of the catalog, in batches it answers.
+    #[test]
+    fn a_price_request_does_not_say_which_coins_are_held() {
+        let (bitcoin, monero) = ("bitcoin".to_string(), "monero".to_string());
+        let asked = coingecko_requests([&bitcoin].into_iter());
+        assert_eq!(asked, coingecko_requests([&monero].into_iter()));
+        let ids: Vec<&str> = asked.iter().flat_map(|batch| batch.split(',')).collect();
+        assert!(ids.contains(&"bitcoin") && ids.contains(&"monero"));
+        assert_eq!(ids, *CATALOG_COINGECKO_IDS);
+        assert!(
+            asked
+                .iter()
+                .all(|batch| batch.split(',').count() <= COINGECKO_IDS_PER_REQUEST)
+        );
+        // A token the user added is priced by its own id, after the rest.
+        let added = "a-token-of-ones-own".to_string();
+        let with_added = coingecko_requests([&bitcoin, &added].into_iter()).join(",");
+        assert_eq!(with_added, format!("{},{added}", asked.join(",")));
+    }
+
+    /// A rate table is asked for by the version of its day, never by a tag
+    /// that moves, and one of another day is refused.
+    #[test]
+    fn a_rate_table_is_the_one_of_the_day_asked_for() {
+        assert_eq!(
+            fawaz_ahmed_table(20_458),
+            (
+                "2026-01-05".to_string(),
+                "https://cdn.jsdelivr.net/npm/@fawazahmed0/currency-api@2026.1.5/v1/currencies/usd.json"
+                    .to_string()
+            )
+        );
+        let table = || -> FawazAhmedResponse {
+            serde_json::from_str(r#"{"date":"2026-01-05","usd":{"eur":0.9,"jpy":0}}"#).unwrap()
+        };
+        let currencies = ["EUR".to_string(), "JPY".to_string()];
+        assert_eq!(
+            rates_of(table(), "2026-01-05", &currencies).unwrap(),
+            HashMap::from([("EUR".to_string(), 0.9)])
+        );
+        assert!(rates_of(table(), "2026-01-06", &currencies).is_err());
     }
 }

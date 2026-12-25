@@ -104,7 +104,7 @@ checked.
 | Linea Sepolia (`linea-sepolia`) | LineaScan | 200 | 2026-10-07 |
 | Celo Sepolia (`celo-sepolia`) | Blockscout | 200 | 2026-10-07 |
 | Cronos EVM Testnet (`cronos-testnet`) | Cronos Explorer | 200 | 2026-10-07 |
-| ZKsync Era Sepolia (`zksync-era-sepolia`) | zkSync Explorer | 200 | 2026-10-07 |
+| ZKsync Era Testnet (`zksync-era-testnet`) | zkSync Explorer | 200 | 2026-12-25 |
 | Sonic Testnet (`sonic-testnet`) | SonicScan | 200 | 2026-10-07 |
 | Ink Sepolia (`ink-sepolia`) | Ink Explorer | 200 | 2026-10-07 |
 | X Layer Testnet (`x-layer-testnet`) | OKX X Layer Explorer | 200 | 2026-10-07 |

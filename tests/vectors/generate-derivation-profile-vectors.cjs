@@ -4,7 +4,8 @@
 //
 // The paths here are written from each chain's wallet convention, not read
 // from chains.toml: the core test holds that the catalog's profiles and these
-// agree, path and address, in both directions.
+// agree, path and address, in both directions. An address's version bytes
+// come from the chain's SDK, or from its node's source (utxo-networks.cjs).
 const fs = require('node:fs');
 const crypto = require('node:crypto');
 const bip39 = require('bip39');
@@ -35,6 +36,10 @@ const { newSecp256k1Address } = require('@glif/filecoin-address');
 const { getPkhfromPk, b58Encode, PrefixV2 } = require('@taquito/utils');
 const { HDKey } = require('@scure/bip32');
 const { CallData, ec, encode, hash: starknetHash, num } = require('starknet');
+const { TronWeb } = require('tronweb');
+const { PublicKey: HederaPublicKey } = require('@hashgraph/sdk');
+const { NETWORKS, P2PKH_PREFIXES } = require('./utxo-networks.cjs');
+const { accountIdentifier } = require('./icp/accounts.cjs');
 
 bitcoin.initEccLib(ecc);
 const bip32 = BIP32Factory(ecc);
@@ -47,31 +52,6 @@ const hash160 = (data) => Buffer.from(ripemd160(sha256(data)));
 const secpKey = (path) => ROOT.derivePath(path);
 const xOnly = (pub) => pub.subarray(1, 33);
 
-// bitcoinjs network parameters per UTXO chain.
-const net = (bech32, pubKeyHash, scriptHash) => ({
-  messagePrefix: '', bech32, bip32: { public: 0x0488b21e, private: 0x0488ade4 }, pubKeyHash, scriptHash, wif: 0x80,
-});
-const NETWORKS = {
-  'bitcoin': bitcoin.networks.bitcoin,
-  'bitcoin-testnet': bitcoin.networks.testnet,
-  'bitcoin-testnet-4': bitcoin.networks.testnet,
-  'bitcoin-signet': bitcoin.networks.testnet,
-  'litecoin': net('ltc', 0x30, 0x32),
-  'litecoin-testnet': net('tltc', 0x6f, 0x3a),
-  'peercoin': net('pc', 0x37, 0x75),
-  'peercoin-testnet': net('tpc', 0x6f, 0xc4),
-  'dogecoin': net(undefined, 0x1e, 0x16),
-  'dogecoin-testnet': net(undefined, 0x71, 0xc4),
-  'dash': net(undefined, 0x4c, 0x10),
-  'dash-testnet': net(undefined, 0x8c, 0x13),
-  'bitcoin-sv': bitcoin.networks.bitcoin,
-  'bitcoin-sv-testnet': bitcoin.networks.testnet,
-  'bitcoin-gold': net(undefined, 0x26, 0x17),
-  // Qtum Core's and DigiByte Core's chainparams; Fractal keeps Bitcoin's.
-  'qtum': net('qc', 0x3a, 0x32),
-  'fractal-bitcoin': bitcoin.networks.bitcoin,
-  'digibyte': net('dgb', 0x1e, 0x3f),
-};
 function utxo(chain, script) {
   const network = NETWORKS[chain];
   return (path) => {
@@ -104,10 +84,7 @@ const ecashAddress = (path) => {
   return address;
 };
 const evm = (path) => ethers.HDNodeWallet.fromSeed(SEED).derivePath(path).address;
-const tron = (path) => {
-  const evmAddress = ethers.HDNodeWallet.fromSeed(SEED).derivePath(path).address;
-  return bs58check.encode(Buffer.concat([Buffer.from([0x41]), Buffer.from(evmAddress.slice(2), 'hex')]));
-};
+const tron = (path) => TronWeb.address.fromPrivateKey(Buffer.from(secpKey(path).privateKey).toString('hex'));
 const xrp = (path) => rippleKeypairs.deriveAddress(Buffer.from(secpKey(path).publicKey).toString('hex').toUpperCase());
 const zcash = (prefix) => (path) => bs58check.encode(Buffer.concat([Buffer.from(prefix), hash160(Buffer.from(secpKey(path).publicKey))]));
 const decred = (prefix) => (path) => {
@@ -130,8 +107,8 @@ const near = (path) => Buffer.from(bs58.decode(parseSeedPhrase(PHRASE, path).pub
 // A Hedera key names no account: what a profile derives is the public key
 // an account is found by, in the DER Hedera's SDK writes. Ed25519 by SLIP-10,
 // ECDSA secp256k1 by BIP-32, as @hashgraph/sdk's Mnemonic derives them.
-const hederaEd25519 = (path) => '302a300506032b6570032100' + Buffer.from(ed25519Public(ed25519Seed(path), false)).toString('hex');
-const hederaEcdsa = (path) => '302d300706052b8104000a032200' + Buffer.from(secpKey(path).publicKey).toString('hex');
+const hederaEd25519 = (path) => HederaPublicKey.fromBytesED25519(ed25519Public(ed25519Seed(path), false)).toStringDer();
+const hederaEcdsa = (path) => HederaPublicKey.fromBytesECDSA(secpKey(path).publicKey).toStringDer();
 // DFINITY's own phrase identity is the key at account 0; other accounts are
 // the same BIP-32 key at their own account index.
 if (Secp256k1KeyIdentity.fromSeedPhrase(PHRASE).getPrincipal().toText()
@@ -139,11 +116,8 @@ if (Secp256k1KeyIdentity.fromSeedPhrase(PHRASE).getPrincipal().toText()
   throw new Error('ICP phrase identity');
 }
 const icp = (path) => {
-  const principal = Secp256k1KeyIdentity.fromSecretKey(secpKey(path).privateKey).getPrincipal().toUint8Array();
-  const hash = crypto.createHash('sha224').update(Buffer.concat([Buffer.from('\x0aaccount-id'), principal, Buffer.alloc(32)])).digest();
-  const crc = Buffer.alloc(4);
-  crc.writeUInt32BE(require('node:zlib').crc32(hash));
-  return Buffer.concat([crc, hash]).toString('hex');
+  const principal = Secp256k1KeyIdentity.fromSecretKey(secpKey(path).privateKey).getPrincipal();
+  return accountIdentifier(principal).toString('hex');
 };
 // A phrase's base address: the payment key's hash, then that of the
 // account's CIP-1852 stake key at role 2, index 0.
@@ -172,7 +146,7 @@ const EVM_CHAINS = [
   'ethereum', 'ethereum-sepolia', 'ethereum-hoodi', 'arbitrum', 'arbitrum-sepolia', 'optimism', 'optimism-sepolia',
   'avalanche', 'avalanche-fuji', 'base', 'base-sepolia', 'bnb', 'bnb-testnet', 'hyperliquid', 'hyperliquid-testnet',
   'polygon', 'polygon-amoy', 'linea', 'linea-sepolia', 'scroll', 'mantle', 'sei', 'celo', 'celo-sepolia',
-  'cronos', 'cronos-testnet', 'opbnb', 'zksync-era', 'zksync-era-sepolia', 'sonic', 'sonic-testnet', 'berachain',
+  'cronos', 'cronos-testnet', 'opbnb', 'zksync-era', 'zksync-era-testnet', 'sonic', 'sonic-testnet', 'berachain',
   'unichain', 'ink', 'ink-sepolia', 'x-layer', 'x-layer-testnet', 'plasma', 'monad', 'world-chain',
   'kaia', 'xdc', 'robinhood-chain', 'kava-evm', 'chiliz', 'stable', 'arc', 'manta-pacific', 'metis', 'flare',
   'katana', 'megaeth', 'merlin', 'peaq', 'somnia', '0g', '0g-galileo',
@@ -216,10 +190,10 @@ const PROFILES = {
   'dogecoin-testnet': [['standard', "m/44'/1'/{account}'/0/0", utxo('dogecoin-testnet', 'p2pkh')]],
   'dash': [['standard', "m/44'/5'/{account}'/0/0", utxo('dash', 'p2pkh')]],
   'dash-testnet': [['standard', "m/44'/1'/{account}'/0/0", utxo('dash-testnet', 'p2pkh')]],
-  'zcash': [['standard', "m/44'/133'/{account}'/0/0", zcash([0x1c, 0xb8])]],
-  'zcash-testnet': [['standard', "m/44'/1'/{account}'/0/0", zcash([0x1d, 0x25])]],
-  'decred': [['standard', "m/44'/42'/{account}'/0/0", decred([0x07, 0x3f])]],
-  'decred-testnet': [['standard', "m/44'/1'/{account}'/0/0", decred([0x0f, 0x21])]],
+  'zcash': [['standard', "m/44'/133'/{account}'/0/0", zcash(P2PKH_PREFIXES['zcash'])]],
+  'zcash-testnet': [['standard', "m/44'/1'/{account}'/0/0", zcash(P2PKH_PREFIXES['zcash-testnet'])]],
+  'decred': [['standard', "m/44'/42'/{account}'/0/0", decred(P2PKH_PREFIXES['decred'])]],
+  'decred-testnet': [['standard', "m/44'/1'/{account}'/0/0", decred(P2PKH_PREFIXES['decred-testnet'])]],
   'kaspa': [['standard', "m/44'/111111'/{account}'/0/0", kaspaAddress('mainnet')]],
   // Qtum Core's descriptor wallets and Qtum Electrum derive at coin type 88.
   'qtum': [
@@ -268,9 +242,14 @@ const PROFILES = {
     ['evm', "m/44'/60'/0'/0/{account}", hederaEcdsa],
   ],
 };
-for (const chain of EVM_CHAINS) PROFILES[chain] = [['standard', "m/44'/60'/{account}'/0/0", evm]];
+// MetaMask numbers a phrase's accounts by the last index, on every network.
+const metamask = ['evm', "m/44'/60'/0'/0/{account}", evm];
+for (const chain of EVM_CHAINS) PROFILES[chain] = [['standard', "m/44'/60'/{account}'/0/0", evm], metamask];
+for (const chain of ['ethereum-classic', 'ethereum-classic-mordor']) PROFILES[chain].push(metamask);
 // Cosmos SDK accounts: the key's RIPEMD-160 of SHA-256 under the network's
-// prefix, or (Ethermint) its Ethereum address under it, at Keplr's paths.
+// prefix, or (Ethermint) its Ethereum address under it, at Keplr's paths. The
+// prefixes and coin types are each chain.json's bech32_prefix and slip44 in
+// cosmos/chain-registry at eb19bb951978e27e2304db8453628a4905a2febf.
 const cosmos = (hrp) => (path) => toBech32(hrp, hash160(secpKey(path).publicKey));
 const cosmosEth = (hrp) => (path) => toBech32(hrp, Buffer.from(evm(path).slice(2), 'hex'));
 const COSMOS_CHAINS = [
@@ -344,7 +323,7 @@ PROFILES['vechain-testnet'] = PROFILES.vechain;
       + '@aptos-labs/ts-sdk 5.1.1, near-seed-phrase 0.2.1, @dfinity/identity-secp256k1 3.4.3, '
       + '@emurgo/cardano-serialization-lib-nodejs 17.0.0, blake-hash 2.0.0, kaspa-wasm 0.13.0, '
       + '@cosmjs/encoding 0.39.0, @algorandfoundation/xhd-wallet-api 2.0.0-canary.1, algosdk 3.9.0, '
-      + 'ecash-lib 4.12.0, ecashaddrjs 2.0.1, @vechain/sdk-core 2.1.0, '
+      + 'ecash-lib 4.12.0, ecashaddrjs 2.0.1, @vechain/sdk-core 2.1.0, tronweb 6.0.4, @hashgraph/sdk 2.81.0, '
       + '@glif/filecoin-address 4.0.0, @taquito/utils 25.1.1, @scure/bip32 1.7.0, starknet 11.6.1',
     phrase: PHRASE,
     vectors,

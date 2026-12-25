@@ -10,14 +10,26 @@ use rusqlite::Connection;
 pub struct WalletDatabase {
     path: String,
     connection: Mutex<Option<Connection>>,
+    pub(super) send_keys: super::send_key::SendKeys,
 }
 
 impl WalletDatabase {
     /// Create a handle; the first storage operation opens the connection.
+    /// It holds no key, so it neither reads nor writes stored sends.
     pub fn new(database_path: &str) -> std::sync::Arc<Self> {
+        Self::with_secrets(database_path, Default::default())
+    }
+
+    /// [`Self::new`], for the service whose platform store is `secrets`:
+    /// the device key there authenticates the sends it stores.
+    pub(crate) fn with_secrets(
+        database_path: &str,
+        secrets: super::send_key::SecretSlot,
+    ) -> std::sync::Arc<Self> {
         std::sync::Arc::new(Self {
             path: database_path.to_string(),
             connection: Mutex::new(None),
+            send_keys: super::send_key::SendKeys::new(secrets),
         })
     }
 
@@ -118,6 +130,10 @@ fn open_new(database_path: &str) -> Result<Connection, DbError> {
          );
          CREATE INDEX IF NOT EXISTS idx_send_wallet ON send_artifacts
              (json_extract(payload, '$.view.wallet_id'), json_extract(payload, '$.view.chain_id'), json_extract(payload, '$.view.stage'));
+         CREATE TABLE IF NOT EXISTS send_macs (
+             artifact_id TEXT PRIMARY KEY NOT NULL REFERENCES send_artifacts(id) ON DELETE CASCADE,
+             mac TEXT NOT NULL
+         );
          CREATE TABLE IF NOT EXISTS send_reservations (
              resource TEXT PRIMARY KEY NOT NULL,
              artifact_id TEXT NOT NULL REFERENCES send_artifacts(id)

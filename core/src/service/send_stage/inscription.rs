@@ -221,6 +221,7 @@ impl WalletService {
             coins: Vec::new(),
             additional_payments: Vec::new(),
             fee_priority: None,
+            expires_at: None,
         };
         self.save_prepared_send(NewArtifact {
             sender: owner.to_string(),
@@ -350,6 +351,7 @@ impl WalletService {
                 script_pubkey: output.script_pubkey.clone(),
             },
             source: source.clone(),
+            height: None,
         })
     }
 }

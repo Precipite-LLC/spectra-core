@@ -7,11 +7,16 @@ use base64::{Engine, engine::general_purpose::STANDARD};
 
 /// How many blocks past a transaction's last valid height a node's finalized
 /// block must be before the node's not finding its signature shows it never
-/// landed. The rule needs one. Agave answers a signature above the root its
-/// transaction history is complete to as one it does not have, and that root
-/// trails the finalized block: by then the last block that could hold the
-/// transaction is this far below it, about a minute.
+/// landed. The rule needs one; this is about a minute more. One address can
+/// be several nodes, each request answered by another, and by then one that
+/// trails the rest has the transaction's window too.
 const UNLANDED_MARGIN_BLOCKS: u64 = 150;
+
+/// The blocks from the one a blockhash is read at through the last that can
+/// hold a transaction built on it: Agave gives the hash of a block at height
+/// H the last valid height H + 150 (`MAX_PROCESSING_AGE`), and the last block
+/// that takes it is [one above that](past_last_valid).
+const LANDING_WINDOW_BLOCKS: usize = 152;
 
 impl WalletService {
     /// Recheck a prepared Solana transaction against the chain.
@@ -269,11 +274,14 @@ impl WalletService {
     /// Every one core builds names a recent blockhash, never a durable
     /// nonce, so one verified node proves it never landed when its finalized
     /// block is [`UNLANDED_MARGIN_BLOCKS`] [past the blockhash](past_last_valid)
-    /// and the history its own ledger holds, from the slot the blockhash was
-    /// read at through that block, has no such signature. The ledger's start is read after the
-    /// signature: it only moves up, so what it covers then it covered at the
-    /// lookup. The history holding the signature gives its outcome. Open
-    /// until then, and while no node has all of it.
+    /// and its own ledger's history has no such signature and every block
+    /// that could hold it. Those blocks are the [`LANDING_WINDOW_BLOCKS`] from
+    /// the slot the blockhash was read at, and the last one's height shows
+    /// that none is missing. That block is read before the signature, so the
+    /// history was complete through it at the lookup; the ledger's start is
+    /// read after, since it only moves up, so what it covers then it covered
+    /// at the lookup. The history holding the signature gives its outcome,
+    /// whatever it lacks. Open until then, and while no node has all of it.
     pub(in crate::service) async fn solana_unlanded(
         &self,
         chain: Chain,
@@ -307,6 +315,9 @@ impl WalletService {
                     "Solana node's finalized block is not past the transaction's last valid height",
                 ));
             }
+            let window_end = node
+                .fetch_finalized_height_after(transaction.blockhash_slot, LANDING_WINDOW_BLOCKS)
+                .await;
             match node
                 .fetch_finalized_status_through(signature, finalized.slot)
                 .await?
@@ -314,9 +325,11 @@ impl WalletService {
                 TransactionStatus::Pending => {}
                 status => return Ok(UnlandedSend::Landed(status)),
             }
-            if node.fetch_minimum_ledger_slot().await? > transaction.blockhash_slot {
+            if window_end? != transaction.last_valid_block_height.saturating_add(1)
+                || node.fetch_minimum_ledger_slot().await? > transaction.blockhash_slot
+            {
                 return Err(ApiError::rejected(
-                    "Solana node no longer holds the transaction's window",
+                    "Solana node does not hold every block of the transaction's window",
                 ));
             }
             Ok(UnlandedSend::Expired)
@@ -334,13 +347,11 @@ impl WalletService {
         let Some(transaction) = solana_transaction(&stored.prepared) else {
             return Ok(false);
         };
-        let finalized = SolanaClient::new(
-            self.endpoints_for(chain, &[EndpointCapability::Verification])
-                .await?,
-        )
-        .fetch_finalized_block()
-        .await?;
-        Ok(past_last_valid(transaction, finalized))
+        self.agreed_expiry(chain, |node| async move {
+            let finalized = SolanaClient::new(node).fetch_finalized_block().await?;
+            Ok(past_last_valid(transaction, finalized))
+        })
+        .await
     }
 }
 

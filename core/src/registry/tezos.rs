@@ -2,23 +2,20 @@
 //! `send::tezos` forges, the constants of each that size a transfer's
 //! limits, burn and expiry, and the fee bakers take by default.
 //!
-//! A protocol is known by its hash. An operation is forged in the encoding
-//! of the protocol that will apply it, so `send::tezos` refuses to build or
-//! sign while a node names a protocol that is not listed here; a new
-//! protocol is added once its manager-operation encoding has been checked
-//! against Taquito's forger and the network's own operations. The sources
-//! and the dated readings that confirm each value are in
-//! `audits/networks/notes.md`.
+//! A protocol is known by its hash. One is listed here once its
+//! manager-operation encoding has been checked against Taquito's forger and
+//! the network's own operations. Under one that is not, `send::tezos` signs
+//! only bytes the network's nodes forge alike from the same operations, and
+//! the constants they state are held to the newest listed protocol's
+//! ([`TezosNetwork::unlisted`]). The sources and the dated readings that
+//! confirm each value are in `audits/networks/notes.md`.
 
 use super::*;
 
-/// One Tezos protocol whose reveal and transaction encoding `send::tezos`
-/// writes, with the constants a transfer under it is sized by.
+/// The constants of a protocol that a transfer's limits, burn and expiry are
+/// sized by, all of which a node states.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) struct TezosProtocol {
-    /// The protocol hash a node's `/chains/main/blocks/head/protocols`
-    /// names.
-    pub hash: &'static str,
+pub(crate) struct TezosConstants {
     /// How many blocks after it an operation's branch stays live for: a
     /// block includes an operation whose branch is at level `L` while its
     /// predecessor is at most at level `L + max_operations_ttl`, so the last
@@ -34,6 +31,16 @@ pub(crate) struct TezosProtocol {
     pub hard_gas_limit_per_operation: u64,
     pub hard_storage_limit_per_operation: u64,
     pub hard_gas_limit_per_block: u64,
+}
+
+/// One Tezos protocol whose reveal and transaction encoding `send::tezos`
+/// writes, with what a transfer under it is sized by.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct TezosProtocol {
+    /// The protocol hash a node's `/chains/main/blocks/head/protocols`
+    /// names.
+    pub hash: &'static str,
+    pub constants: TezosConstants,
     /// The gas an Ed25519 key's reveal uses as the first operation of a
     /// reveal-and-transfer batch, the batch's signature check included.
     pub reveal_gas: u64,
@@ -48,12 +55,14 @@ pub(crate) struct TezosProtocol {
 /// again, so it is not listed.
 const USHUAIA2: TezosProtocol = TezosProtocol {
     hash: "PtUSHuaiA2pg9vB3Lruk6qkuvu55J41qxECxUuNRXj3HDFmykQy",
-    max_operations_ttl: 600,
-    cost_per_byte: 250,
-    origination_size: 257,
-    hard_gas_limit_per_operation: 1_040_000,
-    hard_storage_limit_per_operation: 60_000,
-    hard_gas_limit_per_block: 1_040_000,
+    constants: TezosConstants {
+        max_operations_ttl: 600,
+        cost_per_byte: 250,
+        origination_size: 257,
+        hard_gas_limit_per_operation: 1_040_000,
+        hard_storage_limit_per_operation: 60_000,
+        hard_gas_limit_per_block: 1_040_000,
+    },
     reveal_gas: 171,
     implicit_transfer_gas: 2_101,
 };
@@ -64,7 +73,8 @@ pub(crate) struct TezosNetwork {
     /// The chain id a node's `/chains/main/chain_id` answers, which every
     /// operation is checked against before it is signed.
     pub chain_id: &'static str,
-    /// The protocols `send::tezos` forges for.
+    /// The protocols whose encoding `send::tezos` is checked against, the
+    /// newest first.
     pub protocols: &'static [TezosProtocol],
     /// The default mempool filter of an Octez node: a batch pays at least
     /// `minimal_fee_mutez`, plus `nanotez_per_gas` for each unit of its gas
@@ -124,9 +134,43 @@ impl Chain {
 }
 
 impl TezosNetwork {
-    /// The protocol `hash` names, when `send::tezos` forges for it.
+    /// The protocol `hash` names, when it is listed.
     pub(crate) fn protocol(&self, hash: &str) -> Option<&'static TezosProtocol> {
         self.protocols.iter().find(|protocol| protocol.hash == hash)
+    }
+
+    /// The protocol `hash` names, or the newest listed, whose constants
+    /// bound those of one that is not.
+    pub(crate) fn protocol_or_newest(&self, hash: &str) -> &'static TezosProtocol {
+        self.protocol(hash).unwrap_or(&self.protocols[0])
+    }
+
+    /// What a transfer under a protocol that is not listed is sized by, when
+    /// its nodes state `stated`: `None` where a byte of storage or a new
+    /// account burns more than under the newest listed protocol, or an
+    /// operation stays live for over twice as long. The burn is counted at
+    /// the listed cost, which it cannot exceed; a limit is the lower of the
+    /// two; and an operation is taken to live no shorter than the listed
+    /// time, since one called expired while it can still be included could
+    /// be paid twice.
+    pub(crate) fn unlisted(&self, stated: &TezosConstants) -> Option<TezosConstants> {
+        let newest = self.protocols[0].constants;
+        (stated.cost_per_byte <= newest.cost_per_byte
+            && stated.origination_size <= newest.origination_size
+            && stated.max_operations_ttl <= 2 * newest.max_operations_ttl)
+            .then(|| TezosConstants {
+                max_operations_ttl: stated.max_operations_ttl.max(newest.max_operations_ttl),
+                hard_gas_limit_per_operation: stated
+                    .hard_gas_limit_per_operation
+                    .min(newest.hard_gas_limit_per_operation),
+                hard_storage_limit_per_operation: stated
+                    .hard_storage_limit_per_operation
+                    .min(newest.hard_storage_limit_per_operation),
+                hard_gas_limit_per_block: stated
+                    .hard_gas_limit_per_block
+                    .min(newest.hard_gas_limit_per_block),
+                ..newest
+            })
     }
 
     /// The least a batch with `gas` units of gas limits, `bytes` long once

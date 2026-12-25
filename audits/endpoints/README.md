@@ -12,7 +12,9 @@ TON Center's get-methods and Koios's and BlockCypher's paging were checked on
 2026-12-21, UniSat's index heights, Bitcoin Cash raw transactions and the
 `finalized` tag on 2026-12-22, and what the proof of an expired send reads, on
 the networks with more than one server, and Koios's and TON Center's request
-limits on 2026-12-23.
+limits on 2026-12-23. The endpoints added or replaced on 2026-12-25, so
+that networks have two servers of two operators, were asked everything core
+reads from them; no broadcast route was, so none of them is known to relay.
 
 | File | What it holds |
 |---|---|
@@ -27,37 +29,48 @@ limits on 2026-12-23.
 | Network | Endpoint | API | Result | Checked |
 |---|---|---|---|---|
 | Plasma | `rpc.plasma.to` | evm-json-rpc | all claims pass; network verified (2026-11-26) | 2026-12-10 |
+| Plasma | `9745.rpc.thirdweb.com` | evm-json-rpc | thirdweb; balance, fee and verification pass; broadcast not exercised; network verified by its chain id and a block another operator serves; four spaced rounds of the expired-send proof's reads all answered; claims no token-balance (a batch is answered, but the calls a second are limited) | 2026-12-25 |
 | Monad | `rpc.monad.xyz` | evm-json-rpc | failed: broadcast (the undecodable payload: HTTP 503 "screening unavailable"); network verified (2026-11-26) | 2026-12-10 |
 | Monad | `rpc1.monad.xyz` | evm-json-rpc | failed: broadcast (the undecodable payload: HTTP 503 "screening unavailable"); network verified (2026-11-26) | 2026-12-10 |
 | World Chain | `worldchain-mainnet.g.alchemy.com/public` | evm-json-rpc | all claims pass; network verified (2026-11-26) | 2026-12-10 |
+| World Chain | `480.rpc.thirdweb.com` | evm-json-rpc | thirdweb; balance, fee and verification pass; broadcast not exercised; network verified by its chain id and a block another operator serves; four spaced rounds of the expired-send proof's reads all answered; claims no token-balance (a batch is answered, but the calls a second are limited) | 2026-12-25 |
 | World Chain | `worldchain-mainnet.explorer.alchemy.com` | blockscout | all claims pass; network answered; its API cannot name its network (2026-11-26) | 2026-12-10 |
 | Kaia | `public-en.node.kaia.io` | evm-json-rpc | all claims pass; network verified (2026-11-26) | 2026-12-10 |
+| Kaia | `kaia.api.pocket.network` | evm-json-rpc | Pocket Network; balance, fee, token-balance and verification pass; broadcast not exercised; network verified by its chain id and a block another operator serves; four spaced rounds of the expired-send proof's reads all answered | 2026-12-25 |
 | XDC Network | `rpc.xinfin.network` | evm-json-rpc | all claims pass; network verified (2026-11-26) | 2026-12-10 |
 | XDC Network | `erpc.xinfin.network` | evm-json-rpc | all claims pass; network verified (2026-11-26) | 2026-12-10 |
 | Robinhood Chain | `rpc.mainnet.chain.robinhood.com` | evm-json-rpc | all claims pass; network verified (2026-11-26) | 2026-12-10 |
+| Robinhood Chain | `robinhood.rpc.pinax.network` | evm-json-rpc | Pinax, which the network's documentation names; balance, fee, token-balance and verification pass; broadcast not exercised; network verified by its chain id and a block another operator serves; four spaced rounds of the expired-send proof's reads all answered | 2026-12-25 |
 | Kava EVM | `evm.kava-rpc.com` | evm-json-rpc | all claims pass; network verified (2026-11-26) | 2026-12-10 |
 | Kava EVM | `evm.kava.io` | evm-json-rpc | all claims pass; network verified (2026-11-26) | 2026-12-10 |
 | Chiliz Chain | `rpc.chiliz.com` | evm-json-rpc | all claims pass; network verified (2026-11-26) | 2026-12-10 |
 | Chiliz Chain | `chiliz-rpc.publicnode.com` | evm-json-rpc | all claims pass; network verified (2026-11-26) | 2026-12-10 |
 | Chiliz Chain | `scan-api.chiliz.com` | blockscout | all claims pass; network answered; its API cannot name its network (2026-11-26); NFT inventory answers (notes.md 2026-12-03) | 2026-12-10 |
 | Stable | `rpc.stable.xyz` | evm-json-rpc | all claims pass; network verified (2026-11-26) | 2026-12-10 |
+| Stable | `stable-mainnet.rpc.sentio.xyz` | evm-json-rpc | Sentio; balance, fee and verification pass; broadcast not exercised; network verified by its chain id and a block another operator serves; four spaced rounds of the expired-send proof's reads all answered; claims no token-balance (a batch of ten calls is refused: Sentio takes five) | 2026-12-25 |
 | Arc | `rpc.mainnet.arc.io` | evm-json-rpc | all claims pass; network verified (2026-11-26) | 2026-12-10 |
 | Arc | `rpc.drpc.mainnet.arc.io` | evm-json-rpc | all claims pass; network verified (2026-11-26) | 2026-12-10 |
 | Manta Pacific | `pacific-rpc.manta.network/http` | evm-json-rpc | all claims pass; network verified (2026-11-26) | 2026-12-10 |
+| Manta Pacific | `manta-pacific.drpc.org` | evm-json-rpc | dRPC, which the network's documentation names; balance, fee and verification pass; broadcast not exercised; network verified by its chain id and a block another operator serves; four spaced rounds of the expired-send proof's reads all answered; claims no token-balance (a batch of ten calls is refused: dRPC takes three) | 2026-12-25 |
 | Manta Pacific | `manta-pacific.edge.calderaexplorer.xyz` | blockscout | history and token history answer; no token list or NFT inventory, so the row claims no token discovery; `getLogs` over more than 100,000 blocks refused; the host the earlier name redirects to (notes.md 2026-12-22); its API cannot name its network (2026-11-26) | 2026-12-22 |
 | Metis Andromeda | `andromeda.metis.io` | evm-json-rpc | all claims pass; network verified (2026-11-26) | 2026-12-10 |
 | Metis Andromeda | `metis-rpc.publicnode.com` | evm-json-rpc | all claims pass; network verified (2026-11-26) | 2026-12-10 |
 | Metis Andromeda | `andromeda-explorer.metis.io` | blockscout | all claims pass; network answered; its API cannot name its network (2026-11-26); NFT inventory answers (notes.md 2026-12-03) | 2026-12-10 |
 | Flare | `flare-api.flare.network/ext/C/rpc` | evm-json-rpc | all claims pass; network verified (2026-11-26) | 2026-12-10 |
+| Flare | `stylish-light-theorem.flare-mainnet.quiknode.pro/ext/bc/C/rpc` | evm-json-rpc | QuickNode, which the network's documentation names; balance, fee, token-balance and verification pass; broadcast not exercised; network verified by its chain id and a block another operator serves; four spaced rounds of the expired-send proof's reads all answered | 2026-12-25 |
 | Flare | `flare-explorer.flare.network` | blockscout | all claims pass; network answered; its API cannot name its network (2026-11-26); NFT inventory answers (notes.md 2026-12-03) | 2026-12-10 |
 | Katana | `rpc.katana.network` | evm-json-rpc | all claims pass; network verified (2026-11-26) | 2026-12-10 |
+| Katana | `katana.drpc.org` | evm-json-rpc | dRPC; balance, fee and verification pass; broadcast not exercised; network verified by its chain id and a block another operator serves; four spaced rounds of the expired-send proof's reads all answered; claims no token-balance (a batch of ten calls is refused: dRPC takes three) | 2026-12-25 |
 | MegaETH | `mainnet.megaeth.com/rpc` | evm-json-rpc | all claims pass; network verified (2026-11-26) | 2026-12-10 |
+| MegaETH | `rpc-megaeth-mainnet.globalstake.io` | evm-json-rpc | GlobalStake; balance, fee, token-balance and verification pass; broadcast not exercised; network verified by its chain id and a block another operator serves; four spaced rounds of the expired-send proof's reads all answered; its fee history shows tips of 0.0004 gwei where the network's own node shows none | 2026-12-25 |
 | MegaETH | `megaeth.blockscout.com` | blockscout | all claims pass; network answered; its API cannot name its network (2026-11-26); NFT inventory answers (notes.md 2026-12-03) | 2026-12-10 |
 | Merlin Chain | `rpc.merlinchain.io` | evm-json-rpc | failed: balance, fee, token-balance, verification (no sample: no funded sender in recent blocks); network verified (2026-11-26) | 2026-12-10 |
+| Merlin Chain | `4200.rpc.thirdweb.com` | evm-json-rpc | thirdweb; balance, fee and verification pass; broadcast not exercised; network verified by its chain id and a block another operator serves; four spaced rounds of the expired-send proof's reads all answered; claims no token-balance (a batch is answered, but the calls a second are limited) | 2026-12-25 |
 | Merlin Chain | `scan.merlinchain.io` | blockscout | failed: history, token-history, token-discovery (no sample: no funded sender in recent blocks); network answered; its API cannot name its network (2026-11-26); NFT inventory answers (notes.md 2026-12-03) | 2026-12-10 |
 | peaq | `quicknode1.peaq.xyz` | evm-json-rpc | all claims pass; network verified (2026-11-26) | 2026-12-10 |
 | peaq | `peaq-rpc.publicnode.com` | evm-json-rpc | all claims pass; network verified (2026-11-26) | 2026-12-10 |
 | Somnia | `api.infra.mainnet.somnia.network` | evm-json-rpc | all claims pass; network verified (2026-11-26) | 2026-12-10 |
+| Somnia | `somnia-rpc.publicnode.com` | evm-json-rpc | Allnodes (PublicNode); balance, fee, token-balance and verification pass; broadcast not exercised; network verified by its chain id and a block another operator serves; four spaced rounds of the expired-send proof's reads all answered | 2026-12-25 |
 | Somnia | `explorer.somnia.network` | blockscout | all claims pass; network https://explorer.somnia.network/api?modu (2026-11-26); NFT inventory answers (notes.md 2026-12-03) | 2026-12-10 |
 | 0G | `evmrpc.0g.ai` | evm-json-rpc | all claims pass; network verified (2026-11-26) | 2026-12-10 |
 | 0G | `0g-rpc.publicnode.com` | evm-json-rpc | all claims pass; network verified (2026-11-26) | 2026-12-10 |
@@ -72,6 +85,7 @@ limits on 2026-12-23.
 | Starknet | `starknet-rpc.publicnode.com` | starknet-json-rpc | all claims pass; network verified (2026-11-26) | 2026-12-10 |
 | Starknet | `api.zan.top/public/starknet-mainnet` | starknet-json-rpc | all claims pass; network verified (2026-11-26) | 2026-12-10 |
 | Hedera | `mainnet-public.mirrornode.hedera.com` | hedera-mirror | all claims pass; network verified (2026-11-26) | 2026-12-10 |
+| Hedera | `hedera-mirror.linkpool.pro` | hedera-mirror | LinkPool, which Hedera's documentation names; block 0 is mainnet's; balance, history, fee and verification pass; four spaced rounds of the proof's reads all answered | 2026-12-25 |
 | Hedera | `mainnet-public.mirrornode.hedera.com/api/v1/network/nodes` | hedera-hapi | broadcast unchecked (gRPC submission, core's probe only, after the address book read); network verified (2026-11-26) | 2026-12-10 |
 | Bitcoin | `blockstream.info/api` | esplora | all claims pass; network verified (2026-11-26) | 2026-12-10 |
 | Bitcoin | `mempool.space/api` | esplora | all claims pass; network verified (2026-11-26) | 2026-12-10 |
@@ -100,9 +114,10 @@ limits on 2026-12-23.
 | Dash | `api.blockcypher.com/v1/dash/main` | blockcypher | all claims pass; network https://api.blockcypher.com/v1/dash/main (2026-11-26) | 2026-12-10 |
 | Zcash | `blockbook.zec.zelcore.io` | blockbook | all claims pass; network verified (2026-11-26) | 2026-12-10 |
 | Zcash | `zec.rocks:443` | lightwalletd | history, broadcast, verification unchecked by the capability probe (gRPC: core's probe only); `GetTransaction` answers an unknown id `NotFound` and a mined one with its height (2026-12-12); network verified (2026-11-26) | 2026-12-12 |
-| Zcash | `na.zec.rocks:443` | lightwalletd | history, broadcast, verification unchecked by the capability probe (gRPC: core's probe only); `GetTransaction` answers an unknown id `NotFound` and a mined one with its height (2026-12-12); network verified (2026-11-26) | 2026-12-12 |
-| Zcash | `eu.zec.rocks:443` | lightwalletd | history, broadcast, verification unchecked by the capability probe (gRPC: core's probe only); `GetTransaction` answers an unknown id `NotFound` and a mined one with its height (2026-12-12); network verified (2026-11-26) | 2026-12-12 |
+| Zcash | `us.zec.stardust.rest:443` | lightwalletd | Stardust Staking; `GetLightdInfo` names main; `GetLatestBlock`, `GetBlockRange`, `GetTreeState`, `GetSubtreeRoots` and `GetAddressUtxos` answer as `zec.rocks` does, and an unknown id is `NotFound`; broadcast not exercised | 2026-12-25 |
+| Zcash | `zec-node.cakewallet.com:443` | lightwalletd | Cake Wallet; `GetLightdInfo` names main; `GetLatestBlock`, `GetBlockRange`, `GetTreeState`, `GetSubtreeRoots` and `GetAddressUtxos` answer as `zec.rocks` does, and an unknown id is `NotFound`; broadcast not exercised | 2026-12-25 |
 | Zcash Testnet | `testnet.zec.rocks:443` | lightwalletd | history, broadcast, verification unchecked by the capability probe (gRPC: core's probe only); `GetTransaction` answers an unknown id `NotFound` and a mined one with its height (2026-12-12); network verified (2026-11-26) | 2026-12-12 |
+| Zcash Testnet | `lightwalletd.testnet.cipherscan.app:443` | lightwalletd | CipherScan; `GetLightdInfo` names test; `GetLatestBlock`, `GetBlockRange`, `GetTreeState`, `GetSubtreeRoots` and `GetAddressUtxos` answer as `testnet.zec.rocks` does, and an unknown id is `NotFound`; broadcast not exercised | 2026-12-25 |
 | Litecoin | `tcp://seed-a.litecoin.loshan.co.uk:9333` | litecoin-p2p | history unchecked (peer-to-peer: core's probe only); network verified (2026-11-26) | 2026-12-10 |
 | Litecoin | `tcp://dnsseed.thrasher.io:9333` | litecoin-p2p | history unchecked (peer-to-peer: core's probe only); network verified (2026-11-26) | 2026-12-10 |
 | Litecoin | `tcp://dnsseed.ltcpool.org:9333` | litecoin-p2p | history unchecked (peer-to-peer: core's probe only); network verified (2026-11-26) | 2026-12-10 |
@@ -158,6 +173,7 @@ limits on 2026-12-23.
 | Polkadot Asset Hub | `polkadot-asset-hub-rpc.polkadot.io` | substrate-json-rpc | all claims pass; network verified (2026-11-26) | 2026-12-10 |
 | Polkadot Asset Hub | `statemint.api.onfinality.io/public` | substrate-json-rpc | all claims pass; network verified (2026-11-26) | 2026-12-10 |
 | Westend Asset Hub | `westend-asset-hub-rpc.polkadot.io` | substrate-json-rpc | all claims pass; network verified (2026-11-26) | 2026-12-10 |
+| Westend Asset Hub | `asset-hub-westend-rpc.n.dwellir.com` | substrate-json-rpc | Dwellir; the same genesis as Parity's node; balance, fee and verification pass; broadcast not exercised; four spaced rounds of the proof's reads all answered; holds state 5,000 blocks back | 2026-12-25 |
 | Kusama Asset Hub | `kusama-asset-hub-rpc.polkadot.io` | substrate-json-rpc | all claims pass; network verified (2026-11-26) | 2026-12-10 |
 | Kusama Asset Hub | `asset-hub-kusama-rpc.n.dwellir.com` | substrate-json-rpc | all claims pass; network verified (2026-11-26) | 2026-12-10 |
 | Kusama Asset Hub | `ksm-rpc.stakeworld.io/assethub` | substrate-json-rpc | all claims pass; network verified (2026-11-26) | 2026-12-10 |
@@ -167,17 +183,21 @@ limits on 2026-12-23.
 | Stellar | `horizon.stellar.lobstr.co` | horizon | failed: verification (HTTP 404 for a transaction older than the ledgers it keeps); history and token-history, 404 for an account with no payment in those ledgers, are no longer claimed: it keeps about a month (553,661 ledgers, against Stellar's own Horizon's 6.3 million); every other claim passes; network verified (2026-11-26) | 2026-12-10 |
 | Stellar Testnet | `horizon-testnet.stellar.org` | horizon | all claims pass; network verified (2026-11-26) | 2026-12-10 |
 | Monero | `xmr-node.cakewallet.com:18081` | monero-daemon-rpc | all claims pass; network verified (2026-11-26); read over HTTPS since 2026-12-12, when core's probe reached it there and it answered as mainnet, synchronized | 2026-12-12 |
-| Monero Stagenet | `stagenet.xmr-tw.org:38081` | monero-daemon-rpc | all claims pass; network verified (2026-11-26); plain HTTP only (2026-12-12) | 2026-12-12 |
-| Monero Stagenet | `node.monerodevs.org:38089` | monero-daemon-rpc | all claims pass; network verified (2026-11-26); plain HTTP only (2026-12-12) | 2026-12-12 |
-| Monero Stagenet | `node2.monerodevs.org:38089` | monero-daemon-rpc | all claims pass; network verified (2026-11-26); plain HTTP only (2026-12-12) | 2026-12-12 |
+| Monero | `node.sethforprivacy.com` | monero-daemon-rpc | Seth For Privacy, in Feather's and Cake Wallet's node lists; every route core reads answers; mainnet, synchronized, restricted; the same block hashes as the other daemons; broadcast not exercised | 2026-12-25 |
+| Monero | `monero.stackwallet.com:18081` | monero-daemon-rpc | Stack Wallet; every route core reads answers; mainnet, synchronized, restricted; the same block hashes as the other daemons; broadcast not exercised | 2026-12-25 |
+| Monero Stagenet | `stage.monero.raubritter.org` | monero-daemon-rpc | a daemon the monero.fail list names; every route core reads answers over HTTPS under a certificate the webpki roots verify; stagenet, synchronized, restricted; the two give the same block hashes; broadcast not exercised | 2026-12-25 |
+| Monero Stagenet | `stagenet.xmr.kernal.eu:38089` | monero-daemon-rpc | a daemon the monero.fail list names; every route core reads answers over HTTPS under a certificate the webpki roots verify; stagenet, synchronized, restricted; the two give the same block hashes; broadcast not exercised | 2026-12-25 |
 | Internet Computer | `icp-api.io` | icp-replica | all claims pass; network answered; its API cannot name its network (2026-11-26) | 2026-12-10 |
 | Internet Computer | `rosetta-api.internetcomputer.org` | icp-rosetta | all claims pass; network verified (2026-11-26) | 2026-12-10 |
 | Ethereum | `ethereum-rpc.publicnode.com` | evm-json-rpc | all claims pass; network verified (2026-11-26) | 2026-12-10 |
+| Ethereum | `ethereum-public.nodies.app` | evm-json-rpc | Nodies; balance, fee, token-balance and verification pass; broadcast not exercised; network verified by its chain id and a block another operator serves; four spaced rounds of the expired-send proof's reads all answered | 2026-12-25 |
 | Ethereum | `eth.blockscout.com` | blockscout | all claims pass; network answered; its API cannot name its network (2026-11-26) | 2026-12-10 |
 | Ethereum Sepolia | `ethereum-sepolia-rpc.publicnode.com` | evm-json-rpc | all claims pass; network verified (2026-11-26) | 2026-12-10 |
+| Ethereum Sepolia | `rpc.sepolia.ethpandaops.io` | evm-json-rpc | ethPandaOps; balance, fee, token-balance and verification pass; broadcast not exercised; network verified by its chain id and a block another operator serves; four spaced rounds of the expired-send proof's reads all answered | 2026-12-25 |
 | Ethereum Hoodi | `ethereum-hoodi-rpc.publicnode.com` | evm-json-rpc | all claims pass; network verified (2026-11-26) | 2026-12-10 |
 | Ethereum Hoodi | `1rpc.io/hoodi` | evm-json-rpc | failed: broadcast, token-balance, verification (1rpc: "usage limit for your current plan"); network: evm-json-rpc rpc error (2026-11-26) | 2026-12-10 |
-| Ethereum Classic | `etc.etcdesktop.com` | evm-json-rpc | all claims pass; network verified (2026-11-26) | 2026-12-10 |
+| Ethereum Classic | `etc.etcdesktop.com` | evm-json-rpc | answers as chain 61 again after a backend error on 2026-12-15; balance, fee, token-balance and verification pass; broadcast last exercised 2026-12-10; no `finalized` tag | 2026-12-25 |
+| Ethereum Classic | `rpc.etcmc.xyz` | evm-json-rpc | ETCMC; balance, fee, token-balance and verification pass; broadcast not exercised; network verified by its chain id and a block another operator serves; four spaced rounds of the expired-send proof's reads all answered; no `finalized` tag, as on every Ethereum Classic node asked | 2026-12-25 |
 | Ethereum Classic | `etc.blockscout.com` | blockscout | all claims pass; network answered; its API cannot name its network (2026-11-26) | 2026-12-10 |
 | Ethereum Classic Mordor | `rpc.mordor.etccooperative.org` | evm-json-rpc | all claims pass; network verified (2026-11-26) | 2026-12-10 |
 | Ethereum Classic Mordor | `geth-mordor.etc-network.info` | evm-json-rpc | all claims pass; network verified (2026-11-26) | 2026-12-10 |
@@ -185,10 +205,12 @@ limits on 2026-12-23.
 | Arbitrum One | `arb1.arbitrum.io/rpc` | evm-json-rpc | all claims pass; network verified (2026-11-26) | 2026-12-10 |
 | Arbitrum One | `1rpc.io/arb` | evm-json-rpc | all claims pass; network: evm-json-rpc rpc error (2026-11-26) | 2026-12-10 |
 | Arbitrum Sepolia | `arbitrum-sepolia-rpc.publicnode.com` | evm-json-rpc | all claims pass; network verified (2026-11-26) | 2026-12-10 |
+| Arbitrum Sepolia | `sepolia-rollup.arbitrum.io/rpc` | evm-json-rpc | Arbitrum's own; balance, fee, token-balance and verification pass; broadcast not exercised; network verified by its chain id and a block another operator serves; four spaced rounds of the expired-send proof's reads all answered | 2026-12-25 |
 | OP Mainnet | `mainnet.optimism.io` | evm-json-rpc | all claims pass; network verified (2026-11-26) | 2026-12-10 |
 | OP Mainnet | `optimism-rpc.publicnode.com` | evm-json-rpc | failed: verification (HTTP 403, a receipt refused as an archive request, a transaction in the latest block's too), no longer claimed; every other claim passes; network verified (2026-11-26) | 2026-12-10 |
 | OP Mainnet | `1rpc.io/op` | evm-json-rpc | all claims pass; network: evm-json-rpc rpc error (2026-11-26) | 2026-12-10 |
 | OP Sepolia | `optimism-sepolia-rpc.publicnode.com` | evm-json-rpc | token-balance unchecked (no ERC-20 to read: none catalogued or seen); the other claims pass; network verified (2026-11-26) | 2026-12-10 |
+| OP Sepolia | `sepolia.optimism.io` | evm-json-rpc | OP Labs' own; balance, fee, token-balance and verification pass; broadcast not exercised; network verified by its chain id and a block another operator serves; four spaced rounds of the expired-send proof's reads all answered | 2026-12-25 |
 | BNB Smart Chain | `bsc-dataseed.bnbchain.org` | evm-json-rpc | all claims pass; network verified (2026-11-26) | 2026-12-10 |
 | BNB Smart Chain | `bsc-dataseed1.binance.org` | evm-json-rpc | all claims pass; network verified (2026-11-26) | 2026-12-10 |
 | BNB Smart Chain | `bsc-dataseed1.defibit.io` | evm-json-rpc | all claims pass; network verified (2026-11-26) | 2026-12-10 |
@@ -196,10 +218,12 @@ limits on 2026-12-23.
 | BNB Smart Chain | `bsc-rpc.publicnode.com` | evm-json-rpc | failed: verification (receipt of an unknown hash: HTTP 403, archive requests need a personal token); network verified (2026-11-26) | 2026-12-10 |
 | BNB Smart Chain | `1rpc.io/bnb` | evm-json-rpc | failed: balance, fee, broadcast, token-balance, verification (1rpc: "usage limit for your current plan"); network: evm-json-rpc rpc error (2026-11-26) | 2026-12-10 |
 | BNB Smart Chain Testnet | `bsc-testnet-rpc.publicnode.com` | evm-json-rpc | all claims pass, the fee with BNB testnet's own 0.1 gwei tip floor, which the probe had taken from BNB Chain (none); token-balance unchecked (no ERC-20 to read: none catalogued or seen); network verified (2026-11-26) | 2026-12-10 |
+| BNB Smart Chain Testnet | `bsc-testnet-dataseed.bnbchain.org` | evm-json-rpc | BNB Chain's own; balance, fee, token-balance and verification pass; broadcast not exercised; network verified by its chain id and a block another operator serves; four spaced rounds of the expired-send proof's reads all answered; `finalized` state is refused (a missing trie node), so core reads 64 blocks below the latest | 2026-12-25 |
 | Avalanche C-Chain | `api.avax.network/ext/bc/C/rpc` | evm-json-rpc | all claims pass; network verified (2026-11-26) | 2026-12-10 |
 | Avalanche C-Chain | `avalanche-c-chain-rpc.publicnode.com` | evm-json-rpc | all claims pass; network verified (2026-11-26) | 2026-12-10 |
 | Avalanche C-Chain | `1rpc.io/avax/c` | evm-json-rpc | all claims pass; network: evm-json-rpc rpc error (2026-11-26) | 2026-12-10 |
 | Avalanche Fuji C-Chain | `avalanche-fuji-c-chain-rpc.publicnode.com` | evm-json-rpc | all claims pass; network verified (2026-11-26) | 2026-12-10 |
+| Avalanche Fuji C-Chain | `api.avax-test.network/ext/bc/C/rpc` | evm-json-rpc | Ava Labs's own; balance, fee, token-balance and verification pass; broadcast not exercised; network verified by its chain id and a block another operator serves; four spaced rounds of the expired-send proof's reads all answered | 2026-12-25 |
 | HyperEVM | `rpc.hyperliquid.xyz/evm` | evm-json-rpc | all claims pass; network verified (2026-11-26) | 2026-12-10 |
 | HyperEVM | `hyperliquid-rpc.publicnode.com` | evm-json-rpc | all claims pass; network verified (2026-11-26) | 2026-12-10 |
 | HyperEVM | `1rpc.io/hyperliquid` | evm-json-rpc | all claims pass; network: evm-json-rpc rpc error (2026-11-26) | 2026-12-10 |
@@ -209,6 +233,7 @@ limits on 2026-12-23.
 | Base | `mainnet.base.org` | evm-json-rpc | all claims pass; network verified (2026-11-26) | 2026-12-10 |
 | Base | `1rpc.io/base` | evm-json-rpc | failed: balance, fee, broadcast, token-balance, verification (1rpc: "usage limit for your current plan"); network: evm-json-rpc rpc error (2026-11-26) | 2026-12-10 |
 | Base Sepolia | `base-sepolia-rpc.publicnode.com` | evm-json-rpc | all claims pass; network verified (2026-11-26) | 2026-12-10 |
+| Base Sepolia | `sepolia.base.org` | evm-json-rpc | Base's own; balance, fee, token-balance and verification pass; broadcast not exercised; network verified by its chain id and a block another operator serves; four spaced rounds of the expired-send proof's reads all answered | 2026-12-25 |
 | Linea | `linea-rpc.publicnode.com` | evm-json-rpc | all claims pass; network verified (2026-11-26) | 2026-12-10 |
 | Linea | `rpc.linea.build` | evm-json-rpc | all claims pass; network verified (2026-11-26) | 2026-12-10 |
 | Linea | `1rpc.io/linea` | evm-json-rpc | all claims pass; network: evm-json-rpc rpc error (2026-11-26) | 2026-12-10 |
@@ -220,17 +245,23 @@ limits on 2026-12-23.
 | Polygon PoS | `polygon-bor-rpc.publicnode.com` | evm-json-rpc | failed: verification (receipt of an unknown hash: HTTP 403, archive requests need a personal token); network verified (2026-11-26) | 2026-12-10 |
 | Polygon PoS | `1rpc.io/matic` | evm-json-rpc | failed: balance, fee, broadcast, token-balance, verification (1rpc: "usage limit for your current plan"); network: evm-json-rpc rpc error (2026-11-26) | 2026-12-10 |
 | Polygon PoS Amoy | `polygon-amoy-bor-rpc.publicnode.com` | evm-json-rpc | all claims pass; network verified (2026-11-26) | 2026-12-10 |
+| Polygon PoS Amoy | `polygon-amoy-public.nodies.app` | evm-json-rpc | Nodies; balance, fee, token-balance and verification pass; broadcast not exercised; network verified by its chain id and a block another operator serves; four spaced rounds of the expired-send proof's reads all answered | 2026-12-25 |
 | Linea Sepolia | `linea-sepolia-rpc.publicnode.com` | evm-json-rpc | all claims pass; network verified (2026-11-26) | 2026-12-10 |
+| Linea Sepolia | `rpc.sepolia.linea.build` | evm-json-rpc | Linea's own; balance, fee, token-balance and verification pass; broadcast not exercised; network verified by its chain id and a block another operator serves; four spaced rounds of the expired-send proof's reads all answered | 2026-12-25 |
 | Celo Sepolia | `forno.celo-sepolia.celo-testnet.org` | evm-json-rpc | all claims pass; network verified (2026-11-26) | 2026-12-10 |
+| Celo Sepolia | `celo-sepolia.drpc.org` | evm-json-rpc | dRPC; balance, fee and verification pass; broadcast not exercised; network verified by its chain id and a block another operator serves; four spaced rounds of the expired-send proof's reads all answered; claims no token-balance (a batch of ten calls is refused: dRPC takes three) | 2026-12-25 |
 | Cronos EVM Testnet | `evm-t3.cronos.org` | evm-json-rpc | all claims pass; network verified (2026-11-26) | 2026-12-10 |
-| ZKsync Era Sepolia | `sepolia.era.zksync.dev` | evm-json-rpc | all claims pass; network verified (2026-11-26) | 2026-12-10 |
+| Cronos EVM Testnet | `cronos-testnet.drpc.org` | evm-json-rpc | dRPC; balance, fee and verification pass; broadcast not exercised; network verified by its chain id and a block another operator serves; four spaced rounds of the expired-send proof's reads answered but for one timeout in 24; claims no token-balance (a batch of ten calls is refused: dRPC takes three) | 2026-12-25 |
+| ZKsync Era Testnet | `rpc.zksync-era-testnet.zksync.dev` | evm-json-rpc | ZKsync's own, for chain 312; balance, fee, token-balance and verification pass; broadcast not exercised; network verified by its chain id and a block another operator serves; four spaced rounds of the expired-send proof's reads all answered | 2026-12-25 |
+| ZKsync Era Testnet | `zksync-sepolia.drpc.org` | evm-json-rpc | dRPC; serves chain 312 under its old name; balance, fee and verification pass; broadcast not exercised; network verified by its chain id and a block another operator serves; four spaced rounds of the expired-send proof's reads all answered; claims no token-balance (a batch of ten calls is refused: dRPC takes three) | 2026-12-25 |
 | Sonic Testnet | `rpc.testnet.soniclabs.com` | evm-json-rpc | all claims pass; network verified (2026-11-26) | 2026-12-10 |
+| Sonic Testnet | `sonic-testnet-v2.drpc.org` | evm-json-rpc | dRPC; balance, fee and verification pass; broadcast not exercised; network verified by its chain id and a block another operator serves; four spaced rounds of the expired-send proof's reads all answered; claims no token-balance (a batch of ten calls is refused: dRPC takes three) | 2026-12-25 |
 | Ink Sepolia | `rpc-gel-sepolia.inkonchain.com` | evm-json-rpc | all claims pass; network verified (2026-11-26) | 2026-12-10 |
 | Ink Sepolia | `ink-sepolia-rpc.publicnode.com` | evm-json-rpc | all claims pass; network verified (2026-11-26) | 2026-12-10 |
 | X Layer Testnet | `testrpc.xlayer.tech/terigon` | evm-json-rpc | all claims pass; network verified (2026-11-26) | 2026-12-10 |
 | X Layer Testnet | `xlayertestrpc.okx.com/terigon` | evm-json-rpc | all claims pass; network verified (2026-11-26) | 2026-12-10 |
 | 0G Galileo | `evmrpc-testnet.0g.ai` | evm-json-rpc | failed: balance, fee, token-balance, verification (no sample: no funded sender in recent blocks); network check and reads with its network (../networks/notes.md, 2026-11-30) | 2026-12-10 |
-| 0G Galileo | `0g-galileo-testnet.drpc.org` | evm-json-rpc | failed: balance, fee, token-balance, verification (no sample: no funded sender in recent blocks); network check and reads with its network (../networks/notes.md, 2026-11-30) | 2026-12-10 |
+| 0G Galileo | `0g-galileo-testnet.drpc.org` | evm-json-rpc | dRPC; balance, fee and verification pass; broadcast failed for want of a sample (2026-12-10); no longer claims token-balance (a batch of ten calls is refused: dRPC takes three); network check and reads with its network (../networks/notes.md, 2026-11-30) | 2026-12-25 |
 | 0G Galileo | `16602.rpc.thirdweb.com` | evm-json-rpc | failed: balance, token-balance, verification (no sample: no funded sender in recent blocks); network check and reads with its network (../networks/notes.md, 2026-11-30) | 2026-12-10 |
 | Decred | `dcrdata.decred.org/insight/api` | insight | failed: broadcast (timed out, then a TLS error); balance, history, utxo, verification unchecked (no sample: TLS handshakes refused with a decode error, and timeouts); core and curl reach it, so the refusals are the probe's own TLS; network answered; its API cannot name its network (2026-11-26) | 2026-12-10 |
 | Kaspa | `api.kaspa.org` | kaspa-rest | balance, history, utxo, verification unchecked (no sample: no address with a short history and an unspent output); the other claims pass; network answered; its API cannot name its network (2026-11-26) | 2026-12-10 |
@@ -264,11 +295,12 @@ limits on 2026-12-23.
 | Ink | `rpc-gel.inkonchain.com` | evm-json-rpc | all claims pass; network verified (2026-11-26) | 2026-12-10 |
 | Ink | `ink-rpc.publicnode.com` | evm-json-rpc | all claims pass; network verified (2026-11-26) | 2026-12-10 |
 | X Layer | `rpc.xlayer.tech` | evm-json-rpc | all claims pass; network verified (2026-11-26) | 2026-12-10 |
-| Bittensor | `entrypoint-finney.opentensor.ai` | substrate-json-rpc | all claims pass; network verified (2026-11-26) | 2026-12-10 |
+| X Layer | `xlayer.drpc.org` | evm-json-rpc | dRPC; balance, fee and verification pass; broadcast not exercised; network verified by its chain id and a block another operator serves; four spaced rounds of the expired-send proof's reads all answered; claims no token-balance (a batch of ten calls is refused: dRPC takes three) | 2026-12-25 |
+| Bittensor | `entrypoint-finney.opentensor.ai` | substrate-json-rpc | all claims pass (2026-12-10); network verified (2026-11-26); holds no state 600 blocks back | 2026-12-25 |
+| Bittensor | `bittensor-finney.api.onfinality.io/public` | substrate-json-rpc | OnFinality; the same genesis as the network's own node; balance, fee and verification pass; broadcast not exercised; four spaced rounds of the proof's reads all answered; holds state 5,000 blocks back | 2026-12-25 |
 | OP Mainnet | `explorer.optimism.io` | blockscout | all claims pass; network answered; its API cannot name its network (2026-11-26) | 2026-12-10 |
 | Scroll | `scrollscan.com` | blockscout | all claims pass; the host the earlier name redirects to (notes.md 2026-12-22); its API cannot name its network (2026-11-26) | 2026-12-22 |
 | Celo | `celo.blockscout.com` | blockscout | all claims pass; network answered; its API cannot name its network (2026-11-26) | 2026-12-10 |
-| ZKsync Era | `zksync.blockscout.com` | blockscout | all claims pass; network answered; its API cannot name its network (2026-11-26) | 2026-12-10 |
 | Unichain | `unichain.blockscout.com` | blockscout | all claims pass; network answered; its API cannot name its network (2026-11-26) | 2026-12-10 |
 | Ink | `explorer.inkonchain.com` | blockscout | all claims pass; network answered; its API cannot name its network (2026-11-26) | 2026-12-10 |
 | Avalanche C-Chain | `api.routescan.io/v2/network/mainnet/evm/43114/etherscan` | blockscout | all claims pass; network answered; its API cannot name its network (2026-11-26); `getLogs` answers 100 rows without an `offset` (notes.md 2026-12-03) | 2026-12-10 |
@@ -280,7 +312,6 @@ limits on 2026-12-23.
 | Base Sepolia | `base-sepolia.blockscout.com` | blockscout | all claims pass; network answered; its API cannot name its network (2026-11-26) | 2026-12-10 |
 | Avalanche Fuji C-Chain | `api.routescan.io/v2/network/testnet/evm/43113/etherscan` | blockscout | all claims pass; network answered; its API cannot name its network (2026-11-26); `getLogs` answers 100 rows without an `offset` (notes.md 2026-12-03) | 2026-12-10 |
 | Celo Sepolia | `celo-sepolia.blockscout.com` | blockscout | all claims pass; network answered; its API cannot name its network (2026-11-26) | 2026-12-10 |
-| ZKsync Era Sepolia | `zksync-sepolia.blockscout.com` | blockscout | all claims pass; network answered; its API cannot name its network (2026-11-26) | 2026-12-10 |
 | Ink Sepolia | `explorer-sepolia.inkonchain.com` | blockscout | all claims pass; network answered; its API cannot name its network (2026-11-26) | 2026-12-10 |
 | Aptos | `api.mainnet.aptoslabs.com/v1/graphql` | aptos-indexer | all claims pass; network verified (2026-11-26) | 2026-12-10 |
 | Aptos Testnet | `api.testnet.aptoslabs.com/v1/graphql` | aptos-indexer | all claims pass; network verified (2026-11-26) | 2026-12-10 |
@@ -289,6 +320,7 @@ limits on 2026-12-23.
 | Cosmos Hub | `cosmos-rest.publicnode.com` | cosmos-rest | all claims pass; network verified (2026-11-26) | 2026-12-10 |
 | Cosmos Hub | `cosmos-api.polkachu.com` | cosmos-rest | all claims pass; network verified (2026-11-26) | 2026-12-10 |
 | Celestia | `celestia-api.polkachu.com` | cosmos-rest | all claims pass; network verified (2026-11-26) | 2026-12-10 |
+| Celestia | `api.celestia.nodestake.org` | cosmos-rest | NodeStake; `node_info` names celestia; balance, fee and verification pass; broadcast not exercised; four spaced rounds of the proof's reads all answered; serves a block 5,000 back | 2026-12-25 |
 | Celestia | `public-celestia-lcd.numia.xyz` | cosmos-rest | all claims pass; network verified (2026-11-26) | 2026-12-10 |
 | dYdX Chain | `dydx-rest.publicnode.com` | cosmos-rest | all claims pass; network verified (2026-11-26) | 2026-12-10 |
 | dYdX Chain | `dydx-api.polkachu.com` | cosmos-rest | all claims pass; network verified (2026-11-26) | 2026-12-10 |

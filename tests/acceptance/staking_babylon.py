@@ -1,13 +1,15 @@
 #!/usr/bin/env python3
 """Bitcoin staking through Babylon Genesis against one loopback node serving
-Esplora, the UniSat Ordinals indexer and a Babylon Genesis REST gateway,
-each step a process of its own. A stake is built with a Babylon Genesis
-wallet named to register it and signed without anything sent; its broadcast
-registers it on Babylon and is refused until the covenant committee signs,
-then sends to Bitcoin the very transaction Babylon holds. A data directory
-restored from the phrase finds the stake in the wallet's history. The stake
-unbonds with the committee's quorum, is refused a withdrawal until the
-unbonding has passed, and is then withdrawn to the wallet.
+Esplora, the UniSat Ordinals indexer and a Babylon Genesis REST gateway, each
+step a process of its own. A signed stake holds its coins until its
+registering wallet's sequence is past it, and then the next stake takes them.
+A stake is built with a Babylon Genesis wallet named to register it and signed
+without anything sent; its broadcast registers it on Babylon and is refused
+until the covenant committee signs, then sends to Bitcoin the very transaction
+Babylon holds. A data directory restored from the phrase finds the stake in
+the wallet's history. The stake unbonds with the committee's quorum, is
+refused a withdrawal until the unbonding has passed, and is then withdrawn to
+the wallet.
 
 The committee here signs with keys this suite holds, over the BIP-341
 script-path sighash it computes itself, and the unbonding transaction's
@@ -90,15 +92,15 @@ def verifies(public, message, signature):
 
 # BIP-341's provably unspendable key, which every Babylon tree is under.
 NUMS = '50929b74c1a04954b78b4b6035e97a5e078a5a0f28ec96d547bfee9ace803ac0'
-COMMITTEE = [1, 2, 3]
-QUORUM = 2
-PROVIDER = x_only(9).hex()
+COMMITTEE = list(range(1, 10))
+QUORUM = 6
+PROVIDER = x_only(10).hex()
 PARAMS = {
     'covenant_pks': [x_only(member).hex() for member in COMMITTEE], 'covenant_quorum': QUORUM,
     'min_staking_value_sat': '100000', 'max_staking_value_sat': '100000000',
     'min_staking_time_blocks': 100, 'max_staking_time_blocks': STAKING_BLOCKS,
     'slashing_pk_script': base64.b64encode(b'\x6a\x07babylon').decode(), 'min_slashing_tx_fee_sat': '1000',
-    'slashing_rate': '0.100000000000000000', 'unbonding_time_blocks': UNBONDING,
+    'slashing_rate': '0.001000000000000000', 'unbonding_time_blocks': UNBONDING,
     'unbonding_fee_sat': str(UNBONDING_FEE), 'delegation_creation_base_gas_fee': '1000',
     'allow_list_expiration_height': '10', 'btc_activation_height': 0,
 }
@@ -362,10 +364,24 @@ if __name__ == '__main__':
         stake = ('--action', 'stake', '--validator', PROVIDER, '--amount', '0.005')
         refused = spectra.fail('staking', 'build', 'Bitcoin', *stake, code=REJECTED)
         assert 'Babylon Genesis wallet' in refused['error'], refused
-        signed = staged(spectra, *stake, '--registration-wallet', 'Babylon')
+        stake += ('--registration-wallet', 'Babylon')
+
+        # A signed stake holds its coins until its registration can no longer
+        # land: then the next stake takes them, with nothing discarded.
+        lost = staged(spectra, *stake)
+        held = spectra.fail('staking', 'build', 'Bitcoin', *stake)
+        assert "already spends some of this wallet's coins" in held['error'], held
+        s['sequence'] += 1
+        overtaken = spectra.fail('send', 'broadcast-signed', lost['id'], '--endpoint', url, '--yes')
+        assert 'can no longer reach Babylon Genesis' in overtaken['error'], overtaken
+        assert not s['sent'] and not s['registered']
+
+        signed = staged(spectra, *stake)
         terms = signed['review']['staking']['bitcoin_stake']
         assert (terms['staking_blocks'], terms['unbonding_blocks'], terms['registration_address']) == (
             STAKING_BLOCKS, UNBONDING, babylon), terms
+        assert (terms['covenant_quorum'], terms['covenant_members'], terms['slashed_amount'],
+                terms['slashing_fee']) == (QUORUM, len(COMMITTEE), '0.000005', '0.00001'), terms
         assert not s['sent'] and not s['registered'], 'signing sends nothing'
 
         # Its broadcast registers it on Babylon and waits for the committee;
@@ -411,9 +427,10 @@ if __name__ == '__main__':
         unbonding = transaction(bytes.fromhex(s['sent'][-1]))
         assert unbonding['stripped'] == msg[12], unbonding
         *signatures, script, control = unbonding['witnesses'][0]
-        # Under the unspendable internal key, two branches deep.
+        # Under the unspendable internal key, two branches deep. The low bit of
+        # the leaf version is the output key's parity, which the terms decide.
         assert script == unbonding_leaf(msg[3]), script.hex()
-        assert control[0] == 0xc0 and control[1:33] == bytes.fromhex(NUMS) and len(control) == 97, control.hex()
+        assert control[0] & 0xfe == 0xc0 and control[1:33] == bytes.fromhex(NUMS) and len(control) == 97, control.hex()
         committee = sorted((x_only(member) for member in COMMITTEE), reverse=True)
         assert [len(sig) for sig in signatures] == [64 if key in dict(s['signatures']) else 0
                                                     for key in committee] + [64], signatures

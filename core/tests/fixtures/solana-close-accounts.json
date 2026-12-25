@@ -1,5 +1,5 @@
 {
-  "provenance": "@solana/web3.js 1.98.4",
+  "provenance": "@solana/web3.js 1.98.4, @solana/spl-token 0.4.14",
   "seed": "0101010101010101010101010101010101010101010101010101010101010101",
   "owner": "AKnL4NNf3DGWZJS6cPknBuEGnVsV4A4m5tgebLHaRSZ9",
   "accounts": [

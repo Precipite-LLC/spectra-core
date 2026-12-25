@@ -503,6 +503,7 @@ struct ReplaceableRow {
     nonce: Option<i64>,
     can_speed_up: bool,
     fee_rate: Option<String>,
+    core_priced: bool,
 }
 
 impl From<ReplaceableSend> for ReplaceableRow {
@@ -518,6 +519,7 @@ impl From<ReplaceableSend> for ReplaceableRow {
             nonce: send.recorded_nonce,
             can_speed_up: send.can_speed_up,
             fee_rate: send.fee_rate,
+            core_priced: send.core_priced,
         }
     }
 }
@@ -560,7 +562,8 @@ impl Report for ReplaceableReport {
 }
 
 /// The pending sends core says can still be replaced, and how: an EVM send
-/// by its nonce, a Bitcoin send from what Spectra signed.
+/// by its nonce, one on Bitcoin's family, Filecoin or Starknet from what
+/// Spectra signed.
 fn replaceable(ctx: &Ctx, out: Out, wallet_id: Option<String>) -> CliResult<()> {
     let replaceable: Vec<ReplaceableRow> = ctx
         .rt

@@ -2,6 +2,84 @@
 
 What each endpoint check found, newest first. The per-endpoint table is in [README.md](README.md).
 
+## Second servers, replaced rows and ZKsync's test network, 2026-12-25
+
+Checked: 2026-12-25, read-only and without credentials. Candidates came from
+each network's documentation, ethereum-lists/chains, DefiLlama's chainlist,
+cosmos/chain-registry, the polkadot-js apps' endpoint list, monero.fail and
+wallets' node lists. No route that submits a transaction was called, with a
+valid payload or an undecodable one: a row added here claims broadcast because
+its API serves it, not because it was seen to relay.
+
+An EVM candidate was asked `eth_chainId`, `eth_blockNumber`, the nonce at
+`latest`, `pending`, `finalized` and 64 blocks down, `eth_feeHistory`,
+`eth_gasPrice`, `eth_estimateGas`, `eth_call`, a batch of ten calls, a recent
+transaction and its receipt by hash, and a hash no transaction has; then,
+four times over some minutes, the six reads an expired send's proof rests on.
+For one finished window its base fees and 25th-percentile tips were compared
+with the built-in node's: all equal, but on MegaETH, where GlobalStake's node
+shows tips of 0.0002 to 0.0004 gwei and the network's own none.
+
+- **Networks that now have two servers of two operators.** 25 of the 26 EVM
+  networks that had one server gained one, and the 26th, ZKsync's test
+  network, is a new network with two. Ethereum Classic's first row, which
+  answered with a backend error on 2026-12-15, answers again. Hedera,
+  Bittensor, Celestia, Westend Asset Hub and Zcash Testnet's shielded funds
+  gained one too. Each is a row of the [table](README.md).
+- **Batches.** dRPC refuses a batch of more than three calls ("not allowed
+  on free plan") and Sentio one of more than five; thirdweb answers ten, and
+  after about a dozen requests in a row HTTP 429. Their rows claim no
+  token-balance, and dRPC's 0G Galileo row no longer does.
+- **Zcash.** `zec.rocks`, `na.zec.rocks` and `eu.zec.rocks` are one
+  operator's, so two of them agreeing was one word. The last two rows are
+  now Stardust Staking's and Cake Wallet's.
+- **Monero.** `node.sethforprivacy.com` and `monero.stackwallet.com:18081`
+  answer `get_info`, `get_fee_estimate`, `get_block`, `on_get_block_hash` in
+  a batch, `get_transactions`, `get_outs`, `get_o_indexes.bin`,
+  `get_output_distribution.bin`, the pool's hashes and `is_key_image_spent`,
+  and name the same blocks as the Cake Wallet daemon. `monerod.edge.app`,
+  `node.monerodevs.org:18089`, `node2.monerodevs.org:18089`,
+  `xmr.cryptostorm.is:18081` and `xmr.unshakled.net` do too.
+- **Monero Stagenet over HTTPS.** The three built-in daemons still offer no
+  certificate the webpki roots verify. Two others on monero.fail's list do,
+  `stage.monero.raubritter.org` (Let's Encrypt) and
+  `stagenet.xmr.kernal.eu:38089` (ZeroSSL): asked twice, both were
+  synchronized at one height with one block hash and answered every route
+  core reads. They are the network's two rows, and no row is plain HTTP.
+- **ZKsync's test network.** Chain 300, ZKsync Era Sepolia, is shut down. Its
+  replacement is ZKsync Era Testnet, chain 312
+  ([announcement](https://www.zksync.io/blog/zksync-era-testnet-chain-312),
+  [network details](https://docs.zksync.io/zksync-network/zksync-era/network-details)),
+  which the old host, dRPC's `zksync-sepolia` and the network's own
+  `rpc.zksync-era-testnet.zksync.dev` all serve. It is a fresh chain, about
+  53,600 blocks long: no balance or contract carried over. Circle's list
+  gives its USDC at the old network's address, where chain 312 has no code.
+  ZKsync's documentation says no faucet gives its ETH yet.
+- **ZKsync's explorers.** `zksync-sepolia.blockscout.com` answers 404 and
+  `zksync.blockscout.com` a Cloudflare challenge, and Routescan does not
+  support either network, so both rows are removed. ZKsync's own API
+  (`block-explorer-api.mainnet.zksync.io`,
+  `block-explorer-api.zksync-era-testnet.zksync.dev`) answers `txlist`,
+  `tokentx` and `tokennfttx` as the adapter reads them, 500 rows a page, and
+  refuses `token1155tx` and `tokenlist`; its `getLogs` needs a contract
+  address and ignored the topic asked for. The adapter reads both NFT lists
+  for one page of history, so it cannot use this API as it is.
+
+**Asked and not added.**
+
+| Network | Endpoint | Why |
+|---|---|---|
+| TON | `ton.access.orbs.network` (Orbs) | A cache mixes its networks: `getAddressBalance` on the test network answered mainnet's balance. dRPC, OnFinality and Tatum serve no toncenter v2 API without a key |
+| Internet Computer | none found | The proof reads ICP Rosetta, and only DFINITY's answers |
+| Zcash, transparent | Trezor's, Atomic Wallet's and NOWNodes' Blockbook | HTTP 403, 404 and 404 |
+| Celestia | `celestia-rest.publicnode.com` | Holds no block 5,000 back |
+| Solana Devnet | `solana-devnet.api.onfinality.io/public`, `api.zan.top/public/solana-devnet` | The first answered 429 after four requests; the second answered every read asked and its history was not checked |
+| Merlin, World Chain | dRPC | 7 of 48 and 24 of 48 reads failed with HTTP 500 or "method not available" |
+| Several EVM networks | `rpc.swiftnodes.io` | Two requests a second, shared by every caller without a key |
+| Hedera Testnet, Aptos Testnet, Cardano Preprod, Stellar Testnet, Kaspa Testnet, TON Testnet | none found | One keyless operator each. Tron Nile's other host, `api.nileex.io`, answers, and its operator was not established as another |
+
+Bittensor's own node holds no state 600 blocks back, where OnFinality's does.
+
 ## Request and page limits of Koios and TON Center, 2026-12-23
 
 Read-only, no key. TON Center's page limit was asked for on 2026-12-22.

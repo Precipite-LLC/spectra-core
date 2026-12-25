@@ -58,6 +58,7 @@ mod nft_tests {
                         amount: "0.00000000000027".into(),
                         bound: FeeBound::AtMost,
                         value: None,
+                        ceiling: None,
                     }),
                     ..SendArtifactReview::default()
                 },
@@ -87,15 +88,34 @@ mod nft_tests {
                 coins: Vec::new(),
                 additional_payments: Vec::new(),
                 fee_priority: None,
+                expires_at: None,
             },
             prepared,
             submission: None,
-            signed_digest: None,
             substrate_verified_through: None,
             icp_staking_receipts: vec![],
         };
         reseal(&mut stored);
         stored
+    }
+
+    /// Building an operation again replaces the draft it was, and nothing
+    /// else of the wallet's.
+    #[test]
+    fn an_operation_built_again_replaces_its_draft() {
+        let db = crate::wallet_db::WalletDatabase::new(":memory:");
+        for (id, token) in [("first", "1"), ("other", "2"), ("again", "1")] {
+            let mut stored = transfer(NftStandard::Erc721, token, "1");
+            stored.view.id = id.into();
+            reseal(&mut stored);
+            crate::wallet_db::send_save(&db, &stored, &[]).unwrap();
+        }
+        let kept: Vec<String> = crate::wallet_db::send_list(&db)
+            .unwrap()
+            .into_iter()
+            .map(|stored| stored.view.id)
+            .collect();
+        assert_eq!(kept, ["again", "other"]);
     }
 
     /// A row's prepared fields are its typed content's, whatever the row
@@ -247,6 +267,7 @@ mod nft_tests {
                     tx_index: 0,
                     lovelace: 5_000_000,
                     assets: held(1),
+                    script_size: 0,
                 }],
                 outputs: vec![
                     CardanoOutput {
@@ -284,6 +305,7 @@ mod nft_tests {
             amount: "0.17".into(),
             bound: FeeBound::Exact,
             value: None,
+            ceiling: None,
         });
         reseal(&mut stored);
         stored
@@ -412,6 +434,7 @@ mod zcash_shielded_tests {
                         amount: (if shielding { "0.00015" } else { "0.0001" }).into(),
                         bound: FeeBound::Exact,
                         value: None,
+                        ceiling: None,
                     }),
                     ..SendArtifactReview::default()
                 },
@@ -441,10 +464,10 @@ mod zcash_shielded_tests {
                 coins: Vec::new(),
                 additional_payments: Vec::new(),
                 fee_priority: None,
+                expires_at: None,
             },
             prepared: PreparedPayload::ZcashShielded(prepared),
             submission: None,
-            signed_digest: None,
             substrate_verified_through: None,
             icp_staking_receipts: vec![],
         };
@@ -632,6 +655,7 @@ mod near_storage_refund_tests {
                         amount: "0.0003".into(),
                         bound: FeeBound::AtMost,
                         value: None,
+                        ceiling: None,
                     }),
                     ..SendArtifactReview::default()
                 },
@@ -661,10 +685,10 @@ mod near_storage_refund_tests {
                 coins: Vec::new(),
                 additional_payments: Vec::new(),
                 fee_priority: None,
+                expires_at: None,
             },
             prepared,
             submission: None,
-            signed_digest: None,
             substrate_verified_through: None,
             icp_staking_receipts: vec![],
         };
@@ -811,6 +835,7 @@ mod monero_tests {
                         amount: "0.0001".into(),
                         bound: FeeBound::Exact,
                         value: None,
+                        ceiling: None,
                     }),
                     ..SendArtifactReview::default()
                 },
@@ -840,6 +865,7 @@ mod monero_tests {
                 coins: Vec::new(),
                 additional_payments: further,
                 fee_priority: Some(crate::send::FeePriority::Fast),
+                expires_at: None,
             },
             prepared: PreparedPayload::Monero(PreparedMoneroTransaction {
                 sender: SENDER.into(),
@@ -859,7 +885,6 @@ mod monero_tests {
                 encrypted_plan: "{}".into(),
             }),
             submission: None,
-            signed_digest: None,
             substrate_verified_through: None,
             icp_staking_receipts: vec![],
         };
@@ -995,10 +1020,10 @@ mod transfer_binding_tests {
                 coins: Vec::new(),
                 additional_payments: Vec::new(),
                 fee_priority: None,
+                expires_at: None,
             },
             prepared,
             submission: None,
-            signed_digest: None,
             substrate_verified_through: None,
             icp_staking_receipts: vec![],
         };
@@ -1161,6 +1186,7 @@ mod transfer_binding_tests {
                 value,
                 script(chain, address),
             ),
+            height: None,
         }]
     }
 
@@ -1238,7 +1264,7 @@ mod transfer_binding_tests {
             chain,
             (sender, recipient, "0.0004"),
             None,
-            None,
+            Some((10_000, FeeBound::Exact)),
             PreparedPayload::Litecoin(PreparedAccountUtxoTransaction {
                 inputs: spending(chain, sender, 100_000),
                 amount: 40_000,
@@ -1254,6 +1280,7 @@ mod transfer_binding_tests {
                     utxo(s).recipient_script = script(Chain::Litecoin, sender)
                 }),
                 ("another amount", &|s| utxo(s).amount += 1),
+                ("a fee above the review", &|s| utxo(s).fee += 1),
             ],
         );
     }
@@ -1761,6 +1788,48 @@ mod transfer_binding_tests {
         );
     }
 
+    /// A Sui transfer's payload is held to the most its review states it can
+    /// cost, the gas budget, and not to the lower charge a simulation gave.
+    #[test]
+    fn a_sui_transfer_signs_no_more_than_the_ceiling_its_review_states() {
+        let (sender, recipient) = (
+            format!("0x{}", "11".repeat(32)),
+            format!("0x{}", "22".repeat(32)),
+        );
+        let coin = crate::send::sui::GasCoin {
+            id: [3; 32],
+            version: 7,
+            digest: [4; 32],
+            balance: 200_000_000,
+        };
+        let prepared = crate::send::sui::prepare_transfer(
+            &sender,
+            &recipient,
+            100_000_000,
+            10_000_000,
+            1_000,
+            &[coin],
+        )
+        .unwrap();
+        let mut stored = transfer(
+            Chain::Sui,
+            (&sender, &recipient, "0.1"),
+            None,
+            Some((1_997_880, FeeBound::Estimate)),
+            PreparedPayload::Sui(prepared),
+        );
+        let states = |stored: &mut StoredSend, ceiling: Option<&str>| {
+            stored.view.review.network_fee.as_mut().unwrap().ceiling = ceiling.map(str::to_string);
+        };
+        states(&mut stored, Some("0.01"));
+        reseal(&mut stored);
+        stored.validate().unwrap();
+        refused(&stored, "a ceiling below the budget", &|s| {
+            states(s, Some("0.009"));
+        });
+        refused(&stored, "the charge alone", &|s| states(s, None));
+    }
+
     fn icp(stored: &mut StoredSend) -> &mut crate::send::icp_stages::PreparedIcpTransaction {
         match &mut stored.prepared {
             PreparedPayload::Icp(prepared) => prepared,
@@ -1824,6 +1893,7 @@ mod transfer_binding_tests {
                 last_valid: 1_000,
                 genesis_id: "mainnet-v1.0".into(),
                 genesis_hash: [0; 32],
+                note: String::new(),
             }),
         );
         bound(
@@ -1834,6 +1904,9 @@ mod transfer_binding_tests {
                     algorand(s).receiver.clone_from(&sender)
                 }),
                 ("another amount", &|s| algorand(s).amount += 1),
+                ("a note the review lacks", &|s| {
+                    algorand(s).note = "deposit".into()
+                }),
                 ("a fee above the review", &|s| algorand(s).fee += 1),
             ],
         );
@@ -1879,6 +1952,44 @@ mod transfer_binding_tests {
         );
     }
 
+    /// A replacement at a pending message's nonce is a payment as its view
+    /// shows it, or as a cancel nothing sent to the wallet itself.
+    #[test]
+    fn a_replacement_at_a_nonce_pays_what_its_view_shows() {
+        let sender = "f12oiips7bvuo3owfeietpqwhb6jf2zlcyoitbvra";
+        let recipient = "f1mu7f2m4nbhnqsuphkeeujnecezbuxkwgru7el5a";
+        let accepted = |to: &str, value: u128, cancel: bool| {
+            let mut stored = transfer(
+                Chain::Filecoin,
+                (sender, to, &crate::amount::decimal::from_units(value, 18)),
+                None,
+                Some((100_000_000, FeeBound::AtMost)),
+                PreparedPayload::Filecoin(crate::send::filecoin::PreparedFilecoinMessage {
+                    sender: sender.into(),
+                    recipient: to.into(),
+                    nonce: 3,
+                    value,
+                    method: 0,
+                    gas_limit: 1_000_000,
+                    gas_fee_cap: 100,
+                    gas_premium: 1,
+                }),
+            );
+            stored.view.operation = Some(WalletOperation::ReplaceTransaction {
+                replaced: crate::derivation::filecoin::message_cid(b"replaced").1,
+                cancel,
+                asset: None,
+            });
+            reseal(&mut stored);
+            stored.validate().is_ok()
+        };
+        assert!(accepted(recipient, 5, false));
+        assert!(accepted(sender, 0, true));
+        for (to, value, cancel) in [(recipient, 0, true), (sender, 5, true), (sender, 0, false)] {
+            assert!(!accepted(to, value, cancel), "{to} {value} {cancel}");
+        }
+    }
+
     fn tezos(stored: &mut StoredSend) -> &mut crate::send::tezos::PreparedTezosTransfer {
         match &mut stored.prepared {
             PreparedPayload::Tezos(prepared) => prepared,
@@ -1894,10 +2005,12 @@ mod transfer_binding_tests {
             Chain::Tezos,
             (sender, recipient, "1.5"),
             None,
-            None,
+            Some((1_000, FeeBound::AtMost)),
             PreparedPayload::Tezos(crate::send::tezos::PreparedTezosTransfer {
                 chain_id: "NetXdQprcVkpaWU".into(),
-                protocol: String::new(),
+                protocol: Chain::Tezos.tezos_network().unwrap().protocols[0]
+                    .hash
+                    .into(),
                 branch: String::new(),
                 expires_at_level: 100,
                 source: sender.into(),
@@ -1920,6 +2033,13 @@ mod transfer_binding_tests {
                     tezos(s).destination = sender.into()
                 }),
                 ("another amount", &|s| tezos(s).amount += 1),
+                ("a fee above the review", &|s| tezos(s).transaction.fee += 1),
+                ("storage the review does not state", &|s| {
+                    tezos(s).transaction.storage_limit = 1
+                }),
+                ("a review stating no fee", &|s| {
+                    s.view.review.network_fee = None
+                }),
             ],
         );
     }
@@ -1931,6 +2051,23 @@ mod transfer_binding_tests {
         }
     }
 
+    /// A transfer to [`RECIPIENT`] whose 21,000 gas costs at most ten each.
+    fn vechain_transfer(token: Option<&str>, amount: u128) -> PreparedPayload {
+        PreparedPayload::Vechain(crate::send::vechain::PreparedVechainTransfer {
+            chain_tag: Chain::Vechain.thor_network().unwrap().chain_tag(),
+            sender: OWNER.into(),
+            recipient: RECIPIENT.into(),
+            token: token.map(Into::into),
+            amount,
+            block_ref: [0; 8],
+            expiration: 720,
+            max_priority_fee_per_gas: 0,
+            max_fee_per_gas: 10,
+            gas: 21_000,
+            nonce: [0; 8],
+        })
+    }
+
     #[test]
     fn a_vechain_transfer_pays_what_its_view_shows() {
         let chain = Chain::Vechain;
@@ -1938,20 +2075,8 @@ mod transfer_binding_tests {
             chain,
             (OWNER, RECIPIENT, "1.5"),
             None,
-            None,
-            PreparedPayload::Vechain(crate::send::vechain::PreparedVechainTransfer {
-                chain_tag: chain.thor_network().unwrap().chain_tag(),
-                sender: OWNER.into(),
-                recipient: RECIPIENT.into(),
-                token: None,
-                amount: 1_500_000_000_000_000_000,
-                block_ref: [0; 8],
-                expiration: 720,
-                max_priority_fee_per_gas: 0,
-                max_fee_per_gas: 0,
-                gas: 21_000,
-                nonce: [0; 8],
-            }),
+            Some((210_000, FeeBound::AtMost)),
+            vechain_transfer(None, 1_500_000_000_000_000_000),
         );
         bound(
             &stored,
@@ -1965,6 +2090,30 @@ mod transfer_binding_tests {
                     vechain(s).token = Some(TOKEN.into())
                 }),
                 ("another network", &|s| vechain(s).chain_tag ^= 1),
+                ("a fee above the review", &|s| vechain(s).gas += 1),
+                ("a review stating no fee", &|s| {
+                    s.view.review.network_fee = None
+                }),
+            ],
+        );
+        let stored = transfer(
+            chain,
+            (OWNER, RECIPIENT, "1.5"),
+            Some((TOKEN, 6)),
+            Some((210_000, FeeBound::AtMost)),
+            vechain_transfer(Some(TOKEN), 1_500_000),
+        );
+        bound(
+            &stored,
+            true,
+            &[
+                ("another recipient", &|s| {
+                    vechain(s).recipient = OTHER.into()
+                }),
+                ("another amount", &|s| vechain(s).amount += 1),
+                ("another token", &|s| vechain(s).token = Some(OTHER.into())),
+                ("the coin sent instead", &|s| vechain(s).token = None),
+                ("other decimals", &|s| s.request.token_decimals = Some(18)),
             ],
         );
     }
@@ -1982,21 +2131,27 @@ mod transfer_binding_tests {
         let chain = Chain::Starknet;
         let sender = "0x001f03432e214578b6ac859bd1d282e948a615bef54feaf8da02141d42a5f5fa";
         let recipient = "0x0424e0202bce2d9abbee87ee8faa8fd416bcf02ad8fe18d66320f23b1b07fc02";
+        let payload = |token: &str, amount| {
+            PreparedPayload::Starknet(crate::send::starknet::PreparedStarknetTransfer {
+                chain_id: "SN_MAIN".into(),
+                sender: decode_address(chain, sender).unwrap(),
+                token: parse_felt(token).unwrap(),
+                recipient: decode_address(chain, recipient).unwrap(),
+                amount,
+                nonce: 3,
+                resource_bounds: crate::api::starknet_json_rpc::ResourceBounds::ZERO,
+                deployment: None,
+            })
+        };
         let stored = transfer(
             chain,
             (sender, recipient, "1.5"),
             None,
-            None,
-            PreparedPayload::Starknet(crate::send::starknet::PreparedStarknetTransfer {
-                chain_id: "SN_MAIN".into(),
-                sender: decode_address(chain, sender).unwrap(),
-                token: parse_felt(chain.starknet_network().unwrap().fee_token).unwrap(),
-                recipient: decode_address(chain, recipient).unwrap(),
-                amount: 1_500_000_000_000_000_000,
-                nonce: 3,
-                resource_bounds: crate::api::starknet_json_rpc::ResourceBounds::ZERO,
-                deployment: None,
-            }),
+            Some((0, FeeBound::AtMost)),
+            payload(
+                chain.starknet_network().unwrap().fee_token,
+                1_500_000_000_000_000_000,
+            ),
         );
         bound(
             &stored,
@@ -2009,6 +2164,31 @@ mod transfer_binding_tests {
                 ("another token", &|s| {
                     starknet(s).token = decode_address(Chain::Starknet, sender).unwrap()
                 }),
+                ("a review stating no fee", &|s| {
+                    s.view.review.network_fee = None
+                }),
+            ],
+        );
+        let contract = "0x053c91253bc9682c04929ca02ed00b3e423f6710d2ee7e0d5ebb06f3ecf368a8";
+        let stored = transfer(
+            chain,
+            (sender, recipient, "1.5"),
+            Some((contract, 6)),
+            Some((0, FeeBound::AtMost)),
+            payload(contract, 1_500_000),
+        );
+        bound(
+            &stored,
+            true,
+            &[
+                ("another recipient", &|s| {
+                    starknet(s).recipient = decode_address(Chain::Starknet, sender).unwrap()
+                }),
+                ("another amount", &|s| starknet(s).amount += 1),
+                ("another token", &|s| {
+                    starknet(s).token = decode_address(Chain::Starknet, sender).unwrap()
+                }),
+                ("other decimals", &|s| s.request.token_decimals = Some(18)),
             ],
         );
     }
@@ -2039,6 +2219,7 @@ mod transfer_binding_tests {
                     tx_index: 0,
                     lovelace: 5_000_000,
                     assets: vec![],
+                    script_size: 0,
                 }],
                 outputs: vec![
                     CardanoOutput {
@@ -2080,6 +2261,581 @@ mod transfer_binding_tests {
             ],
         );
     }
+
+    /// A Cardano asset's payment: the first output carries exactly the
+    /// amount of that asset to the recipient, and the rest returns.
+    #[test]
+    fn a_cardano_asset_payment_pays_what_its_view_shows() {
+        use crate::send::cardano::{CardanoAssetAmount, CardanoInput, CardanoOutput};
+        const ASSET: &str =
+            "d5e6bf0500378d4f0da4e8dde6becec7621cd8cbf5cbb9b87013d4cc.537061636542756430";
+        const SAME_POLICY: &str =
+            "d5e6bf0500378d4f0da4e8dde6becec7621cd8cbf5cbb9b87013d4cc.537061636542756431";
+        let held = |quantity| {
+            vec![CardanoAssetAmount {
+                asset: ASSET.into(),
+                quantity,
+            }]
+        };
+        let stored = transfer(
+            Chain::Cardano,
+            (ADA_SENDER, ADA_RECIPIENT, "1.5"),
+            Some((ASSET, 6)),
+            Some((170_000, FeeBound::Exact)),
+            PreparedPayload::Cardano(crate::send::cardano::PreparedCardanoTransaction {
+                inputs: vec![CardanoInput {
+                    address: ADA_SENDER.into(),
+                    path: None,
+                    tx_hash: "11".repeat(32),
+                    tx_index: 0,
+                    lovelace: 5_000_000,
+                    assets: held(2_000_000),
+                    script_size: 0,
+                }],
+                outputs: vec![
+                    CardanoOutput {
+                        address: ADA_RECIPIENT.into(),
+                        lovelace: 1_150_000,
+                        assets: held(1_500_000),
+                    },
+                    CardanoOutput {
+                        address: ADA_SENDER.into(),
+                        lovelace: 3_680_000,
+                        assets: held(500_000),
+                    },
+                ],
+                fee: 170_000,
+                ttl: 7200,
+                script: None,
+                message: vec![],
+                staking: None,
+            }),
+        );
+        bound(
+            &stored,
+            true,
+            &[
+                ("another recipient", &|s| {
+                    cardano(s).outputs[0].address = ADA_SENDER.into()
+                }),
+                ("another amount", &|s| {
+                    cardano(s).outputs[0].assets[0].quantity += 1
+                }),
+                ("another asset", &|s| {
+                    cardano(s).outputs[0].assets[0].asset = SAME_POLICY.into()
+                }),
+                ("an asset sent too", &|s| {
+                    cardano(s).outputs[0].assets.push(CardanoAssetAmount {
+                        asset: SAME_POLICY.into(),
+                        quantity: 1,
+                    })
+                }),
+                ("more ADA carried than shown", &|s| {
+                    cardano(s).outputs[0].lovelace += 1
+                }),
+                ("other decimals", &|s| s.request.token_decimals = Some(0)),
+            ],
+        );
+    }
+
+    /// A rune's send moves the reviewed amount of that rune to its first
+    /// output, the recipient's, and the rest to the second, the wallet's.
+    #[test]
+    fn a_rune_transfer_pays_what_its_view_shows() {
+        use crate::send::runes::{RuneId, transfer_runestone};
+        let chain = Chain::Bitcoin;
+        let stone = |rune: &str, amount, output, pointer| {
+            transfer_runestone(RuneId::parse(rune).unwrap(), amount, output, pointer)
+        };
+        let mut stored = transfer(
+            chain,
+            (BTC_SENDER, BTC_RECIPIENT, "1.5"),
+            Some(("840000:3", 2)),
+            Some((10_000, FeeBound::Exact)),
+            PreparedPayload::AccountTransfer(crate::send::account_utxo::PreparedAccountTransfer {
+                inputs: spending(chain, BTC_SENDER, 100_000),
+                outputs: vec![
+                    (script(chain, BTC_RECIPIENT), 546),
+                    (script(chain, BTC_SENDER), 546),
+                    (stone("840000:3", 150, 0, 1), 0),
+                    (script(chain, BTC_SENDER), 88_908),
+                ],
+                fee: 10_000,
+                protocol: crate::send::account_utxo::AccountProtocol::Bitcoin,
+                silent_payments: Vec::new(),
+            }),
+        );
+        stored.view.review.transfer_terms = stored.expected_transfer_terms();
+        reseal(&mut stored);
+        bound(
+            &stored,
+            true,
+            &[
+                ("another recipient", &|s| {
+                    outputs(s)[0].0 = script(Chain::Bitcoin, BTC_OTHER)
+                }),
+                ("another amount", &|s| {
+                    outputs(s)[2].0 = stone("840000:3", 151, 0, 1)
+                }),
+                ("another rune", &|s| {
+                    outputs(s)[2].0 = stone("840000:4", 150, 0, 1)
+                }),
+                ("the rest of the rune sent too", &|s| {
+                    outputs(s)[2].0 = stone("840000:3", 150, 0, 0)
+                }),
+                ("the wallet's rune output to another", &|s| {
+                    outputs(s)[1].0 = script(Chain::Bitcoin, BTC_OTHER)
+                }),
+                ("change to another", &|s| {
+                    outputs(s)[3].0 = script(Chain::Bitcoin, BTC_OTHER)
+                }),
+                ("other decimals", &|s| s.request.token_decimals = Some(0)),
+            ],
+        );
+    }
+
+    /// A jetton's payload names its master and amount; the signer reads the
+    /// recipient from the request.
+    #[test]
+    fn a_jetton_transfer_pays_what_its_view_shows() {
+        fn jetton(
+            stored: &mut StoredSend,
+        ) -> (&mut u128, &mut crate::send::ton::PreparedJettonTransfer) {
+            match &mut stored.prepared {
+                PreparedPayload::Ton {
+                    amount,
+                    jetton: Some(jetton),
+                    ..
+                } => (amount, jetton),
+                _ => unreachable!(),
+            }
+        }
+        let master = format!("0:{}", "44".repeat(32));
+        let stored = transfer(
+            Chain::Ton,
+            (
+                &format!("0:{}", "11".repeat(32)),
+                &format!("0:{}", "33".repeat(32)),
+                "1.5",
+            ),
+            Some((master.as_str(), 6)),
+            Some((
+                Chain::Ton.static_fee_units().unwrap() + 50_000_000,
+                FeeBound::Estimate,
+            )),
+            PreparedPayload::Ton {
+                seqno: 3,
+                amount: 1_500_000,
+                valid_until: 100,
+                jetton: Some(crate::send::ton::PreparedJettonTransfer {
+                    master: master.clone(),
+                    source_wallet: format!("0:{}", "55".repeat(32)),
+                    attached_nanotons: 50_000_000,
+                }),
+            },
+        );
+        bound(
+            &stored,
+            false,
+            &[
+                ("another amount", &|s| *jetton(s).0 += 1),
+                ("another jetton", &|s| {
+                    jetton(s).1.master = format!("0:{}", "66".repeat(32))
+                }),
+                ("more coin attached than the fee states", &|s| {
+                    jetton(s).1.attached_nanotons += 1
+                }),
+                ("other decimals", &|s| s.request.token_decimals = Some(9)),
+            ],
+        );
+    }
+
+    /// A NEAR token's payload names its contract, amount and the deposit
+    /// that registers the recipient.
+    #[test]
+    fn a_near_token_transfer_pays_what_its_view_shows() {
+        let stored = transfer(
+            Chain::Near,
+            ("alice.near", "bob.near", "1.5"),
+            Some(("usdt.tether-token.near", 6)),
+            Some((1_000_000_000_000_000_000, FeeBound::AtMost)),
+            PreparedPayload::Near {
+                public_key: [1; 32],
+                nonce: 3,
+                block_hash: [2; 32],
+                amount: 1_500_000,
+                token_contract: Some("usdt.tether-token.near".into()),
+                fee_budget: 1_000_000_000_000_000_000,
+                registration_deposit: Some(1_250_000_000_000_000_000_000),
+            },
+        );
+        let near =
+            |s: &mut StoredSend,
+             change: &dyn Fn(&mut u128, &mut Option<String>, &mut Option<u128>)| {
+                match &mut s.prepared {
+                    PreparedPayload::Near {
+                        amount,
+                        token_contract,
+                        registration_deposit,
+                        ..
+                    } => change(amount, token_contract, registration_deposit),
+                    _ => unreachable!(),
+                }
+            };
+        bound(
+            &stored,
+            false,
+            &[
+                ("another amount", &|s| near(s, &|amount, _, _| *amount += 1)),
+                ("another token", &|s| {
+                    near(s, &|_, token, _| *token = Some("wrap.near".into()))
+                }),
+                ("the coin sent instead", &|s| {
+                    near(s, &|_, token, _| *token = None)
+                }),
+                ("another deposit than shown", &|s| {
+                    near(s, &|_, _, deposit| *deposit = Some(1))
+                }),
+                ("other decimals", &|s| s.request.token_decimals = Some(24)),
+            ],
+        );
+    }
+
+    /// A TRC-20 and a TRC-10 transfer's raw transactions are built again
+    /// from the view and compared.
+    #[test]
+    fn a_tron_token_transfer_pays_what_its_view_shows() {
+        use crate::send::tron::{TRC20_FEE_LIMIT_SUN, Transfer, prepare_transfer};
+        const SENDER: &str = "THHsfg2eNiv6MSXC4y5d4t5wkvRVADRKiF";
+        const RECIPIENT: &str = "T9yD14Nj9j7xAB4dbGeiX9h8unkKHxuWwb";
+        const USDT: &str = "TR7NHqjeKQxGTCi8q8ZY4pL8otSzgjLj6t";
+        fn block() -> crate::api::tron_http::BlockReference {
+            // A block id starts with its number, big-endian.
+            let mut id = [7; 32];
+            id[..8].copy_from_slice(&70_000_000u64.to_be_bytes());
+            crate::api::tron_http::BlockReference {
+                number: 70_000_000,
+                id,
+                timestamp_ms: 1_700_000_000_000,
+            }
+        }
+        fn paying(s: &mut StoredSend, transfer: Transfer<'_>) {
+            s.prepared =
+                PreparedPayload::Tron(prepare_transfer(SENDER, transfer, block()).unwrap());
+        }
+        let trc20 = |to, amount| Transfer::Token {
+            contract: USDT,
+            to,
+            amount,
+            fee_limit: TRC20_FEE_LIMIT_SUN,
+        };
+        let stored = transfer(
+            Chain::Tron,
+            (SENDER, RECIPIENT, "1.5"),
+            Some((USDT, 6)),
+            None,
+            PreparedPayload::Tron(
+                prepare_transfer(SENDER, trc20(RECIPIENT, 1_500_000), block()).unwrap(),
+            ),
+        );
+        bound(
+            &stored,
+            true,
+            &[
+                ("another recipient", &|s| paying(s, trc20(USDT, 1_500_000))),
+                ("another amount", &|s| {
+                    paying(s, trc20(RECIPIENT, 1_500_001))
+                }),
+                ("another token", &|s| {
+                    paying(
+                        s,
+                        Transfer::Token {
+                            contract: SENDER,
+                            to: RECIPIENT,
+                            amount: 1_500_000,
+                            fee_limit: TRC20_FEE_LIMIT_SUN,
+                        },
+                    )
+                }),
+                ("a higher fee limit", &|s| {
+                    paying(
+                        s,
+                        Transfer::Token {
+                            contract: USDT,
+                            to: RECIPIENT,
+                            amount: 1_500_000,
+                            fee_limit: TRC20_FEE_LIMIT_SUN + 1,
+                        },
+                    )
+                }),
+                ("other decimals", &|s| s.request.token_decimals = Some(18)),
+            ],
+        );
+        let trc10 = |asset_id, to, amount| Transfer::Trc10 {
+            asset_id,
+            to,
+            amount,
+        };
+        let stored = transfer(
+            Chain::Tron,
+            (SENDER, RECIPIENT, "1.5"),
+            Some(("1002000", 6)),
+            None,
+            PreparedPayload::Tron(
+                prepare_transfer(SENDER, trc10("1002000", RECIPIENT, 1_500_000), block()).unwrap(),
+            ),
+        );
+        bound(
+            &stored,
+            true,
+            &[
+                ("another recipient", &|s| {
+                    paying(s, trc10("1002000", USDT, 1_500_000))
+                }),
+                ("another amount", &|s| {
+                    paying(s, trc10("1002000", RECIPIENT, 1_500_001))
+                }),
+                ("another asset", &|s| {
+                    paying(s, trc10("1002001", RECIPIENT, 1_500_000))
+                }),
+                ("other decimals", &|s| s.request.token_decimals = Some(0)),
+            ],
+        );
+    }
+
+    /// An Aptos fungible asset's and a coin type's messages are built again
+    /// from the view and compared.
+    #[test]
+    fn an_aptos_token_transfer_pays_what_its_view_shows() {
+        let sender = format!("0x{}", "11".repeat(32));
+        let recipient = format!("0x{}", "22".repeat(32));
+        let other = format!("0x{}", "33".repeat(32));
+        let asset = format!("0x{}", "44".repeat(32));
+        let coin = format!("{asset}::coin::USDC");
+        for (token, another) in [
+            (asset.as_str(), other.as_str()),
+            (coin.as_str(), "0x1::aptos_coin::AptosCoin"),
+        ] {
+            let payload = |to: &str, amount, token: &str| {
+                PreparedPayload::Aptos(
+                    crate::send::aptos::prepare_token_transfer(
+                        &sender,
+                        to,
+                        amount,
+                        3,
+                        100,
+                        2_000,
+                        1_700_000_000,
+                        Chain::Aptos.aptos_chain_id().unwrap(),
+                        token,
+                    )
+                    .unwrap(),
+                )
+            };
+            let stored = transfer(
+                Chain::Aptos,
+                (&sender, &recipient, "1.5"),
+                Some((token, 6)),
+                Some((200_000, FeeBound::AtMost)),
+                payload(&recipient, 1_500_000, token),
+            );
+            bound(
+                &stored,
+                true,
+                &[
+                    ("another recipient", &|s| {
+                        s.prepared = payload(&other, 1_500_000, token)
+                    }),
+                    ("another amount", &|s| {
+                        s.prepared = payload(&recipient, 1_500_001, token)
+                    }),
+                    ("another token", &|s| {
+                        s.prepared = payload(&recipient, 1_500_000, another)
+                    }),
+                    ("other decimals", &|s| s.request.token_decimals = Some(8)),
+                ],
+            );
+        }
+    }
+
+    /// An SPL token's message is compiled again from the view and compared,
+    /// and the token the payload names is the view's.
+    #[test]
+    fn a_solana_token_transfer_pays_what_its_view_shows() {
+        use crate::send::solana_token::PreparedSolanaTokenTransfer;
+        const PAYER: [u8; 32] = [1; 32];
+        const RECIPIENT: [u8; 32] = [2; 32];
+        const MINT: &str = "EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v";
+        const OTHER_MINT: &str = "Es9vMFrzaCERmJfrF4H2FYD4KCoNkY11McCe8BenwNYB";
+        fn blockhash() -> String {
+            bs58::encode([3; 32]).into_string()
+        }
+        fn paying(recipient: [u8; 32], mint: &str, amount: u64) -> PreparedPayload {
+            let token = PreparedSolanaTokenTransfer {
+                mint: mint.into(),
+                program: "TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA".into(),
+                decimals: 6,
+                amount,
+                fee: None,
+                hook: None,
+                account_rent: None,
+            };
+            PreparedPayload::Solana(crate::send::solana::PreparedSolanaTransaction {
+                payer: PAYER,
+                blockhash: blockhash(),
+                last_valid_block_height: 150,
+                blockhash_slot: 1,
+                message: token.message(&PAYER, &recipient, &blockhash()).unwrap(),
+                account_seed: None,
+                network_fee: None,
+                stake_rent: None,
+                token: Some(token),
+            })
+        }
+        let stored = transfer(
+            Chain::Solana,
+            (
+                &bs58::encode(PAYER).into_string(),
+                &bs58::encode(RECIPIENT).into_string(),
+                "1.5",
+            ),
+            Some((MINT, 6)),
+            Some((5_000, FeeBound::Estimate)),
+            paying(RECIPIENT, MINT, 1_500_000),
+        );
+        bound(
+            &stored,
+            true,
+            &[
+                ("another recipient", &|s| {
+                    s.prepared = paying([4; 32], MINT, 1_500_000)
+                }),
+                ("another amount", &|s| {
+                    s.prepared = paying(RECIPIENT, MINT, 1_500_001)
+                }),
+                ("another token", &|s| {
+                    s.prepared = paying(RECIPIENT, OTHER_MINT, 1_500_000)
+                }),
+                ("another message under the token shown", &|s| {
+                    let PreparedPayload::Solana(other) = paying([4; 32], MINT, 1_500_000) else {
+                        unreachable!()
+                    };
+                    match &mut s.prepared {
+                        PreparedPayload::Solana(prepared) => prepared.message = other.message,
+                        _ => unreachable!(),
+                    }
+                }),
+                ("other decimals", &|s| s.request.token_decimals = Some(9)),
+            ],
+        );
+    }
+
+    fn substrate(
+        stored: &mut StoredSend,
+    ) -> &mut crate::send::polkadot::PreparedPolkadotTransaction {
+        match &mut stored.prepared {
+            PreparedPayload::Substrate(prepared) => prepared,
+            _ => unreachable!(),
+        }
+    }
+
+    /// A Substrate transfer's call is encoded again from the view and
+    /// compared, the coin's and an asset's.
+    #[test]
+    fn a_substrate_transfer_pays_what_its_view_shows() {
+        use crate::api::substrate_json_rpc::AssetTransferCall;
+        use crate::send::polkadot::{
+            PreparedAssetTransfer, PreparedPolkadotTransaction, asset_transfer_call,
+            native_transfer_call,
+        };
+        let chain = Chain::Polkadot;
+        let address = |key: [u8; 32]| {
+            crate::derivation::primitives::encode_ss58(&key, chain.ss58_prefix().unwrap())
+        };
+        let (sender, recipient) = (address([1; 32]), address([2; 32]));
+        let runtime = crate::api::substrate_json_rpc::tests::runtime_fixture(chain);
+        let payload = |call_data, amount, asset| {
+            PreparedPayload::Substrate(PreparedPolkadotTransaction {
+                runtime: runtime.clone(),
+                sender: [1; 32],
+                call_data,
+                nonce: 3,
+                amount,
+                asset,
+                fee: 160_000_000,
+                finalized_number: 1_000,
+                finalized_hash: [3; 32],
+                era_period: 512,
+            })
+        };
+        let coin = |to: [u8; 32], amount| native_transfer_call(&runtime, &to, amount);
+        let stored = transfer(
+            chain,
+            (&sender, &recipient, "1.5"),
+            None,
+            Some((160_000_000, FeeBound::Estimate)),
+            payload(coin([2; 32], 15_000_000_000), 15_000_000_000, None),
+        );
+        bound(
+            &stored,
+            true,
+            &[
+                ("another recipient", &|s| {
+                    substrate(s).call_data = coin([4; 32], 15_000_000_000)
+                }),
+                ("another amount", &|s| {
+                    substrate(s).call_data = coin([2; 32], 15_000_000_001)
+                }),
+                ("another call", &|s| substrate(s).call_data[1] ^= 1),
+                ("bytes after the call", &|s| substrate(s).call_data.push(0)),
+                ("another sender", &|s| substrate(s).sender = [4; 32]),
+                ("a fee above the review", &|s| substrate(s).fee += 1),
+            ],
+        );
+
+        let asset = |id, to: [u8; 32], amount| {
+            let asset = PreparedAssetTransfer {
+                id,
+                recipient: to,
+                amount,
+                decimals: 6,
+            };
+            let call = AssetTransferCall {
+                pallet: 50,
+                call: 8,
+            };
+            payload(asset_transfer_call(call, &asset), 0, Some(asset))
+        };
+        let stored = transfer(
+            chain,
+            (&sender, &recipient, "1.5"),
+            Some(("1984", 6)),
+            Some((160_000_000, FeeBound::Estimate)),
+            asset(1984, [2; 32], 1_500_000),
+        );
+        bound(
+            &stored,
+            true,
+            &[
+                ("another recipient", &|s| {
+                    s.prepared = asset(1984, [4; 32], 1_500_000)
+                }),
+                ("another amount", &|s| {
+                    s.prepared = asset(1984, [2; 32], 1_500_001)
+                }),
+                ("another asset", &|s| {
+                    s.prepared = asset(1337, [2; 32], 1_500_000)
+                }),
+                ("a call the payload's asset does not name", &|s| {
+                    let PreparedPayload::Substrate(other) = asset(1984, [4; 32], 1_500_000) else {
+                        unreachable!()
+                    };
+                    substrate(s).call_data = other.call_data;
+                }),
+                ("other decimals", &|s| s.request.token_decimals = Some(10)),
+            ],
+        );
+    }
 }
 
 mod high_fee_tests {
@@ -2110,6 +2866,7 @@ mod high_fee_tests {
             coins: Vec::new(),
             additional_payments: Vec::new(),
             fee_priority: None,
+            expires_at: None,
         }
     }
 
@@ -2321,6 +3078,7 @@ mod high_fee_tests {
                 amount: fee.into(),
                 bound: FeeBound::Estimate,
                 value: None,
+                ceiling: None,
             }),
             ..SendArtifactReview::default()
         }
@@ -2339,6 +3097,7 @@ mod high_fee_tests {
                 amount: "0.01".into(),
                 bound: FeeBound::AtMost,
                 value: Some(15.0),
+                ceiling: None,
             })
         );
         assert_eq!(coin.review.total.as_deref(), Some("1.01"));
@@ -2417,10 +3176,12 @@ mod high_fee_tests {
             WalletOperation::ReplaceTransaction {
                 replaced: text(),
                 cancel: false,
+                asset: None,
             },
             WalletOperation::ReplaceTransaction {
                 replaced: text(),
                 cancel: true,
+                asset: None,
             },
             WalletOperation::ChildPaysForParent {
                 parent: text(),
@@ -2434,6 +3195,7 @@ mod high_fee_tests {
             WalletOperation::RevokeApproval {
                 token: text(),
                 spender: text(),
+                approval: crate::api::evm_approvals::ApprovalKind::Allowance,
             },
             WalletOperation::CloseAccount {
                 destination: text(),

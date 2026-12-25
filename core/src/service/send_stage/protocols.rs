@@ -3,7 +3,7 @@
 //! sibling under `send_stage` (NEAR's in `near`); the UTXO family's are in
 //! `utxo`, `litecoin` and `peercoin`.
 use super::*;
-use crate::api::endpoint::EndpointApi;
+use crate::api::endpoint::{Endpoint, EndpointApi};
 use crate::api::error::ApiError;
 use crate::send::payload::{PreparedSubmission, SignedPayload};
 use crate::send::payment_memo::PaymentMemo;
@@ -22,6 +22,27 @@ pub(super) struct StagedAmount {
 /// refused where it does not fit.
 pub(super) fn protocol_u64(amount: u128) -> Result<u64, SpectraBridgeError> {
     u64::try_from(amount).map_err(|_| SpectraBridgeError::failure("Amount exceeds protocol range"))
+}
+
+/// Refuse a node's newest block where its `timestamp`, in Unix seconds, is
+/// more than `tolerance` seconds from `device`, this device's clock. One
+/// ahead of the clock has not happened yet: a transaction valid from it is
+/// refused now and valid later. One far behind is of a node that has stopped
+/// following the chain.
+pub(super) fn within_chain_time(
+    chain: Chain,
+    timestamp: i64,
+    device: i64,
+    tolerance: u64,
+) -> Result<(), SpectraBridgeError> {
+    let apart = timestamp.abs_diff(device);
+    if apart > tolerance {
+        return Err(SpectraBridgeError::failed(
+            "This device's clock is %@ seconds from %@'s network time; check the clock and the network's endpoint.",
+            [apart.to_string(), chain.chain_display_name().to_string()],
+        ));
+    }
+    Ok(())
 }
 
 /// Refuse a transaction that pays `priced`, in the network's smallest unit,
@@ -139,7 +160,9 @@ impl WalletService {
             PreparedPayload::Near { .. }
             | PreparedPayload::NearFunctionCall(_)
             | PreparedPayload::NearDeleteKey(_) => self.validate_near_state(stored).await?,
-            PreparedPayload::AccountTransfer(_) => self.validate_replacement_state(stored).await?,
+            PreparedPayload::AccountTransfer(_)
+            | PreparedPayload::Litecoin(_)
+            | PreparedPayload::Peercoin(_) => self.validate_replacement_state(stored).await?,
             _ => {}
         }
         Ok(())
@@ -438,16 +461,14 @@ impl WalletService {
     }
 
     /// Whether the network can no longer include `stored`'s signed
-    /// transaction: its ledger, block reference or time window has passed.
+    /// transaction: its ledger, block reference or time window has passed, or
+    /// a Bitcoin stake's registration, without which it is never sent.
     /// False for a transaction that carries no expiry.
     pub(in crate::service) async fn signed_send_expired(
         &self,
         chain: Chain,
         stored: &StoredSend,
     ) -> Result<bool, SpectraBridgeError> {
-        let endpoints = self
-            .endpoints_for(chain, &[EndpointCapability::Verification])
-            .await?;
         let expired = match &stored.prepared {
             PreparedPayload::Ton { .. } => self.ton_signature_expired(stored).await?,
             PreparedPayload::Tron(_) => self.tron_signature_expired(stored).await?,
@@ -486,15 +507,21 @@ impl WalletService {
             | PreparedPayload::NearDeleteKey(_) => {
                 self.near_signature_expired(chain, stored).await?
             }
+            PreparedPayload::Babylon(crate::staking::babylon::PreparedBabylon::Stake(stake)) => {
+                stored.view.attempts.is_empty() && self.babylon_stake_expired(chain, stake).await?
+            }
             PreparedPayload::AccountTransfer(p) => match p.protocol {
                 crate::send::account_utxo::AccountProtocol::Zcash {
                     expiry_height,
                     upgrade,
                 } => {
-                    let (height, branch) = BlockbookClient::new(endpoints, chain)
-                        .zcash_context()
-                        .await?;
-                    height >= expiry_height || branch != upgrade.consensus_branch_id
+                    let signed_for = upgrade.consensus_branch_id;
+                    self.agreed_expiry(chain, |node| async move {
+                        let (height, branch) =
+                            BlockbookClient::new(node, chain).zcash_context().await?;
+                        Ok(height >= expiry_height || branch != signed_for)
+                    })
+                    .await?
                 }
                 _ => false,
             },
@@ -515,22 +542,131 @@ impl WalletService {
                     &chain.zcash_network()?,
                     raw,
                 )?;
+                let api = EndpointApi::Lightwalletd;
                 let lightwalletd = self
-                    .api_endpoints(
-                        chain,
-                        EndpointApi::Lightwalletd,
-                        &[EndpointCapability::History],
-                    )
-                    .await?;
-                let tip = crate::api::lightwalletd::LightwalletdClient::new(Arc::new(lightwalletd))
-                    .session_on(chain)
-                    .await?
-                    .tip;
-                expiry != 0 && tip >= expiry
+                    .configured_api_endpoints(chain, api, &[EndpointCapability::History])
+                    .await
+                    .into_iter()
+                    .map(|url| Endpoint { api, url })
+                    .collect();
+                expiry != 0
+                    && self
+                        .agreed_expiry_among(chain, lightwalletd, |node| async move {
+                            let client = crate::api::lightwalletd::LightwalletdClient::new(node);
+                            Ok(client.session_on(chain).await?.tip >= expiry)
+                        })
+                        .await?
             }
             _ => false,
         };
         Ok(expired)
+    }
+
+    /// Of the first two servers to answer `read`, the answer whose `height`
+    /// is lower, for the newest block a transaction is not valid before. A
+    /// server can state one the network has not reached and date it now, but
+    /// not where another answers. One server's answer stands where no other
+    /// gives one in time.
+    pub(super) async fn lowest_of_two<T, F, Fut>(
+        &self,
+        chain: Chain,
+        height: impl Fn(&T) -> u64,
+        read: F,
+    ) -> Result<T, SpectraBridgeError>
+    where
+        F: Fn(Arc<Vec<String>>) -> Fut,
+        Fut: std::future::Future<Output = Result<T, SpectraBridgeError>>,
+    {
+        let nodes = self
+            .configured_chain_endpoints(chain, &[EndpointCapability::Verification])
+            .await;
+        let urls: Vec<String> = nodes.iter().map(|node| node.url.clone()).collect();
+        let (nodes, read) = (&nodes, &read);
+        let mut asked = crate::api::http::answers(
+            &urls,
+            crate::api::http::WEIGHED_WITHIN,
+            |given: &[T], _| given.len() > 1,
+            |url| async move {
+                self.require_named(chain, nodes, &url).await?;
+                read(Arc::new(vec![url])).await
+            },
+        )
+        .await;
+        asked
+            .given
+            .into_iter()
+            .min_by_key(height)
+            .ok_or_else(|| asked.failed.pop().unwrap_or(ApiError::NoEndpoint.into()))
+    }
+
+    /// Refuse the one of `nodes` at `url` where it names another network than
+    /// `chain`'s, or none: a server that names none may be ahead on another.
+    async fn require_named(
+        &self,
+        chain: Chain,
+        nodes: &[Endpoint],
+        url: &str,
+    ) -> Result<(), ApiError> {
+        let node = nodes
+            .iter()
+            .find(|node| node.url == url)
+            .ok_or(ApiError::NoEndpoint)?;
+        if !self.network_checks.names(chain, node).await?
+            && crate::api::network::asks_network(node.api)
+        {
+            return Err(ApiError::decode("The endpoint does not name its network"));
+        }
+        Ok(())
+    }
+
+    /// [`Self::agreed_expiry_among`] the nodes sends on `chain` are checked
+    /// through.
+    pub(super) async fn agreed_expiry<F, Fut>(
+        &self,
+        chain: Chain,
+        expired: F,
+    ) -> Result<bool, SpectraBridgeError>
+    where
+        F: Fn(Arc<Vec<String>>) -> Fut,
+        Fut: std::future::Future<Output = Result<bool, ApiError>>,
+    {
+        let nodes = self
+            .configured_chain_endpoints(chain, &[EndpointCapability::Verification])
+            .await;
+        self.agreed_expiry_among(chain, nodes, expired).await
+    }
+
+    /// Whether a signed send has expired, as `expired` reads it from one of
+    /// `nodes`. One server's word that it has not is enough: the send is
+    /// only held a little longer. That it has frees its coins and its nonce
+    /// for another send, which the first could still double, so it takes two
+    /// servers, or the only one there is.
+    async fn agreed_expiry_among<F, Fut>(
+        &self,
+        chain: Chain,
+        nodes: Vec<Endpoint>,
+        expired: F,
+    ) -> Result<bool, SpectraBridgeError>
+    where
+        F: Fn(Arc<Vec<String>>) -> Fut,
+        Fut: std::future::Future<Output = Result<bool, ApiError>>,
+    {
+        let urls: Vec<String> = nodes.iter().map(|node| node.url.clone()).collect();
+        let (nodes, expired) = (&nodes, &expired);
+        let asked = crate::api::http::answers(
+            &urls,
+            crate::api::http::AGREED_WITHIN,
+            |said: &[bool], _| said.len() > 1 || said.contains(&false),
+            |url| async move {
+                self.require_named(chain, nodes, &url).await?;
+                expired(Arc::new(vec![url])).await
+            },
+        )
+        .await;
+        if asked.given.len() > 1 || asked.given.contains(&false) {
+            return Ok(!asked.given.contains(&false));
+        }
+        Ok(asked.only()?)
     }
 }
 

@@ -73,8 +73,9 @@ pub fn derivation_profile_of_path(chain: Chain, path: &str) -> Option<Derivation
     chain.derivation_profiles().into_iter().find_map(|profile| {
         let (template, account_at) = profile_template(chain, profile)?;
         // The account segment is hardened where the template's is: BIP-44's
-        // account, or the last, unhardened address index VeChainThor's,
-        // Ready's and Hedera's ECDSA wallets number accounts with.
+        // account, or the last, unhardened address index MetaMask,
+        // VeChainThor's, Ready's and Hedera's ECDSA wallets number accounts
+        // with.
         let matches =
             segments.len() == template.len()
                 && segments[account_at].is_hardened == template[account_at].is_hardened
@@ -294,13 +295,17 @@ mod tests {
     }
 
     /// A profile's account index moves exactly one segment, and the path
-    /// reads back as the profile and account it came from.
+    /// reads back as the profile and account it came from; one two profiles
+    /// share, an EVM network's first account, is the default's.
     #[test]
     fn every_profile_path_reads_back_as_its_profile_and_account() {
         for chain in Chain::all() {
             for profile in chain.derivation_profiles() {
                 for account in [0, 1, 7] {
                     let path = derivation_profile_path(chain, profile, account).unwrap();
+                    let default = chain.derivation_profiles()[0];
+                    let shared = derivation_profile_path(chain, default, account).unwrap() == path;
+                    let profile = if shared { default } else { profile };
                     assert_eq!(
                         derivation_profile_of_path(chain, &path),
                         Some(DerivationProfileChoice { profile, account }),
@@ -387,7 +392,7 @@ mod tests {
                         expected.to_string()
                     };
                     assert_eq!(expected, stored, "{chain} {path}");
-                    listed.insert((chain.str_id(), account, path));
+                    listed.insert((chain.str_id(), account, profile));
                 }
             }
         }

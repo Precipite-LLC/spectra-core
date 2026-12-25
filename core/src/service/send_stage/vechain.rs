@@ -3,9 +3,10 @@
 //! a VET transfer draws on two balances and a VTHO transfer on one.
 use std::sync::Arc;
 
-use super::protocols::{StagedAmount, require_reviewed_fee};
+use super::protocols::{StagedAmount, require_reviewed_fee, within_chain_time};
 use super::*;
 use crate::api::thor_rest::{ThorBlock, ThorCall, ThorClient};
+use crate::registry::THOR_BLOCK_INTERVAL_SECS;
 use crate::send::payload::SignedPayload;
 use crate::send::preview_types::SendPreview;
 use crate::send::vechain::{PreparedVechainTransfer, VechainTransferTerms};
@@ -73,6 +74,16 @@ fn fee_of(gas: u64, per_gas: u128) -> Result<u128, SpectraBridgeError> {
         .ok_or_else(|| SpectraBridgeError::failure("Fee overflow"))
 }
 
+/// How far, in seconds, the best block a node states may be from this
+/// device's clock: six block slots, for a clock some seconds off and a slot
+/// or two that no block filled.
+const CHAIN_TIME_TOLERANCE_SECS: u64 = 60;
+
+/// How far below a transfer's block reference the best block may be when the
+/// transfer is signed, for a node that trails the one it was built from: the
+/// blocks of [`CHAIN_TIME_TOLERANCE_SECS`].
+const TRAILING_BLOCKS: u32 = 6;
+
 /// The clause `prepared` carries, as a node simulates it.
 fn call_of(clause: &(String, u128, Vec<u8>)) -> ThorCall<'_> {
     ThorCall {
@@ -89,6 +100,31 @@ impl WalletService {
         needs: &[EndpointCapability],
     ) -> Result<ThorClient, SpectraBridgeError> {
         Ok(ThorClient::new(self.endpoints_for(chain, needs).await?))
+    }
+
+    /// The best block a transfer is built on, whose number a block must have
+    /// reached to include it (`Transaction.BlockRef`; thor's validator
+    /// refuses it in one below, and its pool holds it until then). A server
+    /// that states a block the network has not reached has a transfer signed
+    /// that is refused now and valid later, so the block is dated within
+    /// [`CHAIN_TIME_TOLERANCE_SECS`] of this device's clock, its number is no
+    /// more than the slots since the network's launch, and of two servers'
+    /// the lower is taken.
+    async fn current_block(&self, chain: Chain) -> Result<ThorBlock, SpectraBridgeError> {
+        let launch = chain.thor_network()?.launch_time;
+        let number = |block: &ThorBlock| u64::from(block.number);
+        self.lowest_of_two(chain, number, |node| async move {
+            let block = ThorClient::new(node).fetch_best_block().await?;
+            let device = crate::wallet_db::now_secs();
+            within_chain_time(chain, block.timestamp, device, CHAIN_TIME_TOLERANCE_SECS)?;
+            if block.timestamp - launch < i64::from(block.number) * THOR_BLOCK_INTERVAL_SECS {
+                return Err(SpectraBridgeError::failure(
+                    "VeChainThor node states a block the network cannot have reached",
+                ));
+            }
+            Ok::<_, SpectraBridgeError>(block)
+        })
+        .await
     }
 
     /// Refuse a transfer the sender's balances cannot pay: the amount from
@@ -156,7 +192,7 @@ impl WalletService {
             ));
         }
         let client = ThorClient::new(Arc::clone(&staged.eps));
-        let block = client.fetch_best_block().await?;
+        let block = self.current_block(chain).await?;
         let (base_fee, tip) = bounded_fees(&block, client.fetch_priority_fee().await?)?;
         let max_fee = max_fee_per_gas(base_fee, tip)
             .ok_or_else(|| SpectraBridgeError::failure("Fee overflow"))?;
@@ -194,7 +230,8 @@ impl WalletService {
     }
 
     /// Recheck a prepared transfer against the chain: the same network, a
-    /// block still within its expiration, and balances that still pay it.
+    /// block the network has reached and still within its expiration, and
+    /// balances that still pay it.
     pub(super) async fn validate_vechain_state(
         &self,
         chain: Chain,
@@ -217,10 +254,15 @@ impl WalletService {
                 "VeChainThor transaction was prepared for another network",
             ));
         }
-        let block = client.fetch_best_block().await?;
+        let block = self.current_block(chain).await?;
         if u64::from(block.number) >= prepared.last_block() {
             return Err(SpectraBridgeError::failure(
                 "VeChainThor transaction expired; build and review again",
+            ));
+        }
+        if prepared.first_block() > u64::from(block.number.saturating_add(TRAILING_BLOCKS)) {
+            return Err(SpectraBridgeError::failure(
+                "VeChainThor transaction is valid only from a block the network has not reached; build and review again",
             ));
         }
         self.require_vechain_funds(
@@ -260,10 +302,11 @@ impl WalletService {
         let PreparedPayload::Vechain(prepared) = &stored.prepared else {
             return Ok(false);
         };
-        let client = self
-            .thor_client(chain, &[EndpointCapability::Verification])
-            .await?;
-        Ok(u64::from(client.fetch_best_block().await?.number) >= prepared.last_block())
+        self.agreed_expiry(chain, |node| async move {
+            let best = ThorClient::new(node).fetch_best_block().await?;
+            Ok(u64::from(best.number) >= prepared.last_block())
+        })
+        .await
     }
 
     /// Whether a signed transaction that a status read did not find landed:

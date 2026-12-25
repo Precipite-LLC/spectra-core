@@ -470,7 +470,7 @@ impl WalletService {
         // fails the others.
         let networks: std::collections::BTreeSet<Chain> = networks.into_values().collect();
         for network in networks {
-            self.settle_evm_sends(network, None).await?;
+            self.settle_nonce_sends(network, None).await?;
         }
         Ok(HistoryRefreshOutcome {
             wallets_refreshed,

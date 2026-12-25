@@ -8,8 +8,7 @@ use spectra_core::send::SendExecutionRequest;
 use spectra_core::send::ethereum::{EvmCustomFeeConfiguration, EvmSendOverridesInput};
 use spectra_core::service::OwnedReplacementDraft;
 
-use super::{ArtifactReport, ArtifactsReport, BroadcastReport, MemoArgs};
-use crate::cmd::resolve_chain;
+use super::{ArtifactReport, BroadcastReport, MemoArgs, StoredSendsReport};
 use crate::ctx::{Ctx, PasswordArgs, RegistrationPasswordArgs, WalletArg};
 use crate::error::{CliError, CliResult};
 use crate::out::{self, Out, Report};
@@ -38,6 +37,9 @@ pub struct BuildArgs {
     priority_fee_gwei: Option<String>,
     #[command(flatten)]
     memo: MemoArgs,
+    /// When the scanned code this pays expires, as `send scan` gives it.
+    #[arg(long, value_name = "UNIX_SECONDS")]
+    expires_at: Option<u64>,
 }
 
 #[derive(Args)]
@@ -97,13 +99,14 @@ pub fn build(ctx: &Ctx, out: Out, args: BuildArgs) -> CliResult<()> {
         coins: Vec::new(),
         additional_payments: Vec::new(),
         fee_priority: None,
+        expires_at: args.expires_at,
     }))?;
     out.report(&ArtifactReport { artifact })
 }
 
 pub fn list(ctx: &Ctx, out: Out) -> CliResult<()> {
-    let artifacts = ctx.rt.block_on(ctx.service()?.list_sends())?;
-    out.report(&ArtifactsReport { artifacts })
+    let stored = ctx.rt.block_on(ctx.service()?.stored_sends())?;
+    out.report(&StoredSendsReport { stored })
 }
 
 pub fn inspect(ctx: &Ctx, out: Out, transaction_id: String) -> CliResult<()> {
@@ -243,6 +246,21 @@ pub fn bump_fee(ctx: &Ctx, out: Out, args: BumpFeeArgs) -> CliResult<()> {
     out.report(&super::ArtifactReport { artifact })
 }
 
+pub fn outbid(ctx: &Ctx, out: Out, transaction_id: String, cancel: bool) -> CliResult<()> {
+    let artifact = ctx.rt.block_on(
+        ctx.service()?
+            .build_nonce_replacement(transaction_id, cancel),
+    )?;
+    out.report(&super::ArtifactReport { artifact })
+}
+
+pub fn cancel(ctx: &Ctx, out: Out, transaction_id: String) -> CliResult<()> {
+    let artifact = ctx
+        .rt
+        .block_on(ctx.service()?.build_send_cancel(transaction_id))?;
+    out.report(&super::ArtifactReport { artifact })
+}
+
 #[derive(clap::Args)]
 pub struct CpfpArgs {
     #[command(flatten)]
@@ -276,10 +294,10 @@ pub fn cpfp(ctx: &Ctx, out: Out, args: CpfpArgs) -> CliResult<()> {
     out.report(&super::ArtifactReport { artifact })
 }
 
-/// The endpoints a send on a network goes to, in the order it tries them.
+/// The servers a staged transaction can be broadcast to.
 #[derive(Serialize)]
 struct ConfiguredEndpointsReport {
-    chain: &'static str,
+    transaction_id: String,
     endpoints: Vec<String>,
 }
 
@@ -292,11 +310,12 @@ impl Report for ConfiguredEndpointsReport {
     }
 }
 
-pub fn configured_endpoints(ctx: &Ctx, out: Out, chain: &str) -> CliResult<()> {
-    let chain = resolve_chain(chain)?;
-    let endpoints = ctx.rt.block_on(ctx.service()?.send_endpoints(chain))?;
+pub fn configured_endpoints(ctx: &Ctx, out: Out, transaction_id: String) -> CliResult<()> {
+    let endpoints = ctx
+        .rt
+        .block_on(ctx.service()?.send_endpoints(transaction_id.clone()))?;
     out.report(&ConfiguredEndpointsReport {
-        chain: chain.str_id(),
+        transaction_id,
         endpoints,
     })
 }

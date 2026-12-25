@@ -246,8 +246,9 @@ pub enum DerivationProfile {
     /// Hedera's ECDSA secp256k1 key along its own coin type, as its SDK's
     /// `toStandardECDSAsecp256k1PrivateKey` derives it.
     Ecdsa,
-    /// An ECDSA secp256k1 key along Ethereum's path, as MetaMask derives it:
-    /// a Hedera account keyed from a phrase an EVM wallet restores.
+    /// An ECDSA secp256k1 key along Ethereum's path, its accounts numbered by
+    /// the last index as MetaMask numbers them: a second account of an EVM
+    /// wallet, or a Hedera account keyed from a phrase an EVM wallet restores.
     Evm,
 }
 

@@ -16,6 +16,10 @@ pub struct ToncenterV3Client {
 #[derive(Clone)]
 pub(crate) struct TonTransferExpectation {
     pub owner: String,
+    /// The contracts the payment passes on its way, each sending the next a
+    /// message, in order: those of a multisig's order, whose transfer the
+    /// last sends. Empty for the owner's own payment.
+    pub via: Vec<String>,
     pub recipient: String,
     pub amount: u128,
     pub jetton: Option<TonJettonExpectation>,
@@ -594,8 +598,25 @@ fn trace_status(
     }
     let owner = raw_address(&expected.owner)?;
     let recipient = raw_address(&expected.recipient)?;
+    // A contract that refused what reached it sends the next one nothing, or
+    // returns the message to one it came from.
+    let mut payer = root;
+    for contract in &expected.via {
+        let Some(message) = find_message(payer, &raw_address(contract)?, None)?
+            .filter(|message| message["bounced"].as_bool() != Some(true))
+        else {
+            return Ok(outcome(false));
+        };
+        let Some(receiver) = message_receiver(transactions, message)? else {
+            return Ok(TransactionStatus::Pending);
+        };
+        if !committed(receiver)? {
+            return Ok(TransactionStatus::Pending);
+        }
+        payer = receiver;
+    }
     let Some(jetton) = &expected.jetton else {
-        let Some(message) = find_message(root, &recipient, None)? else {
+        let Some(message) = find_message(payer, &recipient, None)? else {
             return Ok(outcome(false));
         };
         if message["value"]
@@ -942,6 +963,7 @@ mod transaction_status_tests {
         let action = &response["traces"][0]["actions"][0]["details"];
         let expected = TonTransferExpectation {
             owner: raw_address(action["sender"].as_str().unwrap()).unwrap(),
+            via: Vec::new(),
             recipient: raw_address(action["receiver"].as_str().unwrap()).unwrap(),
             amount: action["amount"].as_str().unwrap().parse().unwrap(),
             jetton: Some(TonJettonExpectation {

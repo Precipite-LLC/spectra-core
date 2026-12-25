@@ -354,7 +354,7 @@ chain_id = "cronos-testnet"
 decimals = 18
 
 [[tokens]]
-id = "zksync-era-sepolia"
+id = "zksync-era-testnet"
 symbol = "tETH"
 name = "Test Ethereum"
 coingecko_id = ""
@@ -364,8 +364,8 @@ artwork_name = "zksyncera"
 tags = []
 
 [[deployments]]
-token_id = "zksync-era-sepolia"
-chain_id = "zksync-era-sepolia"
+token_id = "zksync-era-testnet"
+chain_id = "zksync-era-testnet"
 decimals = 18
 
 [[tokens]]
@@ -859,13 +859,6 @@ token_id = "usd-coin-testnet"
 chain_id = "cronos-testnet"
 standard = "ERC-20"
 contract = "0xeb33dc5fac03833e132593659e1de7256ab59794"
-decimals = 6
-
-[[deployments]]
-token_id = "usd-coin-testnet"
-chain_id = "zksync-era-sepolia"
-standard = "ERC-20"
-contract = "0xae045de5638162fa134807cb558e15a3f5a7f853"
 decimals = 6
 
 [[deployments]]

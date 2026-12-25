@@ -1,5 +1,5 @@
 {
-  "provenance": "bip39 3.1.0, bip32 5.0.1, bitcoinjs-lib 7.0.2, bchaddrjs 0.5.2, ethers 6.17.0, ed25519-hd-key 2.0.0, @solana/web3.js 1.98.4, @stellar/stellar-base 14.1.0, ripple-keypairs 3.1.0, @mysten/sui 1.45.2, @aptos-labs/ts-sdk 5.1.1, near-seed-phrase 0.2.1, @dfinity/identity-secp256k1 3.4.3, @emurgo/cardano-serialization-lib-nodejs 17.0.0, blake-hash 2.0.0, kaspa-wasm 0.13.0, @cosmjs/encoding 0.39.0, @algorandfoundation/xhd-wallet-api 2.0.0-canary.1, algosdk 3.9.0, ecash-lib 4.12.0, ecashaddrjs 2.0.1, @vechain/sdk-core 2.1.0, @glif/filecoin-address 4.0.0, @taquito/utils 25.1.1, @scure/bip32 1.7.0, starknet 11.6.1",
+  "provenance": "bip39 3.1.0, bip32 5.0.1, bitcoinjs-lib 7.0.2, bchaddrjs 0.5.2, ethers 6.17.0, ed25519-hd-key 2.0.0, @solana/web3.js 1.98.4, @stellar/stellar-base 14.1.0, ripple-keypairs 3.1.0, @mysten/sui 1.45.2, @aptos-labs/ts-sdk 5.1.1, near-seed-phrase 0.2.1, @dfinity/identity-secp256k1 3.4.3, @emurgo/cardano-serialization-lib-nodejs 17.0.0, blake-hash 2.0.0, kaspa-wasm 0.13.0, @cosmjs/encoding 0.39.0, @algorandfoundation/xhd-wallet-api 2.0.0-canary.1, algosdk 3.9.0, ecash-lib 4.12.0, ecashaddrjs 2.0.1, @vechain/sdk-core 2.1.0, tronweb 6.0.4, @hashgraph/sdk 2.81.0, @glif/filecoin-address 4.0.0, @taquito/utils 25.1.1, @scure/bip32 1.7.0, starknet 11.6.1",
   "phrase": "abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon about",
   "vectors": [
     {
@@ -899,6 +899,20 @@
       "address": "0x30d8947b9c14DEB3d9a792FC110c2F818A91397D"
     },
     {
+      "chain": "ethereum-classic",
+      "profile": "evm",
+      "account": 0,
+      "path": "m/44'/60'/0'/0/0",
+      "address": "0x9858EfFD232B4033E47d90003D41EC34EcaEda94"
+    },
+    {
+      "chain": "ethereum-classic",
+      "profile": "evm",
+      "account": 1,
+      "path": "m/44'/60'/0'/0/1",
+      "address": "0x6Fac4D18c912343BF86fa7049364Dd4E424Ab9C0"
+    },
+    {
       "chain": "ethereum-classic-mordor",
       "profile": "standard",
       "account": 0,
@@ -911,6 +925,20 @@
       "account": 1,
       "path": "m/44'/61'/1'/0/0",
       "address": "0x30d8947b9c14DEB3d9a792FC110c2F818A91397D"
+    },
+    {
+      "chain": "ethereum-classic-mordor",
+      "profile": "evm",
+      "account": 0,
+      "path": "m/44'/60'/0'/0/0",
+      "address": "0x9858EfFD232B4033E47d90003D41EC34EcaEda94"
+    },
+    {
+      "chain": "ethereum-classic-mordor",
+      "profile": "evm",
+      "account": 1,
+      "path": "m/44'/60'/0'/0/1",
+      "address": "0x6Fac4D18c912343BF86fa7049364Dd4E424Ab9C0"
     },
     {
       "chain": "solana",
@@ -1249,6 +1277,20 @@
       "address": "0x78839F6054d7ed13918bAe0473BA31b1Ca9D7265"
     },
     {
+      "chain": "ethereum",
+      "profile": "evm",
+      "account": 0,
+      "path": "m/44'/60'/0'/0/0",
+      "address": "0x9858EfFD232B4033E47d90003D41EC34EcaEda94"
+    },
+    {
+      "chain": "ethereum",
+      "profile": "evm",
+      "account": 1,
+      "path": "m/44'/60'/0'/0/1",
+      "address": "0x6Fac4D18c912343BF86fa7049364Dd4E424Ab9C0"
+    },
+    {
       "chain": "ethereum-sepolia",
       "profile": "standard",
       "account": 0,
@@ -1261,6 +1303,20 @@
       "account": 1,
       "path": "m/44'/60'/1'/0/0",
       "address": "0x78839F6054d7ed13918bAe0473BA31b1Ca9D7265"
+    },
+    {
+      "chain": "ethereum-sepolia",
+      "profile": "evm",
+      "account": 0,
+      "path": "m/44'/60'/0'/0/0",
+      "address": "0x9858EfFD232B4033E47d90003D41EC34EcaEda94"
+    },
+    {
+      "chain": "ethereum-sepolia",
+      "profile": "evm",
+      "account": 1,
+      "path": "m/44'/60'/0'/0/1",
+      "address": "0x6Fac4D18c912343BF86fa7049364Dd4E424Ab9C0"
     },
     {
       "chain": "ethereum-hoodi",
@@ -1277,6 +1333,20 @@
       "address": "0x78839F6054d7ed13918bAe0473BA31b1Ca9D7265"
     },
     {
+      "chain": "ethereum-hoodi",
+      "profile": "evm",
+      "account": 0,
+      "path": "m/44'/60'/0'/0/0",
+      "address": "0x9858EfFD232B4033E47d90003D41EC34EcaEda94"
+    },
+    {
+      "chain": "ethereum-hoodi",
+      "profile": "evm",
+      "account": 1,
+      "path": "m/44'/60'/0'/0/1",
+      "address": "0x6Fac4D18c912343BF86fa7049364Dd4E424Ab9C0"
+    },
+    {
       "chain": "arbitrum",
       "profile": "standard",
       "account": 0,
@@ -1289,6 +1359,20 @@
       "account": 1,
       "path": "m/44'/60'/1'/0/0",
       "address": "0x78839F6054d7ed13918bAe0473BA31b1Ca9D7265"
+    },
+    {
+      "chain": "arbitrum",
+      "profile": "evm",
+      "account": 0,
+      "path": "m/44'/60'/0'/0/0",
+      "address": "0x9858EfFD232B4033E47d90003D41EC34EcaEda94"
+    },
+    {
+      "chain": "arbitrum",
+      "profile": "evm",
+      "account": 1,
+      "path": "m/44'/60'/0'/0/1",
+      "address": "0x6Fac4D18c912343BF86fa7049364Dd4E424Ab9C0"
     },
     {
       "chain": "arbitrum-sepolia",
@@ -1305,6 +1389,20 @@
       "address": "0x78839F6054d7ed13918bAe0473BA31b1Ca9D7265"
     },
     {
+      "chain": "arbitrum-sepolia",
+      "profile": "evm",
+      "account": 0,
+      "path": "m/44'/60'/0'/0/0",
+      "address": "0x9858EfFD232B4033E47d90003D41EC34EcaEda94"
+    },
+    {
+      "chain": "arbitrum-sepolia",
+      "profile": "evm",
+      "account": 1,
+      "path": "m/44'/60'/0'/0/1",
+      "address": "0x6Fac4D18c912343BF86fa7049364Dd4E424Ab9C0"
+    },
+    {
       "chain": "optimism",
       "profile": "standard",
       "account": 0,
@@ -1317,6 +1415,20 @@
       "account": 1,
       "path": "m/44'/60'/1'/0/0",
       "address": "0x78839F6054d7ed13918bAe0473BA31b1Ca9D7265"
+    },
+    {
+      "chain": "optimism",
+      "profile": "evm",
+      "account": 0,
+      "path": "m/44'/60'/0'/0/0",
+      "address": "0x9858EfFD232B4033E47d90003D41EC34EcaEda94"
+    },
+    {
+      "chain": "optimism",
+      "profile": "evm",
+      "account": 1,
+      "path": "m/44'/60'/0'/0/1",
+      "address": "0x6Fac4D18c912343BF86fa7049364Dd4E424Ab9C0"
     },
     {
       "chain": "optimism-sepolia",
@@ -1333,6 +1445,20 @@
       "address": "0x78839F6054d7ed13918bAe0473BA31b1Ca9D7265"
     },
     {
+      "chain": "optimism-sepolia",
+      "profile": "evm",
+      "account": 0,
+      "path": "m/44'/60'/0'/0/0",
+      "address": "0x9858EfFD232B4033E47d90003D41EC34EcaEda94"
+    },
+    {
+      "chain": "optimism-sepolia",
+      "profile": "evm",
+      "account": 1,
+      "path": "m/44'/60'/0'/0/1",
+      "address": "0x6Fac4D18c912343BF86fa7049364Dd4E424Ab9C0"
+    },
+    {
       "chain": "avalanche",
       "profile": "standard",
       "account": 0,
@@ -1345,6 +1471,20 @@
       "account": 1,
       "path": "m/44'/60'/1'/0/0",
       "address": "0x78839F6054d7ed13918bAe0473BA31b1Ca9D7265"
+    },
+    {
+      "chain": "avalanche",
+      "profile": "evm",
+      "account": 0,
+      "path": "m/44'/60'/0'/0/0",
+      "address": "0x9858EfFD232B4033E47d90003D41EC34EcaEda94"
+    },
+    {
+      "chain": "avalanche",
+      "profile": "evm",
+      "account": 1,
+      "path": "m/44'/60'/0'/0/1",
+      "address": "0x6Fac4D18c912343BF86fa7049364Dd4E424Ab9C0"
     },
     {
       "chain": "avalanche-fuji",
@@ -1361,6 +1501,20 @@
       "address": "0x78839F6054d7ed13918bAe0473BA31b1Ca9D7265"
     },
     {
+      "chain": "avalanche-fuji",
+      "profile": "evm",
+      "account": 0,
+      "path": "m/44'/60'/0'/0/0",
+      "address": "0x9858EfFD232B4033E47d90003D41EC34EcaEda94"
+    },
+    {
+      "chain": "avalanche-fuji",
+      "profile": "evm",
+      "account": 1,
+      "path": "m/44'/60'/0'/0/1",
+      "address": "0x6Fac4D18c912343BF86fa7049364Dd4E424Ab9C0"
+    },
+    {
       "chain": "base",
       "profile": "standard",
       "account": 0,
@@ -1373,6 +1527,20 @@
       "account": 1,
       "path": "m/44'/60'/1'/0/0",
       "address": "0x78839F6054d7ed13918bAe0473BA31b1Ca9D7265"
+    },
+    {
+      "chain": "base",
+      "profile": "evm",
+      "account": 0,
+      "path": "m/44'/60'/0'/0/0",
+      "address": "0x9858EfFD232B4033E47d90003D41EC34EcaEda94"
+    },
+    {
+      "chain": "base",
+      "profile": "evm",
+      "account": 1,
+      "path": "m/44'/60'/0'/0/1",
+      "address": "0x6Fac4D18c912343BF86fa7049364Dd4E424Ab9C0"
     },
     {
       "chain": "base-sepolia",
@@ -1389,6 +1557,20 @@
       "address": "0x78839F6054d7ed13918bAe0473BA31b1Ca9D7265"
     },
     {
+      "chain": "base-sepolia",
+      "profile": "evm",
+      "account": 0,
+      "path": "m/44'/60'/0'/0/0",
+      "address": "0x9858EfFD232B4033E47d90003D41EC34EcaEda94"
+    },
+    {
+      "chain": "base-sepolia",
+      "profile": "evm",
+      "account": 1,
+      "path": "m/44'/60'/0'/0/1",
+      "address": "0x6Fac4D18c912343BF86fa7049364Dd4E424Ab9C0"
+    },
+    {
       "chain": "bnb",
       "profile": "standard",
       "account": 0,
@@ -1401,6 +1583,20 @@
       "account": 1,
       "path": "m/44'/60'/1'/0/0",
       "address": "0x78839F6054d7ed13918bAe0473BA31b1Ca9D7265"
+    },
+    {
+      "chain": "bnb",
+      "profile": "evm",
+      "account": 0,
+      "path": "m/44'/60'/0'/0/0",
+      "address": "0x9858EfFD232B4033E47d90003D41EC34EcaEda94"
+    },
+    {
+      "chain": "bnb",
+      "profile": "evm",
+      "account": 1,
+      "path": "m/44'/60'/0'/0/1",
+      "address": "0x6Fac4D18c912343BF86fa7049364Dd4E424Ab9C0"
     },
     {
       "chain": "bnb-testnet",
@@ -1417,6 +1613,20 @@
       "address": "0x78839F6054d7ed13918bAe0473BA31b1Ca9D7265"
     },
     {
+      "chain": "bnb-testnet",
+      "profile": "evm",
+      "account": 0,
+      "path": "m/44'/60'/0'/0/0",
+      "address": "0x9858EfFD232B4033E47d90003D41EC34EcaEda94"
+    },
+    {
+      "chain": "bnb-testnet",
+      "profile": "evm",
+      "account": 1,
+      "path": "m/44'/60'/0'/0/1",
+      "address": "0x6Fac4D18c912343BF86fa7049364Dd4E424Ab9C0"
+    },
+    {
       "chain": "hyperliquid",
       "profile": "standard",
       "account": 0,
@@ -1429,6 +1639,20 @@
       "account": 1,
       "path": "m/44'/60'/1'/0/0",
       "address": "0x78839F6054d7ed13918bAe0473BA31b1Ca9D7265"
+    },
+    {
+      "chain": "hyperliquid",
+      "profile": "evm",
+      "account": 0,
+      "path": "m/44'/60'/0'/0/0",
+      "address": "0x9858EfFD232B4033E47d90003D41EC34EcaEda94"
+    },
+    {
+      "chain": "hyperliquid",
+      "profile": "evm",
+      "account": 1,
+      "path": "m/44'/60'/0'/0/1",
+      "address": "0x6Fac4D18c912343BF86fa7049364Dd4E424Ab9C0"
     },
     {
       "chain": "hyperliquid-testnet",
@@ -1445,6 +1669,20 @@
       "address": "0x78839F6054d7ed13918bAe0473BA31b1Ca9D7265"
     },
     {
+      "chain": "hyperliquid-testnet",
+      "profile": "evm",
+      "account": 0,
+      "path": "m/44'/60'/0'/0/0",
+      "address": "0x9858EfFD232B4033E47d90003D41EC34EcaEda94"
+    },
+    {
+      "chain": "hyperliquid-testnet",
+      "profile": "evm",
+      "account": 1,
+      "path": "m/44'/60'/0'/0/1",
+      "address": "0x6Fac4D18c912343BF86fa7049364Dd4E424Ab9C0"
+    },
+    {
       "chain": "polygon",
       "profile": "standard",
       "account": 0,
@@ -1457,6 +1695,20 @@
       "account": 1,
       "path": "m/44'/60'/1'/0/0",
       "address": "0x78839F6054d7ed13918bAe0473BA31b1Ca9D7265"
+    },
+    {
+      "chain": "polygon",
+      "profile": "evm",
+      "account": 0,
+      "path": "m/44'/60'/0'/0/0",
+      "address": "0x9858EfFD232B4033E47d90003D41EC34EcaEda94"
+    },
+    {
+      "chain": "polygon",
+      "profile": "evm",
+      "account": 1,
+      "path": "m/44'/60'/0'/0/1",
+      "address": "0x6Fac4D18c912343BF86fa7049364Dd4E424Ab9C0"
     },
     {
       "chain": "polygon-amoy",
@@ -1473,6 +1725,20 @@
       "address": "0x78839F6054d7ed13918bAe0473BA31b1Ca9D7265"
     },
     {
+      "chain": "polygon-amoy",
+      "profile": "evm",
+      "account": 0,
+      "path": "m/44'/60'/0'/0/0",
+      "address": "0x9858EfFD232B4033E47d90003D41EC34EcaEda94"
+    },
+    {
+      "chain": "polygon-amoy",
+      "profile": "evm",
+      "account": 1,
+      "path": "m/44'/60'/0'/0/1",
+      "address": "0x6Fac4D18c912343BF86fa7049364Dd4E424Ab9C0"
+    },
+    {
       "chain": "linea",
       "profile": "standard",
       "account": 0,
@@ -1485,6 +1751,20 @@
       "account": 1,
       "path": "m/44'/60'/1'/0/0",
       "address": "0x78839F6054d7ed13918bAe0473BA31b1Ca9D7265"
+    },
+    {
+      "chain": "linea",
+      "profile": "evm",
+      "account": 0,
+      "path": "m/44'/60'/0'/0/0",
+      "address": "0x9858EfFD232B4033E47d90003D41EC34EcaEda94"
+    },
+    {
+      "chain": "linea",
+      "profile": "evm",
+      "account": 1,
+      "path": "m/44'/60'/0'/0/1",
+      "address": "0x6Fac4D18c912343BF86fa7049364Dd4E424Ab9C0"
     },
     {
       "chain": "linea-sepolia",
@@ -1501,6 +1781,20 @@
       "address": "0x78839F6054d7ed13918bAe0473BA31b1Ca9D7265"
     },
     {
+      "chain": "linea-sepolia",
+      "profile": "evm",
+      "account": 0,
+      "path": "m/44'/60'/0'/0/0",
+      "address": "0x9858EfFD232B4033E47d90003D41EC34EcaEda94"
+    },
+    {
+      "chain": "linea-sepolia",
+      "profile": "evm",
+      "account": 1,
+      "path": "m/44'/60'/0'/0/1",
+      "address": "0x6Fac4D18c912343BF86fa7049364Dd4E424Ab9C0"
+    },
+    {
       "chain": "scroll",
       "profile": "standard",
       "account": 0,
@@ -1513,6 +1807,20 @@
       "account": 1,
       "path": "m/44'/60'/1'/0/0",
       "address": "0x78839F6054d7ed13918bAe0473BA31b1Ca9D7265"
+    },
+    {
+      "chain": "scroll",
+      "profile": "evm",
+      "account": 0,
+      "path": "m/44'/60'/0'/0/0",
+      "address": "0x9858EfFD232B4033E47d90003D41EC34EcaEda94"
+    },
+    {
+      "chain": "scroll",
+      "profile": "evm",
+      "account": 1,
+      "path": "m/44'/60'/0'/0/1",
+      "address": "0x6Fac4D18c912343BF86fa7049364Dd4E424Ab9C0"
     },
     {
       "chain": "mantle",
@@ -1529,6 +1837,20 @@
       "address": "0x78839F6054d7ed13918bAe0473BA31b1Ca9D7265"
     },
     {
+      "chain": "mantle",
+      "profile": "evm",
+      "account": 0,
+      "path": "m/44'/60'/0'/0/0",
+      "address": "0x9858EfFD232B4033E47d90003D41EC34EcaEda94"
+    },
+    {
+      "chain": "mantle",
+      "profile": "evm",
+      "account": 1,
+      "path": "m/44'/60'/0'/0/1",
+      "address": "0x6Fac4D18c912343BF86fa7049364Dd4E424Ab9C0"
+    },
+    {
       "chain": "sei",
       "profile": "standard",
       "account": 0,
@@ -1541,6 +1863,20 @@
       "account": 1,
       "path": "m/44'/60'/1'/0/0",
       "address": "0x78839F6054d7ed13918bAe0473BA31b1Ca9D7265"
+    },
+    {
+      "chain": "sei",
+      "profile": "evm",
+      "account": 0,
+      "path": "m/44'/60'/0'/0/0",
+      "address": "0x9858EfFD232B4033E47d90003D41EC34EcaEda94"
+    },
+    {
+      "chain": "sei",
+      "profile": "evm",
+      "account": 1,
+      "path": "m/44'/60'/0'/0/1",
+      "address": "0x6Fac4D18c912343BF86fa7049364Dd4E424Ab9C0"
     },
     {
       "chain": "celo",
@@ -1557,6 +1893,20 @@
       "address": "0x78839F6054d7ed13918bAe0473BA31b1Ca9D7265"
     },
     {
+      "chain": "celo",
+      "profile": "evm",
+      "account": 0,
+      "path": "m/44'/60'/0'/0/0",
+      "address": "0x9858EfFD232B4033E47d90003D41EC34EcaEda94"
+    },
+    {
+      "chain": "celo",
+      "profile": "evm",
+      "account": 1,
+      "path": "m/44'/60'/0'/0/1",
+      "address": "0x6Fac4D18c912343BF86fa7049364Dd4E424Ab9C0"
+    },
+    {
       "chain": "celo-sepolia",
       "profile": "standard",
       "account": 0,
@@ -1569,6 +1919,20 @@
       "account": 1,
       "path": "m/44'/60'/1'/0/0",
       "address": "0x78839F6054d7ed13918bAe0473BA31b1Ca9D7265"
+    },
+    {
+      "chain": "celo-sepolia",
+      "profile": "evm",
+      "account": 0,
+      "path": "m/44'/60'/0'/0/0",
+      "address": "0x9858EfFD232B4033E47d90003D41EC34EcaEda94"
+    },
+    {
+      "chain": "celo-sepolia",
+      "profile": "evm",
+      "account": 1,
+      "path": "m/44'/60'/0'/0/1",
+      "address": "0x6Fac4D18c912343BF86fa7049364Dd4E424Ab9C0"
     },
     {
       "chain": "cronos",
@@ -1585,6 +1949,20 @@
       "address": "0x78839F6054d7ed13918bAe0473BA31b1Ca9D7265"
     },
     {
+      "chain": "cronos",
+      "profile": "evm",
+      "account": 0,
+      "path": "m/44'/60'/0'/0/0",
+      "address": "0x9858EfFD232B4033E47d90003D41EC34EcaEda94"
+    },
+    {
+      "chain": "cronos",
+      "profile": "evm",
+      "account": 1,
+      "path": "m/44'/60'/0'/0/1",
+      "address": "0x6Fac4D18c912343BF86fa7049364Dd4E424Ab9C0"
+    },
+    {
       "chain": "cronos-testnet",
       "profile": "standard",
       "account": 0,
@@ -1597,6 +1975,20 @@
       "account": 1,
       "path": "m/44'/60'/1'/0/0",
       "address": "0x78839F6054d7ed13918bAe0473BA31b1Ca9D7265"
+    },
+    {
+      "chain": "cronos-testnet",
+      "profile": "evm",
+      "account": 0,
+      "path": "m/44'/60'/0'/0/0",
+      "address": "0x9858EfFD232B4033E47d90003D41EC34EcaEda94"
+    },
+    {
+      "chain": "cronos-testnet",
+      "profile": "evm",
+      "account": 1,
+      "path": "m/44'/60'/0'/0/1",
+      "address": "0x6Fac4D18c912343BF86fa7049364Dd4E424Ab9C0"
     },
     {
       "chain": "opbnb",
@@ -1613,6 +2005,20 @@
       "address": "0x78839F6054d7ed13918bAe0473BA31b1Ca9D7265"
     },
     {
+      "chain": "opbnb",
+      "profile": "evm",
+      "account": 0,
+      "path": "m/44'/60'/0'/0/0",
+      "address": "0x9858EfFD232B4033E47d90003D41EC34EcaEda94"
+    },
+    {
+      "chain": "opbnb",
+      "profile": "evm",
+      "account": 1,
+      "path": "m/44'/60'/0'/0/1",
+      "address": "0x6Fac4D18c912343BF86fa7049364Dd4E424Ab9C0"
+    },
+    {
       "chain": "zksync-era",
       "profile": "standard",
       "account": 0,
@@ -1627,18 +2033,46 @@
       "address": "0x78839F6054d7ed13918bAe0473BA31b1Ca9D7265"
     },
     {
-      "chain": "zksync-era-sepolia",
+      "chain": "zksync-era",
+      "profile": "evm",
+      "account": 0,
+      "path": "m/44'/60'/0'/0/0",
+      "address": "0x9858EfFD232B4033E47d90003D41EC34EcaEda94"
+    },
+    {
+      "chain": "zksync-era",
+      "profile": "evm",
+      "account": 1,
+      "path": "m/44'/60'/0'/0/1",
+      "address": "0x6Fac4D18c912343BF86fa7049364Dd4E424Ab9C0"
+    },
+    {
+      "chain": "zksync-era-testnet",
       "profile": "standard",
       "account": 0,
       "path": "m/44'/60'/0'/0/0",
       "address": "0x9858EfFD232B4033E47d90003D41EC34EcaEda94"
     },
     {
-      "chain": "zksync-era-sepolia",
+      "chain": "zksync-era-testnet",
       "profile": "standard",
       "account": 1,
       "path": "m/44'/60'/1'/0/0",
       "address": "0x78839F6054d7ed13918bAe0473BA31b1Ca9D7265"
+    },
+    {
+      "chain": "zksync-era-testnet",
+      "profile": "evm",
+      "account": 0,
+      "path": "m/44'/60'/0'/0/0",
+      "address": "0x9858EfFD232B4033E47d90003D41EC34EcaEda94"
+    },
+    {
+      "chain": "zksync-era-testnet",
+      "profile": "evm",
+      "account": 1,
+      "path": "m/44'/60'/0'/0/1",
+      "address": "0x6Fac4D18c912343BF86fa7049364Dd4E424Ab9C0"
     },
     {
       "chain": "sonic",
@@ -1655,6 +2089,20 @@
       "address": "0x78839F6054d7ed13918bAe0473BA31b1Ca9D7265"
     },
     {
+      "chain": "sonic",
+      "profile": "evm",
+      "account": 0,
+      "path": "m/44'/60'/0'/0/0",
+      "address": "0x9858EfFD232B4033E47d90003D41EC34EcaEda94"
+    },
+    {
+      "chain": "sonic",
+      "profile": "evm",
+      "account": 1,
+      "path": "m/44'/60'/0'/0/1",
+      "address": "0x6Fac4D18c912343BF86fa7049364Dd4E424Ab9C0"
+    },
+    {
       "chain": "sonic-testnet",
       "profile": "standard",
       "account": 0,
@@ -1667,6 +2115,20 @@
       "account": 1,
       "path": "m/44'/60'/1'/0/0",
       "address": "0x78839F6054d7ed13918bAe0473BA31b1Ca9D7265"
+    },
+    {
+      "chain": "sonic-testnet",
+      "profile": "evm",
+      "account": 0,
+      "path": "m/44'/60'/0'/0/0",
+      "address": "0x9858EfFD232B4033E47d90003D41EC34EcaEda94"
+    },
+    {
+      "chain": "sonic-testnet",
+      "profile": "evm",
+      "account": 1,
+      "path": "m/44'/60'/0'/0/1",
+      "address": "0x6Fac4D18c912343BF86fa7049364Dd4E424Ab9C0"
     },
     {
       "chain": "berachain",
@@ -1683,6 +2145,20 @@
       "address": "0x78839F6054d7ed13918bAe0473BA31b1Ca9D7265"
     },
     {
+      "chain": "berachain",
+      "profile": "evm",
+      "account": 0,
+      "path": "m/44'/60'/0'/0/0",
+      "address": "0x9858EfFD232B4033E47d90003D41EC34EcaEda94"
+    },
+    {
+      "chain": "berachain",
+      "profile": "evm",
+      "account": 1,
+      "path": "m/44'/60'/0'/0/1",
+      "address": "0x6Fac4D18c912343BF86fa7049364Dd4E424Ab9C0"
+    },
+    {
       "chain": "unichain",
       "profile": "standard",
       "account": 0,
@@ -1695,6 +2171,20 @@
       "account": 1,
       "path": "m/44'/60'/1'/0/0",
       "address": "0x78839F6054d7ed13918bAe0473BA31b1Ca9D7265"
+    },
+    {
+      "chain": "unichain",
+      "profile": "evm",
+      "account": 0,
+      "path": "m/44'/60'/0'/0/0",
+      "address": "0x9858EfFD232B4033E47d90003D41EC34EcaEda94"
+    },
+    {
+      "chain": "unichain",
+      "profile": "evm",
+      "account": 1,
+      "path": "m/44'/60'/0'/0/1",
+      "address": "0x6Fac4D18c912343BF86fa7049364Dd4E424Ab9C0"
     },
     {
       "chain": "ink",
@@ -1711,6 +2201,20 @@
       "address": "0x78839F6054d7ed13918bAe0473BA31b1Ca9D7265"
     },
     {
+      "chain": "ink",
+      "profile": "evm",
+      "account": 0,
+      "path": "m/44'/60'/0'/0/0",
+      "address": "0x9858EfFD232B4033E47d90003D41EC34EcaEda94"
+    },
+    {
+      "chain": "ink",
+      "profile": "evm",
+      "account": 1,
+      "path": "m/44'/60'/0'/0/1",
+      "address": "0x6Fac4D18c912343BF86fa7049364Dd4E424Ab9C0"
+    },
+    {
       "chain": "ink-sepolia",
       "profile": "standard",
       "account": 0,
@@ -1723,6 +2227,20 @@
       "account": 1,
       "path": "m/44'/60'/1'/0/0",
       "address": "0x78839F6054d7ed13918bAe0473BA31b1Ca9D7265"
+    },
+    {
+      "chain": "ink-sepolia",
+      "profile": "evm",
+      "account": 0,
+      "path": "m/44'/60'/0'/0/0",
+      "address": "0x9858EfFD232B4033E47d90003D41EC34EcaEda94"
+    },
+    {
+      "chain": "ink-sepolia",
+      "profile": "evm",
+      "account": 1,
+      "path": "m/44'/60'/0'/0/1",
+      "address": "0x6Fac4D18c912343BF86fa7049364Dd4E424Ab9C0"
     },
     {
       "chain": "x-layer",
@@ -1739,6 +2257,20 @@
       "address": "0x78839F6054d7ed13918bAe0473BA31b1Ca9D7265"
     },
     {
+      "chain": "x-layer",
+      "profile": "evm",
+      "account": 0,
+      "path": "m/44'/60'/0'/0/0",
+      "address": "0x9858EfFD232B4033E47d90003D41EC34EcaEda94"
+    },
+    {
+      "chain": "x-layer",
+      "profile": "evm",
+      "account": 1,
+      "path": "m/44'/60'/0'/0/1",
+      "address": "0x6Fac4D18c912343BF86fa7049364Dd4E424Ab9C0"
+    },
+    {
       "chain": "x-layer-testnet",
       "profile": "standard",
       "account": 0,
@@ -1751,6 +2283,20 @@
       "account": 1,
       "path": "m/44'/60'/1'/0/0",
       "address": "0x78839F6054d7ed13918bAe0473BA31b1Ca9D7265"
+    },
+    {
+      "chain": "x-layer-testnet",
+      "profile": "evm",
+      "account": 0,
+      "path": "m/44'/60'/0'/0/0",
+      "address": "0x9858EfFD232B4033E47d90003D41EC34EcaEda94"
+    },
+    {
+      "chain": "x-layer-testnet",
+      "profile": "evm",
+      "account": 1,
+      "path": "m/44'/60'/0'/0/1",
+      "address": "0x6Fac4D18c912343BF86fa7049364Dd4E424Ab9C0"
     },
     {
       "chain": "plasma",
@@ -1767,6 +2313,20 @@
       "address": "0x78839F6054d7ed13918bAe0473BA31b1Ca9D7265"
     },
     {
+      "chain": "plasma",
+      "profile": "evm",
+      "account": 0,
+      "path": "m/44'/60'/0'/0/0",
+      "address": "0x9858EfFD232B4033E47d90003D41EC34EcaEda94"
+    },
+    {
+      "chain": "plasma",
+      "profile": "evm",
+      "account": 1,
+      "path": "m/44'/60'/0'/0/1",
+      "address": "0x6Fac4D18c912343BF86fa7049364Dd4E424Ab9C0"
+    },
+    {
       "chain": "monad",
       "profile": "standard",
       "account": 0,
@@ -1779,6 +2339,20 @@
       "account": 1,
       "path": "m/44'/60'/1'/0/0",
       "address": "0x78839F6054d7ed13918bAe0473BA31b1Ca9D7265"
+    },
+    {
+      "chain": "monad",
+      "profile": "evm",
+      "account": 0,
+      "path": "m/44'/60'/0'/0/0",
+      "address": "0x9858EfFD232B4033E47d90003D41EC34EcaEda94"
+    },
+    {
+      "chain": "monad",
+      "profile": "evm",
+      "account": 1,
+      "path": "m/44'/60'/0'/0/1",
+      "address": "0x6Fac4D18c912343BF86fa7049364Dd4E424Ab9C0"
     },
     {
       "chain": "world-chain",
@@ -1795,6 +2369,20 @@
       "address": "0x78839F6054d7ed13918bAe0473BA31b1Ca9D7265"
     },
     {
+      "chain": "world-chain",
+      "profile": "evm",
+      "account": 0,
+      "path": "m/44'/60'/0'/0/0",
+      "address": "0x9858EfFD232B4033E47d90003D41EC34EcaEda94"
+    },
+    {
+      "chain": "world-chain",
+      "profile": "evm",
+      "account": 1,
+      "path": "m/44'/60'/0'/0/1",
+      "address": "0x6Fac4D18c912343BF86fa7049364Dd4E424Ab9C0"
+    },
+    {
       "chain": "kaia",
       "profile": "standard",
       "account": 0,
@@ -1807,6 +2395,20 @@
       "account": 1,
       "path": "m/44'/60'/1'/0/0",
       "address": "0x78839F6054d7ed13918bAe0473BA31b1Ca9D7265"
+    },
+    {
+      "chain": "kaia",
+      "profile": "evm",
+      "account": 0,
+      "path": "m/44'/60'/0'/0/0",
+      "address": "0x9858EfFD232B4033E47d90003D41EC34EcaEda94"
+    },
+    {
+      "chain": "kaia",
+      "profile": "evm",
+      "account": 1,
+      "path": "m/44'/60'/0'/0/1",
+      "address": "0x6Fac4D18c912343BF86fa7049364Dd4E424Ab9C0"
     },
     {
       "chain": "xdc",
@@ -1823,6 +2425,20 @@
       "address": "0x78839F6054d7ed13918bAe0473BA31b1Ca9D7265"
     },
     {
+      "chain": "xdc",
+      "profile": "evm",
+      "account": 0,
+      "path": "m/44'/60'/0'/0/0",
+      "address": "0x9858EfFD232B4033E47d90003D41EC34EcaEda94"
+    },
+    {
+      "chain": "xdc",
+      "profile": "evm",
+      "account": 1,
+      "path": "m/44'/60'/0'/0/1",
+      "address": "0x6Fac4D18c912343BF86fa7049364Dd4E424Ab9C0"
+    },
+    {
       "chain": "robinhood-chain",
       "profile": "standard",
       "account": 0,
@@ -1835,6 +2451,20 @@
       "account": 1,
       "path": "m/44'/60'/1'/0/0",
       "address": "0x78839F6054d7ed13918bAe0473BA31b1Ca9D7265"
+    },
+    {
+      "chain": "robinhood-chain",
+      "profile": "evm",
+      "account": 0,
+      "path": "m/44'/60'/0'/0/0",
+      "address": "0x9858EfFD232B4033E47d90003D41EC34EcaEda94"
+    },
+    {
+      "chain": "robinhood-chain",
+      "profile": "evm",
+      "account": 1,
+      "path": "m/44'/60'/0'/0/1",
+      "address": "0x6Fac4D18c912343BF86fa7049364Dd4E424Ab9C0"
     },
     {
       "chain": "kava-evm",
@@ -1851,6 +2481,20 @@
       "address": "0x78839F6054d7ed13918bAe0473BA31b1Ca9D7265"
     },
     {
+      "chain": "kava-evm",
+      "profile": "evm",
+      "account": 0,
+      "path": "m/44'/60'/0'/0/0",
+      "address": "0x9858EfFD232B4033E47d90003D41EC34EcaEda94"
+    },
+    {
+      "chain": "kava-evm",
+      "profile": "evm",
+      "account": 1,
+      "path": "m/44'/60'/0'/0/1",
+      "address": "0x6Fac4D18c912343BF86fa7049364Dd4E424Ab9C0"
+    },
+    {
       "chain": "chiliz",
       "profile": "standard",
       "account": 0,
@@ -1863,6 +2507,20 @@
       "account": 1,
       "path": "m/44'/60'/1'/0/0",
       "address": "0x78839F6054d7ed13918bAe0473BA31b1Ca9D7265"
+    },
+    {
+      "chain": "chiliz",
+      "profile": "evm",
+      "account": 0,
+      "path": "m/44'/60'/0'/0/0",
+      "address": "0x9858EfFD232B4033E47d90003D41EC34EcaEda94"
+    },
+    {
+      "chain": "chiliz",
+      "profile": "evm",
+      "account": 1,
+      "path": "m/44'/60'/0'/0/1",
+      "address": "0x6Fac4D18c912343BF86fa7049364Dd4E424Ab9C0"
     },
     {
       "chain": "stable",
@@ -1879,6 +2537,20 @@
       "address": "0x78839F6054d7ed13918bAe0473BA31b1Ca9D7265"
     },
     {
+      "chain": "stable",
+      "profile": "evm",
+      "account": 0,
+      "path": "m/44'/60'/0'/0/0",
+      "address": "0x9858EfFD232B4033E47d90003D41EC34EcaEda94"
+    },
+    {
+      "chain": "stable",
+      "profile": "evm",
+      "account": 1,
+      "path": "m/44'/60'/0'/0/1",
+      "address": "0x6Fac4D18c912343BF86fa7049364Dd4E424Ab9C0"
+    },
+    {
       "chain": "arc",
       "profile": "standard",
       "account": 0,
@@ -1891,6 +2563,20 @@
       "account": 1,
       "path": "m/44'/60'/1'/0/0",
       "address": "0x78839F6054d7ed13918bAe0473BA31b1Ca9D7265"
+    },
+    {
+      "chain": "arc",
+      "profile": "evm",
+      "account": 0,
+      "path": "m/44'/60'/0'/0/0",
+      "address": "0x9858EfFD232B4033E47d90003D41EC34EcaEda94"
+    },
+    {
+      "chain": "arc",
+      "profile": "evm",
+      "account": 1,
+      "path": "m/44'/60'/0'/0/1",
+      "address": "0x6Fac4D18c912343BF86fa7049364Dd4E424Ab9C0"
     },
     {
       "chain": "manta-pacific",
@@ -1907,6 +2593,20 @@
       "address": "0x78839F6054d7ed13918bAe0473BA31b1Ca9D7265"
     },
     {
+      "chain": "manta-pacific",
+      "profile": "evm",
+      "account": 0,
+      "path": "m/44'/60'/0'/0/0",
+      "address": "0x9858EfFD232B4033E47d90003D41EC34EcaEda94"
+    },
+    {
+      "chain": "manta-pacific",
+      "profile": "evm",
+      "account": 1,
+      "path": "m/44'/60'/0'/0/1",
+      "address": "0x6Fac4D18c912343BF86fa7049364Dd4E424Ab9C0"
+    },
+    {
       "chain": "metis",
       "profile": "standard",
       "account": 0,
@@ -1919,6 +2619,20 @@
       "account": 1,
       "path": "m/44'/60'/1'/0/0",
       "address": "0x78839F6054d7ed13918bAe0473BA31b1Ca9D7265"
+    },
+    {
+      "chain": "metis",
+      "profile": "evm",
+      "account": 0,
+      "path": "m/44'/60'/0'/0/0",
+      "address": "0x9858EfFD232B4033E47d90003D41EC34EcaEda94"
+    },
+    {
+      "chain": "metis",
+      "profile": "evm",
+      "account": 1,
+      "path": "m/44'/60'/0'/0/1",
+      "address": "0x6Fac4D18c912343BF86fa7049364Dd4E424Ab9C0"
     },
     {
       "chain": "flare",
@@ -1935,6 +2649,20 @@
       "address": "0x78839F6054d7ed13918bAe0473BA31b1Ca9D7265"
     },
     {
+      "chain": "flare",
+      "profile": "evm",
+      "account": 0,
+      "path": "m/44'/60'/0'/0/0",
+      "address": "0x9858EfFD232B4033E47d90003D41EC34EcaEda94"
+    },
+    {
+      "chain": "flare",
+      "profile": "evm",
+      "account": 1,
+      "path": "m/44'/60'/0'/0/1",
+      "address": "0x6Fac4D18c912343BF86fa7049364Dd4E424Ab9C0"
+    },
+    {
       "chain": "katana",
       "profile": "standard",
       "account": 0,
@@ -1947,6 +2675,20 @@
       "account": 1,
       "path": "m/44'/60'/1'/0/0",
       "address": "0x78839F6054d7ed13918bAe0473BA31b1Ca9D7265"
+    },
+    {
+      "chain": "katana",
+      "profile": "evm",
+      "account": 0,
+      "path": "m/44'/60'/0'/0/0",
+      "address": "0x9858EfFD232B4033E47d90003D41EC34EcaEda94"
+    },
+    {
+      "chain": "katana",
+      "profile": "evm",
+      "account": 1,
+      "path": "m/44'/60'/0'/0/1",
+      "address": "0x6Fac4D18c912343BF86fa7049364Dd4E424Ab9C0"
     },
     {
       "chain": "megaeth",
@@ -1963,6 +2705,20 @@
       "address": "0x78839F6054d7ed13918bAe0473BA31b1Ca9D7265"
     },
     {
+      "chain": "megaeth",
+      "profile": "evm",
+      "account": 0,
+      "path": "m/44'/60'/0'/0/0",
+      "address": "0x9858EfFD232B4033E47d90003D41EC34EcaEda94"
+    },
+    {
+      "chain": "megaeth",
+      "profile": "evm",
+      "account": 1,
+      "path": "m/44'/60'/0'/0/1",
+      "address": "0x6Fac4D18c912343BF86fa7049364Dd4E424Ab9C0"
+    },
+    {
       "chain": "merlin",
       "profile": "standard",
       "account": 0,
@@ -1975,6 +2731,20 @@
       "account": 1,
       "path": "m/44'/60'/1'/0/0",
       "address": "0x78839F6054d7ed13918bAe0473BA31b1Ca9D7265"
+    },
+    {
+      "chain": "merlin",
+      "profile": "evm",
+      "account": 0,
+      "path": "m/44'/60'/0'/0/0",
+      "address": "0x9858EfFD232B4033E47d90003D41EC34EcaEda94"
+    },
+    {
+      "chain": "merlin",
+      "profile": "evm",
+      "account": 1,
+      "path": "m/44'/60'/0'/0/1",
+      "address": "0x6Fac4D18c912343BF86fa7049364Dd4E424Ab9C0"
     },
     {
       "chain": "peaq",
@@ -1991,6 +2761,20 @@
       "address": "0x78839F6054d7ed13918bAe0473BA31b1Ca9D7265"
     },
     {
+      "chain": "peaq",
+      "profile": "evm",
+      "account": 0,
+      "path": "m/44'/60'/0'/0/0",
+      "address": "0x9858EfFD232B4033E47d90003D41EC34EcaEda94"
+    },
+    {
+      "chain": "peaq",
+      "profile": "evm",
+      "account": 1,
+      "path": "m/44'/60'/0'/0/1",
+      "address": "0x6Fac4D18c912343BF86fa7049364Dd4E424Ab9C0"
+    },
+    {
       "chain": "somnia",
       "profile": "standard",
       "account": 0,
@@ -2003,6 +2787,20 @@
       "account": 1,
       "path": "m/44'/60'/1'/0/0",
       "address": "0x78839F6054d7ed13918bAe0473BA31b1Ca9D7265"
+    },
+    {
+      "chain": "somnia",
+      "profile": "evm",
+      "account": 0,
+      "path": "m/44'/60'/0'/0/0",
+      "address": "0x9858EfFD232B4033E47d90003D41EC34EcaEda94"
+    },
+    {
+      "chain": "somnia",
+      "profile": "evm",
+      "account": 1,
+      "path": "m/44'/60'/0'/0/1",
+      "address": "0x6Fac4D18c912343BF86fa7049364Dd4E424Ab9C0"
     },
     {
       "chain": "0g",
@@ -2019,6 +2817,20 @@
       "address": "0x78839F6054d7ed13918bAe0473BA31b1Ca9D7265"
     },
     {
+      "chain": "0g",
+      "profile": "evm",
+      "account": 0,
+      "path": "m/44'/60'/0'/0/0",
+      "address": "0x9858EfFD232B4033E47d90003D41EC34EcaEda94"
+    },
+    {
+      "chain": "0g",
+      "profile": "evm",
+      "account": 1,
+      "path": "m/44'/60'/0'/0/1",
+      "address": "0x6Fac4D18c912343BF86fa7049364Dd4E424Ab9C0"
+    },
+    {
       "chain": "0g-galileo",
       "profile": "standard",
       "account": 0,
@@ -2031,6 +2843,20 @@
       "account": 1,
       "path": "m/44'/60'/1'/0/0",
       "address": "0x78839F6054d7ed13918bAe0473BA31b1Ca9D7265"
+    },
+    {
+      "chain": "0g-galileo",
+      "profile": "evm",
+      "account": 0,
+      "path": "m/44'/60'/0'/0/0",
+      "address": "0x9858EfFD232B4033E47d90003D41EC34EcaEda94"
+    },
+    {
+      "chain": "0g-galileo",
+      "profile": "evm",
+      "account": 1,
+      "path": "m/44'/60'/0'/0/1",
+      "address": "0x6Fac4D18c912343BF86fa7049364Dd4E424Ab9C0"
     },
     {
       "chain": "cosmos-hub",

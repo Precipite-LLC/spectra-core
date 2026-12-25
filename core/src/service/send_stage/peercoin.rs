@@ -62,6 +62,7 @@ impl WalletService {
                 inputs.push(UtxoPreparedInput {
                     source: source.clone(),
                     utxo,
+                    height: None,
                 });
             }
         }
@@ -232,6 +233,7 @@ impl WalletService {
                 fee_rate_sat_vb,
                 selected_input_count: inputs.len() as i64,
                 uses_change_output: false,
+                unlisted_balance: None,
             },
         };
         if inputs.is_empty() && amount == 0 {
@@ -262,6 +264,7 @@ impl WalletService {
             fee_rate_sat_vb,
             selected_input_count: selection.indices.len() as i64,
             uses_change_output: quote.change > 0,
+            unlisted_balance: None,
         };
         Ok(preview)
     }

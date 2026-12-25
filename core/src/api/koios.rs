@@ -2,6 +2,7 @@
 //! slot and raw CBOR submission.
 
 use crate::api::error::{ApiError, OrDecode};
+use crate::derivation::cardano_script::NativeScript;
 use crate::registry::cardano_asset::CardanoAssetId;
 use serde::{Deserialize, Serialize};
 
@@ -23,8 +24,9 @@ pub struct CardanoUtxo {
     pub tx_index: u32,
     pub lovelace: u64,
     pub assets: Vec<CardanoAsset>,
-    /// Whether it carries a script for other transactions to refer to.
-    pub reference_script: bool,
+    /// The bytes of the script it carries for other transactions to refer
+    /// to, zero for none; `None` where Koios's answer does not prove them.
+    pub script_size: Option<u64>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -75,6 +77,9 @@ pub(crate) struct CardanoProtocolParams {
     /// Lovelace per byte of the signed transaction, and the fixed part.
     pub fee_per_byte: u64,
     pub fee_fixed: u64,
+    /// Lovelace per byte of the reference scripts the inputs carry, before
+    /// the rise for each 25,600 of them.
+    pub fee_per_script_byte: u64,
     /// Lovelace an output must hold per byte it takes, plus 160.
     pub coins_per_utxo_byte: u64,
     pub max_tx_size: u64,
@@ -82,15 +87,17 @@ pub(crate) struct CardanoProtocolParams {
     pub max_value_size: u64,
 }
 
-/// The most `txFeePerByte`, `txFeeFixed` and `utxoCostPerByte` may be, in
-/// lovelace: the ceilings Cardano's constitution sets on them (TFPB-02,
-/// TFF-02, UCPB-02), which its guardrails script holds every change of
-/// parameters to. Mainnet has asked 44 and 155,381 since Shelley and 4,310
-/// since Babbage. A transaction pays the fee it states, and a token's
+/// The most `txFeePerByte`, `txFeeFixed`, `minFeeRefScriptCostPerByte` and
+/// `utxoCostPerByte` may be, in lovelace: the ceilings Cardano's constitution
+/// sets on them (TFPB-02, TFF-02, MFRS-01, UCPB-02), which its guardrails
+/// script holds every change of parameters to. Mainnet has asked 44 and
+/// 155,381 since Shelley, 15 since Conway and 4,310 since Babbage. A
+/// transaction pays the fee it states, and a token's
 /// recipient receives the ADA its output must hold, so one server's figure
 /// above these is refused rather than signed.
 const MAX_FEE_PER_BYTE: u64 = 1_000;
 const MAX_FEE_FIXED: u64 = 10_000_000;
+const MAX_FEE_PER_SCRIPT_BYTE: u64 = 1_000;
 const MAX_COINS_PER_UTXO_BYTE: u64 = 6_500;
 
 /// The parameters in an `epoch_params` row, each fee parameter refused
@@ -116,6 +123,11 @@ fn protocol_params(row: &serde_json::Value) -> Result<CardanoProtocolParams, Api
     Ok(CardanoProtocolParams {
         fee_per_byte: bounded("min_fee_a", "txFeePerByte", MAX_FEE_PER_BYTE)?,
         fee_fixed: bounded("min_fee_b", "txFeeFixed", MAX_FEE_FIXED)?,
+        fee_per_script_byte: bounded(
+            "min_fee_ref_script_cost_per_byte",
+            "minFeeRefScriptCostPerByte",
+            MAX_FEE_PER_SCRIPT_BYTE,
+        )?,
         coins_per_utxo_byte: bounded(
             "coins_per_utxo_size",
             "utxoCostPerByte",
@@ -124,6 +136,28 @@ fn protocol_params(row: &serde_json::Value) -> Result<CardanoProtocolParams, Api
         max_tx_size: field("max_tx_size")?,
         max_value_size: field("max_val_size")?,
     })
+}
+
+/// The bytes of `script`, an output's `reference_script`, where what Koios
+/// gives of it proves them. The ledger counts the bytes a script's hash is
+/// taken over behind its language's tag (`txNonDistinctRefScriptsSize`), so
+/// those that hash to it are the ones it counts. A Plutus script comes in its
+/// bytes, a native one as cardano-cli's JSON alone, whose CBOR is written
+/// here; `None` where that is not the encoding on chain.
+fn script_size(script: &serde_json::Value) -> Option<u64> {
+    let tag = match script["type"].as_str()? {
+        "plutusV1" => 1,
+        "plutusV2" => 2,
+        "plutusV3" => 3,
+        _ => 0,
+    };
+    let bytes = if tag == 0 {
+        NativeScript::on_chain(&script["value"])?.cbor()
+    } else {
+        hex::decode(script["bytes"].as_str()?).ok()?
+    };
+    let hash = crate::derivation::primitives::blake2b::<28>(&[&[tag], &bytes]);
+    (script["hash"].as_str()? == hex::encode(hash)).then_some(bytes.len() as u64)
 }
 
 // ── Koios response types (shared within the chain module)
@@ -874,7 +908,7 @@ impl KoiosClient {
                     tx_index: u.tx_index,
                     lovelace: u.value.parse().map_err(ApiError::decode)?,
                     assets: u.asset_list,
-                    reference_script: u.reference_script.is_some(),
+                    script_size: u.reference_script.as_ref().map_or(Some(0), script_size),
                 })
             })
             .collect::<Result<Vec<_>, ApiError>>()
@@ -907,12 +941,73 @@ impl KoiosClient {
                     tx_index: row.tx_index,
                     lovelace: row.value.parse().map_err(ApiError::decode)?,
                     assets: row.asset_list,
-                    reference_script: row.reference_script.is_some(),
+                    script_size: row.reference_script.as_ref().map_or(Some(0), script_size),
                 },
                 row.is_spent,
             ))
         })
         .collect()
+    }
+
+    /// The transaction that made an unspent one of the outputs `references`
+    /// names and the height of its block, or `None` where the node holds
+    /// none of them unspent.
+    pub(crate) async fn fetch_unspent_source(
+        &self,
+        references: &[String],
+    ) -> Result<Option<(String, u64)>, ApiError> {
+        self.post_each(
+            &Question {
+                path: "/utxo_info",
+                field: "_utxo_refs",
+                rest: serde_json::json!({ "_extended": false }),
+            },
+            references,
+            reference_key,
+            "an output",
+        )
+        .await?
+        .into_values()
+        .find(|row| row["is_spent"].as_bool() == Some(false))
+        .map(|row| {
+            let height = row["block_height"]
+                .as_u64()
+                .or_decode("Koios output: missing block height")?;
+            Ok((output_key(&row)?.0, height))
+        })
+        .transpose()
+    }
+
+    /// How many blocks follow the one that holds each of `hashes`, `None`
+    /// for a transaction the node does not have. One answer: Koios counts
+    /// every one from the newest block it had when it looked them up
+    /// (`grest.tx_status`).
+    pub(crate) async fn fetch_confirmations<const N: usize>(
+        &self,
+        hashes: [&str; N],
+    ) -> Result<[Option<u64>; N], ApiError> {
+        let rows: Vec<serde_json::Value> = self
+            .post(
+                "/tx_status",
+                &serde_json::json!({ "_tx_hashes": &hashes[..] }),
+            )
+            .await?;
+        let mut confirmations = [None; N];
+        for (hash, found) in hashes.iter().zip(&mut confirmations) {
+            let count = &rows
+                .iter()
+                .find(|row| row["tx_hash"].as_str() == Some(*hash))
+                .or_decode("Koios tx_status: a transaction asked for is missing")?["num_confirmations"];
+            *found = match count {
+                serde_json::Value::Null => None,
+                count => Some(
+                    count
+                        .as_u64()
+                        .or_decode("Koios tx_status: invalid confirmations")?,
+                ),
+            };
+        }
+        Ok(confirmations)
     }
 
     /// Refuse a node whose genesis is another network's.
@@ -1398,6 +1493,17 @@ impl KoiosClient {
             Ok(dreps)
         })
         .await
+    }
+
+    /// The slot and the height of the newest block.
+    pub(crate) async fn fetch_tip(&self) -> Result<(u64, u64), ApiError> {
+        let tips: Vec<serde_json::Value> = self.get("/tip").await?;
+        let number = |field: &str| {
+            tips.first()
+                .and_then(|tip| tip[field].as_u64())
+                .or_decode("tip: missing slot or height")
+        };
+        Ok((number("abs_slot")?, number("block_height")?))
     }
 
     /// Fetch current slot from the latest block.
@@ -2692,6 +2798,7 @@ mod protocol_params_tests {
     /// Mainnet's row for epoch 674, read from api.koios.rest.
     fn mainnet() -> serde_json::Value {
         json!({"epoch_no": 674, "min_fee_a": 44, "min_fee_b": 155381,
+            "min_fee_ref_script_cost_per_byte": 15,
             "coins_per_utxo_size": "4310", "max_tx_size": 16384, "max_val_size": 5000})
     }
 
@@ -2705,6 +2812,7 @@ mod protocol_params_tests {
             CardanoProtocolParams {
                 fee_per_byte: 44,
                 fee_fixed: 155_381,
+                fee_per_script_byte: 15,
                 coins_per_utxo_byte: 4_310,
                 max_tx_size: 16_384,
                 max_value_size: 5_000,
@@ -2713,6 +2821,7 @@ mod protocol_params_tests {
         for (name, ceiling) in [
             ("min_fee_a", MAX_FEE_PER_BYTE),
             ("min_fee_b", MAX_FEE_FIXED),
+            ("min_fee_ref_script_cost_per_byte", MAX_FEE_PER_SCRIPT_BYTE),
             ("coins_per_utxo_size", MAX_COINS_PER_UTXO_BYTE),
         ] {
             let mut row = mainnet();
@@ -2730,5 +2839,41 @@ mod protocol_params_tests {
                 );
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod script_size_tests {
+    use super::*;
+    use serde_json::json;
+
+    /// Scripts as api.koios.rest gives them, a native one without its size:
+    /// each counts the bytes that hash to it, and one whose bytes do not is
+    /// not measured.
+    #[test]
+    fn a_reference_script_is_measured_by_what_hashes_to_it() {
+        let native = json!({
+            "hash": "3a9241cd79895e3a8d65261b40077d4437ce71e9d7c8c6c00e3f658e",
+            "type": "timelock", "size": null, "bytes": null,
+            "value": {"type": "all", "scripts": [
+                {"type": "sig", "keyHash": "26bacc7b88e2b40701387c521cd0c50d5c0cfa4c6c6d7f0901395757"},
+                {"slot": 23069343, "type": "before"}]},
+        });
+        let plutus = json!({
+            "hash": "67f33146617a5e61936081db3b2117cbf59bd2123748f58ac9678656",
+            "type": "plutusV1", "size": 14, "value": null,
+            "bytes": "4d01000033222220051200120011",
+        });
+        assert_eq!(script_size(&native), Some(42));
+        assert_eq!(script_size(&plutus), Some(14));
+        let mut other = native.clone();
+        other["value"]["scripts"][1]["slot"] = json!(23069344);
+        assert_eq!(script_size(&other), None);
+        let mut other = plutus.clone();
+        other["type"] = json!("plutusV2");
+        assert_eq!(script_size(&other), None);
+        let mut other = native;
+        other["value"] = json!(null);
+        assert_eq!(script_size(&other), None);
     }
 }

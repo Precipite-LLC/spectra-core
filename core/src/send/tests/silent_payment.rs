@@ -190,6 +190,7 @@ fn a_transfer_pays_each_silent_payment_the_key_its_inputs_derive() {
             script_pubkey: script.clone(),
         },
         utxo: UtxoInput::fixture(txid, vout, 50_000, script),
+        height: None,
     };
     let signed_outputs = |prepared: &PreparedAccountTransfer, keys: &[Zeroizing<Vec<u8>>]| {
         let signed = prepared.sign(Chain::Bitcoin, keys).unwrap();

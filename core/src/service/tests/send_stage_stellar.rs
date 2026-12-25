@@ -318,7 +318,6 @@ async fn signed_before(wallet: &Wallet, id: &str, seconds: u64) {
     submission.transaction_hash = Some(hash.clone());
     stored.view.signed_payload = Some(payload.to_string());
     stored.view.transaction_hash = Some(hash.clone());
-    stored.signed_digest = stored.submission_digest().unwrap();
     stored.view.revision += 1;
     service.save_send_artifact(&stored, &[]).await.unwrap();
     let mut history = service.transaction(id.to_string()).await.unwrap().unwrap();

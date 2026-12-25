@@ -213,6 +213,9 @@ async function onchain(record) {
     await operation('transfer to a contract', sender, [
       transaction(sender, { fee: '2500', counter: '42', gas_limit: '12000', storage_limit: '120', amount: '5000000', destination: others.kt1 }),
     ]),
+    await operation('transfer at the least fee', sender, [
+      transaction(sender, { fee: '577', counter: '7', gas_limit: '2269', storage_limit: '0', amount: '1500000', destination: recipient.address }),
+    ]),
   ];
   const onchainOperations = [];
   for (const record of ONCHAIN) onchainOperations.push(await onchain(record));

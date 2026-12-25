@@ -159,6 +159,7 @@ pub(crate) struct ExecutedCall {
     pub to: EvmAddress,
     pub value: num_bigint::BigUint,
     pub data: Vec<u8>,
+    pub operation: u8,
     pub signatures: Vec<u8>,
 }
 
@@ -176,6 +177,7 @@ pub(crate) fn executed_call(calldata: &[u8]) -> Option<ExecutedCall> {
         to: address(word(arguments, 0).ok()?).ok()?,
         value: num_bigint::BigUint::from_bytes_be(word(arguments, 1).ok()?),
         data: bytes(2)?,
+        operation: u8::try_from(small(word(arguments, 3).ok()?).ok()?).ok()?,
         signatures: bytes(9)?,
     })
 }
@@ -267,8 +269,12 @@ mod tests {
         let fixture: Value =
             serde_json::from_str(include_str!("../../tests/fixtures/safe-multisig.json")).unwrap();
         let bytes = |value: &Value| hex::decode(&value.as_str().unwrap()[2..]).unwrap();
-        // The third, a delegate call, is refused and has no execution.
-        for transaction in &fixture["transactions"].as_array().unwrap()[..2] {
+        // The third, a delegate call that runs no batch, has no execution.
+        let transactions = fixture["transactions"].as_array().unwrap();
+        for transaction in transactions
+            .iter()
+            .filter(|transaction| transaction["name"] != "delegatecall")
+        {
             let chain = &transaction["chains"][0];
             let calldata = bytes(&chain["exec_transaction_p0_p1"]);
             let call = executed_call(&calldata).unwrap();
@@ -278,6 +284,7 @@ mod tests {
                 transaction["value"].as_str().unwrap()
             );
             assert_eq!(call.data, bytes(&transaction["data"]));
+            assert_eq!(json!(call.operation), transaction["operation"]);
             assert_eq!(call.signatures, bytes(&chain["signatures_p0_p1"]));
             for length in [0, 4, 4 + 9 * 32, calldata.len() - 96] {
                 assert_eq!(executed_call(&calldata[..length]), None, "{length}");

@@ -218,9 +218,11 @@ pub(crate) fn history_snapshot(
             let record: TransactionRecord =
                 serde_json::from_str(&row.map_err(DbError::from)?).map_err(DbError::from)?;
             // What a replacement of it can be is read from the send Spectra
-            // signed, on Bitcoin and the EVM networks.
+            // signed, on every network that offers one.
             let chain = record.chain_id;
-            let stored = if chain.takes_utxo_send_options() || chain.is_evm() {
+            let offered =
+                chain.utxo_replacement().is_some() || chain.is_evm() || chain.replaces_at_nonce();
+            let stored = if offered {
                 tx.query_row(
                     "SELECT payload FROM send_artifacts WHERE id=?1",
                     [&record.id],

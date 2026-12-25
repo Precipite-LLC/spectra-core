@@ -104,6 +104,52 @@ async fn refuses_a_duplicate_regardless_of_case() {
     );
 }
 
+/// One account is one contact, however its address is spelled, and an
+/// address whose key no one holds is no contact.
+#[tokio::test]
+async fn one_account_is_saved_once_and_no_ones_address_never() {
+    use crate::registry::Chain;
+    use crate::store::state::AddressBookRejection::{DuplicateAddress, UnspendableAddress};
+    let service = service();
+    let save = |chain_id: Chain, address: &str| StateCommand::AddAddressBookEntry {
+        name: "Contact".into(),
+        chain_id,
+        address: address.into(),
+        note: String::new(),
+    };
+    for (chain, address, refused) in [
+        (
+            Chain::Ton,
+            "UQCxE6mUtQJKFnGfaROTKOt1lZbDiiX1kCixRv7Nw2Id_p0p",
+            None,
+        ),
+        (
+            Chain::Ton,
+            "EQCxE6mUtQJKFnGfaROTKOt1lZbDiiX1kCixRv7Nw2Id_sDs",
+            Some(DuplicateAddress),
+        ),
+        (
+            Chain::Ton,
+            "EQAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAM9c",
+            Some(UnspendableAddress),
+        ),
+        (
+            Chain::Ethereum,
+            "0x0000000000000000000000000000000000000000",
+            Some(UnspendableAddress),
+        ),
+    ] {
+        let transition = service
+            .apply_state_command(save(chain, address))
+            .await
+            .expect("add");
+        assert_eq!(rejection(&transition.events), refused, "{address}");
+        // The one saved keeps the spelling it was saved in.
+        assert_eq!(transition.state.address_book.len(), 1, "{address}");
+        assert!(transition.state.address_book[0].address.starts_with("UQ"));
+    }
+}
+
 /// The same address on a different chain is a different recipient.
 #[tokio::test]
 async fn the_same_address_on_another_chain_is_not_a_duplicate() {

@@ -316,30 +316,28 @@ mod tests {
         );
     }
 
-    /// The signed envelope, byte for byte: canonical CBOR key order and
-    /// deterministic RFC 6979 ECDSA, so a library change that reorders or
-    /// re-encodes anything fails here.
+    /// The ledger argument and the signed envelope, byte for byte as the
+    /// ledger's own messages and the DFINITY SDKs encode and sign them.
     #[test]
-    fn signed_envelope_bytes_are_pinned() {
-        let key = Secp256k1Key::from_hex(&"01".repeat(32)).unwrap();
-        let sender = hex::encode(account_from_principal(&principal(&key.public_key())));
-        let mut p = PreparedIcpTransaction {
-            sender,
-            recipient: "807077e900000000000000000000000000000000000000000000000000000000".into(),
-            amount: 123,
-            fee: 10_000,
-            memo: 42,
-            created_at_time_ns: 123456789,
-            ingress_expiry_ns: 234567890,
+    fn a_signed_transfer_matches_the_dfinity_sdks() {
+        let fixture: serde_json::Value =
+            serde_json::from_str(include_str!("../../tests/fixtures/icp-transfer.json")).unwrap();
+        let text = |name: &str| fixture[name].as_str().unwrap().to_string();
+        let number = |name: &str| text(name).parse::<u64>().unwrap();
+        let p = PreparedIcpTransaction {
+            sender: text("sender"),
+            recipient: text("recipient"),
+            amount: number("amount"),
+            fee: number("fee"),
+            memo: number("memo"),
+            created_at_time_ns: number("created_at_time_ns"),
+            ingress_expiry_ns: number("ingress_expiry_ns"),
             ledger_canister: Chain::Icp.icp_ledger_id().unwrap().into(),
-            argument_hex: String::new(),
+            argument_hex: text("argument"),
         };
-        p.argument_hex = hex::encode(p.argument().unwrap());
-        let raw = p.sign(&key).unwrap();
-        assert_eq!(
-            hex::encode(Sha256::digest(raw)),
-            "1fa4ebe1ce2377ccc4d06dae8810bdbb11539aa56fc6bd4298e3de3e92dd9dd3"
-        );
+        assert_eq!(hex::encode(p.argument().unwrap()), text("argument"));
+        let key = Secp256k1Key::from_hex(&text("private_key")).unwrap();
+        assert_eq!(hex::encode(p.sign(&key).unwrap()), text("signed"));
     }
 
     #[test]

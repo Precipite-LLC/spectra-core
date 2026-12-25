@@ -13,11 +13,12 @@
 //! or a slashing transaction's change), each withdrawn by the staker alone
 //! once its lock has passed.
 use super::send_stage::cosmos::{existing_account, gas_limit, gas_price};
-use super::send_stage::utxo::{FeePolicy, change_dust, select};
+use super::send_stage::utxo::{FeePolicy, change_dust, select, short_of_held};
 use super::*;
 use crate::api::cosmos_rest::{
     BabylonStakingParams, BtcDelegation, CosmosClient, DelegationStatus,
 };
+use crate::api::error::ApiError;
 use crate::api::utxo::{Txid, UtxoClient};
 use crate::send::payload::{PreparedSubmission, SignedPayload};
 use crate::send::stages::{PreparedPayload, StoredSend};
@@ -50,6 +51,10 @@ const MAX_GAS_WANTED: u64 = 10_000_000;
 const DISCOVERY_LIMIT: usize = 20;
 const LOOKUPS_IN_FLIGHT: usize = 8;
 
+/// Why a stake Babylon held when it was built goes no further.
+const NOT_HELD: &str =
+    "Babylon Genesis no longer holds this stake as reviewed; discard it and stake again";
+
 /// Where a stake's bitcoin stands on Bitcoin.
 enum Holding {
     /// The staking transaction is not on Bitcoin, or not seen yet.
@@ -65,6 +70,28 @@ enum Holding {
     },
     /// Withdrawn.
     Gone,
+}
+
+/// Where a signed stake's registration stands on Babylon Genesis.
+enum Registration {
+    /// Babylon holds no such stake, and can still take its registration.
+    Open,
+    /// Babylon holds the stake.
+    Held(Box<BtcDelegation>),
+    /// Babylon holds no such stake and never will by this registration: the
+    /// registering account's sequence is past it.
+    Overtaken,
+}
+
+impl Registration {
+    /// Whether two servers say the same of it.
+    fn same(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Self::Open, Self::Open) | (Self::Overtaken, Self::Overtaken) => true,
+            (Self::Held(one), Self::Held(other)) => one.same(other),
+            _ => false,
+        }
+    }
 }
 
 /// The 32-byte key `text` spells in hex, or a refusal.
@@ -128,6 +155,22 @@ impl WalletService {
         ))
     }
 
+    /// A client of every Babylon Genesis server that answers `needs`, for
+    /// what two of them must say alike ([`CosmosClient::agreed`]).
+    async fn agreeing_babylon_client(
+        &self,
+        needs: &[EndpointCapability],
+    ) -> Result<CosmosClient, SpectraBridgeError> {
+        let configured = self.configured_chain_endpoints(Chain::Babylon, needs).await;
+        let servers = self
+            .network_checks
+            .admit_agreeing(Chain::Babylon, configured)
+            .await?;
+        Ok(CosmosClient::new(Arc::new(
+            servers.into_iter().map(|server| server.url).collect(),
+        )))
+    }
+
     /// The staker: the wallet's own address, its key and the key's x-only
     /// form, refused unless the address is a native SegWit or Taproot one.
     fn babylon_staker(
@@ -178,51 +221,70 @@ impl WalletService {
     }
 
     /// A finality provider a stake may name: registered, in the active set
-    /// with voting power, and neither jailed, slashed nor removed.
+    /// with voting power, and neither jailed, slashed nor removed, as two
+    /// servers say.
     async fn check_finality_provider(
         &self,
         client: &CosmosClient,
         key: &[u8; 32],
     ) -> Result<(), SpectraBridgeError> {
-        let refused =
-            || SpectraBridgeError::invalid("This finality provider is not active; choose another");
-        let provider = client
-            .fetch_finality_provider(key)
-            .await?
-            .ok_or_else(refused)?;
-        if provider.slashed || provider.jailed || provider.soft_deleted {
-            return Err(refused());
-        }
-        let height = client
-            .fetch_latest_height()
-            .await?
-            .saturating_sub(crate::staking::babylon::ACTIVE_SET_LAG);
-        if !client
-            .fetch_active_finality_providers(height)
-            .await?
-            .iter()
-            .any(|active| active.btc_key == *key && !active.jailed && active.voting_power > 0)
-        {
-            return Err(refused());
+        let active = client
+            .agreed(
+                |one: &bool, other| one == other,
+                |node| async move {
+                    let stands = node
+                        .fetch_finality_provider(key)
+                        .await?
+                        .is_some_and(|held| !held.slashed && !held.jailed && !held.soft_deleted);
+                    if !stands {
+                        return Ok(false);
+                    }
+                    let height = node
+                        .fetch_latest_height()
+                        .await?
+                        .saturating_sub(crate::staking::babylon::ACTIVE_SET_LAG);
+                    let set = node.fetch_active_finality_providers(height).await?;
+                    Ok::<_, ApiError>(set.iter().any(|active| {
+                        active.btc_key == *key && !active.jailed && active.voting_power > 0
+                    }))
+                },
+            )
+            .await?;
+        if !active {
+            return Err(SpectraBridgeError::invalid(
+                "This finality provider is not active; choose another",
+            ));
         }
         Ok(())
     }
 
     /// The staking parameters a stake registered now is held to: those in
-    /// force at the Bitcoin height Babylon's light client has reached, while
-    /// Babylon takes stakes from anyone.
+    /// force at the Bitcoin height Babylon's light client has reached, as two
+    /// servers give them, while Babylon takes stakes from anyone. Refused
+    /// outside what Babylon has published
+    /// ([`hold_to_published`](crate::staking::babylon::hold_to_published)).
     async fn current_babylon_params(
         &self,
         client: &CosmosClient,
     ) -> Result<BabylonStakingParams, SpectraBridgeError> {
-        let params = client
-            .fetch_babylon_params_at(client.fetch_babylon_btc_tip().await?)
+        let (params, allow_listed) = client
+            .agreed(
+                |one: &(BabylonStakingParams, bool), other| one == other,
+                |node| async move {
+                    let tip = node.fetch_babylon_btc_tip().await?;
+                    let params = node.fetch_babylon_params_at(tip).await?;
+                    let height = node.fetch_latest_height().await?;
+                    let allow_listed = height < params.allow_list_expiration_height;
+                    Ok::<_, ApiError>((params, allow_listed))
+                },
+            )
             .await?;
-        if client.fetch_latest_height().await? < params.allow_list_expiration_height {
+        if allow_listed {
             return Err(SpectraBridgeError::invalid(
                 "Babylon Genesis takes stakes only from its allow list for now",
             ));
         }
+        crate::staking::babylon::hold_to_published(&params)?;
         Ok(params)
     }
 
@@ -295,7 +357,9 @@ impl WalletService {
             .and_then(|units| u64::try_from(units).ok())
             .filter(|units| *units > 0)
             .ok_or_else(|| SpectraBridgeError::invalid("Staking amount is required"))?;
-        let client = self.babylon_client(&[EndpointCapability::Staking]).await?;
+        let client = self
+            .agreeing_babylon_client(&[EndpointCapability::Staking])
+            .await?;
         let params = self.current_babylon_params(&client).await?;
         if amount < params.min_staking_value || amount > params.max_staking_value {
             let (low, high) = (
@@ -328,12 +392,8 @@ impl WalletService {
             return Err(SpectraBridgeError::failure("Bitcoin pays by fee rate"));
         };
         let policy = FeePolicy::Rate(fee_rate.clone());
-        let inputs: Vec<_> = self
-            .account_inputs(chain, &request.wallet_id)
-            .await?
-            .into_iter()
-            .filter(|input| stakes_from(&input.utxo.script_pubkey))
-            .collect();
+        let (mut inputs, held) = self.free_and_held_inputs(chain, &request.wallet_id).await?;
+        inputs.retain(|input| stakes_from(&input.utxo.script_pubkey));
         let selection = select(
             Vec::new(),
             inputs,
@@ -342,7 +402,8 @@ impl WalletService {
             &staker.source.script_pubkey,
             change_dust(chain)?,
             None,
-        )?;
+        )
+        .map_err(|error| short_of_held(error, &held))?;
         let network = Chain::Babylon.cosmos_network()?;
         let fees = self
             .babylon_client(&[EndpointCapability::Fee, EndpointCapability::Balance])
@@ -368,16 +429,28 @@ impl WalletService {
                 gas_limit: MAX_GAS_WANTED,
                 fee: 0,
             },
+            registered: false,
         };
         stake.validate()?;
-        if client
-            .fetch_btc_delegation(&stake.staking_txid()?.to_string())
+        // The same coins, amount and fee make the same staking transaction,
+        // which Babylon registers once: a stake discarded after it was
+        // registered goes on from the registration Babylon holds.
+        if let Some(held) = client
+            .fetch_agreed_btc_delegation(&stake.staking_txid()?.to_string())
             .await?
-            .is_some()
         {
-            return Err(SpectraBridgeError::invalid(
-                "Babylon already holds this stake",
-            ));
+            let unsent = matches!(
+                held.status,
+                DelegationStatus::Pending | DelegationStatus::Verified
+            );
+            if !unsent || !stake.is_held_as(&held)? {
+                return Err(SpectraBridgeError::refused(
+                    "Babylon Genesis already holds a stake of exactly these coins and this amount, registered by another wallet or under other terms. Stake another amount.",
+                    Vec::<&str>::new(),
+                ));
+            }
+            stake.registered = true;
+            return Ok(stake);
         }
         // Babylon runs the whole registration, signatures and proof of
         // possession included, in the simulation.
@@ -413,7 +486,9 @@ impl WalletService {
     }
 
     /// The delegation a position names, its terms and staking transaction,
-    /// staked by `staker`'s key.
+    /// staked by `staker`'s key. One server's answer: Bitcoin holds the
+    /// output its terms must rebuild, and an unbonding is signed only with
+    /// the committee's own signatures, so a wrong answer moves nothing.
     async fn owned_delegation(
         &self,
         client: &CosmosClient,
@@ -795,6 +870,7 @@ impl WalletService {
                     status,
                     StakingPositionStatus::Active | StakingPositionStatus::Activating
                 )),
+                unstakable_amount_smallest_unit: None,
                 unbonding_amount_smallest_unit: units(status == StakingPositionStatus::Unbonding),
                 withdrawable_amount_smallest_unit: units(
                     status == StakingPositionStatus::Withdrawable,
@@ -814,7 +890,8 @@ impl WalletService {
     /// Sign a reviewed stake, unbonding or withdrawal. A stake signs both
     /// its staking transaction, with the wallet's keys, and its
     /// registration, with the registering wallet's key opened by
-    /// `registration_password`.
+    /// `registration_password`. One Babylon already holds signs its staking
+    /// transaction alone.
     pub(super) async fn sign_babylon_staking(
         &self,
         stored: &StoredSend,
@@ -861,6 +938,13 @@ impl WalletService {
                     return Err(SpectraBridgeError::failure(
                         "The signed staking transaction is not the registered one",
                     ));
+                }
+                if stake.registered {
+                    return Ok(PreparedSubmission {
+                        payload: SignedPayload::Hex(hex::encode(signed)),
+                        transaction_hash: txid,
+                        nonce: None,
+                    });
                 }
                 let message = stake.registration_message(&secret)?;
                 let (wallet, sender) = self
@@ -931,11 +1015,12 @@ impl WalletService {
 
     /// A reviewed action still stands. Before a stake is signed: the same
     /// parameters, an active finality provider, and the registering account
-    /// at the reviewed sequence with its fee. Once it is signed, the
-    /// broadcast waits on Babylon: a stake Babylon does not hold yet is
-    /// registered here and refused until the committee signs. An unbonding
-    /// needs its stake active and unspent, a withdrawal its output unspent
-    /// and unlocked.
+    /// at the reviewed sequence with its fee, or, for a stake that was
+    /// registered when it was built, Babylon still holding it. Once it is
+    /// signed, the broadcast waits on Babylon: a stake Babylon does not hold
+    /// yet is registered here and refused until the committee signs. An
+    /// unbonding needs its stake active and unspent, a withdrawal its output
+    /// unspent and unlocked.
     pub(super) async fn validate_babylon_staking_state(
         &self,
         stored: &StoredSend,
@@ -944,15 +1029,16 @@ impl WalletService {
         let PreparedPayload::Babylon(prepared) = &stored.prepared else {
             return Err(SpectraBridgeError::invalid("Not a Bitcoin stake"));
         };
-        let client = self.babylon_client(&[EndpointCapability::Staking]).await?;
         match prepared {
             PreparedBabylon::Stake(stake) => match &stored.submission {
-                None => self.validate_babylon_stake(&client, stake).await,
-                Some(submission) => self.registered_stake(&client, stake, submission).await,
+                None => self.validate_babylon_stake(stake).await,
+                Some(submission) => self.registered_stake(stake, submission).await,
             },
             PreparedBabylon::Unbond(unbond) => {
                 let txid = unbond.staking_txid;
-                let delegation = client
+                let delegation = self
+                    .babylon_client(&[EndpointCapability::Staking])
+                    .await?
                     .fetch_btc_delegation(&txid.to_string())
                     .await?
                     .ok_or_else(|| {
@@ -1005,17 +1091,25 @@ impl WalletService {
 
     async fn validate_babylon_stake(
         &self,
-        client: &CosmosClient,
         stake: &PreparedBabylonStake,
     ) -> Result<(), SpectraBridgeError> {
         stake.validate()?;
-        if self.current_babylon_params(client).await? != stake.params {
+        let client = self
+            .agreeing_babylon_client(&[EndpointCapability::Staking])
+            .await?;
+        if self.current_babylon_params(&client).await? != stake.params {
             return Err(SpectraBridgeError::failure(
                 "Babylon's staking parameters changed; build and review again",
             ));
         }
-        self.check_finality_provider(client, &stake.finality_provider)
+        self.check_finality_provider(&client, &stake.finality_provider)
             .await?;
+        if stake.registered {
+            return match self.registration(stake).await? {
+                Registration::Held(held) if stake.is_held_as(&held)? => Ok(()),
+                _ => Err(SpectraBridgeError::failure(NOT_HELD)),
+            };
+        }
         let fees = self
             .babylon_client(&[EndpointCapability::Fee, EndpointCapability::Balance])
             .await?;
@@ -1039,31 +1133,53 @@ impl WalletService {
         Ok(())
     }
 
+    /// Where `stake`'s registration stands, as two servers answer it. The
+    /// registration itself may be what used its sequence, so a server that
+    /// counts it used is asked for the stake again.
+    async fn registration(
+        &self,
+        stake: &PreparedBabylonStake,
+    ) -> Result<Registration, SpectraBridgeError> {
+        let txid = stake.staking_txid()?.to_string();
+        let (txid, reviewed) = (&txid, &stake.registration);
+        Ok(self
+            .agreeing_babylon_client(&[EndpointCapability::Staking, EndpointCapability::Balance])
+            .await?
+            .agreed(Registration::same, |node| async move {
+                if let Some(held) = node.fetch_btc_delegation(txid).await? {
+                    return Ok(Registration::Held(Box::new(held)));
+                }
+                let account = node
+                    .fetch_account(&reviewed.sender)
+                    .await?
+                    .ok_or_else(|| ApiError::rejected("Cosmos account is not on the network"))?;
+                if account.sequence <= reviewed.sequence {
+                    return Ok(Registration::Open);
+                }
+                Ok(match node.fetch_btc_delegation(txid).await? {
+                    Some(held) => Registration::Held(Box::new(held)),
+                    None => Registration::Overtaken,
+                })
+            })
+            .await?)
+    }
+
     /// Whether a signed stake's staking transaction may go to Bitcoin:
-    /// Babylon holds it and its committee has signed. One Babylon does not
-    /// hold is registered now, and refused until the committee signs. Where
-    /// the registration's sequence is used and Babylon still holds no such
-    /// stake, it never will: the transaction can only be discarded.
+    /// Babylon holds the stake reviewed, unsent, and a quorum of its
+    /// committee has signed its unbonding (`BTC_DELEGATION_STATUS_VERIFIED`
+    /// in Babylon's `BTCDelegation.GetStatus`; every later status takes a
+    /// staking transaction Bitcoin already has). One Babylon does not hold is
+    /// registered now, and refused until the committee signs. Where the
+    /// registration's sequence is used and Babylon still holds no such stake,
+    /// it never will: the transaction can only be discarded.
     async fn registered_stake(
         &self,
-        client: &CosmosClient,
         stake: &PreparedBabylonStake,
         submission: &PreparedSubmission,
     ) -> Result<(), SpectraBridgeError> {
-        let SignedPayload::BabylonStake { registration, .. } = &submission.payload else {
-            return Err(SpectraBridgeError::failure(
-                "A stake signs its registration",
-            ));
-        };
-        let txid = stake.staking_txid()?.to_string();
-        let mut delegation = client.fetch_btc_delegation(&txid).await?;
-        if delegation.is_none() {
-            let fees = self
-                .babylon_client(&[EndpointCapability::Fee, EndpointCapability::Balance])
-                .await?;
-            let account =
-                existing_account(&fees, Chain::Babylon, &stake.registration.sender).await?;
-            if account.sequence <= stake.registration.sequence {
+        let held = match (self.registration(stake).await?, &submission.payload) {
+            (Registration::Held(held), _) => held,
+            (Registration::Open, SignedPayload::BabylonStake { registration, .. }) => {
                 CosmosClient::new(
                     self.endpoints_for(Chain::Babylon, &[EndpointCapability::Broadcast])
                         .await?,
@@ -1075,41 +1191,74 @@ impl WalletService {
                     Vec::<&str>::new(),
                 ));
             }
-            // The registration itself may be what used the sequence, so the
-            // stake is looked for again now that it is.
-            let nodes = self
-                .endpoints_for(Chain::Babylon, &[EndpointCapability::Staking])
-                .await?;
-            delegation = crate::api::http::race_agreed(&nodes, Option::is_none, |node| {
-                let txid = &txid;
-                async move {
-                    CosmosClient::new(Arc::new(vec![node]))
-                        .fetch_btc_delegation(txid)
-                        .await
-                }
-            })
-            .await?;
-        }
-        let Some(delegation) = delegation else {
-            return Err(SpectraBridgeError::failed(
-                "The stake's registration can no longer reach Babylon Genesis: its wallet sent another transaction first. No bitcoin was sent; discard this transaction and stake again.",
-                Vec::<&str>::new(),
-            ));
+            (Registration::Overtaken, SignedPayload::BabylonStake { .. }) => {
+                return Err(SpectraBridgeError::failed(
+                    "The stake's registration can no longer reach Babylon Genesis: its wallet sent another transaction first. No bitcoin was sent; discard this transaction and stake again.",
+                    Vec::<&str>::new(),
+                ));
+            }
+            _ => return Err(SpectraBridgeError::failure(NOT_HELD)),
         };
-        if delegation.staking_tx
-            != bitcoin::consensus::encode::serialize(&stake.staking_transaction()?)
-        {
-            return Err(SpectraBridgeError::failure(
-                "Babylon holds another transaction under this stake's id",
-            ));
+        if !stake.is_held_as(&held)? {
+            return Err(SpectraBridgeError::failure(NOT_HELD));
         }
-        if delegation.status == DelegationStatus::Pending {
+        let signed = match held.status {
+            DelegationStatus::Pending => false,
+            DelegationStatus::Verified => stake.is_signed_by_committee(&held)?,
+            DelegationStatus::Active | DelegationStatus::Unbonded | DelegationStatus::Expired => {
+                return Err(SpectraBridgeError::failure(
+                    "The stake's bitcoin was already sent; discard this transaction and find the stake among the wallet's own",
+                ));
+            }
+        };
+        if !signed {
             return Err(SpectraBridgeError::refused(
                 "Babylon Genesis's covenant committee has not signed the stake yet. Broadcast again in a few minutes.",
                 Vec::<&str>::new(),
             ));
         }
         Ok(())
+    }
+
+    /// Whether a signed stake's coins are free again: its registration can
+    /// no longer land, and Bitcoin has not seen its staking transaction, each
+    /// as two servers say. Without the registration the staking transaction
+    /// never leaves core, but the signed bytes may have been handed out.
+    pub(super) async fn babylon_stake_expired(
+        &self,
+        chain: Chain,
+        stake: &PreparedBabylonStake,
+    ) -> Result<bool, SpectraBridgeError> {
+        if !matches!(self.registration(stake).await?, Registration::Overtaken) {
+            return Ok(false);
+        }
+        let configured = self
+            .configured_chain_endpoints(chain, &[EndpointCapability::Verification])
+            .await;
+        let servers = self
+            .network_checks
+            .admit_agreeing(chain, configured)
+            .await?;
+        let urls: Vec<String> = servers.iter().map(|server| server.url.clone()).collect();
+        let (servers, txid) = (&servers, stake.staking_txid()?);
+        // One server that has it is enough to keep the coins held.
+        let unseen = crate::api::http::race_agreed(
+            &urls,
+            |unseen: &bool| *unseen,
+            |url| async move {
+                let server = servers.iter().filter(|server| server.url == url).cloned();
+                match UtxoClient::new(chain, server.collect())
+                    .fetch_verified_transaction(txid)
+                    .await
+                {
+                    Ok(_) => Ok(false),
+                    Err(ApiError::Status { status: 404, .. }) => Ok(true),
+                    Err(error) => Err(error),
+                }
+            },
+        )
+        .await?;
+        Ok(unseen)
     }
 }
 

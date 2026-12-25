@@ -36,9 +36,9 @@ fn x_only(secret: &bitcoin::secp256k1::SecretKey) -> [u8; 32] {
         .serialize()
 }
 
-/// The covenant committee: three members, two of whom sign.
+/// The covenant committee: nine members, six of whom sign.
 fn committee() -> Vec<bitcoin::secp256k1::SecretKey> {
-    vec![key(1), key(2), key(3)]
+    (1..=9).map(key).collect()
 }
 
 fn script_of(address: &str) -> Vec<u8> {
@@ -50,14 +50,14 @@ fn script_of(address: &str) -> Vec<u8> {
 }
 
 fn provider() -> [u8; 32] {
-    x_only(&key(9))
+    x_only(&key(10))
 }
 
 fn params() -> Value {
     use base64::Engine as _;
     json!({
         "covenant_pks": committee().iter().map(|k| hex::encode(x_only(k))).collect::<Vec<_>>(),
-        "covenant_quorum": 2,
+        "covenant_quorum": 6,
         "min_staking_value_sat": "100000",
         "max_staking_value_sat": "100000000",
         "min_staking_time_blocks": 100,
@@ -65,7 +65,7 @@ fn params() -> Value {
         "slashing_pk_script": base64::engine::general_purpose::STANDARD.decode("agdiYWJ5bG9u")
             .map(|script| base64::engine::general_purpose::STANDARD.encode(script)).unwrap(),
         "min_slashing_tx_fee_sat": "1000",
-        "slashing_rate": "0.100000000000000000",
+        "slashing_rate": "0.001000000000000000",
         "unbonding_time_blocks": UNBONDING_BLOCKS,
         "unbonding_fee_sat": UNBONDING_FEE.to_string(),
         "delegation_creation_base_gas_fee": "1000",
@@ -105,7 +105,14 @@ struct Ledger {
     /// How many more reads of it Babylon answers that it holds none, as
     /// before the registration's block.
     unseen: usize,
+    /// The unbonding fee the staking parameters in force name.
+    unbonding_fee: u64,
 }
+
+/// What another Babylon Genesis server says otherwise than the first.
+type Lie = fn(&mut Ledger);
+
+fn honest(_: &mut Ledger) {}
 
 impl Ledger {
     fn delegation(&self) -> Option<Value> {
@@ -131,7 +138,7 @@ impl Ledger {
                 .unwrap()
                 .sighash()
                 .unwrap();
-            committee()[..2]
+            committee()[..6]
                 .iter()
                 .map(|member| {
                     json!({"pk": hex::encode(x_only(member)), "sig": base64::engine::general_purpose::STANDARD
@@ -277,6 +284,14 @@ impl Ledger {
                 Some(height) => json!({"confirmed": true, "block_height": height}),
                 None => json!({"confirmed": false}),
             }),
+            ["tx", txid, "hex"] => match self
+                .sent
+                .iter()
+                .find(|transaction| transaction.compute_txid().to_string() == *txid)
+            {
+                Some(transaction) => text(bitcoin::consensus::encode::serialize_hex(transaction)),
+                None => ResponseTemplate::new(404).set_body_string("Transaction not found"),
+            },
             ["tx"] => {
                 let raw = String::from_utf8(request.body.clone()).unwrap();
                 text(self.take(&raw))
@@ -329,7 +344,9 @@ impl Ledger {
                 json!({"block": {"header": {"chain_id": "bbn-1", "height": self.babylon_height.to_string()}}}),
             ),
             ["babylon", "btcstaking", "v1", "params", "btc_height", _] => {
-                json(json!({"params": params(), "version": 1}))
+                let mut params = params();
+                params["unbonding_fee_sat"] = self.unbonding_fee.to_string().into();
+                json(json!({"params": params, "version": 1}))
             }
             ["babylon", "btcstaking", "v1", "params", "1"] => json(json!({"params": params()})),
             ["babylon", "btclightclient", "v1", "tip"] => {
@@ -441,12 +458,19 @@ struct Staking {
     babylon: String,
     owner: String,
     ledger: Arc<Mutex<Ledger>>,
-    _server: MockServer,
+    _servers: Vec<MockServer>,
     _database: crate::test_support::TempPath,
 }
 
 impl Staking {
     async fn new() -> Self {
+        Self::served(None).await
+    }
+
+    /// Served by one server, and where `other` is given, by a second for
+    /// Babylon Genesis, which answers from the same ledger as changed by the
+    /// lie `other` holds.
+    async fn served(other: Option<Arc<Mutex<Lie>>>) -> Self {
         let ledger = Arc::new(Mutex::new(Ledger {
             tip: 900,
             coins: Vec::new(),
@@ -461,6 +485,7 @@ impl Staking {
             registrations: 0,
             delegation: None,
             unseen: 0,
+            unbonding_fee: UNBONDING_FEE,
         }));
         let reads = ledger.clone();
         let server = MockServer::start().await;
@@ -468,15 +493,44 @@ impl Staking {
             .respond_with(move |request: &Request| reads.lock().unwrap().answer(request))
             .mount(&server)
             .await;
+        let mut nodes = vec![format!("{}/babylon", server.uri())];
+        let mut servers = vec![server];
+        if let Some(lie) = other {
+            let (reads, server) = (ledger.clone(), MockServer::start().await);
+            Mock::given(any())
+                .respond_with(move |request: &Request| {
+                    let mut ledger = reads.lock().unwrap();
+                    let truth = (
+                        ledger.provider_jailed,
+                        ledger.unbonding_fee,
+                        ledger.delegation.clone(),
+                    );
+                    let lie = *lie.lock().unwrap();
+                    lie(&mut ledger);
+                    let answer = ledger.answer(request);
+                    if request.method == "GET" {
+                        (
+                            ledger.provider_jailed,
+                            ledger.unbonding_fee,
+                            ledger.delegation,
+                        ) = truth;
+                    }
+                    answer
+                })
+                .mount(&server)
+                .await;
+            nodes.push(format!("{}/babylon", server.uri()));
+            servers.push(server);
+        }
         let service = WalletService::serving(vec![
             ChainEndpoints {
                 chain_id: Chain::Bitcoin,
-                endpoints: vec![server.uri()],
+                endpoints: vec![servers[0].uri()],
                 capabilities: EndpointCapability::ALL.to_vec(),
             },
             ChainEndpoints {
                 chain_id: Chain::Babylon,
-                endpoints: vec![format!("{}/babylon", server.uri())],
+                endpoints: nodes,
                 capabilities: EndpointCapability::ALL.to_vec(),
             },
         ])
@@ -505,7 +559,7 @@ impl Staking {
             babylon,
             owner,
             ledger,
-            _server: server,
+            _servers: servers,
             _database: database,
         }
     }
@@ -558,7 +612,7 @@ impl Staking {
     async fn broadcast(&self, artifact: &SendArtifact) -> Result<SendArtifact, SpectraBridgeError> {
         let endpoints = self
             .service
-            .staking_broadcast_endpoints(Chain::Bitcoin)
+            .send_endpoints(artifact.id.clone())
             .await
             .unwrap();
         self.service
@@ -571,6 +625,14 @@ impl Staking {
             .fetch_staking_positions(self.bitcoin.clone(), Chain::Bitcoin, vec![], None)
             .await
             .unwrap()
+    }
+
+    /// Babylon says the registered stake is `status`, and lists the
+    /// committee's signatures where it has `signed`.
+    fn stands(&self, status: &'static str, signed: bool) {
+        let mut ledger = self.ledger.lock().unwrap();
+        let delegation = ledger.delegation.as_mut().unwrap();
+        (delegation.1, delegation.2) = (status, signed);
     }
 
     fn sent(&self) -> Vec<bitcoin::Transaction> {
@@ -608,7 +670,11 @@ async fn a_stake_registers_first_then_unbonds_and_withdraws() {
     assert_eq!(terms.staking_blocks as u64, STAKING_BLOCKS);
     assert_eq!(terms.unbonding_blocks as u64, UNBONDING_BLOCKS);
     assert_eq!(terms.unbonding_fee, "0.00002");
-    assert_eq!(terms.slashing_rate, "0.1");
+    assert_eq!((terms.covenant_quorum, terms.covenant_members), (6, 9));
+    // A thousandth of 500,000 satoshis burned, and the slashing's own fee.
+    assert_eq!(terms.slashing_rate, "0.001");
+    assert_eq!(terms.slashed_amount, "0.000005");
+    assert_eq!(terms.slashing_fee, "0.00001");
     // 1,000,000 gas and 40% headroom at 0.007 ubbn.
     assert_eq!(terms.registration_fee, "0.0098");
     let signed = staking.sign(&built).await;
@@ -628,22 +694,7 @@ async fn a_stake_registers_first_then_unbonds_and_withdraws() {
         "{pending}"
     );
     assert_eq!(staking.ledger.lock().unwrap().registrations, 1);
-    staking
-        .ledger
-        .lock()
-        .unwrap()
-        .delegation
-        .as_mut()
-        .unwrap()
-        .1 = "VERIFIED";
-    staking
-        .ledger
-        .lock()
-        .unwrap()
-        .delegation
-        .as_mut()
-        .unwrap()
-        .2 = true;
+    staking.stands("VERIFIED", true);
     staking.broadcast(&signed).await.unwrap();
     let [staked] = <[_; 1]>::try_from(staking.sent()).unwrap();
     let txid = staked.compute_txid().to_string();
@@ -677,14 +728,7 @@ async fn a_stake_registers_first_then_unbonds_and_withdraws() {
         crate::staking::StakingPositionStatus::Activating
     );
     staking.mine(1);
-    staking
-        .ledger
-        .lock()
-        .unwrap()
-        .delegation
-        .as_mut()
-        .unwrap()
-        .1 = "ACTIVE";
+    staking.stands("ACTIVE", true);
     let [position] = <[_; 1]>::try_from(staking.positions().await).unwrap();
     assert_eq!(
         position.status,
@@ -710,19 +754,12 @@ async fn a_stake_registers_first_then_unbonds_and_withdraws() {
     let unbonding = staking.sent().pop().unwrap();
     assert_eq!(unbonding.input[0].previous_output.txid.to_string(), txid);
     assert_eq!(unbonding.output[0].value.to_sat(), STAKE - UNBONDING_FEE);
-    // The committee's two signatures, the staker's, the script and the
+    // The committee's six signatures, the staker's, the script and the
     // control block.
     let witness: Vec<_> = unbonding.input[0].witness.iter().collect();
-    assert_eq!(witness.iter().filter(|item| item.len() == 64).count(), 3);
+    assert_eq!(witness.iter().filter(|item| item.len() == 64).count(), 7);
     staking.mine(1);
-    staking
-        .ledger
-        .lock()
-        .unwrap()
-        .delegation
-        .as_mut()
-        .unwrap()
-        .1 = "UNBONDED";
+    staking.stands("UNBONDED", true);
     let [position] = <[_; 1]>::try_from(staking.positions().await).unwrap();
     assert_eq!(
         position.status,
@@ -937,9 +974,10 @@ async fn a_sealed_registering_wallet_signs_only_with_its_own_password() {
 
 /// A registration whose sequence another transaction used can never land,
 /// and its stake's bitcoin transaction never left the device: the refusal
-/// says to discard it, which gives its coins back to the next stake.
+/// says to discard it, and its coins go to the next stake whether or not it
+/// is, unless Bitcoin has the transaction. Until then they are the stake's.
 #[tokio::test]
-async fn a_stake_whose_registration_was_overtaken_is_discarded() {
+async fn a_stake_whose_registration_was_overtaken_frees_its_coins() {
     let staking = Staking::new().await;
     let built = staking.build(staking.stake()).await.unwrap();
     // The registering wallet sends something else after the review.
@@ -954,6 +992,11 @@ async fn a_stake_whose_registration_was_overtaken_is_discarded() {
 
     let built = staking.build(staking.stake()).await.unwrap();
     let signed = staking.sign(&built).await;
+    let held = refusal(staking.build(staking.stake()).await);
+    assert!(
+        held.contains("already spends some of this wallet's coins"),
+        "{held}"
+    );
     staking.ledger.lock().unwrap().sequence += 1;
     let overtaken = refusal(staking.broadcast(&signed).await);
     assert!(
@@ -963,11 +1006,19 @@ async fn a_stake_whose_registration_was_overtaken_is_discarded() {
     assert_eq!(staking.ledger.lock().unwrap().registrations, 0);
     assert!(staking.sent().is_empty());
 
+    // Handed to Bitcoin by other means, the transaction keeps its coins.
+    let payload: Value = serde_json::from_str(signed.signed_payload.as_ref().unwrap()).unwrap();
+    let handed = hex::decode(payload["staking_tx"].as_str().unwrap()).unwrap();
+    let handed = deserialize(&handed).unwrap();
+    staking.ledger.lock().unwrap().sent.push(handed);
     let held = refusal(staking.build(staking.stake()).await);
-    assert!(held.contains("Insufficient funds"), "{held}");
+    assert!(
+        held.contains("already spends some of this wallet's coins"),
+        "{held}"
+    );
+    staking.ledger.lock().unwrap().sent.clear();
     let progress = staking.service.send_progress(signed.id.clone()).await;
     assert!(progress.unwrap().can_discard);
-    staking.service.discard_send(signed.id).await.unwrap();
     let again = staking.build(staking.stake()).await.unwrap();
     let again = staking.sign(&again).await;
     let registered = refusal(staking.broadcast(&again).await);
@@ -996,28 +1047,119 @@ async fn a_registration_landing_while_it_is_read_is_not_overtaken() {
     assert_eq!((ledger.unseen, ledger.registrations), (0, 1));
 }
 
+/// Bitcoin gets the stake's transaction only while Babylon holds the stake
+/// as verified and its committee's signatures over the unbonding are there:
+/// any later status is of a transaction Bitcoin already has.
+#[tokio::test]
+async fn a_stake_reaches_bitcoin_only_once_its_committee_has_signed() {
+    let staking = Staking::new().await;
+    let built = staking.build(staking.stake()).await.unwrap();
+    let signed = staking.sign(&built).await;
+    refusal(staking.broadcast(&signed).await);
+    for (status, signatures, words) in [
+        ("VERIFIED", false, "has not signed the stake yet"),
+        ("ACTIVE", true, "was already sent"),
+        ("UNBONDED", true, "was already sent"),
+        ("EXPIRED", true, "was already sent"),
+    ] {
+        staking.stands(status, signatures);
+        let refused = refusal(staking.broadcast(&signed).await);
+        assert!(refused.contains(words), "{status}: {refused}");
+    }
+    assert!(staking.sent().is_empty());
+    staking.stands("VERIFIED", true);
+    staking.broadcast(&signed).await.unwrap();
+    assert_eq!(staking.sent().len(), 1);
+}
+
+/// What a stake is locked under, who it backs and whether its committee has
+/// signed take two servers: one that says otherwise stops the stake.
+#[tokio::test]
+async fn a_stake_takes_what_two_babylon_servers_agree_on() {
+    let lie = Arc::new(Mutex::new(honest as Lie));
+    let staking = Staking::served(Some(lie.clone())).await;
+    let disagreed = |text: String| assert!(text.contains("servers disagree"), "{text}");
+    *lie.lock().unwrap() = |ledger| ledger.unbonding_fee += 1;
+    disagreed(refusal(staking.build(staking.stake()).await));
+    *lie.lock().unwrap() = |ledger| ledger.provider_jailed = true;
+    disagreed(refusal(staking.build(staking.stake()).await));
+    *lie.lock().unwrap() = honest;
+    let built = staking.build(staking.stake()).await.unwrap();
+    let signed = staking.sign(&built).await;
+    refusal(staking.broadcast(&signed).await);
+    staking.stands("PENDING", false);
+    *lie.lock().unwrap() = |ledger| {
+        let delegation = ledger.delegation.as_mut().unwrap();
+        (delegation.1, delegation.2) = ("VERIFIED", true);
+    };
+    disagreed(refusal(staking.broadcast(&signed).await));
+    assert!(staking.sent().is_empty());
+    *lie.lock().unwrap() = honest;
+    staking.stands("VERIFIED", true);
+    staking.broadcast(&signed).await.unwrap();
+    assert_eq!(staking.sent().len(), 1);
+}
+
+/// A stake discarded after Babylon took its registration goes on from it:
+/// the same stake is built again without a second registration or its fee,
+/// and one another wallet would register is told what to change.
+#[tokio::test]
+async fn a_registered_stake_that_was_discarded_goes_on_from_its_registration() {
+    let staking = Staking::new().await;
+    let built = staking.build(staking.stake()).await.unwrap();
+    let signed = staking.sign(&built).await;
+    refusal(staking.broadcast(&signed).await);
+    staking
+        .service
+        .discard_send(signed.id.clone())
+        .await
+        .unwrap();
+
+    let (other, _) = import_sealed(
+        &staking.service,
+        Chain::Babylon,
+        "legal winner thank year wave sausage worth useful legal winner thank yellow",
+        None,
+    )
+    .await;
+    let refused = refusal(
+        staking
+            .build(StakingRequest {
+                registration_wallet_id: Some(other),
+                ..staking.stake()
+            })
+            .await,
+    );
+    assert!(refused.contains("Stake another amount"), "{refused}");
+
+    // Its registering wallet pays nothing more, so it needs no balance.
+    staking.ledger.lock().unwrap().balance = 0;
+    let again = staking.build(staking.stake()).await.unwrap();
+    let terms = again.review.staking.clone().unwrap().bitcoin_stake.unwrap();
+    assert_eq!(terms.registration_fee, "0");
+    let again = staking.sign(&again).await;
+    assert_eq!(again.transaction_hash, signed.transaction_hash);
+    let pending = refusal(staking.broadcast(&again).await);
+    assert!(
+        pending.contains("has not signed the stake yet"),
+        "{pending}"
+    );
+    staking.stands("VERIFIED", true);
+    staking.broadcast(&again).await.unwrap();
+    assert_eq!(staking.sent().len(), 1);
+    assert_eq!(staking.ledger.lock().unwrap().registrations, 1);
+}
+
 #[tokio::test]
 async fn a_restored_wallet_finds_its_stake_in_its_bitcoin_history() {
     let staking = Staking::new().await;
     let built = staking.build(staking.stake()).await.unwrap();
     let signed = staking.sign(&built).await;
     let _ = staking.broadcast(&signed).await;
-    {
-        let mut ledger = staking.ledger.lock().unwrap();
-        let delegation = ledger.delegation.as_mut().unwrap();
-        delegation.1 = "VERIFIED";
-        delegation.2 = true;
-    }
+    staking.stands("VERIFIED", true);
     staking.broadcast(&signed).await.unwrap();
     staking.mine(1);
-    staking
-        .ledger
-        .lock()
-        .unwrap()
-        .delegation
-        .as_mut()
-        .unwrap()
-        .1 = "ACTIVE";
+    staking.stands("ACTIVE", true);
     let txid = signed.transaction_hash.clone().unwrap();
 
     // Another store holding only the phrase knows nothing of the stake
@@ -1060,6 +1202,6 @@ async fn a_restored_wallet_finds_its_stake_in_its_bitcoin_history() {
         .as_mut()
         .unwrap()
         .0
-        .btc_pk = x_only(&key(7)).to_vec();
+        .btc_pk = x_only(&key(11)).to_vec();
     assert!(fresh.positions().await.is_empty());
 }

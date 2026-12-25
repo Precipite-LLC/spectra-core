@@ -264,14 +264,26 @@
    "checked": "2026-10-07"
   },
   {
-   "chain": "zksync-era-sepolia",
-   "network": "ZKsync Era Sepolia (300)",
-   "url": "https://www.alchemy.com/faucets/zksync-sepolia",
-   "operator": "Alchemy",
+   "chain": "zksync-era-testnet",
+   "network": "ZKsync Era Testnet (312)",
+   "url": null,
+   "operator": "ZKsync",
    "authority": "https://docs.zksync.io/zksync-network/zksync-era/ecosystem#faucets",
-   "confirmed_by": "'ZKSync Sepolia Faucet'",
-   "notes": "Needs 0.001 ETH on mainnet.",
-   "checked": "2026-10-07"
+   "confirmed_by": null,
+   "notes": "The documentation says no ETH faucet exists yet; Sepolia ETH is bridged with the Portal Bridge.",
+   "checked": "2026-12-25",
+   "earlier": [
+    {
+     "chain": "zksync-era-sepolia",
+     "network": "ZKsync Era Sepolia (300)",
+     "url": "https://www.alchemy.com/faucets/zksync-sepolia",
+     "operator": "Alchemy",
+     "authority": "https://docs.zksync.io/zksync-network/zksync-era/ecosystem#faucets",
+     "confirmed_by": "'ZKSync Sepolia Faucet'",
+     "notes": "Needs 0.001 ETH on mainnet.",
+     "checked": "2026-10-07"
+    }
+   ]
   },
   {
    "chain": "sonic-testnet",

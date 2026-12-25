@@ -31,6 +31,7 @@ use crate::api::utxo::UtxoClient;
 use crate::send::litecoin_mweb::keys::{self, ViewKeys};
 use crate::send::litecoin_mweb::output::{self, OwnedOutput};
 use crate::send::litecoin_mweb::prepared::{self, PreparedMwebSpend};
+use crate::send::litecoin_mweb::primitives;
 use crate::send::stages::{
     PreparedPayload, SendArtifact, SendArtifactReview, StoredSend, WalletOperation,
 };
@@ -107,12 +108,12 @@ fn internal(error: impl std::fmt::Display) -> SpectraBridgeError {
     SpectraBridgeError::failure(error)
 }
 
-fn cache_key(wallet_id: &str, scan: &[u8]) -> Zeroizing<Vec<u8>> {
+fn cache_key(wallet_id: &str, scan: &[u8]) -> Zeroizing<[u8; 32]> {
     let mut hash = Sha256::new();
     hash.update(b"Spectra MWEB scan cache v1");
     hash.update(wallet_id.as_bytes());
     hash.update(scan);
-    Zeroizing::new(hash.finalize().to_vec())
+    primitives::secret_digest(hash)
 }
 
 fn decimal(litoshis: u64) -> String {
@@ -248,14 +249,14 @@ impl WalletService {
         let scan = Zeroizing::new(hex::decode(scan.as_str())?);
         let plaintext = Zeroizing::new(crate::secrets::seed_envelope::decrypt(
             payload.as_bytes(),
-            &cache_key(&wallet.id, &scan),
+            &cache_key(&wallet.id, &scan)[..],
         )?);
         let cache: Cache = serde_json::from_str(&plaintext)?;
         if cache.wallet_id != wallet.id || cache.chain != wallet.chain_id {
             return Err(internal("MWEB scan cache identity mismatch"));
         }
         let view = ViewKeys {
-            scan: crate::send::litecoin_mweb::primitives::secret(
+            scan: primitives::secret(
                 scan.as_slice()
                     .try_into()
                     .map_err(|_| internal("Invalid MWEB scan key"))?,
@@ -272,10 +273,10 @@ impl WalletService {
         cache: &Cache,
         view: &ViewKeys,
     ) -> Result<(), SpectraBridgeError> {
-        let plain = Zeroizing::new(serde_json::to_vec(cache)?);
+        let plain = crate::secrets::wiped_json(cache)?;
         let encrypted = String::from_utf8(crate::secrets::seed_envelope::encrypt(
             &plain,
-            &cache_key(&cache.wallet_id, &view.scan.secret_bytes()),
+            &cache_key(&cache.wallet_id, view.scan.bytes())[..],
         )?)
         .map_err(internal)?;
         let _writer = self.state_writer.lock().await;
@@ -563,7 +564,7 @@ impl WalletService {
                     .resolve_bip39_seed(wallet_id, password, NO_SEED)
                     .await?;
                 let (view, _) = ViewKeys::from_seed(&seed)?;
-                let scan = Zeroizing::new(hex::encode(view.scan.secret_bytes()));
+                let scan = Zeroizing::new(hex::encode(view.scan.bytes()));
                 self.mweb_keys_unclaimed(&wallet, &scan).await?;
                 crate::secrets::wallet::store_scan_key(&*self.secrets()?, wallet_id, &scan)?;
                 (None, Cache::new(&wallet, &view), view)
@@ -788,7 +789,7 @@ impl WalletService {
             .resolve_bip39_seed(&wallet.id, password, NO_SEED)
             .await?;
         let (derived, spend_secret) = ViewKeys::from_seed(&seed)?;
-        if derived.spend != view.spend || derived.scan.secret_bytes() != view.scan.secret_bytes() {
+        if derived.spend != view.spend || derived.scan.bytes() != view.scan.bytes() {
             return Err(internal("The MWEB keys do not match the wallet's scan"));
         }
         let coins: HashMap<[u8; 32], OwnedOutput> = cache
@@ -831,6 +832,7 @@ fn mweb_request(
         coins: Vec::new(),
         additional_payments: Vec::new(),
         fee_priority: None,
+        expires_at: None,
     }
 }
 

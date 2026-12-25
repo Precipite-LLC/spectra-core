@@ -36,6 +36,8 @@ fn recipient() -> String {
 struct Horizon {
     account: Value,
     recipient_absent: bool,
+    /// When the last ledger it has read closed.
+    closed_at: &'static str,
     requests: Vec<String>,
 }
 
@@ -53,6 +55,7 @@ async fn horizon() -> (MockServer, Arc<Mutex<Horizon>>) {
     let live = Arc::new(Mutex::new(Horizon {
         account: fixture()["horizon"]["account_response"].clone(),
         recipient_absent: false,
+        closed_at: "2100-01-01T00:00:00Z",
         requests: Vec::new(),
     }));
     let state = live.clone();
@@ -63,7 +66,8 @@ async fn horizon() -> (MockServer, Arc<Mutex<Horizon>>) {
             let path = request.url.path().trim_end_matches('/').to_string();
             live.requests.push(format!("{} {path}", request.method));
             let body = match path.as_str() {
-                "" => json!({"network_passphrase": "Test SDF Network ; September 2015"}),
+                "" => json!({"network_passphrase": "Test SDF Network ; September 2015",
+                    "history_latest_ledger_closed_at": live.closed_at}),
                 "/fee_stats" => json!({"fee_charged": {"mode": "100"}}),
                 "/ledgers" => {
                     json!({"_embedded": {"records": [{"base_reserve_in_stroops": 5_000_000}]}})
@@ -227,6 +231,7 @@ async fn an_ordinary_send_the_master_key_cannot_make_alone_is_refused_before_it_
             coins: Vec::new(),
             additional_payments: Vec::new(),
             fee_priority: None,
+            expires_at: None,
         })
         .await
         .unwrap_err()
@@ -481,4 +486,54 @@ async fn an_imported_payment_is_held_to_the_fee_ceiling_and_the_funds() {
             .unwrap()
             .is_empty()
     );
+}
+
+/// A submission is recorded before it is sent, and closes as expired on a
+/// single-key payment's proof: the session's time bounds are over by this
+/// device's clock and the last ledger read, and the account's sequence is
+/// still short of the payment's.
+#[tokio::test]
+async fn a_submission_nobody_took_closes_as_expired_only_on_its_sessions_proof() {
+    use crate::service::multisig::record_tests::{
+        closes_as_expired, poll, refile, submit_unanswered,
+    };
+    let (service, _server, live, _database) = wallets().await;
+    let created = service.create_multisig("p0".into(), spend()).await.unwrap();
+    sign(&service, &created, "p1").await.unwrap();
+    let session = sign(&service, &created, "p2").await.unwrap();
+    assert!(session.complete);
+    submit_unanswered(&service, &session).await;
+    // Its time bounds are open, whatever Horizon says.
+    assert!(poll(&service, CHAIN).await.is_empty());
+
+    // The same payment, its time bounds ten minutes over.
+    let mut stored = service.multisig_load(&session.id).await.unwrap();
+    let SessionBody::Stellar(held) = &mut stored.body else {
+        panic!("not a Stellar session");
+    };
+    let (mut payment, _) = decoded(held).unwrap();
+    payment.max_time = crate::store::now_unix() as u64 - 600;
+    held.envelope = STANDARD.encode(payment.envelope(&[]).unwrap());
+    let hash = hex::encode(
+        payment
+            .hash(CHAIN.stellar_network_passphrase().unwrap())
+            .unwrap(),
+    );
+    refile(&service, &stored, hash).await;
+    let gaps: [(fn(&mut Horizon), fn(&mut Horizon)); 2] = [
+        (
+            |live| live.closed_at = "2000-01-01T00:00:00Z",
+            |live| live.closed_at = "2100-01-01T00:00:00Z",
+        ),
+        (
+            |live| live.account["sequence"] = json!("123456789013"),
+            |live| live.account["sequence"] = json!("123456789012"),
+        ),
+    ];
+    for (gap, whole) in gaps {
+        gap(&mut live.lock().unwrap());
+        assert!(poll(&service, CHAIN).await.is_empty());
+        whole(&mut live.lock().unwrap());
+    }
+    closes_as_expired(&service, &session).await;
 }

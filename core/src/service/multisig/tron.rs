@@ -31,9 +31,10 @@ use super::{
     MultisigAccount, MultisigOutput, MultisigPermission, MultisigScheme, MultisigSigner,
     MultisigSpend, SessionBody, SessionReview, StoredSession,
 };
-use crate::api::tron_http::TronAccountPolicy;
-use crate::api::tron_http::TronPermission;
+use crate::api::tron_http::{TokenTransfer, TronAccountPolicy, TronPermission};
+use crate::send::payload::SignedPayload;
 use crate::send::tron_multisig::{self as tron, TRANSFER_CONTRACT, TronPayment};
+use crate::service::pending_status::UnlandedSend;
 use crate::store::state::WalletState;
 
 /// How long a session gathers signatures unless asked otherwise.
@@ -309,8 +310,8 @@ impl WalletService {
         signatures: usize,
     ) -> Result<u64, SpectraBridgeError> {
         use crate::send::tron::{
-            bandwidth_at_full_price, native_burn, native_burn_at_full_price, token_energy,
-            token_funds_required,
+            bandwidth_at_full_price, native_burn, native_burn_at_full_price, require_token_funds,
+            token_energy,
         };
         let chain = wallet.chain_id;
         let decoded = tron::decode(raw)?;
@@ -364,22 +365,22 @@ impl WalletService {
                 amount,
                 fee_limit,
             } => {
+                let (contract, to) = (tron::base58(&contract), tron::base58(&to));
+                // Priced as one broadcast now, which lands within a minute.
+                let now_ms = (crate::store::now_unix() * 1000.0) as u64;
+                let token = TokenTransfer {
+                    contract: &contract,
+                    to: &to,
+                    amount,
+                    lands_by_ms: decoded.reference.expiration.min(now_ms + 60_000),
+                };
                 let costs = self
                     .tron_cost_client(chain, false)
                     .await?
-                    .fetch_transfer_costs(
-                        &owner,
-                        None,
-                        Some((&tron::base58(&contract), &tron::base58(&to), amount)),
-                    )
+                    .fetch_transfer_costs(&owner, None, Some(token))
                     .await?;
                 let energy = token_energy(chain, &costs, fee_limit)?;
-                let required = token_funds_required(&costs, bytes, energy)?
-                    .checked_add(multi_sign)
-                    .ok_or_else(overflow)?;
-                if costs.balance_sun < required {
-                    return Err(short(required));
-                }
+                require_token_funds(chain, &costs, bytes, energy, multi_sign)?;
                 bandwidth_at_full_price(&costs, bytes)?
                     .checked_add(multi_sign)
                     .and_then(|fee| fee.checked_add(fee_limit))
@@ -769,16 +770,16 @@ impl WalletService {
         Ok(())
     }
 
-    /// Broadcast the session's transaction once its signers' weights meet
+    /// The session's transaction and its id, once its signers' weights meet
     /// the permission's threshold, its deadline not passed, its permission
     /// unchanged, a token it pays still one the wallet tracks, and the
     /// account paying for it now with the signatures it carries, at no more
-    /// than its review states. The transaction id.
-    pub(super) async fn broadcast_tron(
+    /// than its review states.
+    pub(super) async fn finished_tron(
         &self,
         wallet: &WalletState,
         session: &TronSession,
-    ) -> Result<String, SpectraBridgeError> {
+    ) -> Result<(SignedPayload, String), SpectraBridgeError> {
         let reviewed = self.tron_checked(wallet, session).await?;
         let policy = self.tron_unchanged(wallet, session).await?;
         if !reviewed.complete {
@@ -807,18 +808,25 @@ impl WalletService {
             .collect::<Result<Vec<_>, _>>()?;
         let signed =
             crate::send::tron::signed_transaction(&hex::decode(&session.raw)?, &signatures);
-        let txid = self
-            .broadcast_raw(
-                wallet.chain_id,
-                crate::send::payload::SignedPayload::Hex(hex::encode(signed)),
-            )
-            .await?;
-        if !txid.eq_ignore_ascii_case(&reviewed.transaction_id) {
-            return Err(SpectraBridgeError::failure(
-                "The network accepted another transaction id than the session's",
-            ));
+        Ok((
+            SignedPayload::Hex(hex::encode(signed)),
+            reviewed.transaction_id,
+        ))
+    }
+
+    /// Whether the session's transaction, submitted as `id`, can no longer
+    /// land ([`Self::tron_expired`]).
+    pub(super) async fn tron_session_unlanded(
+        &self,
+        wallet: &WalletState,
+        session: &TronSession,
+        id: &str,
+    ) -> Result<UnlandedSend, SpectraBridgeError> {
+        if review(wallet, session)?.transaction_id != id {
+            return Ok(UnlandedSend::Open);
         }
-        Ok(reviewed.transaction_id)
+        let reference = tron::decode(&hex::decode(&session.raw)?)?.reference;
+        self.tron_expired(wallet.chain_id, &reference, id).await
     }
 }
 

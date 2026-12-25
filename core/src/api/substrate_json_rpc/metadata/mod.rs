@@ -1,7 +1,9 @@
 //! Decode the node's SCALE contract before interpreting storage or signing.
-//! The contract is the runtime's V15 metadata, the version RFC-0078's
-//! metadata hash is computed over, so every call core encodes is laid out by
-//! the metadata whose hash it signs. Unknown versions and extensions are
+//! What is signed is laid out by the runtime's V15 metadata ([`Metadata`]),
+//! the version RFC-0078's metadata hash is computed over, so every call core
+//! encodes is laid out by the metadata whose hash it signs. What is only
+//! read is laid out by the types and pallets every stable version declares
+//! alike ([`Layout`]: V14, V15 or V16). Unknown versions and extensions are
 //! refused; which fee extension a network takes, and the inert ones of its
 //! own, are its registry facts (`Chain::substrate`).
 
@@ -12,7 +14,7 @@ pub use assets::AssetTransferCall;
 mod multisig;
 pub(crate) use multisig::decode_pending;
 mod pools;
-use frame_metadata::{RuntimeMetadata, RuntimeMetadataPrefixed, v15::*};
+use frame_metadata::{RuntimeMetadata, RuntimeMetadataPrefixed, v15::*, v16};
 use parity_scale_codec::{Compact, Decode};
 use scale_info::{PortableRegistry, TypeDef, TypeDefPrimitive, form::PortableForm};
 
@@ -59,34 +61,128 @@ pub struct PolkadotRuntime {
 /// transaction extensions and `System::BlockHashCount`.
 pub(super) type Contract = (u8, u8, u128, Vec<PolkadotExtension>, u32);
 
-pub(super) struct Metadata(RuntimeMetadataV15);
+/// A runtime's types and pallets, in V15's form: what a storage item, a
+/// constant and an event are read by. It says nothing about a transaction,
+/// so nothing is signed by it.
+pub(super) struct Layout {
+    types: PortableRegistry,
+    pallets: Vec<PalletMetadata<PortableForm>>,
+}
+
+/// A runtime's V15 metadata, whole: the layout reads share, and the
+/// transaction format a call is signed by.
+pub(super) struct Metadata {
+    layout: Layout,
+    /// The rest of it: its `types` and `pallets` are `layout`'s.
+    v15: RuntimeMetadataV15,
+}
+
+impl std::ops::Deref for Metadata {
+    type Target = Layout;
+
+    fn deref(&self) -> &Layout {
+        &self.layout
+    }
+}
 
 fn unsupported() -> ApiError {
     ApiError::Decode("Unsupported Substrate runtime metadata contract".into())
 }
 
+/// The metadata `bytes` are, prefix and all.
+fn decode_prefixed(bytes: &[u8]) -> Result<RuntimeMetadata, ApiError> {
+    let mut input = bytes;
+    let prefixed = RuntimeMetadataPrefixed::decode(&mut input).map_err(ApiError::decode)?;
+    if prefixed.0 != frame_metadata::META_RESERVED || !input.is_empty() {
+        return Err(unsupported());
+    }
+    Ok(prefixed.1)
+}
+
+/// What `Metadata_metadata_at_version` answers: an `Option<OpaqueMetadata>`,
+/// `None` where the runtime has no such version.
+fn versioned(bytes: &[u8]) -> Result<Vec<u8>, ApiError> {
+    let mut input = bytes;
+    let opaque = Option::<Vec<u8>>::decode(&mut input).map_err(ApiError::decode)?;
+    if !input.is_empty() {
+        return Err(unsupported());
+    }
+    opaque.ok_or_else(unsupported)
+}
+
+/// What `Metadata_metadata_versions` answers: the versions a runtime serves.
+pub(super) fn decode_versions(bytes: &[u8]) -> Result<Vec<u32>, ApiError> {
+    let mut input = bytes;
+    let versions = Vec::<u32>::decode(&mut input).map_err(ApiError::decode)?;
+    if !input.is_empty() {
+        return Err(unsupported());
+    }
+    Ok(versions)
+}
+
+/// A V16 pallet as V15 declares it: V16 adds deprecation notes, associated
+/// types and view functions, none of which a storage read uses.
+fn pallet_from_v16(pallet: v16::PalletMetadata<PortableForm>) -> PalletMetadata<PortableForm> {
+    PalletMetadata {
+        name: pallet.name,
+        storage: pallet.storage.map(|storage| PalletStorageMetadata {
+            prefix: storage.prefix,
+            entries: storage
+                .entries
+                .into_iter()
+                .map(|entry| StorageEntryMetadata {
+                    name: entry.name,
+                    modifier: entry.modifier,
+                    ty: entry.ty,
+                    default: entry.default,
+                    docs: entry.docs,
+                })
+                .collect(),
+        }),
+        calls: pallet
+            .calls
+            .map(|calls| PalletCallMetadata { ty: calls.ty }),
+        event: pallet
+            .event
+            .map(|event| PalletEventMetadata { ty: event.ty }),
+        constants: pallet
+            .constants
+            .into_iter()
+            .map(|constant| PalletConstantMetadata {
+                name: constant.name,
+                ty: constant.ty,
+                value: constant.value,
+                docs: constant.docs,
+            })
+            .collect(),
+        error: pallet
+            .error
+            .map(|error| PalletErrorMetadata { ty: error.ty }),
+        index: pallet.index,
+        docs: pallet.docs,
+    }
+}
+
 impl Metadata {
     pub(super) fn decode(bytes: &[u8]) -> Result<Self, ApiError> {
-        let mut input = bytes;
-        let prefixed = RuntimeMetadataPrefixed::decode(&mut input).map_err(ApiError::decode)?;
-        if prefixed.0 != frame_metadata::META_RESERVED || !input.is_empty() {
+        let RuntimeMetadata::V15(mut v15) = decode_prefixed(bytes)? else {
             return Err(unsupported());
-        }
-        match prefixed.1 {
-            RuntimeMetadata::V15(metadata) => Ok(Self(metadata)),
-            _ => Err(unsupported()),
-        }
+        };
+        let layout = Layout {
+            types: std::mem::replace(&mut v15.types, PortableRegistry { types: Vec::new() }),
+            pallets: std::mem::take(&mut v15.pallets),
+        };
+        Ok(Self { layout, v15 })
     }
 
-    /// What `Metadata_metadata_at_version(15)` answers: an
-    /// `Option<OpaqueMetadata>`, `None` where the runtime has no V15.
+    /// [`versioned`] of version 15.
     pub(super) fn decode_versioned(bytes: &[u8]) -> Result<Self, ApiError> {
-        let mut input = bytes;
-        let opaque = Option::<Vec<u8>>::decode(&mut input).map_err(ApiError::decode)?;
-        if !input.is_empty() {
-            return Err(unsupported());
-        }
-        Self::decode(&opaque.ok_or_else(unsupported)?)
+        Self::decode(&versioned(bytes)?)
+    }
+
+    /// The layout alone, for what is only read.
+    pub(super) fn into_layout(self) -> Layout {
+        self.layout
     }
 
     /// RFC-0078's metadata hash: the digest of the types a transaction can
@@ -102,7 +198,11 @@ impl Metadata {
         let network = chain.substrate().ok_or_else(unsupported)?;
         self.check_transaction_types()?;
         let digest = merkleized_metadata::generate_metadata_digest(
-            &RuntimeMetadata::V15(self.0.clone()),
+            &RuntimeMetadata::V15(RuntimeMetadataV15 {
+                types: self.layout.types.clone(),
+                pallets: self.layout.pallets.clone(),
+                ..self.v15.clone()
+            }),
             merkleized_metadata::ExtraInfo {
                 spec_version,
                 spec_name: spec_name.into(),
@@ -119,7 +219,7 @@ impl Metadata {
     /// `MAX_TRANSACTION_TYPES` of them, which bounds how deep any walk of
     /// them recurses.
     fn check_transaction_types(&self) -> Result<(), ApiError> {
-        let extrinsic = &self.0.extrinsic;
+        let extrinsic = &self.v15.extrinsic;
         let mut pending: Vec<u32> = [
             extrinsic.call_ty.id,
             extrinsic.address_ty.id,
@@ -163,164 +263,19 @@ impl Metadata {
 
     /// The runtime's call enum, which every extrinsic carries.
     fn runtime_call(&self) -> u32 {
-        self.0.extrinsic.call_ty.id
+        self.v15.extrinsic.call_ty.id
     }
 
     /// The address type an extrinsic is signed with.
     fn address(&self) -> u32 {
-        self.0.extrinsic.address_ty.id
-    }
-
-    fn types(&self) -> &PortableRegistry {
-        &self.0.types
-    }
-
-    fn ty(&self, id: u32) -> Result<&scale_info::Type<PortableForm>, ApiError> {
-        self.types().resolve(id).ok_or_else(unsupported)
-    }
-
-    fn peel(&self, mut id: u32) -> Result<u32, ApiError> {
-        for _ in 0..32 {
-            match &self.ty(id)?.type_def {
-                TypeDef::Composite(c) if c.fields.len() == 1 => id = c.fields[0].ty.id,
-                _ => return Ok(id),
-            }
-        }
-        Err(unsupported())
-    }
-
-    fn primitive(&self, id: u32, expected: TypeDefPrimitive) -> bool {
-        self.peel(id)
-            .and_then(|id| self.ty(id))
-            .is_ok_and(|t| matches!(&t.type_def, TypeDef::Primitive(p) if *p == expected))
-    }
-
-    fn compact(&self, id: u32, expected: TypeDefPrimitive) -> bool {
-        self.peel(id).and_then(|id| self.ty(id)).is_ok_and(|t| {
-            matches!(&t.type_def, TypeDef::Compact(c) if self.primitive(c.type_param.id, expected))
-        })
-    }
-
-    fn unit(&self, id: u32) -> bool {
-        self.peel(id)
-            .and_then(|id| self.ty(id))
-            .is_ok_and(|t| match &t.type_def {
-                TypeDef::Composite(c) => c.fields.is_empty(),
-                TypeDef::Tuple(t) => t.fields.is_empty(),
-                _ => false,
-            })
-    }
-
-    fn bytes(&self, id: u32, len: u32) -> bool {
-        self.peel(id).and_then(|id| self.ty(id)).is_ok_and(|t| {
-            matches!(&t.type_def, TypeDef::Array(a) if a.len == len && self.primitive(a.type_param.id, TypeDefPrimitive::U8))
-        })
-    }
-
-    fn variants(&self, id: u32) -> Result<&[scale_info::Variant<PortableForm>], ApiError> {
-        match &self.ty(self.peel(id)?)?.type_def {
-            TypeDef::Variant(v) => Ok(&v.variants),
-            _ => Err(unsupported()),
-        }
-    }
-
-    fn option(&self, id: u32, hash: bool) -> bool {
-        self.variants(id).is_ok_and(|v| {
-            v.len() == 2
-                && v.iter()
-                    .any(|v| v.name == "None" && v.index == 0 && v.fields.is_empty())
-                && v.iter().any(|v| {
-                    v.name == "Some"
-                        && v.index == 1
-                        && v.fields.len() == 1
-                        && (!hash || self.bytes(v.fields[0].ty.id, 32))
-                })
-        })
-    }
-
-    fn pallet(&self, name: &str) -> Result<&PalletMetadata<PortableForm>, ApiError> {
-        self.0
-            .pallets
-            .iter()
-            .find(|p| p.name == name)
-            .ok_or_else(unsupported)
-    }
-
-    fn storage(&self, name: &str) -> Result<&StorageEntryMetadata<PortableForm>, ApiError> {
-        let storage = self
-            .pallet("System")?
-            .storage
-            .as_ref()
-            .ok_or_else(unsupported)?;
-        if storage.prefix != "System" {
-            return Err(unsupported());
-        }
-        storage
-            .entries
-            .iter()
-            .find(|s| s.name == name)
-            .ok_or_else(unsupported)
-    }
-
-    fn validate_account(&self, balance_type: TypeDefPrimitive) -> Result<(), ApiError> {
-        let StorageEntryType::Map {
-            hashers,
-            key,
-            value,
-        } = &self.storage("Account")?.ty
-        else {
-            return Err(unsupported());
-        };
-        if hashers.as_slice() != [StorageHasher::Blake2_128Concat] || !self.bytes(key.id, 32) {
-            return Err(unsupported());
-        }
-        let TypeDef::Composite(info) = &self.ty(value.id)?.type_def else {
-            return Err(unsupported());
-        };
-        let names = ["nonce", "consumers", "providers", "sufficients", "data"];
-        if info.fields.len() != names.len()
-            || !info
-                .fields
-                .iter()
-                .zip(names)
-                .all(|(f, n)| f.name.as_deref() == Some(n))
-            || !info.fields[..4]
-                .iter()
-                .all(|f| self.primitive(f.ty.id, TypeDefPrimitive::U32))
-        {
-            return Err(unsupported());
-        }
-        let TypeDef::Composite(data) = &self.ty(info.fields[4].ty.id)?.type_def else {
-            return Err(unsupported());
-        };
-        let names = ["free", "reserved", "frozen", "flags"];
-        if data.fields.len() != 4
-            || !data.fields.iter().zip(names).all(|(f, n)| {
-                f.name.as_deref() == Some(n)
-                    && self.primitive(
-                        f.ty.id,
-                        if n == "flags" {
-                            TypeDefPrimitive::U128
-                        } else {
-                            balance_type.clone()
-                        },
-                    )
-            })
-        {
-            return Err(unsupported());
-        }
-        Ok(())
+        self.v15.extrinsic.address_ty.id
     }
 
     pub(super) fn contract(&self, chain: Chain) -> Result<Contract, ApiError> {
         let network = chain.substrate().ok_or_else(unsupported)?;
-        let balance_type = match network.balance_bytes {
-            8 => TypeDefPrimitive::U64,
-            16 => TypeDefPrimitive::U128,
-            _ => return Err(unsupported()),
-        };
-        self.validate_account(balance_type.clone())?;
-        let extrinsic = &self.0.extrinsic;
+        let balance_type = Layout::balance_type(chain)?;
+        self.check_account(chain)?;
+        let extrinsic = &self.v15.extrinsic;
         if extrinsic.version != 4 {
             return Err(unsupported());
         }
@@ -362,21 +317,7 @@ impl Metadata {
         {
             return Err(unsupported());
         }
-        let deposit = balances
-            .constants
-            .iter()
-            .find(|c| c.name == "ExistentialDeposit")
-            .ok_or_else(unsupported)?;
-        if !self.primitive(deposit.ty.id, balance_type.clone()) {
-            return Err(unsupported());
-        }
-        let balance_bytes = network.balance_bytes;
-        if deposit.value.len() != balance_bytes {
-            return Err(unsupported());
-        }
-        let mut ed_bytes = [0u8; 16];
-        ed_bytes[..balance_bytes].copy_from_slice(&deposit.value);
-        let ed = u128::from_le_bytes(ed_bytes);
+        let ed = self.existential_deposit(chain)?;
         let mut extensions = Vec::new();
         let mut identifiers = std::collections::HashSet::new();
         for extension in &extrinsic.signed_extensions {
@@ -503,6 +444,233 @@ impl Metadata {
             .filter(|count| *count >= 4)
             .ok_or_else(unsupported)?;
         Ok((balances.index, call.index, ed, extensions, block_hash_count))
+    }
+}
+
+impl Layout {
+    /// The layout any stable metadata version declares: V14, V15 or V16. An
+    /// unstable, unknown or malformed one is refused.
+    pub(super) fn decode(bytes: &[u8]) -> Result<Self, ApiError> {
+        Ok(match decode_prefixed(bytes)? {
+            RuntimeMetadata::V14(metadata) => Self {
+                types: metadata.types,
+                pallets: metadata
+                    .pallets
+                    .into_iter()
+                    .map(|pallet| PalletMetadata {
+                        name: pallet.name,
+                        storage: pallet.storage,
+                        calls: pallet.calls,
+                        event: pallet.event,
+                        constants: pallet.constants,
+                        error: pallet.error,
+                        index: pallet.index,
+                        docs: Vec::new(),
+                    })
+                    .collect(),
+            },
+            RuntimeMetadata::V15(metadata) => Self {
+                types: metadata.types,
+                pallets: metadata.pallets,
+            },
+            RuntimeMetadata::V16(metadata) => Self {
+                types: metadata.types,
+                pallets: metadata.pallets.into_iter().map(pallet_from_v16).collect(),
+            },
+            _ => return Err(unsupported()),
+        })
+    }
+
+    /// [`versioned`] of any stable version.
+    pub(super) fn decode_versioned(bytes: &[u8]) -> Result<Self, ApiError> {
+        Self::decode(&versioned(bytes)?)
+    }
+
+    fn types(&self) -> &PortableRegistry {
+        &self.types
+    }
+
+    fn ty(&self, id: u32) -> Result<&scale_info::Type<PortableForm>, ApiError> {
+        self.types().resolve(id).ok_or_else(unsupported)
+    }
+
+    fn peel(&self, mut id: u32) -> Result<u32, ApiError> {
+        for _ in 0..32 {
+            match &self.ty(id)?.type_def {
+                TypeDef::Composite(c) if c.fields.len() == 1 => id = c.fields[0].ty.id,
+                _ => return Ok(id),
+            }
+        }
+        Err(unsupported())
+    }
+
+    fn primitive(&self, id: u32, expected: TypeDefPrimitive) -> bool {
+        self.peel(id)
+            .and_then(|id| self.ty(id))
+            .is_ok_and(|t| matches!(&t.type_def, TypeDef::Primitive(p) if *p == expected))
+    }
+
+    fn compact(&self, id: u32, expected: TypeDefPrimitive) -> bool {
+        self.peel(id).and_then(|id| self.ty(id)).is_ok_and(|t| {
+            matches!(&t.type_def, TypeDef::Compact(c) if self.primitive(c.type_param.id, expected))
+        })
+    }
+
+    fn unit(&self, id: u32) -> bool {
+        self.peel(id)
+            .and_then(|id| self.ty(id))
+            .is_ok_and(|t| match &t.type_def {
+                TypeDef::Composite(c) => c.fields.is_empty(),
+                TypeDef::Tuple(t) => t.fields.is_empty(),
+                _ => false,
+            })
+    }
+
+    fn bytes(&self, id: u32, len: u32) -> bool {
+        self.peel(id).and_then(|id| self.ty(id)).is_ok_and(|t| {
+            matches!(&t.type_def, TypeDef::Array(a) if a.len == len && self.primitive(a.type_param.id, TypeDefPrimitive::U8))
+        })
+    }
+
+    fn variants(&self, id: u32) -> Result<&[scale_info::Variant<PortableForm>], ApiError> {
+        match &self.ty(self.peel(id)?)?.type_def {
+            TypeDef::Variant(v) => Ok(&v.variants),
+            _ => Err(unsupported()),
+        }
+    }
+
+    fn option(&self, id: u32, hash: bool) -> bool {
+        self.variants(id).is_ok_and(|v| {
+            v.len() == 2
+                && v.iter()
+                    .any(|v| v.name == "None" && v.index == 0 && v.fields.is_empty())
+                && v.iter().any(|v| {
+                    v.name == "Some"
+                        && v.index == 1
+                        && v.fields.len() == 1
+                        && (!hash || self.bytes(v.fields[0].ty.id, 32))
+                })
+        })
+    }
+
+    fn pallet(&self, name: &str) -> Result<&PalletMetadata<PortableForm>, ApiError> {
+        self.pallets
+            .iter()
+            .find(|p| p.name == name)
+            .ok_or_else(unsupported)
+    }
+
+    fn storage(&self, name: &str) -> Result<&StorageEntryMetadata<PortableForm>, ApiError> {
+        let storage = self
+            .pallet("System")?
+            .storage
+            .as_ref()
+            .ok_or_else(unsupported)?;
+        if storage.prefix != "System" {
+            return Err(unsupported());
+        }
+        storage
+            .entries
+            .iter()
+            .find(|s| s.name == name)
+            .ok_or_else(unsupported)
+    }
+
+    fn validate_account(&self, balance_type: TypeDefPrimitive) -> Result<(), ApiError> {
+        let StorageEntryType::Map {
+            hashers,
+            key,
+            value,
+        } = &self.storage("Account")?.ty
+        else {
+            return Err(unsupported());
+        };
+        if hashers.as_slice() != [StorageHasher::Blake2_128Concat] || !self.bytes(key.id, 32) {
+            return Err(unsupported());
+        }
+        let TypeDef::Composite(info) = &self.ty(value.id)?.type_def else {
+            return Err(unsupported());
+        };
+        let names = ["nonce", "consumers", "providers", "sufficients", "data"];
+        if info.fields.len() != names.len()
+            || !info
+                .fields
+                .iter()
+                .zip(names)
+                .all(|(f, n)| f.name.as_deref() == Some(n))
+            || !info.fields[..4]
+                .iter()
+                .all(|f| self.primitive(f.ty.id, TypeDefPrimitive::U32))
+        {
+            return Err(unsupported());
+        }
+        let TypeDef::Composite(data) = &self.ty(info.fields[4].ty.id)?.type_def else {
+            return Err(unsupported());
+        };
+        let names = ["free", "reserved", "frozen", "flags"];
+        if data.fields.len() != 4
+            || !data.fields.iter().zip(names).all(|(f, n)| {
+                f.name.as_deref() == Some(n)
+                    && self.primitive(
+                        f.ty.id,
+                        if n == "flags" {
+                            TypeDefPrimitive::U128
+                        } else {
+                            balance_type.clone()
+                        },
+                    )
+            })
+        {
+            return Err(unsupported());
+        }
+        Ok(())
+    }
+
+    /// What `chain`'s balances are laid out by: its registry width.
+    fn balance_type(chain: Chain) -> Result<TypeDefPrimitive, ApiError> {
+        match chain.substrate_balance_bytes() {
+            Some(8) => Ok(TypeDefPrimitive::U64),
+            Some(16) => Ok(TypeDefPrimitive::U128),
+            _ => Err(unsupported()),
+        }
+    }
+
+    /// `System.Account` is laid out as core reads it for `chain`.
+    pub(super) fn check_account(&self, chain: Chain) -> Result<(), ApiError> {
+        self.validate_account(Self::balance_type(chain)?)
+    }
+
+    /// `Balances::ExistentialDeposit`: the least an account may hold.
+    pub(super) fn existential_deposit(&self, chain: Chain) -> Result<u128, ApiError> {
+        self.balance_constant(
+            self.pallet("Balances")?,
+            "ExistentialDeposit",
+            &Self::balance_type(chain)?,
+            chain.substrate_balance_bytes().ok_or_else(unsupported)?,
+        )
+    }
+
+    /// A pallet's balance constant, such as a deposit.
+    fn balance_constant(
+        &self,
+        pallet: &PalletMetadata<PortableForm>,
+        name: &str,
+        balance_type: &TypeDefPrimitive,
+        balance_bytes: usize,
+    ) -> Result<u128, ApiError> {
+        let constant = pallet
+            .constants
+            .iter()
+            .find(|c| c.name == name)
+            .ok_or_else(unsupported)?;
+        if !self.primitive(constant.ty.id, balance_type.clone())
+            || constant.value.len() != balance_bytes
+        {
+            return Err(unsupported());
+        }
+        let mut word = [0u8; 16];
+        word[..balance_bytes].copy_from_slice(&constant.value);
+        Ok(u128::from_le_bytes(word))
     }
 
     /// The runtime's own name and version, its `System::Version` constant:
@@ -784,7 +952,7 @@ mod tests {
     #[test]
     fn unsupported_extensions_and_account_layouts_are_refused() {
         let mut metadata = decoded();
-        metadata.0.extrinsic.signed_extensions[0].identifier = "UnknownAuthorization".into();
+        metadata.v15.extrinsic.signed_extensions[0].identifier = "UnknownAuthorization".into();
         assert!(
             metadata
                 .contract(Chain::Polkadot)
@@ -793,11 +961,11 @@ mod tests {
                 .contains("UnknownAuthorization")
         );
         let mut metadata = decoded();
-        metadata.0.extrinsic.version = 5;
+        metadata.v15.extrinsic.version = 5;
         assert!(metadata.contract(Chain::Polkadot).is_err());
         let mut metadata = decoded();
         let system = metadata
-            .0
+            .layout
             .pallets
             .iter_mut()
             .find(|p| p.name == "System")
@@ -893,7 +1061,7 @@ mod tests {
         let v14 = RuntimeMetadataPrefixed(
             frame_metadata::META_RESERVED,
             RuntimeMetadata::V14(frame_metadata::v14::RuntimeMetadataV14 {
-                types: decoded().0.types,
+                types: decoded().layout.types,
                 pallets: Vec::new(),
                 extrinsic: frame_metadata::v14::ExtrinsicMetadata {
                     ty: 0.into(),
@@ -904,6 +1072,17 @@ mod tests {
             }),
         );
         assert!(Metadata::decode(&v14.encode()).is_err());
+        // Read-only, any stable version decodes, whole and only whole; one
+        // whose `System.Account` is not laid out as core reads it, here
+        // absent, is refused.
+        let layout = Layout::decode(&v14.encode()).unwrap();
+        assert!(layout.check_account(Chain::Polkadot).is_err());
+        let mut longer = v14.encode();
+        longer.push(0);
+        assert!(Layout::decode(&longer).is_err());
+        let mut unknown = v14.encode();
+        unknown[4] = 13;
+        assert!(Layout::decode(&unknown).is_err());
     }
 
     /// A runtime whose `CheckMetadataHash` cannot be enabled is refused: a
@@ -913,7 +1092,7 @@ mod tests {
         let mut metadata = decoded();
         decoded().contract(Chain::Polkadot).unwrap();
         let mode = metadata
-            .0
+            .v15
             .extrinsic
             .signed_extensions
             .iter()
@@ -922,7 +1101,8 @@ mod tests {
             .ty
             .id;
         let mode = metadata.peel(mode).unwrap();
-        let TypeDef::Variant(modes) = &mut metadata.0.types.types[mode as usize].ty.type_def else {
+        let TypeDef::Variant(modes) = &mut metadata.layout.types.types[mode as usize].ty.type_def
+        else {
             panic!("Mode is an enum");
         };
         modes.variants.retain(|mode| mode.name != "Enabled");
@@ -940,11 +1120,11 @@ mod tests {
     #[test]
     fn a_transaction_type_graph_past_the_bound_is_refused() {
         let mut metadata = decoded();
-        let first = u32::try_from(metadata.0.types.types.len()).unwrap();
+        let first = u32::try_from(metadata.layout.types.types.len()).unwrap();
         let count = u32::try_from(MAX_TRANSACTION_TYPES).unwrap();
         for id in first..first + count {
             let next = if id + 1 < first + count { id + 1 } else { id };
-            metadata.0.types.types.push(scale_info::PortableType {
+            metadata.layout.types.types.push(scale_info::PortableType {
                 id,
                 ty: scale_info::Type {
                     path: Default::default(),
@@ -966,7 +1146,7 @@ mod tests {
         metadata
             .metadata_hash(Chain::Polkadot, name, version)
             .unwrap();
-        metadata.0.extrinsic.signed_extensions[0].additional_signed = first.into();
+        metadata.v15.extrinsic.signed_extensions[0].additional_signed = first.into();
         assert!(
             metadata
                 .metadata_hash(Chain::Polkadot, name, version)
@@ -1011,6 +1191,11 @@ mod tests {
             let mut success = Compact(1u32).encode();
             success.extend(event_at(system, 3, true));
             assert!(metadata.dispatch_outcome(&success, 3).unwrap(), "{chain}");
+            for version in [14, 16] {
+                let bytes = crate::api::substrate_json_rpc::tests::metadata_as(chain, version);
+                let layout = Layout::decode(&bytes).unwrap();
+                assert!(layout.dispatch_outcome(&success, 3).unwrap(), "{chain}");
+            }
         }
     }
 

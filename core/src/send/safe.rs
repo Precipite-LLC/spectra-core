@@ -10,6 +10,10 @@
 //! 31 or 32), recovered to an owner. Approved-hash (`v` 1) and contract
 //! (`v` 0) signatures only the Safe itself can check, so they are refused.
 //!
+//! A batch is a delegate call to one of Safe's own batch contracts
+//! ([`BATCH_CONTRACTS`]), read into the plain calls it makes, each held to
+//! what a single one is; every other delegate call is refused.
+//!
 //! Signed transactions travel as data, in the shape Safe's own SDK holds
 //! one: the Safe, its network, its version, the `SafeTransactionData` and
 //! the signatures by signer. Safe's hosted Transaction Service, which needs
@@ -40,6 +44,22 @@ const SINGLETONS: [(&str, &str); 10] = [
     ("1.4.1", "610fca2e0279fa1f8c00c8c2f71df522ad469380"),
 ];
 
+/// Safe's batch contracts, `MultiSend` and `MultiSendCallOnly` of the same
+/// versions, at every address `safe-deployments` lists for them (canonical,
+/// eip155 and zkSync deployments).
+const BATCH_CONTRACTS: [&str; 10] = [
+    "a238cbeb142c10ef7ad8442c6d1f9e89e07e7761",
+    "998739bfdaadde7c933b942a68053933098f9eda",
+    "0dfcccb95225ffb03c6fbb2559b530c2b7c8a912",
+    "40a2accbd92bca938b02010e17a5b8929b49130d",
+    "a1dabef33b3b82c7814b6d82a79e50f4ac44102b",
+    "f220d3b4dfb23c4ade8c88e526c1353abacbc38f",
+    "38869bf66a61cf6bdb996a6ae40d5853fd43b526",
+    "309d0b190fecca8e1d5d8309a16f7e3cb133e885",
+    "9641d764fc13c8b624c04430c7356c1c7c8102e2",
+    "0408ef011960d02349d50286d20531229bcef773",
+];
+
 /// `keccak256("EIP712Domain(uint256 chainId,address verifyingContract)")`,
 /// the domain of every Safe from 1.3.0.
 const DOMAIN_TYPEHASH: &str = "47e79534a245952e8b16893a336b85a3d9ea9fa8c573f3d803afb92a79469218";
@@ -50,6 +70,8 @@ const SAFE_TX_TYPEHASH: &str = "bb8310d486368db6bd6f849402fdd73ad53d316b5a4b2644
 /// `execTransaction(address,uint256,bytes,uint8,uint256,uint256,uint256,
 /// address,address,bytes)`.
 const SEL_EXEC_TRANSACTION: [u8; 4] = [0x6a, 0x76, 0x12, 0x02];
+/// `multiSend(bytes)`.
+const SEL_MULTI_SEND: [u8; 4] = [0x8d, 0x80, 0xff, 0x0a];
 
 /// The version an official singleton runs, or `None` for any other address.
 pub(crate) fn official_singleton(singleton: &EvmAddress) -> Option<&'static str> {
@@ -282,6 +304,47 @@ impl SafeTx {
             || self.refund_receiver != [0; 20]
     }
 
+    /// The calls the Safe makes when it runs this, in order, each a plain
+    /// one: its own, or those of the batch it delegates to one of Safe's own
+    /// batch contracts. Any other delegate call, one within a batch
+    /// included, and a batch not written as the contract's ABI has it, is
+    /// refused.
+    pub(crate) fn calls(&self) -> Result<Vec<SafeTx>, SendError> {
+        if self.operation == 0 {
+            return Ok(vec![self.clone()]);
+        }
+        let delegate = || {
+            SendError::invalid(
+                "A delegate call runs other code as the Safe itself; Spectra does not sign one.",
+            )
+        };
+        let unread = || {
+            SendError::invalid("Spectra cannot read this batch of calls, so it signs none of it.")
+        };
+        // The Safe drops a delegate call's value.
+        if !BATCH_CONTRACTS.contains(&hex::encode(self.to).as_str()) || self.value != BigUint::ZERO
+        {
+            return Err(delegate());
+        }
+        let mut packed = batch(&self.data).ok_or_else(unread)?;
+        if packed.is_empty() {
+            return Err(unread());
+        }
+        let mut calls = Vec::new();
+        while !packed.is_empty() {
+            let (call, rest) = packed_call(packed).ok_or_else(unread)?;
+            if call.operation != 0 {
+                return Err(delegate());
+            }
+            calls.push(SafeTx {
+                nonce: self.nonce,
+                ..call
+            });
+            packed = rest;
+        }
+        Ok(calls)
+    }
+
     pub(crate) fn data(&self) -> SafeTransactionData {
         SafeTransactionData {
             to: address_text(&self.to),
@@ -357,6 +420,45 @@ impl SafeTx {
         out.extend(padded(signatures));
         out
     }
+}
+
+/// A word that counts bytes, or `None` past what memory holds.
+fn length(word: &[u8]) -> Option<usize> {
+    usize::try_from(&BigUint::from_bytes_be(word)).ok()
+}
+
+/// The packed calls `data` gives `multiSend(bytes)`: its one argument, at the
+/// offset every encoder writes and padded with zeros to a whole word, with
+/// nothing after it.
+fn batch(data: &[u8]) -> Option<&[u8]> {
+    let arguments = data.strip_prefix(&SEL_MULTI_SEND)?;
+    let (offset, arguments) = arguments.split_first_chunk::<32>()?;
+    let (size, padded) = arguments.split_first_chunk::<32>()?;
+    let size = length(size)?;
+    if length(offset)? != 32 || padded.len() != size.checked_next_multiple_of(32)? {
+        return None;
+    }
+    let (packed, padding) = padded.split_at(size);
+    padding.iter().all(|byte| *byte == 0).then_some(packed)
+}
+
+/// The first of a batch's packed calls and what follows it: the operation in
+/// a byte, `to` in 20, the value and the data's length in 32 each, the data
+/// (`MultiSend.sol`).
+fn packed_call(packed: &[u8]) -> Option<(SafeTx, &[u8])> {
+    let ([operation], packed) = packed.split_first_chunk::<1>()?;
+    let (to, packed) = packed.split_first_chunk::<20>()?;
+    let (value, packed) = packed.split_first_chunk::<32>()?;
+    let (size, packed) = packed.split_first_chunk::<32>()?;
+    let (data, rest) = packed.split_at_checked(length(size)?)?;
+    Some((
+        SafeTx {
+            value: BigUint::from_bytes_be(value),
+            operation: *operation,
+            ..SafeTx::call(*to, 0, data.to_vec(), 0)
+        },
+        rest,
+    ))
 }
 
 fn uint_word(value: &BigUint) -> [u8; 32] {
@@ -446,9 +548,10 @@ impl SafeReview {
 }
 
 /// `data` as the Safe `safe` on `chain_id` under `policy`: refused for
-/// another Safe, network or version, a delegate call, a call carrying data
-/// to the Safe itself, a gas refund, a signature that is not a valid one by
-/// an owner, or an owner twice.
+/// another Safe, network or version, a delegate call but one that runs a
+/// batch of plain calls ([`SafeTx::calls`]), a call carrying data to the Safe
+/// itself, a gas refund, a signature that is not a valid one by an owner, or
+/// an owner twice.
 pub(crate) fn review(
     policy: &SafePolicy,
     safe: &EvmAddress,
@@ -466,15 +569,14 @@ pub(crate) fn review(
         ));
     }
     let tx = data.transaction.parse()?;
-    if tx.operation != 0 {
-        return Err(SendError::invalid(
-            "A delegate call runs other code as the Safe itself; Spectra does not sign one.",
-        ));
-    }
     // What changes a Safe's owners, threshold, modules, guard or fallback
     // handler is the Safe calling itself, and any other data sent to it
     // reaches its fallback handler as the Safe. Core builds no such call.
-    if tx.to == *safe && !tx.data.is_empty() {
+    if tx
+        .calls()?
+        .iter()
+        .any(|call| call.to == *safe && !call.data.is_empty())
+    {
         return Err(SendError::invalid(
             "A call to the Safe itself can change its owners, threshold, modules, guard or fallback handler; Spectra does not sign one.",
         ));

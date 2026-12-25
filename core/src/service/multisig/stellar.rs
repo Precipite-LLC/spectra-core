@@ -24,7 +24,9 @@ use crate::api::horizon::MAX_BASE_FEE_STROOPS;
 use crate::api::horizon::StellarAccountSigners;
 use crate::api::horizon::StellarPaymentState;
 use crate::api::horizon::StellarSigners;
+use crate::send::payload::SignedPayload;
 use crate::send::stellar_multisig::{self as stellar, OwnedMemo, StellarPayment};
+use crate::service::pending_status::UnlandedSend;
 use crate::store::state::WalletState;
 use base64::{Engine, engine::general_purpose::STANDARD};
 
@@ -502,15 +504,15 @@ impl WalletService {
         Ok(())
     }
 
-    /// Submit the session once its signers' weights meet the medium
-    /// threshold, its signers unchanged, its sequence unused, its deadline
-    /// not passed and the ledger now taking its payment. The transaction
-    /// hash.
-    pub(super) async fn submit_stellar(
+    /// The session's transaction and its hash, once its signers' weights
+    /// meet the medium threshold, its signers unchanged, its sequence
+    /// unused, its deadline not passed and the ledger now taking its
+    /// payment.
+    pub(super) async fn finished_stellar(
         &self,
         wallet: &WalletState,
         session: &StellarSession,
-    ) -> Result<String, SpectraBridgeError> {
+    ) -> Result<(SignedPayload, String), SpectraBridgeError> {
         self.stellar_unchanged(wallet, session).await?;
         self.stellar_payable(wallet, &decoded(session)?.0).await?;
         let reviewed = review(wallet, session)?;
@@ -519,18 +521,34 @@ impl WalletService {
                 "The signers' weights do not yet meet the account's payment threshold.",
             ));
         }
-        let hash = self
-            .broadcast_raw(
-                wallet.chain_id,
-                crate::send::payload::SignedPayload::Base64(reviewed.data),
-            )
-            .await?;
-        if !hash.eq_ignore_ascii_case(&reviewed.transaction_id) {
-            return Err(SpectraBridgeError::failure(
-                "The network accepted another transaction hash than the session's",
-            ));
+        Ok((
+            SignedPayload::Base64(reviewed.data),
+            reviewed.transaction_id,
+        ))
+    }
+
+    /// Whether the session's transaction, submitted as `id`, can no longer
+    /// land ([`Self::stellar_expired`]).
+    pub(super) async fn stellar_session_unlanded(
+        &self,
+        wallet: &WalletState,
+        session: &StellarSession,
+        id: &str,
+    ) -> Result<UnlandedSend, SpectraBridgeError> {
+        if review(wallet, session)?.transaction_id != id {
+            return Ok(UnlandedSend::Open);
         }
-        Ok(reviewed.transaction_id)
+        let (payment, _) = decoded(session)?;
+        let sequence = u64::try_from(payment.sequence)
+            .map_err(|_| SpectraBridgeError::failure("Invalid Stellar sequence number"))?;
+        self.stellar_expired(
+            wallet.chain_id,
+            &account_address(wallet)?,
+            id,
+            sequence,
+            payment.max_time,
+        )
+        .await
     }
 }
 

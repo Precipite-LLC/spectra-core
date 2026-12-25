@@ -12,7 +12,6 @@ use secp256k1::{Message, PublicKey, Secp256k1, SecretKey};
 use super::bitcoin_wire::{build_input, build_tx, dsha256, p2pkh_script, p2pkh_script_sig, varint};
 use crate::send::error::SendError;
 
-const SEQUENCE: u32 = 0xffff_ffff;
 const SIGHASH_ALL: u8 = 0x01;
 const SIGHASH_ALL_FORKID: u8 = 0x41;
 
@@ -24,12 +23,15 @@ pub(crate) struct LegacyInput<'a> {
 
 /// Sign `inputs` into a version-1 transaction paying `outputs` in order.
 /// `fork_id` is the network's SIGHASH_FORKID id, or `None` for the legacy
-/// hash. Every input must pay its key's P2PKH script.
+/// hash, and `sequence` every input's, which says whether another may take
+/// its place. Every input must pay its key's P2PKH script.
 pub(crate) fn sign(
     inputs: &[LegacyInput<'_>],
     outputs: &[(Vec<u8>, u64)],
     fork_id: Option<u32>,
+    sequence: bitcoin::Sequence,
 ) -> Result<Vec<u8>, SendError> {
+    let sequence = sequence.to_consensus_u32();
     if inputs.is_empty() || outputs.is_empty() {
         return Err(SendError::Invalid(
             "transaction must have inputs and outputs".into(),
@@ -66,7 +68,7 @@ pub(crate) fn sign(
         for input in inputs {
             prevouts.extend_from_slice(&input.utxo.txid.wire_bytes());
             prevouts.extend_from_slice(&input.utxo.vout.to_le_bytes());
-            sequences.extend_from_slice(&SEQUENCE.to_le_bytes());
+            sequences.extend_from_slice(&sequence.to_le_bytes());
         }
         (
             dsha256(&prevouts),
@@ -90,7 +92,7 @@ pub(crate) fn sign(
                 preimage.extend_from_slice(&varint(script.len()));
                 preimage.extend_from_slice(script);
                 preimage.extend_from_slice(&utxo.value.to_le_bytes());
-                preimage.extend_from_slice(&SEQUENCE.to_le_bytes());
+                preimage.extend_from_slice(&sequence.to_le_bytes());
                 preimage.extend_from_slice(hashed_outputs);
                 preimage.extend_from_slice(&0u32.to_le_bytes());
                 let hash_type = fork_id
@@ -114,7 +116,7 @@ pub(crate) fn sign(
                     } else {
                         preimage.push(0x00);
                     }
-                    preimage.extend_from_slice(&SEQUENCE.to_le_bytes());
+                    preimage.extend_from_slice(&sequence.to_le_bytes());
                 }
                 preimage.extend_from_slice(&varint(outputs.len()));
                 preimage.extend_from_slice(&serialized_outputs);
@@ -132,7 +134,7 @@ pub(crate) fn sign(
             &utxo.txid,
             utxo.vout,
             &p2pkh_script_sig(&signature, public),
-            SEQUENCE,
+            sequence,
         ));
     }
     Ok(build_tx(&signed, outputs))

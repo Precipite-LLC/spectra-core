@@ -26,6 +26,52 @@ static SHARED_CLIENT: LazyLock<Arc<HttpClient>> = LazyLock::new(|| Arc::new(Http
 
 pub struct HttpClient {
     inner: RwLock<Client>,
+    /// The services whose requests take turns.
+    spaced: Vec<Turns>,
+}
+
+/// The turns of requests to one service that limits how often a caller
+/// without a key may ask.
+struct Turns {
+    host: &'static str,
+    /// The least time between the starts of two requests.
+    spacing: Duration,
+    /// When the last request's turn came.
+    last: tokio::sync::Mutex<Option<tokio::time::Instant>>,
+}
+
+impl Turns {
+    fn new(host: &'static str, spacing: Duration) -> Self {
+        Self {
+            host,
+            spacing,
+            last: tokio::sync::Mutex::new(None),
+        }
+    }
+
+    /// The services known to be limited so. TON Center documents one request
+    /// a second. A request does not arrive as evenly as it leaves: 1.1
+    /// seconds apart, one of eight was still refused on 2026-12-25, and 1.25
+    /// apart none of ten, its two APIs' together. BlockCypher documents three
+    /// a second.
+    fn known() -> Vec<Self> {
+        let ton_center = Duration::from_millis(1_250);
+        vec![
+            Self::new("toncenter.com", ton_center),
+            Self::new("testnet.toncenter.com", ton_center),
+            Self::new("api.blockcypher.com", Duration::from_millis(400)),
+        ]
+    }
+
+    /// Wait for the next turn. Turns come in the order they were asked for,
+    /// and a request dropped while it waits takes none.
+    async fn next(&self) {
+        let mut last = self.last.lock().await;
+        if let Some(before) = *last {
+            tokio::time::sleep_until(before + self.spacing).await;
+        }
+        *last = Some(tokio::time::Instant::now());
+    }
 }
 
 /// How long a connection may take to open, a proxy's handshake included: an
@@ -54,9 +100,10 @@ fn or_blocked(built: reqwest::Result<Client>) -> Client {
 }
 
 fn try_build_client(proxy_url: Option<&str>) -> reqwest::Result<Client> {
-    // `https_only` is not set: loopback nodes, a node on the user's own
-    // network and the catalog's Monero Stagenet daemons are plain HTTP. A
-    // user's endpoint is held to `allows_plain_http` where it is added.
+    // `https_only` is not set: loopback nodes and a node on the user's own
+    // network are plain HTTP. A user's endpoint is held to
+    // `allows_plain_http` where it is added, and no row of the catalog is
+    // plain HTTP.
     let mut builder = Client::builder()
         .connect_timeout(CONNECT_TIMEOUT)
         .timeout(Duration::from_secs(30))
@@ -258,6 +305,7 @@ impl HttpClient {
     fn new(proxy_url: Option<&str>) -> Self {
         Self {
             inner: RwLock::new(build_reqwest_client(proxy_url)),
+            spaced: Turns::known(),
         }
     }
 
@@ -295,11 +343,20 @@ impl HttpClient {
 
     // ── Core request method
 
-    /// Send one request, retrying transport failures, 429 and 5xx as `profile`
-    /// allows, and return the first success. Any other status, a redirect
-    /// included, is the service's answer and is not retried.
+    /// The turns a request to `url` waits for, where its service has any.
+    fn turns(&self, url: &str) -> Option<&Turns> {
+        let url = reqwest::Url::parse(url).ok()?;
+        let host = url.host_str()?;
+        self.spaced.iter().find(|turns| turns.host == host)
+    }
+
+    /// Send one request to `url`, retrying transport failures, 429 and 5xx as
+    /// `profile` allows, and return the first success. Any other status, a
+    /// redirect included, is the service's answer and is not retried. Each
+    /// attempt waits its turn at a service that has turns ([`Turns`]).
     async fn send_with_retry(
         &self,
+        url: &str,
         build: impl Fn(&Client) -> reqwest::RequestBuilder,
         profile: RetryProfile,
     ) -> Result<reqwest::Response, ApiError> {
@@ -307,12 +364,16 @@ impl HttpClient {
             return Err(ApiError::Transport(held.into()));
         }
         let max_attempts = profile.max_attempts();
+        let turns = self.turns(url);
         let mut last_err = String::new();
         let mut rate_limited = false;
 
         for attempt in 0..max_attempts {
             if attempt > 0 {
                 sleep(profile.delay_for_attempt(attempt, rate_limited)).await;
+            }
+            if let Some(turns) = turns {
+                turns.next().await;
             }
             match build(&self.get_client()).send().await {
                 Err(e) => {
@@ -369,6 +430,7 @@ impl HttpClient {
     ) -> Result<T, ApiError> {
         let resp = self
             .send_with_retry(
+                url,
                 |client| {
                     let mut req = client.request(method.clone(), url);
                     for (key, value) in headers {
@@ -390,7 +452,7 @@ impl HttpClient {
     /// GET a file's bytes, refusing one larger than `limit`.
     pub(crate) async fn get_bytes(&self, url: &str, limit: usize) -> Result<Vec<u8>, ApiError> {
         let response = self
-            .send_with_retry(|client| client.get(url), RetryProfile::ChainRead)
+            .send_with_retry(url, |client| client.get(url), RetryProfile::ChainRead)
             .await?;
         read_whole(response, limit).await
     }
@@ -412,7 +474,7 @@ impl HttpClient {
         profile: RetryProfile,
     ) -> Result<(T, reqwest::header::HeaderMap), ApiError> {
         let response = self
-            .send_with_retry(|client| client.get(url), profile)
+            .send_with_retry(url, |client| client.get(url), profile)
             .await?;
         let headers = response.headers().clone();
         Ok((read_json(response).await?, headers))
@@ -457,6 +519,7 @@ impl HttpClient {
     ) -> Result<(u16, Vec<u8>), ApiError> {
         let resp = self
             .send_with_retry(
+                url,
                 |client| {
                     client
                         .post(url)
@@ -745,6 +808,173 @@ where
     Err(last_err.unwrap_or_else(|| ApiError::NoEndpoint.into()))
 }
 
+/// How long the other servers have to answer once one has, where one
+/// server's answer alone is refused ([`Answers::only`]): both retries of a
+/// server that rate limits.
+pub(crate) const AGREED_WITHIN: Duration = Duration::from_secs(if cfg!(test) { 1 } else { 5 });
+
+/// The same where the answers there are will do without the others: each
+/// build of a send waits this long for a server that never answers.
+pub(crate) const WEIGHED_WITHIN: Duration = Duration::from_secs(if cfg!(test) { 1 } else { 2 });
+
+/// What the servers asked by [`answers`] came to.
+pub(crate) struct Answers<T, E> {
+    /// One answer from each server that gave one, in the order they came.
+    pub given: Vec<T>,
+    /// The error of each server that gave none.
+    pub failed: Vec<E>,
+    /// How many servers had not answered when the wait ended.
+    pub late: usize,
+}
+
+/// Ask every URL in `endpoints` at once and take the first answer of each
+/// server, for a value the answers are weighed for together. Ends once
+/// `settled` finds the answers so far enough, told them and how many servers
+/// have still to answer; once every server has answered or failed; or
+/// `patience` after the first answer, so that a dead server does not hold up
+/// the others.
+pub(crate) async fn answers<F, Fut, T, E>(
+    endpoints: &[String],
+    patience: Duration,
+    settled: impl Fn(&[T], usize) -> bool,
+    f: F,
+) -> Answers<T, E>
+where
+    F: Fn(String) -> Fut,
+    Fut: std::future::Future<Output = Result<T, E>>,
+{
+    use futures::StreamExt;
+    // How many of each server's URLs have still to answer.
+    let mut waiting = std::collections::BTreeMap::<String, usize>::new();
+    for endpoint in endpoints {
+        *waiting.entry(server(endpoint)).or_default() += 1;
+    }
+    let mut pending: futures::stream::FuturesUnordered<_> = endpoints
+        .iter()
+        .map(|endpoint| {
+            let answer = f(endpoint.clone());
+            async move { (server(endpoint), answer.await) }
+        })
+        .collect();
+    let (mut given, mut failed) = (Vec::new(), Vec::new());
+    let mut deadline = None;
+    while !waiting.is_empty() && !settled(&given, waiting.len()) {
+        let next = match deadline {
+            None => pending.next().await,
+            Some(deadline) => tokio::time::timeout_at(deadline, pending.next())
+                .await
+                .unwrap_or(None),
+        };
+        let Some((server, answer)) = next else {
+            break;
+        };
+        // A second URL of a server that has answered says nothing more.
+        let Some(urls) = waiting.get_mut(&server) else {
+            continue;
+        };
+        *urls -= 1;
+        let last = *urls == 0;
+        match answer {
+            Ok(value) => {
+                waiting.remove(&server);
+                given.push(value);
+                deadline.get_or_insert_with(|| tokio::time::Instant::now() + patience);
+            }
+            Err(error) if last => {
+                waiting.remove(&server);
+                failed.push(error);
+            }
+            Err(_) => {}
+        }
+    }
+    Answers {
+        given,
+        failed,
+        late: waiting.len(),
+    }
+}
+
+impl<T> Answers<T, ApiError> {
+    /// Why no server answered. One that serves another network is the
+    /// reason only where every one does.
+    pub(crate) fn failure(self) -> ApiError {
+        self.failed
+            .into_iter()
+            .min_by_key(|error| matches!(error, ApiError::WrongNetwork(_)))
+            .unwrap_or(ApiError::NoEndpoint)
+    }
+
+    /// The one answer given, where no other server is there to give one:
+    /// refused where another failed or was late, since the only one that
+    /// can be asked is not the only one there is. A server on another
+    /// network is not there.
+    pub(crate) fn only(mut self) -> Result<T, ApiError> {
+        let silent = self
+            .failed
+            .iter()
+            .any(|error| !matches!(error, ApiError::WrongNetwork(_)));
+        match self.given.pop() {
+            None => Err(self.failure()),
+            Some(answer) if !silent && self.late == 0 => Ok(answer),
+            Some(_) => Err(ApiError::Transport(
+                "Only one of the network's servers answered, and this takes two that agree. Try again."
+                    .into(),
+            )),
+        }
+    }
+}
+
+/// The answer two servers give alike, or the only server there is gives,
+/// for a value that is one value on the network, which [`race`] would take
+/// from whichever server answered first. Servers that all answer
+/// differently are refused.
+pub(crate) async fn agreed<F, Fut, T>(
+    endpoints: &[String],
+    same: impl Fn(&T, &T) -> bool,
+    f: F,
+) -> Result<T, ApiError>
+where
+    F: Fn(String) -> Fut,
+    Fut: std::future::Future<Output = Result<T, ApiError>>,
+{
+    agreed_with(endpoints, None, same, f).await
+}
+
+/// [`agreed`], where core may hold a figure of its own for the value: one
+/// server that gives `known` is enough, and any other answer still takes two.
+pub(crate) async fn agreed_with<F, Fut, T>(
+    endpoints: &[String],
+    known: Option<T>,
+    same: impl Fn(&T, &T) -> bool,
+    f: F,
+) -> Result<T, ApiError>
+where
+    F: Fn(String) -> Fut,
+    Fut: std::future::Future<Output = Result<T, ApiError>>,
+{
+    let alike = |given: &[T]| {
+        given
+            .iter()
+            .enumerate()
+            .find(|&(index, one)| {
+                known.as_ref().is_some_and(|known| same(one, known))
+                    || given[index + 1..].iter().any(|other| same(one, other))
+            })
+            .map(|(index, _)| index)
+    };
+    let enough = |given: &[T], _| alike(given).is_some();
+    let mut asked = answers(endpoints, AGREED_WITHIN, enough, f).await;
+    if let Some(index) = alike(&asked.given) {
+        return Ok(asked.given.swap_remove(index));
+    }
+    if asked.given.len() > 1 {
+        return Err(ApiError::rejected(
+            "The network's servers disagree, so this cannot be relied on. Try again.",
+        ));
+    }
+    asked.only()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -801,6 +1031,135 @@ mod tests {
             assert_eq!(read(&asked).await.ok(), expected, "{asked:?}");
         }
         assert!(read(&[]).await.is_err());
+    }
+
+    /// The last letter of each endpoint is what it answers: `!` fails, `?`
+    /// serves another network, `~` never answers.
+    async fn read_letter(endpoint: String) -> Result<char, ApiError> {
+        match endpoint.chars().last().unwrap() {
+            '!' => Err(ApiError::rejected("cannot say")),
+            '?' => Err(ApiError::wrong_network("another network")),
+            '~' => std::future::pending().await,
+            answer => Ok(answer),
+        }
+    }
+
+    /// `letters` as one server's endpoint each.
+    fn lettered(letters: &str) -> Vec<String> {
+        letters
+            .chars()
+            .enumerate()
+            .map(|(host, letter)| format!("https://{host}.example/{letter}"))
+            .collect()
+    }
+
+    /// A value the network has one of is taken from two servers that give
+    /// it alike, or from the only server there is; two that differ are
+    /// settled by a third or refused, and one that answers alone is refused
+    /// where there is another. (The first answer was taken.)
+    #[tokio::test]
+    async fn a_value_is_agreed_by_two_servers() {
+        const DISAGREE: &str = "The network's servers disagree";
+        const ALONE: &str = "Only one of the network's servers answered";
+        let cases = [
+            ("x", Ok('x')),
+            ("xx", Ok('x')),
+            ("xy", Err(DISAGREE)),
+            ("xyy", Ok('y')),
+            ("xyz", Err(DISAGREE)),
+            ("x!", Err(ALONE)),
+            ("x~", Err(ALONE)),
+            ("xy~", Err(DISAGREE)),
+            ("~xx", Ok('x')),
+            // The only server on the network.
+            ("x?", Ok('x')),
+            ("?!", Err("cannot say")),
+            ("??", Err("another network")),
+            ("", Err("No endpoint serves this request")),
+        ];
+        let read = |endpoints: Vec<String>| async move {
+            agreed(&endpoints, |one, other| one == other, read_letter).await
+        };
+        // Together, since a server that never answers is waited for.
+        let answers =
+            futures::future::join_all(cases.iter().map(|(letters, _)| read(lettered(letters))))
+                .await;
+        for ((letters, expected), answer) in cases.into_iter().zip(answers) {
+            match (answer, expected) {
+                (Ok(answer), Ok(expected)) => assert_eq!(answer, expected, "{letters}"),
+                (Err(error), Err(expected)) => {
+                    assert!(error.to_string().contains(expected), "{letters}: {error}")
+                }
+                (answer, _) => panic!("{letters}: {answer:?}"),
+            }
+        }
+        // Two endpoints of one host are one server's word.
+        let one_host = ["https://a.example/x", "https://a.example/v2/x"].map(String::from);
+        assert_eq!(read(one_host.to_vec()).await, Ok('x'));
+        let mut two = one_host.to_vec();
+        two.push("https://b.example/!".into());
+        assert!(read(two).await.is_err());
+    }
+
+    /// The servers that answer are weighed without one that never does, once
+    /// it has had its time; one that fails is not waited for.
+    #[tokio::test]
+    async fn a_silent_server_is_waited_for_only_so_long() {
+        for (letters, waited) in [("x~y", true), ("x!y", false), ("xy", false)] {
+            let started = std::time::Instant::now();
+            let endpoints = lettered(letters);
+            let asked = answers(&endpoints, WEIGHED_WITHIN, |_, _| false, read_letter).await;
+            assert_eq!(asked.given, ['x', 'y'], "{letters}");
+            assert_eq!(asked.late, usize::from(waited), "{letters}");
+            assert_eq!(started.elapsed() >= WEIGHED_WITHIN, waited, "{letters}");
+        }
+    }
+
+    /// Requests to a service with turns start its spacing apart, a retry
+    /// among them, and one dropped while it waits takes no turn and holds up
+    /// none after it. TON Center's two APIs share theirs; a host with no
+    /// known limit, as every loopback one is, has none.
+    #[tokio::test]
+    async fn requests_to_a_limited_service_take_turns() {
+        const SPACING: Duration = Duration::from_millis(100);
+        let server = MockServer::start().await;
+        Mock::given(path("/read"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(1))
+            .mount(&server)
+            .await;
+        let client = HttpClient {
+            inner: RwLock::new(build_reqwest_client(None)),
+            spaced: vec![Turns::new("127.0.0.1", SPACING)],
+        };
+        let url = format!("{}/read", server.uri());
+        let read = || client.get_json::<u32>(&url, RetryProfile::ChainRead);
+        let started = tokio::time::Instant::now();
+        let answers = futures::future::join_all([read(), read(), read()]).await;
+        assert!(answers.iter().all(Result::is_ok), "{answers:?}");
+        assert!(started.elapsed() >= SPACING * 2);
+
+        let turns = Turns::new("a.example", SPACING);
+        turns.next().await;
+        let first = *turns.last.lock().await;
+        let dropped = futures::future::join(turns.next(), turns.next());
+        assert!(tokio::time::timeout(SPACING / 10, dropped).await.is_err());
+        assert_eq!(*turns.last.lock().await, first);
+
+        let client = HttpClient::new(None);
+        let host = |url: &str| client.turns(url).map(|turns| turns.host);
+        for (url, expected) in [
+            ("https://toncenter.com/api/v2", Some("toncenter.com")),
+            ("https://toncenter.com/api/v3/x?y=z", Some("toncenter.com")),
+            (
+                "https://testnet.toncenter.com/api/v2",
+                Some("testnet.toncenter.com"),
+            ),
+            ("https://nottoncenter.com/api/v2", None),
+            ("https://api.trongrid.io", None),
+            (server.uri().as_str(), None),
+        ] {
+            assert_eq!(host(url), expected, "{url}");
+        }
     }
 
     #[test]

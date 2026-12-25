@@ -113,6 +113,17 @@ impl Chain {
         }
     }
 
+    /// The network's genesis block, as `(height, hash)`: what an indexer
+    /// that names blocks but no network is checked against. Neither network
+    /// starts at height 0, and the other has no block or another one there.
+    pub(crate) fn near_genesis_block(self) -> Result<(u64, &'static str), RegistryError> {
+        match self {
+            Self::Near => Ok((9_820_210, "EPnLgE7iEq9s7yTkos96M3cWymH5avBAPm3qx3NXqR8H")),
+            Self::NearTestnet => Ok((42_376_888, "FWJ9kR6KFWoyMoNjpLXXGHeuiy7tEY6GmoFeCA5yuc6b")),
+            _ => Err(self.not_in("NEAR")),
+        }
+    }
+
     /// Aptos network identity bound into each locally constructed transaction.
     pub fn aptos_chain_id(self) -> Result<u8, RegistryError> {
         match self {

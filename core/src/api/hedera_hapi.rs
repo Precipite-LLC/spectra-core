@@ -1,17 +1,20 @@
 //! Hedera's consensus nodes, over HAPI gRPC: `proto.CryptoService/cryptoTransfer`
 //! takes a signed `Transaction` and answers its precheck.
 //!
+//! A transaction goes only to the network's reviewed nodes
+//! (`catalog::hedera_nodes`): a node's certificate is self-signed, so the
+//! channel is pinned to the hash reviewed for it
+//! (`api::grpc::pinned_channel`), which the node proves it holds. Plaintext
+//! port 50211 is not used: the payload is signed and cannot be altered
+//! there, but anyone on the path could answer a precheck in the node's name
+//! — an acceptance for a transaction they dropped, or a refusal for one they
+//! passed on, after which a person would pay again.
+//!
 //! An endpoint of this API is a mirror node's address book
 //! (`/api/v1/network/nodes`), which names each node's account, its TLS
-//! service endpoints (port 50212) and the SHA-384 of its certificate. A
-//! node's certificate is self-signed, so the channel is pinned to that hash
-//! (`api::grpc::pinned_channel`): the book comes over the web PKI from a
-//! mirror node verified as the network's, and the node then proves it holds
-//! the certificate the book names. Plaintext port 50211 is not used: the
-//! payload is signed and cannot be altered there, but anyone on the path
-//! could answer a precheck in the node's name — an acceptance for a
-//! transaction they dropped, or a refusal for one they passed on, after
-//! which a person would pay again.
+//! service endpoints (port 50212) and the SHA-384 of its certificate. It
+//! says where a reviewed node is now, and which of them the network still
+//! has; a node or a certificate only the book names is sent nothing.
 //!
 //! A precheck is the node's answer before consensus: `OK` takes the
 //! transaction for consensus; a busy node or one that cannot submit passes
@@ -138,53 +141,82 @@ impl tonic::codec::Decoder for RawDecoder {
 }
 
 pub struct HederaHapiClient {
+    chain: Chain,
     /// Address books, each a mirror node's `/api/v1/network/nodes`.
     books: Arc<Vec<String>>,
 }
 
 impl HederaHapiClient {
-    pub fn new(books: Arc<Vec<String>>) -> Self {
-        Self { books }
+    pub fn new(chain: Chain, books: Arc<Vec<String>>) -> Self {
+        Self { chain, books }
     }
 
-    /// Refuse an address book whose mirror node does not serve `chain`.
-    pub(crate) async fn verify_network(&self, chain: Chain) -> Result<(), ApiError> {
+    /// Refuse an address book whose mirror node does not serve the client's
+    /// network.
+    pub(crate) async fn verify_network(&self) -> Result<(), ApiError> {
         let mirrors = self
             .books
             .iter()
             .map(|book| crate::api::hedera_mirror::mirror_of_address_book(book))
             .collect::<Result<Vec<_>, _>>()?;
         crate::api::hedera_mirror::HederaMirrorClient::new(Arc::new(mirrors))
-            .verify_network(chain)
+            .verify_network(self.chain)
             .await
     }
 
-    /// The consensus nodes the first address book to answer names.
-    pub(crate) async fn fetch_nodes(&self) -> Result<Vec<HederaNode>, ApiError> {
+    /// The reviewed nodes the first address book to list any of them still
+    /// lists under their reviewed certificates, each at the hosts the book
+    /// gives it and then at its reviewed ones. A node whose certificate the
+    /// network has changed is left out: nothing here vouches for the new
+    /// one. Where no book lists any, every reviewed node as reviewed, so
+    /// that no mirror node's answer keeps a transfer from the network.
+    pub(crate) async fn fetch_nodes(&self) -> Vec<HederaNode> {
+        use crate::catalog::hedera_nodes::hedera_nodes;
+        let chain = self.chain;
         crate::api::http::race(&self.books, |book| async move {
-            let nodes = crate::api::hedera_mirror::fetch_address_book(&book).await?;
+            let book = crate::api::hedera_mirror::fetch_address_book(&book).await?;
+            let nodes: Vec<HederaNode> = hedera_nodes(chain)
+                .filter_map(|node| {
+                    let mut listed = book
+                        .iter()
+                        .find(|listed| {
+                            listed.account == node.account && listed.cert_hash == node.cert_hash
+                        })?
+                        .clone();
+                    for endpoint in &node.tls_endpoints {
+                        if !listed.tls_endpoints.contains(endpoint) {
+                            listed.tls_endpoints.push(endpoint.clone());
+                        }
+                    }
+                    Some(listed)
+                })
+                .collect();
             if nodes.is_empty() {
-                return Err(ApiError::decode("Hedera address book names no TLS node"));
+                return Err(ApiError::rejected(
+                    "Hedera address book lists none of the reviewed nodes",
+                ));
             }
             Ok(nodes)
         })
         .await
+        .unwrap_or_else(|_| hedera_nodes(chain).cloned().collect())
     }
 
     /// Submit each node's signed transaction to that node, in order, until
-    /// one takes it, and answer `transaction_id`. A node the book no longer
-    /// names, one that cannot be reached and one too busy pass it to the
-    /// next; a refusal ends the submission, since every node would refuse.
+    /// one takes it, and answer `transaction_id`. A node that is no longer
+    /// one of [`Self::fetch_nodes`], one that cannot be reached or holds
+    /// another certificate and one too busy pass it to the next; a refusal
+    /// ends the submission, since every node would refuse.
     pub(crate) async fn submit(
         &self,
         transactions: &[(HederaAccountId, Vec<u8>)],
         transaction_id: &str,
     ) -> Result<String, ApiError> {
-        let nodes = self.fetch_nodes().await?;
+        let nodes = self.fetch_nodes().await;
         let mut passed = Vec::new();
         for (account, transaction) in transactions {
             let Some(node) = nodes.iter().find(|node| node.account == *account) else {
-                passed.push(format!("{account}: not in the address book"));
+                passed.push(format!("{account}: not a reviewed node of the network"));
                 continue;
             };
             for (host, port) in &node.tls_endpoints {
@@ -222,6 +254,10 @@ async fn submit_to(
     #[cfg(test)]
     let channel = match test_node::plaintext(host, port) {
         Some(endpoint) => crate::api::grpc::channel(&endpoint).await?,
+        // A test never dials the reviewed hosts, which are the network's.
+        None if host != "127.0.0.1" => {
+            return Err(ApiError::Transport("not a loopback node".into()));
+        }
         None => crate::api::grpc::pinned_channel(host, port, cert_hash).await?,
     };
     #[cfg(not(test))]

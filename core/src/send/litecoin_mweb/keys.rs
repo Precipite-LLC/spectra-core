@@ -10,10 +10,10 @@
 
 use bech32::primitives::decode::CheckedHrpstring;
 use bech32::{Bech32, ByteIterExt, Fe32, Fe32IterExt, Hrp};
-use secp256k1::{PublicKey, SecretKey};
+use secp256k1::PublicKey;
 use zeroize::Zeroizing;
 
-use super::primitives::{self, hashed, tag};
+use super::primitives::{self, Secret, hashed, tag};
 use crate::registry::Chain;
 use crate::send::error::SendError;
 
@@ -32,7 +32,7 @@ pub(crate) const ADDRESS_LOOKAHEAD: u32 = 1_000;
 /// What scanning needs: the scan secret and the spend public key.
 #[derive(Clone)]
 pub(crate) struct ViewKeys {
-    pub scan: SecretKey,
+    pub scan: Secret,
     pub spend: PublicKey,
 }
 
@@ -43,37 +43,33 @@ pub(crate) struct StealthAddress {
     pub spend: PublicKey,
 }
 
-fn tweak(scan: &SecretKey, index: u32) -> [u8; 32] {
-    let mut preimage = index.to_le_bytes().to_vec();
-    preimage.extend(scan.secret_bytes());
-    hashed(tag::ADDRESS, &preimage)
+fn tweak(scan: &Secret, index: u32) -> Zeroizing<[u8; 32]> {
+    let mut preimage = Zeroizing::new([0u8; 36]);
+    preimage[..4].copy_from_slice(&index.to_le_bytes());
+    preimage[4..].copy_from_slice(scan.bytes());
+    hashed(tag::ADDRESS, &preimage[..])
 }
 
 impl ViewKeys {
     /// The wallet's MWEB keys from its BIP-39 seed: the scan secret, and the
     /// spend secret beside the view keys.
-    pub(crate) fn from_seed(seed: &[u8]) -> Result<(Self, Zeroizing<[u8; 32]>), SendError> {
-        let derive = |path: &str| -> Result<SecretKey, SendError> {
+    pub(crate) fn from_seed(seed: &[u8]) -> Result<(Self, Secret), SendError> {
+        let derive = |path: &str| -> Result<Secret, SendError> {
             let path = crate::derivation::bip32::parse_path(path)?;
-            Ok(crate::derivation::bip32::derive(seed, &path)?.private_key)
+            let mut derived = crate::derivation::bip32::derive(seed, &path)?;
+            Ok(Secret::take(&mut derived.private_key))
         };
         let scan = derive("m/1000'/0'")?;
-        let spend = derive("m/1000'/1'")?;
-        let spend_secret = Zeroizing::new(spend.secret_bytes());
-        Ok((
-            Self {
-                scan,
-                spend: primitives::public(&spend),
-            },
-            spend_secret,
-        ))
+        let spend_secret = derive("m/1000'/1'")?;
+        let spend = primitives::public(&spend_secret);
+        Ok((Self { scan, spend }, spend_secret))
     }
 
     pub(crate) fn address(&self, index: u32) -> Result<StealthAddress, SendError> {
-        let tweak = primitives::secret(tweak(&self.scan, index))?;
+        let tweak = primitives::secret(&tweak(&self.scan, index))?;
         let spend = primitives::add(&self.spend, &primitives::public(&tweak))?;
         Ok(StealthAddress {
-            scan: primitives::mul(&spend, &self.scan.secret_bytes())?,
+            scan: primitives::mul(&spend, self.scan.bytes())?,
             spend,
         })
     }
@@ -91,12 +87,12 @@ impl ViewKeys {
 /// The secret of address `index`'s spend key: `b + mᵢ`.
 pub(crate) fn address_spend_secret(
     view: &ViewKeys,
-    spend_secret: &[u8; 32],
+    spend_secret: &Secret,
     index: u32,
-) -> Result<SecretKey, SendError> {
+) -> Result<Secret, SendError> {
     primitives::add_secrets(
-        &primitives::secret(*spend_secret)?,
-        &primitives::secret(tweak(&view.scan, index))?,
+        spend_secret,
+        &primitives::secret(&tweak(&view.scan, index))?,
     )
 }
 

@@ -52,12 +52,22 @@ pub struct BitcoinStakeTerms {
     pub unbonding_blocks: u32,
     /// What the unbonding transaction pays, in BTC.
     pub unbonding_fee: String,
-    /// The share of the stake a slashing takes, as a decimal fraction.
+    /// How many of the covenant committee's members sign an unbonding or a
+    /// slashing, and how many it has.
+    pub covenant_quorum: u32,
+    pub covenant_members: u32,
+    /// The share of the stake a slashing burns, as a decimal fraction.
     pub slashing_rate: String,
+    /// What a slashing burns, in BTC: it goes to no one, in an output that
+    /// cannot be spent.
+    pub slashed_amount: String,
+    /// What a slashing pays in Bitcoin's network fee beside it, in BTC.
+    pub slashing_fee: String,
     /// The Babylon Genesis address that registers the stake and receives
     /// its rewards.
     pub registration_address: String,
-    /// What the registration pays Babylon Genesis, in BABY.
+    /// What the registration pays Babylon Genesis, in BABY: zero for a
+    /// stake Babylon already holds.
     pub registration_fee: String,
 }
 
@@ -101,6 +111,11 @@ pub struct StakingPosition {
     pub vote_delegate_identifier: Option<String>,
     pub status: StakingPositionStatus,
     pub staked_amount_smallest_unit: String,
+    /// The most one unstake takes now, where that is less than what is
+    /// staked: a nomination pool's rules can hold back part of a stake, or
+    /// all of it (`0`). `None` where all of it can be unstaked, or none is.
+    #[uniffi(default = None)]
+    pub unstakable_amount_smallest_unit: Option<String>,
     pub unbonding_amount_smallest_unit: String,
     pub withdrawable_amount_smallest_unit: String,
     pub claimable_rewards_smallest_unit: Option<String>,

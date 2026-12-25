@@ -219,11 +219,19 @@ impl Report for SessionReport {
                     .as_ref()
                     .map_or(String::new(), |data| format!("  data {data}"))
             );
+            if let Some(expires_at) = output.expires_at {
+                println!("       allowed until  {expires_at}");
+            }
             for warning in &output.warnings {
                 println!("       {} {warning}", out::accent("!"));
             }
         }
         println!("  fee  {}", session.fee);
+        if let Some(attached) = &session.attached {
+            println!(
+                "  signing attaches  {attached} from the signer's own wallet, its network fee on top"
+            );
+        }
         for warning in &session.warnings {
             if let ReviewWarning::HighFee {
                 amount,

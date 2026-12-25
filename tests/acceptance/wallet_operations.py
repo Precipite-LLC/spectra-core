@@ -228,7 +228,7 @@ class WalletOperations:
         # Refused by the network's rules, exit 3, and nothing on disk.
         refused = self.spectra.fail('wallet', 'close', 'XRP', '--to', XRP_DESTINATION, code=3)
         assert ': RippleState.' in refused['error'], refused
-        assert self.spectra.run('send', 'list')['artifacts'] == [], 'a refusal builds nothing'
+        assert self.spectra.run('send', 'list')['sends'] == [], 'a refusal builds nothing'
         self.state['blockers'] = []
         built = self.spectra.run('wallet', 'close', 'XRP', '--to', XRP_DESTINATION)['artifact']
         signed = self.spectra.sign_and_broadcast(built, self.base + '/xrpl')

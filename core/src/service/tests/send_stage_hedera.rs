@@ -39,11 +39,9 @@ struct Ledger {
     recipient_signs: AtomicBool,
     /// The loopback port every node of the address book answers on.
     node_port: AtomicU64,
-    /// The transaction id the mirror node has a record of, from which of its
-    /// lookups of that id on (counting from 1), and how many it has had.
+    /// The transaction id the mirror node lists among the sender's, which
+    /// its lookup by id does not find.
     landed: Mutex<Option<String>>,
-    landed_from_lookup: AtomicU64,
-    lookups: AtomicU64,
 }
 
 impl Ledger {
@@ -59,8 +57,6 @@ impl Ledger {
             recipient_signs: AtomicBool::new(false),
             node_port: AtomicU64::new(0),
             landed: Mutex::new(None),
-            landed_from_lookup: AtomicU64::new(1),
-            lookups: AtomicU64::new(0),
         })
     }
 }
@@ -88,13 +84,14 @@ async fn mirror(state: Arc<Ledger>) -> wiremock::MockServer {
                 "current_rate": {"cent_equivalent": state.cents.load(Ordering::SeqCst), "hbar_equivalent": 30000, "expiration_time": 1795525200u64},
                 "next_rate": {"cent_equivalent": 154411, "hbar_equivalent": 30000, "expiration_time": 1795528800u64},
             }),
+            // The first three reviewed nodes, moved to loopback.
             "/api/v1/network/nodes" => {
                 let port = state.node_port.load(Ordering::SeqCst);
-                let nodes: Vec<Value> = ["0.0.3", "0.0.4", "0.0.5"]
-                    .into_iter()
+                let nodes: Vec<Value> = crate::catalog::hedera_nodes::hedera_nodes(Chain::Hedera)
+                    .take(3)
                     .map(|node| json!({
-                        "node_account_id": node,
-                        "node_cert_hash": format!("0x{}", "00".repeat(48)),
+                        "node_account_id": node.account.to_string(),
+                        "node_cert_hash": format!("0x{}", hex::encode(node.cert_hash)),
                         "service_endpoints": [{"domain_name": "", "ip_address_v4": "127.0.0.1", "port": port}],
                     }))
                     .collect();
@@ -115,12 +112,26 @@ async fn mirror(state: Arc<Ledger>) -> wiremock::MockServer {
                 };
                 json!({"accounts": holders, "links": {"next": null}})
             }
-            _ if path == format!("/api/v1/accounts/{SENDER}") => account(
-                SENDER,
-                &state.key.lock().unwrap(),
-                state.balance.load(Ordering::SeqCst),
-                false,
-            ),
+            _ if path == format!("/api/v1/accounts/{SENDER}") => {
+                let mut answer = account(
+                    SENDER,
+                    &state.key.lock().unwrap(),
+                    state.balance.load(Ordering::SeqCst),
+                    false,
+                );
+                if query.contains_key("timestamp") {
+                    answer["balance"]["timestamp"] =
+                        json!(format!("{}.0", state.now.load(Ordering::SeqCst)));
+                    let landed = state.landed.lock().unwrap();
+                    answer["transactions"] = landed
+                        .iter()
+                        .map(|id| json!({"transaction_id": id, "scheduled": false, "nonce": 0,
+                            "result": "SUCCESS"}))
+                        .collect();
+                    answer["links"] = json!({"next": null});
+                }
+                answer
+            }
             _ if path == format!("/api/v1/accounts/{RECIPIENT}") => {
                 if !state.recipient_exists.load(Ordering::SeqCst) {
                     return None;
@@ -132,18 +143,10 @@ async fn mirror(state: Arc<Ledger>) -> wiremock::MockServer {
                     state.recipient_signs.load(Ordering::SeqCst),
                 )
             }
-            _ if path.starts_with("/api/v1/accounts/") => return None,
-            _ if path.starts_with("/api/v1/transactions/") => {
-                let id = path.trim_start_matches("/api/v1/transactions/");
-                if state.landed.lock().unwrap().as_deref() != Some(id)
-                    || state.lookups.fetch_add(1, Ordering::SeqCst) + 1
-                        < state.landed_from_lookup.load(Ordering::SeqCst)
-                {
-                    return None;
-                }
-                json!({"transactions": [{
-                    "transaction_id": id, "scheduled": false, "nonce": 0, "result": "SUCCESS",
-                }]})
+            _ if path.starts_with("/api/v1/accounts/")
+                || path.starts_with("/api/v1/transactions/") =>
+            {
+                return None;
             }
             other => panic!("unexpected request {other}"),
         })
@@ -236,7 +239,7 @@ async fn a_transfer_is_bounded_signed_for_its_nodes_and_accepted() {
     );
     let mut nodes = prepared.nodes.clone();
     nodes.sort();
-    assert_eq!(nodes, ["0.0.3", "0.0.4", "0.0.5"]);
+    assert_eq!(nodes, ["0.0.3", "0.0.4", "0.0.7"]);
     assert_eq!(stored.request.fee_amount.as_deref(), Some("0.01949002"));
 
     let now = state.now.load(Ordering::SeqCst);
@@ -469,9 +472,9 @@ async fn a_mirror_node_ahead_of_the_clock_does_not_date_a_transfer() {
 }
 
 /// An accepted transfer that never reached consensus closes as failed for
-/// its expiry, once its validity is a minute behind the device's
-/// clock and a mirror node's newest time, and that mirror node, asked after,
-/// has no such transaction. Not before, and not when that read finds it.
+/// its expiry, once its validity is a minute behind the device's clock and
+/// one mirror node answer dated that far past it does not list the
+/// transaction. Not before, and not when that answer lists it.
 #[tokio::test]
 async fn an_expired_transfer_that_never_landed_closes_as_failed() {
     use crate::store::wallet_domain::TransactionStatus as Status;
@@ -511,7 +514,6 @@ async fn an_expired_transfer_that_never_landed_closes_as_failed() {
         let mut stored = service.load_send_artifact(id.clone()).await.unwrap();
         stored.submission.as_mut().unwrap().transaction_hash = Some(old.clone());
         stored.view.transaction_hash = Some(old.clone());
-        stored.signed_digest = stored.submission_digest().unwrap();
         stored.view.revision += 1;
         service.save_send_artifact(&stored, &[]).await.unwrap();
         let mut history = record(id).await;
@@ -526,10 +528,9 @@ async fn an_expired_transfer_that_never_landed_closes_as_failed() {
     state.now.store(expiry + 59, Ordering::SeqCst);
     assert!(poll().await.is_empty());
 
-    // Past it: the second transfer is found by the read made after its
-    // window, not by the status read before it; the first by neither.
+    // Past it: the answer lists the second transfer, which the status read
+    // did not find; the first is in neither.
     *state.landed.lock().unwrap() = record(&ids[1]).await.transaction_hash;
-    state.landed_from_lookup.store(2, Ordering::SeqCst);
     state.now.store(expiry + 60, Ordering::SeqCst);
     let changes = poll().await;
     assert_eq!(changes.len(), 2);
@@ -567,10 +568,10 @@ fn commit(kind: WalletImportKind, secret: &str, named: Option<&str>) -> WalletIm
     }
 }
 
-async fn service(endpoint: &str) -> (Arc<WalletService>, crate::test_support::TempPath) {
+async fn service(mirrors: &[String]) -> (Arc<WalletService>, crate::test_support::TempPath) {
     let service = WalletService::serving(vec![ChainEndpoints {
         chain_id: Chain::Hedera,
-        endpoints: vec![endpoint.to_string()],
+        endpoints: mirrors.to_vec(),
         capabilities: vec![
             EndpointCapability::Balance,
             EndpointCapability::History,
@@ -594,7 +595,7 @@ async fn service(endpoint: &str) -> (Arc<WalletService>, crate::test_support::Te
 async fn an_import_holds_the_one_account_the_key_holds_alone() {
     let state = Ledger::new();
     let server = mirror(state.clone()).await;
-    let (service, _database) = service(&server.uri()).await;
+    let (service, _database) = service(&[server.uri()]).await;
 
     // A key that holds no account yet: an account is created first.
     state.holders.lock().unwrap().clear();
@@ -665,6 +666,20 @@ async fn an_import_holds_the_one_account_the_key_holds_alone() {
     assert!(service.preview_wallet_import(named_watch).await.is_err());
 }
 
+/// The account a key is imported for is where payments to the wallet go: of
+/// two mirror nodes, one that names another account is not believed, and
+/// neither is the one that is right.
+#[tokio::test]
+async fn an_import_takes_the_account_two_mirror_nodes_name() {
+    let (honest, other) = (Ledger::new(), Ledger::new());
+    let mirrors = [mirror(honest).await, mirror(other.clone()).await];
+    let (service, _database) = service(&[mirrors[0].uri(), mirrors[1].uri()]).await;
+    let import = || service.preview_wallet_import(commit(WalletImportKind::Phrase, PHRASE, None));
+    assert_eq!(import().await.unwrap().addresses, [SENDER]);
+    *other.holders.lock().unwrap() = vec!["0.0.5555"];
+    assert!(refusal(import().await).contains("servers disagree"));
+}
+
 #[tokio::test]
 async fn a_bare_key_is_sealed_as_the_scheme_its_account_holds() {
     let fixture: Value =
@@ -678,7 +693,7 @@ async fn a_bare_key_is_sealed_as_the_scheme_its_account_holds() {
     .unwrap();
     *state.key.lock().unwrap() = hex::encode(&ecdsa.bytes);
     let server = mirror(state.clone()).await;
-    let (service, _database) = service(&server.uri()).await;
+    let (service, _database) = service(&[server.uri()]).await;
     let outcome = service
         .import_wallets(commit(
             WalletImportKind::PrivateKey,

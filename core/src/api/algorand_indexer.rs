@@ -1,6 +1,6 @@
-//! An Algorand indexer (v2): the last round it has read, an address's
-//! transactions and a committed transaction by id, each on the network its
-//! genesis names.
+//! An Algorand indexer (v2): an address's transactions and a committed
+//! transaction by id, each on the network its genesis names, and the last
+//! round the indexer had read when it looked one up.
 
 use std::sync::Arc;
 
@@ -38,37 +38,23 @@ impl AlgorandIndexerClient {
         check_genesis(chain, &self.get("/v2/blocks/0").await?)
     }
 
-    /// The last round the indexer has read in full (`/health`'s `round`):
-    /// it stores a round's transactions before it counts the round. Refused
-    /// while its database is unavailable or migrating, when what it holds
-    /// may be partial.
-    pub(crate) async fn fetch_round(&self) -> Result<u64, ApiError> {
-        health_round(&self.get("/health").await?)
-    }
-
-    /// The round `txid` was committed in, or `None` while the indexer has
-    /// not seen it.
-    pub(crate) async fn fetch_confirmed_round(
+    /// The round `txid` was committed in, `None` where the indexer holds no
+    /// such transaction, and the last round it had read then.
+    ///
+    /// One search answers both from one snapshot of the indexer's database
+    /// (`IndexerDb.Transactions` in algorand/indexer's
+    /// `idb/postgres/postgres.go`), whichever of an endpoint's servers takes
+    /// it: a transaction it leaves out is in no round up to that one. An
+    /// indexer whose database is migrating refuses the request
+    /// (`MigrationMiddleware`).
+    pub(crate) async fn find_transaction(
         &self,
         chain: Chain,
         txid: &str,
-    ) -> Result<Option<u64>, ApiError> {
+    ) -> Result<(Option<u64>, u64), ApiError> {
         validate_txid(txid)?;
-        let value = match self.get(&format!("/v2/transactions/{txid}")).await {
-            Ok(value) => value,
-            Err(ApiError::Status { status: 404, .. }) => return Ok(None),
-            Err(error) => return Err(error),
-        };
-        let transaction = &value["transaction"];
-        if transaction["id"].as_str() != Some(txid) {
-            return Err(ApiError::decode("Algorand indexer: another transaction"));
-        }
-        check_genesis(chain, transaction)?;
-        transaction["confirmed-round"]
-            .as_u64()
-            .filter(|round| *round > 0)
-            .map(Some)
-            .or_decode("Algorand indexer: missing confirmed round")
+        let value = self.get(&format!("/v2/transactions?txid={txid}")).await?;
+        found_transaction(chain, &value, txid)
     }
 
     /// One page of `address`'s history, newest first: each transaction it
@@ -117,19 +103,30 @@ impl AlgorandIndexerClient {
     }
 }
 
-/// The round a `/health` answer counts, refused while its database is
-/// unavailable or migrating.
-fn health_round(value: &Value) -> Result<u64, ApiError> {
-    if value["db-available"].as_bool() != Some(true)
-        || value["is-migrating"].as_bool() != Some(false)
-    {
-        return Err(ApiError::decode(
-            "Algorand indexer: database unavailable or migrating",
-        ));
-    }
-    value["round"]
+/// What a search for `txid` found, and the round it was answered at.
+fn found_transaction(
+    chain: Chain,
+    value: &Value,
+    txid: &str,
+) -> Result<(Option<u64>, u64), ApiError> {
+    let read = value["current-round"]
         .as_u64()
-        .or_decode("Algorand indexer: missing round")
+        .or_decode("Algorand indexer: missing round")?;
+    let transactions = value["transactions"]
+        .as_array()
+        .or_decode("Algorand indexer: missing transactions")?;
+    let Some(transaction) = transactions.first() else {
+        return Ok((None, read));
+    };
+    if transactions.len() > 1 || transaction["id"].as_str() != Some(txid) {
+        return Err(ApiError::decode("Algorand indexer: another transaction"));
+    }
+    check_genesis(chain, transaction)?;
+    let confirmed = transaction["confirmed-round"]
+        .as_u64()
+        .filter(|round| *round > 0)
+        .or_decode("Algorand indexer: missing confirmed round")?;
+    Ok((Some(confirmed), read))
 }
 
 /// What a transaction moved to and from `address`, its inner

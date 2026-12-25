@@ -1,7 +1,7 @@
 //! Pool storage and calls are interpreted through the pinned runtime's types.
 use super::*;
 
-impl Metadata {
+impl Layout {
     /// Asset Hub uses staking-async; its obsolete slashing-span argument is
     /// ignored. Refuse another backend instead of guessing a span count.
     pub(crate) fn require_async_staking(&self) -> Result<(), ApiError> {
@@ -120,6 +120,30 @@ impl Metadata {
         Ok(format!("0x{}", hex::encode(prefix)))
     }
 
+    /// The prefix of every key of `item`, a map of several keys, whose first
+    /// is `first` in SCALE.
+    pub(crate) fn first_key_prefix(
+        &self,
+        pallet: &str,
+        item: &str,
+        first: &[u8],
+    ) -> Result<String, ApiError> {
+        let mut prefix = self.storage_prefix(pallet, item)?;
+        let StorageEntryType::Map { hashers, key, .. } = &self.named_storage(pallet, item)?.ty
+        else {
+            return Err(unsupported());
+        };
+        let TypeDef::Tuple(tuple) = &self.ty(key.id)?.type_def else {
+            return Err(unsupported());
+        };
+        if hashers.len() < 2 || tuple.fields.len() != hashers.len() {
+            return Err(unsupported());
+        }
+        self.decode_value(tuple.fields[0].id, first)?;
+        hash_key(&mut prefix, &hashers[0], first)?;
+        Ok(format!("0x{}", hex::encode(prefix)))
+    }
+
     pub(crate) fn decode_storage(
         &self,
         pallet: &str,
@@ -234,7 +258,9 @@ impl Metadata {
             _ => return Err(unsupported()),
         })
     }
+}
 
+impl Metadata {
     pub(crate) fn pool_call_metadata(
         &self,
     ) -> Result<super::super::pools::PoolCallMetadata, ApiError> {
@@ -263,7 +289,7 @@ impl Metadata {
             return Err(unsupported());
         }
         Ok(super::super::pools::PoolCallMetadata {
-            types: self.0.types.clone(),
+            types: self.types().clone(),
             pool_pallet: pools.index,
             pool_call_type,
             utility_pallet: utility.index,

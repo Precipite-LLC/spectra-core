@@ -1,10 +1,13 @@
 //! Tezos: a transfer of tez, led by the `reveal` of the sender's key while
-//! that key is not on chain, forged here in the encoding of the protocol
-//! that will apply it and signed with the sender's Ed25519 key. Reads,
+//! that key is not on chain, forged here in the encoding of the protocols
+//! `registry` lists and signed with the sender's Ed25519 key. Reads,
 //! simulation and injection are `api::tezos_rpc`.
 //!
-//! The bytes signed are this module's, never a node's `forge` answer: the
-//! branch block's 32-byte hash, then each operation —
+//! The bytes signed are this module's, never a node's `forge` answer. Under
+//! a protocol `registry` does not list they are signed only when that answer
+//! is the same bytes: the protocol's own encoder is what says it reads them
+//! as the transfer reviewed. They are the branch block's 32-byte hash, then
+//! each operation —
 //!
 //! - reveal: `6b`, the source's 21-byte key hash, then its fee, counter, gas
 //!   limit and storage limit as Zarith naturals, the public key (`00` and
@@ -30,7 +33,7 @@ use crate::derivation::tezos::{
     TezosAddress, TezosCurve, base58check, decode_address, decode_base58check, prefix,
     public_key_string,
 };
-use crate::registry::{Chain, TezosNetwork, TezosProtocol};
+use crate::registry::{Chain, TezosConstants, TezosNetwork};
 use crate::send::error::SendError;
 use crate::send::keys::Ed25519Seed;
 
@@ -61,7 +64,7 @@ pub(crate) struct TezosLimits {
 pub(crate) struct PreparedTezosTransfer {
     /// The chain id a node confirmed before the transfer was built.
     pub(crate) chain_id: String,
-    /// The protocol whose encoding the operation is forged in.
+    /// The protocol the operation is built for.
     pub(crate) protocol: String,
     /// The block the operation is branched from.
     pub(crate) branch: String,
@@ -86,8 +89,10 @@ pub(crate) struct TezosTransferTerms<'a> {
     pub destination: &'a str,
     /// In mutez.
     pub amount: u128,
-    /// The protocol the node runs, which must be one `registry` lists.
+    /// The protocol the node runs, and the constants the transfer is held
+    /// to under it.
     pub protocol: &'a str,
+    pub constants: &'a TezosConstants,
     pub branch: &'a str,
     pub branch_level: u64,
     /// The sender's counter now; the batch takes the ones after it.
@@ -106,7 +111,6 @@ pub(crate) fn prepare_transfer(
     terms: TezosTransferTerms<'_>,
 ) -> Result<PreparedTezosTransfer, SendError> {
     let network = chain.tezos_network()?;
-    let protocol = known_protocol(network, terms.protocol)?;
     let first = terms
         .counter
         .checked_add(1)
@@ -119,11 +123,11 @@ pub(crate) fn prepare_transfer(
     });
     let unpriced = PreparedTezosTransfer {
         chain_id: network.chain_id.to_string(),
-        protocol: protocol.hash.to_string(),
+        protocol: terms.protocol.to_string(),
         branch: terms.branch.to_string(),
         expires_at_level: terms
             .branch_level
-            .checked_add(protocol.max_operations_ttl)
+            .checked_add(terms.constants.max_operations_ttl)
             .ok_or_else(|| SendError::invalid("Tezos level overflows"))?,
         source: terms.source.to_string(),
         destination: terms.destination.to_string(),
@@ -137,17 +141,8 @@ pub(crate) fn prepare_transfer(
         },
     };
     let prepared = unpriced.priced(network)?;
-    prepared.validate(chain)?;
+    prepared.validate_within(network, terms.constants)?;
     Ok(prepared)
-}
-
-fn known_protocol(network: &TezosNetwork, hash: &str) -> Result<&'static TezosProtocol, SendError> {
-    network.protocol(hash).ok_or_else(|| {
-        SendError::refused(
-            "Tezos runs protocol %@, whose operations Spectra does not yet sign.",
-            [hash.to_string()],
-        )
-    })
 }
 
 /// `value` as a Zarith natural: little-endian groups of seven bits, the
@@ -193,12 +188,14 @@ impl PreparedTezosTransfer {
     }
 
     /// The most the batch can burn for the storage it adds, in mutez: its
-    /// storage limits at the protocol's cost per byte.
+    /// storage limits at the protocol's cost per byte, or at the most an
+    /// unlisted one's may be.
     pub(crate) fn max_burn(&self, chain: Chain) -> Result<u128, SendError> {
-        let protocol = known_protocol(chain.tezos_network()?, &self.protocol)?;
+        let protocol = chain.tezos_network()?.protocol_or_newest(&self.protocol);
+        let cost_per_byte = u128::from(protocol.constants.cost_per_byte);
         Ok(self
             .operations()
-            .map(|op| u128::from(op.storage_limit) * u128::from(protocol.cost_per_byte))
+            .map(|op| u128::from(op.storage_limit) * cost_per_byte)
             .sum())
     }
 
@@ -243,6 +240,27 @@ impl PreparedTezosTransfer {
         Ok(out)
     }
 
+    /// The forged operation, with `public_key` in its reveal, as it may be
+    /// signed. Under a protocol `registry` does not list, that is only when
+    /// `by_network`, what the network's nodes forge from these contents, is
+    /// the same bytes.
+    pub(crate) fn forge_confirmed(
+        &self,
+        chain: Chain,
+        public_key: &[u8; 32],
+        by_network: Option<&[u8]>,
+    ) -> Result<Vec<u8>, SendError> {
+        let forged = self.forge(public_key)?;
+        let listed = chain.tezos_network()?.protocol(&self.protocol).is_some();
+        if !listed && by_network != Some(forged.as_slice()) {
+            return Err(SendError::refused(
+                "Tezos runs protocol %@, whose operations Spectra does not yet sign.",
+                [self.protocol.clone()],
+            ));
+        }
+        Ok(forged)
+    }
+
     /// How many bytes the signed operation is, the field the fee rule
     /// prices.
     fn signed_size(&self) -> Result<u64, SendError> {
@@ -282,14 +300,26 @@ impl PreparedTezosTransfer {
         Err(SendError::invalid("Tezos fee did not settle"))
     }
 
-    /// Refuse what the network would: a protocol `registry` does not list,
-    /// another network, a branch that is no block hash, a sender that is not
-    /// a tz1 account, a destination that is no Tezos account, a zero or
-    /// oversized amount, counters out of order, limits beyond the
-    /// protocol's, a reveal that names storage, and fees under the minimum.
-    pub(crate) fn validate(&self, chain: Chain) -> Result<&'static TezosProtocol, SendError> {
+    /// Refuse what the network would: another network, a branch that is no
+    /// block hash, a sender that is not a tz1 account, a destination that is
+    /// no Tezos account, a zero or oversized amount, counters out of order,
+    /// limits beyond the protocol's, a reveal that names storage, and fees
+    /// under the minimum. Answers the constants it was held to: the
+    /// protocol's, or the newest listed one's, which bound an unlisted
+    /// one's.
+    pub(crate) fn validate(&self, chain: Chain) -> Result<&'static TezosConstants, SendError> {
         let network = chain.tezos_network()?;
-        let protocol = known_protocol(network, &self.protocol)?;
+        let constants = &network.protocol_or_newest(&self.protocol).constants;
+        self.validate_within(network, constants)?;
+        Ok(constants)
+    }
+
+    /// [`Self::validate`], its limits held to `constants`.
+    fn validate_within(
+        &self,
+        network: &TezosNetwork,
+        constants: &TezosConstants,
+    ) -> Result<(), SendError> {
         if self.chain_id != network.chain_id {
             return Err(SendError::invalid(
                 "Tezos operation was prepared for another network",
@@ -312,8 +342,8 @@ impl PreparedTezosTransfer {
         }
         for op in self.operations() {
             if op.gas_limit == 0
-                || op.gas_limit > protocol.hard_gas_limit_per_operation
-                || op.storage_limit > protocol.hard_storage_limit_per_operation
+                || op.gas_limit > constants.hard_gas_limit_per_operation
+                || op.storage_limit > constants.hard_storage_limit_per_operation
                 || u128::from(op.fee) > MAX_MUTEZ
             {
                 return Err(SendError::invalid(
@@ -331,7 +361,7 @@ impl PreparedTezosTransfer {
         }
         let gas = self
             .total_gas()
-            .filter(|gas| *gas <= protocol.hard_gas_limit_per_block)
+            .filter(|gas| *gas <= constants.hard_gas_limit_per_block)
             .ok_or_else(|| SendError::invalid("Tezos gas limits exceed a block's"))?;
         let minimal = network
             .minimal_fee(gas, self.signed_size()?)
@@ -341,7 +371,7 @@ impl PreparedTezosTransfer {
                 "Tezos fee is under the network's minimum",
             ));
         }
-        Ok(protocol)
+        Ok(())
     }
 
     /// The batch as a node's simulation takes it, `public_key` in its
@@ -371,11 +401,13 @@ impl PreparedTezosTransfer {
     }
 
     /// The signed operation a node injects, and its hash. Refused unless
-    /// the transfer is one `chain` would take and `key` holds its sender.
+    /// the transfer is one `chain` would take, `key` holds its sender and
+    /// its bytes may be signed ([`Self::forge_confirmed`]).
     pub(crate) fn sign(
         &self,
         chain: Chain,
         key: &Ed25519Seed,
+        by_network: Option<&[u8]>,
     ) -> Result<(Vec<u8>, String), SendError> {
         self.validate(chain)?;
         let public_key = key.public_key();
@@ -384,7 +416,7 @@ impl PreparedTezosTransfer {
                 "Tezos sender does not match the signing key",
             ));
         }
-        let mut signed = self.forge(&public_key)?;
+        let mut signed = self.forge_confirmed(chain, &public_key, by_network)?;
         let digest = blake2b::<32>(&[&[OPERATION_WATERMARK], &signed]);
         signed.extend_from_slice(&key.sign(&digest));
         let hash = base58check(&prefix::OPERATION, &blake2b::<32>(&[&signed]));

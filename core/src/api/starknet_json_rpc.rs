@@ -536,8 +536,9 @@ impl StarknetClient {
     }
 
     /// Whether the transaction `hash` is in an accepted block, and whether
-    /// it ran. One the node does not know, or holds unconfirmed, is still
-    /// pending; one an older node reports rejected never ran.
+    /// it ran. One the node does not know, holds unconfirmed, or, as an
+    /// older node says it, rejected, is still pending: it took no nonce, and
+    /// can be sent again or replaced.
     pub(crate) async fn fetch_transaction_status(
         &self,
         hash: &Felt,
@@ -675,11 +676,7 @@ fn transaction_status(status: &Value) -> Result<TransactionStatus, ApiError> {
             },
             block: None,
         },
-        "REJECTED" => TransactionStatus::Confirmed {
-            succeeded: false,
-            block: None,
-        },
-        "RECEIVED" | "CANDIDATE" | "PRE_CONFIRMED" => TransactionStatus::Pending,
+        "REJECTED" | "RECEIVED" | "CANDIDATE" | "PRE_CONFIRMED" => TransactionStatus::Pending,
         other => {
             return Err(ApiError::decode(format!(
                 "Starknet status: unknown finality {other}"

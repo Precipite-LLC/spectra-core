@@ -2,7 +2,7 @@
 //! ALGO, its send preview and its status.
 use std::sync::Arc;
 
-use super::protocols::{StagedAmount, require_reviewed_fee};
+use super::protocols::{StagedAmount, require_reviewed_fee, within_chain_time};
 use super::*;
 use crate::api::algod::{AlgodClient, AlgorandAccount, AlgorandParams};
 use crate::api::algorand_indexer::AlgorandIndexerClient;
@@ -32,12 +32,6 @@ const MAX_FEE: u64 = 1_000_000;
 /// leaves a payment less of its window. 60 seconds allows for a device clock
 /// most of a minute off either way.
 const CHAIN_TIME_TOLERANCE_SECS: u64 = 60;
-
-/// How many rounds past a payment's last valid round an indexer must have
-/// read before its word that it has no such transaction closes the send: an
-/// indexer answers from replicas, which can lag the one that stated its
-/// round.
-const UNLANDED_MARGIN_ROUNDS: u64 = 20;
 
 /// The least time, in milliseconds, from one round's certificate to the
 /// next: go-algorand's period-0 filter timeout at its lowest, the 2.5
@@ -72,41 +66,6 @@ fn earliest_expiry(
     (created_at as i64)
         .saturating_sub(CHAIN_TIME_TOLERANCE_SECS as i64)
         .saturating_add(i64::try_from(least).unwrap_or(i64::MAX))
-}
-
-/// Refuse a round whose block's `timestamp` is more than
-/// [`CHAIN_TIME_TOLERANCE_SECS`] from `device`, this device's clock.
-fn within_chain_time(chain: Chain, timestamp: i64, device: i64) -> Result<(), SpectraBridgeError> {
-    let apart = timestamp.abs_diff(device);
-    if apart > CHAIN_TIME_TOLERANCE_SECS {
-        return Err(SpectraBridgeError::failed(
-            "This device's clock is %@ seconds from %@'s network time; check the clock and the network's endpoint.",
-            [apart.to_string(), chain.chain_display_name().to_string()],
-        ));
-    }
-    Ok(())
-}
-
-/// The suggested parameters of the first node of `eps` whose last round is
-/// held to this device's clock: the same node's header of that round, on
-/// `chain`'s network, is [`within_chain_time`]. A payment's first valid
-/// round is that last round, so a node cannot date one ahead of the chain
-/// without also stating a header for a round that has not happened.
-async fn current_params(
-    chain: Chain,
-    eps: &[String],
-) -> Result<AlgorandParams, SpectraBridgeError> {
-    crate::api::http::race(eps, |endpoint| async move {
-        let client = AlgodClient::new(Arc::new(vec![endpoint]));
-        let params = client.fetch_params(chain).await?;
-        within_chain_time(
-            chain,
-            client.fetch_round_time(chain, params.last_round).await?,
-            device_seconds(),
-        )?;
-        Ok::<_, SpectraBridgeError>(params)
-    })
-    .await
 }
 
 /// `fee`, in microAlgos, refused above [`MAX_FEE`].
@@ -204,6 +163,29 @@ fn require_funds(
 }
 
 impl WalletService {
+    /// The suggested parameters of a node whose last round is held to this
+    /// device's clock: the same node's header of that round, on `chain`'s
+    /// network, is [`within_chain_time`]. A payment's first valid round is
+    /// that last round, so of two servers' the lower is taken
+    /// ([`Self::lowest_of_two`]): a header is not checked against its block's
+    /// certificate, and one server can date one now for a round that has not
+    /// happened.
+    async fn current_params(&self, chain: Chain) -> Result<AlgorandParams, SpectraBridgeError> {
+        let last_round = |params: &AlgorandParams| params.last_round;
+        self.lowest_of_two(chain, last_round, |node| async move {
+            let client = AlgodClient::new(node);
+            let params = client.fetch_params(chain).await?;
+            within_chain_time(
+                chain,
+                client.fetch_round_time(chain, params.last_round).await?,
+                device_seconds(),
+                CHAIN_TIME_TOLERANCE_SECS,
+            )?;
+            Ok::<_, SpectraBridgeError>(params)
+        })
+        .await
+    }
+
     async fn algod_client(
         &self,
         chain: Chain,
@@ -224,11 +206,6 @@ impl WalletService {
                 "Algorand sends carry ALGO only; Algorand Standard Assets are not supported",
             ));
         }
-        if request.memo.is_some() {
-            return Err(SpectraBridgeError::failure(
-                "An Algorand payment carries no memo",
-            ));
-        }
         // A reviewed fee higher than the network asks is kept: it is what
         // the person agreed to pay. It is held to the ceiling the network's
         // fee is, so the fee signed is within it whichever of the two sets
@@ -240,11 +217,13 @@ impl WalletService {
             .transpose()?
             .map(within_ceiling)
             .transpose()?;
-        let params = current_params(chain, &staged.eps).await?;
+        let params = self.current_params(chain).await?;
         let client = AlgodClient::new(Arc::clone(&staged.eps));
         let account = client.fetch_account(sender).await?;
         require_own_signer(chain, &account)?;
         let to = request.to_address.clone();
+        let note =
+            crate::send::payment_memo::PaymentMemo::text(request.memo.as_ref(), chain)?.to_string();
         let terms = |fee: u64| AlgorandPaymentTerms {
             sender,
             receiver: &to,
@@ -252,6 +231,7 @@ impl WalletService {
             fee,
             first_valid: params.last_round,
             last_valid: params.last_round + crate::registry::ALGORAND_MAX_TXN_LIFE,
+            note: &note,
         };
         let priced = network_fee(chain, terms(1), &params)?;
         require_reviewed_fee(chain, request, u128::from(priced))?;
@@ -302,7 +282,7 @@ impl WalletService {
                 ],
             )
             .await?;
-        let round = current_params(chain, &eps).await?.last_round;
+        let round = self.current_params(chain).await?.last_round;
         if round >= prepared.last_valid {
             return Err(SpectraBridgeError::failure(
                 "Algorand transaction expired; build and review again",
@@ -352,26 +332,22 @@ impl WalletService {
         let PreparedPayload::Algorand(prepared) = &stored.prepared else {
             return Ok(false);
         };
-        Ok(self
-            .algod_client(chain, &[EndpointCapability::Verification])
-            .await?
-            .fetch_params(chain)
-            .await?
-            .last_round
-            >= prepared.last_valid)
+        self.agreed_expiry(chain, |node| async move {
+            let params = AlgodClient::new(node).fetch_params(chain).await?;
+            Ok(params.last_round >= prepared.last_valid)
+        })
+        .await
     }
 
     /// Whether a signed payment that a status read did not find landed: once
-    /// this device's clock is past [`earliest_expiry`] and a verified node is
-    /// at or past its last valid round, an indexer that has read
-    /// [`UNLANDED_MARGIN_ROUNDS`] rounds past it, asked next, has it or
-    /// proves it was never committed. A node alone cannot: it looks through
-    /// only its last 1,000 rounds, which no longer reach back to the first
-    /// valid round of a 1,000-round window that has passed, and reads a
-    /// block it lacks as one without the transaction. Open while the clock
-    /// is short of that time, the node short of the last valid round, or no
-    /// indexer has read that far: a node and an indexer that both misstate
-    /// the chain cannot close a payment before the clock allows it.
+    /// this device's clock is past [`earliest_expiry`], an indexer that has
+    /// read the payment's last valid round has it or proves it was never
+    /// committed, in the one answer that states the round it was made at. A
+    /// node cannot: it looks through only its last 1,000 rounds, which no
+    /// longer reach back to the first valid round of a 1,000-round window
+    /// that has passed, and reads a block it lacks as one without the
+    /// transaction. Open while the clock is short of that time, whatever a
+    /// server states, or no indexer has read that far.
     pub(in crate::service) async fn algorand_unlanded(
         &self,
         chain: Chain,
@@ -391,10 +367,6 @@ impl WalletService {
         if device_seconds() < earliest_expiry(stored.view.created_at, prepared) {
             return Ok(UnlandedSend::Open);
         }
-        if !self.algorand_signature_expired(chain, stored).await? {
-            return Ok(UnlandedSend::Open);
-        }
-        let closes = prepared.last_valid.saturating_add(UNLANDED_MARGIN_ROUNDS);
         let indexers = self
             .api_endpoints(
                 chain,
@@ -404,18 +376,16 @@ impl WalletService {
             .await?;
         UnlandedSend::prove(&indexers, |endpoint| async move {
             let client = AlgorandIndexerClient::new(Arc::new(vec![endpoint]));
-            if client.fetch_round().await? < closes {
-                return Err(SpectraBridgeError::failure(
-                    "Algorand indexer has not read past the payment's last valid round",
-                ));
-            }
-            Ok(match client.fetch_confirmed_round(chain, txid).await? {
-                Some(round) => UnlandedSend::Landed(TransactionStatus::Confirmed {
+            match client.find_transaction(chain, txid).await? {
+                (Some(round), _) => Ok(UnlandedSend::Landed(TransactionStatus::Confirmed {
                     succeeded: true,
                     block: Some(round),
-                }),
-                None => UnlandedSend::Expired,
-            })
+                })),
+                (None, read) if read >= prepared.last_valid => Ok(UnlandedSend::Expired),
+                _ => Err(SpectraBridgeError::failure(
+                    "Algorand indexer has not read the payment's last valid round",
+                )),
+            }
         })
         .await
     }
@@ -443,25 +413,31 @@ impl WalletService {
             .await?;
         Ok(
             match AlgorandIndexerClient::new(Arc::new(indexers))
-                .fetch_confirmed_round(chain, txid)
+                .find_transaction(chain, txid)
                 .await?
             {
-                Some(round) => TransactionStatus::Confirmed {
+                (Some(round), _) => TransactionStatus::Confirmed {
                     succeeded: true,
                     block: Some(round),
                 },
-                None => TransactionStatus::Pending,
+                (None, _) => TransactionStatus::Pending,
             },
         )
     }
 
-    /// An Algorand send's quote: the fee a payment from `address` pays now,
-    /// and what it can send above the minimum balance it must keep.
+    /// An Algorand send's quote: the fee a payment from `address` with the
+    /// note `note` pays now, the longest one where it is not known, and what
+    /// it can send above the minimum balance it must keep.
     pub(in crate::service) async fn preview_algorand_send(
         &self,
         chain: Chain,
         address: &str,
+        note: Option<&str>,
     ) -> Result<SendPreview, SpectraBridgeError> {
+        let note = note.map_or_else(
+            || "x".repeat(chain.memo_text_limit().unwrap_or(0)),
+            str::to_string,
+        );
         let client = self
             .algod_client(
                 chain,
@@ -483,6 +459,7 @@ impl WalletService {
                 fee: 1,
                 first_valid: params.last_round,
                 last_valid: params.last_round + crate::registry::ALGORAND_MAX_TXN_LIFE,
+                note: &note,
             },
             &params,
         )?;

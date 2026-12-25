@@ -215,7 +215,7 @@ impl WalletService {
 }
 
 /// Why `record` cannot go out again, or `None` when it can: an unconfirmed
-/// send whose signed transaction this device stored (`signed_here`), and
+/// send whose signed transaction this device keeps (`signed_here`), and
 /// which no other send of the wallet's took the coins of. While neither of
 /// those two is confirmed, nodes holding the replacement refuse the replaced
 /// one, which pays less; what is sped up or cancelled then is the
@@ -228,10 +228,12 @@ pub(super) fn rebroadcast_unavailable(
         Some("only sends can be rebroadcast")
     } else if record.status == TransactionStatus::Confirmed {
         Some("transaction already confirmed")
+    } else if let Some(reason) = replaced_reason(record) {
+        Some(reason)
     } else if !signed_here {
-        Some("signed payload was not saved")
+        Some("signed transaction is not kept on this device")
     } else {
-        replaced_reason(record)
+        None
     }
 }
 
@@ -300,11 +302,7 @@ impl WalletService {
         chain: Chain,
         source: &str,
     ) -> Result<u64, SpectraBridgeError> {
-        let client = EvmClient::new(
-            self.endpoints_for(chain, &[EndpointCapability::Verification])
-                .await?,
-            chain.evm_chain_id()?,
-        );
+        let client = self.evm_nonce_client(chain).await?;
         let mut next = client.fetch_nonce(source).await?;
         let db = self.bound_database().await?;
         let sender = source.to_owned();
@@ -387,7 +385,7 @@ mod tests {
                 .await
                 .unwrap_err()
                 .to_string(),
-            "signed payload was not saved"
+            "signed transaction is not kept on this device"
         );
         assert_eq!(
             service
@@ -398,7 +396,7 @@ mod tests {
                 .actions
                 .rebroadcast_unavailable_reason
                 .as_deref(),
-            Some("signed payload was not saved")
+            Some("signed transaction is not kept on this device")
         );
         record.status = TransactionStatus::Confirmed;
         service.save_send_record(record.clone()).await.unwrap();
@@ -428,7 +426,12 @@ mod tests {
             None
         );
         for (kind, status, signed_here, refusal) in [
-            ("send", "pending", false, "signed payload was not saved"),
+            (
+                "send",
+                "pending",
+                false,
+                "signed transaction is not kept on this device",
+            ),
             ("send", "confirmed", true, "transaction already confirmed"),
             ("receive", "pending", true, "only sends can be rebroadcast"),
         ] {

@@ -111,6 +111,7 @@ fn a_spend_from_several_addresses_is_signed_by_each_as_the_serialization_lib_sig
             tx_index: input["tx_index"].as_u64().unwrap() as u32,
             lovelace: input["lovelace"].as_str().unwrap().parse().unwrap(),
             assets: Vec::new(),
+            script_size: 0,
         })
         .collect();
     let transaction = PreparedCardanoTransaction {

@@ -48,8 +48,8 @@ impl Chain {
             Chain::Filecoin => &[Api::LotusJsonRpc],
             Chain::Tezos => &[Api::TezosRpc],
             Chain::Starknet => &[Api::StarknetJsonRpc],
-            // Reads from a mirror node; transactions go to the consensus
-            // nodes the mirror node's address book names.
+            // Reads from a mirror node; transactions go to the reviewed
+            // consensus nodes its address book lists.
             Chain::Hedera => &[Api::HederaMirror, Api::HederaHapi],
             _ => &[],
         }

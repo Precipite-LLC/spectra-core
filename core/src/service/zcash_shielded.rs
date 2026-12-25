@@ -1238,6 +1238,7 @@ impl WalletService {
             coins: Vec::new(),
             additional_payments,
             fee_priority: None,
+            expires_at: None,
         };
         // A payment is reviewed as any send is; shielding moves the
         // wallet's own funds and warns of nothing.
@@ -1279,27 +1280,6 @@ impl WalletService {
             signing_payload_hex: String::new(),
             request,
             prepared,
-        })
-        .await
-    }
-}
-
-#[uniffi::export(async_runtime = "tokio")]
-impl WalletService {
-    /// The servers a signed shielded transaction can be handed to: the
-    /// network's lightwalletd servers.
-    pub async fn zcash_shielded_broadcast_endpoints(
-        &self,
-        chain: Chain,
-    ) -> Result<Vec<String>, SpectraBridgeError> {
-        let this = self.clone();
-        crate::service::worker::run(async move {
-            this.api_endpoints(
-                chain,
-                EndpointApi::Lightwalletd,
-                &[EndpointCapability::Broadcast],
-            )
-            .await
         })
         .await
     }

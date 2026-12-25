@@ -22,7 +22,7 @@ ADDRESS = SCRIPT['addresses']['cardano']['address']
 RECIPIENT = FIXTURE['recipient']['address']
 COSIGNERS = FIXTURE['cosigners']
 TOKEN = dict(policy_id='ab' * 28, asset_name='746f6b656e', quantity='5')
-PARAMS = [dict(epoch_no=660, min_fee_a=44, min_fee_b=155381, coins_per_utxo_size='4310', max_tx_size=16384,
+PARAMS = [dict(epoch_no=660, min_fee_a=44, min_fee_b=155381, min_fee_ref_script_cost_per_byte=15, coins_per_utxo_size='4310', max_tx_size=16384,
                max_val_size=5000)]
 
 

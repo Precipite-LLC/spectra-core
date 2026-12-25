@@ -120,6 +120,15 @@ pub(crate) fn prepare_transfer(
     })
 }
 
+/// The least L2 gas price a transaction takes the place of one at `held` in
+/// the sequencer's mempool with, at the same nonce: a tenth more, rounded up
+/// (`increased_enough` at `fee_escalation_percentage`, 10 on mainnet too).
+/// It asks the same of the tip, and a tip of zero, which every transaction
+/// here carries, needs no increase.
+fn replacement_price(held: u128) -> Option<u128> {
+    held.checked_add(held.div_ceil(10).max(1))
+}
+
 /// Poseidon over a v3 transaction's resource bounds and tip (zero): each
 /// bound as its resource's name, its amount and its price in one felt.
 fn fee_field_hash(bounds: &ResourceBounds) -> Felt {
@@ -226,6 +235,35 @@ impl PreparedStarknetTransfer {
         fields.push(deployment.class_hash);
         fields.push(deployment.public_key);
         Some(starknet_crypto::poseidon_hash_many(&fields))
+    }
+
+    /// Raise the L2 gas prices to what takes `held`'s place in the
+    /// sequencer's mempool ([`replacement_price`]), the transfer's over its
+    /// transfer's and a deployment's over its deployment's. `None` where a
+    /// price overflows.
+    pub(crate) fn bid_over(&mut self, held: &Self) -> Option<()> {
+        let raise = |bounds: &mut ResourceBounds, held: &ResourceBounds| {
+            let least = replacement_price(held.l2_gas.max_price_per_unit)?;
+            let price = &mut bounds.l2_gas.max_price_per_unit;
+            *price = (*price).max(least);
+            Some(())
+        };
+        raise(&mut self.resource_bounds, &held.resource_bounds)?;
+        if let (Some(deployment), Some(held)) = (&mut self.deployment, &held.deployment) {
+            raise(&mut deployment.resource_bounds, &held.resource_bounds)?;
+        }
+        Some(())
+    }
+
+    /// Whether the transfer, with its deployment, takes `held`'s place in
+    /// the sequencer's mempool: from the same account at the same nonce, at
+    /// the prices that asks.
+    pub(crate) fn outbids(&self, held: &Self) -> bool {
+        let mut raised = self.clone();
+        self.sender == held.sender
+            && self.nonce == held.nonce
+            && raised.bid_over(held).is_some()
+            && raised == *self
     }
 
     /// The most the deployment and the transfer together let the network

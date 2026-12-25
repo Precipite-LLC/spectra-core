@@ -214,8 +214,8 @@ impl WalletService {
                     .broadcast(transfer)
                     .await?
             }
-            // Each node's body goes to that node, through the address book
-            // `eps` names.
+            // Each node's body goes to that node, at the hosts the address
+            // book at `eps` gives it.
             (Api::HederaHapi, Hex(list)) => {
                 let nodes = crate::send::hedera::node_transactions(&hex::decode(list)?)?;
                 let transaction_id = nodes[0].transaction_id.clone();
@@ -223,7 +223,7 @@ impl WalletService {
                     .into_iter()
                     .map(|node| (node.node, node.transaction))
                     .collect();
-                crate::api::hedera_hapi::HederaHapiClient::new(eps)
+                crate::api::hedera_hapi::HederaHapiClient::new(chain, eps)
                     .submit(&transactions, &transaction_id)
                     .await?
             }

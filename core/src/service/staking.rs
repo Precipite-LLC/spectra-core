@@ -219,6 +219,7 @@ impl WalletService {
                 coins: Vec::new(),
                 additional_payments: Vec::new(),
                 fee_priority: None,
+                expires_at: None,
             };
             let signing_payload = match &prepared {
                 PreparedPayload::Solana(p) => p.message.clone(),
@@ -263,28 +264,6 @@ impl WalletService {
         let this = self.clone();
         crate::service::worker::run(async move { this.staking_validators(chain_id, action).await })
             .await
-    }
-
-    pub async fn staking_broadcast_endpoints(
-        &self,
-        chain_id: Chain,
-    ) -> Result<Vec<String>, SpectraBridgeError> {
-        match staking_model(chain_id)? {
-            StakingModel::Neuron => {
-                self.api_endpoints(
-                    chain_id,
-                    EndpointApi::IcpReplica,
-                    &[EndpointCapability::Staking, EndpointCapability::Broadcast],
-                )
-                .await
-            }
-            // Every Bitcoin stake's transaction goes to Bitcoin; a
-            // registration goes to Babylon Genesis on its own.
-            StakingModel::Delegation
-            | StakingModel::NominationPool
-            | StakingModel::StakeKey
-            | StakingModel::BtcDelegation => self.send_endpoints(chain_id).await,
-        }
     }
 
     /// Repair an interrupted, funded ICP neuron and persist a new review of
@@ -640,7 +619,7 @@ fn staking_review(
             && request.action == crate::staking::StakingAction::ClaimRewards,
         bitcoin_stake: match prepared {
             PreparedPayload::Babylon(crate::staking::babylon::PreparedBabylon::Stake(stake)) => {
-                Some(stake.review_terms())
+                Some(stake.review_terms()?)
             }
             _ => None,
         },

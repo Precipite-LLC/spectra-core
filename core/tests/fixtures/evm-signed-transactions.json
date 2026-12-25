@@ -122,6 +122,54 @@
       }
     },
     {
+      "name": "eip1559-access-list",
+      "type": 2,
+      "chain_id": 1,
+      "nonce": 7,
+      "max_fee_per_gas": "10000000000",
+      "max_priority_fee_per_gas": "3000000000",
+      "sender": "0x1a642f0e3c3af545e7acbd38b07251b3990914f1",
+      "raw": "0x02f90123010784b2d05e008502540be40083015f909422222222222222222222222222222222222222228801b69b4ba62bad0084d0e30db0f8aaf859944444444444444444444444444444444444444444f842a00000000000000000000000000000000000000000000000000000000000000001a0ababababababababababababababababababababababababababababababababd6945555555555555555555555555555555555555555c0f7940000000000000000000000000000000000000004e1a0000000000000000000000000000000000000000000000000000000000000000080a0a68f9db53764588fa7f734062b386be229fcd15c32fda77b2c9834884a69fd1ca00faa098fd7fb1f71a0f1ad07d18c9989ab6e88f928d82cb2049c519131bf9bc6",
+      "hash": "0x0720ea9c25ed3ecbc9663de47b5c3aa9ee9b843d31adfd0f50996178956d7235",
+      "fields": {
+        "type": "0x2",
+        "nonce": "0x7",
+        "gas": "0x15f90",
+        "chainId": "0x1",
+        "gasPrice": "0x2540be400",
+        "maxFeePerGas": "0x2540be400",
+        "maxPriorityFeePerGas": "0xb2d05e00",
+        "to": "0x2222222222222222222222222222222222222222",
+        "value": "0x1b69b4ba62bad00",
+        "input": "0xd0e30db0",
+        "hash": "0x0720ea9c25ed3ecbc9663de47b5c3aa9ee9b843d31adfd0f50996178956d7235",
+        "from": "0x1a642f0e3c3af545e7acbd38b07251b3990914f1",
+        "accessList": [
+          {
+            "address": "0x4444444444444444444444444444444444444444",
+            "storageKeys": [
+              "0x0000000000000000000000000000000000000000000000000000000000000001",
+              "0xabababababababababababababababababababababababababababababababab"
+            ]
+          },
+          {
+            "address": "0x5555555555555555555555555555555555555555",
+            "storageKeys": []
+          },
+          {
+            "address": "0x0000000000000000000000000000000000000004",
+            "storageKeys": [
+              "0x0000000000000000000000000000000000000000000000000000000000000000"
+            ]
+          }
+        ],
+        "v": "0x0",
+        "yParity": "0x0",
+        "r": "0xa68f9db53764588fa7f734062b386be229fcd15c32fda77b2c9834884a69fd1c",
+        "s": "0xfaa098fd7fb1f71a0f1ad07d18c9989ab6e88f928d82cb2049c519131bf9bc6"
+      }
+    },
+    {
       "name": "eip1559-creation",
       "type": 2,
       "chain_id": 1,

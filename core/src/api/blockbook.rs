@@ -421,7 +421,8 @@ impl BlockbookClient {
 }
 
 impl BlockbookClient {
-    /// Bind the actual backend to the selected genesis, height and known consensus schedule.
+    /// Bind the actual backend to the selected genesis, height and known consensus schedule,
+    /// under an upgrade that has begun by this device's clock.
     /// No silent NU5 fallback when older Blockbook versions omit consensus information.
     pub(crate) async fn zcash_context(&self) -> Result<(u32, u32), ApiError> {
         let expected_genesis = self.chain.zcash_genesis()?;
@@ -437,9 +438,10 @@ impl BlockbookClient {
             .backend
             .consensus
             .or_decode("Blockbook reports no Zcash consensus branch")?;
-        let branch = self
-            .chain
-            .zcash_consensus_branch(height.checked_add(1).or_decode("Height overflow")?)?;
+        let next = height.checked_add(1).or_decode("Height overflow")?;
+        self.chain
+            .zcash_upgrade_begun(next, crate::wallet_db::now_secs())?;
+        let branch = self.chain.zcash_consensus_branch(next)?;
         let parse = |s: &str| -> Result<u32, ApiError> {
             if s.len() != 8 {
                 return Err(ApiError::Decode("Invalid Zcash consensus branch".into()));

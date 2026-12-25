@@ -25,6 +25,17 @@ pub struct SendPreview {
     pub terms: SendFeeTerms,
 }
 
+impl SendPreview {
+    /// The most the quoted transaction can cost: the budget it signs, where
+    /// its terms state one, and otherwise its fee.
+    pub(crate) fn maximum_fee(&self) -> &str {
+        match &self.terms {
+            SendFeeTerms::Budget { maximum_fee } => maximum_fee,
+            _ => &self.estimated_network_fee,
+        }
+    }
+}
+
 /// What the fee is made of, where a chain's transaction states more than its
 /// amount.
 #[derive(Debug, Clone, Default, Serialize, PartialEq, uniffi::Enum)]
@@ -40,7 +51,15 @@ pub enum SendFeeTerms {
         fee_rate_sat_vb: u64,
         selected_input_count: i64,
         uses_change_output: bool,
+        /// What the wallet's other coins are worth, in the chain's coin, that
+        /// neither the balance nor the maximum counts: its Ordinals indexer
+        /// lists only so many, and these may carry inscriptions or runes.
+        unlisted_balance: Option<String>,
     },
+    /// The transaction signs a budget the network charges its fee within:
+    /// `maximum_fee`, in the chain's gas asset, is the most it can cost, and
+    /// what the wallet has to hold beside the amount.
+    Budget { maximum_fee: String },
 }
 
 #[derive(Debug, Clone, Default, Serialize, PartialEq, uniffi::Record)]

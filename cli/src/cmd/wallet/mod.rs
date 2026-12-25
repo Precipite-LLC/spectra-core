@@ -105,11 +105,12 @@ pub enum WalletCommand {
     /// indexer, each saying whether the token list tracks it; add an
     /// untracked one with `token add`.
     HeldTokens(WalletArg),
-    /// The ERC-20 allowances an EVM wallet has granted that still stand,
-    /// from its indexer's approval logs and a live read of each.
+    /// The approvals an EVM wallet has granted that still stand, ERC-20 and
+    /// Permit2 allowances and NFT collections' operators, from its indexer's
+    /// logs and a live read of each.
     Approvals(WalletArg),
-    /// Build the transaction that sets an allowance back to zero; sign and
-    /// broadcast it with `send sign` and `send broadcast-signed`.
+    /// Build the transaction that takes an approval back; sign and broadcast
+    /// it with `send sign` and `send broadcast-signed`.
     Revoke(account::RevokeArgs),
     /// The NFTs a wallet holds: an EVM wallet's ERC-721 and ERC-1155
     /// tokens, from its network's Blockscout inventory, or a Cardano

@@ -319,6 +319,89 @@ async fn an_undeployed_account_is_deployed_and_then_sends_eth() {
     );
 }
 
+/// A pending transfer is sped up or cancelled by another at its nonce, at
+/// L2 gas prices a tenth past every one signed there, and with its account's
+/// deployment until that has run.
+#[tokio::test]
+async fn a_pending_transfer_is_replaced_at_its_nonce() {
+    use crate::store::persistence_models::TransactionFailure;
+    let state = Node::new(false);
+    let (_server, wallet) = imported(&state).await;
+    let built = wallet
+        .build(wallet.token_request(RECIPIENT, "0.004", ETH, 18))
+        .await
+        .unwrap();
+    let first = prepared(&wallet, &built.id).await;
+    let signed = wallet.sign(&built).await.unwrap();
+    state.hashes.lock().unwrap().extend([
+        crate::api::starknet_json_rpc::rpc_felt(&first.deploy_hash().unwrap()),
+        rpc(signed.transaction_hash.as_deref().unwrap()),
+    ]);
+    wallet.broadcast(&signed).await.unwrap();
+
+    let price = |bounds: &ResourceBounds| bounds.l2_gas.max_price_per_unit;
+    let tenth_more = |held: u128| held + held.div_ceil(10);
+    let replace = |id: &str, cancel| {
+        wallet
+            .service
+            .build_nonce_replacement(id.to_string(), cancel)
+    };
+    let faster = replace(&signed.id, false).await.unwrap();
+    let raised = prepared(&wallet, &faster.id).await;
+    assert_eq!(
+        (raised.nonce, raised.token, raised.recipient, raised.amount),
+        (1, felt(ETH), felt(RECIPIENT), 4_000_000_000_000_000)
+    );
+    assert_eq!(
+        price(&raised.resource_bounds),
+        tenth_more(price(&first.resource_bounds))
+    );
+    assert_eq!(
+        price(&raised.deployment.as_ref().unwrap().resource_bounds),
+        tenth_more(price(&first.deployment.as_ref().unwrap().resource_bounds))
+    );
+    wallet.sign(&faster).await.unwrap();
+
+    // The deployment ran, and the transfer behind it did not.
+    *state.class.lock().unwrap() = Some(READY_CLASS);
+    state.nonce.store(1, Ordering::SeqCst);
+    let cancel = replace(&signed.id, true).await.unwrap();
+    let nothing = prepared(&wallet, &cancel.id).await;
+    assert!(nothing.deployment.is_none());
+    assert_eq!(
+        (
+            nothing.nonce,
+            nothing.token,
+            nothing.recipient,
+            nothing.amount
+        ),
+        (1, felt(STRK), felt(SENDER), 0)
+    );
+    assert_eq!(
+        price(&nothing.resource_bounds),
+        tenth_more(price(&raised.resource_bounds))
+    );
+    let cancel = wallet.sign(&cancel).await.unwrap();
+    let hash = cancel.transaction_hash.clone().unwrap();
+    state.hashes.lock().unwrap().push(rpc(&hash));
+    wallet.broadcast(&cancel).await.unwrap();
+    let replaced = wallet
+        .service
+        .transaction(signed.id.clone())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        replaced.failure_reason,
+        Some(TransactionFailure::Replaced {
+            transaction_hash: hash
+        })
+    );
+
+    state.nonce.store(2, Ordering::SeqCst);
+    assert!(refusal(replace(&cancel.id, true).await).contains("nothing to replace"));
+}
+
 #[tokio::test]
 async fn what_the_network_would_refuse_is_refused_before_signing() {
     let state = Node::new(true);

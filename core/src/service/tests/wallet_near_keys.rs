@@ -42,6 +42,11 @@ pub(in crate::service) async fn near_node(state: Arc<Mutex<NearAccount>>) -> Moc
         .respond_with(move |request: &Request| {
             let state = state.lock().unwrap();
             if request.method.as_str() == "GET" {
+                let (height, hash) = Chain::Near.near_genesis_block().unwrap();
+                if request.url.path() == format!("/blocks/{height}") {
+                    return ResponseTemplate::new(200)
+                        .set_body_json(json!({"data": {"block_hash": hash}}));
+                }
                 assert_eq!(
                     request.url.path(),
                     format!("/accounts/{}/assets/fts", state.account)

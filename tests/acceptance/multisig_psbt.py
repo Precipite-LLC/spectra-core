@@ -159,5 +159,12 @@ if __name__ == '__main__':
         assert broadcasts == [raw] and sent['submittedTxid'] == created['transactionId'], sent
         listed = coordinator.run('multisig', 'list', 'Vault')['sessions']
         assert [s['submittedTxid'] for s in listed] == [created['transactionId']], listed
+        # The submission is in the wallet's history, and its session is kept
+        # until it settles there.
+        records = coordinator.run('txs', 'page', '--wallet', 'Vault')['page']['records']
+        recorded = [r['status'] for r in records if r['transactionHash'] == created['transactionId']]
+        assert recorded == ['pending'], records
+        refusal = coordinator.fail('multisig', 'discard', created['id'], '--yes')
+        assert 'cannot be discarded' in refusal['error'], refusal
     print('PASS multisig: descriptor watch, discovery kept across processes, a PSBT signed by two cosigners in '
           'their own data directories, joined and broadcast once; submit and discard ask for --yes')

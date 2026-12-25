@@ -24,7 +24,9 @@ const TOKEN_BALANCE: u128 = 223_456_789;
 const AMOUNT: &str = "123.456789";
 
 /// What the nodes read: the token's precision, the version of the token's
-/// Sui coin object, the account's sequence, the balances, and on TON the
+/// Sui coin object, what a Sui simulation says is charged (computation,
+/// storage and rebate; none where it fails), the account's sequence, the
+/// balances, and on TON the
 /// jetton wallet's get-methods: the wallet the master names (`0x33…` unless
 /// changed), whether that wallet names another owner or another master,
 /// and their exit code. TON's indexer names another wallet, `0x66…`, for
@@ -32,6 +34,7 @@ const AMOUNT: &str = "123.456789";
 struct Live {
     decimals: u8,
     version: u64,
+    sui_costs: Option<[u64; 3]>,
     seqno: u64,
     native: u128,
     token: u128,
@@ -50,6 +53,7 @@ impl Default for Live {
         Self {
             decimals: 6,
             version: 8,
+            sui_costs: Some([1_000_000, 1_976_000, 978_120]),
             seqno: 7,
             native: 10_000_000_000,
             token: TOKEN_BALANCE,
@@ -169,6 +173,9 @@ async fn nodes(contract: String, live: Arc<Mutex<Live>>) -> wiremock::MockServer
                 "Chain" => graphql::chain(Chain::Sui),
                 "CoinMetadata" => graphql::metadata(live.decimals),
                 "Epoch" => graphql::epoch(10, 1000),
+                "Simulate" => {
+                    graphql::simulated(live.sui_costs.is_some(), live.sui_costs.unwrap_or_default())
+                }
                 "Balance" => graphql::balance(if native(variables["coinType"].as_str().unwrap()) {
                     live.native
                 } else {
@@ -353,6 +360,77 @@ async fn a_sui_token_send_signs_only_the_coin_objects_it_was_reviewed_with() {
             (|l| l.native = 0, "Insufficient 0x2::sui::SUI coin objects"),
             (|l| l.token = 0, "::coins::USD coin objects"),
         ],
+    )
+    .await;
+}
+
+/// A Sui send's fee is what a simulation says it is charged, computation and
+/// storage less the rebate, and beside it stands the gas budget it signs,
+/// which the SUI it can send leaves out. One the simulation refuses, or
+/// prices above that budget, is neither built nor signed.
+#[tokio::test]
+async fn a_sui_send_states_its_simulated_charge_beside_the_budget_it_signs() {
+    use crate::send::preview_types::SendFeeTerms;
+    use crate::send::stages::FeeBound;
+    const CHARGE: &str = "0.00199788";
+    const BUDGET: &str = "0.01";
+    let contract = format!("0x{}::coins::USD", "44".repeat(32));
+    let (wallet, _server, live) = token_wallet(Chain::Sui, &contract).await;
+    let token = wallet
+        .hold_token("Sui Coin", &contract, 6, "223.456789")
+        .await;
+    let mut state = wallet.service.stored_wallet(&wallet.id).await.unwrap();
+    let mut coin = Chain::Sui.native_holding_template();
+    coin.amount = "10".into();
+    let native = coin.deployment_id();
+    state.holdings.push(coin);
+    wallet.service.upsert_wallet(state).await.unwrap();
+    for (holding, amount, maximum) in [(native, "9.99", "9.99"), (token, AMOUNT, "223.456789")] {
+        let quoted = wallet
+            .service
+            .preview_owned_send(
+                wallet.id.clone(),
+                holding,
+                amount.into(),
+                String::new(),
+                None,
+                None,
+                None,
+            )
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(quoted.preview.estimated_network_fee, CHARGE);
+        assert_eq!(
+            quoted.preview.terms,
+            SendFeeTerms::Budget {
+                maximum_fee: BUDGET.into()
+            }
+        );
+        assert_eq!(quoted.preview.max_sendable, maximum);
+        assert!(quoted.amount_refusal.is_none(), "{amount}");
+    }
+    let over = "Sui charges more than the transaction's gas budget";
+    refused_at_build(
+        &wallet,
+        &contract,
+        &live,
+        &[
+            (|l| l.sui_costs = None, "Sui simulation refused"),
+            (|l| l.sui_costs = Some([10_000_000, 1, 0]), over),
+        ],
+    )
+    .await;
+    let built = wallet.build(send(&wallet, &contract)).await.unwrap();
+    let fee = built.review.network_fee.as_ref().unwrap();
+    assert_eq!(fee.amount, CHARGE);
+    assert_eq!(fee.bound, FeeBound::Estimate);
+    assert_eq!(fee.ceiling.as_deref(), Some(BUDGET));
+    refused_at_signing(
+        &wallet,
+        &built,
+        &live,
+        &[(|l| l.sui_costs = None, "Sui simulation refused")],
     )
     .await;
 }
@@ -547,6 +625,7 @@ async fn a_ton_payment_into_the_masterchain_is_quoted_at_its_prices() {
                 destination: to.clone(),
                 overrides: None,
                 memo,
+                expires_at: None,
                 options: None,
             })
             .await
@@ -952,6 +1031,7 @@ async fn a_token_payment_dearer_than_its_quote_is_refused() {
             destination: request.to_address.clone(),
             overrides: None,
             memo: None,
+            expires_at: None,
             options: None,
         })
         .await
@@ -1037,6 +1117,7 @@ async fn a_trc20_amount_past_u64_builds_whole() {
                 {"key": "getCreateAccountFee", "value": 100_000},
                 {"key": "getCreateNewAccountBandwidthRate", "value": 1},
                 {"key": "getCreateNewAccountFeeInSystemContract", "value": 1_000_000}]}),
+            "/wallet/getnextmaintenancetime" => json!({"num": u64::MAX}),
             "/wallet/triggerconstantcontract"
                 if body["function_selector"] == "transfer(address,uint256)" =>
             {
@@ -1397,6 +1478,7 @@ async fn an_xrp_or_stellar_review_states_the_fee_the_payment_carries() {
             amount: fee.into(),
             bound: FeeBound::Estimate,
             value: Some(1.0),
+            ceiling: None,
         }),
         total: Some(total.into()),
         ..Default::default()
@@ -1406,6 +1488,7 @@ async fn an_xrp_or_stellar_review_states_the_fee_the_payment_carries() {
             amount: fee.into(),
             bound: FeeBound::Estimate,
             value: None,
+            ceiling: None,
         })
     };
 
@@ -1553,6 +1636,7 @@ fn a_monero_payment_dearer_than_its_quote_is_refused() {
         coins: Vec::new(),
         additional_payments: Vec::new(),
         fee_priority: None,
+        expires_at: None,
     };
     let held = |request| require_quoted_spend(Chain::Monero, &request, &prepared);
     let refused = refusal(held(quoted(fee - 1)));
@@ -1667,6 +1751,7 @@ async fn a_payment_from_coins_dearer_than_its_quote_is_refused() {
             destination: to.into(),
             overrides: None,
             memo: None,
+            expires_at: None,
             options: None,
         };
         let review = wallet

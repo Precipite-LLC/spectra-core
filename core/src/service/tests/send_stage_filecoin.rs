@@ -38,6 +38,8 @@ struct Node {
     names_delegated: std::sync::atomic::AtomicBool,
     /// Whether `StateSearchMsg` finds the pushed message mined.
     mined: std::sync::atomic::AtomicBool,
+    /// The one message it finds mined otherwise.
+    landed: Mutex<Option<String>>,
     pushed: Mutex<Vec<Value>>,
 }
 
@@ -54,6 +56,7 @@ impl Node {
             new_actor_gas: AtomicU64::new(0),
             names_delegated: true.into(),
             mined: false.into(),
+            landed: Mutex::new(None),
             pushed: Mutex::new(Vec::new()),
         })
     }
@@ -132,7 +135,8 @@ fn answer(node: &Node, method: &str, params: &Value) -> Value {
             json!({"/": pushed_cid(&pushed)})
         }
         "Filecoin.StateSearchMsg" => {
-            if !node.mined.load(Ordering::SeqCst) {
+            let landed = node.landed.lock().unwrap();
+            if !node.mined.load(Ordering::SeqCst) && landed.as_deref() != params[1]["/"].as_str() {
                 return Value::Null;
             }
             json!({"Message": params[1].clone(), "Receipt": {"ExitCode": 0}, "Height": 9})
@@ -368,6 +372,108 @@ async fn a_message_whose_nonce_the_chain_used_is_not_sent_again() {
     node.mined.store(true, Ordering::SeqCst);
     assert!(refusal(wallet.broadcast(&signed).await).contains("already confirmed"));
     assert_eq!(node.pushed.lock().unwrap().len(), 1);
+}
+
+/// A pending message is sped up or cancelled by another at its nonce, at a
+/// premium past every one signed there: a quarter more and one attoFIL. The
+/// one a node took reads as standing in for the other, until a block holds
+/// one of them.
+#[tokio::test]
+async fn a_pending_message_is_replaced_at_its_nonce() {
+    use crate::store::persistence_models::TransactionFailure;
+    use crate::store::wallet_domain::TransactionKind;
+    let node = Node::new();
+    let (wallet, _server) = wallet(node.clone()).await;
+    let service = &wallet.service;
+    let built = wallet
+        .build(wallet.request(RECIPIENT, "1.5"))
+        .await
+        .unwrap();
+    let first = wallet.sign(&built).await.unwrap();
+    wallet.broadcast(&first).await.unwrap();
+    // The pool counts it, so the account's next message comes after it.
+    node.next_nonce.store(8, Ordering::SeqCst);
+    let listed = service.replaceable_sends().await.unwrap();
+    assert_eq!(listed.len(), 1);
+    assert!(listed[0].core_priced && listed[0].can_speed_up);
+    assert_eq!(listed[0].recorded_nonce, Some(7));
+
+    let replace = |id: &str, cancel| service.build_nonce_replacement(id.to_string(), cancel);
+    let faster = replace(&first.id, false).await.unwrap();
+    let message = prepared(&wallet, &faster).await;
+    assert_eq!(
+        (message.nonce, message.recipient.as_str(), message.value),
+        (7, RECIPIENT, 1_500_000_000_000_000_000)
+    );
+    assert_eq!(
+        (message.gas_premium, message.gas_fee_cap),
+        (125_028, 125_028)
+    );
+    wallet.sign(&faster).await.unwrap();
+
+    // The speed-up was signed and not sent, and may be sent yet.
+    let cancel = replace(&first.id, true).await.unwrap();
+    let message = prepared(&wallet, &cancel).await;
+    assert_eq!(
+        (message.nonce, message.recipient.as_str(), message.value),
+        (7, SENDER, 0)
+    );
+    assert_eq!(message.gas_premium, 156_286);
+    let cancel = wallet.sign(&cancel).await.unwrap();
+    wallet.broadcast(&cancel).await.unwrap();
+    let record = async |artifact: &SendArtifact| {
+        service
+            .transaction(artifact.id.clone())
+            .await
+            .unwrap()
+            .unwrap()
+    };
+    let replaced_by = |artifact: &SendArtifact| {
+        Some(TransactionFailure::Replaced {
+            transaction_hash: artifact.transaction_hash.clone().unwrap(),
+        })
+    };
+    assert_eq!(record(&first).await.failure_reason, replaced_by(&cancel));
+    let standing = record(&cancel).await;
+    assert_eq!(
+        (standing.kind, standing.status),
+        (TransactionKind::CancelSend, TransactionStatus::Pending)
+    );
+    assert!(refusal(replace(&cancel.id, false).await).contains("only be cancelled again"));
+
+    // The first was mined all the same.
+    node.executed_nonce.store(8, Ordering::SeqCst);
+    *node.landed.lock().unwrap() = first.transaction_hash.clone();
+    service
+        .poll_pending_transactions(Chain::Filecoin)
+        .await
+        .unwrap();
+    assert_eq!(record(&first).await.status, TransactionStatus::Confirmed);
+    let cancelled = record(&cancel).await;
+    assert_eq!(cancelled.status, TransactionStatus::Failed);
+    assert_eq!(cancelled.failure_reason, replaced_by(&first));
+}
+
+/// Nothing is built in the place of a message whose nonce the chain has
+/// run, or behind one the node lacks.
+#[tokio::test]
+async fn a_message_no_pool_would_replace_is_not_replaced() {
+    let node = Node::new();
+    let (wallet, _server) = wallet(node.clone()).await;
+    let built = wallet.build(wallet.request(RECIPIENT, "1")).await.unwrap();
+    let signed = wallet.sign(&built).await.unwrap();
+    wallet.broadcast(&signed).await.unwrap();
+    let cancel = || {
+        wallet
+            .service
+            .build_nonce_replacement(signed.id.clone(), true)
+    };
+    node.next_nonce.store(6, Ordering::SeqCst);
+    node.executed_nonce.store(6, Ordering::SeqCst);
+    assert!(refusal(cancel().await).contains("replace that one first"));
+    node.next_nonce.store(8, Ordering::SeqCst);
+    node.executed_nonce.store(8, Ordering::SeqCst);
+    assert!(refusal(cancel().await).contains("nothing to replace"));
 }
 
 #[tokio::test]

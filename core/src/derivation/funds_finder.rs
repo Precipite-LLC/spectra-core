@@ -96,8 +96,9 @@ pub fn generate_funds_finder_candidates(
 
 /// `chain`'s candidates: each of its profiles at accounts `0..accounts`, the
 /// default profile first; on TON each wallet version's account, the default
-/// first; or the one pathless address. A path the deriver refuses is skipped
-/// rather than aborting the rest.
+/// first; or the one pathless address. A path two profiles share, as an EVM
+/// network's do at account 0, is the first one's. A path the deriver refuses
+/// is skipped rather than aborting the rest.
 pub(crate) fn chain_candidates(
     chain: Chain,
     seed_phrase: &str,
@@ -129,7 +130,7 @@ pub(crate) fn chain_candidates(
     } else {
         chain.derivation_profiles()
     };
-    let paths: Vec<(Option<DerivationProfile>, u32, String)> = if profiles.is_empty() {
+    let mut paths: Vec<(Option<DerivationProfile>, u32, String)> = if profiles.is_empty() {
         vec![(None, 0, String::new())]
     } else {
         profiles
@@ -143,6 +144,8 @@ pub(crate) fn chain_candidates(
             })
             .collect()
     };
+    let mut listed = std::collections::HashSet::new();
+    paths.retain(|(_, _, path)| listed.insert(path.clone()));
     paths
         .into_iter()
         .filter_map(|(profile, account, path)| {
@@ -210,12 +213,15 @@ mod tests {
                 continue;
             }
             let profiles = chain.derivation_profiles();
-            let expected = if profiles.is_empty() {
-                1
-            } else {
-                profiles.len() * SCANNED_ACCOUNTS as usize
-            };
-            assert_eq!(ours.len(), expected, "{chain}");
+            let paths: std::collections::HashSet<_> = profiles
+                .iter()
+                .flat_map(|profile| {
+                    (0..SCANNED_ACCOUNTS).map(move |account| {
+                        chain.derivation_profile_path(*profile, account).unwrap()
+                    })
+                })
+                .collect();
+            assert_eq!(ours.len(), paths.len().max(1), "{chain}");
             for candidate in ours {
                 if let Some(profile) = candidate.profile {
                     assert_eq!(
@@ -265,6 +271,34 @@ mod tests {
             expected
         );
         assert!(expected.iter().all(|address| address.starts_with("addr1q")));
+    }
+
+    /// The accounts MetaMask numbers by the last index are found beside the
+    /// default path's, on every EVM network, and import at the path they name.
+    #[test]
+    fn a_second_metamask_account_is_a_candidate_on_every_evm_network() {
+        let fixture: serde_json::Value = serde_json::from_str(include_str!(
+            "../../tests/fixtures/derivation-profiles.json"
+        ))
+        .unwrap();
+        for chain in Chain::all().filter(|chain| chain.is_evm()) {
+            let vector = fixture["vectors"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|v| v["chain"] == chain.str_id() && v["path"] == "m/44'/60'/0'/0/1")
+                .unwrap_or_else(|| panic!("no vector for {chain}"));
+            let candidate = chain_candidates(chain, PHRASE, None, 2)
+                .into_iter()
+                .find(|c| c.derivation_path == "m/44'/60'/0'/0/1")
+                .unwrap_or_else(|| panic!("no candidate for {chain}"));
+            assert!(
+                candidate
+                    .address
+                    .eq_ignore_ascii_case(vector["address"].as_str().unwrap()),
+                "{chain}"
+            );
+        }
     }
 
     /// Each account is its own wallet, so no two candidates on a chain share

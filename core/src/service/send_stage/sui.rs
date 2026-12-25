@@ -2,7 +2,9 @@
 //! transactions.
 use super::protocols::{StagedAmount, protocol_u64};
 use super::*;
+use crate::registry::SUI_TRANSFER_GAS_BUDGET;
 use crate::send::payload::SignedPayload;
+use crate::send::preview_types::{SendFeeTerms, SendPreview};
 
 impl WalletService {
     /// Recheck a prepared Sui transaction against the chain.
@@ -26,6 +28,24 @@ impl WalletService {
         Ok(())
     }
 
+    /// Verified servers that hold the coins and price and simulate a transfer.
+    async fn sui_transfer_client(&self, chain: Chain) -> Result<SuiClient, SpectraBridgeError> {
+        Ok(SuiClient::new(
+            self.endpoints_for(
+                chain,
+                &[
+                    EndpointCapability::Verification,
+                    EndpointCapability::Balance,
+                    EndpointCapability::Fee,
+                ],
+            )
+            .await?,
+        ))
+    }
+
+    /// Build a transfer that signs the request's gas budget, and write what a
+    /// simulation says it is charged into the request as its fee. One the
+    /// simulation refuses is not built.
     pub(super) async fn prepare_sui(
         &self,
         chain: Chain,
@@ -33,41 +53,83 @@ impl WalletService {
         sender: &str,
         staged: StagedAmount,
     ) -> Result<PreparedPayload, SpectraBridgeError> {
-        let StagedAmount { amount, .. } = staged;
-        let amount_u64 = protocol_u64(amount)?;
-        let to = request.to_address.as_str();
-        Ok(match chain.mainnet_counterpart() {
-            Chain::Sui => {
-                let gas = request
-                    .gas_budget
-                    .as_deref()
-                    .map(|v| crate::send::payload::fee_units(v, 9))
-                    .transpose()?
-                    .unwrap_or(crate::registry::SUI_TRANSFER_GAS_BUDGET);
-                let client = SuiClient::new(
-                    self.endpoints_for(
-                        chain,
-                        &[
-                            EndpointCapability::Verification,
-                            EndpointCapability::Balance,
-                            EndpointCapability::Fee,
-                        ],
-                    )
-                    .await?,
-                );
-                PreparedPayload::Sui(if let Some(coin_type) = &request.contract_address {
-                    crate::send::sui::prepare_token_transfer(
-                        &client, sender, to, amount_u64, gas, coin_type,
-                    )
-                    .await?
-                } else {
-                    crate::send::sui::prepare_native_transfer(&client, sender, to, amount_u64, gas)
-                        .await?
-                })
+        if chain.mainnet_counterpart() != Chain::Sui {
+            return Err(SpectraBridgeError::failure("Not a Sui network"));
+        }
+        let gas_budget = request
+            .gas_budget
+            .as_deref()
+            .map(|v| crate::send::payload::fee_units(v, 9))
+            .transpose()?
+            .unwrap_or(SUI_TRANSFER_GAS_BUDGET);
+        let client = self.sui_transfer_client(chain).await?;
+        let prepared = crate::send::sui::prepare_any_transfer(
+            &client,
+            sender,
+            &request.to_address,
+            protocol_u64(staged.amount)?,
+            gas_budget,
+            request.contract_address.as_deref(),
+        )
+        .await?;
+        let charge = prepared.simulated_charge(&client).await?;
+        request.fee_amount = Some(crate::amount::decimal::from_units(
+            u128::from(charge),
+            u32::from(chain.native_decimals()),
+        ));
+        Ok(PreparedPayload::Sui(prepared))
+    }
+
+    /// What a transfer of `amount` of SUI, or of `coin_type`, is charged by a
+    /// simulation, beside the gas budget it signs. More than the wallet can
+    /// send is priced as the most it can, and no recipient as the wallet
+    /// itself. The whole budget is held out of the SUI coins, so what is left
+    /// of them is the most SUI a send can carry. With nothing to simulate the
+    /// fee stated is the budget.
+    pub(in crate::service) async fn preview_sui_send(
+        &self,
+        chain: Chain,
+        address: &str,
+        recipient: Option<&str>,
+        coin_type: Option<&str>,
+        amount: u128,
+    ) -> Result<SendPreview, SpectraBridgeError> {
+        let client = self.sui_transfer_client(chain).await?;
+        let balance = client.fetch_balance(address).await?;
+        let affordable = balance.coin_mist.checked_sub(SUI_TRANSFER_GAS_BUDGET);
+        let maximum = affordable.unwrap_or(0);
+        let sendable = match (coin_type, affordable) {
+            (_, None) => 0,
+            (None, Some(sui)) => u128::from(sui),
+            (Some(coin_type), Some(_)) => client.balance(address, coin_type).await?.1,
+        };
+        let charge = match amount.min(sendable) {
+            0 => SUI_TRANSFER_GAS_BUDGET,
+            sent => {
+                crate::send::sui::prepare_any_transfer(
+                    &client,
+                    address,
+                    recipient.unwrap_or(address),
+                    protocol_u64(sent)?,
+                    SUI_TRANSFER_GAS_BUDGET,
+                    coin_type,
+                )
+                .await?
+                .simulated_charge(&client)
+                .await?
             }
-            _ => {
-                return Err(SpectraBridgeError::failure("Not a Sui network"));
-            }
+        };
+        let units = |mist: u64| {
+            crate::amount::decimal::from_units(u128::from(mist), u32::from(chain.native_decimals()))
+        };
+        Ok(SendPreview {
+            estimated_network_fee: units(charge),
+            spendable_balance: units(balance.mist),
+            max_sendable: units(maximum),
+            terms: SendFeeTerms::Budget {
+                maximum_fee: units(SUI_TRANSFER_GAS_BUDGET),
+            },
+            ..Default::default()
         })
     }
 

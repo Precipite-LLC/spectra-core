@@ -454,10 +454,10 @@
    "checked": "2026-10-07"
   },
   {
-   "chain": "zksync-era-sepolia",
-   "url": "https://sepolia.explorer.zksync.io/address/0x9858effd232b4033e47d90003d41ec34ecaeda94",
+   "chain": "zksync-era-testnet",
+   "url": "https://block-explorer.zksync-era-testnet.zksync.dev/address/0x9858effd232b4033e47d90003d41ec34ecaeda94",
    "result": "200",
-   "checked": "2026-10-07"
+   "checked": "2026-12-25"
   },
   {
    "chain": "sonic-testnet",

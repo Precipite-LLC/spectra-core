@@ -233,11 +233,54 @@ impl SubstrateClient {
         )?)
     }
 
+    /// The runtime's storage layout at block `at`, for what is only read:
+    /// its V15 metadata, or where it serves none that decodes, the newest
+    /// other stable version it lists (`Metadata_metadata_versions`), or where
+    /// it lists none, what `state_getMetadata` answers.
+    async fn layout_at(&self, at: &str) -> Result<metadata::Layout, ApiError> {
+        match self.metadata_at(at).await {
+            Ok(metadata) => return Ok(metadata.into_layout()),
+            Err(error) if error.is_transient() => return Err(error),
+            Err(_) => {}
+        }
+        let call = |function: &'static str, argument: String| async move {
+            let value = self
+                .rpc_call("state_call", json!([function, argument, at]))
+                .await?;
+            decode_hex(value.as_str().or_decode("Missing runtime metadata")?)
+        };
+        let listed = match call("Metadata_metadata_versions", "0x".into()).await {
+            Ok(versions) => metadata::decode_versions(&versions)?,
+            Err(error) if error.is_transient() => return Err(error),
+            Err(_) => Vec::new(),
+        };
+        if let Some(version) = [16u32, 14].into_iter().find(|v| listed.contains(v)) {
+            let argument = format!("0x{}", hex::encode(version.to_le_bytes()));
+            let metadata = call("Metadata_metadata_at_version", argument).await?;
+            return metadata::Layout::decode_versioned(&metadata);
+        }
+        let value = self.rpc_call("state_getMetadata", json!([at])).await?;
+        metadata::Layout::decode(&decode_hex(
+            value.as_str().or_decode("Missing runtime metadata")?,
+        )?)
+    }
+
+    /// The best block of a node verified to be `chain`'s, and the layout its
+    /// storage is read by: what a balance needs, and nothing signing does.
+    /// The runtime must lay `System.Account` out as core decodes it.
+    async fn pinned_layout(&self, chain: Chain) -> Result<(String, metadata::Layout), ApiError> {
+        self.verify_substrate_genesis(chain).await?;
+        let block_hash = decode_hash(&self.rpc_call("chain_getBlockHash", json!([])).await?)?;
+        let layout = self.layout_at(&block_hash).await?;
+        layout.check_account(chain)?;
+        Ok((block_hash, layout))
+    }
+
     /// A storage value at block `at`, decoded by the runtime's own type for
     /// it; `None` where the item holds nothing for `key`.
     async fn storage_value(
         &self,
-        metadata: &metadata::Metadata,
+        metadata: &metadata::Layout,
         pallet: &str,
         item: &str,
         key: &[u8],
@@ -291,9 +334,26 @@ impl SubstrateClient {
     ) -> Result<SubstrateBalance, ApiError> {
         crate::api::http::race(&self.rpc_endpoints, |endpoint| async move {
             let node = Self::new(std::sync::Arc::new(vec![endpoint]));
-            let context = node.polkadot_context(chain).await?;
-            node.fetch_balance_at(chain, account, &context.block_hash)
-                .await
+            let (block_hash, _) = node.pinned_layout(chain).await?;
+            node.fetch_balance_at(chain, account, &block_hash).await
+        })
+        .await
+    }
+
+    /// [`Self::fetch_balance`] with the runtime's existential deposit, both
+    /// from the same state.
+    pub async fn fetch_balance_and_deposit(
+        &self,
+        chain: Chain,
+        account: &[u8; 32],
+    ) -> Result<(SubstrateBalance, u128), ApiError> {
+        crate::api::http::race(&self.rpc_endpoints, |endpoint| async move {
+            let node = Self::new(std::sync::Arc::new(vec![endpoint]));
+            let (block_hash, layout) = node.pinned_layout(chain).await?;
+            Ok((
+                node.fetch_balance_at(chain, account, &block_hash).await?,
+                layout.existential_deposit(chain)?,
+            ))
         })
         .await
     }
@@ -428,7 +488,7 @@ impl SubstrateClient {
                 // The parent state contains the runtime which executed this
                 // block, including a block that installs a runtime upgrade.
                 let parent = decode_hash(&block["block"]["header"]["parentHash"])?;
-                let metadata = self.metadata_at(&parent).await?;
+                let metadata = self.layout_at(&parent).await?;
                 let events = self
                     .rpc_call("state_getStorage", json!([SYSTEM_EVENTS_KEY, hash]))
                     .await?;

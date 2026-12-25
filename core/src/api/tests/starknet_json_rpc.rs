@@ -58,10 +58,7 @@ fn a_status_is_confirmed_once_a_block_accepted_it() {
         ),
         (
             json!({"finality_status": "REJECTED"}),
-            TransactionStatus::Confirmed {
-                succeeded: false,
-                block: None,
-            },
+            TransactionStatus::Pending,
         ),
         (
             json!({"finality_status": "RECEIVED"}),

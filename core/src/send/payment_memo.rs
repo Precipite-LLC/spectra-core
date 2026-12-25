@@ -2,11 +2,12 @@
 //! one account among many — an exchange's deposit address — whose deposit
 //! it is. XRP Ledger payments carry a `DestinationTag`, Stellar transactions
 //! a text or ID memo, TON messages a text comment, Cosmos and Hedera
-//! transactions a text memo, and Cardano transactions a CIP-20 message. A
+//! transactions a text memo, Cardano transactions a CIP-20 message, Bitcoin
+//! transactions an `OP_RETURN` text and Algorand transactions a note. A
 //! send takes one, binds it into the review digest, and is refused without
 //! one when the destination asks for it: XRP's `lsfRequireDestTag`,
-//! Stellar's SEP-29 `config.memo_required`. TON, the Cosmos SDK, Hedera and
-//! Cardano have no such flag.
+//! Stellar's SEP-29 `config.memo_required`. The other networks have no such
+//! flag.
 
 use crate::registry::{Chain, PaymentMemoKind};
 use crate::send::error::SendError;
@@ -144,8 +145,8 @@ impl PaymentMemo {
         }
     }
 
-    /// The text memo a Cosmos, Hedera or Cardano transaction on `chain`
-    /// carries for `memo`, empty when it names none.
+    /// The text memo a Cosmos, Hedera, Cardano, Bitcoin or Algorand
+    /// transaction on `chain` carries for `memo`, empty when it names none.
     pub(crate) fn text(memo: Option<&Self>, chain: Chain) -> Result<&str, SendError> {
         match memo {
             None => Ok(""),
@@ -283,7 +284,7 @@ mod tests {
     }
 
     #[test]
-    fn only_xrp_stellar_ton_cosmos_hedera_cardano_and_bitcoin_payments_carry_one() {
+    fn each_networks_payments_carry_their_own_kinds() {
         for chain in Chain::all() {
             let kinds = payment_memo_kinds(chain);
             match chain.mainnet_counterpart() {
@@ -293,7 +294,7 @@ mod tests {
                     assert_eq!(kinds, [PaymentMemoKind::MemoText, PaymentMemoKind::MemoId])
                 }
                 Chain::Ton => assert_eq!(kinds, [PaymentMemoKind::Comment]),
-                Chain::Hedera | Chain::Cardano | Chain::Bitcoin => {
+                Chain::Hedera | Chain::Cardano | Chain::Bitcoin | Chain::Algorand => {
                     assert_eq!(kinds, [PaymentMemoKind::MemoText])
                 }
                 _ => assert!(kinds.is_empty(), "{chain}"),

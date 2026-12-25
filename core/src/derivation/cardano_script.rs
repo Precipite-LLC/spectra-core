@@ -120,6 +120,14 @@ impl NativeScript {
         Ok(script)
     }
 
+    /// A script already on chain, as an indexer writes it: well formed,
+    /// whether or not its keys can ever satisfy it.
+    pub(crate) fn on_chain(json: &serde_json::Value) -> Option<Self> {
+        let script = Self::deserialize(json).ok()?;
+        script.check(0).ok()?;
+        Some(script)
+    }
+
     /// How many parts the script has, itself included.
     fn parts(&self) -> usize {
         match self {

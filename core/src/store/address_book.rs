@@ -6,9 +6,10 @@ use super::state::{ResidentState, StateCommand, StateEvent};
 
 /// A saved recipient.
 ///
-/// `address` is stored already normalized for its chain, so two entries are
-/// the same recipient exactly when their normalized addresses are equal. A
-/// case-insensitive match would merge distinct base58 addresses.
+/// `address` is stored already normalized for its chain: the spelling a send
+/// to it uses. Two entries are the same recipient when they name one account
+/// (`send::flow::account_spelling`). A case-insensitive match would merge
+/// distinct base58 addresses.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, uniffi::Record)]
 #[serde(rename_all = "camelCase")]
 pub struct AddressBookEntry {
@@ -26,26 +27,26 @@ pub struct AddressBookEntry {
 pub enum AddressBookRejection {
     EmptyName,
     InvalidAddress,
+    /// No one can spend what the address receives
+    /// (`Chain::unspendable_addresses`), so no send pays it.
+    UnspendableAddress,
+    /// An entry names the same account on the same network, in this spelling
+    /// or another.
     DuplicateAddress,
 }
 
-/// Is this (chain, address) pair already saved? Addresses are stored
-/// normalized, so this is a case-insensitive compare rather than a per-chain
-/// rule. `excluding` skips one entry, for edit-in-place checks.
+/// Whether the account `address` names on `chain_id` is already saved.
 fn address_book_contains(
     state: &ResidentState,
     chain_id: crate::registry::Chain,
-    normalized_address: &str,
-    excluding: Option<&str>,
+    address: &str,
 ) -> bool {
-    if normalized_address.is_empty() {
-        return false;
-    }
-    state.address_book.iter().any(|entry| {
-        Some(entry.id.as_str()) != excluding
-            && entry.chain_id == chain_id
-            && entry.address == normalized_address
-    })
+    let account = |address: &str| crate::send::flow::account_spelling(chain_id, address);
+    let named = account(address);
+    state
+        .address_book
+        .iter()
+        .any(|entry| entry.chain_id == chain_id && account(&entry.address) == named)
 }
 
 /// Apply a address book command; `reduce_state_in_place` routes only these here.
@@ -71,7 +72,9 @@ pub(super) fn reduce(
                 Some(AddressBookRejection::EmptyName)
             } else if !crate::send::flow::is_valid_send_address(chain_id, address.clone()) {
                 Some(AddressBookRejection::InvalidAddress)
-            } else if address_book_contains(state, chain_id, &address, None) {
+            } else if crate::send::flow::refuse_unspendable(chain_id, &address).is_err() {
+                Some(AddressBookRejection::UnspendableAddress)
+            } else if address_book_contains(state, chain_id, &address) {
                 Some(AddressBookRejection::DuplicateAddress)
             } else {
                 None

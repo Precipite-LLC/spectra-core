@@ -47,6 +47,7 @@ name = "Ethereum"
 token_standards = ["ERC-20"]
 derivation_path = [
   { tag = "standard", path = "m/44'/60'/{account}'/0/0", is_default = true },
+  { tag = "evm", path = "m/44'/60'/0'/0/{account}" },
 ]
 search_keywords = ["Ethereum", "ETH"]
 popular_rank = 2
@@ -217,6 +218,7 @@ name = "Arbitrum One"
 token_standards = ["ERC-20"]
 derivation_path = [
   { tag = "standard", path = "m/44'/60'/{account}'/0/0", is_default = true },
+  { tag = "evm", path = "m/44'/60'/0'/0/{account}" },
 ]
 search_keywords = ["Arbitrum", "ARB"]
 popular_rank = 29
@@ -234,6 +236,7 @@ name = "OP Mainnet"
 token_standards = ["ERC-20"]
 derivation_path = [
   { tag = "standard", path = "m/44'/60'/{account}'/0/0", is_default = true },
+  { tag = "evm", path = "m/44'/60'/0'/0/{account}" },
 ]
 search_keywords = ["OP Mainnet", "Optimism", "OP"]
 popular_rank = 31
@@ -251,6 +254,7 @@ name = "Avalanche C-Chain"
 token_standards = ["ERC-20", "ARC-20"]
 derivation_path = [
   { tag = "standard", path = "m/44'/60'/{account}'/0/0", is_default = true },
+  { tag = "evm", path = "m/44'/60'/0'/0/{account}" },
 ]
 search_keywords = ["Avalanche C-Chain", "Avalanche", "AVAX"]
 popular_rank = 14
@@ -362,6 +366,7 @@ name = "Base"
 token_standards = ["ERC-20"]
 derivation_path = [
   { tag = "standard", path = "m/44'/60'/{account}'/0/0", is_default = true },
+  { tag = "evm", path = "m/44'/60'/0'/0/{account}" },
 ]
 search_keywords = ["Base", "ETH"]
 popular_rank = 28
@@ -379,6 +384,7 @@ name = "Ethereum Classic"
 token_standards = ["ERC-20"]
 derivation_path = [
   { tag = "standard", path = "m/44'/61'/{account}'/0/0", is_default = true },
+  { tag = "evm", path = "m/44'/60'/0'/0/{account}" },
 ]
 search_keywords = ["Ethereum Classic", "ETC"]
 popular_rank = 23
@@ -413,6 +419,7 @@ name = "BNB Smart Chain"
 token_standards = ["ERC-20", "BEP-20"]
 derivation_path = [
   { tag = "standard", path = "m/44'/60'/{account}'/0/0", is_default = true },
+  { tag = "evm", path = "m/44'/60'/0'/0/{account}" },
 ]
 search_keywords = ["BNB Chain", "BNB"]
 popular_rank = 4
@@ -429,6 +436,7 @@ name = "HyperEVM"
 token_standards = ["ERC-20"]
 derivation_path = [
   { tag = "standard", path = "m/44'/60'/{account}'/0/0", is_default = true },
+  { tag = "evm", path = "m/44'/60'/0'/0/{account}" },
 ]
 search_keywords = ["Hyperliquid", "HYPE"]
 popular_rank = 9
@@ -445,6 +453,7 @@ name = "Polygon PoS"
 token_standards = ["ERC-20"]
 derivation_path = [
   { tag = "standard", path = "m/44'/60'/{account}'/0/0", is_default = true },
+  { tag = "evm", path = "m/44'/60'/0'/0/{account}" },
 ]
 search_keywords = ["Polygon", "POL", "MATIC"]
 popular_rank = 27
@@ -461,6 +470,7 @@ name = "Linea"
 token_standards = ["ERC-20"]
 derivation_path = [
   { tag = "standard", path = "m/44'/60'/{account}'/0/0", is_default = true },
+  { tag = "evm", path = "m/44'/60'/0'/0/{account}" },
 ]
 search_keywords = ["Linea"]
 popular_rank = 41
@@ -478,6 +488,7 @@ name = "Scroll"
 token_standards = ["ERC-20"]
 derivation_path = [
   { tag = "standard", path = "m/44'/60'/{account}'/0/0", is_default = true },
+  { tag = "evm", path = "m/44'/60'/0'/0/{account}" },
 ]
 search_keywords = ["Scroll"]
 popular_rank = 35
@@ -495,6 +506,7 @@ name = "Mantle"
 token_standards = ["ERC-20"]
 derivation_path = [
   { tag = "standard", path = "m/44'/60'/{account}'/0/0", is_default = true },
+  { tag = "evm", path = "m/44'/60'/0'/0/{account}" },
 ]
 search_keywords = ["Mantle", "MNT"]
 popular_rank = 26
@@ -580,6 +592,7 @@ name = "Sei"
 token_standards = ["ERC-20"]
 derivation_path = [
   { tag = "standard", path = "m/44'/60'/{account}'/0/0", is_default = true },
+  { tag = "evm", path = "m/44'/60'/0'/0/{account}" },
 ]
 search_keywords = ["Sei", "SEI"]
 popular_rank = 37
@@ -596,6 +609,7 @@ name = "Celo"
 token_standards = ["ERC-20"]
 derivation_path = [
   { tag = "standard", path = "m/44'/60'/{account}'/0/0", is_default = true },
+  { tag = "evm", path = "m/44'/60'/0'/0/{account}" },
 ]
 search_keywords = ["Celo", "CELO"]
 popular_rank = 44
@@ -613,6 +627,7 @@ name = "Cronos EVM"
 token_standards = ["ERC-20"]
 derivation_path = [
   { tag = "standard", path = "m/44'/60'/{account}'/0/0", is_default = true },
+  { tag = "evm", path = "m/44'/60'/0'/0/{account}" },
 ]
 search_keywords = ["Cronos", "CRO"]
 popular_rank = 19
@@ -629,6 +644,7 @@ name = "opBNB"
 token_standards = ["ERC-20", "BEP-20"]
 derivation_path = [
   { tag = "standard", path = "m/44'/60'/{account}'/0/0", is_default = true },
+  { tag = "evm", path = "m/44'/60'/0'/0/{account}" },
 ]
 search_keywords = ["opBNB", "BNB L2"]
 popular_rank = 33
@@ -646,6 +662,7 @@ name = "ZKsync Era"
 token_standards = ["ERC-20"]
 derivation_path = [
   { tag = "standard", path = "m/44'/60'/{account}'/0/0", is_default = true },
+  { tag = "evm", path = "m/44'/60'/0'/0/{account}" },
 ]
 search_keywords = ["zkSync Era", "zkSync"]
 popular_rank = 40
@@ -663,6 +680,7 @@ name = "Sonic"
 token_standards = ["ERC-20"]
 derivation_path = [
   { tag = "standard", path = "m/44'/60'/{account}'/0/0", is_default = true },
+  { tag = "evm", path = "m/44'/60'/0'/0/{account}" },
 ]
 search_keywords = ["Sonic", "S"]
 popular_rank = 39
@@ -679,6 +697,7 @@ name = "Berachain"
 token_standards = ["ERC-20"]
 derivation_path = [
   { tag = "standard", path = "m/44'/60'/{account}'/0/0", is_default = true },
+  { tag = "evm", path = "m/44'/60'/0'/0/{account}" },
 ]
 search_keywords = ["Berachain", "BERA"]
 popular_rank = 42
@@ -695,6 +714,7 @@ name = "Unichain"
 token_standards = ["ERC-20"]
 derivation_path = [
   { tag = "standard", path = "m/44'/60'/{account}'/0/0", is_default = true },
+  { tag = "evm", path = "m/44'/60'/0'/0/{account}" },
 ]
 search_keywords = ["Unichain"]
 popular_rank = 32
@@ -712,6 +732,7 @@ name = "Ink"
 token_standards = ["ERC-20"]
 derivation_path = [
   { tag = "standard", path = "m/44'/60'/{account}'/0/0", is_default = true },
+  { tag = "evm", path = "m/44'/60'/0'/0/{account}" },
 ]
 search_keywords = ["Ink"]
 popular_rank = 34
@@ -746,6 +767,7 @@ name = "X Layer"
 token_standards = ["ERC-20"]
 derivation_path = [
   { tag = "standard", path = "m/44'/60'/{account}'/0/0", is_default = true },
+  { tag = "evm", path = "m/44'/60'/0'/0/{account}" },
 ]
 search_keywords = ["X Layer", "OKB", "OKX"]
 popular_rank = 25
@@ -777,6 +799,7 @@ name = "Plasma"
 token_standards = ["ERC-20"]
 derivation_path = [
   { tag = "standard", path = "m/44'/60'/{account}'/0/0", is_default = true },
+  { tag = "evm", path = "m/44'/60'/0'/0/{account}" },
 ]
 search_keywords = ["Plasma", "XPL", "stablecoin"]
 popular_rank = 46
@@ -794,6 +817,7 @@ name = "Monad"
 token_standards = ["ERC-20"]
 derivation_path = [
   { tag = "standard", path = "m/44'/60'/{account}'/0/0", is_default = true },
+  { tag = "evm", path = "m/44'/60'/0'/0/{account}" },
 ]
 search_keywords = ["Monad", "MON"]
 popular_rank = 47
@@ -810,6 +834,7 @@ name = "World Chain"
 token_standards = ["ERC-20"]
 derivation_path = [
   { tag = "standard", path = "m/44'/60'/{account}'/0/0", is_default = true },
+  { tag = "evm", path = "m/44'/60'/0'/0/{account}" },
 ]
 search_keywords = ["World Chain", "Worldcoin", "WLD", "ETH"]
 popular_rank = 48
@@ -847,6 +872,7 @@ name = "Kaia"
 token_standards = ["ERC-20"]
 derivation_path = [
   { tag = "standard", path = "m/44'/60'/{account}'/0/0", is_default = true },
+  { tag = "evm", path = "m/44'/60'/0'/0/{account}" },
 ]
 search_keywords = ["Kaia", "KAIA", "Klaytn", "KLAY"]
 popular_rank = 50
@@ -863,6 +889,7 @@ name = "XDC Network"
 token_standards = ["ERC-20"]
 derivation_path = [
   { tag = "standard", path = "m/44'/60'/{account}'/0/0", is_default = true },
+  { tag = "evm", path = "m/44'/60'/0'/0/{account}" },
 ]
 search_keywords = ["XDC Network", "XDC", "XinFin"]
 popular_rank = 51
@@ -879,6 +906,7 @@ name = "Robinhood Chain"
 token_standards = ["ERC-20"]
 derivation_path = [
   { tag = "standard", path = "m/44'/60'/{account}'/0/0", is_default = true },
+  { tag = "evm", path = "m/44'/60'/0'/0/{account}" },
 ]
 search_keywords = ["Robinhood Chain", "Robinhood", "ETH"]
 popular_rank = 52
@@ -896,6 +924,7 @@ name = "Kava EVM"
 token_standards = ["ERC-20"]
 derivation_path = [
   { tag = "standard", path = "m/44'/60'/{account}'/0/0", is_default = true },
+  { tag = "evm", path = "m/44'/60'/0'/0/{account}" },
 ]
 search_keywords = ["Kava EVM", "Kava", "KAVA"]
 popular_rank = 53
@@ -912,6 +941,7 @@ name = "Chiliz Chain"
 token_standards = ["ERC-20"]
 derivation_path = [
   { tag = "standard", path = "m/44'/60'/{account}'/0/0", is_default = true },
+  { tag = "evm", path = "m/44'/60'/0'/0/{account}" },
 ]
 search_keywords = ["Chiliz Chain", "Chiliz", "CHZ", "Socios"]
 popular_rank = 54
@@ -928,6 +958,7 @@ name = "Stable"
 token_standards = ["ERC-20"]
 derivation_path = [
   { tag = "standard", path = "m/44'/60'/{account}'/0/0", is_default = true },
+  { tag = "evm", path = "m/44'/60'/0'/0/{account}" },
 ]
 search_keywords = ["Stable", "STABLE", "USDT0", "USDT"]
 popular_rank = 55
@@ -945,6 +976,7 @@ name = "Arc"
 token_standards = ["ERC-20"]
 derivation_path = [
   { tag = "standard", path = "m/44'/60'/{account}'/0/0", is_default = true },
+  { tag = "evm", path = "m/44'/60'/0'/0/{account}" },
 ]
 search_keywords = ["Arc", "Circle", "USDC"]
 popular_rank = 56
@@ -962,6 +994,7 @@ name = "Manta Pacific"
 token_standards = ["ERC-20"]
 derivation_path = [
   { tag = "standard", path = "m/44'/60'/{account}'/0/0", is_default = true },
+  { tag = "evm", path = "m/44'/60'/0'/0/{account}" },
 ]
 search_keywords = ["Manta Pacific", "Manta", "MANTA", "ETH"]
 popular_rank = 57
@@ -979,6 +1012,7 @@ name = "Metis Andromeda"
 token_standards = ["ERC-20"]
 derivation_path = [
   { tag = "standard", path = "m/44'/60'/{account}'/0/0", is_default = true },
+  { tag = "evm", path = "m/44'/60'/0'/0/{account}" },
 ]
 search_keywords = ["Metis", "Metis Andromeda", "METIS"]
 popular_rank = 58
@@ -996,6 +1030,7 @@ name = "Flare"
 token_standards = ["ERC-20"]
 derivation_path = [
   { tag = "standard", path = "m/44'/60'/{account}'/0/0", is_default = true },
+  { tag = "evm", path = "m/44'/60'/0'/0/{account}" },
 ]
 search_keywords = ["Flare", "FLR"]
 popular_rank = 59
@@ -1012,6 +1047,7 @@ name = "Katana"
 token_standards = ["ERC-20"]
 derivation_path = [
   { tag = "standard", path = "m/44'/60'/{account}'/0/0", is_default = true },
+  { tag = "evm", path = "m/44'/60'/0'/0/{account}" },
 ]
 search_keywords = ["Katana", "KAT", "ETH"]
 popular_rank = 60
@@ -1029,6 +1065,7 @@ name = "MegaETH"
 token_standards = ["ERC-20"]
 derivation_path = [
   { tag = "standard", path = "m/44'/60'/{account}'/0/0", is_default = true },
+  { tag = "evm", path = "m/44'/60'/0'/0/{account}" },
 ]
 search_keywords = ["MegaETH", "MEGA", "ETH"]
 popular_rank = 61
@@ -1046,6 +1083,7 @@ name = "Merlin Chain"
 token_standards = ["ERC-20"]
 derivation_path = [
   { tag = "standard", path = "m/44'/60'/{account}'/0/0", is_default = true },
+  { tag = "evm", path = "m/44'/60'/0'/0/{account}" },
 ]
 search_keywords = ["Merlin Chain", "Merlin", "MERL", "BTC"]
 popular_rank = 62
@@ -1063,6 +1101,7 @@ name = "peaq"
 token_standards = ["ERC-20"]
 derivation_path = [
   { tag = "standard", path = "m/44'/60'/{account}'/0/0", is_default = true },
+  { tag = "evm", path = "m/44'/60'/0'/0/{account}" },
 ]
 search_keywords = ["peaq", "PEAQ"]
 popular_rank = 63
@@ -1079,6 +1118,7 @@ name = "Somnia"
 token_standards = ["ERC-20"]
 derivation_path = [
   { tag = "standard", path = "m/44'/60'/{account}'/0/0", is_default = true },
+  { tag = "evm", path = "m/44'/60'/0'/0/{account}" },
 ]
 search_keywords = ["Somnia", "SOMI"]
 popular_rank = 64
@@ -1095,6 +1135,7 @@ name = "0G"
 token_standards = ["ERC-20"]
 derivation_path = [
   { tag = "standard", path = "m/44'/60'/{account}'/0/0", is_default = true },
+  { tag = "evm", path = "m/44'/60'/0'/0/{account}" },
 ]
 search_keywords = ["0G", "Zero Gravity"]
 popular_rank = 65
@@ -1694,6 +1735,7 @@ faucet = "https://sepolia-faucet.pk910.de/"
 token_standards = ["ERC-20"]
 derivation_path = [
   { tag = "standard", path = "m/44'/60'/{account}'/0/0", is_default = true },
+  { tag = "evm", path = "m/44'/60'/0'/0/{account}" },
 ]
 search_keywords = ["Ethereum Sepolia", "Sepolia", "ETH", "tETH"]
 color = "purple"
@@ -1707,6 +1749,7 @@ faucet = "https://hoodi-faucet.pk910.de/"
 token_standards = ["ERC-20"]
 derivation_path = [
   { tag = "standard", path = "m/44'/60'/{account}'/0/0", is_default = true },
+  { tag = "evm", path = "m/44'/60'/0'/0/{account}" },
 ]
 search_keywords = ["Ethereum Hoodi", "Hoodi", "tETH"]
 color = "purple"
@@ -1720,6 +1763,7 @@ faucet = "https://www.alchemy.com/faucets/arbitrum-sepolia"
 token_standards = ["ERC-20"]
 derivation_path = [
   { tag = "standard", path = "m/44'/60'/{account}'/0/0", is_default = true },
+  { tag = "evm", path = "m/44'/60'/0'/0/{account}" },
 ]
 search_keywords = ["Arbitrum Sepolia", "Sepolia", "tETH"]
 color = "cyan"
@@ -1733,6 +1777,7 @@ faucet = "https://console.optimism.io/faucet"
 token_standards = ["ERC-20"]
 derivation_path = [
   { tag = "standard", path = "m/44'/60'/{account}'/0/0", is_default = true },
+  { tag = "evm", path = "m/44'/60'/0'/0/{account}" },
 ]
 search_keywords = ["OP Sepolia", "Optimism Sepolia", "Sepolia", "tETH"]
 color = "red"
@@ -1746,6 +1791,7 @@ faucet = "https://portal.cdp.coinbase.com/products/faucet"
 token_standards = ["ERC-20"]
 derivation_path = [
   { tag = "standard", path = "m/44'/60'/{account}'/0/0", is_default = true },
+  { tag = "evm", path = "m/44'/60'/0'/0/{account}" },
 ]
 search_keywords = ["Base Sepolia", "Sepolia", "tETH"]
 color = "blue"
@@ -1759,6 +1805,7 @@ faucet = "https://www.bnbchain.org/en/testnet-faucet"
 token_standards = ["ERC-20", "BEP-20"]
 derivation_path = [
   { tag = "standard", path = "m/44'/60'/{account}'/0/0", is_default = true },
+  { tag = "evm", path = "m/44'/60'/0'/0/{account}" },
 ]
 search_keywords = ["BNB Chain Testnet", "Chapel", "tBNB"]
 color = "yellow"
@@ -1772,6 +1819,7 @@ faucet = "https://core.app/tools/testnet-faucet/?subnet=c&token=c"
 token_standards = ["ERC-20", "ARC-20"]
 derivation_path = [
   { tag = "standard", path = "m/44'/60'/{account}'/0/0", is_default = true },
+  { tag = "evm", path = "m/44'/60'/0'/0/{account}" },
 ]
 search_keywords = ["Avalanche Fuji C-Chain", "Avalanche Fuji", "Fuji", "tAVAX"]
 color = "red"
@@ -1785,6 +1833,7 @@ faucet = "https://www.alchemy.com/faucets/polygon-amoy"
 token_standards = ["ERC-20"]
 derivation_path = [
   { tag = "standard", path = "m/44'/60'/{account}'/0/0", is_default = true },
+  { tag = "evm", path = "m/44'/60'/0'/0/{account}" },
 ]
 search_keywords = ["Polygon PoS Amoy", "Polygon Amoy", "Amoy", "tPOL"]
 color = "purple"
@@ -1798,6 +1847,7 @@ faucet = "https://faucet.quicknode.com/hyperliquid/testnet"
 token_standards = ["ERC-20"]
 derivation_path = [
   { tag = "standard", path = "m/44'/60'/{account}'/0/0", is_default = true },
+  { tag = "evm", path = "m/44'/60'/0'/0/{account}" },
 ]
 search_keywords = ["Hyperliquid Testnet", "tHYPE"]
 color = "mint"
@@ -1811,6 +1861,7 @@ faucet = "https://ethfaucet.com/networks/linea"
 token_standards = ["ERC-20"]
 derivation_path = [
   { tag = "standard", path = "m/44'/60'/{account}'/0/0", is_default = true },
+  { tag = "evm", path = "m/44'/60'/0'/0/{account}" },
 ]
 search_keywords = ["Linea Sepolia", "tETH"]
 color = "blue"
@@ -1824,6 +1875,7 @@ faucet = "https://cloud.google.com/application/web3/faucet/celo/sepolia"
 token_standards = ["ERC-20"]
 derivation_path = [
   { tag = "standard", path = "m/44'/60'/{account}'/0/0", is_default = true },
+  { tag = "evm", path = "m/44'/60'/0'/0/{account}" },
 ]
 search_keywords = ["Celo Sepolia", "tCELO"]
 color = "yellow"
@@ -1837,21 +1889,22 @@ faucet = "https://faucet.cronos.com/"
 token_standards = ["ERC-20"]
 derivation_path = [
   { tag = "standard", path = "m/44'/60'/{account}'/0/0", is_default = true },
+  { tag = "evm", path = "m/44'/60'/0'/0/{account}" },
 ]
 search_keywords = ["Cronos Testnet", "tCRO"]
 color = "blue"
 address_prefix_hint = "0x…"
 
 [[chains]]
-id = "zksync-era-sepolia"
-name = "ZKsync Era Sepolia"
+id = "zksync-era-testnet"
+name = "ZKsync Era Testnet"
 mainnet = "zksync-era"
-faucet = "https://www.alchemy.com/faucets/zksync-sepolia"
 token_standards = ["ERC-20"]
 derivation_path = [
   { tag = "standard", path = "m/44'/60'/{account}'/0/0", is_default = true },
+  { tag = "evm", path = "m/44'/60'/0'/0/{account}" },
 ]
-search_keywords = ["zkSync Era Sepolia", "zkSync Sepolia", "tETH"]
+search_keywords = ["zkSync Era Testnet", "zkSync Sepolia", "tETH"]
 color = "gray"
 address_prefix_hint = "0x…"
 
@@ -1863,6 +1916,7 @@ faucet = "https://testnet.soniclabs.com/account"
 token_standards = ["ERC-20"]
 derivation_path = [
   { tag = "standard", path = "m/44'/60'/{account}'/0/0", is_default = true },
+  { tag = "evm", path = "m/44'/60'/0'/0/{account}" },
 ]
 search_keywords = ["Sonic Testnet", "tS"]
 color = "gray"
@@ -1876,6 +1930,7 @@ faucet = "https://console.optimism.io/faucet"
 token_standards = ["ERC-20"]
 derivation_path = [
   { tag = "standard", path = "m/44'/60'/{account}'/0/0", is_default = true },
+  { tag = "evm", path = "m/44'/60'/0'/0/{account}" },
 ]
 search_keywords = ["Ink Sepolia", "tETH"]
 color = "purple"
@@ -1889,6 +1944,7 @@ faucet = "https://web3.okx.com/xlayer/faucet"
 token_standards = ["ERC-20"]
 derivation_path = [
   { tag = "standard", path = "m/44'/60'/{account}'/0/0", is_default = true },
+  { tag = "evm", path = "m/44'/60'/0'/0/{account}" },
 ]
 search_keywords = ["X Layer Testnet", "tOKB"]
 color = "gray"
@@ -1902,6 +1958,7 @@ faucet = "https://faucet.etcmc-monitor.org/"
 token_standards = ["ERC-20"]
 derivation_path = [
   { tag = "standard", path = "m/44'/61'/{account}'/0/0", is_default = true },
+  { tag = "evm", path = "m/44'/60'/0'/0/{account}" },
 ]
 search_keywords = ["Ethereum Classic Mordor", "Mordor", "tETC"]
 color = "green"
@@ -2093,6 +2150,7 @@ faucet = "https://cloud.google.com/application/web3/faucet/0g/galileo"
 token_standards = ["ERC-20"]
 derivation_path = [
   { tag = "standard", path = "m/44'/60'/{account}'/0/0", is_default = true },
+  { tag = "evm", path = "m/44'/60'/0'/0/{account}" },
 ]
 search_keywords = ["0G Galileo", "Galileo", "t0G"]
 color = "gray"

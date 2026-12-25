@@ -472,6 +472,7 @@ fn unspent_outputs_and_the_balance_encode_as_the_sdk() {
             ),
             quantity: 100,
         }],
+        script_size: 0,
     };
     assert_eq!(
         hex::encode(crate::send::cardano::encode_unspent_output(&input).unwrap()),

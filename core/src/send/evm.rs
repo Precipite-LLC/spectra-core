@@ -577,11 +577,6 @@ pub(crate) fn encode_erc20_transfer(to: &str, amount: u128) -> Result<Vec<u8>, S
     encode_address_amount(SEL_TRANSFER, to, amount)
 }
 
-/// Encode an `approve(address,uint256)` call: `amount` 0 revokes.
-pub(crate) fn encode_erc20_approve(spender: &str, amount: u128) -> Result<Vec<u8>, SendError> {
-    encode_address_amount(crate::api::evm_json_rpc::SEL_APPROVE, spender, amount)
-}
-
 // ── ERC-721 / ERC-1155 transfer ABI encoding
 
 const SEL_SAFE_TRANSFER_721: [u8; 4] = [0x42, 0x84, 0x2e, 0x0e]; // safeTransferFrom(address,address,uint256)
@@ -960,6 +955,56 @@ mod nft_vectors {
                 "quantity {bad}"
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod access_list_vectors {
+    use super::*;
+
+    /// An EIP-1559 call whose access list a front end gave as JSON, byte for
+    /// byte as ethers.js signs it: an entry of two storage keys, one of none
+    /// and an address and keys led by zero bytes, which RLP keeps.
+    #[test]
+    fn a_signed_access_list_matches_ethers() {
+        let vectors: serde_json::Value = serde_json::from_str(include_str!(
+            "../../tests/fixtures/evm-signed-transactions.json"
+        ))
+        .unwrap();
+        let case = vectors["transactions"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|case| case["name"] == "eip1559-access-list")
+            .unwrap();
+        let fields = &case["fields"];
+        let quantity =
+            |name: &str| u128::from_str_radix(&fields[name].as_str().unwrap()[2..], 16).unwrap();
+        let gas_limit = u64::try_from(quantity("gas")).unwrap();
+        let overrides = crate::send::ethereum::EvmSendOverridesInput {
+            gas_limit: Some(i64::try_from(gas_limit).unwrap()),
+            access_list_json: Some(fields["accessList"].to_string()),
+            ..Default::default()
+        }
+        .resolve(crate::registry::Chain::Ethereum)
+        .unwrap();
+        assert_eq!(overrides.access_list.len(), 3);
+        let prepared = PreparedEvmTransaction {
+            chain_id: case["chain_id"].as_u64().unwrap(),
+            nonce: case["nonce"].as_u64().unwrap(),
+            max_fee_per_gas: quantity("maxFeePerGas"),
+            max_priority_fee_per_gas: quantity("maxPriorityFeePerGas"),
+            gas_limit,
+            to: fields["to"].as_str().unwrap().into(),
+            value_wei: quantity("value"),
+            data: decode_hex(fields["input"].as_str().unwrap()).unwrap(),
+            access_list: overrides.access_list,
+            additional_fee_wei: 0,
+        };
+        assert_eq!(
+            format!("0x{}", hex::encode(prepared.sign(&[1; 32]).unwrap())),
+            case["raw"]
+        );
     }
 }
 

@@ -67,7 +67,10 @@ async fn indexer(chain: Chain, funds: Funds, posted: Posted) -> MockServer {
                     .lock()
                     .unwrap()
                     .push(String::from_utf8_lossy(&request.body).into_owned());
-                return ResponseTemplate::new(200).set_body_json(json!({"result": "00".repeat(32)}));
+                let tx: bitcoin::Transaction =
+                    bitcoin::consensus::deserialize(&hex::decode(&request.body).unwrap()).unwrap();
+                return ResponseTemplate::new(200)
+                    .set_body_json(json!({"result": tx.compute_txid().to_string()}));
             }
             let path = request.url.path().to_string();
             let parts: Vec<&str> = path.trim_matches('/').split('/').collect();
@@ -87,6 +90,11 @@ async fn indexer(chain: Chain, funds: Funds, posted: Posted) -> MockServer {
                     .collect::<Vec<_>>()
             };
             let body = match parts.as_slice() {
+                ["api", "v2", "block-index", height] => {
+                    let (identity, hash) = chain.identity_block().unwrap();
+                    assert_eq!(height.parse::<u64>().unwrap(), identity);
+                    json!({"blockHash": hash})
+                }
                 ["fee-estimates"] => json!({"6": 2.5, "144": 1.0}),
                 ["ordinals", "v1", "indexer", rest @ ("runes" | "brc20"), height] => {
                     crate::api::unisat_open_api::indexed_height_answer(&[*rest, *height], 1)
@@ -666,8 +674,9 @@ async fn a_dogecoin_spend_without_a_rate_pays_the_static_fee_per_started_kilobyt
 /// in a fresh data directory reads them from the network: its own
 /// account's coins, found by discovery where it has seen no address used.
 /// Two cosigners sign, each from the other's copy; the coordinator joins
-/// both copies and finalizes. The submission is refused, as no node a user
-/// adds can prove it serves Dogecoin, and nothing reaches it.
+/// both copies and finalizes. While the user's own node does not name
+/// Dogecoin's identity block the submission is refused, nothing reaches it
+/// and nothing is recorded; once it does, the session's transaction is sent.
 #[tokio::test]
 async fn dogecoin_cosigners_in_fresh_data_directories_find_the_coins_and_finish_the_spend() {
     let account = Account::p2sh(Chain::Dogecoin);
@@ -733,23 +742,45 @@ async fn dogecoin_cosigners_in_fresh_data_directories_find_the_coins_and_finish_
         .await
         .unwrap();
     let tx: bitcoin::Transaction =
-        bitcoin::consensus::deserialize(&hex::decode(raw).unwrap()).unwrap();
+        bitcoin::consensus::deserialize(&hex::decode(&raw).unwrap()).unwrap();
     assert_eq!(tx.compute_txid().to_string(), joined.transaction_id);
 
-    let refused = coordinator
+    Mock::given(wiremock::matchers::path_regex("^/api/v2/block-index/"))
+        .respond_with(
+            ResponseTemplate::new(200).set_body_json(json!({"blockHash": "00".repeat(32)})),
+        )
+        .up_to_n_times(1)
+        .with_priority(1)
+        .mount(&server)
+        .await;
+    coordinator.network_checks.forget();
+    coordinator
         .submit_multisig(created.id.clone())
         .await
-        .unwrap_err()
-        .to_string();
-    assert!(refused.contains("cannot be verified"), "{refused}");
+        .unwrap_err();
     assert!(posted.lock().unwrap().is_empty());
-    assert_eq!(
+    // Nothing was sent, so nothing is recorded as out.
+    let history = coordinator.fetch_all_history_records().await.unwrap();
+    assert!(history.is_empty(), "{history:?}");
+    let submitted = || async {
         coordinator
-            .multisig_session(created.id)
+            .multisig_session(created.id.clone())
             .await
             .unwrap()
-            .submitted_txid,
-        None
+            .submitted_txid
+    };
+    assert_eq!(submitted().await, None);
+
+    coordinator.network_checks.forget();
+    coordinator
+        .submit_multisig(created.id.clone())
+        .await
+        .unwrap();
+    assert_eq!(*posted.lock().unwrap(), [raw]);
+    assert_eq!(submitted().await, Some(joined.transaction_id));
+    assert_eq!(
+        coordinator.fetch_all_history_records().await.unwrap().len(),
+        1
     );
 }
 

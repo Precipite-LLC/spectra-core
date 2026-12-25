@@ -133,14 +133,14 @@ pub struct TransactionEndpoints {
 
 /// Which ends of `record` to show, judged against the addresses the wallet is
 /// known to hold, and who holds each end — the first of `known` to list it.
-/// Addresses compare in the chain's own normal form.
+/// Addresses compare by account, however each is spelled.
 pub(crate) fn transaction_endpoints_for(
     record: &TransactionRecord,
     owned: &[String],
     known: &[KnownHolder],
 ) -> TransactionEndpoints {
-    let normalize = |value: &str| crate::send::flow::normalize_address(record.chain_id, value);
-    let owned: std::collections::HashSet<String> = owned.iter().map(|a| normalize(a)).collect();
+    let account = |value: &str| crate::send::flow::account_spelling(record.chain_id, value);
+    let owned: std::collections::HashSet<String> = owned.iter().map(|a| account(a)).collect();
     let holder_of = |value: &str| holder_of(record.chain_id, value, known);
     let named = |value: &Option<String>| {
         value
@@ -149,9 +149,9 @@ pub(crate) fn transaction_endpoints_for(
             .filter(|v| !v.is_empty())
             .map(str::to_string)
     };
-    let is_mine = |value: &str| owned.contains(&normalize(value));
+    let is_mine = |value: &str| owned.contains(&account(value));
     let same = |a: &Option<String>, b: &Option<String>| match (a, b) {
-        (Some(a), Some(b)) => normalize(a) == normalize(b),
+        (Some(a), Some(b)) => account(a) == account(b),
         (None, None) => true,
         _ => false,
     };
@@ -197,18 +197,18 @@ pub(crate) fn transaction_endpoints_for(
     }
 }
 
-/// The first of `known` to list `address` on `chain_id`, compared in the
-/// chain's own normal form.
+/// The first of `known` to list `address` on `chain_id`, compared by
+/// account, however each is spelled.
 pub(crate) fn holder_of(
     chain_id: crate::registry::Chain,
     address: &str,
     known: &[KnownHolder],
 ) -> Option<EndpointHolder> {
-    let normalize = |value: &str| crate::send::flow::normalize_address(chain_id, value);
-    let address = normalize(address);
+    let account = |value: &str| crate::send::flow::account_spelling(chain_id, value);
+    let address = account(address);
     known
         .iter()
-        .find(|k| k.addresses.iter().any(|a| normalize(a) == address))
+        .find(|k| k.addresses.iter().any(|a| account(a) == address))
         .map(|k| k.holder.clone())
 }
 
@@ -341,7 +341,7 @@ impl WalletService {
 
 /// `records` with what a front end may do with each, which for a rebroadcast
 /// depends on whether this device stored the signed transaction.
-fn with_actions(
+pub(super) fn with_actions(
     database: &crate::wallet_db::WalletDatabase,
     records: Vec<TransactionRecord>,
 ) -> Result<Vec<TransactionRecord>, crate::wallet_db::error::DbError> {

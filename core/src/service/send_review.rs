@@ -18,6 +18,11 @@ pub struct SendReviewInput {
     /// Monero's fee priority and further recipients.
     #[uniffi(default = None)]
     pub options: Option<crate::send::SendOptions>,
+    /// When the scanned code this send pays stops being valid, in Unix
+    /// seconds: `ScannedPayment::expires_at`, or `None` for a send that pays
+    /// no such code.
+    #[uniffi(default = None)]
+    pub expires_at: Option<u64>,
 }
 #[derive(Debug, Clone, serde::Serialize)]
 pub struct OwnedSendReview {
@@ -261,6 +266,7 @@ mod tests {
             destination: format!("0x{}", "11".repeat(20)),
             overrides: None,
             memo: None,
+            expires_at: None,
             options: None,
         }
     }
@@ -286,6 +292,7 @@ mod tests {
                 coins: Vec::new(),
                 additional_payments: Vec::new(),
                 fee_priority: None,
+                expires_at: None,
             },
         }
     }

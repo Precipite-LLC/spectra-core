@@ -100,6 +100,20 @@ impl PreparedSuiTransfer {
         bs58::encode(hash).into_string()
     }
 
+    /// What the network charges for this transaction, in MIST, as a node
+    /// simulates it now: computation and storage less the storage rebate, and
+    /// nothing where the rebate is the larger. One that would not succeed is
+    /// refused, and so is a charge above the budget it signs.
+    pub(crate) async fn simulated_charge(&self, client: &SuiClient) -> Result<u64, SendError> {
+        let (computation, storage, rebate) = client.simulate(&self.bytes).await?;
+        let charge =
+            (u128::from(computation) + u128::from(storage)).saturating_sub(u128::from(rebate));
+        u64::try_from(charge)
+            .ok()
+            .filter(|charge| *charge <= self.gas_budget)
+            .ok_or_else(|| SendError::invalid("Sui charges more than the transaction's gas budget"))
+    }
+
     pub(crate) fn sign(self, key: &Ed25519Seed) -> Result<(String, String), SendError> {
         let public = key.public_key();
         if self.sender != blake2b::<32>(&[&[0], &public]) {
@@ -112,6 +126,23 @@ impl PreparedSuiTransfer {
         signature.extend_from_slice(&key.sign(&digest));
         signature.extend_from_slice(&public);
         Ok((STANDARD.encode(self.bytes), STANDARD.encode(signature)))
+    }
+}
+
+/// A transfer of `amount` of `coin_type`, or of SUI with none.
+pub(crate) async fn prepare_any_transfer(
+    client: &SuiClient,
+    from: &str,
+    to: &str,
+    amount: u64,
+    gas_budget: u64,
+    coin_type: Option<&str>,
+) -> Result<PreparedSuiTransfer, SendError> {
+    match coin_type {
+        Some(coin_type) => {
+            prepare_token_transfer(client, from, to, amount, gas_budget, coin_type).await
+        }
+        None => prepare_native_transfer(client, from, to, amount, gas_budget).await,
     }
 }
 

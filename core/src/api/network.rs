@@ -9,26 +9,12 @@ use crate::api::endpoint::{Endpoint, EndpointApi};
 use crate::api::error::ApiError;
 use crate::registry::Chain;
 
-/// Whether an endpoint of `api` on `chain` can be asked which network it
-/// serves. A Bitcoin-family indexer can where the registry names the
-/// network's identity block and the indexer names blocks by height.
-pub(crate) fn asks_network(chain: Chain, api: EndpointApi) -> bool {
-    use EndpointApi as Api;
-    match api {
-        Api::Blockbook if chain.mainnet_counterpart() == Chain::Peercoin => true,
-        Api::Esplora | Api::Blockbook | Api::Blockcypher | Api::Chronik | Api::UnisatOpenApi => {
-            chain.identity_block().is_ok()
-        }
-        // An Internet Computer replica's answers are certified under the
-        // network's root key instead.
-        Api::Blockscout
-        | Api::TrongridV1
-        | Api::Nearblocks
-        | Api::Fastnear
-        | Api::Filfox
-        | Api::IcpReplica => false,
-        _ => true,
-    }
+/// Whether an endpoint of `api` can be asked which network it serves. Every
+/// one can but FastNEAR's, which names no network and no block of it, and an
+/// Internet Computer replica's, whose answers are certified under the
+/// network's root key instead.
+pub(crate) fn asks_network(api: EndpointApi) -> bool {
+    !matches!(api, EndpointApi::Fastnear | EndpointApi::IcpReplica)
 }
 
 /// Check that `url`, speaking `api`, answers as `chain`.
@@ -44,9 +30,6 @@ pub(crate) async fn verify_network(
 ) -> Result<bool, ApiError> {
     use crate::api::*;
     use EndpointApi as Api;
-    if !asks_network(chain, api) {
-        return Ok(false);
-    }
     let urls = Arc::new(vec![url.to_string()]);
     match api {
         Api::EvmJsonRpc => {
@@ -66,8 +49,8 @@ pub(crate) async fn verify_network(
         }
         // The address book's own mirror node.
         Api::HederaHapi => {
-            hedera_hapi::HederaHapiClient::new(urls)
-                .verify_network(chain)
+            hedera_hapi::HederaHapiClient::new(chain, urls)
+                .verify_network()
                 .await?
         }
         Api::HederaMirror => {
@@ -205,12 +188,32 @@ pub(crate) async fn verify_network(
                 .verify_network(chain)
                 .await;
         }
-        Api::Blockscout
-        | Api::TrongridV1
-        | Api::Nearblocks
-        | Api::Fastnear
-        | Api::Filfox
-        | Api::IcpReplica => return Ok(false),
+        Api::Blockscout => {
+            return blockscout::BlockscoutClient::new()
+                .verify_network(chain, url)
+                .await;
+        }
+        // The account API names no network; the node API TronGrid serves on
+        // the same host does.
+        Api::TrongridV1 => {
+            let Some(host) = url.trim_end_matches('/').strip_suffix("/v1/accounts") else {
+                return Ok(false);
+            };
+            let node = tron_http::TronHttpClient::new(Arc::new(vec![host.to_string()]));
+            match node.verify_network(chain).await {
+                Err(ApiError::Status { status: 404, .. }) => return Ok(false),
+                asked => asked?,
+            }
+        }
+        Api::Nearblocks => {
+            return nearblocks::NearblocksClient::new(urls)
+                .verify_network(chain)
+                .await;
+        }
+        Api::Filfox => {
+            return filfox::FilfoxClient::new(urls).verify_network(chain).await;
+        }
+        Api::Fastnear | Api::IcpReplica => return Ok(false),
     }
     Ok(true)
 }
@@ -354,12 +357,14 @@ impl NetworkChecks {
     /// be on the network, unless the others all answered as another one, so
     /// that the only one that can be asked is not taken for the only one
     /// there is. One that named no network may be on another, which has none
-    /// of this one's transactions, so it is not among those admitted.
+    /// of this one's transactions, so it is not among those admitted; one
+    /// whose API cannot name any ([`asks_network`]) is not counted at all.
     pub(crate) async fn admit_agreeing(
         self: &Arc<Self>,
         chain: Chain,
-        endpoints: Vec<Endpoint>,
+        mut endpoints: Vec<Endpoint>,
     ) -> Result<Vec<Endpoint>, ApiError> {
+        endpoints.retain(|endpoint| asks_network(endpoint.api));
         let servers = |endpoints: &[Endpoint]| {
             let urls: Vec<String> = endpoints.iter().map(|e| e.url.clone()).collect();
             crate::api::http::servers(&urls)
@@ -436,7 +441,7 @@ impl NetworkChecks {
     /// `endpoint`'s check, started now if it has not been asked or its last
     /// check got no answer.
     fn standing(self: &Arc<Self>, chain: Chain, endpoint: &Endpoint) -> Standing {
-        if !asks_network(chain, endpoint.api) {
+        if !asks_network(endpoint.api) {
             return Standing::Known(Ok(false));
         }
         let key = Key {

@@ -174,11 +174,16 @@ impl PreparedVechainTransfer {
         })
     }
 
-    /// The block the transaction is built on, and the last it may be
-    /// included in.
-    pub(crate) fn last_block(&self) -> u64 {
+    /// The block the transaction is built on, the first number it may be
+    /// included at.
+    pub(crate) fn first_block(&self) -> u64 {
         let reference = u32::from_be_bytes(self.block_ref[..4].try_into().expect("4 bytes"));
-        u64::from(reference) + u64::from(self.expiration)
+        u64::from(reference)
+    }
+
+    /// The last block it may be included in.
+    pub(crate) fn last_block(&self) -> u64 {
+        self.first_block() + u64::from(self.expiration)
     }
 
     /// The RLP list's items, the signature last when there is one.

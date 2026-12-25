@@ -154,8 +154,9 @@ impl LightwalletdClient {
 
     /// A session on the first server that connects and whose
     /// `GetLightdInfo` names `chain`'s network, asked before anything else
-    /// is read or sent, with the tip it reports. A server on another network
-    /// is passed over for the next.
+    /// is read or sent, with the tip it reports. A server on another network,
+    /// or whose tip is under an upgrade that has not begun, is passed over for
+    /// the next.
     pub(crate) async fn session_on(&self, chain: Chain) -> Result<LightwalletdSession, ApiError> {
         let network = chain.zcash_network()?;
         let mut last = ApiError::NoEndpoint;
@@ -177,6 +178,7 @@ impl LightwalletdClient {
                     .into_inner()
                     .height;
                 let tip = u32::try_from(tip).map_err(|_| ApiError::decode("tip height"))?;
+                chain.zcash_upgrade_begun(tip.saturating_add(1), crate::wallet_db::now_secs())?;
                 let branch = u32::from_str_radix(&info.consensus_branch_id, 16)
                     .map_err(|_| ApiError::decode("lightwalletd: consensus branch"))?;
                 Ok(LightwalletdSession {

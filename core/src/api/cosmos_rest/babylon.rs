@@ -3,6 +3,8 @@
 //! Bitcoin height, the Bitcoin light client's tip, the finality providers
 //! and the active set, and one delegation by its staking transaction.
 
+use std::sync::Arc;
+
 use serde_json::Value;
 
 use super::{CosmosClient, is_not_found};
@@ -93,6 +95,20 @@ pub(crate) struct BtcDelegation {
     pub covenant_signers: usize,
     /// The members' signatures over its unbonding transaction.
     pub unbonding_signatures: Vec<CovenantSignature>,
+}
+
+impl BtcDelegation {
+    /// Whether two servers say the same of a delegation. Its committee's
+    /// signatures are left out: they come in one at a time, so one server
+    /// may list fewer, and each is proved by its member's key.
+    pub(crate) fn same(&self, other: &Self) -> bool {
+        let unsigned = |held: &Self| Self {
+            covenant_signers: 0,
+            unbonding_signatures: Vec::new(),
+            ..held.clone()
+        };
+        unsigned(self) == unsigned(other)
+    }
 }
 
 fn key(text: &str) -> Result<[u8; 32], ApiError> {
@@ -239,6 +255,25 @@ pub(crate) fn btc_delegation(delegation: &Value) -> Result<BtcDelegation, ApiErr
 }
 
 impl CosmosClient {
+    /// What `read` answers alike on two servers, or on the only one there is
+    /// ([`agreed`](crate::api::http::agreed)): for what bitcoin is locked
+    /// by, which one server's word does not decide. Everything one `read`
+    /// asks, one server answers.
+    pub(crate) async fn agreed<T, F, Fut>(
+        &self,
+        same: impl Fn(&T, &T) -> bool,
+        read: F,
+    ) -> Result<T, ApiError>
+    where
+        F: Fn(CosmosClient) -> Fut,
+        Fut: std::future::Future<Output = Result<T, ApiError>>,
+    {
+        crate::api::http::agreed(&self.endpoints, same, |endpoint| {
+            read(CosmosClient::new(Arc::new(vec![endpoint])))
+        })
+        .await
+    }
+
     /// The staking parameters in force at Bitcoin height `height`.
     pub(crate) async fn fetch_babylon_params_at(
         &self,
@@ -333,5 +368,21 @@ impl CosmosClient {
             Err(error) if is_not_found(&error) => Ok(None),
             Err(error) => Err(error),
         }
+    }
+
+    /// [`Self::fetch_btc_delegation`] as two servers answer it
+    /// ([`Self::agreed`]).
+    pub(crate) async fn fetch_agreed_btc_delegation(
+        &self,
+        staking_txid: &str,
+    ) -> Result<Option<BtcDelegation>, ApiError> {
+        self.agreed(
+            |one: &Option<BtcDelegation>, other| match (one, other) {
+                (Some(one), Some(other)) => one.same(other),
+                (one, other) => one.is_none() && other.is_none(),
+            },
+            |node| async move { node.fetch_btc_delegation(staking_txid).await },
+        )
+        .await
     }
 }

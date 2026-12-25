@@ -5,6 +5,7 @@
 use super::*;
 use crate::secrets::backends::InMemorySecretStore;
 use crate::secrets::wallet::store_seed_phrase;
+use crate::service::multisig::record_tests::poll;
 use crate::store::wallet_domain::TransactionStatus;
 use serde_json::Value;
 use std::sync::Mutex;
@@ -504,21 +505,6 @@ async fn a_session_from_elsewhere_above_a_gas_ceiling_is_refused() {
     assert_eq!(imported.fee, (20_000u64 * 10_000).to_string());
 }
 
-/// Poll the network's records now, whatever their schedule: the status
-/// changes made.
-async fn poll(service: &WalletService) -> Vec<TransactionStatus> {
-    for tracker in service.status_trackers.write().await.values_mut() {
-        tracker.next_check_at_unix = 0.0;
-    }
-    service
-        .poll_pending_transactions(CHAIN)
-        .await
-        .unwrap()
-        .into_iter()
-        .map(|change| change.new_status)
-        .collect()
-}
-
 /// A submission is recorded before it is sent and followed to its end: its
 /// commitment, or its expiration, once the node's ledger is past it with the
 /// account's sequence number unused. Until a submission nobody took is
@@ -549,7 +535,7 @@ async fn a_submission_is_recorded_and_followed_to_its_end() {
         );
         let shown = service.multisig_session(session.id.clone()).await.unwrap();
         assert!(shown.notice.is_some() && !shown.takes_signatures);
-        assert!(poll(&service).await.is_empty());
+        assert!(poll(&service, CHAIN).await.is_empty());
 
         let Some(success) = landed else {
             // Its window passed, by this device's clock and the node's.
@@ -568,7 +554,7 @@ async fn a_submission_is_recorded_and_followed_to_its_end() {
                     whole(&mut live);
                     gap(&mut live);
                 }
-                assert!(poll(&service).await.is_empty());
+                assert!(poll(&service, CHAIN).await.is_empty());
             }
             whole(&mut live.lock().unwrap());
             // A record of another transaction is not this session's to close.
@@ -576,9 +562,9 @@ async fn a_submission_is_recorded_and_followed_to_its_end() {
             let mut of_another = own.clone();
             of_another.transaction_hash = Some(format!("0x{}", "ab".repeat(32)));
             service.save_send_record(of_another).await.unwrap();
-            assert!(poll(&service).await.is_empty());
+            assert!(poll(&service, CHAIN).await.is_empty());
             service.save_send_record(own).await.unwrap();
-            assert_eq!(poll(&service).await, [TransactionStatus::Failed]);
+            assert_eq!(poll(&service, CHAIN).await, [TransactionStatus::Failed]);
             let closed = record().await;
             assert_eq!(closed.failure_reason, Some(TransactionFailure::Expired));
             let shown = service.multisig_session(session.id.clone()).await.unwrap();
@@ -596,7 +582,7 @@ async fn a_submission_is_recorded_and_followed_to_its_end() {
         } else {
             TransactionStatus::Failed
         };
-        assert_eq!(poll(&service).await, [status]);
+        assert_eq!(poll(&service, CHAIN).await, [status]);
         // What the session says follows its record.
         let shown = service.multisig_session(session.id.clone()).await.unwrap();
         assert_eq!(shown.notice, (!success).then(failed));

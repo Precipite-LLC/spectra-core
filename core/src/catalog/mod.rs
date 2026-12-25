@@ -1,5 +1,6 @@
 //! The catalogs embedded at build time from `core/data/`: chains, tokens,
-//! endpoints, explorers, donations and Monero restore heights.
+//! endpoints, explorers, donations, Hedera's consensus nodes and Monero
+//! restore heights.
 //! Each is validated on first use and panics when broken, since a broken
 //! embedded file is a build defect.
 
@@ -7,5 +8,6 @@ pub mod chains;
 pub mod donations;
 pub mod endpoints;
 pub mod explorers;
+pub(crate) mod hedera_nodes;
 pub mod restore_heights;
 pub mod tokens;

@@ -58,6 +58,7 @@ fn position(owner: &str, key: &StakeKey, account: &CardanoStakeAccount) -> Optio
             StakingPositionStatus::Inactive
         },
         staked_amount_smallest_unit: account.total_balance.to_string(),
+        unstakable_amount_smallest_unit: None,
         unbonding_amount_smallest_unit: "0".into(),
         withdrawable_amount_smallest_unit: "0".into(),
         claimable_rewards_smallest_unit: Some(rewards.to_string()),

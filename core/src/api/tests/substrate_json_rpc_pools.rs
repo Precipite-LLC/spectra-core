@@ -35,6 +35,13 @@ pub(crate) struct NodeState {
     /// nominates (`Staking::Nominators` holds it).
     pub pool_active: u128,
     pub pool_nominating: bool,
+    /// The eras that ledger's unlocking chunks unlock at, a DOT each.
+    pub pool_chunks: Vec<u32>,
+    /// Staking's active era, written over the fixture's; the eras it holds
+    /// unapplied slashes for; and those with unprocessed offences.
+    pub active_era: u32,
+    pub unapplied_slashes: Vec<u32>,
+    pub offence_eras: Vec<u32>,
     /// Pool 7's reward account's free and frozen balance, and the member's
     /// pending rewards.
     pub reward_free: u128,
@@ -57,6 +64,28 @@ const POOL_REWARD: &str = "0x6d6f646c70792f6e6f706c73010700000000000000000000000
 const POOL_LEDGER_KEY: &str = "0x5f3e4907f716ac89b6347d15ececedca422adb579f1dbf4f3886c5cfa3bb8cc461579a853c8598eb4c72efdaeed5180f6d6f646c70792f6e6f706c730007000000000000000000000000000000000000";
 const POOL_NOMINATORS_KEY: &str = "0x5f3e4907f716ac89b6347d15ececedca9c6a637f62ae2af1c7e31eed7e96be041c1eb700fcd499f56d6f646c70792f6e6f706c730007000000000000000000000000000000000000";
 const POOL_REWARD_ACCOUNT_KEY: &str = "0x26aa394eea5630e07c48ae0c9558cef7b99d880ec681799c0cf30e8886371da903a6c878917dd36832ff879623e205446d6f646c70792f6e6f706c730107000000000000000000000000000000000000";
+/// `Staking::OffenceQueueEras`, and the prefixes of `Staking::UnappliedSlashes`
+/// for the eras the tests read, computed apart from core.
+const OFFENCE_QUEUE_ERAS_KEY: &str =
+    "0x5f3e4907f716ac89b6347d15ececedca4e250be90f4fe85cd0b2e711223c6749";
+const UNAPPLIED_SLASHES_PREFIXES: [(u32, &str); 4] = [
+    (
+        9,
+        "0x5f3e4907f716ac89b6347d15ececedca042824170a5db4381fe3395039cabd24598b52bf1678443909000000",
+    ),
+    (
+        10,
+        "0x5f3e4907f716ac89b6347d15ececedca042824170a5db4381fe3395039cabd24a6b274250e6753f00a000000",
+    ),
+    (
+        99,
+        "0x5f3e4907f716ac89b6347d15ececedca042824170a5db4381fe3395039cabd244155c2a66f0d62cb63000000",
+    ),
+    (
+        100,
+        "0x5f3e4907f716ac89b6347d15ececedca042824170a5db4381fe3395039cabd244213c2713e48b45264000000",
+    ),
+];
 
 fn account(hex: &str) -> [u8; 32] {
     decode_hex(hex).unwrap().try_into().unwrap()
@@ -140,6 +169,10 @@ pub(crate) async fn node() -> (SubstrateClient, Arc<Mutex<NodeState>>, MockServe
         // What `NominationPoolsApi_points_to_balance` answers for the pool.
         pool_active: 1_800_000_000_000,
         pool_nominating: true,
+        pool_chunks: Vec::new(),
+        active_era: 10,
+        unapplied_slashes: Vec::new(),
+        offence_eras: Vec::new(),
         // The member's 3 DOT of pending rewards above a 1 DOT freeze.
         reward_free: 40_000_000_000,
         reward_frozen: 10_000_000_000,
@@ -163,7 +196,19 @@ pub(crate) async fn node() -> (SubstrateClient, Arc<Mutex<NodeState>>, MockServe
                 "state_call" if crate::api::substrate_json_rpc::tests::asks_for_metadata(&body) => {
                     crate::api::substrate_json_rpc::tests::metadata_result(Chain::Polkadot)
                 }
-                "state_getKeysPaged" => json!([fixture["state"]["pool"]["key"]]),
+                "state_getKeysPaged" => {
+                    let prefix = body["params"][0].as_str().unwrap();
+                    match UNAPPLIED_SLASHES_PREFIXES
+                        .iter()
+                        .find(|(_, p)| *p == prefix)
+                    {
+                        Some((era, _)) if state.unapplied_slashes.contains(era) => {
+                            json!([format!("{prefix}{}", "ab".repeat(48))])
+                        }
+                        Some(_) => json!([]),
+                        None => json!([fixture["state"]["pool"]["key"]]),
+                    }
+                }
                 "state_getStorage" => {
                     let key = body["params"][0].as_str().unwrap();
                     if key == POOL_REWARD_ACCOUNT_KEY {
@@ -175,11 +220,21 @@ pub(crate) async fn node() -> (SubstrateClient, Arc<Mutex<NodeState>>, MockServe
                         json!(format!("0x{}", hex::encode(bytes)))
                     } else if key == POOL_LEDGER_KEY {
                         let active = Compact(state.pool_active);
-                        let unlocking = Vec::<(Compact<u128>, Compact<u32>)>::new();
+                        let unlocking: Vec<_> = state
+                            .pool_chunks
+                            .iter()
+                            .map(|era| (Compact(10_000_000_000u128), Compact(*era)))
+                            .collect();
                         json!(format!(
                             "0x{}",
                             hex::encode((account(POOL_BONDED), active, active, unlocking).encode())
                         ))
+                    } else if key == OFFENCE_QUEUE_ERAS_KEY {
+                        if state.offence_eras.is_empty() {
+                            Value::Null
+                        } else {
+                            json!(format!("0x{}", hex::encode(state.offence_eras.encode())))
+                        }
                     } else if key == POOL_NOMINATORS_KEY {
                         if state.pool_nominating {
                             // Targets, the era submitted in, not suppressed.
@@ -215,6 +270,13 @@ pub(crate) async fn node() -> (SubstrateClient, Arc<Mutex<NodeState>>, MockServe
                             "member" if !state.member => Value::Null,
                             "member" => pool_member(&fixture, &state),
                             "subpools" => sub_pools(&fixture, &state),
+                            // The era's index, then when it started.
+                            "era" => {
+                                let hex = item.1["hex"].as_str().unwrap();
+                                let mut bytes = decode_hex(hex).unwrap();
+                                bytes[..4].copy_from_slice(&state.active_era.to_le_bytes());
+                                json!(format!("0x{}", hex::encode(bytes)))
+                            }
                             _ => item.1["hex"].clone(),
                         }
                     }
@@ -310,6 +372,7 @@ async fn unbond_limit_is_min_join_bond_for_a_member_and_the_depositor_minimum_fo
         minimum_remaining: 10_000_000_000,
         full_unbond: true,
         room: true,
+        ledger_room: LedgerRoom::Open,
         pool_active: 1_800_000_000_000,
         pool_minimum: 250_000_000_000,
     };
@@ -382,6 +445,42 @@ async fn unbond_room_is_a_free_entry_below_max_unbonding() {
     assert!(!room(entries((1..=10).chain(100..122))).await);
     // An entry for era 12 is not room.
     assert!(!room(entries((100..131).chain([12]))).await);
+}
+
+/// `MaxUnlockingChunks` is 32. staking-async's `unbond` adds to a ledger
+/// with fewer chunks whatever else waits, and at 32 first releases the
+/// unlocked ones, which slashes of this era or the last still to be applied
+/// refuse. Offences reported in era 60 and not processed hold what unlocks
+/// after era 59 + `BondingDuration` (28).
+#[tokio::test]
+async fn a_pool_ledger_at_its_chunk_limit_has_room_only_where_staking_releases_one() {
+    let (client, state, _server) = node().await;
+    let room = async |chunks: Vec<u32>, slashes: &[u32]| {
+        {
+            let mut state = state.lock().unwrap();
+            state.pool_chunks = chunks;
+            state.unapplied_slashes = slashes.to_vec();
+        }
+        unbond_limit(&client).await.ledger_room
+    };
+    assert_eq!(room((100..131).collect(), &[9]).await, LedgerRoom::Open);
+    assert_eq!(room((100..132).collect(), &[]).await, LedgerRoom::Full);
+    assert_eq!(room((10..42).collect(), &[]).await, LedgerRoom::Open);
+    assert_eq!(room((11..43).collect(), &[]).await, LedgerRoom::Full);
+    for era in [9, 10] {
+        assert_eq!(
+            room((10..42).collect(), &[era]).await,
+            LedgerRoom::UnappliedSlashes,
+            "{era}"
+        );
+    }
+    {
+        let mut state = state.lock().unwrap();
+        state.active_era = 100;
+        state.offence_eras = vec![60, 70];
+    }
+    assert_eq!(room((87..119).collect(), &[]).await, LedgerRoom::Open);
+    assert_eq!(room((88..120).collect(), &[]).await, LedgerRoom::Full);
 }
 
 /// A pool's accounts as Polkadot Asset Hub's `NominationPoolsApi_pool_accounts`

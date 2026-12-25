@@ -1,4 +1,5 @@
-// Offline staking wire/signature fixtures from independent official SDKs.
+// Offline staking wire/signature fixtures from independent official SDKs, each
+// building its own instructions.
 // node tests/vectors/generate-account-staking-vectors.cjs
 const fs = require('node:fs');
 const crypto = require('node:crypto');
@@ -14,20 +15,26 @@ async function main() {
   const seed = Buffer.alloc(32, 1), amount = 2000000000n;
   const fixtures = { provenance: '@solana/web3.js 1.98.4; @near-js/transactions 2.5.1; @near-js/crypto 2.5.1; @aptos-labs/ts-sdk 5.1.1; @mysten/sui 1.45.2', solana: [], aptos: [], sui: [], near: [] };
   const key = sol.Keypair.fromSeed(seed), vote = new sol.PublicKey(Buffer.alloc(32,0x22)), blockhash = new sol.PublicKey(Buffer.alloc(32,0x33)).toBase58();
-  const program = sol.StakeProgram.programId, accountSeed = 'spectra-offline-staking';
-  const account = await sol.PublicKey.createWithSeed(key.publicKey, accountSeed, program);
-  const meta = (pubkey, isWritable, isSigner = false) => ({pubkey,isWritable,isSigner});
-  const instruction = (keys, data) => new sol.TransactionInstruction({programId:program,keys,data});
-  // Current official stake/interface source removes sysvar accounts from these
-  // instructions. SDK serialization/signing verifies that precise account list.
-  const initialize = Buffer.alloc(116); initialize.writeUInt32LE(0); key.publicKey.toBuffer().copy(initialize,4); key.publicKey.toBuffer().copy(initialize,36);
-  const delegate = Buffer.alloc(4); delegate.writeUInt32LE(2);
-  const deactivate = Buffer.alloc(4); deactivate.writeUInt32LE(5);
-  const withdraw = Buffer.alloc(12); withdraw.writeUInt32LE(4); withdraw.writeBigUInt64LE(amount,4);
+  const accountSeed = 'spectra-offline-staking';
+  const account = await sol.PublicKey.createWithSeed(key.publicKey, accountSeed, sol.StakeProgram.programId);
+  // StakeProgram writes each instruction's data and account list. Its lists
+  // still name the sysvars and the stake config the stake program no longer
+  // reads: solana-program/stake interface/src/instruction.rs (initialize,
+  // delegate_stake, deactivate_stake and withdraw, at
+  // 7a1183783748e0a10b627096444aed3e979e11b9) leaves them out and keeps the
+  // rest in order, so they are dropped here, down to the interface's count.
+  const unread = [sol.SYSVAR_RENT_PUBKEY, sol.SYSVAR_CLOCK_PUBKEY, sol.SYSVAR_STAKE_HISTORY_PUBKEY, sol.STAKE_CONFIG_ID];
+  const current = (transaction, counts) => transaction.instructions.map((instruction, index) => {
+    const keys = instruction.keys.filter(({pubkey}) => !unread.some(account => account.equals(pubkey)));
+    if (keys.length !== counts[index]) throw new Error(`instruction ${index} names ${keys.length} accounts`);
+    return new sol.TransactionInstruction({programId:instruction.programId,keys,data:instruction.data});
+  });
+  const owned = {stakePubkey:account,authorizedPubkey:key.publicKey};
+  const created = sol.StakeProgram.createAccountWithSeed({fromPubkey:key.publicKey,stakePubkey:account,basePubkey:key.publicKey,seed:accountSeed,authorized:new sol.Authorized(key.publicKey,key.publicKey),lamports:Number(amount)+2282880});
   for (const [name,instructions] of [
-    ['stake', [sol.SystemProgram.createAccountWithSeed({fromPubkey:key.publicKey,newAccountPubkey:account,basePubkey:key.publicKey,seed:accountSeed,lamports:Number(amount)+2282880,space:200,programId:program}),instruction([meta(account,true)],initialize),instruction([meta(account,true),meta(vote,false),meta(key.publicKey,false,true)],delegate)]],
-    ['unstake', [instruction([meta(account,true),meta(key.publicKey,false,true)],deactivate)]],
-    ['withdraw', [instruction([meta(account,true),meta(key.publicKey,true),meta(key.publicKey,false,true)],withdraw)]] ]) {
+    ['stake', [...current(created,[2,1]),...current(sol.StakeProgram.delegate({...owned,votePubkey:vote}),[3])]],
+    ['unstake', current(sol.StakeProgram.deactivate(owned),[2])],
+    ['withdraw', current(sol.StakeProgram.withdraw({...owned,toPubkey:key.publicKey,lamports:Number(amount)}),[3])] ]) {
     const message = new sol.TransactionMessage({payerKey:key.publicKey,recentBlockhash:blockhash,instructions}).compileToLegacyMessage();
     const tx = new sol.VersionedTransaction(message); tx.sign([key]);
     fixtures.solana.push({name,owner:key.publicKey.toBase58(),vote:vote.toBase58(),account:account.toBase58(),seed:accountSeed,blockhash,message:hex(message.serialize()),signed:hex(tx.serialize())});

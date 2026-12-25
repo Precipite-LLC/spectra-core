@@ -2,12 +2,16 @@
 //! and its send preview.
 use std::sync::Arc;
 
+use super::nonce_replacement::NONCE_USED;
 use super::protocols::{StagedAmount, fee_within_review};
 use super::*;
 use crate::api::error::ApiError;
 use crate::api::lotus_json_rpc::{FilecoinGas, LotusClient};
 use crate::derivation::filecoin::FilecoinProtocol;
-use crate::send::filecoin::{FilecoinTransferTerms, MAX_FEE, estimate_message, transfer_method};
+use crate::send::filecoin::{
+    FilecoinTransferTerms, MAX_FEE, METHOD_SEND, PreparedFilecoinMessage, estimate_message,
+    prepare_cancel, prepare_transfer, replacement_premium, transfer_method,
+};
 use crate::send::payload::SignedPayload;
 use crate::send::preview_types::SendPreview;
 
@@ -65,6 +69,29 @@ fn within_review(
         fee_cap,
         premium: gas.premium.min(fee_cap),
     })
+}
+
+/// Refuse to replace what `sender` signed at `nonce` once the chain has
+/// executed a message at it, which nothing can replace, or while the node
+/// lacks one before it: a pool takes no replacement past a gap.
+async fn refuse_unreplaceable(
+    client: &LotusClient,
+    sender: &str,
+    nonce: u64,
+) -> Result<(), SpectraBridgeError> {
+    if client
+        .fetch_actor(sender)
+        .await?
+        .is_some_and(|actor| actor.nonce > nonce)
+    {
+        return Err(SpectraBridgeError::failure(NONCE_USED));
+    }
+    if client.fetch_next_nonce(sender).await? < nonce {
+        return Err(SpectraBridgeError::failure(
+            "A transaction this account sent before it has not landed; replace that one first",
+        ));
+    }
+    Ok(())
 }
 
 fn insufficient(chain: Chain, required: u128) -> SpectraBridgeError {
@@ -200,7 +227,7 @@ impl WalletService {
         }
         let (nonce, gas) =
             price_transfer(&client, sender, &request.to_address, staged.amount, method).await?;
-        let prepared = crate::send::filecoin::prepare_transfer(
+        let prepared = prepare_transfer(
             chain,
             FilecoinTransferTerms {
                 sender,
@@ -224,9 +251,85 @@ impl WalletService {
         Ok(PreparedPayload::Filecoin(prepared))
     }
 
+    /// `message`, pending, again at its nonce, or for a `cancel` nothing
+    /// sent to its sender there: at the gas a node estimates now, and a
+    /// premium that outbids every one of `held`, the wallet's signed sends,
+    /// at that nonce.
+    pub(super) async fn replace_filecoin(
+        &self,
+        chain: Chain,
+        message: &PreparedFilecoinMessage,
+        held: &[StoredSend],
+        cancel: bool,
+    ) -> Result<PreparedFilecoinMessage, SpectraBridgeError> {
+        let client = self
+            .lotus_client(
+                chain,
+                &[
+                    EndpointCapability::Verification,
+                    EndpointCapability::Balance,
+                    EndpointCapability::Fee,
+                ],
+            )
+            .await?;
+        let (sender, nonce) = (message.sender.as_str(), message.nonce);
+        refuse_unreplaceable(&client, sender, nonce).await?;
+        let (recipient, value, method) = if cancel {
+            (sender, 0, METHOD_SEND)
+        } else {
+            let method = self.recipient_method(chain, &message.recipient).await?;
+            (message.recipient.as_str(), message.value, method)
+        };
+        let balance = client.fetch_balance(sender).await?;
+        if balance < value {
+            return Err(insufficient(chain, value));
+        }
+        let mut gas = client
+            .estimate_gas(
+                &estimate_message(sender, recipient, value, method, nonce),
+                MAX_FEE,
+            )
+            .await?;
+        for held in held {
+            let PreparedPayload::Filecoin(held) = &held.prepared else {
+                continue;
+            };
+            if held.sender == sender && held.nonce == nonce {
+                let least = replacement_premium(held.gas_premium)
+                    .ok_or_else(|| SpectraBridgeError::failure("Amount overflow"))?;
+                gas.premium = gas.premium.max(least);
+                gas.fee_cap = gas.fee_cap.max(held.gas_fee_cap).max(gas.premium);
+            }
+        }
+        maximum_fee(&gas)?;
+        let prepared = if cancel {
+            prepare_cancel(chain, sender, nonce, gas)?
+        } else {
+            prepare_transfer(
+                chain,
+                FilecoinTransferTerms {
+                    sender,
+                    recipient,
+                    value,
+                    method,
+                    nonce,
+                    gas,
+                },
+            )?
+        };
+        let required = prepared
+            .maximum_cost()
+            .ok_or_else(|| SpectraBridgeError::failure("Amount overflow"))?;
+        if balance < required {
+            return Err(insufficient(chain, required));
+        }
+        Ok(prepared)
+    }
+
     /// Recheck a prepared message against the chain: the same network, the
-    /// method its recipient takes, its nonce still the next, and the FIL to
-    /// pay the most it can cost.
+    /// method its recipient takes, its nonce still the next, or for a
+    /// replacement still one it can take, and the FIL to pay the most it can
+    /// cost.
     pub(super) async fn validate_filecoin_state(
         &self,
         chain: Chain,
@@ -249,7 +352,9 @@ impl WalletService {
                 "Filecoin recipient changed; build and review again",
             ));
         }
-        if client.fetch_next_nonce(&prepared.sender).await? != prepared.nonce {
+        if stored.replaces_transaction() {
+            refuse_unreplaceable(&client, &prepared.sender, prepared.nonce).await?;
+        } else if client.fetch_next_nonce(&prepared.sender).await? != prepared.nonce {
             return Err(SpectraBridgeError::failure(
                 "Filecoin nonce changed; build and review again",
             ));
@@ -292,13 +397,11 @@ impl WalletService {
         let PreparedPayload::Filecoin(prepared) = &stored.prepared else {
             return Ok(false);
         };
-        let client = self
-            .lotus_client(chain, &[EndpointCapability::Verification])
-            .await?;
-        Ok(client
-            .fetch_actor(&prepared.sender)
-            .await?
-            .is_some_and(|actor| actor.nonce > prepared.nonce))
+        self.agreed_expiry(chain, |node| async move {
+            let actor = LotusClient::new(node).fetch_actor(&prepared.sender).await?;
+            Ok(actor.is_some_and(|actor| actor.nonce > prepared.nonce))
+        })
+        .await
     }
 
     /// A Filecoin send's quote: the most `transfer`, the recipient and the

@@ -2,11 +2,11 @@
 // signs them, each with its hash, the account viem recovers from it and the
 // fields a node gives for it (`eth_getTransactionByHash`, as go-ethereum
 // formats them): a legacy EIP-155 transfer, one signed without a chain id,
-// EIP-2930 (type 1) with an access list, EIP-1559 (type 2) transfers and a
-// contract creation, an EIP-7702 (type 4) authorization and a blob (type 3)
-// transaction. The abandon phrase's first Ethereum account signs on Ethereum
-// at nonce 7, except one by the key 0x01…01, one on OP Mainnet and one at
-// nonce 9.
+// EIP-2930 (type 1) with an access list, EIP-1559 (type 2) transfers, a call
+// with an access list and a contract creation, an EIP-7702 (type 4)
+// authorization and a blob (type 3) transaction. The abandon phrase's first
+// Ethereum account signs on Ethereum at nonce 7, except the call and one
+// transfer by the key 0x01…01, one on OP Mainnet and one at nonce 9.
 // node tests/vectors/generate-evm-signed-transaction-vectors.cjs
 const fs = require('node:fs');
 const { HDNodeWallet, Transaction, Wallet } = require('ethers');
@@ -117,6 +117,17 @@ async function signed(name, wallet, request) {
         storageKeys: ['0x' + '00'.repeat(31) + '01', '0x' + 'ab'.repeat(32)] }],
     }),
     await signed('eip1559', signer, eip1559),
+    // Three entries: two storage keys, one of them led by zero bytes, none,
+    // and one under an address led by zero bytes.
+    await signed('eip1559-access-list', other, {
+      ...eip1559, gasLimit: 90_000n, data: '0xd0e30db0',
+      accessList: [
+        { address: '0x4444444444444444444444444444444444444444',
+          storageKeys: ['0x' + '00'.repeat(31) + '01', '0x' + 'ab'.repeat(32)] },
+        { address: '0x5555555555555555555555555555555555555555', storageKeys: [] },
+        { address: '0x' + '00'.repeat(19) + '04', storageKeys: ['0x' + '00'.repeat(32)] },
+      ],
+    }),
     await signed('eip1559-creation', signer, {
       ...eip1559, to: null, value: 0n, gasLimit: 100_000n, data: '0x6080604052',
       accessList: [{ address: '0x4444444444444444444444444444444444444444', storageKeys: [] }],

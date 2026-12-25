@@ -204,6 +204,21 @@ fn a_transfer_the_network_would_refuse_or_misdeliver_is_not_built() {
     assert_eq!(built.maximum_cost(), Some(MAX_FEE + 5));
 }
 
+/// Lotus's `ComputeRBF` at its default ratio of 125: 100,022 attoFIL is
+/// outbid at 125,028 and not one below, and at no other nonce.
+#[test]
+fn a_message_outbids_another_at_its_nonce_alone() {
+    let message = |nonce, gas_premium| PreparedFilecoinMessage {
+        nonce,
+        gas_premium,
+        ..prepared(&fixture()["messages"][0])
+    };
+    let held = message(7, 100_022);
+    assert!(message(7, 125_028).outbids(&held));
+    assert!(!message(7, 125_027).outbids(&held));
+    assert!(!message(8, 125_028).outbids(&held));
+}
+
 #[test]
 fn a_transfer_calls_the_method_its_recipient_takes_value_with() {
     use crate::derivation::filecoin::FilecoinProtocol::*;

@@ -198,6 +198,7 @@ impl WalletService {
                 // The recipient's output, the wallet's and the runestone
                 // come before any change.
                 uses_change_output: transfer.outputs.len() > 3,
+                unlisted_balance: None,
             },
             ..Default::default()
         })
@@ -293,6 +294,7 @@ impl WalletService {
                             script_pubkey: source.script_pubkey.clone(),
                         },
                         source: source.clone(),
+                        height: None,
                     },
                 ));
             }

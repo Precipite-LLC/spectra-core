@@ -1,6 +1,6 @@
 use super::keys::{StealthAddress, ViewKeys};
 use super::output::{self, OwnedOutput};
-use super::primitives::{self, Commitment};
+use super::primitives::{self, Commitment, Secret};
 use super::transaction::{self, Plan, Spend, verify_input, verify_kernel, verify_output};
 use crate::api::litecoin_p2p::wire::{
     self as wire, HogEx, MwebHeader, Output, OutputMessage, PegOut, RangeProof, TxBody, wire_reader,
@@ -129,7 +129,7 @@ fn ltcd_vector_rewinds_to_address_zero() {
     head.extend(&raw[222..]);
     let output = Output::decode_compact(&mut wire_reader(&head)).unwrap();
     assert!(raw[158..190].iter().all(|byte| *byte == 0));
-    let key = |name: &str| primitives::secret(bytes(&vector[name]).try_into().unwrap()).unwrap();
+    let key = |name: &str| primitives::secret(&bytes(&vector[name]).try_into().unwrap()).unwrap();
     let sender = key("sender_secret");
     assert_eq!(primitives::public(&sender), output.sender);
     assert_eq!(
@@ -169,17 +169,16 @@ fn ltcd_vector_rewinds_to_address_zero() {
     assert!(output::rewind(&output, &view, &fewer).is_none());
 }
 
-fn wallet(seed_byte: u8) -> (ViewKeys, [u8; 32]) {
-    let (view, spend) = ViewKeys::from_seed(&[seed_byte; 64]).unwrap();
-    (view, *spend)
+fn wallet(seed_byte: u8) -> (ViewKeys, Secret) {
+    ViewKeys::from_seed(&[seed_byte; 64]).unwrap()
 }
 
 /// Fund `view`'s address `index` with `value`, as another wallet would.
-fn funded(view: &ViewKeys, spend: &[u8; 32], index: u32, value: u64) -> Spend {
+fn funded(view: &ViewKeys, spend: &Secret, index: u32, value: u64) -> Spend {
     let created = output::create_output(
         &view.address(index).unwrap(),
         value,
-        &primitives::secret([0x42; 32]).unwrap(),
+        &primitives::secret(&[0x42; 32]).unwrap(),
     )
     .unwrap();
     let coin = output::rewind(&created.output, view, &view.spend_keys().unwrap()).unwrap();
@@ -316,7 +315,7 @@ fn peg_ins_and_peg_outs_balance() {
 #[test]
 fn commitments_round_trip() {
     for seed in 1u8..20 {
-        let blind = primitives::secret([seed; 32]).unwrap();
+        let blind = primitives::secret(&[seed; 32]).unwrap();
         let commitment = primitives::commit(&blind, u64::from(seed) * 1_000).unwrap();
         assert!(matches!(commitment.0[0], 8 | 9));
         assert_eq!(
@@ -469,6 +468,7 @@ fn a_peg_in_pays_its_kernel_script() {
                 script_pubkey: script,
             },
             utxo: utxo.clone(),
+            height: None,
         }],
         recipient: address.clone(),
         amount: 3_000_000,
@@ -564,4 +564,28 @@ fn an_owned_output_does_not_print_its_shared_secret() {
     ] {
         assert!(!printed.contains(&secret));
     }
+    let secret = format!("{:?}", primitives::secret(&[0xab; 32]).unwrap());
+    assert_eq!(secret, "Secret([REDACTED])");
+}
+
+/// Every key, blinding and shared secret of a scan and a spend is wiped when
+/// it drops; a type that stops wiping does not compile here.
+#[test]
+fn mweb_secrets_are_wiped_when_they_drop() {
+    fn wiped<T: zeroize::ZeroizeOnDrop>(_: &T) {}
+    let (view, spend) = wallet(8);
+    let funds = funded(&view, &spend, 2, 1_000);
+    wiped(&view.scan);
+    wiped(&spend);
+    wiped(&funds.output_secret);
+    wiped(&funds.coin);
+    wiped(&funds.coin.mask_blind().unwrap());
+    let sent = output::create_output(&view.address(2).unwrap(), 1_000, &spend).unwrap();
+    wiped(&sent.blind);
+    wiped(&primitives::shared_point(&view.spend, &view.scan));
+    wiped(&primitives::hashed(primitives::tag::DERIVE, &[]));
+    // Taking a key out of a `SecretKey`, which is copied freely, leaves none.
+    let mut key = secp256k1::SecretKey::from_slice(&[0xab; 32]).unwrap();
+    assert_eq!(Secret::take(&mut key).bytes(), &[0xab; 32]);
+    assert_ne!(key.secret_bytes(), [0xab; 32]);
 }

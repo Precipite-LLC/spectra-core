@@ -143,6 +143,7 @@ fn input(destination: &str, amount: &str) -> super::super::send_review::SendRevi
         destination: destination.into(),
         overrides: None,
         memo: None,
+        expires_at: None,
         options: None,
     }
 }

@@ -654,6 +654,57 @@ impl SolanaClient {
         })
     }
 
+    /// The height of the last of the first `count` finalized blocks this node
+    /// lists from `slot` on. A height counts the blocks before it, so one
+    /// that is `count - 1` above the height of the block at `slot` shows that
+    /// the list has every block between: a ledger restarted from a later
+    /// snapshot lists the blocks on each side of its gap as if they followed
+    /// each other. The block itself is asked for: Agave answers one only with
+    /// the status of each of its transactions, and writes statuses in the
+    /// order it replays blocks, so its history then has those of the blocks
+    /// before it too.
+    pub(crate) async fn fetch_finalized_height_after(
+        &self,
+        slot: u64,
+        count: usize,
+    ) -> Result<u64, ApiError> {
+        let listed = self
+            .call(
+                "getBlocksWithLimit",
+                json!([slot, count, {"commitment": "finalized"}]),
+            )
+            .await?;
+        let slots = listed
+            .as_array()
+            .or_decode("getBlocksWithLimit: missing slots")?
+            .iter()
+            .map(Value::as_u64)
+            .collect::<Option<Vec<_>>>()
+            .or_decode("getBlocksWithLimit: invalid slot")?;
+        let whole = slots.len() == count
+            && slots.first().is_some_and(|first| *first >= slot)
+            && slots.windows(2).all(|pair| pair[0] < pair[1]);
+        let Some(last) = slots.last().filter(|_| whole) else {
+            return Err(ApiError::rejected(
+                "Solana node does not list the finalized blocks asked for",
+            ));
+        };
+        let block = self
+            .call(
+                "getBlock",
+                json!([last, {
+                    "commitment": "finalized",
+                    "transactionDetails": "none",
+                    "rewards": false,
+                    "maxSupportedTransactionVersion": SUPPORTED_TRANSACTION_VERSION,
+                }]),
+            )
+            .await?;
+        block["blockHeight"]
+            .as_u64()
+            .or_decode("getBlock: missing block height")
+    }
+
     /// The lowest slot this node's own ledger holds. `getFirstAvailableBlock`
     /// counts the node's long-term storage too, and Agave's
     /// `getSignatureStatuses` answers a failed read of that storage as a

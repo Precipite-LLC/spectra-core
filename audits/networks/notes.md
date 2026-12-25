@@ -2,6 +2,55 @@
 
 What each network check found and the registry encodes, newest first. The per-network table is in [README.md](README.md); the data is in the JSON files beside it.
 
+## Tezos forging and Polkadot Asset Hub metadata, 2026-12-25
+
+Checked: 2026-12-25, read-only; nothing was injected.
+
+- Three mainnet Tezos nodes (`rpc.tzkt.io/mainnet`, `rpc.tzbeta.net`,
+  `mainnet.smartpy.io`) run `PtUSHuai…` and state `/context/constants` alike:
+  `max_operations_time_to_live` 600, `cost_per_byte` 250, `origination_size`
+  257, gas limits of 1,040,000 an operation and a block, storage limit 60,000.
+  They and the three built-in Shadownet nodes answer
+  `helpers/forge/operations` for a reveal and a transfer to an empty account
+  with Taquito's bytes, and the mainnet three also forge at a block named by
+  its hash.
+- Polkadot Asset Hub's `Metadata_metadata_versions` answers 14, 15 and 16;
+  `Staking.OffenceQueueEras` is empty and `Staking.UnappliedSlashes` holds
+  nothing.
+
+## EVM tips as four-block medians, 2026-12-25
+
+Checked: 2026-12-25, read-only: `eth_feeHistory` in windows of up to 1,024
+blocks (100 on Cronos), at ages from now to a year, at each network's built-in
+endpoints ([evm-tips.json](evm-tips.json)). Nothing was submitted.
+
+The highest lower median of four consecutive blocks' 25th-percentile tips,
+which is the tip core suggests, and the ceiling it gives: ten times it,
+rounded up to 1, 2 or 5 times a power of ten gwei, and at least 500 gwei.
+
+| Network | Blocks sampled | Back | Highest median | Highest one block | Ceiling, before → now |
+|---|---|---|---|---|---|
+| Polygon PoS | 37,952 | 330 days | 710 gwei | 1,436 gwei | 5,000 → 10,000 gwei |
+| Monad | 68,352 | 365 days | 350 | 920 | 1,000 → 5,000 |
+| Sei | 42,304 | 30 days | 9,950 | 20,046 | 50,000 → 100,000 |
+| Mantle | 49,152 | 365 days | 265 | 4,013 | 50,000 → 5,000 |
+| Berachain | 53,248 | 365 days | 208 | 239 | 10,000 → 5,000 |
+| Arc | 48,128 | 210 days | 152 | 2,500 | 10,000 → 2,000 |
+| Cronos EVM | 6,500 | 365 days | 217 | 11,769 | 5,000 |
+| Celo | 15,744 | 365 days | 0.001 | 145 | 20,000 → 500 |
+| Polygon Amoy | 32,768 | 365 days | 477 | 899 | 10,000 → 5,000 |
+| BNB testnet | 45,056 | 365 days | 5 | 50 | 10,000 → 500 |
+| Cronos EVM Testnet | 5,200 | 365 days | 17 | 386 | 1,000 → 500 |
+| 0G Galileo | 32,768 | 365 days | 2,000 | 2,200 | 50,000 → 20,000 |
+| Ethereum Classic | 20,480 | 365 days | 16 | 152 | 500 |
+| ZKsync Era Testnet | 7,168 | 30 days | 0 | 0 | 500 |
+
+A sample is a small part of a year, and the highest median grew with it: the
+first windows gave Sei 10 gwei and Cronos EVM 72, the rest 9,950 and 217.
+Cronos's nodes return 100 blocks a request and Sei's keep about a month. Sei's
+and Monad's highest stand alone: their next windows gave 412 and 36 gwei. A
+spike between samples can be higher.
+
 ## Transaction lifetimes and clocks, 2026-12-20
 
 Checked: 2026-12-20, read-only: each network's reference implementation or

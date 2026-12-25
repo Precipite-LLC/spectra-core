@@ -108,6 +108,7 @@ fn spends_sign_and_assemble_as_csl_does() {
                     tx_index: input["tx_index"].as_u64().unwrap() as u32,
                     lovelace: number(&input["lovelace"]),
                     assets: Vec::new(),
+                    script_size: 0,
                 })
                 .collect(),
             outputs: vector["outputs"]
@@ -198,6 +199,7 @@ fn foreign_spends_and_witnesses_are_refused() {
         tx_index: 0,
         lovelace: 10_000_000,
         assets: Vec::new(),
+        script_size: 0,
     }];
     let prepared = decoded.prepared(&s1, Chain::Cardano, &held, &raw).unwrap();
     let mut other = prepared.clone();
@@ -252,6 +254,7 @@ fn asset_spend(fixture: &serde_json::Value) -> (PreparedCardanoTransaction, Vec<
                 tx_index: input["tx_index"].as_u64().unwrap() as u32,
                 lovelace: number(&input["lovelace"]),
                 assets: amounts(&input["assets"]),
+                script_size: 0,
             })
             .collect(),
         outputs: vector["outputs"]
@@ -323,6 +326,7 @@ fn a_spend_returns_every_native_asset_to_the_script() {
     let params = crate::api::koios::CardanoProtocolParams {
         fee_per_byte: 44,
         fee_fixed: 155_381,
+        fee_per_script_byte: 15,
         coins_per_utxo_byte: number(&vector["coins_per_utxo_byte"]),
         max_tx_size: 16_384,
         max_value_size: 5_000,
@@ -502,6 +506,7 @@ fn output_addresses_are_read_by_type_and_network() {
                 tx_index: 0,
                 lovelace: 10_000_000,
                 assets: Vec::new(),
+                script_size: 0,
             }],
             &raw,
         )
@@ -542,6 +547,7 @@ fn a_spend_carries_its_message_between_cosigners() {
         tx_index: 0,
         lovelace: 10_000_000,
         assets: Vec::new(),
+        script_size: 0,
     }];
     let mut prepared = decode(&raw, &s1, Chain::Cardano)
         .unwrap()

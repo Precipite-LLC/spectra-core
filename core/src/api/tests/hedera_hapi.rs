@@ -49,15 +49,34 @@ fn a_node_certificate_hashes_to_its_address_book_entry() {
     );
 }
 
-/// An address book on a mock mirror node naming `nodes` at loopback ports.
+/// The SHA-384 of the certificate reviewed for mainnet's node `account`.
+fn reviewed(account: &str) -> String {
+    let node = crate::catalog::hedera_nodes::hedera_nodes(Chain::Hedera)
+        .find(|node| node.account == id(account))
+        .unwrap();
+    hex::encode(node.cert_hash)
+}
+
+/// An address book on a mock mirror node naming `nodes` at loopback ports,
+/// each with its reviewed certificate.
 async fn book(nodes: &[(&str, u16)]) -> MockServer {
+    let nodes: Vec<_> = nodes
+        .iter()
+        .map(|(account, port)| (*account, *port, reviewed(account)))
+        .collect();
+    book_with(&nodes).await
+}
+
+/// An address book naming `nodes` at loopback ports, with the certificate
+/// hash given for each.
+async fn book_with(nodes: &[(&str, u16, String)]) -> MockServer {
     let server = MockServer::start().await;
     let listed: Vec<_> = nodes
         .iter()
-        .map(|(account, port)| {
+        .map(|(account, port, hash)| {
             json!({
                 "node_account_id": account,
-                "node_cert_hash": format!("0x{}", "00".repeat(48)),
+                "node_cert_hash": format!("0x{hash}"),
                 "service_endpoints": [
                     {"domain_name": "", "ip_address_v4": "127.0.0.1", "port": 50211},
                     {"domain_name": "", "ip_address_v4": "127.0.0.1", "port": port}
@@ -76,15 +95,59 @@ async fn book(nodes: &[(&str, u16)]) -> MockServer {
     server
 }
 
+fn client(book: &MockServer) -> HederaHapiClient {
+    let url = format!("{}/api/v1/network/nodes", book.uri());
+    HederaHapiClient::new(Chain::Hedera, Arc::new(vec![url]))
+}
+
+/// A mirror node says where a reviewed node is, never which certificate it
+/// holds: one the book gives another is sent nothing, as is an account that
+/// was never reviewed. A book that lists none of them leaves them all as
+/// reviewed.
+#[tokio::test]
+async fn an_address_book_adds_no_node_of_its_own() {
+    let impostor = test_node::start(|_| 0).await;
+    let taker = test_node::start(|_| 0).await;
+    let foreign = "00".repeat(48);
+    let server = book_with(&[
+        ("0.0.3", impostor.port, foreign.clone()),
+        ("0.0.5", impostor.port, foreign.clone()),
+        ("0.0.4", taker.port, reviewed("0.0.4")),
+    ])
+    .await;
+    let client = client(&server);
+    let nodes = client.fetch_nodes().await;
+    assert_eq!(nodes.len(), 1);
+    assert_eq!(nodes[0].account, id("0.0.4"));
+    assert_eq!(
+        nodes[0].tls_endpoints[0],
+        ("127.0.0.1".to_string(), taker.port)
+    );
+    let transactions = [
+        (id("0.0.3"), vec![3]),
+        (id("0.0.5"), vec![5]),
+        (id("0.0.4"), vec![4]),
+    ];
+    client
+        .submit(&transactions, "0.0.1234-1795522566-435000006")
+        .await
+        .unwrap();
+    assert!(impostor.received.lock().unwrap().is_empty());
+    assert_eq!(*taker.received.lock().unwrap(), [vec![4u8]]);
+
+    let server = book_with(&[("0.0.3", impostor.port, foreign)]).await;
+    let shipped: Vec<_> = crate::catalog::hedera_nodes::hedera_nodes(Chain::Hedera)
+        .cloned()
+        .collect();
+    assert_eq!(self::client(&server).fetch_nodes().await, shipped);
+}
+
 #[tokio::test]
 async fn a_busy_node_passes_the_transaction_to_the_next() {
     let busy = test_node::start(|_| 12).await;
     let taker = test_node::start(|_| 0).await;
     let server = book(&[("0.0.3", busy.port), ("0.0.4", taker.port)]).await;
-    let client = HederaHapiClient::new(Arc::new(vec![format!(
-        "{}/api/v1/network/nodes",
-        server.uri()
-    )]));
+    let client = client(&server);
     // 0.0.9 is not in the book; 0.0.3 is busy; 0.0.4 takes it.
     let transactions = [
         (id("0.0.9"), vec![9]),
@@ -105,10 +168,7 @@ async fn a_refusal_ends_the_submission() {
     let refuser = test_node::start(|_| 10).await;
     let spare = test_node::start(|_| 0).await;
     let server = book(&[("0.0.3", refuser.port), ("0.0.4", spare.port)]).await;
-    let client = HederaHapiClient::new(Arc::new(vec![format!(
-        "{}/api/v1/network/nodes",
-        server.uri()
-    )]));
+    let client = client(&server);
     let error = client
         .submit(
             &[(id("0.0.3"), vec![3]), (id("0.0.4"), vec![4])],
@@ -143,10 +203,7 @@ async fn a_loopback_node_of_an_address_book_is_not_dialled_in_the_clear() {
         first
     });
     let server = book(&[("0.0.3", port)]).await;
-    let client = HederaHapiClient::new(Arc::new(vec![format!(
-        "{}/api/v1/network/nodes",
-        server.uri()
-    )]));
+    let client = client(&server);
     let error = client
         .submit(&[(id("0.0.3"), vec![3])], "0.0.1234-1795522566-435000006")
         .await

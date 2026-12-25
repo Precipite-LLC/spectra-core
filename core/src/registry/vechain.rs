@@ -17,6 +17,9 @@ pub(crate) struct ThorNetwork {
     /// VTHO, the built-in `Energy` contract: the VIP-180 token every
     /// transaction's gas is paid in.
     pub energy: &'static str,
+    /// When block 0 is dated, in Unix seconds. Every later block is dated at
+    /// least [`THOR_BLOCK_INTERVAL_SECS`] after the one before it.
+    pub launch_time: i64,
 }
 
 impl ThorNetwork {
@@ -31,12 +34,14 @@ impl ThorNetwork {
 const MAINNET: ThorNetwork = ThorNetwork {
     genesis_id: "0x00000000851caf3cfdb6e899cf5958bfb1ac3413d346d43539627e6be7ec1b4a",
     energy: "0x0000000000000000000000000000456e65726779",
+    launch_time: 1_530_316_800,
 };
 
 /// The testnet, chain tag `0x27`, with the same built-in VTHO contract
 /// (audits/networks/notes.md#five-account-test-networks-2026-11-30).
 const TESTNET: ThorNetwork = ThorNetwork {
     genesis_id: "0x000000000b2bce3c70bc649a02749e8687721b09ed2e15997f466536b20bb127",
+    launch_time: 1_530_014_400,
     ..MAINNET
 };
 
@@ -44,6 +49,9 @@ const TESTNET: ThorNetwork = ThorNetwork {
 /// valid: about ten minutes of ten-second blocks, as thor's own client
 /// signs them.
 pub(crate) const THOR_EXPIRATION_BLOCKS: u32 = 60;
+
+/// The seconds from one block's slot to the next, thor's `BlockInterval`.
+pub(crate) const THOR_BLOCK_INTERVAL_SECS: i64 = 10;
 
 impl Chain {
     /// This network's VeChainThor facts, or `None` outside it.

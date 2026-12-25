@@ -59,7 +59,7 @@ impl Chain {
             Chain::LineaSepolia => 59141,
             Chain::CeloSepolia => 11142220,
             Chain::CronosTestnet => 338,
-            Chain::ZkSyncEraSepolia => 300,
+            Chain::ZkSyncEraTestnet => 312,
             Chain::SonicTestnet => 14601,
             Chain::InkSepolia => 763373,
             Chain::XLayerTestnet => 1952,
@@ -121,28 +121,29 @@ impl Chain {
     /// go-ethereum's own oracle suggests (`DefaultMaxPrice`), or, where more,
     /// ten times the highest suggestion the network's fee history showed,
     /// rounded up to 1, 2 or 5 times a power of ten
-    /// (audits/networks/evm-tips.json). Chiliz's, Flare's, XDC's,
-    /// Avalanche's, peaq's and Kaia's rest on the median of four blocks'
-    /// rewards the tip now is (one block, whose few transactions set its
-    /// percentile, had suggested up to 114,901 gwei on Kaia); the others'
-    /// on one block's suggestion, which no median exceeds. A fee the caller
-    /// sets is not held to it. A ceiling is a fact of one concrete network.
+    /// (audits/networks/evm-tips.json). The suggestion sampled is the tip
+    /// itself, the median of four blocks' rewards (one block, whose few
+    /// transactions set its percentile, had suggested up to 114,901 gwei on
+    /// Kaia); 0G's, and most networks' at 500 gwei, is one block's, which no
+    /// median exceeds. A fee the caller sets is not held to it. A ceiling is
+    /// a fact of one concrete network.
     pub(crate) fn evm_max_priority_fee_wei(self) -> u128 {
         const GWEI: u128 = 1_000_000_000;
         GWEI * match self {
-            Self::Peaq => 100_000,
-            Self::Chiliz | Self::Mantle | Self::Sei | Self::ZeroGGalileo => 50_000,
-            Self::Flare | Self::Celo => 20_000,
-            Self::Xdc | Self::Berachain | Self::Arc | Self::BnbChainTestnet | Self::PolygonAmoy => {
-                10_000
-            }
+            Self::Peaq | Self::Sei => 100_000,
+            Self::Chiliz => 50_000,
+            Self::Flare | Self::ZeroGGalileo => 20_000,
+            Self::Xdc | Self::Polygon => 10_000,
             Self::Kaia
-            | Self::Polygon
+            | Self::Mantle
             | Self::Cronos
+            | Self::Berachain
+            | Self::Monad
+            | Self::PolygonAmoy
             | Self::KavaEvm
             | Self::EthereumClassicMordor => 5_000,
-            Self::ZeroG => 2_000,
-            Self::Avalanche | Self::Monad | Self::CronosTestnet => 1_000,
+            Self::Arc | Self::ZeroG => 2_000,
+            Self::Avalanche => 1_000,
             _ => 500,
         }
     }
@@ -197,6 +198,17 @@ impl Chain {
             Self::Metis => Some("0xdeaddeaddeaddeaddeaddeaddeaddeaddead0000"),
             Self::Peaq => Some("0x0000000000000000000000000000000000000809"),
             _ => None,
+        }
+    }
+
+    /// Permit2, which keeps allowances of the tokens approved to it: one
+    /// address on every network it is deployed to, but on ZKsync, whose
+    /// contract addresses derive differently (`permit2Address` in Uniswap's
+    /// permit2-sdk).
+    pub(crate) fn permit2_contract(self) -> &'static str {
+        match self.mainnet_counterpart() {
+            Self::ZkSyncEra => "0x0000000000225e31d15943971f47ad3022f714fa",
+            _ => "0x000000000022d473030f116ddee9f6b43ac78ba3",
         }
     }
 

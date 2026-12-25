@@ -12,12 +12,15 @@ from harness import LEGAL, ROOT, Handler, JsonRpc, Spectra, scratch, serve
 
 
 class Node(Handler):
-    """A Blockbook backend whose first address asked about holds 123456
-    duffs and has a transaction; every other address is unused."""
+    """A Blockbook backend on Dash's testnet, whose first address asked about
+    holds 123456 duffs and has a transaction; every other address is
+    unused."""
 
     def do_GET(self):
         if self.state["fail"]:
             self.reply({"error": "Internal server error"}, 500)
+        elif self.path == "/api/v2/block-index/0":
+            self.reply({"blockHash": "00000bafbc94add76cb75e2ec92894837288a481e5c005f6563d91623bf8bc2c"})
         elif self.path.startswith("/api/v2/address/"):
             address = self.path.split("/")[4].split("?")[0]
             funded = self.state.setdefault("funded", address) == address
@@ -26,7 +29,7 @@ class Node(Handler):
         elif self.path.startswith("/api/v2/utxo/"):
             self.reply([])
         else:
-            self.reply({"blockbook": {"bestHeight": 123}})
+            self.reply({"error": "Not found"}, 404)
 
 
 class Evm(JsonRpc):
@@ -90,8 +93,7 @@ if __name__ == '__main__':
             assert unconfigured["error"] == "No endpoint serves this request. Add one for this network.", \
                 (words, unconfigured)
 
-        # One endpoint, answering as it should, then not, then again.
-        # Blockbook on Dash cannot name its network, and the probe says so. A
+        # One endpoint, answering as it should, then not, then again. A
         # failing endpoint is the provider's failure, in the probe and in a
         # read (exit 1), and not missing configuration.
         with serve(Node, fail=False) as node:
@@ -100,7 +102,7 @@ if __name__ == '__main__':
             health = spectra.run("endpoints", "probe", "--chain", "dash-testnet")
             assert health["ok"] and health["networksWithoutApis"] == [], health
             assert (health["total"], health["unreachable"], health["uncheckedApis"]) == (1, 0, 0), health
-            assert "cannot name its network" in health["endpoints"][0]["detail"], health
+            assert "network verified" in health["endpoints"][0]["detail"], health
             node.state["fail"] = True
             health = spectra.fail("endpoints", "probe", "--chain", "dash-testnet", code=1)
             assert not health["ok"] and health["networksWithoutApis"] == [], health

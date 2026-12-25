@@ -2,10 +2,10 @@
 
 use super::*;
 
-/// The gas budget a SUI or coin transfer carries, in MIST, and the fee a
-/// review of one states: the most it pays. The network refuses a budget
-/// under 2,000 times its reference gas price, which has been 500 to 1,000
-/// MIST, and charges only what the transfer uses.
+/// The gas budget a SUI or coin transfer carries, in MIST: the most it pays,
+/// which a review states beside what a simulation says it is charged. The
+/// network refuses a budget under 1,000 times its reference gas price, which
+/// has been 100 to 1,000 MIST.
 pub(crate) const SUI_TRANSFER_GAS_BUDGET: u64 = 10_000_000;
 
 impl Chain {
@@ -49,6 +49,19 @@ impl Chain {
             || !self.uses_generic_send_submit()
             || self.has_shared_send_preview()
             || self.send_execution_shape().fee_fallback.is_some()
+    }
+
+    /// Whether a pending send is sped up or cancelled by another at its
+    /// nonce that core builds and prices itself
+    /// (`WalletService::build_nonce_replacement`): Filecoin and Starknet,
+    /// whose nodes take a transaction in the place of the one their pool
+    /// holds at its nonce when it bids enough more. An EVM send is replaced
+    /// at its nonce too, at the fees a person sets.
+    pub(crate) fn replaces_at_nonce(self) -> bool {
+        matches!(
+            self.mainnet_counterpart(),
+            Chain::Filecoin | Chain::Starknet
+        )
     }
 
     /// What a send of this network's coin takes beside its recipient and
@@ -122,15 +135,18 @@ impl Chain {
     /// What a payment on this network can say about whose deposit it is,
     /// the first the default: XRP's destination tag, Stellar's text and ID
     /// memos, TON's text comment, a Cosmos or Hedera transaction's memo, a
-    /// Cardano transaction's CIP-20 message and a Bitcoin transaction's
-    /// `OP_RETURN` text. Empty where payments carry none.
+    /// Cardano transaction's CIP-20 message, a Bitcoin transaction's
+    /// `OP_RETURN` text and an Algorand transaction's note. Empty where
+    /// payments carry none.
     pub fn payment_memo_kinds(self) -> &'static [PaymentMemoKind] {
         match self.mainnet_counterpart() {
             cosmos if cosmos.is_cosmos() => &[PaymentMemoKind::MemoText],
             Self::Xrp => &[PaymentMemoKind::DestinationTag],
             Self::Stellar => &[PaymentMemoKind::MemoText, PaymentMemoKind::MemoId],
             Self::Ton => &[PaymentMemoKind::Comment],
-            Self::Hedera | Self::Cardano | Self::Bitcoin => &[PaymentMemoKind::MemoText],
+            Self::Hedera | Self::Cardano | Self::Bitcoin | Self::Algorand => {
+                &[PaymentMemoKind::MemoText]
+            }
             _ => &[],
         }
     }
@@ -283,6 +299,8 @@ impl Chain {
             // An `OP_RETURN` output's data, at the size every relay policy
             // has carried since Bitcoin Core 0.12.
             Self::Bitcoin => Some(80),
+            // go-algorand's `MaxTxnNoteBytes`.
+            Self::Algorand => Some(1_024),
             _ => None,
         }
     }
@@ -332,7 +350,6 @@ impl Chain {
             // no compute-unit price, so this is its whole fee.
             Chain::Solana => Some(5_000),
             Chain::Cardano => Some(170_000),
-            Chain::Sui => Some(u128::from(SUI_TRANSFER_GAS_BUDGET)),
             Chain::Ton => Some(7_000_000),
             Chain::Icp => Some(10_000),
             Chain::Zcash => Some(10_000),

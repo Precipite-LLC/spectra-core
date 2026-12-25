@@ -8,16 +8,24 @@
 //! its signers and threshold are read from the contract, whose code must be
 //! the v2 multisig's, and an order's approvals from the Order contract,
 //! before every proposal and approval.
+//!
+//! The message that executes the order is the one that spends from the
+//! account: a history record under the session's id follows it, written
+//! before it is sent, and settles on the trace of that message through the
+//! contracts. One that failed or expired leaves the order open again.
 use super::*;
 use super::{
     MultisigAccount, MultisigOutput, MultisigPermission, MultisigScheme, MultisigSigner,
     MultisigSpend, SessionBody, SessionReview, StoredSession,
 };
+use crate::api::toncenter_v3::TonTransferExpectation;
 use crate::derivation::ton::{cell_from_boc, friendly_address, parse_ton_address};
 use crate::derivation::ton_cell::Cell;
+use crate::send::payload::SignedPayload;
 use crate::send::ton_multisig::{
     self as ton, MultisigData, OrderState, TonAccount, TonTransferOrder,
 };
+use crate::service::pending_status::UnlandedSend;
 use crate::store::state::WalletState;
 use base64::{Engine, engine::general_purpose::STANDARD};
 
@@ -49,6 +57,25 @@ pub(crate) struct TonSession {
     /// The indices of the signers whose approvals the network shows, or
     /// that were sent from here since it last looked.
     pub approvals: Vec<u8>,
+    /// The message sent from here that executes the order.
+    pub execution: Option<Execution>,
+}
+
+/// A signer's wallet message whose approval meets the threshold.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub(crate) struct Execution {
+    /// The external message's hash, in base64.
+    pub message: String,
+    /// The signer's wallet, the seqno the message takes there, and when the
+    /// wallet stops accepting it.
+    pub sender: String,
+    pub wallet_seqno: u32,
+    pub valid_until: u32,
+    /// The signer's index.
+    pub signer: u8,
+    /// It proposes the order as well: the multisig's threshold is one.
+    pub proposes: bool,
 }
 
 /// What one signer hands the next.
@@ -122,6 +149,42 @@ fn transfer_fee(chain: Chain, transfer: &TonTransferOrder) -> Result<u128, Spect
         chain,
         &raw(&transfer.destination),
         transfer.comment.as_deref(),
+    )
+}
+
+/// What the next signature attaches from its signer's own wallet, whose
+/// network fee comes on top: a proposal until the order has its number, an
+/// approval after.
+pub(super) fn attached(session: &TonSession) -> u64 {
+    match session.seqno {
+        None => NEW_ORDER_NANOTONS,
+        Some(_) => APPROVE_NANOTONS,
+    }
+}
+
+/// `session` once the message that was to execute it failed or expired: its
+/// approval is to be given again, and a proposal's number is another's.
+/// Whether the order still takes one is read before the next is signed.
+pub(super) fn reopen(session: &mut TonSession) {
+    if let Some(execution) = session.execution.take() {
+        session.approvals.retain(|index| *index != execution.signer);
+        if execution.proposes {
+            session.seqno = None;
+        }
+    }
+}
+
+/// Why a session whose executing message is out takes no other.
+pub(super) fn unresolved() -> crate::error::LocalizableMessage {
+    crate::error::LocalizableMessage::sentence(
+        "The approval that executes this order was sent and what became of it is not known yet. The order takes no other from here until it is.",
+    )
+}
+
+/// What is said of a session whose executing message failed or expired.
+pub(super) fn failed() -> crate::error::LocalizableMessage {
+    crate::error::LocalizableMessage::sentence(
+        "The approval that was to execute this order failed or expired, so it paid nothing. Sign again if the order is still open.",
     )
 }
 
@@ -346,6 +409,7 @@ impl WalletService {
             signers: data.signers.iter().map(raw).collect(),
             threshold: data.threshold,
             approvals: Vec::new(),
+            execution: None,
         }))
     }
 
@@ -405,6 +469,7 @@ impl WalletService {
             signers: Vec::new(),
             threshold: 0,
             approvals: Vec::new(),
+            execution: None,
         };
         let (incoming, state) = self.ton_refreshed(wallet, &incoming).await?;
         for mut stored in open {
@@ -421,6 +486,7 @@ impl WalletService {
             }
             let mut merged = incoming.clone();
             merged.seqno = incoming.seqno.or(held.seqno);
+            merged.execution = held.execution.clone();
             // Approvals sent from here may not have reached the order yet.
             if state.is_none() {
                 for index in &held.approvals {
@@ -480,7 +546,8 @@ impl WalletService {
         if session.expiration <= now + 60 {
             return Err(SpectraBridgeError::invalid("The order expired."));
         }
-        let (target, attached, body, seqno) = match (session.seqno, &state) {
+        let attached = attached(session);
+        let (target, body, seqno) = match (session.seqno, &state) {
             (None, _) => {
                 let (data, balance) = self.ton_multisig(wallet).await?;
                 if data.allow_arbitrary_seqno {
@@ -500,7 +567,6 @@ impl WalletService {
                 let seqno = data.next_order_seqno;
                 (
                     multisig,
-                    NEW_ORDER_NANOTONS,
                     ton::new_order(seqno, seqno, index, session.expiration, order.clone())?,
                     seqno,
                 )
@@ -527,7 +593,6 @@ impl WalletService {
                 }
                 (
                     ton::order_address(&multisig, seqno)?,
-                    APPROVE_NANOTONS,
                     ton::approve(seqno, index)?,
                     seqno,
                 )
@@ -574,23 +639,109 @@ impl WalletService {
             valid_until,
             3,
         )?;
-        let sent = self
-            .ton_client(
-                self.endpoints_for(chain, &[EndpointCapability::Broadcast])
-                    .await?,
-            )
-            .send_boc(&STANDARD.encode(raw))
-            .await?;
+        let payload = STANDARD.encode(&raw);
         let executes = refreshed.approvals.len() + 1 >= usize::from(refreshed.threshold);
+        let proposes = session.seqno.is_none();
         refreshed.seqno = Some(seqno);
         if !refreshed.approvals.contains(&index) {
             refreshed.approvals.push(index);
         }
-        stored.body = SessionBody::Ton(refreshed);
-        if executes {
-            stored.submitted_txid = Some(sent);
+        if !executes {
+            self.ton_client(
+                self.endpoints_for(chain, &[EndpointCapability::Broadcast])
+                    .await?,
+            )
+            .send_boc(&payload)
+            .await?;
+            stored.body = SessionBody::Ton(refreshed);
+            return Ok(());
         }
+        let message = STANDARD.encode(crate::derivation::ton::boc_root_hash(&raw)?);
+        refreshed.execution = Some(Execution {
+            message: message.clone(),
+            sender,
+            wallet_seqno,
+            valid_until,
+            signer: index,
+            proposes,
+        });
+        // It spends from the account, so the session and its record hold it
+        // before it is sent: one no node answered may run.
+        self.require_broadcast_server(chain).await?;
+        stored.body = SessionBody::Ton(refreshed);
+        stored.failed = false;
+        let submitted = self.multisig_view(wallet, stored).await?;
+        self.multisig_save(stored).await?;
+        stored.submitted_txid = Some(
+            self.submit_recorded(wallet, &submitted, SignedPayload::Base64(payload), message)
+                .await?,
+        );
         Ok(())
+    }
+
+    /// Whether the message `hash`, which was to execute the session's order,
+    /// can no longer run ([`Self::ton_expired`]).
+    pub(super) async fn ton_session_unlanded(
+        &self,
+        wallet: &WalletState,
+        session: &TonSession,
+        hash: &str,
+    ) -> Result<UnlandedSend, SpectraBridgeError> {
+        match &session.execution {
+            Some(execution) if execution.message == hash => {
+                self.ton_expired(
+                    wallet.chain_id,
+                    &execution.sender,
+                    execution.wallet_seqno,
+                    execution.valid_until,
+                )
+                .await
+            }
+            _ => Ok(UnlandedSend::Open),
+        }
+    }
+
+    /// What the message `hash`, which executes the session `id`'s order, has
+    /// to do on the network: `None` where `id` is no session's.
+    pub(in crate::service) async fn ton_session_execution(
+        &self,
+        id: &str,
+        hash: &str,
+    ) -> Result<Option<TonTransferExpectation>, SpectraBridgeError> {
+        if self.multisig_row_at(id).await?.is_none() {
+            return Ok(None);
+        }
+        let stored = self.multisig_load(id).await?;
+        let wallet = self.stored_wallet(&stored.wallet_id).await?;
+        let SessionBody::Ton(session) = &stored.body else {
+            return Err(SpectraBridgeError::failure("not a TON session"));
+        };
+        let (Some(execution), Some(seqno)) = (
+            session
+                .execution
+                .as_ref()
+                .filter(|execution| execution.message == hash),
+            session.seqno,
+        ) else {
+            return Err(SpectraBridgeError::failure(
+                "TON status: the session sent another message",
+            ));
+        };
+        let multisig = multisig_account(&wallet)?;
+        let transfer = TonTransferOrder::decode(&order_cell(&session.order)?)?;
+        // The wallet's message reaches the order, through the multisig where
+        // it proposes it, and the order has the multisig send the transfer.
+        let mut via = vec![raw(&ton::order_address(&multisig, seqno)?), raw(&multisig)];
+        if execution.proposes {
+            via.insert(0, raw(&multisig));
+        }
+        Ok(Some(TonTransferExpectation {
+            owner: raw(&account_of(&execution.sender)?),
+            via,
+            recipient: raw(&transfer.destination),
+            amount: u128::from(transfer.nanotons),
+            jetton: None,
+        }))
     }
 }
 

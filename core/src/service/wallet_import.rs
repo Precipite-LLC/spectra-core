@@ -1118,8 +1118,10 @@ fn place_import(
 impl WalletService {
     /// Give a Hedera signing import its account: the one it named, once a
     /// verified mirror node shows that account holding one of the import's
-    /// keys alone, or else the one account the network finds holding it.
-    /// A raw key is then sealed in the DER of the scheme the account holds.
+    /// keys alone, or else the one account the network finds holding it. A
+    /// payment to the wallet goes to that account, so where the network has
+    /// two mirror nodes, two must say the same. A raw key is then sealed in
+    /// the DER of the scheme the account holds.
     async fn resolve_key_account(&self, plan: &mut ImportPlan) -> Result<(), SpectraBridgeError> {
         use crate::api::hedera_mirror::{HederaAccountKey, HederaMirrorClient};
         use crate::derivation::error::DerivationError;
@@ -1131,7 +1133,9 @@ impl WalletService {
         let endpoints = self
             .endpoints_for(chain, &[EndpointCapability::Verification])
             .await?;
-        let (account, held) = crate::api::http::race(&endpoints, |endpoint| {
+        type Held = Result<(crate::derivation::hedera::HederaAccountId, usize), DerivationError>;
+        let same = |one: &Held, other: &Held| one == other;
+        let (account, held) = crate::api::http::agreed(&endpoints, same, |endpoint| {
             let publics = &publics;
             let named = claim.named;
             async move {
@@ -1140,24 +1144,23 @@ impl WalletService {
                     let account = client
                         .fetch_account(id)
                         .await?
-                        .filter(|account| !account.deleted)
-                        .ok_or_else(|| {
-                            DerivationError::refused(
-                                "%@ has no account %@.",
-                                [chain.chain_display_name().to_string(), id.to_string()],
-                            )
-                        })?;
+                        .filter(|account| !account.deleted);
+                    let Some(account) = account else {
+                        return Ok(Err(DerivationError::refused(
+                            "%@ has no account %@.",
+                            [chain.chain_display_name().to_string(), id.to_string()],
+                        )));
+                    };
                     let held = match &account.key {
                         HederaAccountKey::Single(key) => publics.iter().position(|p| p == key),
                         HederaAccountKey::Other => None,
                     };
-                    let held = held.ok_or_else(|| {
+                    return Ok(held.map(|held| (id, held)).ok_or_else(|| {
                         DerivationError::refused(
                             "%@ is not held by this key alone.",
                             [id.to_string()],
                         )
-                    })?;
-                    return Ok::<_, SpectraBridgeError>((id, held));
+                    }));
                 }
                 let mut found = Vec::new();
                 for (index, public) in publics.iter().enumerate() {
@@ -1165,13 +1168,12 @@ impl WalletService {
                         found.push((id, index));
                     }
                 }
-                match found.as_slice() {
+                Ok(match found.as_slice() {
                     [one] => Ok(*one),
                     [] => Err(DerivationError::refused(
                         "No %@ account holds this key. A %@ account is created by a transaction: have an exchange or a funded wallet create one for this key first, or choose the derivation profile your wallet uses.",
                         [chain.chain_display_name(), chain.chain_display_name()],
-                    )
-                    .into()),
+                    )),
                     several => Err(DerivationError::refused(
                         "Several %@ accounts hold this key (%@): name the one to import.",
                         [
@@ -1182,12 +1184,11 @@ impl WalletService {
                                 .collect::<Vec<_>>()
                                 .join(", "),
                         ],
-                    )
-                    .into()),
-                }
+                    )),
+                })
             }
         })
-        .await?;
+        .await??;
         for wallet in &mut plan.wallets {
             wallet.address = Some(account.to_string());
         }

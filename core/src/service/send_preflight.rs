@@ -1,7 +1,41 @@
 //! Send eligibility, asset routing, recipient warnings and what a review's
 //! figures are worth, from owned state.
 use crate::error::SpectraBridgeError;
+use crate::registry::Chain;
 use crate::service::WalletService;
+
+#[uniffi::export(async_runtime = "tokio")]
+impl WalletService {
+    /// Read a scanned `payload` as a payment on `chain` of the asset
+    /// `token_contract` names, the network's coin when `None`. A code that
+    /// asks for a token counts in its smallest units; the decimals are those
+    /// of the token this install tracks at that contract, and the amount is
+    /// the payer's to enter where it tracks none.
+    pub async fn read_scanned_payment(
+        &self,
+        chain: Chain,
+        token_contract: Option<String>,
+        payload: String,
+    ) -> Result<crate::send::scanned_payment::ScannedPayment, SpectraBridgeError> {
+        let this = self.clone();
+        crate::service::worker::run(async move {
+            let state = this.wallet_state.read().await;
+            let decimals = token_contract
+                .as_deref()
+                .and_then(|contract| {
+                    crate::store::token_preferences::tracked_token(&state, chain, contract)
+                })
+                .map(|entry| entry.token.decimals);
+            crate::send::scanned_payment::read_scanned_payment(
+                chain,
+                token_contract,
+                decimals,
+                &payload,
+            )
+        })
+        .await
+    }
+}
 
 impl WalletService {
     /// Can this send be made?
@@ -583,6 +617,34 @@ mod preflight_tests {
         }
     }
 
+    /// A scanned token amount is read by the decimals of the token core
+    /// tracks at the code's contract, and left to the payer where it tracks
+    /// none.
+    #[tokio::test]
+    async fn a_scanned_token_amount_takes_the_tracked_tokens_decimals() {
+        let service = WalletService::new(Vec::new()).expect("service");
+        let contract = "0xA0b86991c6218b36c1d19D4a2e9Eb0cE3606eB48";
+        let read = || async {
+            let code = format!(
+                "ethereum:{contract}@1/transfer?address=0x{}&uint256=2500000",
+                "11".repeat(20)
+            );
+            service
+                .read_scanned_payment(Chain::Ethereum, Some(contract.to_lowercase()), code)
+                .await
+                .unwrap()
+                .amount
+        };
+        service.wallet_state.write().await.token_preferences = Vec::new();
+        assert_eq!(read().await, None);
+        let standard = Chain::Ethereum
+            .token_standard_for_identifier(contract)
+            .unwrap();
+        service.wallet_state.write().await.token_preferences =
+            vec![known(Chain::Ethereum, standard, contract)];
+        assert_eq!(read().await.as_deref(), Some("2.5"));
+    }
+
     /// A wallet or holding core cannot find is refused, not guessed at.
     #[tokio::test]
     async fn a_send_for_an_unknown_wallet_is_refused() {
@@ -656,6 +718,7 @@ mod review_value_tests {
             coins: Vec::new(),
             additional_payments: Vec::new(),
             fee_priority: None,
+            expires_at: None,
         }
     }
 

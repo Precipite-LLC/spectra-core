@@ -140,12 +140,41 @@ fn days_from_civil(y: i64, m: i64, d: i64) -> i64 {
     era * 146097 + doe - 719468
 }
 
+/// The year, month and day of `days` after 1970-01-01: `days_from_civil`
+/// backwards.
+pub(crate) fn civil_from_days(days: i64) -> (i64, i64, i64) {
+    let days = days + 719468;
+    let era = days.div_euclid(146097);
+    let doe = days.rem_euclid(146097);
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let month = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = yoe + era * 400 + i64::from(month <= 2);
+    (year, month, doy - (153 * mp + 2) / 5 + 1)
+}
+
 /// A provider's timestamp is a string from the network, so the parser has to
 /// treat it as one: it may be malformed, it may carry a zone, and it may not
 /// be ASCII at all.
 #[cfg(test)]
 mod iso8601_tests {
-    use super::parse_iso8601_timestamp;
+    use super::{civil_from_days, days_from_civil, parse_iso8601_timestamp};
+
+    #[test]
+    fn a_day_is_its_date_and_back() {
+        for (days, date) in [
+            (0, (1970, 1, 1)),
+            (-1, (1969, 12, 31)),
+            (11_016, (2000, 2, 29)),
+            (20_811, (2026, 12, 24)),
+            (21_243, (2028, 2, 29)),
+            (21_244, (2028, 3, 1)),
+        ] {
+            assert_eq!(civil_from_days(days), date);
+            assert_eq!(days_from_civil(date.0, date.1, date.2), days);
+        }
+    }
 
     /// `2023-11-14T22:13:20Z` is Unix 1700000000, and every spelling of that
     /// instant has to reach the same number. The parser this replaces read

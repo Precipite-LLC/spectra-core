@@ -12,6 +12,7 @@ use super::{
 };
 use crate::derivation::multisig::{MultisigPolicy, Place, UtxoMultisigScript};
 use crate::send::p2sh_multisig::{self as p2sh, P2shSpend};
+use crate::send::payload::SignedPayload;
 use crate::send::psbt;
 use crate::send::stages::UtxoSendSource;
 use crate::store::state::{WalletSigning, WalletState};
@@ -386,13 +387,13 @@ impl WalletService {
             .map(|(source, place)| (source.address.clone(), *place))
             .collect();
         let mut held_outputs = std::collections::HashMap::new();
-        for input in self
+        let (inputs, _) = self
             .inputs_paying(
                 chain,
                 sources.into_iter().map(|(source, _)| source).collect(),
             )
-            .await?
-        {
+            .await?;
+        for input in inputs {
             let outpoint = bitcoin::OutPoint {
                 txid: input.utxo.txid.into(),
                 vout: input.utxo.vout,
@@ -416,9 +417,8 @@ impl WalletService {
                 sources.push(multisig_source(wallet.chain_id, policy, input.place)?);
             }
         }
-        let unspent: std::collections::HashSet<(bitcoin::Txid, u32, u64)> = self
-            .inputs_paying(wallet.chain_id, sources)
-            .await?
+        let (inputs, _) = self.inputs_paying(wallet.chain_id, sources).await?;
+        let unspent: std::collections::HashSet<(bitcoin::Txid, u32, u64)> = inputs
             .into_iter()
             .map(|input| (input.utxo.txid.into(), input.utxo.vout, input.utxo.value))
             .collect();
@@ -518,12 +518,13 @@ impl WalletService {
             .iter()
             .map(|(source, place)| (source.address.clone(), *place))
             .collect();
-        let mut candidates: Vec<(bitcoin::OutPoint, u64, Place)> = self
+        let (inputs, unlisted) = self
             .inputs_paying(
                 chain,
                 sources.into_iter().map(|(source, _)| source).collect(),
             )
-            .await?
+            .await?;
+        let mut candidates: Vec<(bitcoin::OutPoint, u64, Place)> = inputs
             .into_iter()
             .map(|input| {
                 let outpoint = bitcoin::OutPoint {
@@ -558,7 +559,9 @@ impl WalletService {
             }
         }
         let change = plan.ok_or_else(|| {
-            SpectraBridgeError::from(crate::send::error::SendError::insufficient_funds())
+            unlisted
+                .shortfall()
+                .unwrap_or_else(|| crate::send::error::SendError::insufficient_funds().into())
         })?;
         let change_place = (
             1,
@@ -640,13 +643,13 @@ impl WalletService {
         Ok(())
     }
 
-    /// Finalize the PSBT and broadcast it, the inputs first checked
-    /// unspent; the network's transaction id.
-    pub(super) async fn broadcast_psbt(
+    /// The finished transaction and its id, its inputs first checked
+    /// unspent.
+    pub(super) async fn finished_psbt(
         &self,
         wallet: &WalletState,
         body: &SessionBody,
-    ) -> Result<String, SpectraBridgeError> {
+    ) -> Result<(SignedPayload, String), SpectraBridgeError> {
         let policy = policy(wallet)?;
         let chain = wallet.chain_id;
         let (review, tx) = match body {
@@ -664,20 +667,10 @@ impl WalletService {
             _ => return Err(SpectraBridgeError::failure("not a UTXO multisig session")),
         };
         self.psbt_inputs_unspent(wallet, &policy, &review).await?;
-        let txid = self
-            .broadcast_raw(
-                chain,
-                crate::send::payload::SignedPayload::Hex(hex::encode(
-                    bitcoin::consensus::serialize(&tx),
-                )),
-            )
-            .await?;
-        if !txid.eq_ignore_ascii_case(&review.txid) {
-            return Err(SpectraBridgeError::failure(
-                "The network accepted another transaction id than the session's",
-            ));
-        }
-        Ok(review.txid)
+        Ok((
+            SignedPayload::Hex(hex::encode(bitcoin::consensus::serialize(&tx))),
+            tx.compute_txid().to_string(),
+        ))
     }
 }
 

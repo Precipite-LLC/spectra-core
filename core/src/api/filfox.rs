@@ -25,6 +25,37 @@ impl FilfoxClient {
         }
     }
 
+    /// Whether every server named `chain`'s network
+    /// ([`named_as`](crate::api::network::named_as)): the CID of its genesis
+    /// block (`GET /tipset/0`).
+    pub(crate) async fn verify_network(
+        &self,
+        chain: crate::registry::Chain,
+    ) -> Result<bool, ApiError> {
+        if self.endpoints.is_empty() {
+            return Err(ApiError::NoEndpoint);
+        }
+        let expected = chain.filecoin_genesis_cid()?;
+        let mut all = true;
+        for url in self.endpoints.iter() {
+            let answer: Result<Value, ApiError> = self
+                .client
+                .get_path(std::slice::from_ref(url), "/tipset/0")
+                .await;
+            let named = match answer {
+                Ok(tipset) => Ok(Some(
+                    tipset["blocks"][0]["cid"]
+                        .as_str()
+                        .or_decode("Filecoin genesis block")?
+                        .to_string(),
+                )),
+                Err(error) => Err(error),
+            };
+            all &= crate::api::network::named_as(chain, url, named, expected)?;
+        }
+        Ok(all)
+    }
+
     /// One page of the address's history, newest first: each message that
     /// moved FIL to or from it, internal sends included, as what it did to
     /// the address's balance, the fee aside. A message that moved nothing

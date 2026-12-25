@@ -15,18 +15,6 @@ fn namehash_is_eip137s() {
     );
 }
 
-/// A revocation is `approve(spender, 0)`: the selector, the spender as a
-/// word, and a zero word.
-#[test]
-fn a_revocation_approves_nothing() {
-    let spender = "0x1111111254eeb25477b68fb85ed929f73a960582";
-    let data = crate::send::evm::encode_erc20_approve(spender, 0).unwrap();
-    assert_eq!(
-        hex::encode(data),
-        format!("095ea7b3{:0>64}{}", &spender[2..], "0".repeat(64))
-    );
-}
-
 /// Neither a network without EVM approvals nor a wallet that is gone is
 /// asked anything.
 #[tokio::test]
@@ -56,6 +44,9 @@ const UNLIMITED: &str = "0x1111111111111111111111111111111111111111";
 const SPENT: &str = "0x2222222222222222222222222222222222222222";
 const OPERATOR: &str = "0x3333333333333333333333333333333333333333";
 const RESOLVER: &str = "0x4444444444444444444444444444444444444444";
+const PERMIT2: &str = "0x000000000022d473030f116ddee9f6b43ac78ba3";
+/// The time of the node's latest block.
+const NOW: u64 = 1_700_000_000;
 
 /// One 32-byte ABI word holding `hex`.
 fn word(hex: &str) -> String {
@@ -79,9 +70,10 @@ struct Approvals {
 }
 
 /// An Ethereum node at `/rpc` and a Blockscout-compatible indexer at
-/// `/scout`. The wallet logged four approvals: one spender twice, one whose
-/// allowance it has since spent, and an NFT operator's, which names a token
-/// id as a fourth topic.
+/// `/scout`. The wallet logged ERC-20 approvals to one spender twice and to
+/// one whose allowance it has since spent, one of a single NFT, which names a
+/// token id as a fourth topic, an operator of that collection, and Permit2
+/// allowances to a spender whose time has passed and to one whose has not.
 async fn approvals_node(state: Arc<std::sync::Mutex<Approvals>>) -> wiremock::MockServer {
     use serde_json::{Value, json};
     use wiremock::{Mock, MockServer, Request, ResponseTemplate, matchers::any};
@@ -96,19 +88,37 @@ async fn approvals_node(state: Arc<std::sync::Mutex<Approvals>>) -> wiremock::Mo
                 {
                     return ResponseTemplate::new(400);
                 }
-                let log = |index: u64, token: &str, spender: &str, fourth: Value| {
-                    json!({"address": token, "blockNumber": "0x10", "data": word("0"),
+                use crate::api::blockscout::{
+                    APPROVAL_FOR_ALL_TOPIC, APPROVAL_TOPIC, PERMIT2_APPROVAL_TOPIC,
+                };
+                let log = |index: u64, address: &str, event: &str, third: &str, fourth: Value| {
+                    json!({"address": address, "blockNumber": "0x10", "data": word("0"),
                         "logIndex": format!("0x{index:x}"),
                         "transactionHash": format!("0x{index:064x}"), "timeStamp": "0x1",
-                        "topics": ["0x8c5be1e5ebec7d5bd14f71427d1e84f3dd0314c0f7b2291e5b200ac8c7c3b925",
-                            word(OWNER), word(spender), fourth]})
+                        "topics": [event, word(OWNER), word(third), fourth]})
                 };
-                let rows = [
-                    log(1, TOKEN, UNLIMITED, Value::Null),
-                    log(2, TOKEN, SPENT, Value::Null),
-                    log(3, COLLECTION, OPERATOR, json!(word("7"))),
-                    log(4, TOKEN, UNLIMITED, Value::Null),
+                let mut rows = vec![
+                    log(1, TOKEN, APPROVAL_TOPIC, UNLIMITED, Value::Null),
+                    log(2, TOKEN, APPROVAL_TOPIC, SPENT, Value::Null),
+                    log(3, COLLECTION, APPROVAL_TOPIC, OPERATOR, json!(word("7"))),
+                    log(4, TOKEN, APPROVAL_TOPIC, UNLIMITED, Value::Null),
+                    log(5, COLLECTION, APPROVAL_FOR_ALL_TOPIC, OPERATOR, Value::Null),
+                    log(
+                        6,
+                        PERMIT2,
+                        PERMIT2_APPROVAL_TOPIC,
+                        TOKEN,
+                        json!(word(SPENT)),
+                    ),
+                    log(
+                        7,
+                        PERMIT2,
+                        PERMIT2_APPROVAL_TOPIC,
+                        TOKEN,
+                        json!(word(OPERATOR)),
+                    ),
                 ];
+                rows.retain(|row| row["topics"][0] == query["topic0"].as_str());
                 return ResponseTemplate::new(200)
                     .set_body_json(json!({"status": "1", "message": "OK", "result": rows}));
             }
@@ -127,9 +137,25 @@ async fn approvals_node(state: Arc<std::sync::Mutex<Approvals>>) -> wiremock::Mo
                                 state.unlimited_read_failures -= 1;
                                 Value::Null
                             }
-                            "dd62ed3e" if data.ends_with(&UNLIMITED[2..]) => json!(word(&"f".repeat(64))),
+                            "dd62ed3e" if data.ends_with(&UNLIMITED[2..]) => {
+                                json!(word(&"f".repeat(64)))
+                            }
                             "dd62ed3e" => json!(word("0")),
+                            // Permit2's allowance(owner, token, spender): an
+                            // amount, an expiration and a nonce.
+                            "927da105" => {
+                                assert_eq!(to, PERMIT2);
+                                let expiration = if data.ends_with(&SPENT[2..]) {
+                                    NOW - 1
+                                } else {
+                                    NOW
+                                };
+                                json!(format!("0x{:064x}{expiration:064x}{:064x}", 5_000_000, 3))
+                            }
+                            // isApprovedForAll(owner, operator)
+                            "e985e9c5" => json!(word(if to == COLLECTION { "1" } else { "0" })),
                             "313ce567" => json!(word("12")),
+                            "95d89b41" if to == COLLECTION => json!(abi_string("NFT")),
                             "95d89b41" => json!(abi_string("TKA")),
                             "01ffc9a7" => json!(word("0")),
                             // ENS: the registry's resolver, the reverse
@@ -154,6 +180,7 @@ async fn approvals_node(state: Arc<std::sync::Mutex<Approvals>>) -> wiremock::Mo
                     "eth_estimateGas" => json!("0xb000"),
                     "eth_gasPrice" => json!("0xb2d05e00"),
                     "eth_blockNumber" => json!("0x20"),
+                    "eth_getBlockByNumber" => json!({"timestamp": format!("0x{NOW:x}")}),
                     "eth_feeHistory" => {
                         json!({"baseFeePerGas": ["0x3b9aca00"], "reward": [["0x77359400"]]})
                     }
@@ -226,21 +253,22 @@ async fn a_failed_allowance_read_leaves_the_list_incomplete() {
             .iter()
             .map(|a| (a.spender.as_str(), a.unlimited))
             .collect::<Vec<_>>(),
-        [(UNLIMITED, true)]
+        [(UNLIMITED, true), (OPERATOR, false), (OPERATOR, true)]
     );
 
     let twice = read(2).await.unwrap();
     assert!(!twice.complete);
-    assert!(twice.approvals.is_empty());
+    assert!(twice.approvals.iter().all(|a| a.spender != UNLIMITED));
 }
 
-/// The wallet's approvals are its logged `Approval` events that a live
-/// `allowance` read says still stand: a spent one and an NFT operator's are
-/// left out, and a network with no indexer is refused rather than answered
-/// with none. A revocation of a spent allowance is refused; one that stands
-/// is `approve(spender, 0)` on the token, priced from the node's fee
-/// history, signed and broadcast as a send, and recorded as a revocation.
-/// The ENS name shows only while it resolves back to the wallet.
+/// The wallet's approvals are its logged ones that a live read of the
+/// contract keeping each says still stand: a spent one, one of a single NFT
+/// and a lapsed Permit2 allowance are left out, and a network with no indexer
+/// is refused rather than answered with none. A revocation of one that no
+/// longer stands is refused; one that stands is built on that contract,
+/// priced from the node's fee history, signed and broadcast as a send, and
+/// recorded as the revocation of its token. The ENS name shows only while it
+/// resolves back to the wallet.
 #[tokio::test]
 async fn standing_approvals_are_found_revoked_and_named() {
     use crate::derivation::setup::{WalletSetupMethod, tests::fixture};
@@ -299,25 +327,79 @@ async fn standing_approvals_are_found_revoked_and_named() {
         .iter()
         .map(|a| {
             (
+                a.kind,
                 a.token.as_str(),
                 a.spender.as_str(),
                 a.symbol.as_str(),
                 a.unlimited,
+                a.expires_at,
             )
         })
         .collect();
-    assert_eq!(found, [(TOKEN, UNLIMITED, "TKA", true)]);
-
-    let spent = service
-        .build_approval_revocation(approver.id.clone(), TOKEN.into(), SPENT.into())
-        .await
-        .unwrap_err();
     assert_eq!(
-        spent.to_string(),
-        "Nothing to revoke: this spender's allowance is already zero."
+        found,
+        [
+            (ApprovalKind::Allowance, TOKEN, UNLIMITED, "TKA", true, None),
+            (
+                ApprovalKind::Permit2,
+                TOKEN,
+                OPERATOR,
+                "TKA",
+                false,
+                Some(NOW)
+            ),
+            (
+                ApprovalKind::Operator,
+                COLLECTION,
+                OPERATOR,
+                "NFT",
+                true,
+                None
+            ),
+        ]
     );
+    // 5,000,000 units of a token of 18 places, and no amount for an operator.
+    assert_eq!(
+        [&approvals.approvals[1], &approvals.approvals[2]].map(|a| a.allowance.as_deref()),
+        [Some("0.000000000005"), None]
+    );
+
+    for kind in [ApprovalKind::Allowance, ApprovalKind::Permit2] {
+        let spent = service
+            .build_approval_revocation(approver.id.clone(), TOKEN.into(), SPENT.into(), kind)
+            .await
+            .unwrap_err();
+        assert_eq!(
+            spent.to_string(),
+            "Nothing to revoke: this approval no longer stands."
+        );
+    }
+    // Permit2's is revoked on Permit2 and an operator's on its collection.
+    for (kind, token, contract) in [
+        (ApprovalKind::Permit2, TOKEN, PERMIT2),
+        (ApprovalKind::Operator, COLLECTION, COLLECTION),
+    ] {
+        let built = service
+            .build_approval_revocation(approver.id.clone(), token.into(), OPERATOR.into(), kind)
+            .await
+            .unwrap();
+        let PreparedPayload::Evm(call) = service.prepared_payload(&built).await else {
+            panic!("an EVM call: {:?}", built.prepared_fields);
+        };
+        assert_eq!(
+            (built.asset.as_str(), built.recipient.as_str()),
+            (token, contract)
+        );
+        assert_eq!((call.to.as_str(), call.value_wei), (contract, 0));
+        assert_eq!(call.data, kind.revocation_call(token, OPERATOR).unwrap());
+    }
     let built = service
-        .build_approval_revocation(approver.id.clone(), TOKEN.into(), UNLIMITED.into())
+        .build_approval_revocation(
+            approver.id.clone(),
+            TOKEN.into(),
+            UNLIMITED.into(),
+            ApprovalKind::Allowance,
+        )
         .await
         .unwrap();
     assert_eq!(
@@ -325,6 +407,7 @@ async fn standing_approvals_are_found_revoked_and_named() {
         Some(WalletOperation::RevokeApproval {
             token: TOKEN.into(),
             spender: UNLIMITED.into(),
+            approval: ApprovalKind::Allowance,
         })
     );
     // 0xb000 gas and Ethereum's 20% margin, 54068, at twice the 1 gwei base
@@ -340,7 +423,9 @@ async fn standing_approvals_are_found_revoked_and_named() {
     assert_eq!((call.to.as_str(), call.value_wei), (TOKEN, 0));
     assert_eq!(
         call.data,
-        crate::send::evm::encode_erc20_approve(UNLIMITED, 0).unwrap()
+        ApprovalKind::Allowance
+            .revocation_call(TOKEN, UNLIMITED)
+            .unwrap()
     );
 
     let signed = service
@@ -355,16 +440,18 @@ async fn standing_approvals_are_found_revoked_and_named() {
         state.lock().unwrap().submitted,
         [signed.signed_payload.clone().unwrap()]
     );
-    let kinds: Vec<_> = service
-        .transactions()
-        .await
-        .unwrap()
-        .into_iter()
-        .map(|record| record.kind)
-        .collect();
+    let records = service.transactions().await.unwrap();
+    assert_eq!(records.len(), 1);
     assert_eq!(
-        kinds,
-        [crate::store::wallet_domain::TransactionKind::RevokeApproval]
+        records[0].kind,
+        crate::store::wallet_domain::TransactionKind::RevokeApproval
+    );
+    assert_eq!(
+        (records[0].symbol.as_str(), records[0].deployment_id.clone()),
+        (
+            TOKEN,
+            crate::catalog::tokens::deployment_id_for(Chain::Ethereum, Some(TOKEN))
+        )
     );
 
     assert_eq!(

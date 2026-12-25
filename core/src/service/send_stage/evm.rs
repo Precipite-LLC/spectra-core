@@ -12,11 +12,7 @@ impl WalletService {
         let PreparedPayload::Evm(prepared) = &stored.prepared else {
             return Ok(());
         };
-        let client = EvmClient::new(
-            self.endpoints_for(chain, &[EndpointCapability::Verification])
-                .await?,
-            chain.evm_chain_id()?,
-        );
+        let client = self.evm_nonce_client(chain).await?;
         let explicit_nonce = stored
             .request
             .evm_overrides

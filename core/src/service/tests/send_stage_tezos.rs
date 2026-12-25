@@ -36,10 +36,10 @@ struct Node {
     fails: AtomicBool,
     /// The keys the simulated reveals named.
     revealed_keys: Mutex<Vec<String>>,
-    /// Whether the indexer holds an operation looked up, and whether it was
-    /// applied, once the first `unfound_reads` lookups have found nothing.
-    found: Mutex<Option<bool>>,
-    unfound_reads: Mutex<u32>,
+    /// The mutez its protocol burns a byte of storage at.
+    cost_per_byte: AtomicU64,
+    /// What it forges any operation into.
+    forged: Mutex<String>,
 }
 
 impl Node {
@@ -55,8 +55,8 @@ impl Node {
             costly_amount: AtomicU64::new(0),
             fails: AtomicBool::new(false),
             revealed_keys: Mutex::new(Vec::new()),
-            found: Mutex::new(None),
-            unfound_reads: Mutex::new(0),
+            cost_per_byte: AtomicU64::new(250),
+            forged: Mutex::new(String::new()),
         })
     }
 
@@ -112,6 +112,21 @@ async fn mock(node: Arc<Node>) -> wiremock::MockServer {
             "/chains/main/blocks/head/protocols" => {
                 json!({"protocol": node.protocol, "next_protocol": node.protocol})
             }
+            "/chains/main/blocks/head/context/constants" => json!({
+                "max_operations_time_to_live": 900,
+                "cost_per_byte": node.cost_per_byte.load(Ordering::SeqCst).to_string(),
+                "origination_size": 257,
+                "hard_gas_limit_per_operation": "1040000",
+                "hard_storage_limit_per_operation": "60000",
+                "hard_gas_limit_per_block": "1040000",
+            }),
+            _ if path == format!("/chains/main/blocks/{BRANCH}/protocols") => {
+                json!({"protocol": node.protocol, "next_protocol": node.protocol})
+            }
+            _ if path == format!("/chains/main/blocks/{BRANCH}/helpers/forge/operations") => {
+                assert_eq!(body["branch"], BRANCH);
+                json!(*node.forged.lock().unwrap())
+            }
             "/chains/main/blocks/head~2/header" => json!({
                 "hash": BRANCH, "level": node.head.load(Ordering::SeqCst) - 2,
             }),
@@ -135,21 +150,9 @@ async fn mock(node: Arc<Node>) -> wiremock::MockServer {
             {
                 json!(node.counter.load(Ordering::SeqCst).to_string())
             }
-            // The indexer, at the same address.
+            // The indexer, at the same address, which finds no operation.
             "/v1/head" => json!({"chainId": node.chain_id}),
-            _ if path.starts_with("/v1/operations/") => {
-                let hash = path.trim_start_matches("/v1/operations/");
-                let mut unfound = node.unfound_reads.lock().unwrap();
-                match *node.found.lock().unwrap() {
-                    _ if *unfound > 0 => {
-                        *unfound -= 1;
-                        json!([])
-                    }
-                    Some(applied) => json!([{"hash": hash, "level": 1_599,
-                        "status": if applied { "applied" } else { "failed" }}]),
-                    None => json!([]),
-                }
-            }
+            _ if path.starts_with("/v1/operations/") => json!([]),
             _ if path == format!("{contracts}{RECIPIENT}") => {
                 json!({"balance": "2500000", "counter": "93", "revealed": true})
             }
@@ -449,25 +452,61 @@ async fn an_unrevealed_account_cannot_first_pay_a_contract() {
 }
 
 #[tokio::test]
-async fn another_network_or_an_unknown_protocol_is_refused() {
-    for node in [
-        Arc::new(Node {
-            chain_id: "NetXnHfVqm9iesp",
-            ..Arc::try_unwrap(Node::new(true)).ok().unwrap()
-        }),
-        Arc::new(Node {
-            protocol: "PtTALLiNtPec7mE7yY4m3k26J8Qukef3E3ehzhfXgFZKGtDdAXu",
-            ..Arc::try_unwrap(Node::new(true)).ok().unwrap()
-        }),
-    ] {
-        let protocol = node.protocol;
-        let (wallet, _server) = wallet(&node).await;
-        let refused = refusal(wallet.build(wallet.request(RECIPIENT, "1")).await);
-        if protocol != PROTOCOL {
-            assert!(refused.contains(protocol), "{refused}");
-        }
-        assert!(wallet.built_nothing().await);
-    }
+async fn another_network_is_refused() {
+    let node = Arc::new(Node {
+        chain_id: "NetXnHfVqm9iesp",
+        ..Arc::try_unwrap(Node::new(true)).ok().unwrap()
+    });
+    let (wallet, _server) = wallet(&node).await;
+    assert!(wallet.build(wallet.request(RECIPIENT, "1")).await.is_err());
+    assert!(wallet.built_nothing().await);
+}
+
+/// Under a protocol the registry does not list, a transfer is sent while the
+/// network states constants within the listed ones and forges the transfer
+/// into core's own bytes, and is refused before signing otherwise.
+#[tokio::test]
+async fn an_unlisted_protocol_is_signed_for_only_as_its_nodes_forge() {
+    const NEXT: &str = "PtTALLiNtPec7mE7yY4m3k26J8Qukef3E3ehzhfXgFZKGtDdAXu";
+    let node = Arc::new(Node {
+        protocol: NEXT,
+        counter: AtomicU64::new(6),
+        ..Arc::try_unwrap(Node::new(true)).ok().unwrap()
+    });
+    let (wallet, _server) = wallet(&node).await;
+    let build = || wallet.build(wallet.request(RECIPIENT, "1.5"));
+    let vectors: serde_json::Value =
+        serde_json::from_str(include_str!("../../../tests/fixtures/tezos-vectors.json")).unwrap();
+    let forged = vectors["operations"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|operation| operation["name"] == "transfer at the least fee")
+        .and_then(|operation| operation["forged"].as_str())
+        .unwrap();
+    let other = format!("{forged}00");
+
+    *node.forged.lock().unwrap() = other.clone();
+    assert!(refusal(build().await).contains(NEXT));
+    *node.forged.lock().unwrap() = forged.into();
+    node.cost_per_byte.store(251, Ordering::SeqCst);
+    assert!(refusal(build().await).contains(NEXT));
+    assert!(wallet.built_nothing().await);
+
+    node.cost_per_byte.store(250, Ordering::SeqCst);
+    let built = build().await.unwrap();
+    let (prepared, _) = prepared(&wallet, &built.id).await;
+    assert_eq!(prepared.protocol, NEXT);
+    assert_eq!(prepared.total_fee(), 577);
+    assert_eq!(prepared.expires_at_level, 998 + 900);
+    // Nothing is signed that the network no longer forges alike.
+    *node.forged.lock().unwrap() = other;
+    assert!(refusal(wallet.sign(&built).await).contains(NEXT));
+    *node.forged.lock().unwrap() = forged.into();
+    let signed = wallet.sign(&built).await.unwrap();
+    let payload = signed.signed_payload.as_deref().unwrap();
+    assert!(payload.starts_with(forged));
+    assert_signed_by_sender(payload);
 }
 
 /// A signed transfer is expired, its counter free and its rebroadcast
@@ -507,84 +546,89 @@ async fn a_signed_transfer_expires_with_the_final_block_that_could_include_it() 
     wallet.broadcast(&signed).await.unwrap();
 }
 
+/// One server's word does not expire a signed transfer where the network has
+/// another: the second must say so too, and while it cannot be asked nothing
+/// is settled. That the transfer still may land is one server's word. (The
+/// first answer decided.)
+#[tokio::test]
+async fn one_server_does_not_expire_a_signed_transfer() {
+    let (ahead, behind) = (Node::new(true), Node::new(true));
+    let (wallet, server) = wallet(&ahead).await;
+    let other = mock(behind.clone()).await;
+    let built = wallet.build(wallet.request(RECIPIENT, "1")).await.unwrap();
+    let signed = wallet.sign(&built).await.unwrap();
+    let service = &wallet.service;
+    let serve = |url: String| {
+        service.serve(vec![crate::service::ChainEndpoints {
+            capabilities: EndpointCapability::ALL.to_vec(),
+            chain_id: Chain::Tezos,
+            endpoints: vec![server.uri(), url],
+        }])
+    };
+    serve(other.uri()).await.unwrap();
+    let stored = service.load_send_artifact(signed.id.clone()).await.unwrap();
+    let expired = || service.signed_send_expired(Chain::Tezos, &stored);
+    let past = 998 + 600 + 3;
+    ahead.head.store(past, Ordering::SeqCst);
+    assert!(!expired().await.unwrap());
+    behind.head.store(past, Ordering::SeqCst);
+    assert!(expired().await.unwrap());
+    serve("http://127.0.0.1:1".into()).await.unwrap();
+    assert!(expired().await.is_err());
+}
+
 /// A transfer no status read finds closes as failed for its expiry once a
 /// node's head is two blocks past the last level that can include it (its
 /// branch's level, `max_operations_ttl` and one more) and the source's
 /// counter in the state that block left is still below the transfer's.
-/// Not before, not while the counter has reached the transfer's, and not
-/// when the indexer, asked after, finds the transfer: then it takes its
-/// outcome.
+/// Not before, and not while the counter has reached the transfer's.
 #[tokio::test]
 async fn a_transfer_closes_as_expired_only_on_the_whole_proof() {
     use crate::store::persistence_models::TransactionFailure;
     use crate::store::wallet_domain::TransactionStatus as Status;
-    for found in [None, Some(true), Some(false)] {
-        let node = Node::new(true);
-        let (wallet, server) = wallet(&node).await;
-        wallet.add_endpoint("tezos-rpc", &server.uri()).await;
-        wallet.add_endpoint("tzkt", &server.uri()).await;
-        let built = wallet
-            .build(wallet.request(RECIPIENT, "1.5"))
+    let node = Node::new(true);
+    let (wallet, server) = wallet(&node).await;
+    wallet.add_endpoint("tezos-rpc", &server.uri()).await;
+    wallet.add_endpoint("tzkt", &server.uri()).await;
+    let built = wallet
+        .build(wallet.request(RECIPIENT, "1.5"))
+        .await
+        .unwrap();
+    let signed = wallet.sign(&built).await.unwrap();
+    wallet.broadcast(&signed).await.unwrap();
+    let service = &wallet.service;
+    let poll = || async {
+        for tracker in service.status_trackers.write().await.values_mut() {
+            tracker.next_check_at_unix = 0.0;
+        }
+        service
+            .poll_pending_transactions(Chain::Tezos)
             .await
-            .unwrap();
-        let signed = wallet.sign(&built).await.unwrap();
-        wallet.broadcast(&signed).await.unwrap();
-        let service = &wallet.service;
-        let poll = || async {
-            for tracker in service.status_trackers.write().await.values_mut() {
-                tracker.next_check_at_unix = 0.0;
-            }
-            service
-                .poll_pending_transactions(Chain::Tezos)
-                .await
-                .unwrap()
-        };
-        let record = || async {
-            service
-                .transaction(built.id.clone())
-                .await
-                .unwrap()
-                .unwrap()
-        };
-        // Branch 998, so level 998 + 600 + 1 is the last that can include it.
-        let last = 998 + 600 + 1;
+            .unwrap()
+    };
+    let record = || async {
+        service
+            .transaction(built.id.clone())
+            .await
+            .unwrap()
+            .unwrap()
+    };
+    // Branch 998, so level 998 + 600 + 1 is the last that can include it.
+    let last = 998 + 600 + 1;
 
-        if found.is_none() {
-            // The block two below the head is short of that level.
-            node.head.store(last + 1, Ordering::SeqCst);
-            assert!(poll().await.is_empty());
-            assert_eq!(record().await.status, Status::Pending);
-            // The counter has reached the transfer's.
-            node.head.store(last + 2, Ordering::SeqCst);
-            node.counter.store(8, Ordering::SeqCst);
-            assert!(poll().await.is_empty());
-            assert_eq!(record().await.status, Status::Pending);
-        }
+    // The block two below the head is short of that level.
+    node.head.store(last + 1, Ordering::SeqCst);
+    assert!(poll().await.is_empty());
+    assert_eq!(record().await.status, Status::Pending);
+    // The counter has reached the transfer's.
+    node.head.store(last + 2, Ordering::SeqCst);
+    node.counter.store(8, Ordering::SeqCst);
+    assert!(poll().await.is_empty());
+    assert_eq!(record().await.status, Status::Pending);
 
-        node.head.store(last + 2, Ordering::SeqCst);
-        node.counter.store(7, Ordering::SeqCst);
-        if found.is_some() {
-            *node.found.lock().unwrap() = found;
-            // The status read finds nothing; the read after the window does.
-            *node.unfound_reads.lock().unwrap() = 1;
-        }
-        assert_eq!(poll().await.len(), 1);
-        let closed = record().await;
-        match found {
-            None => {
-                assert_eq!(closed.status, Status::Failed);
-                assert_eq!(closed.failure_reason, Some(TransactionFailure::Expired));
-            }
-            Some(applied) => {
-                let status = if applied {
-                    Status::Confirmed
-                } else {
-                    Status::Failed
-                };
-                assert_eq!(closed.status, status);
-                assert_ne!(closed.failure_reason, Some(TransactionFailure::Expired));
-                assert_eq!(closed.receipt_block_number, Some(1_599));
-            }
-        }
-    }
+    node.counter.store(7, Ordering::SeqCst);
+    assert_eq!(poll().await.len(), 1);
+    let closed = record().await;
+    assert_eq!(closed.status, Status::Failed);
+    assert_eq!(closed.failure_reason, Some(TransactionFailure::Expired));
 }

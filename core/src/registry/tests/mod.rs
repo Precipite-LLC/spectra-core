@@ -108,6 +108,23 @@ fn the_bitcoin_derived_networks_carry_their_nodes_parameters() {
         assert_eq!(chain.hosts_tokens(), chain.carries_ordinals(), "{chain}");
     }
     assert_eq!(Chain::Ecash.sighash_fork_id(), Some(0));
+    // A coin is on each network that had not split off by its block: no
+    // node of the three tells the others' signatures apart.
+    use Chain::{BitcoinCash, BitcoinSV, Ecash};
+    let coins: [(Chain, u64, &[Chain]); 9] = [
+        (BitcoinCash, 556_766, &[BitcoinSV, Ecash]),
+        (BitcoinCash, 661_647, &[Ecash]),
+        (BitcoinCash, 661_648, &[]),
+        (BitcoinSV, 556_766, &[BitcoinCash, Ecash]),
+        (BitcoinSV, 556_767, &[]),
+        (Ecash, 556_766, &[BitcoinCash, BitcoinSV]),
+        (Ecash, 661_647, &[BitcoinCash]),
+        (Ecash, 661_648, &[]),
+        (Chain::BitcoinGold, 1, &[]),
+    ];
+    for (chain, height, shared) in coins {
+        assert_eq!(chain.networks_sharing(height), shared, "{chain} {height}");
+    }
     assert_eq!(Chain::Ecash.cashaddr_prefix(), Some("ecash"));
     assert!(Chain::Ecash.fixed_utxo_address_versions().is_err());
     assert_eq!(Chain::Ecash.static_fee_units(), Some(1_000));
@@ -647,26 +664,23 @@ fn per_network_evm_transaction_rules() {
         ceilings,
         [
             (Chain::Avalanche, 1_000),
-            (Chain::Polygon, 5_000),
-            (Chain::Mantle, 50_000),
-            (Chain::Sei, 50_000),
-            (Chain::Celo, 20_000),
+            (Chain::Polygon, 10_000),
+            (Chain::Mantle, 5_000),
+            (Chain::Sei, 100_000),
             (Chain::Cronos, 5_000),
-            (Chain::Berachain, 10_000),
-            (Chain::Monad, 1_000),
+            (Chain::Berachain, 5_000),
+            (Chain::Monad, 5_000),
             (Chain::Kaia, 5_000),
             (Chain::Xdc, 10_000),
             (Chain::KavaEvm, 5_000),
             (Chain::Chiliz, 50_000),
-            (Chain::Arc, 10_000),
+            (Chain::Arc, 2_000),
             (Chain::Flare, 20_000),
             (Chain::Peaq, 100_000),
             (Chain::ZeroG, 2_000),
-            (Chain::BnbChainTestnet, 10_000),
-            (Chain::PolygonAmoy, 10_000),
-            (Chain::CronosTestnet, 1_000),
+            (Chain::PolygonAmoy, 5_000),
             (Chain::EthereumClassicMordor, 5_000),
-            (Chain::ZeroGGalileo, 50_000)
+            (Chain::ZeroGGalileo, 20_000)
         ]
     );
     let base_fee_ceilings: Vec<_> = Chain::all()
@@ -972,7 +986,25 @@ mod catalog_agreement_tests {
         ] {
             assert_eq!(chain.genesis_block_hash().unwrap(), hash, "{chain}");
         }
-        assert!(Chain::Dogecoin.genesis_block_hash().is_err());
+        // It starts from Bitcoin's, which does not tell it apart.
+        assert!(Chain::BitcoinCash.genesis_block_hash().is_err());
+    }
+
+    /// Every network read through an indexer that names no network but names
+    /// blocks has the block it is checked by. Peercoin's is checked by its
+    /// own rule.
+    #[test]
+    fn every_network_its_indexers_cannot_name_has_an_identity_block() {
+        use EndpointApi::{Blockbook, Blockcypher, Chronik, Esplora, UnisatOpenApi};
+        for chain in Chain::all().filter(|c| c.mainnet_counterpart() != Chain::Peercoin) {
+            let by_block = chain.compatible_endpoint_apis().into_iter().any(|api| {
+                matches!(
+                    api,
+                    Blockbook | Blockcypher | Chronik | Esplora | UnisatOpenApi
+                )
+            });
+            assert!(!by_block || chain.identity_block().is_ok(), "{chain}");
+        }
     }
 
     /// A chain id spelled from the variant's own name, so the check below has
@@ -989,7 +1021,7 @@ mod catalog_agreement_tests {
             (Chain::BnbChain, "bnb"),
             (Chain::OpBnb, "opbnb"),
             (Chain::ZkSyncEra, "zksync-era"),
-            (Chain::ZkSyncEraSepolia, "zksync-era-sepolia"),
+            (Chain::ZkSyncEraTestnet, "zksync-era-testnet"),
             (Chain::BitcoinTestnet4, "bitcoin-testnet-4"),
             (Chain::BnbChainTestnet, "bnb-testnet"),
             (Chain::ZeroGGalileo, "0g-galileo"),
@@ -1194,6 +1226,23 @@ mod zcash_schedule {
             Err(RegistryError::ZcashV5Inactive(1_687_103))
         );
         assert!(Chain::Bitcoin.zcash_consensus_branch(1).is_err());
+    }
+
+    /// A height under an upgrade whose first block is ahead of the device's
+    /// clock is no height the network has reached, whatever server states it.
+    #[test]
+    fn an_upgrade_ahead_of_the_clock_has_not_begun() {
+        for (chain, height, begins) in [
+            (Chain::Zcash, 3_543_405, 1_793_932_442),
+            (Chain::ZcashTestnet, 4_465_026, 1_791_138_105),
+        ] {
+            assert_eq!(
+                chain.zcash_upgrade_begun(height, begins - 1),
+                Err(RegistryError::ZcashUpgradeAhead(height))
+            );
+            assert_eq!(chain.zcash_upgrade_begun(height, begins), Ok(()));
+            assert_eq!(chain.zcash_upgrade_begun(height - 1, begins - 1), Ok(()));
+        }
     }
 
     /// A transaction expires 40 blocks past the next one, 120 from NU7, and

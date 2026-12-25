@@ -12,7 +12,7 @@ RECIPIENT = fixture('cardano-account.json')['accounts'][1]['addresses'][0]['addr
 SPACEBUDZ, SPACEBUD = 'd5e6bf0500378d4f0da4e8dde6becec7621cd8cbf5cbb9b87013d4cc', '537061636542756430'
 HANDLES, HANDLE = 'f0ff48bbb7bbe9d59a40f1ce90e9e9d0ff5002ec48f232b49ca0fb9a', '000de1402d2d302d2d'
 TOKEN = 'a' * 56
-PARAMS = dict(epoch_no=660, min_fee_a=44, min_fee_b=155381, coins_per_utxo_size='4310', max_tx_size=16384,
+PARAMS = dict(epoch_no=660, min_fee_a=44, min_fee_b=155381, min_fee_ref_script_cost_per_byte=15, coins_per_utxo_size='4310', max_tx_size=16384,
               max_val_size=5000)
 # What Koios says of each asset (asset_info, 2026-12-02): SpaceBud #0 under
 # label 721, the handle `$--0--` by its label 222 reference datum, and a

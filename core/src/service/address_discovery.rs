@@ -8,6 +8,29 @@ pub struct WalletAddressDiscovery {
     pub error: Option<String>,
 }
 
+/// A payment code and the wallet's own address it asks to be paid at.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, uniffi::Record)]
+#[serde(rename_all = "camelCase")]
+pub struct PaymentRequest {
+    /// The address the code names, as a screen shows it.
+    pub address: String,
+    /// What a QR code holds and a share sheet sends.
+    pub uri: String,
+}
+
+/// The network `chain` means for `wallet`: a mainnet of the wallet's own
+/// family names the wallet's network.
+fn network_of(
+    wallet: &crate::store::state::WalletState,
+    chain: crate::registry::Chain,
+) -> crate::registry::Chain {
+    if !chain.is_testnet() && wallet.family() == chain.mainnet_counterpart() {
+        wallet.chain_id
+    } else {
+        chain
+    }
+}
+
 /// How many unused addresses in a row end a branch's discovery: BIP-44's
 /// gap limit.
 pub(crate) const GAP_LIMIT: u32 = 20;
@@ -33,13 +56,7 @@ impl WalletService {
                     .ok_or_else(|| SpectraBridgeError::InvalidInput {
                         reason: "Wallet not found".into(),
                     })?;
-                // A mainnet of the wallet's own family names the wallet's network.
-                let network =
-                    if !chain.is_testnet() && wallet.family() == chain.mainnet_counterpart() {
-                        wallet.chain_id
-                    } else {
-                        chain
-                    };
+                let network = network_of(wallet, chain);
                 (
                     wallet.id.clone(),
                     network,
@@ -77,6 +94,44 @@ impl WalletService {
             Ok(Some(address))
         })
         .await
+    }
+
+    /// The payment code asking for `amount` of `chain`'s coin, and `memo`, at
+    /// the wallet's receive address, which it reserves as
+    /// [`Self::receive_address`] does. The address is core's own, so the code
+    /// cannot name another wallet's or a stale one.
+    pub async fn wallet_payment_request(
+        &self,
+        wallet_id: String,
+        chain: crate::registry::Chain,
+        amount: Option<String>,
+        memo: Option<crate::send::payment_memo::PaymentMemo>,
+    ) -> Result<PaymentRequest, SpectraBridgeError> {
+        let network = {
+            let state = self.wallet_state.read().await;
+            let wallet = state
+                .wallets
+                .iter()
+                .find(|wallet| wallet.id == wallet_id)
+                .ok_or_else(|| SpectraBridgeError::InvalidInput {
+                    reason: "Wallet not found".into(),
+                })?;
+            network_of(wallet, chain)
+        };
+        let address = self
+            .receive_address(wallet_id, network, true)
+            .await?
+            .ok_or_else(|| SpectraBridgeError::invalid("Wallet has no address on this network"))?;
+        let uri = crate::send::scanned_payment::payment_request_uri(
+            network,
+            address.clone(),
+            amount,
+            memo,
+        )?;
+        Ok(PaymentRequest {
+            address: crate::amount::presentation::display_address(network, address),
+            uri,
+        })
     }
 }
 

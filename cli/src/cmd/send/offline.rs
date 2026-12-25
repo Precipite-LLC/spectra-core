@@ -1,6 +1,7 @@
-//! The composer's arithmetic and parsing, with no key, store or network:
-//! each is a pure function of its arguments, so it runs against an empty
-//! data directory.
+//! The composer's arithmetic and parsing, with no key or network. Only two
+//! read the store: `scan`, for the decimals of the token it is given, and
+//! `request`, for the wallet's address. The rest are pure functions of their
+//! arguments.
 
 use clap::Args;
 use colored::Colorize as _;
@@ -9,9 +10,11 @@ use spectra_core::send::ethereum::{
     EvmCustomFeeConfiguration, EvmSendOverridesInput, parse_evm_custom_fees, parse_evm_nonce,
 };
 use spectra_core::send::payment_memo::PaymentMemo;
+use spectra_core::service::PaymentRequest;
 
 use super::MemoArgs;
 use crate::cmd::resolve_chain;
+use crate::ctx::{Ctx, WalletArg};
 use crate::error::{CliError, CliResult};
 use crate::out::{self, Out, Report};
 
@@ -137,7 +140,8 @@ pub struct ScanArgs {
     #[arg(long)]
     chain: String,
     /// Contract of the token being sent; the network's coin when omitted. A
-    /// code that asks for another asset is refused.
+    /// code that asks for another asset is refused, and one that counts in
+    /// the token's smallest units gives an amount where the token is tracked.
     #[arg(long)]
     token: Option<String>,
     /// The scanned text — a bare address or a payment URI.
@@ -151,6 +155,8 @@ struct ScanReport {
     address: String,
     amount: Option<String>,
     memo: Option<PaymentMemo>,
+    memo_locked: bool,
+    expires_at: Option<u64>,
     further_payments: Vec<spectra_core::send::SendPayment>,
 }
 
@@ -165,6 +171,12 @@ impl Report for ScanReport {
         if let Some(memo) = &self.memo {
             out::field("memo", &memo.value);
         }
+        if self.memo_locked {
+            out::field("memo is", "the payee's; send it unchanged");
+        }
+        if let Some(expires_at) = self.expires_at {
+            out::field("expires at", &format!("{expires_at} (Unix seconds)"));
+        }
         for payment in &self.further_payments {
             let memo = payment
                 .memo
@@ -178,23 +190,24 @@ impl Report for ScanReport {
     }
 }
 
-/// The recipient, the amount and memo the code asks for, and a ZIP-321
-/// code's further payments. Exit 3 when the payload carries no address this
+/// The recipient, the amount and memo the code asks for, when it expires, and
+/// a ZIP-321 code's further payments. Exit 3 when the payload carries no address this
 /// chain accepts or asks for something else, so a script can assert the
 /// refusal.
-pub fn scan(out: Out, args: ScanArgs) -> CliResult<()> {
+pub fn scan(ctx: &Ctx, out: Out, args: ScanArgs) -> CliResult<()> {
     let chain = resolve_chain(&args.chain)?;
-    let payment = spectra_core::send::scanned_payment::read_scanned_payment(
-        chain,
-        args.token,
-        args.payload.clone(),
-    )?;
+    let service = ctx.offline_service()?;
+    let payment =
+        ctx.rt
+            .block_on(service.read_scanned_payment(chain, args.token, args.payload.clone()))?;
     out.report(&ScanReport {
         chain: chain.str_id(),
         payload: args.payload,
         address: payment.address,
         amount: payment.amount,
         memo: payment.memo,
+        memo_locked: payment.memo_locked,
+        expires_at: payment.expires_at,
         further_payments: payment.further_payments,
     })
 }
@@ -202,12 +215,8 @@ pub fn scan(out: Out, args: ScanArgs) -> CliResult<()> {
 /// The receive page's request, without a screen: what its QR code holds.
 #[derive(Args)]
 pub struct RequestArgs {
-    /// Chain the address is on.
-    #[arg(long)]
-    chain: String,
-    /// The receiving address.
-    #[arg(long)]
-    address: String,
+    #[command(flatten)]
+    wallet: WalletArg,
     /// The amount of the network's coin to ask for.
     #[arg(long)]
     amount: Option<String>,
@@ -218,28 +227,30 @@ pub struct RequestArgs {
 #[derive(Serialize)]
 struct RequestReport {
     chain: &'static str,
-    uri: String,
+    #[serde(flatten)]
+    request: PaymentRequest,
 }
 
 impl Report for RequestReport {
     fn render(&self) {
         println!();
-        println!("  {}", self.uri);
+        println!("  {}", self.request.uri);
     }
 }
 
-/// Exit 3 when the network has no request format, or the address, amount or
-/// memo is not one it takes.
-pub fn request(out: Out, args: RequestArgs) -> CliResult<()> {
-    let chain = resolve_chain(&args.chain)?;
-    let uri = spectra_core::send::scanned_payment::payment_request_uri(
-        chain,
-        args.address,
+/// Exit 3 when the network has no request format, or the amount or memo is
+/// not one it takes.
+pub fn request(ctx: &Ctx, out: Out, args: RequestArgs) -> CliResult<()> {
+    let wallet = args.wallet.find(ctx)?;
+    let service = ctx.offline_service()?;
+    let request = ctx.rt.block_on(service.wallet_payment_request(
+        wallet.id,
+        wallet.chain_id,
         args.amount,
         args.memo.memo(),
-    )?;
+    ))?;
     out.report(&RequestReport {
-        chain: chain.str_id(),
-        uri,
+        chain: wallet.chain_id.str_id(),
+        request,
     })
 }

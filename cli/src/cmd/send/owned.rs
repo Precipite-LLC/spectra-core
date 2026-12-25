@@ -46,6 +46,9 @@ pub struct OwnedSendArgs {
     /// default.
     #[arg(long, value_enum, value_name = "PRIORITY")]
     priority: Option<Priority>,
+    /// When the scanned code this pays expires, as `send scan` gives it.
+    #[arg(long, value_name = "UNIX_SECONDS")]
+    expires_at: Option<u64>,
 }
 
 #[derive(Clone, Copy, clap::ValueEnum)]
@@ -110,6 +113,7 @@ impl OwnedSendArgs {
             destination: self.to,
             overrides: None,
             memo: self.memo.memo(),
+            expires_at: self.expires_at,
             options: (options != SendOptions::default()).then_some(options),
         })
     }
@@ -234,17 +238,27 @@ impl Report for PreviewReport {
         if let Some(basis) = &preview.fee_basis {
             out::wide_field(12, "fee basis", &basis.to_string());
         }
-        if let SendFeeTerms::Evm { terms } = &preview.terms {
-            out::wide_field(
-                12,
-                "max fee",
-                &format!("{} gwei", terms.max_fee_per_gas_gwei),
-            );
-            out::wide_field(
-                12,
-                "priority fee",
-                &format!("{} gwei", terms.max_priority_fee_per_gas_gwei),
-            );
+        match &preview.terms {
+            SendFeeTerms::Evm { terms } => {
+                out::wide_field(
+                    12,
+                    "max fee",
+                    &format!("{} gwei", terms.max_fee_per_gas_gwei),
+                );
+                out::wide_field(
+                    12,
+                    "priority fee",
+                    &format!("{} gwei", terms.max_priority_fee_per_gas_gwei),
+                );
+            }
+            SendFeeTerms::Budget { maximum_fee } => {
+                out::wide_field(12, "max fee", &format!("{maximum_fee} {symbol}"));
+            }
+            SendFeeTerms::Utxo {
+                unlisted_balance: Some(balance),
+                ..
+            } => out::wide_field(12, "not counted", &unlisted_text(balance, symbol)),
+            SendFeeTerms::Flat | SendFeeTerms::Utxo { .. } => {}
         }
         if let Some(check) = &quote.recipient
             && check.is_own_address
@@ -255,6 +269,14 @@ impl Report for PreviewReport {
             println!("  {} {}", out::fail_mark(), refusal);
         }
     }
+}
+
+/// What the coins an Ordinals indexer did not list are worth, and why no send
+/// takes them.
+fn unlisted_text(balance: &str, symbol: &str) -> String {
+    format!(
+        "{balance} {symbol} in coins the Ordinals indexer does not list, which may carry inscriptions or runes"
+    )
 }
 
 pub fn preview(ctx: &Ctx, out: Out, args: PreviewArgs) -> CliResult<()> {
@@ -294,6 +316,22 @@ impl Report for QuoteReport {
                     request.chain_id.entry().fee_symbol
                 ),
             );
+            if let SendFeeTerms::Budget { maximum_fee } = &preview.terms {
+                out::field(
+                    "max fee",
+                    &format!("{maximum_fee} {}", request.chain_id.entry().fee_symbol),
+                );
+            }
+            if let SendFeeTerms::Utxo {
+                unlisted_balance: Some(balance),
+                ..
+            } = &preview.terms
+            {
+                out::field(
+                    "not counted",
+                    &unlisted_text(balance, &request.chain_id.entry().fee_symbol),
+                );
+            }
         }
         for warning in &quote.warnings {
             out::field("warning", &super::warning_text(warning));

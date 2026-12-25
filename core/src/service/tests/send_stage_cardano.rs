@@ -19,13 +19,13 @@ fn vector() -> Value {
 }
 
 /// What the Koios node says: its network's magic, the tip's slot, whether
-/// the wallet's 1.17 ADA output has since gained a native asset, and whether
-/// it holds 50 ADA and a token more beside a reference script.
+/// the wallet's 1.17 ADA output has since gained a native asset, and the
+/// reference script beside which it holds 50 ADA and a token more, if any.
 struct Koios {
     magic: &'static str,
     tip: u64,
     changed: bool,
-    reference_script: bool,
+    reference_script: Option<Value>,
 }
 
 const MAINNET: &str = "764824073";
@@ -37,9 +37,10 @@ async fn koios(live: Arc<Mutex<Koios>>) -> wiremock::MockServer {
         let asset = json!({"policy_id": "a".repeat(56), "asset_name": "01", "quantity": "1"});
         Some(match url.path() {
             "/epoch_params" => json!([{"epoch_no": 660, "min_fee_a": 44, "min_fee_b": 155381,
+                "min_fee_ref_script_cost_per_byte": 15,
                 "coins_per_utxo_size": "4310", "max_tx_size": 16384, "max_val_size": 5000}]),
             "/genesis" => json!([{"networkmagic": live.magic, "networkid": "Mainnet"}]),
-            "/tip" => json!([{"abs_slot": live.tip}]),
+            "/tip" => json!([{"abs_slot": live.tip, "block_height": live.tip / 20}]),
             // The account has used no address but the wallet's own.
             "/account_addresses" => json!([]),
             // No address has been used, and no asset is described or
@@ -54,11 +55,11 @@ async fn koios(live: Arc<Mutex<Koios>>) -> wiremock::MockServer {
                         "reference_script": null,
                         "asset_list": if live.changed { json!([asset]) } else { json!([]) }},
                 ]);
-                if live.reference_script {
+                if let Some(script) = &live.reference_script {
                     outputs.as_array_mut().unwrap().push(json!({
                         "address": body["_addresses"][0], "tx_hash": "22".repeat(32), "tx_index": 0,
                         "value": "50000000", "is_spent": false, "asset_list": [asset],
-                        "reference_script": {"hash": "ab".repeat(28), "size": null, "type": "timelock"},
+                        "reference_script": script,
                     }));
                 }
                 crate::api::koios::listed(url, outputs)
@@ -82,7 +83,7 @@ async fn wallet(tip: u64) -> (Wallet, wiremock::MockServer, Arc<Mutex<Koios>>) {
         magic: MAINNET,
         tip,
         changed: false,
-        reference_script: false,
+        reference_script: None,
     }));
     let server = koios(live.clone()).await;
     let wallet = Wallet::import(
@@ -109,14 +110,15 @@ async fn a_cardano_transaction_lives_7200_slots_past_the_tip() {
     assert_eq!(prepared["Cardano"]["ttl"], 8_200);
 }
 
-/// An output that carries a reference script is never selected, since Conway
-/// charges its spend for the script's bytes: a send the others fund leaves it,
-/// and one they do not says how much ADA, or that the token, is in it. An
-/// NFT's or a token's output beside it is spent as ever.
+/// An output whose reference script Koios's answer does not measure is never
+/// selected, since Conway charges its spend for the script's bytes: a send the
+/// others fund leaves it, and one they do not says how much ADA, or that the
+/// token, is in it. An NFT's or a token's output beside it is spent as ever.
 #[tokio::test]
-async fn an_output_with_a_reference_script_is_held_back_and_named() {
+async fn an_output_with_an_unmeasured_reference_script_is_held_back_and_named() {
     let (wallet, _server, live) = wallet(1_000).await;
-    live.lock().unwrap().reference_script = true;
+    live.lock().unwrap().reference_script =
+        Some(json!({"hash": "ab".repeat(28), "size": null, "type": "timelock"}));
     let built = wallet
         .build(wallet.request(&recipient(), "1"))
         .await
@@ -146,6 +148,32 @@ async fn an_output_with_a_reference_script_is_held_back_and_named() {
         error.to_string(),
         "Not enough of this token can be sent: some is in an output that carries a reference script, which Spectra does not spend."
     );
+}
+
+/// One it does measure, a native script as Koios gives it, funds a send the
+/// other outputs cannot, and signs.
+#[tokio::test]
+async fn an_output_with_a_measured_reference_script_is_spent() {
+    let (wallet, _server, live) = wallet(1_000).await;
+    live.lock().unwrap().reference_script = Some(json!({
+        "hash": "02f68378e37af4545d027d0a9fa5581ac682897a3fc1f6d8f936ed2b",
+        "type": "timelock", "size": null, "bytes": null,
+        "value": {"type": "sig",
+            "keyHash": "89d555c7a028bc560ea44e52a81c866088566f3a99c9989a5a183940"},
+    }));
+    let built = wallet
+        .build(wallet.request(&recipient(), "5"))
+        .await
+        .unwrap();
+    let prepared = wallet.service.prepared_json(&built).await;
+    let inputs = prepared["Cardano"]["inputs"].as_array().unwrap();
+    assert!(
+        inputs
+            .iter()
+            .any(|input| input["tx_hash"] == "22".repeat(32) && input["script_size"] == 32),
+        "{inputs:?}"
+    );
+    wallet.sign(&built).await.unwrap();
 }
 
 /// A quote prices the transaction the build makes of the recipient, amount
@@ -184,6 +212,7 @@ async fn a_cardano_send_is_quoted_as_built_and_refused_above_its_quote() {
             destination: recipient(),
             overrides: None,
             memo: memo.clone(),
+            expires_at: None,
             options: None,
         };
         let review = wallet
@@ -345,6 +374,7 @@ async fn a_cardano_wallet_spends_from_its_accounts_other_addresses() {
     let server = node_at(move |url, body| {
         Some(match url.path() {
             "/epoch_params" => json!([{"epoch_no": 660, "min_fee_a": 44, "min_fee_b": 155381,
+                "min_fee_ref_script_cost_per_byte": 15,
                 "coins_per_utxo_size": "4310", "max_tx_size": 16384, "max_val_size": 5000}]),
             "/genesis" => json!([{"networkmagic": MAINNET, "networkid": "Mainnet"}]),
             "/tip" => json!([{"abs_slot": 0}]),
@@ -418,8 +448,9 @@ async fn a_cardano_wallet_spends_from_its_accounts_other_addresses() {
 /// A transaction no status read finds closes as failed for its expiry once
 /// the tip is Cardano's stability window past its `ttl` and a node holds an
 /// input of it unspent. Not before, not while its inputs are spent or
-/// unknown to the node, and not when the node, asked after, finds the
-/// transaction: then it takes its outcome.
+/// unknown to the node, not by an answer of a server short of that tip, and
+/// not when the node, asked after, finds the transaction: then it takes its
+/// outcome.
 #[tokio::test]
 async fn a_transaction_closes_as_expired_only_on_the_whole_proof() {
     use crate::store::persistence_models::TransactionFailure;
@@ -448,7 +479,7 @@ async fn a_transaction_closes_as_expired_only_on_the_whole_proof() {
                         let spent = (*asked.lock().unwrap())?;
                         Some(json!({"address": "addr", "tx_hash": hash,
                             "tx_index": index.parse::<u64>().ok()?, "value": "1170000",
-                            "is_spent": spent, "asset_list": []}))
+                            "is_spent": spent, "asset_list": [], "block_height": 7}))
                     })
                     .collect();
                 ResponseTemplate::new(200).set_body_json(rows)
@@ -467,6 +498,28 @@ async fn a_transaction_closes_as_expired_only_on_the_whole_proof() {
                 } else {
                     json!([])
                 })
+            })
+            .with_priority(1)
+            .mount(&server)
+            .await;
+        // The height of the server that looks transactions up, which has
+        // every one but this.
+        let height = Arc::new(Mutex::new(0));
+        let (read, unknown) = (height.clone(), hash.clone());
+        Mock::given(path("/tx_status"))
+            .respond_with(move |request: &wiremock::Request| {
+                let body: Value = serde_json::from_slice(&request.body).unwrap();
+                let since = *read.lock().unwrap() - 7;
+                let rows: Vec<Value> = body["_tx_hashes"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .map(|hash| {
+                        let known = hash.as_str() != Some(unknown.as_str());
+                        json!({"tx_hash": hash, "num_confirmations": known.then_some(since)})
+                    })
+                    .collect();
+                ResponseTemplate::new(200).set_body_json(rows)
             })
             .with_priority(1)
             .mount(&server)
@@ -491,20 +544,23 @@ async fn a_transaction_closes_as_expired_only_on_the_whole_proof() {
                 .unwrap()
         };
         // Built at slot 1,000, so its `ttl` is 8,200.
-        let settled = 8_200 + 129_600;
+        let settled: u64 = 8_200 + 129_600;
         if !found {
-            for (tip, state) in [
-                (settled - 1, Some(false)),
-                (settled, Some(true)),
-                (settled, None),
+            for (tip, state, at) in [
+                (settled - 1, Some(false), settled / 20),
+                (settled, Some(true), settled / 20),
+                (settled, None, settled / 20),
+                (settled, Some(false), settled / 20 - 1),
             ] {
                 live.lock().unwrap().tip = tip;
                 *spent.lock().unwrap() = state;
-                assert!(poll().await.is_empty(), "{tip} {state:?}");
+                *height.lock().unwrap() = at;
+                assert!(poll().await.is_empty(), "{tip} {state:?} {at}");
                 assert_eq!(record().await.status, Status::Pending);
             }
         }
         live.lock().unwrap().tip = settled;
+        *height.lock().unwrap() = settled / 20;
         *spent.lock().unwrap() = Some(found);
         assert_eq!(poll().await.len(), 1);
         let closed = record().await;

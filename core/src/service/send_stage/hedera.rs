@@ -4,11 +4,13 @@
 //! Every read is made of one mirror node verified as the network's, so the
 //! account, its key, the recipient, the exchange rate and the network time
 //! come from the same place. The consensus nodes a transfer is signed for
-//! come from the address book its submission will read.
+//! are the reviewed ones (`catalog::hedera_nodes`) the network's address
+//! book still lists.
 use std::sync::Arc;
 
-use super::protocols::{StagedAmount, require_reviewed_fee};
+use super::protocols::{StagedAmount, require_reviewed_fee, within_chain_time};
 use super::*;
+use crate::api::error::ApiError;
 use crate::api::hedera_mirror::{HederaAccount, HederaAccountKey, HederaMirrorClient};
 use crate::derivation::hedera::{HederaAccountId, HederaPublicKey};
 use crate::send::hedera::HederaTransferTerms;
@@ -135,10 +137,10 @@ fn pick_nodes(nodes: &[HederaAccountId], count: usize) -> Vec<HederaAccountId> {
 const CLOCK_TOLERANCE_SECS: u64 = 30;
 
 /// How long after a transfer's validity ends, in seconds, both this device's
-/// clock and a mirror node's newest consensus time must be before that
-/// mirror node's word that it has no such transaction closes the send: a
-/// mirror node answers from replicas, which can lag the one that stated the
-/// time.
+/// clock and the consensus time a mirror node's answer is dated by must be
+/// before its not listing the transfer closes the send: a mirror node may
+/// read the two from replicas of one database, one a little behind the
+/// other.
 const UNLANDED_MARGIN_SECS: i64 = 60;
 
 /// This device's clock, in whole seconds since the Unix epoch.
@@ -163,13 +165,7 @@ fn valid_start(
     network: crate::api::hedera_mirror::HederaTimestamp,
     device: i64,
 ) -> Result<(i64, i32), SpectraBridgeError> {
-    let apart = network.seconds.abs_diff(device);
-    if apart > CLOCK_TOLERANCE_SECS {
-        return Err(SpectraBridgeError::failed(
-            "This device's clock is %@ seconds from %@'s network time; check the clock and the network's endpoint.",
-            [apart.to_string(), chain.chain_display_name().to_string()],
-        ));
-    }
+    within_chain_time(chain, network.seconds, device, CLOCK_TOLERANCE_SECS)?;
     Ok((
         network.seconds.min(device).saturating_sub(1),
         (rand::random::<u32>() % 1_000_000_000) as i32,
@@ -222,9 +218,9 @@ impl WalletService {
         let books = self
             .endpoints_for(chain, &[EndpointCapability::Broadcast])
             .await?;
-        let nodes = crate::api::hedera_hapi::HederaHapiClient::new(books)
+        let nodes = crate::api::hedera_hapi::HederaHapiClient::new(chain, books)
             .fetch_nodes()
-            .await?;
+            .await;
         let nodes: Vec<HederaAccountId> = nodes.into_iter().map(|node| node.account).collect();
         let nodes = pick_nodes(&nodes, crate::registry::HEDERA_SUBMISSION_NODES);
         let amount = staged.amount;
@@ -363,30 +359,29 @@ impl WalletService {
             return Ok(false);
         };
         let start = valid_start_seconds(transaction_id)?;
-        let eps = self
-            .hedera_mirrors(chain, &[EndpointCapability::Verification])
-            .await?;
-        let now = crate::api::http::race(&eps, |endpoint| async move {
-            let client = HederaMirrorClient::new(Arc::new(vec![endpoint]));
-            client.fetch_network_time().await
+        let end = start.saturating_add(crate::registry::HEDERA_TRANSACTION_VALID_SECS);
+        self.agreed_expiry(chain, |node| async move {
+            let now = HederaMirrorClient::new(node).fetch_network_time().await?;
+            Ok(now.seconds >= end)
         })
-        .await?;
-        Ok(now.seconds >= start.saturating_add(crate::registry::HEDERA_TRANSACTION_VALID_SECS))
+        .await
     }
 
     /// Whether a signed transfer that a status read did not find landed:
     /// once its valid start and duration are [`UNLANDED_MARGIN_SECS`] behind
-    /// both this device's clock and a verified mirror node's newest consensus
-    /// time, that mirror node, asked next, has it or proves it never reached
-    /// consensus. A transfer reaches consensus within its validity or fails,
-    /// and a mirror node stores a record file's transactions with the file.
-    /// Open while either clock is short of that, or while no mirror node has
-    /// reached it.
+    /// this device's clock, one answer of a verified mirror node dated that
+    /// far past them too lists it or proves it never reached consensus
+    /// ([`HederaMirrorClient::fetch_dated_status`]). A transfer reaches
+    /// consensus within its validity or fails, and a mirror node stores a
+    /// record file's transactions with the file. Open while either is short
+    /// of that: the answer is dated by the network's balance snapshot, which
+    /// can be some minutes old.
     pub(in crate::service) async fn hedera_unlanded(
         &self,
         chain: Chain,
         stored: &StoredSend,
     ) -> Result<crate::service::pending_status::UnlandedSend, SpectraBridgeError> {
+        use crate::api::transaction_status::TransactionStatus;
         use crate::service::pending_status::UnlandedSend;
         let Some(transaction_id) = stored
             .submission
@@ -395,7 +390,12 @@ impl WalletService {
         else {
             return Ok(UnlandedSend::Open);
         };
-        let closes = valid_start_seconds(transaction_id)?
+        let PreparedPayload::Hedera(prepared) = &stored.prepared else {
+            return Ok(UnlandedSend::Open);
+        };
+        let payer = HederaAccountId::parse(chain, &prepared.payer)?;
+        let start = valid_start_seconds(transaction_id)?;
+        let closes = start
             .saturating_add(crate::registry::HEDERA_TRANSACTION_VALID_SECS)
             .saturating_add(UNLANDED_MARGIN_SECS);
         if device_seconds() < closes {
@@ -404,23 +404,21 @@ impl WalletService {
         let eps = self
             .hedera_mirrors(chain, &[EndpointCapability::Verification])
             .await?;
-        UnlandedSend::prove(&eps, |endpoint| async move {
-            let client = HederaMirrorClient::new(Arc::new(vec![endpoint]));
-            if client.fetch_network_time().await?.seconds < closes {
-                return Err(SpectraBridgeError::failure(
-                    "Hedera mirror node has not reached the transfer's expiry",
+        Ok(UnlandedSend::prove(&eps, |endpoint| async move {
+            let (status, read) = HederaMirrorClient::new(Arc::new(vec![endpoint]))
+                .fetch_dated_status(payer, transaction_id, start)
+                .await?;
+            if status != TransactionStatus::Pending {
+                return Ok(UnlandedSend::Landed(status));
+            }
+            if read.seconds < closes {
+                return Err(ApiError::rejected(
+                    "Hedera mirror node's answer is not past the transfer's expiry",
                 ));
             }
-            Ok(
-                match client.fetch_transaction_status(transaction_id).await? {
-                    crate::api::transaction_status::TransactionStatus::Pending => {
-                        UnlandedSend::Expired
-                    }
-                    status => UnlandedSend::Landed(status),
-                },
-            )
+            Ok(UnlandedSend::Expired)
         })
-        .await
+        .await?)
     }
 
     /// A Hedera send's quote: the most a transfer's fee can be at the

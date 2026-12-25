@@ -71,7 +71,7 @@ fn number(value: &Value) -> Result<u128, ApiError> {
 impl SubstrateClient {
     async fn asset_details(
         &self,
-        metadata: &metadata::Metadata,
+        metadata: &metadata::Layout,
         id: u32,
         at: &str,
     ) -> Result<AssetDetails, ApiError> {
@@ -93,7 +93,7 @@ impl SubstrateClient {
 
     async fn asset_holding(
         &self,
-        metadata: &metadata::Metadata,
+        metadata: &metadata::Layout,
         id: u32,
         account: &[u8; 32],
         at: &str,
@@ -119,7 +119,7 @@ impl SubstrateClient {
     /// has none to read, and its amounts cannot be scaled: refused.
     async fn asset_decimals_at(
         &self,
-        metadata: &metadata::Metadata,
+        metadata: &metadata::Layout,
         id: u32,
         at: &str,
     ) -> Result<u8, ApiError> {
@@ -165,16 +165,16 @@ impl SubstrateClient {
     ) -> Result<Vec<Result<(u128, u8), ApiError>>, ApiError> {
         crate::api::http::race(&self.rpc_endpoints, |endpoint| async move {
             let node = Self::new(std::sync::Arc::new(vec![endpoint]));
-            let (context, metadata) = node.pinned_runtime(chain).await?;
-            let at = &context.block_hash;
+            let (block_hash, layout) = node.pinned_layout(chain).await?;
+            let at = &block_hash;
             let mut balances = Vec::with_capacity(ids.len());
             for &id in ids {
                 balances.push(
                     async {
-                        node.asset_details(&metadata, id, at).await?;
-                        let decimals = node.asset_decimals_at(&metadata, id, at).await?;
+                        node.asset_details(&layout, id, at).await?;
+                        let decimals = node.asset_decimals_at(&layout, id, at).await?;
                         let balance = node
-                            .asset_holding(&metadata, id, holder, at)
+                            .asset_holding(&layout, id, holder, at)
                             .await?
                             .map_or(0, |holding| holding.balance);
                         Ok((balance, decimals))
@@ -191,11 +191,9 @@ impl SubstrateClient {
     pub async fn fetch_asset_decimals(&self, chain: Chain, id: u32) -> Result<u8, ApiError> {
         crate::api::http::race(&self.rpc_endpoints, |endpoint| async move {
             let node = Self::new(std::sync::Arc::new(vec![endpoint]));
-            let (context, metadata) = node.pinned_runtime(chain).await?;
-            node.asset_details(&metadata, id, &context.block_hash)
-                .await?;
-            node.asset_decimals_at(&metadata, id, &context.block_hash)
-                .await
+            let (block_hash, layout) = node.pinned_layout(chain).await?;
+            node.asset_details(&layout, id, &block_hash).await?;
+            node.asset_decimals_at(&layout, id, &block_hash).await
         })
         .await
     }

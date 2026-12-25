@@ -44,6 +44,7 @@ pub mod blockscout;
 pub mod chronik;
 pub mod cosmos_rest;
 pub mod esplora;
+pub mod evm_approvals;
 pub mod evm_json_rpc;
 pub mod evm_nft;
 pub(crate) mod evm_safe;

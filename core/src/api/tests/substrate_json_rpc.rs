@@ -52,6 +52,109 @@ pub(crate) fn metadata_result(chain: Chain) -> Value {
     ))
 }
 
+/// The fixture's runtime as metadata `version` declares it: the types,
+/// storage, constants, calls and events of its V15, laid out by
+/// `frame-metadata`'s own V14 or V16.
+pub(crate) fn metadata_as(chain: Chain, version: u32) -> Vec<u8> {
+    use frame_metadata::v16::{EnumDeprecationInfo, ItemDeprecationInfo::NotDeprecated};
+    use frame_metadata::{RuntimeMetadata, RuntimeMetadataPrefixed, v14, v16};
+    let prefixed = RuntimeMetadataPrefixed::decode(&mut &fixture(chain)[..]).unwrap();
+    let RuntimeMetadata::V15(metadata) = prefixed.1 else {
+        panic!("fixture is not V15");
+    };
+    let metadata = match version {
+        14 => RuntimeMetadata::V14(v14::RuntimeMetadataV14 {
+            types: metadata.types,
+            pallets: metadata
+                .pallets
+                .into_iter()
+                .map(|pallet| v14::PalletMetadata {
+                    name: pallet.name,
+                    storage: pallet.storage,
+                    calls: pallet.calls,
+                    event: pallet.event,
+                    constants: pallet.constants,
+                    error: pallet.error,
+                    index: pallet.index,
+                })
+                .collect(),
+            extrinsic: v14::ExtrinsicMetadata {
+                ty: 0.into(),
+                version: 4,
+                signed_extensions: Vec::new(),
+            },
+            ty: 0.into(),
+        }),
+        15 => return fixture(chain).to_vec(),
+        16 => RuntimeMetadata::V16(v16::RuntimeMetadataV16 {
+            types: metadata.types,
+            pallets: metadata
+                .pallets
+                .into_iter()
+                .map(|pallet| v16::PalletMetadata {
+                    name: pallet.name,
+                    storage: pallet.storage.map(|storage| v16::PalletStorageMetadata {
+                        prefix: storage.prefix,
+                        entries: storage
+                            .entries
+                            .into_iter()
+                            .map(|entry| v16::StorageEntryMetadata {
+                                name: entry.name,
+                                modifier: entry.modifier,
+                                ty: entry.ty,
+                                default: entry.default,
+                                docs: entry.docs,
+                                deprecation_info: NotDeprecated,
+                            })
+                            .collect(),
+                    }),
+                    calls: pallet.calls.map(|calls| v16::PalletCallMetadata {
+                        ty: calls.ty,
+                        deprecation_info: EnumDeprecationInfo::nothing_deprecated(),
+                    }),
+                    event: pallet.event.map(|event| v16::PalletEventMetadata {
+                        ty: event.ty,
+                        deprecation_info: EnumDeprecationInfo::nothing_deprecated(),
+                    }),
+                    constants: pallet
+                        .constants
+                        .into_iter()
+                        .map(|constant| v16::PalletConstantMetadata {
+                            name: constant.name,
+                            ty: constant.ty,
+                            value: constant.value,
+                            docs: constant.docs,
+                            deprecation_info: NotDeprecated,
+                        })
+                        .collect(),
+                    error: pallet.error.map(|error| v16::PalletErrorMetadata {
+                        ty: error.ty,
+                        deprecation_info: EnumDeprecationInfo::nothing_deprecated(),
+                    }),
+                    associated_types: Vec::new(),
+                    view_functions: Vec::new(),
+                    index: pallet.index,
+                    docs: pallet.docs,
+                    deprecation_info: NotDeprecated,
+                })
+                .collect(),
+            extrinsic: v16::ExtrinsicMetadata {
+                versions: vec![4],
+                address_ty: metadata.extrinsic.address_ty,
+                call_ty: metadata.extrinsic.call_ty,
+                signature_ty: metadata.extrinsic.signature_ty,
+                transaction_extensions_by_version: Default::default(),
+                transaction_extensions: Vec::new(),
+            },
+            apis: Vec::new(),
+            outer_enums: metadata.outer_enums,
+            custom: metadata.custom,
+        }),
+        _ => panic!("no metadata version {version}"),
+    };
+    RuntimeMetadataPrefixed(frame_metadata::META_RESERVED, metadata).encode()
+}
+
 /// [`metadata_result`] of the same runtime naming itself `name` at version
 /// `spec` in its `System::Version`, `sp_version::RuntimeVersion`'s SCALE
 /// layout, as after a runtime upgrade.
@@ -137,6 +240,9 @@ struct State {
     finalized: u64,
     /// `state_getRuntimeVersion`'s answer.
     version: Value,
+    /// The metadata versions the runtime API serves; with none it has no
+    /// such API, and `state_getMetadata` answers V14 either way.
+    serves: Vec<u32>,
 }
 
 /// The finalized head's hash in `node`.
@@ -151,6 +257,7 @@ async fn node(chain: Chain) -> (SubstrateClient, Arc<Mutex<State>>, MockServer) 
         best: 100,
         finalized: 100,
         version: runtime_version_result(chain),
+        serves: vec![14, 15, 16],
     }));
     let server = MockServer::start().await;
     let copy = state.clone();
@@ -158,6 +265,7 @@ async fn node(chain: Chain) -> (SubstrateClient, Arc<Mutex<State>>, MockServer) 
         .respond_with(move |request: &Request| {
             let body: Value = serde_json::from_slice(&request.body).unwrap();
             let live = copy.lock().unwrap();
+            let scale = |bytes: Vec<u8>| json!(format!("0x{}", hex::encode(bytes)));
             let result = match body["method"].as_str().unwrap() {
                 "chain_getBlockHash" if body["params"][0] == 0 => json!(live.genesis),
                 "chain_getBlockHash" => json!(format!("0x{}", "22".repeat(32))),
@@ -170,7 +278,21 @@ async fn node(chain: Chain) -> (SubstrateClient, Arc<Mutex<State>>, MockServer) 
                     };
                     json!({"number": format!("{number:#x}")})
                 }
-                "state_call" if asks_for_metadata(&body) => metadata_result(chain),
+                "state_call" if live.serves.is_empty() => {
+                    let error = json!({"code": -32000, "message": "Exported method is not found"});
+                    return ResponseTemplate::new(200)
+                        .set_body_json(json!({"jsonrpc":"2.0","id":1,"error":error}));
+                }
+                "state_call" if body["params"][0] == "Metadata_metadata_versions" => {
+                    scale(live.serves.encode())
+                }
+                "state_call" if body["params"][0] == "Metadata_metadata_at_version" => {
+                    let argument = decode_hex(body["params"][1].as_str().unwrap()).unwrap();
+                    let version = u32::decode(&mut argument.as_slice()).unwrap();
+                    let served = live.serves.contains(&version);
+                    scale(served.then(|| metadata_as(chain, version)).encode())
+                }
+                "state_getMetadata" => scale(metadata_as(chain, 14)),
                 "state_getRuntimeVersion" => live.version.clone(),
                 "system_accountNextIndex" => json!(live.nonce),
                 "payment_queryInfo" => json!({"partialFee":live.fee.to_string()}),
@@ -275,6 +397,45 @@ async fn wrong_relay_genesis_is_refused_before_balance_or_nonce() {
         assert!(requests.iter().all(
             |r| serde_json::from_slice::<Value>(&r.body).unwrap()["method"] == "chain_getBlockHash"
         ));
+    }
+}
+
+/// A balance and the runtime's existential deposit are read by whichever
+/// stable metadata a runtime serves: V15, V16 or V14 through the runtime
+/// API, or `state_getMetadata` where it has no such API. What is signed is
+/// laid out by V15, so without it nothing is built.
+#[tokio::test]
+async fn a_balance_needs_no_v15_metadata_and_a_transfer_does() {
+    for chain in [Chain::Polkadot, Chain::Bittensor] {
+        let (client, live, _server) = node(chain).await;
+        let deposit = runtime_fixture(chain).existential_deposit;
+        let prefix = chain.substrate().unwrap().ss58_prefix;
+        let sender = crate::derivation::primitives::encode_ss58(&[7; 32], prefix);
+        for serves in [vec![14, 15, 16], vec![14, 16], vec![14], Vec::new()] {
+            live.lock().unwrap().serves = serves.clone();
+            let (balance, stated) = client
+                .fetch_balance_and_deposit(chain, &[7; 32])
+                .await
+                .unwrap_or_else(|error| panic!("{chain} {serves:?}: {error}"));
+            assert_eq!(
+                (balance.free, stated),
+                (100_000_000_000, deposit),
+                "{chain} {serves:?}"
+            );
+            assert_eq!(
+                client.fetch_balance(chain, &[7; 32]).await.unwrap(),
+                balance
+            );
+            let built = crate::send::polkadot::prepare_transfer(
+                &client,
+                chain,
+                &sender,
+                &sender,
+                10_000_000_000,
+            )
+            .await;
+            assert_eq!(built.is_ok(), serves.contains(&15), "{chain} {serves:?}");
+        }
     }
 }
 

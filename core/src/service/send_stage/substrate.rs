@@ -120,16 +120,11 @@ impl WalletService {
         let PreparedPayload::Substrate(prepared) = &stored.prepared else {
             return Ok(false);
         };
-        let endpoints = self
-            .endpoints_for(chain, &[EndpointCapability::Verification])
-            .await?;
-        let finalized = crate::api::http::race(&endpoints, |endpoint| async move {
-            SubstrateClient::new(Arc::new(vec![endpoint]))
-                .finalized_number(chain)
-                .await
+        self.agreed_expiry(chain, |node| async move {
+            let finalized = SubstrateClient::new(node).finalized_number(chain).await?;
+            Ok(finalized >= prepared.last_valid_block())
         })
-        .await?;
-        Ok(finalized >= prepared.last_valid_block())
+        .await
     }
 
     /// Whether a signed transaction that the finality scan did not find

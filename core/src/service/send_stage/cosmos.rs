@@ -276,10 +276,11 @@ impl WalletService {
         let PreparedPayload::Cosmos(prepared) = &stored.prepared else {
             return Ok(false);
         };
-        let client = self
-            .cosmos_client(chain, &[EndpointCapability::Verification])
-            .await?;
-        Ok(client.fetch_latest_height().await? >= prepared.timeout_height)
+        self.agreed_expiry(chain, |node| async move {
+            let client = CosmosClient::new(node);
+            Ok(client.fetch_latest_height().await? >= prepared.timeout_height)
+        })
+        .await
     }
 
     /// Whether a signed transfer that a status read did not find landed: a

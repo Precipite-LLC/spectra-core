@@ -10,16 +10,18 @@
 //! `s·Aᵢ = a·Kₑ`, then `Bᵢ = Kₒ / BLAKE3('O' ‖ t)`, and owns the output when
 //! `Bᵢ` is one of its addresses and every derived value checks out.
 
-use secp256k1::{PublicKey, SecretKey};
+use secp256k1::PublicKey;
 use serde::{Deserialize, Serialize};
+use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
 
 use super::keys::{StealthAddress, ViewKeys};
-use super::primitives::{self, hashed, tag};
+use super::primitives::{self, Secret, hashed, tag};
 use crate::api::litecoin_p2p::wire::{Output, OutputMessage, RangeProof, StandardFields};
 use crate::secrets::Redacted;
 use crate::send::error::SendError;
 
 /// The masks a shared secret gives an output's blinding, value and nonce.
+#[derive(Zeroize, ZeroizeOnDrop)]
 struct Masks {
     blind: [u8; 32],
     value: u64,
@@ -28,7 +30,7 @@ struct Masks {
 
 fn masks(shared: &[u8; 32]) -> Masks {
     Masks {
-        blind: hashed(tag::BLIND, shared),
+        blind: *hashed(tag::BLIND, shared),
         value: u64::from_le_bytes(
             hashed(tag::VALUE_MASK, shared)[..8]
                 .try_into()
@@ -40,47 +42,47 @@ fn masks(shared: &[u8; 32]) -> Masks {
     }
 }
 
-fn send_key(address: &StealthAddress, value: u64, nonce: &[u8; 16]) -> [u8; 32] {
-    let mut preimage = address.scan.serialize().to_vec();
-    preimage.extend(address.spend.serialize());
-    preimage.extend(value.to_le_bytes());
-    preimage.extend(nonce);
-    hashed(tag::SEND_KEY, &preimage)
+fn send_key(address: &StealthAddress, value: u64, nonce: &[u8; 16]) -> Result<Secret, SendError> {
+    let mut preimage = Zeroizing::new([0u8; 33 + 33 + 8 + 16]);
+    preimage[..33].copy_from_slice(&address.scan.serialize());
+    preimage[33..66].copy_from_slice(&address.spend.serialize());
+    preimage[66..74].copy_from_slice(&value.to_le_bytes());
+    preimage[74..].copy_from_slice(nonce);
+    primitives::secret(&hashed(tag::SEND_KEY, &preimage[..]))
 }
 
-fn xor16(a: &[u8; 16], b: &[u8; 16]) -> [u8; 16] {
-    std::array::from_fn(|i| a[i] ^ b[i])
+fn xor16(a: &[u8; 16], b: &[u8; 16]) -> Zeroizing<[u8; 16]> {
+    Zeroizing::new(std::array::from_fn(|i| a[i] ^ b[i]))
 }
 
 /// An output this wallet made, with what spending or reviewing it needs.
 pub(crate) struct CreatedOutput {
     pub output: Output,
     /// The switched blinding its commitment hides the value under.
-    pub blind: SecretKey,
+    pub blind: Secret,
 }
 
 /// Pay `value` to `address`, signed by the sender key `sender`.
 pub(crate) fn create_output(
     address: &StealthAddress,
     value: u64,
-    sender: &SecretKey,
+    sender: &Secret,
 ) -> Result<CreatedOutput, SendError> {
-    let nonce: [u8; 16] = hashed(tag::NONCE, &sender.secret_bytes())[..16]
-        .try_into()
-        .expect("16 bytes");
-    let s = send_key(address, value, &nonce);
-    let shared_point = primitives::mul(&address.scan, &s)?.serialize();
-    let shared = hashed(tag::DERIVE, &shared_point);
-    let output_key = primitives::mul(&address.spend, &hashed(tag::OUT_KEY, &shared))?;
-    let key_exchange = primitives::mul(&address.spend, &s)?;
+    let mut nonce = Zeroizing::new([0u8; 16]);
+    nonce.copy_from_slice(&hashed(tag::NONCE, sender.bytes())[..16]);
+    let s = send_key(address, value, &nonce)?;
+    let shared_point = primitives::shared_point(&address.scan, &s);
+    let shared = hashed(tag::DERIVE, &shared_point[..]);
+    let output_key = primitives::mul(&address.spend, &hashed(tag::OUT_KEY, &shared[..]))?;
+    let key_exchange = primitives::mul(&address.spend, s.bytes())?;
     let masks = masks(&shared);
-    let blind = primitives::blind_switch(&primitives::secret(masks.blind)?, value)?;
+    let blind = primitives::blind_switch(&primitives::secret(&masks.blind)?, value)?;
     let message = OutputMessage {
         standard: Some(StandardFields {
             key_exchange,
-            view_tag: hashed(tag::TAG, &shared_point)[0],
+            view_tag: hashed(tag::TAG, &shared_point[..])[0],
             masked_value: value ^ masks.value,
-            masked_nonce: xor16(&nonce, &masks.nonce),
+            masked_nonce: *xor16(&nonce, &masks.nonce),
         }),
         extra: None,
     };
@@ -98,7 +100,8 @@ pub(crate) fn create_output(
 }
 
 /// An output the wallet owns: what spending it needs, and what it holds.
-#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+/// Wiped when it drops.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize, Zeroize, ZeroizeOnDrop)]
 pub(crate) struct OwnedOutput {
     #[serde(with = "hex::serde")]
     pub output_id: [u8; 32],
@@ -112,8 +115,16 @@ pub(crate) struct OwnedOutput {
     pub output_key: [u8; 33],
     /// The shared secret `t`: the blinding and the output key's secret
     /// derive from it.
-    #[serde(with = "hex::serde")]
+    #[serde(
+        serialize_with = "wiped_hex",
+        deserialize_with = "hex::serde::deserialize"
+    )]
     pub shared_secret: [u8; 32],
+}
+
+/// `secret` in hex, without `hex::serde`'s copy of it left behind.
+fn wiped_hex<S: serde::Serializer>(secret: &[u8; 32], serializer: S) -> Result<S::Ok, S::Error> {
+    serializer.serialize_str(&Zeroizing::new(hex::encode(secret)))
 }
 
 /// Without the shared secret.
@@ -140,13 +151,13 @@ impl std::fmt::Debug for OwnedOutput {
 
 impl OwnedOutput {
     /// The blinding the output's commitment was switched from.
-    pub(crate) fn mask_blind(&self) -> Result<SecretKey, SendError> {
-        primitives::secret(hashed(tag::BLIND, &self.shared_secret))
+    pub(crate) fn mask_blind(&self) -> Result<Secret, SendError> {
+        primitives::secret(&hashed(tag::BLIND, &self.shared_secret))
     }
 
     /// The secret of `Kₒ`: the address's spend secret times
     /// `BLAKE3('O' ‖ t)`.
-    pub(crate) fn output_secret(&self, address_secret: &SecretKey) -> Result<SecretKey, SendError> {
+    pub(crate) fn output_secret(&self, address_secret: &Secret) -> Result<Secret, SendError> {
         primitives::mul_secrets(address_secret, &hashed(tag::OUT_KEY, &self.shared_secret))
     }
 }
@@ -159,29 +170,27 @@ pub(crate) fn rewind(
     addresses: &std::collections::HashMap<PublicKey, u32>,
 ) -> Option<OwnedOutput> {
     let fields = output.message.standard.as_ref()?;
-    let shared_point = primitives::mul(&fields.key_exchange, &view.scan.secret_bytes())
-        .ok()?
-        .serialize();
+    let shared_point = primitives::shared_point(&fields.key_exchange, &view.scan);
     // One byte rules out almost every output that is not the wallet's.
-    if hashed(tag::TAG, &shared_point)[0] != fields.view_tag {
+    if hashed(tag::TAG, &shared_point[..])[0] != fields.view_tag {
         return None;
     }
-    let shared = hashed(tag::DERIVE, &shared_point);
-    let spend = primitives::div(&output.receiver, &hashed(tag::OUT_KEY, &shared)).ok()?;
+    let shared = hashed(tag::DERIVE, &shared_point[..]);
+    let spend = primitives::div(&output.receiver, &hashed(tag::OUT_KEY, &shared[..])).ok()?;
     let address_index = *addresses.get(&spend)?;
     let address = StealthAddress {
-        scan: primitives::mul(&spend, &view.scan.secret_bytes()).ok()?,
+        scan: primitives::mul(&spend, view.scan.bytes()).ok()?,
         spend,
     };
     let masks = masks(&shared);
     let value = fields.masked_value ^ masks.value;
-    let blind = primitives::secret(masks.blind).ok()?;
+    let blind = primitives::secret(&masks.blind).ok()?;
     if primitives::switch_commit(&blind, value).ok()? != output.commitment {
         return None;
     }
     let nonce = xor16(&fields.masked_nonce, &masks.nonce);
-    let s = send_key(&address, value, &nonce);
-    if primitives::mul(&address.spend, &s).ok()? != fields.key_exchange {
+    let s = send_key(&address, value, &nonce).ok()?;
+    if primitives::mul(&address.spend, s.bytes()).ok()? != fields.key_exchange {
         return None;
     }
     Some(OwnedOutput {
@@ -190,6 +199,6 @@ pub(crate) fn rewind(
         value,
         commitment: output.commitment.0,
         output_key: output.receiver.serialize(),
-        shared_secret: shared,
+        shared_secret: *shared,
     })
 }

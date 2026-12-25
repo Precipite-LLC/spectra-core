@@ -7,8 +7,8 @@
 //! roots, negotiating HTTP/2; an `http` one is plaintext HTTP/2, refused
 //! unless `api::http::allows_plain_http` takes its host. A Hedera consensus
 //! node's certificate is self-signed: its channel is TLS pinned to the
-//! SHA-384 the network's address book gives the certificate in PEM
-//! (`pinned_channel`), whatever host the book names.
+//! SHA-384 of the reviewed certificate in PEM (`pinned_channel`,
+//! `catalog::hedera_nodes`), whatever host an address book names.
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -69,7 +69,7 @@ pub(crate) async fn channel(endpoint: &str) -> Result<tonic::transport::Channel,
 }
 
 /// A channel to `host:port` over TLS whose certificate must hash, in PEM
-/// under SHA-384, to `cert_hash`: what a Hedera address book vouches for,
+/// under SHA-384, to `cert_hash`: what `catalog::hedera_nodes` vouches for,
 /// where no certificate authority does. The host is a server's word, so a
 /// loopback one is dialled as any other.
 pub(crate) async fn pinned_channel(

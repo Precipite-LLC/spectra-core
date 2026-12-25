@@ -176,6 +176,27 @@
       "signature_hex": "e8cb8a01a3687a7a61c4467c5f239b493601013bcc00d47eb0515b14bb215656627f707da35747134fc8a067a5692c592667d94f7e0038ca5324d3aeb1b9140e",
       "signed": "6c26951a60e70f266bc4eac36a61d77a1e933086d8279ff114510ad077229b2d6c006b1195925ca88aafe7b7e6a0adf20b97ec20edb7c4132ae05d78c096b102015d3457613be02737706699883bf10f8f079be7040000e8cb8a01a3687a7a61c4467c5f239b493601013bcc00d47eb0515b14bb215656627f707da35747134fc8a067a5692c592667d94f7e0038ca5324d3aeb1b9140e",
       "hash": "oognuKhhiznm42TZNWELjmUJYfZ3mXnaoWvfuaJx3Q9n21xKpJd"
+    },
+    {
+      "name": "transfer at the least fee",
+      "branch": "BLXuuBECtE1bYReydLQTSD1FgYwmgg6VbEBSRf6nHwxrhdNvff5",
+      "contents": [
+        {
+          "kind": "transaction",
+          "source": "tz1VQA4RP4fLjEEMW2FR4pE9kAg5abb5h5GL",
+          "fee": "577",
+          "counter": "7",
+          "gas_limit": "2269",
+          "storage_limit": "0",
+          "amount": "1500000",
+          "destination": "tz1gvekQVEwFFdxT2KrcY6kZgFK1qMN3mmWF"
+        }
+      ],
+      "forged": "6c26951a60e70f266bc4eac36a61d77a1e933086d8279ff114510ad077229b2d6c006b1195925ca88aafe7b7e6a0adf20b97ec20edb7c10407dd1100e0c65b0000e97f653b4db57e52d2d22b716cd559eacee9fc7200",
+      "signature": "edsigtw7amfXWJddpiuRb5mMFkuBb9VUELsLoenc6e6Z2haNTVUohEBfGXjFxLPqAXtWh2WjFQd6NaCK1zyfM8RveTNpb7J4vfR",
+      "signature_hex": "b226b5e4579ac2d5c676d96c677586ab5adb037dc56f1fd2ccf306ed08894f6c66ad30dc4ad1d01f69588e0389a790c55c65d4dbe719b883e7287e4dfe69c605",
+      "signed": "6c26951a60e70f266bc4eac36a61d77a1e933086d8279ff114510ad077229b2d6c006b1195925ca88aafe7b7e6a0adf20b97ec20edb7c10407dd1100e0c65b0000e97f653b4db57e52d2d22b716cd559eacee9fc7200b226b5e4579ac2d5c676d96c677586ab5adb037dc56f1fd2ccf306ed08894f6c66ad30dc4ad1d01f69588e0389a790c55c65d4dbe719b883e7287e4dfe69c605",
+      "hash": "ontrKEEC4MQvxERSWaYaoNKqSgvXUkdFG1VV1AvjNk7rqmyGkif"
     }
   ],
   "onchain": [

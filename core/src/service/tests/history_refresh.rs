@@ -806,6 +806,10 @@ async fn a_full_token_page_of_unknown_contracts_is_not_the_end_of_the_history() 
     let server = MockServer::start().await;
     Mock::given(any())
         .respond_with(|request: &Request| {
+            if request.url.path() == "/api/eth-rpc" {
+                return ResponseTemplate::new(200)
+                    .set_body_json(json!({"jsonrpc": "2.0", "id": 1, "result": "0xaa36a7"}));
+            }
             let query: HashMap<String, String> = request.url.query_pairs().into_owned().collect();
             let page: usize = query["page"].parse().unwrap();
             // Page one: a mainnet-only deployment and nineteen unknown contracts.

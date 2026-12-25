@@ -8,11 +8,11 @@
 //! the inputs' keys, less the spent outputs' keys, equal the stealth offset
 //! times `G` plus the kernel's stealth excess.
 
-use secp256k1::{PublicKey, SecretKey};
+use secp256k1::PublicKey;
 
 use super::keys::StealthAddress;
 use super::output::{self, OwnedOutput};
-use super::primitives::{self, blake3};
+use super::primitives::{self, Secret, blake3};
 use crate::api::litecoin_p2p::wire::{
     ExtendedTransaction, Input, Kernel, MwebTx, Output, PegOut, RangeProof, TxBody, wire_reader,
 };
@@ -124,7 +124,7 @@ pub(crate) fn fee(outputs: u64, pegouts: &[PegOut], fee_per_kb: u64) -> Result<u
 /// An owned output to spend, with the secret of its output key.
 pub(crate) struct Spend {
     pub coin: OwnedOutput,
-    pub output_secret: SecretKey,
+    pub output_secret: Secret,
 }
 
 /// What a transaction moves.
@@ -138,16 +138,12 @@ pub(crate) struct Plan {
     pub pegouts: Vec<PegOut>,
 }
 
-fn random_secret() -> SecretKey {
-    SecretKey::new(&mut rand::rngs::OsRng)
-}
-
-fn sum(keys: impl IntoIterator<Item = SecretKey>) -> Result<Option<SecretKey>, SendError> {
-    let mut total: Option<SecretKey> = None;
+fn sum<'a>(keys: impl IntoIterator<Item = &'a Secret>) -> Result<Option<Secret>, SendError> {
+    let mut total: Option<Secret> = None;
     for key in keys {
-        total = Some(match total {
-            Some(total) => primitives::add_secrets(&total, &key)?,
-            None => key,
+        total = Some(match &total {
+            Some(total) => primitives::add_secrets(total, key)?,
+            None => key.clone(),
         });
     }
     Ok(total)
@@ -189,32 +185,32 @@ pub(crate) fn build(plan: &Plan) -> Result<MwebTx, SendError> {
     let mut outputs = Vec::new();
     let mut sender_keys = Vec::new();
     for (address, value) in &plan.recipients {
-        let sender = random_secret();
+        let sender = Secret::random();
         outputs.push(output::create_output(address, *value, &sender)?);
         sender_keys.push(sender);
     }
 
     // Blindings: Σ outputs − Σ inputs = kernel blind + kernel offset.
-    let kernel_offset = random_secret();
-    let mut negatives = vec![kernel_offset];
+    let kernel_offset = Secret::random();
+    let mut negatives = vec![kernel_offset.clone()];
     for spend in &plan.spends {
         negatives.push(primitives::blind_switch(
             &spend.coin.mask_blind()?,
             spend.coin.value,
         )?);
     }
-    let positives = sum(outputs.iter().map(|created| created.blind))?;
-    let negatives = sum(negatives)?.expect("the kernel offset at least");
+    let positives = sum(outputs.iter().map(|created| &created.blind))?;
+    let negatives = sum(&negatives)?.expect("the kernel offset at least");
     let kernel_blind = match positives {
         Some(positives) => primitives::sub_secrets(&positives, &negatives)?,
-        None => negatives.negate(),
+        None => negatives.negated(),
     };
 
     // Inputs, each signed by its output key and a fresh input key.
     let mut inputs = Vec::new();
     let mut input_keys = Vec::new();
     for spend in &plan.spends {
-        let input_secret = random_secret();
+        let input_secret = Secret::random();
         let output_key = primitives::public(&spend.output_secret);
         if output_key.serialize() != spend.coin.output_key {
             return Err(SendError::invalid(
@@ -250,7 +246,7 @@ pub(crate) fn build(plan: &Plan) -> Result<MwebTx, SendError> {
     }
 
     // The kernel, signed by its excess and a stealth excess.
-    let stealth_blind = random_secret();
+    let stealth_blind = Secret::random();
     let mut kernel = Kernel {
         fee: Some(plan.fee),
         pegin: (plan.pegin > 0).then_some(plan.pegin),
@@ -270,9 +266,9 @@ pub(crate) fn build(plan: &Plan) -> Result<MwebTx, SendError> {
     kernel.signature = primitives::sign(&signing, &kernel.signature_message())?;
 
     // Stealth offset: Σ sender keys + Σ (input key − output key) − stealth blind.
-    let stealth_offset = match sum(sender_keys.into_iter().chain(input_keys))? {
+    let stealth_offset = match sum(sender_keys.iter().chain(&input_keys))? {
         Some(total) => primitives::sub_secrets(&total, &stealth_blind)?,
-        None => stealth_blind.negate(),
+        None => stealth_blind.negated(),
     };
 
     let mut body = TxBody {
@@ -285,8 +281,8 @@ pub(crate) fn build(plan: &Plan) -> Result<MwebTx, SendError> {
     };
     body.sort();
     Ok(MwebTx {
-        kernel_offset: kernel_offset.secret_bytes(),
-        stealth_offset: stealth_offset.secret_bytes(),
+        kernel_offset: *kernel_offset.bytes(),
+        stealth_offset: *stealth_offset.bytes(),
         body,
     })
 }
@@ -321,7 +317,7 @@ pub(crate) fn verify(tx: &MwebTx) -> Result<(), SendError> {
     let outputs = points(&mut body.outputs.iter().map(|o| &o.commitment))?;
     let inputs = points(&mut body.inputs.iter().map(|i| &i.commitment))?;
     let mut right = points(&mut body.kernels.iter().map(|k| &k.excess))?;
-    right.push(primitives::public(&primitives::secret(tx.kernel_offset)?));
+    right.push(primitives::public(&primitives::secret(&tx.kernel_offset)?));
     let supply: i128 = body.kernels.iter().map(Kernel::supply_change).sum();
     let mut left = outputs;
     // Value the kernels carry in: positive on the right, negative on the left.
@@ -358,7 +354,7 @@ pub(crate) fn verify(tx: &MwebTx) -> Result<(), SendError> {
         .iter()
         .filter_map(|k| k.stealth_excess)
         .collect();
-    if let Ok(offset) = primitives::secret(tx.stealth_offset) {
+    if let Ok(offset) = primitives::secret(&tx.stealth_offset) {
         stealth.push(primitives::public(&offset));
     }
     if combine(&positive, &spent) != combine(&stealth, &[]) {

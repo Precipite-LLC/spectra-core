@@ -193,6 +193,9 @@ pub struct MultisigOutput {
     /// The allowance is effectively without limit, as in
     /// [`TokenApproval::unlimited`].
     pub unlimited: bool,
+    /// When the allowance ends, in unix seconds. `None` where it has no end
+    /// of its own, or ends at once, which a warning says.
+    pub expires_at: Option<u64>,
     /// What a signer should know of this before signing.
     pub warnings: Vec<crate::error::LocalizableMessage>,
 }
@@ -216,13 +219,14 @@ pub struct MultisigSession {
     /// What came of an approval sent from this device, or what the session
     /// waits for, where approvals are transactions: kept until the next
     /// approval goes out. That the session was submitted and what became of
-    /// it is not known, or that its transaction failed. `None` where there
-    /// is nothing to say.
+    /// it is not known, or that its transaction failed. That a Safe already
+    /// ran another transaction at the session's nonce, or runs earlier ones
+    /// first. `None` where there is nothing to say.
     pub notice: Option<crate::error::LocalizableMessage>,
     /// Whether a signer can sign it now. `false` once it is submitted, while
     /// the approval that executes it is out, once its operation ended, while
-    /// what became of its submission is not known, and where it has a
-    /// `problem`.
+    /// what became of its submission is not known, once its Safe used its
+    /// nonce, and where it has a `problem`.
     pub takes_signatures: bool,
     /// The transaction's id on its network: fixed before anyone signs,
     /// except on the XRP Ledger, where it covers the signatures gathered.
@@ -254,6 +258,12 @@ pub struct MultisigSession {
     /// approval reserves the pallet's deposit. `None` where it reserves
     /// nothing.
     pub deposit: Option<String>,
+    /// What the next signature attaches from its signer's own wallet, in the
+    /// network's smallest unit, that wallet's network fee coming on top: a
+    /// TON multisig's proposal, what it does not spend then staying with the
+    /// multisig, or an approval, whose rest comes back. `None` where a
+    /// signature attaches nothing or none is taken.
+    pub attached: Option<String>,
     /// The account sequence, nonce or order number the transaction takes.
     pub sequence: Option<String>,
     /// When the network stops accepting it, in unix seconds.
@@ -376,6 +386,10 @@ pub(crate) struct StoredSession {
     /// stored.
     #[serde(skip)]
     pub failed: bool,
+    /// The nonce the session's Safe runs next, where it was read: never
+    /// stored.
+    #[serde(skip)]
+    pub next_nonce: Option<u64>,
     pub body: SessionBody,
 }
 
@@ -389,7 +403,16 @@ impl StoredSession {
             submitted_txid: None,
             unresolved: false,
             failed: false,
+            next_nonce: None,
             body,
+        }
+    }
+
+    /// Why it takes no signature while it is `unresolved`.
+    fn unresolved_notice(&self) -> crate::error::LocalizableMessage {
+        match self.body {
+            SessionBody::Ton(_) => self::ton::unresolved(),
+            _ => unresolved(),
         }
     }
 }
@@ -552,6 +575,7 @@ fn unreviewed(
         fee: String::new(),
         warnings: Vec::new(),
         deposit: None,
+        attached: None,
         sequence: None,
         expires_at: None,
         expires_at_height: None,
@@ -608,6 +632,7 @@ fn coin_request(wallet_id: &str, chain: Chain, to: String) -> crate::send::SendE
         coins: Vec::new(),
         additional_payments: Vec::new(),
         fee_priority: None,
+        expires_at: None,
     }
 }
 
@@ -642,6 +667,23 @@ fn payment_request(
         })
         .collect::<Option<_>>()?;
     Some(request)
+}
+
+/// What the history record of a session's submission says it pays: what
+/// [`payment_request`] reads, or the first output alone where that is
+/// nothing it can name, as of a transfer between the account's own
+/// addresses.
+fn recorded_payment(
+    wallet: &WalletState,
+    outputs: &[MultisigOutput],
+) -> Option<crate::send::SendExecutionRequest> {
+    payment_request(wallet, outputs).or_else(|| {
+        let output = paid(outputs).next().or_else(|| outputs.first())?;
+        let mut request = coin_request(&wallet.id, wallet.chain_id, output.address.clone());
+        request.amount_str = output.amount.clone()?;
+        request.contract_address = output.asset.clone();
+        Some(request)
+    })
 }
 
 /// Refused where nothing of a payment comes back
@@ -688,12 +730,23 @@ impl WalletService {
     }
 
     async fn multisig_row(&self, id: &str) -> Result<MultisigSessionRow, SpectraBridgeError> {
+        self.multisig_row_at(id)
+            .await?
+            .ok_or_else(|| SpectraBridgeError::invalid("No such multisig session"))
+    }
+
+    /// The session `id`'s row, `None` where `id` is no session's.
+    async fn multisig_row_at(
+        &self,
+        id: &str,
+    ) -> Result<Option<MultisigSessionRow>, SpectraBridgeError> {
         let db = self.bound_database().await?;
         let id = id.to_string();
-        tokio::task::spawn_blocking(move || crate::wallet_db::multisig_session_load(&db, &id))
-            .await
-            .map_err(SpectraBridgeError::failure)??
-            .ok_or_else(|| SpectraBridgeError::invalid("No such multisig session"))
+        Ok(
+            tokio::task::spawn_blocking(move || crate::wallet_db::multisig_session_load(&db, &id))
+                .await
+                .map_err(SpectraBridgeError::failure)??,
+        )
     }
 
     /// The session, for an action on it: refused where it cannot be read.
@@ -715,8 +768,9 @@ impl WalletService {
     }
 
     /// `rows` as stored, each with what became of its submission: a Safe's
-    /// from the sends that execute it, and where a session's submission has
-    /// a history record, from that.
+    /// from the sends that execute it, a Substrate session's from the
+    /// session itself, which follows its approvals, and every other's from
+    /// its submission's history record.
     async fn read_sessions(
         &self,
         rows: Vec<MultisigSessionRow>,
@@ -741,7 +795,8 @@ impl WalletService {
                         .ok()
                         .and_then(|id| executions.get(&id).cloned());
                 }
-                SessionBody::Xrp(_) | SessionBody::Aptos(_) => {
+                SessionBody::Substrate(_) => {}
+                _ => {
                     if let Some(record) = self.history_record(&stored.id).await? {
                         stored.failed = record.status == TransactionStatus::Failed;
                         stored.unresolved = record.status == TransactionStatus::Pending
@@ -750,18 +805,42 @@ impl WalletService {
                         if !stored.unresolved {
                             stored.submitted_txid = record.transaction_hash;
                         }
+                        // An order whose execution failed is its signers' to
+                        // approve again.
+                        if stored.failed
+                            && let SessionBody::Ton(session) = &mut stored.body
+                        {
+                            self::ton::reopen(session);
+                            stored.submitted_txid = None;
+                        }
                     }
                 }
-                _ => {}
             }
         }
         Ok(sessions)
     }
 
+    /// Refused while no server of `chain` would be sent a transaction, for
+    /// what [`Self::broadcast_raw`] would refuse the last of them for.
+    async fn require_broadcast_server(&self, chain: Chain) -> Result<(), SpectraBridgeError> {
+        let endpoints = self
+            .chain_endpoints(chain, &[EndpointCapability::Broadcast])
+            .await?;
+        let mut refusal = SpectraBridgeError::from(crate::api::error::ApiError::NoEndpoint);
+        for endpoint in endpoints {
+            match self.validate_broadcast_endpoint(chain, &endpoint.url).await {
+                Ok(()) => return Ok(()),
+                Err(error) => refusal = error,
+            }
+        }
+        Err(refusal)
+    }
+
     /// Submit a finished transaction, known as `id`, with the history record
     /// that follows it, whose id is the session's: stored before anything is
-    /// sent, so a submission that nobody answers is not lost. Sent again,
-    /// it is the same transaction under the same record.
+    /// sent, so a submission that nobody answers is not lost, and not where
+    /// no server would be sent it. Sent again, it is the same transaction
+    /// under the same record.
     async fn submit_recorded(
         &self,
         wallet: &WalletState,
@@ -769,10 +848,13 @@ impl WalletService {
         payload: crate::send::payload::SignedPayload,
         id: String,
     ) -> Result<String, SpectraBridgeError> {
+        use crate::store::persistence_models::TransactionFailure;
+        use crate::store::wallet_domain::TransactionStatus;
+        self.require_broadcast_server(wallet.chain_id).await?;
         let mut record = match self.history_record(&reviewed.id).await? {
             Some(record) => record,
             None => {
-                let request = payment_request(wallet, &reviewed.outputs)
+                let request = recorded_payment(wallet, &reviewed.outputs)
                     .ok_or_else(|| SpectraBridgeError::failure("The session pays nothing"))?;
                 let source = wallet.address_on(wallet.chain_id).ok_or_else(|| {
                     SpectraBridgeError::failure("Wallet has no address on this network")
@@ -783,7 +865,11 @@ impl WalletService {
         };
         record.id = reviewed.id.clone();
         record.transaction_hash = Some(id.clone());
+        record.status = TransactionStatus::Pending;
+        record.failure_reason = Some(TransactionFailure::SubmissionOutcomeUnknown);
         self.save_send_record(record.clone()).await?;
+        // An earlier transaction of the session's that failed ended its poll.
+        self.status_trackers.write().await.remove(&record.id);
         let accepted = self.broadcast_raw(wallet.chain_id, payload).await?;
         if !accepted.eq_ignore_ascii_case(&id) {
             return Err(SpectraBridgeError::failure(
@@ -803,13 +889,7 @@ impl WalletService {
         chain: Chain,
         record: &crate::store::persistence_models::TransactionRecord,
     ) -> Result<Option<UnlandedSend>, SpectraBridgeError> {
-        let db = self.bound_database().await?;
-        let id = record.id.clone();
-        let Some(row) =
-            tokio::task::spawn_blocking(move || crate::wallet_db::multisig_session_load(&db, &id))
-                .await
-                .map_err(SpectraBridgeError::failure)??
-        else {
+        let Some(row) = self.multisig_row_at(&record.id).await? else {
             return Ok(None);
         };
         let (Ok(stored), Some(hash)) = (read_stored(row), &record.transaction_hash) else {
@@ -827,7 +907,51 @@ impl WalletService {
             SessionBody::Aptos(session) => {
                 self.aptos_session_unlanded(&wallet, session, hash).await?
             }
-            _ => UnlandedSend::Open,
+            SessionBody::Stellar(session) => {
+                self.stellar_session_unlanded(&wallet, session, hash)
+                    .await?
+            }
+            SessionBody::Tron(session) => {
+                self.tron_session_unlanded(&wallet, session, hash).await?
+            }
+            SessionBody::Cardano(session) => {
+                self.cardano_session_unlanded(&wallet, session, hash)
+                    .await?
+            }
+            SessionBody::Substrate(session) => self::substrate::unlanded(session, hash),
+            SessionBody::Ton(session) => self.ton_session_unlanded(&wallet, session, hash).await?,
+            // Nothing bounds when a Bitcoin-family or Sui transaction may
+            // land, and a Safe's is its executor's send.
+            SessionBody::Psbt { .. }
+            | SessionBody::P2sh(_)
+            | SessionBody::Sui(_)
+            | SessionBody::Safe(_) => UnlandedSend::Open,
+        }))
+    }
+
+    /// What became of the approval `hash` that executes the Substrate
+    /// session `id`'s transfer, as refreshing the session reads it: `None`
+    /// where `id` is no session's, and inside that while the approval is
+    /// out, and where it never landed ([`Self::multisig_unlanded`]).
+    pub(super) async fn multisig_execution_outcome(
+        &self,
+        id: &str,
+        hash: &str,
+    ) -> Result<
+        Option<Option<crate::api::substrate_json_rpc::SubstrateFinalizedOutcome>>,
+        SpectraBridgeError,
+    > {
+        let Some(row) = self.multisig_row_at(id).await? else {
+            return Ok(None);
+        };
+        let mut stored = read_stored(row).map_err(|_| SpectraBridgeError::InvalidInput {
+            reason: unreadable(),
+        })?;
+        let wallet = self.stored_wallet(&stored.wallet_id).await?;
+        self.multisig_refresh(&wallet, &mut stored).await?;
+        Ok(Some(match &stored.body {
+            SessionBody::Substrate(session) => self::substrate::outcome(session, hash),
+            _ => None,
         }))
     }
 
@@ -879,6 +1003,29 @@ impl WalletService {
     async fn multisig_refreshed(&self, wallet: &WalletState, stored: &mut StoredSession) {
         if let Err(error) = self.multisig_refresh(wallet, stored).await {
             tracing::warn!(session = %stored.id, %error, "multisig session not refreshed");
+        }
+    }
+
+    /// The nonce `wallet`'s Safe runs next, read once for those of its
+    /// `sessions` still open. A Safe that cannot be read leaves them as
+    /// stored.
+    async fn read_next_nonce(
+        &self,
+        wallet: &WalletState,
+        sessions: &mut [Result<StoredSession, UnreadableSession>],
+    ) {
+        if !sessions.iter().flatten().any(|stored| {
+            matches!(stored.body, SessionBody::Safe(_)) && stored.submitted_txid.is_none()
+        }) {
+            return;
+        }
+        match self.safe_next_nonce(wallet).await {
+            Ok(next) => {
+                for stored in sessions.iter_mut().flatten() {
+                    stored.next_nonce = Some(next);
+                }
+            }
+            Err(error) => tracing::warn!(wallet = %wallet.id, %error, "Safe's nonce not read"),
         }
     }
 
@@ -1014,7 +1161,9 @@ impl WalletService {
                 self::substrate::notice(session),
                 self::substrate::takes_approvals(session),
             ),
-            _ if stored.unresolved => (Some(unresolved()), false),
+            SessionBody::Safe(session) if open => self::safe::queued(session, stored.next_nonce),
+            _ if stored.unresolved => (Some(stored.unresolved_notice()), false),
+            SessionBody::Ton(_) if stored.failed => (Some(self::ton::failed()), open),
             _ if stored.failed => (Some(failed()), false),
             _ => (None, open),
         };
@@ -1038,6 +1187,12 @@ impl WalletService {
             warnings: warnings.into_iter().collect(),
             deposit: match &stored.body {
                 SessionBody::Substrate(session) => self::substrate::deposit(session),
+                _ => None,
+            },
+            attached: match &stored.body {
+                SessionBody::Ton(session) if takes_signatures => {
+                    Some(self::ton::attached(session).to_string())
+                }
                 _ => None,
             },
             sequence: review.sequence,
@@ -1064,7 +1219,7 @@ impl WalletService {
             let Some(address) = signer_address(scheme, chain, &signer.signer) else {
                 continue;
             };
-            let address = crate::send::flow::normalize_address(chain, &address);
+            let address = crate::send::flow::account_spelling(chain, &address);
             signer.wallet_id = state
                 .wallets
                 .iter()
@@ -1072,7 +1227,7 @@ impl WalletService {
                 .find(|wallet| {
                     wallet.chain_id == chain
                         && wallet.address_on(chain).is_some_and(|own| {
-                            crate::send::flow::normalize_address(chain, own) == address
+                            crate::send::flow::account_spelling(chain, own) == address
                         })
                 })
                 .map(|wallet| wallet.id.clone());
@@ -1267,7 +1422,7 @@ impl WalletService {
             // A copy that joined a session which takes no more signatures.
             if stored.unresolved {
                 return Err(SpectraBridgeError::InvalidInput {
-                    reason: unresolved(),
+                    reason: stored.unresolved_notice(),
                 });
             }
             let view = this.multisig_view(&wallet, &stored).await?;
@@ -1312,7 +1467,7 @@ impl WalletService {
             }
             if stored.unresolved {
                 return Err(SpectraBridgeError::InvalidInput {
-                    reason: unresolved(),
+                    reason: stored.unresolved_notice(),
                 });
             }
             let reviewed = this.multisig_view(&wallet, &stored).await?;
@@ -1385,8 +1540,10 @@ impl WalletService {
         let this = self.clone();
         crate::service::worker::run(async move {
             let (wallet, scheme) = this.multisig_wallet(&wallet_id).await?;
+            let mut held = this.multisig_stored_for_wallet(&wallet_id).await?;
+            this.read_next_nonce(&wallet, &mut held).await;
             let mut sessions = Vec::new();
-            for stored in this.multisig_stored_for_wallet(&wallet_id).await? {
+            for stored in held {
                 sessions.push(this.multisig_shown(&wallet, scheme, stored).await);
             }
             Ok(sessions)
@@ -1414,27 +1571,19 @@ impl WalletService {
             let (wallet, _) = this.multisig_wallet(&stored.wallet_id).await?;
             // One that cannot be reviewed is refused, whatever its scheme.
             let reviewed = this.multisig_view(&wallet, &stored).await?;
-            let txid = match &stored.body {
+            let (payload, id) = match &stored.body {
                 SessionBody::Psbt { .. } | SessionBody::P2sh(_) => {
-                    this.broadcast_psbt(&wallet, &stored.body).await?
+                    this.finished_psbt(&wallet, &stored.body).await?
                 }
                 SessionBody::Safe(_) => {
                     return Err(self::safe::refuse_submission());
                 }
-                SessionBody::Tron(session) => this.broadcast_tron(&wallet, session).await?,
-                SessionBody::Xrp(session) => {
-                    let (payload, id) = this.finished_xrp(&wallet, session).await?;
-                    this.submit_recorded(&wallet, &reviewed, payload, id)
-                        .await?
-                }
-                SessionBody::Stellar(session) => this.submit_stellar(&wallet, session).await?,
-                SessionBody::Sui(session) => this.execute_sui(&wallet, session).await?,
-                SessionBody::Aptos(session) => {
-                    let (payload, id) = this.finished_aptos(&wallet, session).await?;
-                    this.submit_recorded(&wallet, &reviewed, payload, id)
-                        .await?
-                }
-                SessionBody::Cardano(session) => this.submit_cardano(&wallet, session).await?,
+                SessionBody::Tron(session) => this.finished_tron(&wallet, session).await?,
+                SessionBody::Xrp(session) => this.finished_xrp(&wallet, session).await?,
+                SessionBody::Stellar(session) => this.finished_stellar(&wallet, session).await?,
+                SessionBody::Sui(session) => this.finished_sui(&wallet, session).await?,
+                SessionBody::Aptos(session) => this.finished_aptos(&wallet, session).await?,
+                SessionBody::Cardano(session) => this.finished_cardano(&wallet, session).await?,
                 SessionBody::Substrate(_) => {
                     return Err(self::substrate::refuse_submission());
                 }
@@ -1442,6 +1591,9 @@ impl WalletService {
                     return Err(self::ton::refuse_submission());
                 }
             };
+            let txid = this
+                .submit_recorded(&wallet, &reviewed, payload, id)
+                .await?;
             stored.submitted_txid = Some(txid);
             stored.unresolved = false;
             let view = this.multisig_view(&wallet, &stored).await?;
@@ -1487,7 +1639,9 @@ impl WalletService {
         crate::service::worker::run(async move {
             let row = this.multisig_row(&session_id).await?;
             let (wallet, scheme) = this.multisig_wallet(&row.wallet_id).await?;
-            let stored = this.read_session(row).await?;
+            let mut stored = this.read_session(row).await?;
+            this.read_next_nonce(&wallet, std::slice::from_mut(&mut stored))
+                .await;
             Ok(this.multisig_shown(&wallet, scheme, stored).await)
         })
         .await
@@ -1538,3 +1692,7 @@ impl WalletService {
 #[cfg(test)]
 #[path = "../tests/multisig_fee.rs"]
 mod tests;
+
+#[cfg(test)]
+#[path = "../tests/multisig_record.rs"]
+mod record_tests;

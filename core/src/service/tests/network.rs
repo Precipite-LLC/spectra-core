@@ -24,6 +24,98 @@ async fn mount_receipt(server: &MockServer, status: &str, l1: serde_json::Value)
     .await;
 }
 
+/// A node whose every `eth_call` answers a word ending in `address`, but a
+/// token's `decimals()`, which are `decimals`.
+async fn naming(address: &str, decimals: u8) -> MockServer {
+    let (address, decimals) = (format!("0x{address:0>64}"), format!("0x{decimals:064x}"));
+    let server = MockServer::start().await;
+    Mock::given(wiremock::matchers::any())
+        .respond_with(move |request: &wiremock::Request| {
+            let body: serde_json::Value = request.body_json().unwrap();
+            let answer = |call: &serde_json::Value| {
+                assert_eq!(call["method"], "eth_call");
+                let data = call["params"][0]["data"].as_str().unwrap();
+                let word = if data.starts_with("0x313ce567") {
+                    &decimals
+                } else {
+                    &address
+                };
+                json!({"jsonrpc": "2.0", "id": call["id"], "result": word})
+            };
+            ResponseTemplate::new(200).set_body_json(match body.as_array() {
+                Some(calls) => json!(calls.iter().map(answer).collect::<Vec<_>>()),
+                None => answer(&body),
+            })
+        })
+        .mount(&server)
+        .await;
+    server
+}
+
+/// The address an ENS name pays and the decimals a send's amount is scaled
+/// by are what two servers say alike, and refused where the two there are
+/// say otherwise. (The first answer set both.)
+#[tokio::test]
+async fn an_ens_address_and_a_sends_decimals_take_two_servers() {
+    let (paid, other) = ("a1".repeat(20), "b2".repeat(20));
+    let (honest, second) = (naming(&paid, 6).await, naming(&paid, 6).await);
+    let lying = naming(&other, 18).await;
+    for (servers, agreed) in [
+        (vec![&honest, &second], true),
+        (vec![&lying, &honest, &second], true),
+        (vec![&lying, &honest], false),
+    ] {
+        let service = WalletService::serving(vec![ChainEndpoints {
+            chain_id: Chain::Ethereum,
+            capabilities: EndpointCapability::ALL.to_vec(),
+            endpoints: servers.iter().map(|server| server.uri()).collect(),
+        }])
+        .unwrap();
+        let address = service.resolve_ens_name("vitalik.eth".into()).await;
+        let token = format!("0x{}", "22".repeat(20));
+        let decimals = service
+            .token_decimals(Chain::Ethereum, &token, MetadataRead::Fresh)
+            .await;
+        if agreed {
+            assert_eq!(address.unwrap(), Some(format!("0x{paid}")));
+            assert_eq!(decimals.unwrap(), 6);
+        } else {
+            for refused in [address.unwrap_err(), decimals.unwrap_err()] {
+                assert!(
+                    refused.to_string().contains("servers disagree"),
+                    "{refused}"
+                );
+            }
+        }
+    }
+}
+
+/// The catalog's figure for a token it lists is one of the two that must
+/// agree: a send of it is scaled by the one node left while the other is
+/// down, but not by a figure of that node's own.
+#[tokio::test]
+async fn a_listed_tokens_decimals_take_one_server_that_gives_the_catalogs() {
+    let usdc = "0xa0b86991c6218b36c1d19d4a2e9eb0ce3606eb48";
+    let honest = naming(&"a1".repeat(20), 6).await;
+    let lying = naming(&"a1".repeat(20), 18).await;
+    for (server, token, expected) in [
+        (&honest, usdc.to_string(), Some(6)),
+        (&lying, usdc.to_string(), None),
+        (&honest, format!("0x{}", "22".repeat(20)), None),
+    ] {
+        let service = WalletService::serving(vec![ChainEndpoints {
+            chain_id: Chain::Ethereum,
+            capabilities: EndpointCapability::ALL.to_vec(),
+            endpoints: vec![server.uri(), "http://127.0.0.1:1".into()],
+        }])
+        .unwrap();
+        let decimals = service
+            .token_decimals(Chain::Ethereum, &token, MetadataRead::Fresh)
+            .await;
+        assert_eq!(decimals.ok(), expected, "{token}");
+    }
+}
+
 #[tokio::test]
 async fn rollup_actual_cost_uses_mined_block_oracle_for_success_and_revert() {
     for status in ["0x1", "0x0"] {

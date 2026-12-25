@@ -15,15 +15,17 @@ fn record(chain: Chain, api: EndpointApi, endpoint: String) -> EndpointRecord {
 }
 
 /// Every built-in endpoint is checked: asked its network, or, where its API
-/// cannot say, read through that API on its own origin.
+/// cannot say, read through that API. A read stays on the endpoint's own
+/// origin.
 #[test]
 fn every_built_in_endpoint_is_checked_on_its_own_origin() {
     for record in &crate::catalog::endpoints::catalog().records {
-        if crate::api::network::asks_network(record.chain_id, record.api) {
-            continue;
-        }
-        let checks = reads(&endpoint(record), &record.capabilities);
-        assert!(!checks.is_empty(), "{} is never checked", record.id);
+        let checks = reads(record.chain_id, &endpoint(record), &record.capabilities);
+        assert!(
+            crate::api::network::asks_network(record.api) || !checks.is_empty(),
+            "{} is never checked",
+            record.id
+        );
         for check in checks {
             assert_eq!(
                 reqwest::Url::parse(&check.url).unwrap().origin(),
@@ -325,36 +327,28 @@ async fn esplora_and_monero_are_asked_their_network_on_the_protocol_path() {
     );
 }
 
-/// A Blockbook endpoint is probed at its `/api/v2` status, once, and is
-/// healthy only when that reports the height it is at; an answer without
-/// one is unreachable, and the detail says what came back.
+/// A Kaspa server that names no network is read from, so it is probed at a
+/// balance, once, and is healthy only when it gives one; the detail says
+/// what else came back.
 #[tokio::test]
-async fn blockbook_is_probed_at_its_status_and_must_report_its_height() {
+async fn a_kaspa_server_without_a_name_is_probed_at_what_is_read_from_it() {
+    const BURN: &str = "kaspa:qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqkx9awp4e";
     let server = MockServer::start().await;
-    let record = record(Chain::DashTestnet, EndpointApi::Blockbook, server.uri());
-    Mock::given(method("GET"))
-        .and(path("/api/v2"))
-        .respond_with(
-            ResponseTemplate::new(200).set_body_json(json!({"blockbook": {"bestHeight": 123}})),
-        )
-        .expect(1)
-        .mount(&server)
-        .await;
-    let (checked, reachable, detail) = probe_record(Chain::DashTestnet, &record).await;
-    assert!(checked && reachable, "{detail}");
-    for answer in [
-        json!({"error": "Internal server error"}),
-        json!({"blockbook": {"coin": "Dash Testnet"}}),
+    let record = record(Chain::Kaspa, EndpointApi::KaspaRest, server.uri());
+    for (answer, healthy) in [
+        (json!({"address": BURN, "balance": 0}), true),
+        (json!({"error": "Internal server error"}), false),
+        (json!({"address": BURN}), false),
     ] {
         server.reset().await;
         Mock::given(method("GET"))
-            .and(path("/api/v2"))
+            .and(path(format!("/addresses/{BURN}/balance")))
             .respond_with(ResponseTemplate::new(200).set_body_json(answer.clone()))
             .mount(&server)
             .await;
-        let (checked, reachable, detail) = probe_record(Chain::DashTestnet, &record).await;
-        assert!(checked && !reachable, "{answer}");
-        assert!(detail.contains(&answer.to_string()), "{detail}");
+        let (checked, reachable, detail) = probe_record(Chain::Kaspa, &record).await;
+        assert!(checked && reachable == healthy, "{detail}");
+        assert!(healthy || detail.contains(&answer.to_string()), "{detail}");
     }
 }
 
@@ -467,10 +461,9 @@ async fn an_algorand_endpoint_passes_only_on_mainnets_genesis() {
     }
 }
 
-/// An endpoint whose API cannot name its network passes on its API's reads
-/// and says it was not asked.
+/// An endpoint that names no network passes on its API's reads and says so.
 #[tokio::test]
-async fn an_endpoint_that_cannot_name_its_network_says_so() {
+async fn an_endpoint_that_names_no_network_says_so() {
     let server = MockServer::start().await;
     Mock::given(method("GET"))
         .and(path("/status"))
@@ -483,7 +476,7 @@ async fn an_endpoint_that_cannot_name_its_network_says_so() {
     )
     .await;
     assert!(checked && reachable, "{detail}");
-    assert!(detail.contains("cannot name its network"), "{detail}");
+    assert!(detail.contains("does not name its network"), "{detail}");
 }
 
 /// A catalog record's endpoint and what it is used for, as the service hands

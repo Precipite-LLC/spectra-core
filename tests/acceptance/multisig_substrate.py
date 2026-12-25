@@ -11,8 +11,9 @@ next approval's fee, and the first's deposit. The session there is sent
 only once the node's finalized block holds that approval, with polkadot.js's
 events for it (`substrate-multisig.json`) showing the transfer succeeded,
 which listing the sessions reads with no signer named; then a further
-approval is refused. A session stored in a form no longer read is listed with
-why, refused a signature and discarded by its id. The rules each step is held to are
+approval is refused, and so is a discard until its history record is polled to
+confirmed. A session stored in a form no longer read is listed with why,
+refused a signature and discarded by its id. The rules each step is held to are
 core's tests (service::multisig_substrate, send::substrate_multisig, the
 Substrate API's).
 """
@@ -23,6 +24,7 @@ import sqlite3
 from harness import (ABANDON, LEGAL, POLKADOT_ASSET_HUB_VERSION, JsonRpc, Spectra, asks_for_metadata, b58decode,
                      b58encode, block_hash, fixture, metadata_v15, scale_compact, scratch, serve, signed_by)
 
+REJECTED = 3
 SCALE = 10 ** 10
 GENESIS = '0x68d56f15f85d3136970ec16946040bc1752654e906147f7e43e9d539d7c3de2f'
 METADATA = metadata_v15('asset-hub-polkadot-metadata.scale')
@@ -179,6 +181,14 @@ if __name__ == '__main__':
         refusal = b.fail('multisig', 'sign', at_b['id'], '--review-digest', at_b['reviewDigest'], '--signer', 'S1')
         assert 'already submitted' in refusal['error'], refusal
         assert live['submitted'] == [account_of(addresses['S0']), account_of(addresses['S1'])], live['submitted']
+
+        # Its session stays until its record, which the poll closes on the
+        # block that ran it, says what became of it.
+        refusal = b.fail('multisig', 'discard', at_b['id'], '--yes', code=REJECTED)
+        assert 'cannot be discarded' in refusal['error'], refusal
+        b.run('txs', 'poll', 'polkadot')
+        record = b.run('txs', 'show', at_b['id'])['record']
+        assert record['status'] == 'confirmed' and record['transactionHash'] == sent['submittedTxid'], record
 
         with sqlite3.connect(b.directory / 'spectra.sqlite') as store:
             store.execute("UPDATE multisig_sessions SET payload = json_remove(payload, '$.body')")

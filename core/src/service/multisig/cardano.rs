@@ -15,6 +15,8 @@ use super::{
 use crate::derivation::cardano_script::NativeScript;
 use crate::send::cardano::{CardanoTransfer, PreparedCardanoTransaction};
 use crate::send::cardano_multisig::{self as cardano, Witness};
+use crate::send::payload::SignedPayload;
+use crate::service::pending_status::UnlandedSend;
 use crate::store::state::{WalletSigning, WalletState};
 
 /// How long, in slots (seconds), a session gathers witnesses unless asked
@@ -465,13 +467,13 @@ impl WalletService {
         Ok(())
     }
 
-    /// Submit the session once its witnesses satisfy the script, its inputs
-    /// unspent and its slot valid. The transaction id.
-    pub(super) async fn submit_cardano(
+    /// The session's transaction and its id, once its witnesses satisfy the
+    /// script, its inputs unspent and its slot valid.
+    pub(super) async fn finished_cardano(
         &self,
         wallet: &WalletState,
         session: &CardanoSession,
-    ) -> Result<String, SpectraBridgeError> {
+    ) -> Result<(SignedPayload, String), SpectraBridgeError> {
         let (script, _, _) = read(wallet, session)?;
         self.cardano_unchanged(wallet, &script, &session.transaction)
             .await?;
@@ -481,18 +483,22 @@ impl WalletService {
                 "The witnesses do not yet satisfy the script.",
             ));
         }
-        let txid = self
-            .broadcast_raw(
-                wallet.chain_id,
-                crate::send::payload::SignedPayload::Hex(reviewed.data),
-            )
-            .await?;
-        if !txid.eq_ignore_ascii_case(&reviewed.transaction_id) {
-            return Err(SpectraBridgeError::failure(
-                "The network accepted another transaction id than the session's",
-            ));
+        Ok((SignedPayload::Hex(reviewed.data), reviewed.transaction_id))
+    }
+
+    /// Whether the session's transaction, submitted as `id`, can no longer
+    /// land ([`Self::cardano_expired`]).
+    pub(super) async fn cardano_session_unlanded(
+        &self,
+        wallet: &WalletState,
+        session: &CardanoSession,
+        id: &str,
+    ) -> Result<UnlandedSend, SpectraBridgeError> {
+        if review(wallet, session)?.transaction_id != id {
+            return Ok(UnlandedSend::Open);
         }
-        Ok(reviewed.transaction_id)
+        self.cardano_expired(wallet.chain_id, &session.transaction, id)
+            .await
     }
 }
 

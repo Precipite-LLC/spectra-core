@@ -90,6 +90,18 @@ pub(crate) struct SignedAccountTransfer {
 }
 
 impl PreparedAccountTransfer {
+    /// The networks beside `chain` the transfer is valid on: those that hold
+    /// every coin it spends ([`Chain::networks_sharing`]). A coin the indexer
+    /// names no block of counts as `chain`'s alone.
+    pub(crate) fn valid_beside(&self, chain: Chain) -> &'static [Chain] {
+        let newest = self
+            .inputs
+            .iter()
+            .map(|input| input.height.unwrap_or(u64::MAX))
+            .max();
+        chain.networks_sharing(newest.unwrap_or(u64::MAX))
+    }
+
     /// The transfer's own arithmetic: inputs on distinct outpoints, each
     /// paying its source's script, and the inputs' total exactly the outputs'
     /// plus the fee.
@@ -178,6 +190,11 @@ impl PreparedAccountTransfer {
                     .collect::<Vec<_>>(),
                 &self.outputs,
                 fork_id,
+                if chain.replaces_by_fee() {
+                    bitcoin::Sequence::ENABLE_RBF_NO_LOCKTIME
+                } else {
+                    bitcoin::Sequence::MAX
+                },
             )?),
             AccountProtocol::Zcash {
                 expiry_height,

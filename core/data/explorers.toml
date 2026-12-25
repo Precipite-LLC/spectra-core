@@ -574,10 +574,10 @@ tx_url = "https://explorer.cronos.org/testnet/tx/{hash}"
 address_url = "https://explorer.cronos.org/testnet/address/{address}"
 
 [[explorers]]
-chain_id = "zksync-era-sepolia"
+chain_id = "zksync-era-testnet"
 name = "zkSync Explorer"
-tx_url = "https://sepolia.explorer.zksync.io/tx/{hash}"
-address_url = "https://sepolia.explorer.zksync.io/address/{address}"
+tx_url = "https://block-explorer.zksync-era-testnet.zksync.dev/tx/{hash}"
+address_url = "https://block-explorer.zksync-era-testnet.zksync.dev/address/{address}"
 
 [[explorers]]
 chain_id = "sonic-testnet"

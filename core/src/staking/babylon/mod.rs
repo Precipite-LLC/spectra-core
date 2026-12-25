@@ -23,7 +23,7 @@ use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
 
-use crate::api::cosmos_rest::{BabylonStakingParams, CosmosClient};
+use crate::api::cosmos_rest::{BabylonStakingParams, BtcDelegation, CosmosClient};
 use crate::api::error::ApiError;
 use crate::api::utxo::Txid;
 use crate::registry::Chain;
@@ -36,6 +36,42 @@ pub(crate) use tx::WithdrawalPath;
 /// How far below Babylon's newest block the active set is read: the
 /// newest has no voting power table yet.
 pub(crate) const ACTIVE_SET_LAG: u64 = 10;
+
+/// What a stake is held to, whatever the parameters say: what Babylon has
+/// published for `bbn-1`. Its covenant committee has nine members, of whom
+/// six sign, in every version of babylonlabs-io/networks'
+/// `bbn-1/parameters/global-params.json` and of the chain's own parameters
+/// (0 to 5 on 2026-12-25). Those of the chain slash a thousandth of a stake
+/// and burn it, in an `OP_RETURN` output reading `babylon`; the highest fees
+/// among the versions are version 5's for a slashing and version 0's for an
+/// unbonding.
+const COVENANT_MEMBERS: usize = 9;
+const COVENANT_QUORUM: u32 = 6;
+const SLASHING_SCRIPT: &[u8] = b"\x6a\x07babylon";
+const MAX_SLASHING_RATE: f64 = 0.001;
+const MAX_SLASHING_FEE: u64 = 150_000;
+const MAX_UNBONDING_FEE: u64 = 64_000;
+
+/// Refuse parameters a new stake would lose more under than under those
+/// Babylon has published: a smaller quorum or committee, a slashing that
+/// takes more or pays someone, or a higher fee.
+pub(crate) fn hold_to_published(params: &BabylonStakingParams) -> Result<(), SendError> {
+    let published = params.covenant_keys.len() == COVENANT_MEMBERS
+        && params.covenant_quorum == COVENANT_QUORUM
+        && params.slashing_script == SLASHING_SCRIPT
+        && params
+            .slashing_rate
+            .parse::<f64>()
+            .is_ok_and(|rate| rate <= MAX_SLASHING_RATE)
+        && params.min_slashing_fee <= MAX_SLASHING_FEE
+        && params.unbonding_fee <= MAX_UNBONDING_FEE;
+    if published {
+        return Ok(());
+    }
+    Err(SendError::invalid(
+        "Babylon Genesis's staking parameters are not within those Babylon has published, so Spectra does not stake under them",
+    ))
+}
 
 /// Whether the address of `script` stakes. Only a native SegWit or Taproot
 /// address does: a legacy or nested SegWit input's signature is part of
@@ -154,6 +190,10 @@ pub(crate) struct PreparedBabylonStake {
     pub fee: u64,
     pub fee_rate: String,
     pub registration: PreparedRegistration,
+    /// Babylon already held this very stake when it was built: one that was
+    /// registered and then discarded before its bitcoin was sent. It is not
+    /// registered again, and `registration` only names who registered it.
+    pub registered: bool,
 }
 
 /// The Babylon Genesis transaction that registers a stake.
@@ -221,22 +261,58 @@ impl PreparedBabylon {
 
 impl PreparedBabylonStake {
     /// The stake's terms as its review shows them.
-    pub(crate) fn review_terms(&self) -> crate::staking::BitcoinStakeTerms {
-        crate::staking::BitcoinStakeTerms {
+    pub(crate) fn review_terms(&self) -> Result<crate::staking::BitcoinStakeTerms, SendError> {
+        let bitcoin = |sats: u64| {
+            crate::amount::decimal::from_units(
+                u128::from(sats),
+                u32::from(Chain::Bitcoin.native_decimals()),
+            )
+        };
+        let slashed = tx::slashed_amount(self.amount, self.terms()?.slashing_rate)?;
+        Ok(crate::staking::BitcoinStakeTerms {
             staking_blocks: self.staking_time,
             unbonding_blocks: self.params.unbonding_time,
-            unbonding_fee: crate::amount::decimal::from_units(
-                u128::from(self.params.unbonding_fee),
-                u32::from(Chain::Bitcoin.native_decimals()),
-            ),
+            unbonding_fee: bitcoin(self.params.unbonding_fee),
+            covenant_quorum: self.params.covenant_quorum,
+            covenant_members: u32::try_from(self.params.covenant_keys.len())
+                .map_err(SendError::invalid)?,
             slashing_rate: crate::amount::decimal::canonical(&self.params.slashing_rate)
                 .unwrap_or_else(|| self.params.slashing_rate.clone()),
+            slashed_amount: bitcoin(slashed),
+            slashing_fee: bitcoin(self.params.min_slashing_fee),
             registration_address: self.registration.sender.clone(),
             registration_fee: crate::amount::decimal::from_units(
                 self.registration.fee,
                 u32::from(Chain::Babylon.native_decimals()),
             ),
-        }
+        })
+    }
+
+    /// Whether `held`, the delegation Babylon holds under this stake's
+    /// staking transaction, is this stake: registered by the reviewed
+    /// address, under the parameters version reviewed.
+    pub(crate) fn is_held_as(&self, held: &BtcDelegation) -> Result<bool, SendError> {
+        let staking_tx = bitcoin::consensus::encode::serialize(&self.staking_transaction()?);
+        Ok(held.staking_tx == staking_tx
+            && held.staking_output_index == 0
+            && held.staker_address == self.registration.sender
+            && held.staker_key == self.staker.key
+            && held.finality_providers == [self.finality_provider]
+            && held.staking_time == self.staking_time
+            && held.unbonding_time == self.params.unbonding_time
+            && held.total == self.amount
+            && held.params_version == self.params.version)
+    }
+
+    /// Whether `held` carries a covenant quorum's signatures over this
+    /// stake's unbonding transaction, without which bitcoin sent to the
+    /// staking output is locked for the whole staking time.
+    pub(crate) fn is_signed_by_committee(&self, held: &BtcDelegation) -> Result<bool, SendError> {
+        let digest = self
+            .terms()?
+            .unbonding(outpoint(self.staking_txid()?, 0), self.amount)?
+            .sighash()?;
+        Ok(covenant_quorum(&self.params, &held.unbonding_signatures, digest).is_some())
     }
 
     pub(crate) fn terms(&self) -> Result<tx::DelegationTerms, SendError> {

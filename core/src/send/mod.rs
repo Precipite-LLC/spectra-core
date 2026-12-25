@@ -138,6 +138,9 @@ pub struct SendExecutionRequest {
     /// A Monero send's fee priority; `None` for `Normal`.
     #[serde(default)]
     pub fee_priority: Option<FeePriority>,
+    /// When the payment code this send pays stops being valid, in Unix
+    /// seconds: the send is neither built nor signed from then on.
+    pub expires_at: Option<u64>,
 }
 
 /// One unspent output, by its transaction and index.

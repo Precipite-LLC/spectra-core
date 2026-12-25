@@ -6,17 +6,19 @@
 // Dash), BIP143 (SegWit v0 and, with SIGHASH_FORKID in the hash type, Bitcoin
 // Cash, Bitcoin SV and Bitcoin Gold's fork id 79) and BIP341 (Taproot).
 // Per network, a spend between the network's own addresses: bitcoinjs-lib
-// with Qtum's, Fractal Bitcoin's and DigiByte's address parameters, and
-// ecash-lib's own builder and BIP143 preimage (SIGHASH_ALL|FORKID, fork id
-// 0) with eCash's CashAddr. ecash-lib's P2PKH signatory signs Schnorr; the
-// one here signs the same preimage ECDSA, as Spectra does.
+// with Qtum's, Fractal Bitcoin's and DigiByte's address parameters
+// (utxo-networks.cjs), and ecash-lib's own builder and BIP143 preimage
+// (SIGHASH_ALL|FORKID, fork id 0) with eCash's CashAddr. ecash-lib's P2PKH
+// signatory signs Schnorr; the one here signs the same preimage ECDSA, as
+// Spectra does.
 // ECDSA signatures are RFC 6979 and low-S on both sides, so those
 // transactions are compared byte for byte. A Schnorr signature carries
 // auxiliary randomness, so a Taproot vector gives its unsigned transaction and
 // its sighashes, which a signature must verify against. kaspa-wasm gives
 // Kaspa's per-input sighashes the same way, and the transaction's id, which
 // leaves the signature scripts out. Per script type, a spend with and
-// without change gives the virtual size and weight a fee is priced over.
+// without change gives the virtual size and weight a fee is priced over, and
+// kaspa-wasm's MassCalculator the compute mass of signed Kaspa spends.
 const crypto = require('node:crypto');
 const fs = require('node:fs');
 const bitcoin = require('bitcoinjs-lib');
@@ -24,6 +26,7 @@ const ecc = require('tiny-secp256k1');
 const { ECPairFactory } = require('ecpair');
 const kaspa = require('kaspa-wasm');
 const ecash = require('ecash-lib');
+const { BITCOIN_GOLD_FORK_ID, NETWORKS } = require('./utxo-networks.cjs');
 
 bitcoin.initEccLib(ecc);
 const ECPair = ECPairFactory(ecc);
@@ -166,10 +169,15 @@ for (const [name, scripts] of [
 }
 
 // Version 1 P2PKH spends: legacy SIGHASH_ALL, or BIP143 with SIGHASH_FORKID
-// (0x41) and the fork id in the hash type's upper bits.
+// (0x41) and the fork id in the hash type's upper bits. Dogecoin's and
+// Bitcoin Gold's inputs signal replace-by-fee; Dash's and Bitcoin Cash's are
+// final.
 const legacyVectors = [];
-for (const [name, forkId] of [['legacy', null], ['forkid-0', 0], ['forkid-79', 79]]) {
-  const { inputs, outputs, tx } = spend(p2pkh, 1, 0xffffffff);
+for (const [name, forkId, sequence] of [
+  ['legacy', null, 0xffffffff], ['legacy-replaceable', null, 0xfffffffd],
+  ['forkid-0', 0, 0xffffffff], [`forkid-${BITCOIN_GOLD_FORK_ID}`, BITCOIN_GOLD_FORK_ID, 0xfffffffd],
+]) {
+  const { inputs, outputs, tx } = spend(p2pkh, 1, sequence);
   inputs.forEach((input, index) => {
     const pair = keys[input.owner];
     const digest = forkId === null
@@ -177,18 +185,14 @@ for (const [name, forkId] of [['legacy', null], ['forkid-0', 0], ['forkid-79', 7
       : tx.hashForWitnessV0(index, Buffer.from(input.script, 'hex'), BigInt(input.value), (forkId << 8) | 0x41);
     tx.setInputScript(index, bitcoin.script.compile([signature(pair, digest, forkId === null ? 0x01 : 0x41), pair.publicKey]));
   });
-  legacyVectors.push(vector(name, inputs, outputs, { fork_id: forkId, raw: tx.toHex(), txid: tx.getId() }));
+  legacyVectors.push(vector(name, inputs, outputs, { fork_id: forkId, sequence, raw: tx.toHex(), txid: tx.getId() }));
 }
 
 // The networks that sign Bitcoin's own hashes, between their addresses:
 // version 2, every input signalling replace-by-fee, as Bitcoin's spends.
-const NETWORK_PARAMS = {
-  qtum: { messagePrefix: '', bech32: 'qc', bip32: { public: 0x0488b21e, private: 0x0488ade4 }, pubKeyHash: 0x3a, scriptHash: 0x32, wif: 0x80 },
-  'fractal-bitcoin': bitcoin.networks.bitcoin,
-  digibyte: { messagePrefix: '', bech32: 'dgb', bip32: { public: 0x0488b21e, private: 0x0488ade4 }, pubKeyHash: 0x1e, scriptHash: 0x3f, wif: 0x80 },
-};
 const networkVectors = [];
-for (const [chain, network] of Object.entries(NETWORK_PARAMS)) {
+for (const chain of ['qtum', 'fractal-bitcoin', 'digibyte']) {
+  const network = NETWORKS[chain];
   for (const kind of ['p2pkh', 'p2wpkh']) {
     const payment = (pair) => bitcoin.payments[kind]({ pubkey: Buffer.from(pair.publicKey), network });
     const { inputs, outputs, tx } = spend((pair) => payment(pair).output, 2, 0xfffffffd);
@@ -270,6 +274,35 @@ const signable = new kaspa.SignableTransaction(kaspaTx, entries);
 const kaspaSighashes = signable.getScriptHashes().map((hash) => String(hash));
 const kaspaTxid = kaspaTx.finalize().toString();
 
+// The compute mass a Kaspa fee is counted over, under mainnet's consensus
+// parameters: spends of Schnorr P2PK outputs, each input carrying the 66-byte
+// script one signature takes (a push of 64 bytes and the hash type), paying
+// one recipient of each kind of address (Schnorr and ECDSA P2PK, P2SH),
+// without change and with change to a Schnorr key.
+const calculator = new kaspa.MassCalculator(kaspa.getConsensusParametersByNetwork(kaspa.NetworkType.Mainnet));
+const recipients = {
+  schnorr: kaspaScript(keys[2]),
+  ecdsa: '21' + hex(keys[2].publicKey) + 'ab',
+  'script-hash': 'aa20' + '11'.repeat(32) + '87',
+};
+const kaspaMasses = [];
+for (const [recipient, script] of Object.entries(recipients)) {
+  for (const inputs of [1, 2, 3, 20]) {
+    for (const outputs of [[script], [script, kaspaScript(keys[0])]]) {
+      const signed = new kaspa.Transaction({
+        version: 0,
+        inputs: Array.from({ length: inputs }, (_, index) => new kaspa.TransactionInput({
+          previousOutpoint: new kaspa.TransactionOutpoint(new kaspa.Hash(txid(index)), index),
+          signatureScript: '41' + '22'.repeat(64) + '01', sequence: 0n, sigOpCount: 1,
+        })),
+        outputs: outputs.map((output) => new kaspa.TransactionOutput(1_000_000_000n, new kaspa.ScriptPublicKey(0, output))),
+        lockTime: 0n, subnetworkId: '0000000000000000000000000000000000000000', gas: 0n, payload: '',
+      });
+      kaspaMasses.push({ recipient, inputs, outputs, mass: calculator.calcMassForTransaction(signed) });
+    }
+  }
+}
+
 fs.writeFileSync('core/tests/fixtures/account-utxo-transactions.json', JSON.stringify({
   provenance: 'bitcoinjs-lib 7.0.2, ecpair 3.0.1, tiny-secp256k1 2.2.4, kaspa-wasm 0.13.0, ecash-lib 4.12.0 (tests/vectors/generate-account-utxo-vectors.cjs)',
   bitcoin: bitcoinVectors,
@@ -277,4 +310,5 @@ fs.writeFileSync('core/tests/fixtures/account-utxo-transactions.json', JSON.stri
   legacy: legacyVectors,
   networks: networkVectors,
   kaspa: vector('kaspa', kaspaInputs, kaspaOutputs, { sighashes: kaspaSighashes, txid: kaspaTxid }),
+  kaspa_masses: kaspaMasses,
 }, null, 2) + '\n');

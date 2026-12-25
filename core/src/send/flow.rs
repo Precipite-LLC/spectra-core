@@ -40,6 +40,25 @@ pub(crate) fn normalize_address(chain: Chain, address: &str) -> String {
     }
 }
 
+/// One spelling of the account `address` names, to compare two addresses by.
+/// Never what is sent, stored or shown: TON writes an account raw or in two
+/// friendly forms, which say how a payment to it bounces, and a UTXO network
+/// may write one output script several ways, as Bitcoin Cash does in Base58
+/// and CashAddr.
+pub(crate) fn account_spelling(chain: Chain, address: &str) -> String {
+    let address = normalize_address(chain, address);
+    let account = if chain.mainnet_counterpart() == Chain::Ton {
+        crate::derivation::ton::parse_ton_address(&address)
+            .ok()
+            .map(|parsed| format!("{}:{}", parsed.workchain, hex::encode(parsed.account_id)))
+    } else {
+        crate::derivation::utxo_address::parse_utxo_address(chain, &address)
+            .ok()
+            .map(|parsed| hex::encode(parsed.script_pubkey()))
+    };
+    account.unwrap_or(address)
+}
+
 /// Refused where no one can spend what `address` receives
 /// ([`Chain::unspendable_addresses`]). Says nothing of a text that is no
 /// address, which [`is_valid_send_address`] refuses.
@@ -86,13 +105,13 @@ pub(crate) fn refuse_lost_payment(
     Ok(())
 }
 
-/// Whether two spellings name one account: TON writes one address in
-/// several forms, and Sui and Aptos write a package's with or without its
-/// leading zeros.
+/// Whether two spellings name one account ([`account_spelling`]), or one a
+/// token's contract: Sui and Aptos write a package's address with or without
+/// its leading zeros.
 pub(crate) fn names_one_account(chain: Chain, a: &str, b: &str) -> bool {
     let account = |text: &str| {
         crate::catalog::tokens::normalize_token_identifier(
-            Some(normalize_address(chain, text)),
+            Some(account_spelling(chain, text)),
             chain,
         )
     };
@@ -283,22 +302,22 @@ pub fn evaluate_high_risk_send_reasons(request: HighRiskSendRequest) -> Vec<High
         warnings.push(HighRiskSendWarning::InvalidFormat { chain });
     }
 
-    // The chain's own spelling is the comparison form, and nothing more is
+    // One spelling per account is the comparison form, and nothing more is
     // applied on top of it: on Bitcoin and Solana two base58 strings
     // differing only in case are two addresses, and folding them together
     // would let a lookalike of an address in the book pass as one already
     // seen, without the warning that catches a swapped destination.
-    let norm_dest = normalize_address(chain, &request.destination_address);
+    let destination = account_spelling(chain, &request.destination_address);
 
     // 2. New address detection.
     let has_address_book = request
         .address_book_entries
         .iter()
-        .any(|e| e.chain_id == chain && normalize_address(chain, &e.address) == norm_dest);
+        .any(|e| e.chain_id == chain && account_spelling(chain, &e.address) == destination);
     let has_tx_history = request
         .tx_addresses
         .iter()
-        .any(|e| e.chain_id == chain && normalize_address(chain, &e.address) == norm_dest);
+        .any(|e| e.chain_id == chain && account_spelling(chain, &e.address) == destination);
     if !has_address_book && !has_tx_history {
         warnings.push(HighRiskSendWarning::NewAddress);
     }

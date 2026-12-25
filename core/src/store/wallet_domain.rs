@@ -33,8 +33,8 @@ pub enum TransactionKind {
     Shield,
     /// Delegating a Cardano stake key's vote to a DRep.
     DelegateVote,
-    /// Cancelling the wallet's own pending Bitcoin send by replacing it with
-    /// one that returns its funds to the wallet.
+    /// Cancelling the wallet's own pending send by replacing it with one that
+    /// returns its funds to the wallet.
     CancelSend,
     /// Speeding up a pending Bitcoin transaction that pays the wallet by
     /// spending its output back to the wallet (child pays for parent).

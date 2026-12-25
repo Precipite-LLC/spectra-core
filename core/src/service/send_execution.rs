@@ -18,7 +18,7 @@ pub(super) fn same_payment(
     let chain = a.view.chain_id;
     let paid = |address: &str, amount: &str, memo: Option<&String>| {
         (
-            crate::send::flow::normalize_address(chain, address),
+            crate::send::flow::account_spelling(chain, address),
             crate::amount::decimal::canonical(amount),
             memo.cloned(),
         )
@@ -251,7 +251,7 @@ impl WalletService {
                 None,
             )
             .await?;
-        let (stored, completed) = match self.submit_signed(&signed.id, chain).await {
+        let (stored, completed) = match self.submit_signed(&signed.id).await {
             Ok(submitted) => submitted,
             Err(cause) => return Err(self.failed_after_signing(chain, signed.id, cause).await),
         };
@@ -297,7 +297,6 @@ impl WalletService {
     async fn submit_signed(
         &self,
         id: &str,
-        chain: Chain,
     ) -> Result<
         (
             crate::send::stages::StoredSend,
@@ -306,7 +305,7 @@ impl WalletService {
         SpectraBridgeError,
     > {
         let stored = self.load_send_artifact(id.into()).await?;
-        let endpoints = self.send_endpoints(chain).await?;
+        let endpoints = self.send_endpoints(id.into()).await?;
         let completed = self.broadcast_send(id.into(), endpoints).await?;
         Ok((stored, completed))
     }

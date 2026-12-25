@@ -3,8 +3,9 @@
 use super::protocols::{StagedAmount, protocol_u64, require_reviewed_fee};
 use super::*;
 use crate::api::error::ApiError;
-use crate::api::tron_http::SolidBlock;
+use crate::api::tron_http::{SolidBlock, TokenTransfer};
 use crate::send::payload::SignedPayload;
+use crate::send::tron::PoolBurn;
 
 /// How far past a transaction's expiration, in milliseconds, this device's
 /// clock and a node's newest solidified block must both be before the node's
@@ -26,39 +27,36 @@ fn reference_number(reference: &crate::send::tron::RawReference, tip: &SolidBloc
     highest.checked_sub(highest.wrapping_sub(ending) & 0xffff)
 }
 
-/// How many blocks down from one a transaction is looked for in, where it is
-/// empty.
-const INDEX_BLOCKS: usize = 20;
+/// The most empty blocks read on the way to one that is not. A send can be
+/// in the 20 blocks of its minute; the rest is for a reference that was old
+/// when it was built, and for a multisig session, which lasts longer.
+const MOST_EMPTY_BLOCKS: usize = 100;
 
-/// Refuse unless `node`'s receipts hold the first transaction of the
-/// solidified `block`, or where it is empty, of the nearest one below it
-/// that is not, dated `not_before_ms` or later.
-async fn require_index_at(
+/// Whether any of the solidified `blocks` holds a transaction, found by
+/// reading them in turn up to the first that does. Refused where `node`'s
+/// receipts do not hold that block's first one.
+async fn indexes_first_of(
     node: &TronHttpClient,
-    mut block: SolidBlock,
-    not_before_ms: u64,
-) -> Result<(), ApiError> {
-    for _ in 0..INDEX_BLOCKS {
-        if block.timestamp_ms < not_before_ms {
-            break;
+    blocks: impl Iterator<Item = u64>,
+) -> Result<bool, ApiError> {
+    for (empty, number) in blocks.enumerate() {
+        if empty == MOST_EMPTY_BLOCKS {
+            return Err(ApiError::rejected(
+                "Tron node's blocks around the transaction's time are empty",
+            ));
         }
+        let block = node.fetch_solid_block(Some(number)).await?;
         if let Some(first) = &block.first_transaction {
-            return if node.fetch_receipt_block(first).await? == Some(block.number) {
-                Ok(())
+            return if node.fetch_receipt_block(first).await? == Some(number) {
+                Ok(true)
             } else {
                 Err(ApiError::rejected(
                     "Tron node does not index the blocks the transaction could be in",
                 ))
             };
         }
-        let Some(below) = block.number.checked_sub(1) else {
-            break;
-        };
-        block = node.fetch_solid_block(Some(below)).await?;
     }
-    Err(ApiError::rejected(
-        "Tron node's blocks around the transaction's time are empty",
-    ))
+    Ok(false)
 }
 
 impl WalletService {
@@ -99,17 +97,21 @@ impl WalletService {
             }
             // The account's permissions again: a key taken out of them since
             // the review would be refused only at broadcast. Then what the
-            // transfer burns, which is no more than the review states.
+            // transfer burns, and burns once the shared pool of free
+            // bandwidth is spent, each no more than the review states.
             PreparedPayload::Tron(prepared) => {
                 self.validate_tron_permission(chain, prepared, &stored.view.sender)
                     .await?;
-                let burn = self
+                let (burn, pool) = self
                     .require_tron_funds(chain, prepared, &stored.view.sender)
                     .await?;
                 let reviewed = stored.request.fee_amount.as_deref().and_then(|fee| {
                     crate::amount::decimal::to_units(fee, u32::from(chain.native_decimals()))
                 });
-                if reviewed.is_none_or(|reviewed| reviewed < u128::from(burn)) {
+                let sun = |pool: Option<PoolBurn>| pool.map_or(0, |pool| pool.sun);
+                if reviewed.is_none_or(|reviewed| reviewed < u128::from(burn))
+                    || sun(prepared.pool) < sun(pool)
+                {
                     return Err(SpectraBridgeError::failure(
                         "Network fee changed; build and review again",
                     ));
@@ -120,17 +122,19 @@ impl WalletService {
         Ok(())
     }
 
-    /// What `prepared`, a TRX or TRC-20 transfer from `sender`, burns, read
-    /// from a verified node. Refused where the network would fail it: a TRX
-    /// balance short of the amount and the burn, or of what a token transfer
-    /// must hold ([`crate::send::tron::token_funds_required`]), a token call
-    /// that fails, or one needing more energy than its `fee_limit` pays for.
+    /// What `prepared`, a TRX or TRC-20 transfer from `sender`, burns, and
+    /// what it burns beside that once the network's shared pool of free
+    /// bandwidth is spent, read from a verified node. Refused where the
+    /// network would fail it: a TRX balance short of the amount and the
+    /// burn, or of what a token transfer must hold
+    /// ([`crate::send::tron::token_funds_required`]), a token call that
+    /// fails, or one needing more energy than its `fee_limit` pays for.
     async fn require_tron_funds(
         &self,
         chain: Chain,
         prepared: &crate::send::tron::PreparedTronTransfer,
         sender: &str,
-    ) -> Result<u64, SpectraBridgeError> {
+    ) -> Result<(u64, Option<PoolBurn>), SpectraBridgeError> {
         use crate::send::tron_multisig::{TronPayment, base58, decode};
         let bytes = prepared.bandwidth_bytes()?;
         let client = TronHttpClient::new(
@@ -159,7 +163,16 @@ impl WalletService {
                         [symbol, coin(required).as_str(), symbol],
                     ));
                 }
-                Ok(burn)
+                let pool =
+                    crate::send::tron::native_burn_if_pool_spent(&costs, bytes)?.map(|sun| {
+                        PoolBurn {
+                            sun,
+                            covered: required
+                                .checked_add(sun)
+                                .is_some_and(|both| both <= costs.balance_sun),
+                        }
+                    });
+                Ok((burn, pool))
             }
             TronPayment::Trc20 {
                 contract,
@@ -167,25 +180,21 @@ impl WalletService {
                 amount,
                 fee_limit,
             } => {
-                let to = base58(&to);
+                let (contract, to) = (base58(&contract), base58(&to));
+                let token = TokenTransfer {
+                    contract: &contract,
+                    to: &to,
+                    amount,
+                    lands_by_ms: prepared.expiration(),
+                };
                 let costs = client
-                    .fetch_transfer_costs(sender, None, Some((&base58(&contract), &to, amount)))
+                    .fetch_transfer_costs(sender, None, Some(token))
                     .await?;
                 let energy = crate::send::tron::token_energy(chain, &costs, fee_limit)?;
-                let burn = crate::send::tron::token_burn(&costs, bytes, energy)?;
-                let required = crate::send::tron::token_funds_required(&costs, bytes, energy)?;
-                if costs.balance_sun < required {
-                    return Err(SpectraBridgeError::failed(
-                        "Insufficient %@ for the %@ network fee (%@ %@).",
-                        [
-                            symbol,
-                            chain.chain_display_name(),
-                            coin(required).as_str(),
-                            symbol,
-                        ],
-                    ));
-                }
-                Ok(burn)
+                crate::send::tron::require_token_funds(chain, &costs, bytes, energy, 0)?;
+                let pool = crate::send::tron::bandwidth_burn_if_pool_spent(&costs, bytes)?
+                    .map(|sun| PoolBurn { sun, covered: true });
+                Ok((crate::send::tron::token_burn(&costs, bytes, energy)?, pool))
             }
             TronPayment::Trc10 { .. } => Err(SpectraBridgeError::invalid(
                 "Transaction identity was altered",
@@ -245,15 +254,19 @@ impl WalletService {
                 let permission = self
                     .tron_permission_alone(chain, sender, contract_type)
                     .await?;
-                let prepared =
+                let mut prepared =
                     prepare_transfer_under(sender, transfer, reference, permission, 60_000)?;
-                // What the transfer burns is the fee its review states.
-                let fee = if trc10 {
-                    self.validate_trc10_funds(chain, &prepared, request, sender)
-                        .await?
+                // What the transfer burns is the fee its review states. A
+                // TRC-10 one counts its bandwidth as burned whoever pays.
+                let (fee, pool) = if trc10 {
+                    let fee = self
+                        .validate_trc10_funds(chain, &prepared, request, sender)
+                        .await?;
+                    (fee, None)
                 } else {
                     self.require_tron_funds(chain, &prepared, sender).await?
                 };
+                prepared.pool = pool;
                 require_reviewed_fee(chain, request, u128::from(fee))?;
                 request.fee_amount = Some(crate::amount::decimal::from_units(
                     u128::from(fee),
@@ -310,21 +323,23 @@ impl WalletService {
     /// block that could hold it at or below it. Once that block is
     /// [`UNLANDED_MARGIN_MS`] past the expiration, as this device's clock
     /// is, the node that has it and finds the transaction in neither of its
-    /// indexes proves it never landed. Those indexes must first find a
-    /// transaction from before every block that could hold it and one from
-    /// after them all ([`require_index_at`]): a node that keeps no receipts,
-    /// dropped them or is still indexing finds neither. Every block that
-    /// could hold it is above the one whose number its reference ends in, or
-    /// there is none: a block takes a transaction only where its reference
-    /// is that block of the block's own chain (`validateTapos`), so one that
-    /// references a block the network dropped never lands. The node finding
-    /// the transaction gives its outcome. Open until then.
+    /// indexes proves it never landed. Those indexes must first find the
+    /// first transaction of the lowest and of the highest block that could
+    /// hold it and is not empty ([`indexes_first_of`]): a node that keeps no
+    /// receipts, dropped them or is still indexing lacks one of the two.
+    /// Where every one of those blocks is empty, they are the proof. Every
+    /// block that could hold it is above the one whose number its reference
+    /// ends in, or there is none: a block takes a transaction only where its
+    /// reference is that block of the block's own chain (`validateTapos`),
+    /// so one that references a block the network dropped never lands. None
+    /// is further above it than the slots between its time and the
+    /// expiration, as two blocks are at least one apart. The node finding the
+    /// transaction gives its outcome. Open until then.
     pub(in crate::service) async fn tron_unlanded(
         &self,
         chain: Chain,
         stored: &StoredSend,
     ) -> Result<crate::service::pending_status::UnlandedSend, SpectraBridgeError> {
-        use crate::api::transaction_status::TransactionStatus;
         use crate::service::pending_status::UnlandedSend;
         let PreparedPayload::Tron(prepared) = &stored.prepared else {
             return Ok(UnlandedSend::Open);
@@ -336,7 +351,20 @@ impl WalletService {
         else {
             return Ok(UnlandedSend::Open);
         };
-        let closes = prepared.expiration().saturating_add(UNLANDED_MARGIN_MS);
+        self.tron_expired(chain, &prepared.reference, hash).await
+    }
+
+    /// [`Self::tron_unlanded`], of a transaction with no stored send, as a
+    /// multisig session's is.
+    pub(in crate::service) async fn tron_expired(
+        &self,
+        chain: Chain,
+        sent: &crate::send::tron::RawReference,
+        hash: &str,
+    ) -> Result<crate::service::pending_status::UnlandedSend, SpectraBridgeError> {
+        use crate::api::transaction_status::TransactionStatus;
+        use crate::service::pending_status::UnlandedSend;
+        let closes = sent.expiration.saturating_add(UNLANDED_MARGIN_MS);
         if crate::store::now_unix() * 1000.0 < closes as f64 {
             return Ok(UnlandedSend::Open);
         }
@@ -352,24 +380,25 @@ impl WalletService {
                 ));
             }
             let reference = node
-                .fetch_solid_block(Some(
-                    reference_number(&prepared.reference, &tip).ok_or_else(|| {
-                        ApiError::rejected("Tron node's tip is below the transaction's reference")
-                    })?,
-                ))
+                .fetch_solid_block(Some(reference_number(sent, &tip).ok_or_else(|| {
+                    ApiError::rejected("Tron node's tip is below the transaction's reference")
+                })?))
                 .await?;
             // The one number of that ending dated within its turn before the
             // expiration: whatever a block could check the reference against.
             let turn = u64::from(u16::MAX) * BLOCK_INTERVAL_MS;
-            if reference.timestamp_ms >= prepared.expiration()
-                || reference.timestamp_ms.saturating_add(turn) < prepared.expiration()
+            if reference.timestamp_ms >= sent.expiration
+                || reference.timestamp_ms.saturating_add(turn) < sent.expiration
             {
                 return Err(ApiError::rejected(
                     "Tron node's block is not from the transaction's time",
                 ));
             }
-            require_index_at(&node, reference, 0).await?;
-            require_index_at(&node, tip, closes).await?;
+            let slots = (sent.expiration - reference.timestamp_ms).div_ceil(BLOCK_INTERVAL_MS);
+            let held = reference.number + 1..=(reference.number + slots).min(tip.number);
+            if indexes_first_of(&node, held.clone()).await? {
+                indexes_first_of(&node, held.rev()).await?;
+            }
             match node.fetch_transaction_status(hash).await? {
                 TransactionStatus::Pending if node.holds_transaction(hash).await? => Err(
                     ApiError::rejected("Tron node holds the transaction without its receipt"),

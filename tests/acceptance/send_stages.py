@@ -72,7 +72,7 @@ if __name__ == '__main__':
         assert spectra.run('send', 'inspect', contenders[winner]['id'])['artifact']['stage'] == 'Signed'
         gone = spectra.run('send', 'discard', contenders[winner]['id'], '--yes')
         assert gone['discarded'] == contenders[winner]['id'], gone
-        listed = [artifact['id'] for artifact in spectra.run('send', 'list')['artifacts']]
+        listed = [send['artifact']['id'] for send in spectra.run('send', 'list')['sends']]
         assert contenders[winner]['id'] not in listed and contenders[loser]['id'] in listed, listed
         resigned = sign(contenders[loser])
         assert resigned.returncode == 0, (resigned.stdout, resigned.stderr)

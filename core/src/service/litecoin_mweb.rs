@@ -833,6 +833,7 @@ fn mweb_request(
         additional_payments: Vec::new(),
         fee_priority: None,
         expires_at: None,
+        references: Vec::new(),
     }
 }
 

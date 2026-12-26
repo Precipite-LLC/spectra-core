@@ -204,6 +204,7 @@ impl WalletService {
             additional_payments: Vec::new(),
             fee_priority: None,
             expires_at: None,
+            references: Vec::new(),
         };
         self.save_prepared_send(NewArtifact {
             sender: owner.to_string(),

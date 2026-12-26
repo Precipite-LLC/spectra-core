@@ -98,6 +98,7 @@ impl WalletService {
                 gas.to_vec(),
                 Vec::new(),
                 last_epoch,
+                None,
             )
         };
         let trial = prepare(SUI_TRANSFER_GAS_BUDGET.min(held))?;
@@ -130,6 +131,7 @@ impl WalletService {
             additional_payments: Vec::new(),
             fee_priority: None,
             expires_at: None,
+            references: Vec::new(),
         };
         self.save_prepared_send(NewArtifact {
             sender,
@@ -270,7 +272,7 @@ impl WalletService {
         if let Some(whole) = refreshed.last_epoch {
             require_whole_epoch(stored, whole)?;
         }
-        let refreshed = refreshed.expiring_after(prepared.last_epoch);
+        let refreshed = refreshed.dated_as(prepared);
         if serde_json::to_vec(&refreshed)? != serde_json::to_vec(prepared)? {
             return Err(SpectraBridgeError::failure(
                 "Sui objects or gas changed; build and review again",
@@ -411,6 +413,7 @@ impl WalletService {
         let client = self.sui_transfer_client(chain).await?;
         let prepared = crate::send::sui::prepare_any_transfer(
             &client,
+            chain,
             sender,
             &request.to_address,
             protocol_u64(staged.amount)?,
@@ -430,9 +433,9 @@ impl WalletService {
     /// What a transfer of `amount` of SUI, or of `coin_type`, is charged by a
     /// simulation, beside the gas budget it signs. More than the wallet can
     /// send is priced as the most it can, and no recipient as the wallet
-    /// itself. The whole budget is held out of the SUI coins, so what is left
-    /// of them is the most SUI a send can carry. With nothing to simulate the
-    /// fee stated is the budget.
+    /// itself. The whole budget is held out of the wallet's SUI, so what is
+    /// left of it is the most SUI a send can carry. With nothing to simulate
+    /// the fee stated is the budget.
     pub(in crate::service) async fn preview_sui_send(
         &self,
         chain: Chain,
@@ -443,18 +446,19 @@ impl WalletService {
     ) -> Result<SendPreview, SpectraBridgeError> {
         let client = self.sui_transfer_client(chain).await?;
         let balance = client.fetch_balance(address).await?;
-        let affordable = balance.coin_mist.checked_sub(SUI_TRANSFER_GAS_BUDGET);
+        let affordable = balance.mist.checked_sub(SUI_TRANSFER_GAS_BUDGET);
         let maximum = affordable.unwrap_or(0);
         let sendable = match (coin_type, affordable) {
             (_, None) => 0,
             (None, Some(sui)) => u128::from(sui),
-            (Some(coin_type), Some(_)) => client.balance(address, coin_type).await?.1,
+            (Some(coin_type), Some(_)) => client.fetch_coin_balance(address, coin_type).await?,
         };
         let charge = match amount.min(sendable) {
             0 => SUI_TRANSFER_GAS_BUDGET,
             sent => {
                 crate::send::sui::prepare_any_transfer(
                     &client,
+                    chain,
                     address,
                     recipient.unwrap_or(address),
                     protocol_u64(sent)?,

@@ -256,6 +256,10 @@ impl StoredSend {
     }
 }
 
+/// The objects a transaction names. What it draws from the address balance
+/// is not among them: the network takes several draws at once, each checked
+/// against what the balance holds then, and each transaction's own nonce
+/// keeps two alike apart.
 fn sui_objects(transfer: &super::sui::PreparedSuiTransfer) -> Vec<Reservation> {
     transfer
         .objects

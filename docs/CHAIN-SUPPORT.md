@@ -92,15 +92,15 @@ from its unified full viewing key as well. A watched wallet cannot sign.
 ### Memos and destination tags
 
 For a recipient that shares one account among many, such as an exchange's
-deposit address, a payment on the XRP Ledger, Stellar, TON, a Cosmos SDK
-network, Hedera, Cardano, Algorand or Bitcoin carries its network's tag, memo,
+deposit address, a payment on the XRP Ledger, Stellar, TON, Solana, a Cosmos
+SDK network, Hedera, Cardano, Algorand or Bitcoin carries its network's tag, memo,
 comment or note; each section gives its form and limit. It is reviewed with the
 transaction and bound into its review digest. A scanned code's tag or memo
 comes with its address (XRP's `dt`, SEP-7's `memo`, a `ton://transfer` code's
-`text`, a Cosmos SDK, Hedera or Cardano code's `memo`, an Algorand code's
-`note` or `xnote`, the second of which the payer may not change); one Spectra
-cannot send refuses the code: a TON code's `bin` message body, a Solana Pay
-code's `reference` or `memo`, a `monero:` code's `tx_payment_id`. So does a
+`text`, a Cosmos SDK, Hedera or Cardano code's `memo`, a Solana Pay code's
+`memo`, an Algorand code's `note` or `xnote`; the payer may not change the
+`xnote` or the Solana Pay `memo`); one Spectra cannot send refuses the code: a
+TON code's `bin` message body, a `monero:` code's `tx_payment_id`. So does a
 parameter whose percent-encoding does not decode, which may be the tag the
 payee credits the payment by.
 
@@ -334,7 +334,7 @@ TronGrid for the genesis block of the node API on the same host, NearBlocks
 and Filfox for their network's genesis block. FastNEAR names neither a network
 nor a block, and an IC replica's answers are certified under the network's
 root key instead: both are read from unasked. A server that answers without
-naming a network, as one of a Blockscout, WhatsOnChain, BCH REST, Insight or
+naming a network, as one of a Blockscout, WhatsOnChain, BCH REST, dcrdata or
 Kaspa REST API can, is read from too, and the health probe says so; Routescan's
 always does, and is refused only where its URL names another chain id. A
 broadcast goes through such an endpoint only when it is built in, and it
@@ -427,7 +427,8 @@ output's amount — a P2PKH or P2SH output under Bitcoin's legacy signature hash
 on Bitcoin, Litecoin, Fractal Bitcoin and DigiByte, every output on Dogecoin,
 Dash, Peercoin and Decred — and on Qtum and Bitcoin Cash, the output is read
 from its transaction, whose bytes must hash to its txid (Decred's prefix under
-BLAKE-256), and an amount the indexer lists that the transaction does not pay
+BLAKE-256, and a Dash asset unlock with its quorum's fields zeroed, as Dash
+Core 24 hashes one), and an amount the indexer lists that the transaction does not pay
 is refused before a build and again at signing; an output whose transaction
 pays another script than its address's is not spent. BlockCypher's unspent
 outputs are read 2,000 at a time, each page below the last block read, to the
@@ -467,14 +468,14 @@ instead. Outside Bitcoin and its test networks, only the wallet's own pending
 sends and what an Esplora indexer lists count as spending the cancelled one.
 
 **Indexer identity.** An Esplora, Blockbook, Blockcypher, Chronik or UniSat
-indexer is sent nothing until it names its network's identity block: its
-genesis, or a later block where networks share one (block 1 on Bitcoin and
-Fractal Bitcoin, 160,000 on Signet, whose genesis every signet has, 661,648 on
+indexer, or Dash's Insight, is sent nothing until it names its network's
+identity block: its genesis, or a later block where networks share one (block 1
+on Bitcoin and Fractal Bitcoin, 160,000 on Signet, whose genesis every signet has, 661,648 on
 Bitcoin Cash and 1,421,482 on its test network, 640,650 on Bitcoin Gold,
 896,800 on eCash). A Peercoin Blockbook is checked by
-its coin name, decimals and backend chain. A WhatsOnChain, BCH REST, Insight
-or Kaspa REST server is asked the network it names; where it names none, a
-send or a multisig submission goes through it only when it is built in (see
+its coin name, decimals and backend chain. A WhatsOnChain, BCH REST, Kaspa REST
+or Decred's Insight server (dcrdata) is asked the network it names; where it
+names none, a send or a multisig submission goes through it only when it is built in (see
 [Endpoints](#endpoints)).
 
 **Fees and dust.** Each network prices a send by its own rule for the
@@ -517,7 +518,7 @@ to P2WSH and P2TR. A network with one figure below has one for every script.
 | BSV | WhatsOnChain | `xpub` | 1,000 sat per started kilobyte | 546 sat |
 | Bitcoin Gold | Blockbook | `xpub` | 1,000 sat per started kilobyte | by script, at 3 sat/vB |
 | Dogecoin | Blockbook, Blockcypher | `dgub` | 0.01 DOGE per started kilobyte | 0.01 DOGE |
-| Dash | Blockbook, Blockcypher | `xpub`, `drkp` | 1,000 duffs per started kilobyte | by script, at 3 duffs per byte |
+| Dash | Blockbook, Blockcypher; Insight on its test network | `xpub`, `drkp` | 1,000 duffs per started kilobyte | by script, at 3 duffs per byte |
 | Peercoin | Blockbook | `xpub`, `ypub`, `zpub` | 0.01 PPC per kB, at least 0.001 PPC | 0.01 PPC |
 | Qtum | Blockbook | `xpub`, `ypub`, `zpub` | Qtum Core's 400 sat/vB | by script, at 400 sat/vB: 72,800 P2PKH |
 | Fractal Bitcoin | UniSat Open API, Esplora | `xpub`, `ypub`, `zpub` | the indexer's sat/vB rate, at least 1 | by script, at 3 sat/vB |
@@ -529,13 +530,13 @@ to P2WSH and P2TR. A network with one figure below has one for every script.
 
 A test network reads its own account-key versions (`tpub`, `upub`, `vpub`;
 Litecoin testnet also `ttub`, Decred's its own `tpub`, Kaspa testnet `ktub`).
-The Bitcoin Cash, Dogecoin, Dash and Decred test networks have no built-in
-indexer: each needs a configured one. Zcash testnet's
-transparent funds need a configured Blockbook, and Litecoin testnet's a
-configured Esplora: its built-in endpoints are peer-to-peer nodes, which serve
-only its MWEB history. No keyless provider of an API core reads served any of
-these six test networks on 2026-12-11
-([audit](../audits/endpoints/notes.md#six-utxo-test-networks-without-an-indexer-2026-12-11)).
+Dash testnet's one built-in indexer is Dash Core Group's Insight. The Bitcoin
+Cash, Dogecoin and Decred test networks have none: each needs a configured one.
+Zcash testnet's transparent funds need a configured Blockbook, and Litecoin
+testnet's a configured Esplora: its built-in endpoints are peer-to-peer nodes,
+which serve only its MWEB history. No keyless provider served what a send on
+any of these five needs on 2026-12-26
+([audit](../audits/endpoints/notes.md#six-utxo-test-networks-asked-again-2026-12-26)).
 
 **Multisig.** Bitcoin and Litecoin hold P2WSH `sortedmulti` accounts and
 Bitcoin Cash and Dogecoin P2SH `sortedmulti` ones, each with its test networks.
@@ -910,36 +911,41 @@ legacy or CashAddr, with or without its `bitcoincash:` or `bchtest:` prefix; a
 CashAddr is a 20-byte P2PKH or P2SH, and P2SH32 and token-aware types are
 refused.
 
-**Sends.** P2PKH under BIP-143 with `SIGHASH_FORKID` at fork id 0. Each output
-is read from its transaction, whose bytes hash to its txid, and one carrying a
-CashToken (its script behind the token prefix, CHIP-2022-02) is not spent, and
-the balance leaves out what it holds; the coins page shows it as carrying
-other assets. A scanned code that asks for a CashToken (CHIP PayPro's `c`, `f`
-or `n`) is refused, since plain BCH paid for it would be lost.
+**Sends.** P2PKH under BIP-143 with `SIGHASH_FORKID` at fork id 0 and
+`SIGHASH_UTXOS` (hash type `0x61`, CHIP-2022-02), so each signature commits
+every output the transaction spends. Each output is read from its transaction,
+whose bytes hash to its txid, and one carrying a CashToken (its script behind
+the token prefix, CHIP-2022-02) is not spent, and the balance leaves out what
+it holds; the coins page shows it as carrying other assets. A scanned code that
+asks for a CashToken (CHIP PayPro's `c`, `f` or `n`) is refused, since plain
+BCH paid for it would be lost.
 
 **Replay.** Bitcoin Cash, BSV and eCash were one chain to block 556,766, and
-Bitcoin Cash and eCash to block 661,647. All three check a `SIGHASH_ALL|FORKID`
-signature, which every send here carries, with fork id 0 and the same preimage,
-so a transaction spending only coins confirmed before a split is valid on the
-other side too, where anyone can send it and it pays the same recipient the
-coins the same keys still hold there. The review of such a send names the other
-networks, and so does a multisig session's, by the blocks this device's indexer
-names the coins in when the session is built and when a cosigner's copy is
-opened; a copy is not opened where that read fails. A network is left out only
-where a second server, if there is one, puts the newest coin past the split
-too; where the servers do not agree on it, the review names every other
-network. BSV takes no transaction
-with a P2SH output, so a payment to one, or a multisig spend whose change
-returns to the account, is not valid there. One input that exists on this
-network alone, as a coin mined here since does, makes the transaction valid
-here alone. A coin paid since from nothing but older ones can still be replayed
-once the payment that made it has been, which no review says: it takes the
-coin's whole ancestry to tell. A wallet whose keys held nothing before the
-splits has no such coin of its own. A transaction on Bitcoin or Bitcoin Gold
-(fork id 79) is not valid on any of the three, nor theirs on it.
+Bitcoin Cash and eCash to block 661,647. A Bitcoin Cash wallet's send is valid
+on Bitcoin Cash alone, whatever coins it spends: neither of the others has the
+`SIGHASH_UTXOS` hash type it is signed with. A BSV or eCash send and a Bitcoin
+Cash multisig spend are signed `SIGHASH_ALL|FORKID`, which all three check with
+fork id 0 and the same preimage, so one spending only coins confirmed before a
+split is valid on the other side too, where anyone can send it and it pays the
+same recipient the coins the same keys still hold there. The review of such a
+send names the other networks, and so does a multisig session's, by the blocks
+this device's indexer names the coins in when the session is built and when a
+cosigner's copy is opened; a copy is not opened where that read fails. A
+network is left out only where a second server, if there is one, puts the
+newest coin past the split too; where the servers do not agree on it, the
+review names every other network. BSV takes no transaction with a P2SH output,
+so a payment to one, or a multisig spend whose change returns to the account,
+is not valid there. One input that exists on this network alone, as a coin
+mined here since does, makes the transaction valid here alone. A coin paid
+since from nothing but older ones can still be replayed once the payment that
+made it has been, which no review says: it takes the coin's whole ancestry to
+tell. A wallet whose keys held nothing before the splits has no such coin of
+its own. A transaction on Bitcoin or Bitcoin Gold (fork id 79) is not valid on
+any of the three, nor theirs on it.
 
 **Multisig.** A `sh(sortedmulti(k, …))` descriptor, up to 15 keys; a spend is a
-BCHN PSBT (`SIGHASH_ALL|FORKID`). A custom Bitcoin Cash indexer cannot prove
+BCHN PSBT (`SIGHASH_ALL|FORKID`: Bitcoin Cash Node completes no PSBT signed
+with `SIGHASH_UTXOS`). A custom Bitcoin Cash indexer cannot prove
 its network (Bitcoin Cash shares Bitcoin's genesis), so a session is submitted
 only through a catalog endpoint. Schnorr multisig signatures are not offered.
 
@@ -1729,10 +1735,17 @@ or has a gap there, as after a restart from a later snapshot, whose history
 trails that block, or that keeps no transaction history, leaves it pending. No
 clock is read.
 
-**Payment codes.** A scanned Solana Pay code gives its recipient, `amount`
-and `spl-token`. One that asks for a `reference` or a `memo` on the payment
-is refused: a transfer here carries neither, and the payee finds the payment
-by them.
+**Payment codes.** A scanned Solana Pay code gives its recipient, `amount`,
+`spl-token`, `memo` and every `reference`, by which the payee finds the
+payment. The transfer, SOL's or a token's, names each reference as a read-only
+account, in the code's order, after the memo's own instruction, as
+`@solana/pay` does. Both are bound into the review digest. A `reference` that
+is not a 32-byte key refuses the code, and a payment that does not fit in one
+transaction (1,232 bytes) is not built.
+
+**Memos.** Text of up to 566 bytes, in an instruction of the Memo program,
+version 2. A transfer with a memo is simulated before its review; one the
+network refuses is not built.
 
 **Tokens.** SPL and Token-2022. A token transfer is one `TransferChecked` from
 the owner's associated account, after an idempotent create of the recipient's.
@@ -2388,12 +2401,17 @@ it. The network holds the whole budget back from the SUI coin objects, so the
 most SUI that can be sent is what they hold less the budget. A transfer is
 simulated again before signing; one the simulation refuses, or charges more
 than the budget, is neither built nor signed. A balance, SUI's or a token's,
-counts the address's coin objects and its address balance together. A transfer, coin merge or stake
-spends coin objects only and pays gas with SUI coin objects, so what the
-address balance holds is shown but cannot be sent from Spectra. A token is a
+counts the address's coin objects and its address balance together. A transfer
+or stake spends coin objects first and takes only what they lack from the
+address balance. SUI comes from there as a coin reservation at the head of the
+gas payment, whose leftover returns to the address balance, and a token as a
+withdrawal redeemed into a coin. Such a transaction is bound to its network, to
+the epoch it was built in and the next, and to a random nonce. A token is a
 `Coin<T>`, moved in a programmable transaction with separate SUI gas. Coin
 objects of one type can be merged: SUI's by paying gas with up to 256 of them,
-any other type's with `MergeCoins` over up to 500.
+any other type's with `MergeCoins` over up to 500, its gas taken as a
+transfer's is. What an address balance holds of SUI is not merged. A multisig
+session spends coin objects alone, since a reservation lasts two epochs.
 
 **Expiration.** Every transaction signed here can land through the epoch after
 the one it was built in (`TransactionExpiration::Epoch`), one to two days, the
@@ -2408,13 +2426,14 @@ takes its outcome.
 
 **Cancelling a pending send.** Any pending transaction Spectra signed but a
 cancel, a merge or a stake included, is cancelled by one paid with the same gas
-coins, which it returns to the wallet merged into one; none is sped up. A
-multisig session's is not: it ends with its last epoch. A coin's
-version is used once: validators run whichever of the two consensus orders
-first and drop the other, whatever fee either pays, and freeze the coin for
-neither. The cancel is refused once the first gas coin has moved. Once two
-servers (or the only one) find one of the two in a checkpoint, the other is
-recorded as failed, replaced by it.
+coins, which it returns to the wallet merged into one; none is sped up. One
+whose gas the address balance pays alone cannot be cancelled: it uses up no
+coin a cancel could take first. A multisig session's is not: it ends with its
+last epoch. A coin's version is used once: validators run whichever of the two
+consensus orders first and drop the other, whatever fee either pays, and freeze
+the coin for neither. The cancel is refused once the first gas coin has moved.
+Once two servers (or the only one) find one of the two in a checkpoint, the
+other is recorded as failed, replaced by it.
 
 **History.** Every transaction Sui GraphQL lists as affecting the address, each
 coin type it moved read from the transaction's balance changes, gas aside.

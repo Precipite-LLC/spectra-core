@@ -30,6 +30,7 @@ fn policy() -> String {
 /// the epoch, a transaction's effects once it executed one, and every method
 /// asked. It refuses to execute any itself.
 struct Node {
+    coins: bool,
     version: u64,
     epoch: u64,
     effects: Value,
@@ -38,6 +39,7 @@ struct Node {
 
 async fn node() -> (MockServer, Arc<Mutex<Node>>) {
     let live = Arc::new(Mutex::new(Node {
+        coins: true,
         version: 7,
         epoch: 10,
         effects: Value::Null,
@@ -59,14 +61,15 @@ async fn node() -> (MockServer, Arc<Mutex<Node>>) {
                 "Execute" => return ResponseTemplate::new(400),
                 "Objects" => {
                     assert_eq!(variables["owner"], account);
+                    let coin = graphql::coin(
+                        &format!("0x{}", "33".repeat(32)),
+                        live.version,
+                        "0x2::sui::SUI",
+                        200_000_000,
+                    );
                     graphql::objects(
                         account.as_str().unwrap(),
-                        vec![graphql::coin(
-                            &format!("0x{}", "33".repeat(32)),
-                            live.version,
-                            "0x2::sui::SUI",
-                            200_000_000,
-                        )],
+                        live.coins.then_some(coin).into_iter().collect(),
                     )
                 }
                 other => panic!("unexpected {other}"),
@@ -193,6 +196,33 @@ async fn create_for(service: &WalletService, expires_in_secs: Option<u64>) -> Mu
         )
         .await
         .unwrap()
+}
+
+/// The members may sign later than a draw on the address balance lasts, so an
+/// account whose SUI is all there is told why it cannot pay.
+#[tokio::test]
+async fn an_account_without_coin_objects_opens_no_session() {
+    let (server, live) = node().await;
+    let (service, _db) = wallets(server.uri()).await;
+    live.lock().unwrap().coins = false;
+    let error = service
+        .create_multisig(
+            "vault".into(),
+            MultisigSpend {
+                to_address: fixture()["transaction"]["recipient"]
+                    .as_str()
+                    .unwrap()
+                    .into(),
+                amount: "0.001".into(),
+                fee_rate: None,
+                expires_in_secs: None,
+                memo: None,
+            },
+        )
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(error.contains("SUI in coin objects"), "{error}");
 }
 
 /// Sign `session` as its Ed25519 member.

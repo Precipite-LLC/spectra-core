@@ -425,6 +425,7 @@ async fn the_composers_quote_is_priced_on_the_memo_entered() {
         overrides: None,
         memo: memo("104857600"),
         expires_at: None,
+        references: Vec::new(),
         options: None,
     };
     let review = wallet

@@ -25,7 +25,7 @@ in `findings.json` changes with it. An id keeps its area's stem, and a
 one defect each from its own side, so the rows count findings as each area
 read them, not distinct defects.
 
-The 339 findings stand at 312 fixed, 7 fixed in part, 4 open and 16 not a
+The 340 findings stand at 314 fixed, 7 fixed in part, 3 open and 16 not a
 defect. The pass that compared every finding with the code again is the
 entry of 2026-12-12 in `notes.md`; the newest entry is its first.
 
@@ -33,7 +33,7 @@ entry of 2026-12-12 in `notes.md`; the newest entry is its first.
 |---|---|---|---|---|
 | Funds: money can be lost or misdirected | 95 | 4 | 1 | 3 |
 | Information: the wallet shows something false | 66 | 1 | 0 | 2 |
-| Availability: a send or a feature fails | 53 | 2 | 1 | 0 |
+| Availability: a send or a feature fails | 54 | 2 | 1 | 0 |
 | Privacy | 13 | 0 | 1 | 1 |
 | Debt: code that is untidy rather than wrong | 86 | 0 | 0 | 10 |
 
@@ -44,7 +44,7 @@ entry of 2026-12-12 in `notes.md`; the newest entry is its first.
 | [Destination validation, payment codes and the FFI surface](notes.md#destination-validation-payment-codes-and-the-ffi-surface-2026-12-12) | BIP-21, BIP-321, EIP-681, ARC-26, ARC-90, SEP-7, CIP-13, XLS-2, Solana Pay, TON's deep-link documentation, the associated token account program's interface | 21: 20 fixed, 1 not a defect | 2026-12-25 |
 | [Network trust and dependencies](notes.md#network-trust-and-dependencies-2026-12-12) | Core's transport and endpoint code end to end, the TLS features in the manifests, rustsec.org | 20: 18 fixed, 1 fixed in part, 1 not a defect | 2026-12-26 |
 | [Bitcoin send path and Babylon staking](notes.md#bitcoin-send-path-and-babylon-staking-2026-12-12) | Babylon's Go source, UniSat's API documentation, vectors from bitcoinjs-lib, btc-staking-ts, bip322-js, runestone-lib and BIP-352 | 23: 22 fixed, 1 not a defect | 2026-12-26 |
-| [UTXO networks other than Bitcoin](notes.md#utxo-networks-other-than-bitcoin-2026-12-12) | The networks' node sources (rusty-kaspa, dcrd, Litecoin Core's `libmw`, Peercoin, Bitcoin Gold, Dogecoin, Dash, Qtum, DigiByte, Chronik), SDK vectors | 19: 16 fixed, 2 fixed in part, 1 not a defect | 2026-12-25 |
+| [UTXO networks other than Bitcoin](notes.md#utxo-networks-other-than-bitcoin-2026-12-12) | The networks' node sources (rusty-kaspa, dcrd, Litecoin Core's `libmw`, Peercoin, Bitcoin Gold, Dogecoin, Dash, Qtum, DigiByte, Chronik), SDK vectors | 20: 17 fixed, 2 fixed in part, 1 not a defect | 2026-12-26 |
 | [Monero and Zcash shielded](notes.md#monero-and-zcash-shielded-2026-12-12) | wallet2's source and Monero's burning-bug post-mortem, the pinned Monero and Zcash crates' sources, vectors from monero-ts, monero-python, polyseed and zcash-test-vectors | 17: 16 fixed, 1 not a defect | 2026-12-26 |
 | [EVM networks, Safe multisig and ENS](notes.md#evm-networks-safe-multisig-and-ens-2026-12-12) | Safe.sol 1.4.1, safe-deployments, protocol-kit, the OP Stack, Mantle and Scroll gas oracle contracts, ethereum-lists/chains, the issuers' token address lists | 23: 22 fixed, 1 not a defect | 2026-12-26 |
 | [Solana, Sui, Aptos and NEAR](notes.md#solana-sui-aptos-and-near-2026-12-12) | The associated token account and stake programs' sources, Sui's gas documentation, aptos-core's coin and delegation modules, SDK vectors | 26: 26 fixed | 2026-12-26 |

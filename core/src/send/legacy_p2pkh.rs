@@ -1,11 +1,13 @@
 //! Version-1 P2PKH transactions of the networks that kept Bitcoin's legacy
 //! wire format, spending a wallet account's inputs, each with its own key.
 //!
-//! Dogecoin and Dash sign the legacy SIGHASH_ALL hash. Bitcoin Cash, Bitcoin
-//! SV and Bitcoin Gold sign BIP143's hash with SIGHASH_FORKID: the preimage's
+//! Dogecoin and Dash sign the legacy SIGHASH_ALL hash. Bitcoin SV, eCash and
+//! Bitcoin Gold sign BIP143's hash with SIGHASH_FORKID: the preimage's
 //! 32-bit hash type carries the network's fork id above the flag
 //! (`fork_id << 8 | 0x41`), and the signature ends in `0x41` alone. Bitcoin
-//! Gold's fork id is 79; the other two keep 0.
+//! Gold's fork id is 79; the other two keep 0. Bitcoin Cash signs with
+//! SIGHASH_UTXOS as well (`0x61`, CHIP-2022-02), whose preimage holds the
+//! hash of every output the transaction spends.
 
 use secp256k1::{Message, PublicKey, Secp256k1, SecretKey};
 
@@ -16,6 +18,20 @@ use crate::send::error::SendError;
 
 const SIGHASH_ALL: u8 = 0x01;
 const SIGHASH_ALL_FORKID: u8 = 0x41;
+const SIGHASH_ALL_FORKID_UTXOS: u8 = 0x61;
+
+/// What each input's signature commits to.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub(crate) enum LegacyHash {
+    /// The transaction, by the hash Bitcoin had before SegWit.
+    All,
+    /// The transaction and the input's own amount, by BIP143's hash under
+    /// this fork id.
+    ForkId(u32),
+    /// That under fork id 0, and every output the transaction spends: a hash
+    /// type Bitcoin Cash alone has, so the signature is valid nowhere else.
+    ForkIdUtxos,
+}
 
 /// One input and the key of the address it pays.
 pub(crate) struct LegacyInput<'a> {
@@ -24,13 +40,12 @@ pub(crate) struct LegacyInput<'a> {
 }
 
 /// Sign `inputs` into a version-1 transaction paying `outputs` in order.
-/// `fork_id` is the network's SIGHASH_FORKID id, or `None` for the legacy
-/// hash, and `sequence` every input's, which says whether another may take
-/// its place. Every input must pay its key's P2PKH script.
+/// `sequence` is every input's, which says whether another may take its
+/// place. Every input must pay its key's P2PKH script.
 pub(crate) fn sign(
     inputs: &[LegacyInput<'_>],
     outputs: &[(Vec<u8>, u64)],
-    fork_id: Option<u32>,
+    hash: LegacyHash,
     sequence: bitcoin::Sequence,
 ) -> Result<Vec<u8>, SendError> {
     let sequence = sequence.to_consensus_u32();
@@ -55,16 +70,32 @@ pub(crate) fn sign(
         }
         keys.push((secret, public));
     }
-    let serialized_outputs = {
-        let mut bytes = Vec::new();
-        for (script, value) in outputs {
-            bytes.extend_from_slice(&value.to_le_bytes());
-            bytes.extend_from_slice(&varint(script.len()));
-            bytes.extend_from_slice(script);
-        }
-        bytes
+    let serialize_output = |bytes: &mut Vec<u8>, script: &[u8], value: u64| {
+        bytes.extend_from_slice(&value.to_le_bytes());
+        bytes.extend_from_slice(&varint(script.len()));
+        bytes.extend_from_slice(script);
     };
-    let forkid_hashes = fork_id.map(|_| {
+    let mut serialized_outputs = Vec::new();
+    for (script, value) in outputs {
+        serialize_output(&mut serialized_outputs, script, *value);
+    }
+    // The preimage's hash type and the byte a signature ends in, under BIP143.
+    let hash_type = match hash {
+        LegacyHash::All => None,
+        LegacyHash::ForkId(fork_id) => Some((
+            fork_id
+                .checked_shl(8)
+                .filter(|shifted| shifted >> 8 == fork_id)
+                .ok_or_else(|| SendError::Invalid("fork id out of range".into()))?
+                | u32::from(SIGHASH_ALL_FORKID),
+            SIGHASH_ALL_FORKID,
+        )),
+        LegacyHash::ForkIdUtxos => Some((
+            u32::from(SIGHASH_ALL_FORKID_UTXOS),
+            SIGHASH_ALL_FORKID_UTXOS,
+        )),
+    };
+    let bip143 = hash_type.map(|hash_type| {
         let mut prevouts = Vec::new();
         let mut sequences = Vec::new();
         for input in inputs {
@@ -72,23 +103,27 @@ pub(crate) fn sign(
             prevouts.extend_from_slice(&input.utxo.vout.to_le_bytes());
             sequences.extend_from_slice(&sequence.to_le_bytes());
         }
-        (
-            dsha256(&prevouts),
-            dsha256(&sequences),
-            dsha256(&serialized_outputs),
-        )
+        let mut committed = dsha256(&prevouts).to_vec();
+        if hash == LegacyHash::ForkIdUtxos {
+            let mut spent = Vec::new();
+            for LegacyInput { utxo, .. } in inputs {
+                serialize_output(&mut spent, &utxo.script_pubkey, utxo.value);
+            }
+            committed.extend_from_slice(&dsha256(&spent));
+        }
+        committed.extend_from_slice(&dsha256(&sequences));
+        (committed, dsha256(&serialized_outputs), hash_type)
     });
 
     let mut signed = Vec::with_capacity(inputs.len());
     for (index, (input, (secret, public))) in inputs.iter().zip(&keys).enumerate() {
         let utxo = input.utxo;
         let script = &utxo.script_pubkey;
-        let (digest, hash_type) = match (fork_id, &forkid_hashes) {
-            (Some(fork_id), Some((prevouts, sequences, hashed_outputs))) => {
+        let (digest, hash_type) = match &bip143 {
+            Some((committed, hashed_outputs, (hash_type, flags))) => {
                 let mut preimage = Vec::new();
                 preimage.extend_from_slice(&1u32.to_le_bytes());
-                preimage.extend_from_slice(prevouts);
-                preimage.extend_from_slice(sequences);
+                preimage.extend_from_slice(committed);
                 preimage.extend_from_slice(&utxo.txid.wire_bytes());
                 preimage.extend_from_slice(&utxo.vout.to_le_bytes());
                 preimage.extend_from_slice(&varint(script.len()));
@@ -97,15 +132,10 @@ pub(crate) fn sign(
                 preimage.extend_from_slice(&sequence.to_le_bytes());
                 preimage.extend_from_slice(hashed_outputs);
                 preimage.extend_from_slice(&0u32.to_le_bytes());
-                let hash_type = fork_id
-                    .checked_shl(8)
-                    .filter(|shifted| shifted >> 8 == fork_id)
-                    .ok_or_else(|| SendError::Invalid("fork id out of range".into()))?
-                    | u32::from(SIGHASH_ALL_FORKID);
                 preimage.extend_from_slice(&hash_type.to_le_bytes());
-                (dsha256(&preimage), SIGHASH_ALL_FORKID)
+                (dsha256(&preimage), *flags)
             }
-            _ => {
+            None => {
                 let mut preimage = Vec::new();
                 preimage.extend_from_slice(&1u32.to_le_bytes());
                 preimage.extend_from_slice(&varint(inputs.len()));
@@ -144,4 +174,4 @@ pub(crate) fn sign(
 
 #[cfg(test)]
 #[path = "tests/legacy_p2pkh.rs"]
-mod tests;
+pub(crate) mod tests;

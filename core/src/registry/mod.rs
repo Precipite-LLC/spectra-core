@@ -597,8 +597,9 @@ pub enum PaymentMemoKind {
     DestinationTag,
     /// A text memo: Stellar's `MEMO_TEXT`, a Cosmos or Hedera transaction's
     /// memo, a Cardano transaction's CIP-20 message, a Bitcoin transaction's
-    /// `OP_RETURN` text and an Algorand transaction's note, up to the
-    /// network's `Chain::memo_text_limit` bytes of UTF-8.
+    /// `OP_RETURN` text, an Algorand transaction's note and a Solana
+    /// transaction's Memo instruction, up to the network's
+    /// `Chain::memo_text_limit` bytes of UTF-8.
     MemoText,
     /// Stellar `MEMO_ID`: an unsigned 64-bit integer.
     MemoId,

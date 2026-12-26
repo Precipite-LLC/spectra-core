@@ -108,6 +108,7 @@ fn sui_local_ptb_and_intent_signature_match_official_sdk() {
             1000,
             &coins,
             Some(11),
+            None,
         )
     };
     let prepared = prepare(d.address.as_deref().unwrap(), 123456789, 10_000_000).unwrap();
@@ -327,6 +328,7 @@ fn local_builders_refuse_unfunded_or_mismatched_inputs() {
             1000,
             &coins,
             None,
+            None,
         )
         .is_err()
     );
@@ -349,7 +351,8 @@ fn a_move_builder_takes_no_short_recipient() {
         aptos::prepare_token_transfer(&sender, to, 1, 7, 100, 10_000, 1_800_000_000, 1, "0xa")
             .is_ok()
     };
-    let sui = |to: &str| sui::prepare_transfer(&sender, to, 1, 10_000, 1000, &coins, None).is_ok();
+    let sui =
+        |to: &str| sui::prepare_transfer(&sender, to, 1, 10_000, 1000, &coins, None, None).is_ok();
     assert!(aptos(&whole) && sui(&whole));
     for short in ["0x22", "22", &whole[..whole.len() - 1]] {
         assert!(!aptos(short) && !sui(short), "{short}");
@@ -446,14 +449,14 @@ fn signed_transaction(chain: Chain, to: &str) -> ::bitcoin::Transaction {
         (recipient.clone(), 50_000),
         (ParsedUtxoAddress::P2pkh(hash).script_pubkey(), 49_000),
     ];
-    let legacy = |fork_id| {
+    let legacy = |hash| {
         legacy_p2pkh::sign(
             &[legacy_p2pkh::LegacyInput {
                 utxo: &inputs[0],
                 private_key: &key,
             }],
             &outputs,
-            fork_id,
+            hash,
             ::bitcoin::Sequence::MAX,
         )
     };
@@ -469,10 +472,11 @@ fn signed_transaction(chain: Chain, to: &str) -> ::bitcoin::Transaction {
                 ::bitcoin::Sequence::ENABLE_RBF_NO_LOCKTIME,
             )
         }
-        Chain::BitcoinCash | Chain::BitcoinSV | Chain::BitcoinGold => {
-            legacy(Some(chain.sighash_fork_id().unwrap()))
-        }
-        Chain::Dogecoin | Chain::Dash => legacy(None),
+        Chain::BitcoinCash => legacy(legacy_p2pkh::LegacyHash::ForkIdUtxos),
+        Chain::BitcoinSV | Chain::BitcoinGold => legacy(legacy_p2pkh::LegacyHash::ForkId(
+            chain.sighash_fork_id().unwrap(),
+        )),
+        Chain::Dogecoin | Chain::Dash => legacy(legacy_p2pkh::LegacyHash::All),
         Chain::Litecoin => litecoin::sign_ltc_with_output_script(
             chain, &inputs, &recipient, 50_000, 1_000, &sender, &key,
         ),
@@ -1058,6 +1062,7 @@ fn send_options_carry_where_the_network_offers_them() {
         additional_payments: Vec::new(),
         fee_priority: None,
         expires_at: None,
+        references: Vec::new(),
     };
     let options = SendOptions {
         fee_rate: Some("2.50".into()),

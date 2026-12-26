@@ -447,7 +447,7 @@ mod tests {
     }
 
     /// A read Spectra serves only from an endpoint the user adds needs one:
-    /// Dash's test network has no built-in provider at all, and BNB Smart
+    /// Dogecoin's test network has no built-in provider at all, and BNB Smart
     /// Chain no built-in history indexer. A read a built-in endpoint serves is
     /// configured, until the user uses only their own and has none.
     #[tokio::test]
@@ -455,12 +455,12 @@ mod tests {
         use crate::store::state::{AppSettingUpdate, StateCommand};
         use CapabilityCoverage::{Configured, NeedsCustomEndpoint};
         let service = WalletService::new_catalog().unwrap();
-        let dash = service.wallet_setup_summary(Chain::DashTestnet).await;
+        let dogecoin = service.wallet_setup_summary(Chain::DogecoinTestnet).await;
         assert_eq!(
-            (dash.balance, dash.history),
+            (dogecoin.balance, dogecoin.history),
             (NeedsCustomEndpoint, NeedsCustomEndpoint)
         );
-        assert!(dash.endpoints.is_empty());
+        assert!(dogecoin.endpoints.is_empty());
         let bnb = service.wallet_setup_summary(Chain::BnbChain).await;
         assert_eq!(
             (bnb.balance, bnb.history),

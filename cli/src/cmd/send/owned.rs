@@ -49,6 +49,10 @@ pub struct OwnedSendArgs {
     /// When the scanned code this pays expires, as `send scan` gives it.
     #[arg(long, value_name = "UNIX_SECONDS")]
     expires_at: Option<u64>,
+    /// Solana: a key the scanned code asks the payment to name, as `send
+    /// scan` gives it; repeat for each, in its order.
+    #[arg(long = "reference", value_name = "KEY")]
+    references: Vec<String>,
 }
 
 #[derive(Clone, Copy, clap::ValueEnum)]
@@ -114,6 +118,7 @@ impl OwnedSendArgs {
             overrides: None,
             memo: self.memo.memo(),
             expires_at: self.expires_at,
+            references: self.references,
             options: (options != SendOptions::default()).then_some(options),
         })
     }

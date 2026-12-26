@@ -36,7 +36,8 @@ pub struct ScannedPayment {
     /// The destination tag or memo the code asks for, where the network
     /// takes one; a ZIP-321 code's text memo to a shielded recipient.
     pub memo: Option<PaymentMemo>,
-    /// Whether the payer may not change `memo`: ARC-26's `xnote`.
+    /// Whether the payer may not change `memo`: ARC-26's `xnote`, a Solana
+    /// Pay code's `memo`.
     pub memo_locked: bool,
     /// When the code stops being valid, in Unix seconds, for the send that
     /// pays it to carry ([`crate::send::SendExecutionRequest::expires_at`]):
@@ -46,6 +47,11 @@ pub struct ScannedPayment {
     /// transaction and in its order, each with its amount and text memo.
     /// Empty for every other code.
     pub further_payments: Vec<crate::send::SendPayment>,
+    /// The keys a Solana Pay code asks the payment to name, for the payee to
+    /// find it by, in the code's order: for the send that pays it to carry
+    /// ([`crate::send::SendExecutionRequest::references`]). Empty for every
+    /// other code.
+    pub references: Vec<String>,
 }
 
 /// What a payment code past its expiry says, wherever the send that pays it
@@ -110,9 +116,14 @@ pub(crate) fn read_scanned_payment(
         address,
         amount,
         memo: memo(chain, &code)?,
-        memo_locked: chain.mainnet_counterpart() == Chain::Algorand && code.has(&["xnote"]),
+        memo_locked: match chain.mainnet_counterpart() {
+            Chain::Algorand => code.has(&["xnote"]),
+            Chain::Solana => code.has(&["memo"]),
+            _ => false,
+        },
         expires_at: request.expires_at,
         further_payments: Vec::new(),
+        references: references(chain, &code)?,
     })
 }
 
@@ -219,6 +230,7 @@ fn zip321(chain: Chain, code: &PaymentCode) -> Result<Option<ScannedPayment>, Sp
         memo_locked: false,
         expires_at: None,
         further_payments,
+        references: Vec::new(),
     }))
 }
 
@@ -333,6 +345,7 @@ pub(crate) fn payment_request_uri(
         (None, _) => {}
         (Some(memo), PaymentUriFormat::Xrpl) => params.push(("dt", memo.value.clone())),
         (Some(memo), PaymentUriFormat::TonTransfer) => params.push(("text", memo.value.clone())),
+        (Some(memo), PaymentUriFormat::SolanaPay) => params.push(("memo", memo.value.clone())),
         (Some(memo), PaymentUriFormat::Sep7) => {
             params.push(("memo", memo.value.clone()));
             params.push((
@@ -1230,8 +1243,8 @@ fn percent_decoded(text: &str) -> Option<String> {
 
 /// The tag or memo the code asks for, on a network whose payments carry one:
 /// XRP's `dt`, SEP-7's `memo` with its `memo_type`, a TON transfer's `text`,
-/// a Cosmos SDK, Hedera or Cardano code's `memo`, an Algorand one's `note` or
-/// `xnote`.
+/// a Cosmos SDK, Hedera, Cardano or Solana code's `memo`, an Algorand one's
+/// `note` or `xnote`.
 /// A memo of a kind Spectra cannot send is refused rather than dropped, since
 /// a deposit without it is lost to the account that shares the address; so
 /// is a TON transfer's `bin` message body or `init` state.
@@ -1277,17 +1290,19 @@ fn memo(chain: Chain, code: &PaymentCode) -> Result<Option<PaymentMemo>, Spectra
                 })
             }
         },
-        // Solana Pay: a `reference` goes into the transfer as an account
-        // key and a `memo` as a Memo instruction, and the payee finds the
-        // payment by them. A Spectra transfer carries neither.
-        Chain::Solana => {
-            if code.has(&["reference", "memo"]) {
-                return Err(SpectraBridgeError::invalid(
-                    "The scanned code asks for a reference or memo on the payment, which Spectra cannot attach.",
-                ));
+        // `@solana/pay` writes a code's query as a form, where a space is a
+        // `+` and a plus sign is escaped.
+        Chain::Solana => match code.param_verbatim(&["memo"])? {
+            None => None,
+            Some(_) => {
+                let written = code.query_values("memo").next().unwrap_or_default();
+                let value = percent_decoded(&written.replace('+', " "));
+                Some(PaymentMemo {
+                    kind: PaymentMemoKind::MemoText,
+                    value: value.ok_or_else(unreadable_parameter)?,
+                })
             }
-            None
-        }
+        },
         // ARC-26's `xnote` is a note the payer sends as written; its
         // `note` is the payer's to change or drop. A code has one of them.
         Chain::Algorand => {
@@ -1318,6 +1333,22 @@ fn memo(chain: Chain, code: &PaymentCode) -> Result<Option<PaymentMemo>, Spectra
     memo.map(|memo| memo.validated(chain))
         .transpose()
         .map_err(Into::into)
+}
+
+/// The `reference` parameters of a Solana Pay code, each a key; none on
+/// another network, where the name says nothing.
+fn references(chain: Chain, code: &PaymentCode) -> Result<Vec<String>, SpectraBridgeError> {
+    if chain.mainnet_counterpart() != Chain::Solana {
+        return Ok(Vec::new());
+    }
+    let named: Vec<String> = code
+        .params
+        .iter()
+        .filter(|(key, _)| key == "reference")
+        .map(|(_, value)| value.trim().to_string())
+        .collect();
+    crate::send::solana::parse_references(chain, &named).map_err(|_| unreadable_parameter())?;
+    Ok(named)
 }
 
 /// A code's `name` parameter as a text memo.
@@ -1583,12 +1614,22 @@ mod tests {
             .as_deref(),
             Some("1")
         );
-        for asked in [format!("reference={reference}"), "memo=order%2042".into()] {
-            let error = read(Chain::Solana, &format!("solana:{solana}?amount=1&{asked}"))
-                .unwrap_err()
-                .to_string();
-            assert!(error.contains("reference or memo"), "{error}");
-        }
+        // What `@solana/pay`'s `encodeURL` writes: the references in order,
+        // and a memo with its spaces as `+`.
+        let paid = read(
+            Chain::Solana,
+            &format!(
+                "solana:{solana}?amount=1&reference={reference}&reference={solana}&memo=order+%2B42"
+            ),
+        )
+        .unwrap();
+        assert_eq!(paid.references, [reference, solana]);
+        assert_eq!(paid.memo.map(|memo| memo.value), Some("order +42".into()));
+        assert!(paid.memo_locked);
+        let error = read(Chain::Solana, &format!("solana:{solana}?reference=order42"))
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("parameter Spectra cannot read"), "{error}");
 
         let algorand = "GD64YIY3TWGDMCNPP553DZPPR6LDUSFQOIJVFDPPXWEG3FVOJCCDBBHU5A";
         for (name, locked) in [("note", false), ("xnote", true)] {

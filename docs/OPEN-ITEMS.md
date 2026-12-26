@@ -12,17 +12,15 @@ marks one the second pass could not settle from the code alone.
 
 ### What a signer approves
 
-- [ ] **End the replay of Bitcoin Cash sends at its source.** A review names
-  the other networks only where every coin spent predates a split
-  (`valid_beside`, `core/src/send/account_utxo.rs`). A newer coin that
-  descends only from such ones can be replayed once the payment that made it
-  has been, and no review says so: it takes the coin's whole ancestry to
-  tell. Signing Bitcoin Cash with `SIGHASH_UTXOS` (0x20, CHIP-2022-02) as
-  well would make its sends valid there alone; eCash has no such flag. It
-  needs an SDK that signs with it for the vectors (libauth does), and a
-  Bitcoin Cash Node that completes a PSBT carrying such a signature: its
-  `walletprocesspsbt` checks the input without the other inputs' outputs,
-  which that signature hash reads.
+- [ ] **End the replay of Bitcoin Cash multisig spends at its source.** A
+  wallet's own send is signed with `SIGHASH_UTXOS` and is valid on Bitcoin
+  Cash alone. A multisig session's is not, and its review names the other
+  networks only where every coin spent predates a split (`valid_beside`,
+  `core/src/send/account_utxo.rs`): a newer coin that descends only from
+  such ones can be replayed once the payment that made it has been, and no
+  review says so. Signing sessions with that hash type needs a Bitcoin Cash
+  Node that completes a PSBT carrying it: its `walletprocesspsbt` checks each
+  input without the other inputs' outputs, which the hash reads.
 - [ ] **Prove a Kaspa coin whose server leaves out part of its transaction.**
   A Kaspa coin is spent beside others only once its transaction's fields hash
   to its id, and kaspa-rest serves neither a transaction's lock time nor its
@@ -46,8 +44,8 @@ marks one the second pass could not settle from the code alone.
   (`core/data/endpoints.toml`): the Internet Computer, TON, transparent Zcash,
   Kaspa, Bitcoin Gold, Bitcoin SV, Decred, Peercoin, Qtum, and the test
   networks of Hedera, Aptos, Cardano, Stellar, Solana, Osmosis, Kaspa, TON,
-  Tron, Bitcoin SV and Peercoin. XDC Network's and Aptos's two servers are one
-  operator's. No second keyless operator was found on 2026-12-25 for the
+  Tron, Bitcoin SV, Dash and Peercoin. XDC Network's and Aptos's two servers
+  are one operator's. No second keyless operator was found on 2026-12-25 for the
   Internet Computer, TON or transparent Zcash (`audits/endpoints/notes.md`).
   Bittensor's own node holds no state 600 blocks back, so a proof that reads
   further back has one server there. A proof made of several requests holds
@@ -111,11 +109,6 @@ in it. An absent feature is not a supported capability.
 
 ### Asset and privacy protocols
 
-- [ ] **Attach a Solana Pay reference and memo.** A Solana Pay code that asks
-  for a `reference` or a `memo` is refused
-  ([CHAIN-SUPPORT.md](CHAIN-SUPPORT.md#solana)), which is most merchants'
-  codes. Add the reference keys and the Memo instruction to the transfer,
-  with vectors from `@solana/pay`.
 - [ ] **Send CIP-113 programmable tokens on Cardano.** Spectra shows a
   wallet's CIP-113 tokens and their issuers' terms
   ([CHAIN-SUPPORT.md](CHAIN-SUPPORT.md#cip-113-programmable-tokens)) and refuses to send
@@ -140,15 +133,6 @@ in it. An absent feature is not a supported capability.
   with their script path spend, prove the bytes against an independent
   inscriber's, check the inscribed transfer is valid in the indexer before
   sending it, and drive both steps through the CLI.
-- [ ] **Spend Sui address balances.** Sui holds an address's funds in coin
-  objects and in its address balance (the balance accumulator), and mainnet
-  addresses already hold SUI and tokens in the latter. Spectra shows both but
-  builds transactions from coin objects alone, so a send, merge or stake
-  cannot reach what the address balance holds. Build the withdrawal from the
-  address balance, and gas paid from it, as `@mysten/sui` does; prove the bytes
-  and digests against SDK vectors, select between coin objects and the address
-  balance in core, simulate before review, and drive the send, merge and
-  stake paths through the CLI.
 - [ ] **Sign a Monero view-only wallet's send on a cold device.** A view-only
   wallet imports key images, so its balance is complete, but it cannot send.
   In wallet2's offline flow the view-only wallet exports its outputs
@@ -224,20 +208,21 @@ cosigners as data, as PSBTs do. What remains:
   add an independently verified indexer API, registry capabilities, pagination
   and durable merge/continuation handling. Prove received and externally
   submitted transactions through CLI fixtures, not only local submissions.
-- [ ] **Restore verified default providers for BCH, DOGE, ZEC, DCR, DASH and
-  LTC testnets.** These networks require custom endpoints before reads or
-  transfers: on 2026-12-11 no keyless provider of an API core reads for them
-  served any of them ([audit](../audits/endpoints/notes.md#six-utxo-test-networks-without-an-indexer-2026-12-11)).
-  BitPay's Bitcore API answers for the Litecoin and Dogecoin testnets
-  (Dogecoin's heights one below the chain's), and Dash Core Group's Insight
-  for Dash testnet, but core has no Bitcore adapter and its Insight adapter
-  reads Decred's dcrdata alone. TestnetScan's Litecoin testnet Esplora had its
-  node down, dcrdata's testnet answered 503, and no Bitcoin Cash testnet3
-  indexer or Zcash testnet Blockbook (which the transparent builder needs for
-  the consensus branch) was found. Add an adapter for a provider that answers
-  or check again for one in an API core reads; verify the concrete network and
-  every advertised capability, including balance, UTXOs, history, fee/status
-  reads and submission routing, and retain no failed endpoint as a fallback.
+- [ ] **Restore verified default providers for BCH, DOGE, ZEC, DCR and LTC
+  testnets.** These networks require custom endpoints before reads or
+  transfers: on 2026-12-26 no keyless provider served what a send on any of
+  them needs ([audit](../audits/endpoints/notes.md#six-utxo-test-networks-asked-again-2026-12-26)).
+  BitPay's Bitcore API answers for the Litecoin and Dogecoin testnets, but
+  serves no transaction's bytes, which core reads every coin of a Litecoin or
+  Dogecoin send from (`proves_chosen_coins` and
+  `reads_outputs_from_transactions` in `core/src/registry/utxo.rs`), so it has
+  no adapter. Litecoin testnet's other Esploras were down, dcrdata's testnet
+  answered 503, and no Bitcoin Cash testnet3 indexer or Zcash testnet
+  Blockbook (which the transparent builder needs for the consensus branch) was
+  found. Check again for a provider that answers; verify the concrete network
+  and every advertised capability, including balance, UTXOs, raw transactions,
+  history, fee/status reads and submission routing, and retain no failed
+  endpoint as a fallback.
 
 ### Test networks
 

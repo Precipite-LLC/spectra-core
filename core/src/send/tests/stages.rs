@@ -89,6 +89,7 @@ mod nft_tests {
                 additional_payments: Vec::new(),
                 fee_priority: None,
                 expires_at: None,
+                references: Vec::new(),
             },
             prepared,
             submission: None,
@@ -464,6 +465,7 @@ mod zcash_shielded_tests {
                 additional_payments: Vec::new(),
                 fee_priority: None,
                 expires_at: None,
+                references: Vec::new(),
             },
             prepared: PreparedPayload::ZcashShielded(prepared),
             submission: None,
@@ -646,6 +648,7 @@ mod own_account_operation_tests {
             additional_payments: Vec::new(),
             fee_priority: None,
             expires_at: None,
+            references: Vec::new(),
         };
         StoredSend::prepared(
             NewArtifact {
@@ -901,6 +904,7 @@ mod near_storage_refund_tests {
                 additional_payments: Vec::new(),
                 fee_priority: None,
                 expires_at: None,
+                references: Vec::new(),
             },
             prepared,
             submission: None,
@@ -1084,6 +1088,7 @@ mod monero_tests {
                 additional_payments: further,
                 fee_priority: Some(crate::send::FeePriority::Fast),
                 expires_at: None,
+                references: Vec::new(),
             },
             prepared: PreparedPayload::Monero(PreparedMoneroTransaction {
                 sender: SENDER.into(),
@@ -1238,6 +1243,7 @@ mod transfer_binding_tests {
                 additional_payments: Vec::new(),
                 fee_priority: None,
                 expires_at: None,
+                references: Vec::new(),
             },
             prepared,
             submission: None,
@@ -2065,6 +2071,7 @@ mod transfer_binding_tests {
             1_000,
             &[coin],
             Some(11),
+            None,
         )
         .unwrap();
         let mut stored = transfer(
@@ -2942,7 +2949,9 @@ mod transfer_binding_tests {
                 blockhash: blockhash(),
                 last_valid_block_height: 150,
                 blockhash_slot: 1,
-                message: token.message(&PAYER, &recipient, &blockhash()).unwrap(),
+                message: token
+                    .message(&PAYER, &recipient, &Default::default(), &blockhash())
+                    .unwrap(),
                 account_seed: None,
                 network_fee: None,
                 stake_rent: None,
@@ -3124,6 +3133,7 @@ mod high_fee_tests {
             additional_payments: Vec::new(),
             fee_priority: None,
             expires_at: None,
+            references: Vec::new(),
         }
     }
 

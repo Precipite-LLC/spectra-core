@@ -1,15 +1,33 @@
 //! Legacy and SIGHASH_FORKID account spends against bitcoinjs-lib
-//! (`account-utxo-transactions.json`).
+//! (`account-utxo-transactions.json`), and Bitcoin Cash's with SIGHASH_UTXOS
+//! against libauth (`bitcoin-cash-transactions.json`).
 
 use super::*;
 use crate::send::bitcoin::tests::{fixtures, spend};
 
-fn sign_vector(vector: &serde_json::Value, swap: bool) -> Result<Vec<u8>, SendError> {
+pub(crate) fn cash_fixtures() -> serde_json::Value {
+    serde_json::from_str(include_str!(
+        "../../../tests/fixtures/bitcoin-cash-transactions.json"
+    ))
+    .unwrap()
+}
+
+/// The hash a bitcoinjs-lib vector is signed under.
+pub(crate) fn hash_of(vector: &serde_json::Value) -> LegacyHash {
+    vector["fork_id"].as_u64().map_or(LegacyHash::All, |id| {
+        LegacyHash::ForkId(u32::try_from(id).unwrap())
+    })
+}
+
+fn sign_vector(
+    vector: &serde_json::Value,
+    hash: LegacyHash,
+    swap: bool,
+) -> Result<Vec<u8>, SendError> {
     let (utxos, mut keys, outputs) = spend(vector);
     if swap {
         keys.swap(0, 1);
     }
-    let fork_id = vector["fork_id"].as_u64().map(|id| id as u32);
     sign(
         &utxos
             .iter()
@@ -20,7 +38,7 @@ fn sign_vector(vector: &serde_json::Value, swap: bool) -> Result<Vec<u8>, SendEr
             })
             .collect::<Vec<_>>(),
         &outputs,
-        fork_id,
+        hash,
         bitcoin::Sequence(vector["sequence"].as_u64().unwrap() as u32),
     )
 }
@@ -31,7 +49,8 @@ fn sign_vector(vector: &serde_json::Value, swap: bool) -> Result<Vec<u8>, SendEr
 #[test]
 fn legacy_and_forkid_spends_match_bitcoinjs_byte_for_byte() {
     for vector in fixtures()["legacy"].as_array().unwrap() {
-        let raw = sign_vector(vector, false).unwrap();
+        let hash = hash_of(vector);
+        let raw = sign_vector(vector, hash, false).unwrap();
         assert_eq!(
             hex::encode(&raw),
             vector["raw"].as_str().unwrap(),
@@ -42,6 +61,33 @@ fn legacy_and_forkid_spends_match_bitcoinjs_byte_for_byte() {
             crate::send::payload::bitcoin_transaction_id(&hex::encode(&raw)).as_deref(),
             vector["txid"].as_str()
         );
-        assert!(sign_vector(vector, true).is_err(), "{}", vector["name"]);
+        assert!(
+            sign_vector(vector, hash, true).is_err(),
+            "{}",
+            vector["name"]
+        );
+    }
+}
+
+/// Bitcoin Cash's spends, one input and three on two keys: the bytes
+/// libauth signs, which its Bitcoin Cash machine runs and its eCash one
+/// refuses. Each input's signature holds every other's amount.
+#[test]
+fn bitcoin_cash_spends_match_libauth_byte_for_byte() {
+    for vector in cash_fixtures()["vectors"].as_array().unwrap() {
+        let raw = hex::encode(sign_vector(vector, LegacyHash::ForkIdUtxos, false).unwrap());
+        assert_eq!(raw, vector["raw"].as_str().unwrap(), "{}", vector["name"]);
+        let mut understated = vector.clone();
+        let last = understated["inputs"].as_array().unwrap().len() - 1;
+        let value = &mut understated["inputs"][last]["value"];
+        *value = (value.as_u64().unwrap() - 1).into();
+        let other = sign_vector(&understated, LegacyHash::ForkIdUtxos, false).unwrap();
+        let first_signature = 84..84 + 140;
+        assert_ne!(
+            raw[first_signature.clone()],
+            hex::encode(other)[first_signature],
+            "{}",
+            vector["name"]
+        );
     }
 }

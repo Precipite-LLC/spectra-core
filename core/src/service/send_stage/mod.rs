@@ -1168,6 +1168,7 @@ impl WalletService {
             .as_ref()
             .map(|memo| memo.validated(chain))
             .transpose()?;
+        crate::send::solana::parse_references(chain, &request.references)?;
         crate::send::scanned_payment::refuse_expired(
             request.expires_at,
             crate::store::now_unix() as u64,

@@ -48,6 +48,8 @@ struct Node {
     gas_used: u64,
     /// NEAR's protocol charges twice for a function call's execution.
     fee_schedule_doubled: bool,
+    /// MIST in the Sui owner's address balance, beside its coin object.
+    address_balance: u128,
 }
 
 fn b58(byte: u8) -> String {
@@ -172,6 +174,7 @@ fn sui(node: &Node, operation: &str, variables: &Value) -> Value {
             "0x2::coin::Coin<0x2::sui::SUI>" => graphql::objects(&owner, vec![coin()]),
             other => panic!("unexpected Sui objects {other}"),
         },
+        "Balance" => graphql::balance(node.balance, node.address_balance),
         "Object" if variables["id"] == "0x5" => graphql::system_state(),
         "Object" => {
             let id = variables["id"].as_str().unwrap();
@@ -348,6 +351,7 @@ impl Staking {
             moved: |asked| asked,
             gas_used: 10_000,
             fee_schedule_doubled: false,
+            address_balance: 0,
         }));
         let server = MockServer::start().await;
         let answers = node.clone();
@@ -653,7 +657,7 @@ async fn a_stake_the_balance_cannot_cover_is_refused() {
             "2",
             "Insufficient native balance for staking and network fee",
         ),
-        (Chain::Sui, "2", "Insufficient 0x2::sui::SUI coin objects"),
+        (Chain::Sui, "2", "Insufficient 0x2::sui::SUI balance"),
         (
             Chain::Aptos,
             "20",
@@ -669,6 +673,29 @@ async fn a_stake_the_balance_cannot_cover_is_refused() {
         staking.set(|node| node.balance = 0);
         staking.refused(StakingAction::Stake, amount, words).await;
     }
+}
+
+/// A Sui stake takes from the address balance what its coin object lacks of
+/// the stake and the gas budget, and signs only while the balance still holds
+/// that.
+#[tokio::test]
+async fn a_sui_stake_draws_on_the_address_balance() {
+    let staking = Staking::new(Chain::Sui).await;
+    staking.set(|node| {
+        node.balance = 1_000_000_000;
+        node.address_balance = 2_000_000_000;
+    });
+    let built = staking.build(StakingAction::Stake, "2").await.unwrap();
+    let prepared = staking.service.prepared_json(&built).await;
+    let drawn = &prepared["Sui"]["draw"]["gas"];
+    let budget = prepared["Sui"]["gas_budget"].as_u64().unwrap();
+    assert_eq!(drawn.as_u64().unwrap(), 1_000_000_000 + budget);
+    staking.set(|node| node.address_balance = 1_000_000_000);
+    staking
+        .sign_refused(&built, "Insufficient 0x2::sui::SUI balance")
+        .await;
+    staking.set(|node| node.address_balance = 2_000_000_000);
+    staking.sign(&built).await.unwrap();
 }
 
 /// What a Solana staking action leaves its payer, after the fee and after
@@ -1102,6 +1129,7 @@ fn sui_owned_object_staking_matches_official_sdk_ptbs_signatures_and_hashes() {
             1000,
             &gas,
             Some(11),
+            None,
         )
         .unwrap();
         assert_eq!(hex::encode(&prepared.bytes), vector["raw"]);

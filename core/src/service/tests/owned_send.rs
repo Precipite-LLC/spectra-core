@@ -144,6 +144,7 @@ fn input(destination: &str, amount: &str) -> super::super::send_review::SendRevi
         overrides: None,
         memo: None,
         expires_at: None,
+        references: Vec::new(),
         options: None,
     }
 }

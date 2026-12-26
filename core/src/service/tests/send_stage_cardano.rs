@@ -214,6 +214,7 @@ async fn a_cardano_send_is_quoted_as_built_and_refused_above_its_quote() {
             overrides: None,
             memo: memo.clone(),
             expires_at: None,
+            references: Vec::new(),
             options: None,
         };
         let review = wallet

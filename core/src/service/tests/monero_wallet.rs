@@ -788,6 +788,7 @@ fn signed_send(wallet: &LocalWallet) -> crate::send::stages::StoredSend {
             additional_payments: Vec::new(),
             fee_priority: None,
             expires_at: None,
+            references: Vec::new(),
         },
         prepared,
         submission: Some(crate::send::payload::PreparedSubmission {
@@ -987,6 +988,7 @@ async fn a_monero_send_with_options_is_reviewed_at_the_fee_they_cost() {
             overrides: None,
             memo: None,
             expires_at: None,
+            references: Vec::new(),
             options,
         })
     };

@@ -181,14 +181,15 @@
   {
    "id": "CORE-13",
    "area": "Secrets, derivation, amounts and the send flow",
-   "finding": "A scanned memo, tag or reference was dropped outside the XRP Ledger, Stellar and TON, so a deposit that needs one was not credited; a Cosmos SDK or Hedera memo is now read and a Solana Pay reference or ARC-26 `xnote` refused, a Cardano `memo` is read, and a code with a parameter that does not decode is refused. (`core/src/send/scanned_payment.rs`)",
+   "finding": "A scanned memo, tag or reference was dropped outside the XRP Ledger, Stellar and TON, so a deposit that needs one was not credited; a Cosmos SDK, Hedera or Cardano memo, an ARC-26 `xnote` and a Solana Pay memo and references are now read and sent, and a code with a parameter that does not decode is refused. (`core/src/send/scanned_payment.rs`)",
    "where": [
-    "core/src/send/scanned_payment.rs"
+    "core/src/send/scanned_payment.rs",
+    "core/src/send/solana.rs"
    ],
    "severity": "funds",
    "state": "fixed",
    "open_item": null,
-   "checked": "2026-12-12"
+   "checked": "2026-12-26"
   },
   {
    "id": "CORE-14",
@@ -1041,14 +1042,14 @@
   {
    "id": "URI-3",
    "area": "Destination validation, payment codes and the FFI surface",
-   "finding": "A scanned code's memo or reference was dropped outside the XRP Ledger, Stellar and TON, so a deposit could arrive without the reference that credits it (`memo` in `core/src/send/scanned_payment.rs`); Cosmos SDK and Hedera memos are now read and Solana Pay's `reference` and `memo` refused, a Cardano `memo` is read, and a code with a parameter whose percent-encoding is invalid is refused (`PaymentCode::parse`).",
+   "finding": "A scanned code's memo or reference was dropped outside the XRP Ledger, Stellar and TON, so a deposit could arrive without the reference that credits it (`memo` in `core/src/send/scanned_payment.rs`); Cosmos SDK, Hedera and Cardano memos and Solana Pay's `reference` and `memo` are now read and sent, and a code with a parameter whose percent-encoding is invalid is refused (`PaymentCode::parse`).",
    "where": [
     "core/src/send/scanned_payment.rs"
    ],
    "severity": "funds",
    "state": "fixed",
    "open_item": null,
-   "checked": "2026-12-12"
+   "checked": "2026-12-26"
   },
   {
    "id": "URI-4",
@@ -1890,16 +1891,17 @@
   {
    "id": "UTXO-TD7",
    "area": "UTXO networks other than Bitcoin",
-   "finding": "Bitcoin Cash, BSV and eCash sign with one fork id, so a coin from before their splits held under one key can be replayed across them, and nothing in the wallet guards it. The review of a send whose coins all predate a split now names the networks it is valid on too. A multisig session's review now names them too, and a network is left out only where two servers, or the only one, put the newest coin past the split; a coin that descends only from older ones is still not named.",
+   "finding": "Bitcoin Cash, BSV and eCash sign with one fork id, so a coin from before their splits held under one key can be replayed across them, and nothing in the wallet guards it. The review of a send whose coins all predate a split now names the networks it is valid on too. A multisig session's review now names them too, and a network is left out only where two servers, or the only one, put the newest coin past the split. A Bitcoin Cash wallet's own send is now signed with `SIGHASH_UTXOS`, which the other two do not have; in a multisig session, a coin that descends only from older ones is still not named.",
    "where": [
     "core/src/registry/utxo.rs",
     "core/src/send/account_utxo.rs",
+    "core/src/send/legacy_p2pkh.rs",
     "core/src/service/multisig/psbt.rs"
    ],
    "severity": "funds",
    "state": "fixed-in-part",
-   "open_item": "End the replay of Bitcoin Cash sends at its source",
-   "checked": "2026-12-25"
+   "open_item": "End the replay of Bitcoin Cash multisig spends at its source",
+   "checked": "2026-12-26"
   },
   {
    "id": "UTXO-TD8",
@@ -2028,6 +2030,18 @@
    "state": "fixed",
    "open_item": null,
    "checked": "2026-12-25"
+  },
+  {
+   "id": "UTXO-18",
+   "area": "UTXO networks other than Bitcoin",
+   "finding": "An address on Dash paid by an asset unlock, a withdrawal from the Platform, could not be spent from: the transaction spends no input, which was read as the marker of a witness, and its id leaves out the quorum's height, hash and signature, which was not known, so reading the coin failed the read of every other. Both are now read as Dash Core does.",
+   "where": [
+    "core/src/api/utxo.rs"
+   ],
+   "severity": "availability",
+   "state": "fixed",
+   "open_item": null,
+   "checked": "2026-12-26"
   },
   {
    "id": "PRIV-1",

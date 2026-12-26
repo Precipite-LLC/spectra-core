@@ -51,14 +51,30 @@ fn each_protocol_signs_its_vector_through_the_transfer() {
     assert_eq!(signed.transaction_hash.as_deref(), bitcoin["txid"].as_str());
 
     for vector in fixtures["legacy"].as_array().unwrap() {
-        let fork_id = vector["fork_id"].as_u64().map(|id| id as u32);
+        let hash = crate::send::legacy_p2pkh::tests::hash_of(vector);
         let chain = match vector["name"].as_str().unwrap() {
             "legacy" => Chain::Dash,
             "legacy-replaceable" => Chain::Dogecoin,
-            "forkid-0" => Chain::BitcoinCash,
+            "forkid-0" => Chain::BitcoinSV,
             _ => Chain::BitcoinGold,
         };
-        let (prepared, keys) = transfer(vector, AccountProtocol::LegacyP2pkh { fork_id });
+        let protocol = AccountProtocol::LegacyP2pkh { hash };
+        assert_eq!(AccountProtocol::for_chain(chain).unwrap(), protocol);
+        let (prepared, keys) = transfer(vector, protocol);
+        let signed = prepared.sign(chain, &keys).unwrap();
+        assert_eq!(
+            signed.payload.raw_hex().unwrap(),
+            vector["raw"].as_str().unwrap()
+        );
+        assert_eq!(signed.transaction_hash.as_deref(), vector["txid"].as_str());
+    }
+
+    for vector in crate::send::legacy_p2pkh::tests::cash_fixtures()["vectors"]
+        .as_array()
+        .unwrap()
+    {
+        let chain = Chain::BitcoinCash;
+        let (prepared, keys) = transfer(vector, AccountProtocol::for_chain(chain).unwrap());
         let signed = prepared.sign(chain, &keys).unwrap();
         assert_eq!(
             signed.payload.raw_hex().unwrap(),

@@ -286,7 +286,8 @@ async fn an_api_that_cannot_name_its_network_is_admitted_unasked() {
 async fn an_indexer_is_checked_by_its_networks_own_block_or_chain_id() {
     use EndpointApi as Api;
     use wiremock::matchers::path;
-    // A block by height, as Blockbook, BlockCypher and NearBlocks give it.
+    // A block by height, as Blockbook, Insight, BlockCypher and NearBlocks
+    // give it.
     let block = |hash: &str| json!({"blockHash": hash, "hash": hash, "data": {"block_hash": hash}});
     let genesis = |chain: Chain| json!({"height": 0, "blocks": [{"cid": chain.filecoin_genesis_cid().unwrap()}]});
     let tron = |chain: Chain| json!({"blockID": chain.tron_genesis_block_id().unwrap()});
@@ -324,6 +325,15 @@ async fn an_indexer_is_checked_by_its_networks_own_block_or_chain_id() {
             "/api/v2/block-index/0",
             block("00000ffd590b1485b3caadc19b22e6379c733355108f107a430458cdf3407ab6"),
             block("00000bafbc94add76cb75e2ec92894837288a481e5c005f6563d91623bf8bc2c"),
+        ),
+        // BitPay's Insight, which names blocks as Blockbook does.
+        (
+            Chain::DashTestnet,
+            Api::Insight,
+            "/insight-api",
+            "/insight-api/block-index/0",
+            block("00000bafbc94add76cb75e2ec92894837288a481e5c005f6563d91623bf8bc2c"),
+            block("00000ffd590b1485b3caadc19b22e6379c733355108f107a430458cdf3407ab6"),
         ),
         // The testnet starts at a later height than mainnet's genesis.
         (

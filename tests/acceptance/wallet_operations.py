@@ -111,7 +111,7 @@ class Node(Handler):
         owner = variables.get('owner')
         coin = lambda n, version, kind, balance: sui_object(
             owner, '0x' + n * 32, version, f'0x2::coin::Coin<{kind}>', {'balance': str(balance)})
-        coins = {'0x2::sui::SUI': [coin('33', 7, '0x2::sui::SUI', 4000000)],
+        coins = {'0x2::sui::SUI': [coin('33', 7, '0x2::sui::SUI', 4000000)] if self.state.get('sui_coin', True) else [],
                  SUI_TOKEN: [coin(n, version, SUI_TOKEN, 1000000) for n, version in (('66', 10), ('77', 11), ('88', 12))]}
         if operation == 'Chain':
             return {'chainIdentifier': SUI_GENESIS, 'checkpoint': {'sequenceNumber': 100}}
@@ -119,7 +119,9 @@ class Node(Handler):
             kind = variables['type'].removeprefix('0x2::coin::Coin<').removesuffix('>')
             return sui_objects(*coins[kind])
         if operation == 'Balance':
-            return {'address': {'balance': {'totalBalance': '4000000', 'coinBalance': '4000000'}}}
+            held = 4000000 if self.state.get('sui_coin', True) else 0
+            return {'address': {'balance': {'totalBalance': str(held + self.state.get('address_balance', 0)),
+                                            'coinBalance': str(held)}}}
         if operation == 'Epoch':
             return {'epoch': {'epochId': 10, 'referenceGasPrice': '1000'}}
         if operation == 'Simulate':
@@ -142,7 +144,12 @@ class Node(Handler):
         if method == 'getFeeForMessage':
             return {'value': 5000}
         if method == 'getBalance':
-            return {'value': 1000000}
+            return {'context': {'slot': 1}, 'value': state.get('lamports', 1000000)}
+        if method == 'getAccountInfo':
+            return {'context': {'slot': 1}, 'value': None}
+        if method == 'simulateTransaction':
+            state['simulated'].append(params[0])
+            return {'context': {'slot': 1}, 'value': {'err': None}}
         if method == 'getMinimumBalanceForRentExemption':
             assert params[0] == 0, params
             return 890880

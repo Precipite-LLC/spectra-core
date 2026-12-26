@@ -817,6 +817,7 @@ async fn a_trx_quote_prices_the_recipient_named() {
         overrides: None,
         memo: None,
         expires_at: None,
+        references: Vec::new(),
         options: None,
     };
     let review = wallet

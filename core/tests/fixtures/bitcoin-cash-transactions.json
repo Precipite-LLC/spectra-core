@@ -1,0 +1,69 @@
+{
+  "provenance": "@bitauth/libauth 3.0.0, run in its Bitcoin Cash and eCash virtual machines",
+  "vectors": [
+    {
+      "name": "one input",
+      "inputs": [
+        {
+          "txid": "53090a714a80ad28bf1ef56f84d09f300eeaefb6efea32d49b5911ccca752e8e",
+          "vout": 0,
+          "value": 100000,
+          "script": "76a914dd7a890a00d44cf1597bac635c12ae32fe8431a588ac",
+          "key": "79ea0e69c3d35ff147112f0b162ab3d1eef7a71a59cda9ff23b328faf4c400e5"
+        }
+      ],
+      "outputs": [
+        {
+          "script": "76a91441eb3b960d4a20821d0c41f9f1c2811fdea26f4388ac",
+          "value": 60000
+        },
+        {
+          "script": "76a914dd7a890a00d44cf1597bac635c12ae32fe8431a588ac",
+          "value": 39000
+        }
+      ],
+      "sequence": 4294967295,
+      "raw": "01000000018e2e75cacc11599bd432eaefb6efea0e309fd0846ff51ebf28ad804a710a0953000000006a47304402206fb0cde3b7a78b8c72e08996f656563ba7388bdb00254a9b68f582c0135bb2cb0220732e7aeca5f889b975529988e2692fbdc4160b43d43594ca38b979c07ea5a5ea612102a435fa37822701a7f2f6ce5dfc5ce3f4e2673f2a28d988f1ec171d6856722527ffffffff0260ea0000000000001976a91441eb3b960d4a20821d0c41f9f1c2811fdea26f4388ac58980000000000001976a914dd7a890a00d44cf1597bac635c12ae32fe8431a588ac00000000",
+      "txid": "85f621c1136200c2b957d247c9aba4c341b46b9491f37ef48e9a6b4fdf165db3"
+    },
+    {
+      "name": "three inputs on two keys",
+      "inputs": [
+        {
+          "txid": "53090a714a80ad28bf1ef56f84d09f300eeaefb6efea32d49b5911ccca752e8e",
+          "vout": 0,
+          "value": 100000,
+          "script": "76a914dd7a890a00d44cf1597bac635c12ae32fe8431a588ac",
+          "key": "79ea0e69c3d35ff147112f0b162ab3d1eef7a71a59cda9ff23b328faf4c400e5"
+        },
+        {
+          "txid": "f6147aafe8610170ea17ab6c4d3d055fee3351887573d57a69813af8b8bd19c2",
+          "vout": 1,
+          "value": 110000,
+          "script": "76a914c473b9449e098a82be75d4d100107aaa816576de88ac",
+          "key": "96ebb5782aeaa9709080151a28a70e68f71aedf2494fb0a30685b7df259831d2"
+        },
+        {
+          "txid": "225d13a69a9a270a5da0f060097848023e7c84546eb8b2a14ebd545028b30538",
+          "vout": 2,
+          "value": 120000,
+          "script": "76a914dd7a890a00d44cf1597bac635c12ae32fe8431a588ac",
+          "key": "79ea0e69c3d35ff147112f0b162ab3d1eef7a71a59cda9ff23b328faf4c400e5"
+        }
+      ],
+      "outputs": [
+        {
+          "script": "76a91441eb3b960d4a20821d0c41f9f1c2811fdea26f4388ac",
+          "value": 150000
+        },
+        {
+          "script": "76a914dd7a890a00d44cf1597bac635c12ae32fe8431a588ac",
+          "value": 177000
+        }
+      ],
+      "sequence": 4294967295,
+      "raw": "01000000038e2e75cacc11599bd432eaefb6efea0e309fd0846ff51ebf28ad804a710a0953000000006a47304402207b3abce2870969976849bf0f9aa073342a0227e8f4e8f6c57202b55bf31cf2ae02204986faa1d1ef98e05b5660a759a89353dd65eef4d3a6cb6343af9cb011594617612102a435fa37822701a7f2f6ce5dfc5ce3f4e2673f2a28d988f1ec171d6856722527ffffffffc219bdb8f83a81697ad57375885133ee5f053d4d6cab17ea700161e8af7a14f6010000006a47304402201cbaeb25bd4662c90775ca157d740facbccccd2283a9a0ddc61ebcc61ed408bf022025deedac7748fd5628b348e8ca746e775f30496242494d8a87c8ced699a522ea612102a401d3f01668f074d3d9a2c160182c454d78148b40770ee3ca215259f1ef8798ffffffff3805b3285054bd4ea1b2b86e54847c3e0248780960f0a05d0a279a9aa6135d22020000006b483045022100e900e47a6d445121a95965d8cf8f5b6a5b0fb6fe88555937d064daebd3e8ad69022066e50080338b50b6b596aee1711e995674f499fcb87682dd6438608e918734fd612102a435fa37822701a7f2f6ce5dfc5ce3f4e2673f2a28d988f1ec171d6856722527ffffffff02f0490200000000001976a91441eb3b960d4a20821d0c41f9f1c2811fdea26f4388ac68b30200000000001976a914dd7a890a00d44cf1597bac635c12ae32fe8431a588ac00000000",
+      "txid": "e3316b9993b046549ef300ff8cc79179cafeb4b737a3fee309077e6834982c23"
+    }
+  ]
+}

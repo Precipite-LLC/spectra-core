@@ -235,6 +235,7 @@ async fn a_send_ends_with_the_code_it_pays() {
     let build = |expires_at: u64| {
         wallet.build(crate::send::SendExecutionRequest {
             expires_at: Some(expires_at),
+            references: Vec::new(),
             ..wallet.request(&format!("0:{}", "33".repeat(32)), "0.05")
         })
     };
@@ -342,6 +343,7 @@ async fn ton_prepared_expiry_matches_the_signed_deployment_and_active_wallet_mes
                 additional_payments: Vec::new(),
                 fee_priority: None,
                 expires_at: None,
+                references: Vec::new(),
             })
             .await
             .unwrap();
@@ -486,6 +488,7 @@ async fn expired_uncertain_submission_queries_execution_before_refusing_rebroadc
             additional_payments: Vec::new(),
             fee_priority: None,
             expires_at: None,
+            references: Vec::new(),
         };
         let prepared = PreparedPayload::Ton {
             seqno: 7,

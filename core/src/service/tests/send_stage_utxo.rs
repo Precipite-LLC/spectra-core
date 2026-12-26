@@ -1409,6 +1409,7 @@ impl Account {
             additional_payments: Vec::new(),
             fee_priority: None,
             expires_at: None,
+            references: Vec::new(),
         }
     }
 }
@@ -2017,16 +2018,16 @@ async fn an_output_carrying_a_cash_token_is_not_spent() {
     assert_eq!(prepared.inputs[0].source.address, account.root);
 }
 
-/// Bitcoin Cash, Bitcoin SV and eCash sign alike, so a spend of nothing but
-/// coins from before they split is valid on each: its review names the
-/// others. A list that puts a coin later than its transaction's own block
-/// does not hide them.
+/// Bitcoin SV and eCash sign alike, and as Bitcoin Cash's nodes take too, so
+/// a spend there of nothing but coins from before they split is valid on
+/// each: its review names the others. A list that puts a coin later than its
+/// transaction's own block does not hide them. Bitcoin Cash's own signatures
+/// are valid nowhere else, and its review names none.
 #[tokio::test]
 async fn a_spend_of_coins_older_than_a_split_names_the_networks_it_is_valid_on() {
-    let beside_cash = || vec![Chain::BitcoinSV, Chain::Ecash];
     for (chain, tip, others) in [
-        (Chain::BitcoinCash, 556_771, beside_cash()),
-        (Chain::BitcoinCash, 3_620_000, beside_cash()),
+        (Chain::BitcoinCash, 556_771, Vec::new()),
+        (Chain::BitcoinCash, 3_620_000, Vec::new()),
         (
             Chain::BitcoinSV,
             556_771,
@@ -2049,8 +2050,17 @@ async fn a_spend_of_coins_older_than_a_split_names_the_networks_it_is_valid_on()
             .build_send(account.request(chain, 50_000))
             .await
             .unwrap();
-        let warning = crate::send::stages::ReviewWarning::Replayable { networks: others };
-        assert!(built.review.warnings.contains(&warning), "{chain} {tip}");
+        let named: Vec<_> = built
+            .review
+            .warnings
+            .into_iter()
+            .filter_map(|warning| match warning {
+                crate::send::stages::ReviewWarning::Replayable { networks } => Some(networks),
+                _ => None,
+            })
+            .flatten()
+            .collect();
+        assert_eq!(named, others, "{chain} {tip}");
     }
 }
 
@@ -6397,6 +6407,7 @@ fn with_options(
         overrides: None,
         memo: None,
         expires_at: None,
+        references: Vec::new(),
         options: Some(options),
     }
 }

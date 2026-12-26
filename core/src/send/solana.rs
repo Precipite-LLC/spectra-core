@@ -8,6 +8,7 @@ use crate::send::keys::Ed25519Seed;
 
 use crate::api::solana_json_rpc::{SolanaBlockhash, SolanaClient, TOKEN_PROGRAMS};
 use crate::derivation::solana::decode_b58_32;
+use crate::registry::Chain;
 
 // ── Transaction builder
 
@@ -304,37 +305,139 @@ impl PreparedSolanaTransaction {
     }
 }
 
+/// The Memo program, its second version: an instruction of it is its text
+/// alone.
+const MEMO_PROGRAM: &str = "MemoSq4gqABAXKb96qnH8TysNcWxMyWCqXgDLGmfcHr";
+
+/// The most bytes a transaction takes, its signatures included (Agave's
+/// `PACKET_DATA_SIZE`).
+const TRANSACTION_BYTES: usize = 1_232;
+
+/// `references` as the keys they are, refused on a network whose transfers
+/// carry none.
+pub(crate) fn parse_references(
+    chain: Chain,
+    references: &[String],
+) -> Result<Vec<[u8; 32]>, SendError> {
+    if !references.is_empty() && chain.mainnet_counterpart() != Chain::Solana {
+        return Err(SendError::invalid(
+            "Only a Solana payment carries references.",
+        ));
+    }
+    Ok(references
+        .iter()
+        .map(|reference| decode_b58_32(reference))
+        .collect::<Result<_, _>>()?)
+}
+
+/// What a payee tells a transfer by beside its amount, carried as Solana Pay
+/// lays it out: a memo is an instruction of the Memo program right before
+/// the transfer's, and the references are the last of the transfer's
+/// accounts, which it neither writes nor has sign.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(crate) struct PayeeMarks {
+    memo: Option<String>,
+    references: Vec<[u8; 32]>,
+}
+
+impl PayeeMarks {
+    pub(crate) fn of(request: &super::SendExecutionRequest) -> Result<Self, SendError> {
+        let chain = request.chain_id;
+        let memo = super::payment_memo::PaymentMemo::text(request.memo.as_ref(), chain)?;
+        Ok(Self {
+            memo: Some(memo.to_string()).filter(|memo| !memo.is_empty()),
+            references: parse_references(chain, &request.references)?,
+        })
+    }
+
+    /// The instructions of a transfer that carries these: `program` takes
+    /// `accounts` and `data`, indices into `metas`, which gains what they
+    /// add.
+    pub(crate) fn around(
+        &self,
+        metas: &mut Vec<([u8; 32], bool)>,
+        (program, mut accounts, data): (usize, Vec<usize>, Vec<u8>),
+    ) -> Result<Vec<(usize, Vec<usize>, Vec<u8>)>, SendError> {
+        for reference in &self.references {
+            metas.push((*reference, false));
+            accounts.push(metas.len() - 1);
+        }
+        let mut instructions = Vec::new();
+        if let Some(memo) = &self.memo {
+            metas.push((decode_b58_32(MEMO_PROGRAM)?, false));
+            instructions.push((metas.len() - 1, Vec::new(), memo.clone().into_bytes()));
+        }
+        instructions.push((program, accounts, data));
+        Ok(instructions)
+    }
+}
+
+/// The message of a transfer of `amount` from `payer` to `recipient`, of SOL
+/// or as `token` plans it, carrying `marks`; refused where the transaction
+/// would be larger than the network takes.
+pub(crate) fn transfer_message(
+    payer: &[u8; 32],
+    recipient: &[u8; 32],
+    amount: u64,
+    token: Option<&super::solana_token::PreparedSolanaTokenTransfer>,
+    marks: &PayeeMarks,
+    blockhash: &str,
+) -> Result<Vec<u8>, SendError> {
+    let message = match token {
+        Some(token) => token.message(payer, recipient, marks, blockhash)?,
+        None => {
+            let mut data = 2u32.to_le_bytes().to_vec();
+            data.extend(amount.to_le_bytes());
+            let mut metas = vec![(*payer, true), (*recipient, true), ([0; 32], false)];
+            let instructions = marks.around(&mut metas, (2, vec![0, 1], data))?;
+            compile_message(payer, &metas, &instructions, blockhash)?
+        }
+    };
+    // One signature, and the count of them.
+    if 1 + 64 + message.len() > TRANSACTION_BYTES {
+        return Err(SendError::invalid(
+            "The payment does not fit in one Solana transaction.",
+        ));
+    }
+    Ok(message)
+}
+
 pub(crate) async fn prepare_transfer(
     client: &SolanaClient,
     from: &str,
     to: &str,
     amount: u64,
     token: Option<(&str, u8)>,
+    marks: &PayeeMarks,
 ) -> Result<PreparedSolanaTransaction, SendError> {
     let payer = decode_b58_32(from)?;
     let recipient = decode_b58_32(to)?;
     let token = plan_transfer(client, &payer, &recipient, amount, token).await?;
     let blockhash = client.fetch_recent_blockhash().await?;
-    let message = match &token {
-        Some(token) => token.message(&payer, &recipient, &blockhash.hash)?,
-        None => {
-            let mut data = 2u32.to_le_bytes().to_vec();
-            data.extend(amount.to_le_bytes());
-            compile_message(
-                &payer,
-                &[(payer, true), (recipient, true), ([0; 32], false)],
-                &[(2, vec![0, 1], data)],
-                &blockhash.hash,
-            )?
-        }
-    };
-    if let Some(hook) = token.as_ref().and_then(|token| token.hook.as_ref())
+    let message = transfer_message(
+        &payer,
+        &recipient,
+        amount,
+        token.as_ref(),
+        marks,
+        &blockhash.hash,
+    )?;
+    // A hook can refuse any transfer, and what the Memo program spends on a
+    // text depends on its characters.
+    let hook = token.as_ref().and_then(|token| token.hook.as_ref());
+    if (hook.is_some() || marks.memo.is_some())
         && let Some(error) = client.simulate_message(&message).await?
     {
-        return Err(SendError::Invalid(crate::error::LocalizableMessage::new(
-            "The token's transfer hook program %@ refused this transfer: %@",
-            [hook.program.as_str(), error.as_str()],
-        )));
+        return Err(match hook {
+            Some(hook) => SendError::refused(
+                "The token's transfer hook program %@ refused this transfer: %@",
+                [hook.program.as_str(), error.as_str()],
+            ),
+            None => SendError::refused(
+                "The network refuses this payment with its memo: %@",
+                [error.as_str()],
+            ),
+        });
     }
     Ok(PreparedSolanaTransaction {
         payer,
@@ -807,6 +910,149 @@ pub(crate) fn compile_message(
 /// `u16::MAX`.
 fn compact_u16(val: usize) -> Vec<u8> {
     super::leb128::encode(u64::from(val as u16))
+}
+
+#[cfg(test)]
+mod payee_marks_tests {
+    use super::*;
+
+    /// A message as its instructions read it: each program, its accounts
+    /// with what the message lets it do with them, and its data.
+    fn read(message: &[u8]) -> serde_json::Value {
+        let [signers, read_only_signers, read_only] = [message[0], message[1], message[2]];
+        let count = usize::from(message[3]);
+        let accounts: Vec<&[u8]> = message[4..4 + 32 * count].chunks(32).collect();
+        let account = |index: u8| {
+            let (at, signer) = (usize::from(index), index < signers);
+            serde_json::json!({
+                "pubkey": bs58::encode(accounts[at]).into_string(),
+                "signer": signer,
+                "writable": if signer {
+                    index < signers - read_only_signers
+                } else {
+                    at < count - usize::from(read_only)
+                },
+            })
+        };
+        let mut rest = &message[4 + 32 * count + 32..];
+        let mut take = |length: usize| {
+            let (taken, left) = rest.split_at(length);
+            rest = left;
+            taken.to_vec()
+        };
+        let instructions: Vec<_> = (0..take(1)[0])
+            .map(|_| {
+                let program = bs58::encode(accounts[usize::from(take(1)[0])]).into_string();
+                let length = usize::from(take(1)[0]);
+                let keys: Vec<_> = take(length).into_iter().map(account).collect();
+                let length = usize::from(take(1)[0]);
+                let data = hex::encode(take(length));
+                serde_json::json!({"program": program, "keys": keys, "data": data})
+            })
+            .collect();
+        assert!(rest.is_empty());
+        serde_json::json!({
+            "header": [signers, read_only_signers, read_only],
+            "accounts": count,
+            "message_bytes": message.len(),
+            "instructions": instructions,
+        })
+    }
+
+    /// References are 32-byte keys, and a Solana payment's alone.
+    #[test]
+    fn references_are_keys_a_solana_payment_alone_carries() {
+        let key = bs58::encode([7; 32]).into_string();
+        for chain in [Chain::Solana, Chain::SolanaDevnet] {
+            let read = parse_references(chain, std::slice::from_ref(&key));
+            assert_eq!(read.unwrap(), [[7; 32]]);
+        }
+        let error = parse_references(Chain::Sui, std::slice::from_ref(&key)).unwrap_err();
+        assert!(
+            error.to_string().contains("Only a Solana payment"),
+            "{error}"
+        );
+        assert!(parse_references(Chain::Sui, &[]).unwrap().is_empty());
+        for short in ["", "nothing", &key[1..]] {
+            assert!(parse_references(Chain::Solana, &[short.into()]).is_err());
+        }
+    }
+
+    /// Payments of a Solana Pay code, against web3.js laid out as
+    /// `@solana/pay` lays them out: the memo right before the transfer, the
+    /// references the last of its accounts, in order, one of them an account
+    /// the transfer writes already.
+    #[test]
+    fn payments_carry_their_memo_and_references_as_solana_pay_lays_them_out() {
+        let fixture: serde_json::Value =
+            serde_json::from_str(include_str!("../../tests/fixtures/solana-pay.json")).unwrap();
+        let text = |name: &str| fixture[name].as_str().unwrap().to_string();
+        let key = |name: &str| decode_b58_32(&text(name)).unwrap();
+        let (owner, recipient) = (key("owner"), key("recipient"));
+        let amount = fixture["amount"].as_u64().unwrap();
+        let references: Vec<[u8; 32]> = fixture["references"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|reference| decode_b58_32(reference.as_str().unwrap()).unwrap())
+            .collect();
+        let token = super::super::solana_token::PreparedSolanaTokenTransfer {
+            mint: text("mint"),
+            program: TOKEN_PROGRAMS[0].into(),
+            decimals: fixture["decimals"].as_u64().unwrap() as u8,
+            amount,
+            fee: None,
+            hook: None,
+            account_rent: None,
+        };
+        let marks = |memo: bool, references: &[[u8; 32]]| PayeeMarks {
+            memo: memo.then(|| text("memo")),
+            references: references.to_vec(),
+        };
+        for (case, token, marks) in [
+            ("sol", None, marks(false, &[])),
+            ("sol_memo_references", None, marks(true, &references)),
+            (
+                "sol_reference_to_recipient",
+                None,
+                marks(false, &[recipient]),
+            ),
+            (
+                "token_memo_references",
+                Some(&token),
+                marks(true, &references),
+            ),
+        ] {
+            let message = transfer_message(
+                &owner,
+                &recipient,
+                amount,
+                token,
+                &marks,
+                &text("blockhash"),
+            )
+            .unwrap();
+            assert_eq!(read(&message), fixture["cases"][case], "{case}");
+        }
+    }
+
+    /// A payment is refused at the first reference that takes its
+    /// transaction past the 1,232 bytes the network carries.
+    #[test]
+    fn a_payment_larger_than_a_transaction_is_refused() {
+        let blockhash = bs58::encode([5; 32]).into_string();
+        let payment = |references: u8| {
+            let marks = PayeeMarks {
+                memo: None,
+                references: (0..references).map(|byte| [byte + 10; 32]).collect(),
+            };
+            transfer_message(&[1; 32], &[2; 32], 1, None, &marks, &blockhash)
+        };
+        // A message of 150 bytes, and 33 more for each reference, beside 65
+        // of signatures.
+        assert_eq!(payment(30).unwrap().len(), 150 + 30 * 33);
+        assert!(payment(31).is_err());
+    }
 }
 
 #[cfg(test)]

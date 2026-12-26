@@ -75,14 +75,24 @@ impl Chain {
         }
     }
 
+    /// Whether a wallet's signature here commits every output its
+    /// transaction spends (SIGHASH_UTXOS, CHIP-2022-02): Bitcoin Cash's,
+    /// which its nodes take since May 2023. Bitcoin SV and eCash have no such
+    /// hash type, so none of them takes a transaction signed with it. A
+    /// multisig session's is signed without it, as Bitcoin Cash Node's PSBTs
+    /// are.
+    pub(crate) fn signs_spent_outputs(self) -> bool {
+        self.mainnet_counterpart() == Self::BitcoinCash
+    }
+
     /// The other networks a coin this one confirmed in block `height` is on
     /// too: Bitcoin Cash, Bitcoin SV and eCash are one chain to the blocks
     /// they split after, 556,766 (Bitcoin Cash and SV) and 661,647 (Bitcoin
     /// Cash and eCash; Bitcoin ABC's `magneticAnomalyHeight` and
-    /// `axionHeight`). All three check SIGHASH_ALL|FORKID, what core signs
-    /// under, with fork id 0 and the same preimage, so a transaction spending
-    /// only such coins is valid on every one that still holds them and takes
-    /// its outputs.
+    /// `axionHeight`). All three check SIGHASH_ALL|FORKID with fork id 0 and
+    /// the same preimage, so a transaction signed under it alone
+    /// ([`Self::signs_spent_outputs`]) and spending only such coins is valid
+    /// on every one that still holds them and takes its outputs.
     pub(crate) fn networks_sharing(self, height: u64) -> &'static [Chain] {
         const SV_SPLIT: u64 = 556_766;
         const ECASH_SPLIT: u64 = 661_647;

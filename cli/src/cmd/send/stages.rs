@@ -40,6 +40,10 @@ pub struct BuildArgs {
     /// When the scanned code this pays expires, as `send scan` gives it.
     #[arg(long, value_name = "UNIX_SECONDS")]
     expires_at: Option<u64>,
+    /// Solana: a key the scanned code asks the payment to name, as `send
+    /// scan` gives it; repeat for each, in its order.
+    #[arg(long = "reference", value_name = "KEY")]
+    references: Vec<String>,
 }
 
 #[derive(Args)]
@@ -100,6 +104,7 @@ pub fn build(ctx: &Ctx, out: Out, args: BuildArgs) -> CliResult<()> {
         additional_payments: Vec::new(),
         fee_priority: None,
         expires_at: args.expires_at,
+        references: args.references,
     }))?;
     out.report(&ArtifactReport { artifact })
 }

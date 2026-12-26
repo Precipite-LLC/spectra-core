@@ -82,8 +82,12 @@ impl WalletService {
                         ));
                     }
                     if !fresh.same_transfer(token)
-                        || token.message(&owner, &recipient, &prepared.blockhash)?
-                            != prepared.message
+                        || token.message(
+                            &owner,
+                            &recipient,
+                            &crate::send::solana::PayeeMarks::of(&stored.request)?,
+                            &prepared.blockhash,
+                        )? != prepared.message
                     {
                         return Err(SpectraBridgeError::failure(
                             "The token's transfer fee or hook accounts changed; build and review again",
@@ -171,6 +175,7 @@ impl WalletService {
                         .contract_address
                         .as_deref()
                         .map(|mint| (mint, decimals as u8)),
+                    &crate::send::solana::PayeeMarks::of(request)?,
                 )
                 .await?
             }

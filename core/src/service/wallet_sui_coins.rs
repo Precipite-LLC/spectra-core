@@ -11,7 +11,9 @@
 
 use super::*;
 use crate::send::stages::{PreparedPayload, SendArtifact, SendArtifactReview, WalletOperation};
-use crate::send::sui::{GasCoin, MAX_SUI_MERGE, MAX_TOKEN_MERGE, PreparedSuiMerge, owned_coins};
+use crate::send::sui::{
+    AddressDraw, Funds, MAX_SUI_MERGE, MAX_TOKEN_MERGE, PreparedSuiMerge, owned_coins, select_funds,
+};
 
 const SUI: &str = "0x2::sui::SUI";
 const NOT_SUI: &str = "Only a Sui wallet holds coin objects.";
@@ -126,28 +128,32 @@ impl WalletService {
             // A simulation prices the merge; the budget covers its computation
             // and storage with a fifth to spare, before the storage rebate.
             let provisional: u64 = 50_000_000;
-            let prepare = |budget: u64, gas: Vec<GasCoin>| {
-                let (gas, merged) = if native {
-                    (objects.clone(), Vec::new())
-                } else {
-                    (gas, objects.clone())
+            let prepare = |budget: u64, gas: Option<Funds>| {
+                let (gas, merged, draw) = match gas {
+                    None => (objects.clone(), Vec::new(), None),
+                    Some(Funds { coins, drawn }) => (
+                        coins,
+                        objects.clone(),
+                        AddressDraw::new(chain, last_epoch, drawn, 0)?,
+                    ),
                 };
                 PreparedSuiMerge::prepare(
-                    &owner, &coin_type, budget, gas_price, gas, merged, last_epoch,
+                    &owner, &coin_type, budget, gas_price, gas, merged, last_epoch, draw,
                 )
             };
+            // SUI's own coins pay for merging them.
             let gas_for = |budget: u64| {
                 let client = &client;
                 let owner = &owner;
                 async move {
                     if native {
-                        Ok(Vec::new())
+                        Ok(None)
                     } else {
-                        crate::send::sui::select_coins(client, owner, SUI, budget).await
+                        select_funds(client, owner, SUI, budget).await.map(Some)
                     }
                 }
             };
-            // The trial pays at most what the wallet's SUI coins cover.
+            // The trial pays at most what the wallet's SUI covers.
             let trial_budget = if native {
                 let held = objects
                     .iter()
@@ -159,7 +165,7 @@ impl WalletService {
                     })?;
                 provisional.min(held)
             } else {
-                provisional.min(client.fetch_balance(&owner).await?.coin_mist)
+                provisional.min(client.fetch_balance(&owner).await?.mist)
             };
             let trial = prepare(trial_budget, gas_for(trial_budget).await?)?;
             let budget = merge_budget(&client, &trial.transaction.bytes, gas_price).await?;
@@ -198,6 +204,7 @@ impl WalletService {
                 additional_payments: Vec::new(),
                 fee_priority: None,
                 expires_at: None,
+                references: Vec::new(),
             };
             let prepared = PreparedPayload::SuiMerge(prepared);
             this.save_prepared_send(crate::send::stages::NewArtifact {

@@ -1,5 +1,88 @@
 # Changelog
 
+## Beta 304: Bind Bitcoin Cash sends to their network; pay Solana Pay codes in full; spend Sui address balances
+
+- **A Bitcoin Cash send is valid on Bitcoin Cash alone** (`LegacyHash` in
+  `send/legacy_p2pkh.rs`, `Chain::signs_spent_outputs`; before: signed
+  `SIGHASH_ALL|FORKID`, which Bitcoin SV and eCash check the same way, so one
+  spending coins from before a split could be repeated there)
+  - It is signed `0x61`, with `SIGHASH_UTXOS`, so each signature commits every
+    output the transaction spends.
+  - Its review no longer warns of the other networks. A multisig session's
+    still does: it is signed as before.
+  - A Bitcoin Cash, Bitcoin SV, Bitcoin Gold, eCash, Dogecoin or Dash send
+    stored before this does not load (`AccountProtocol::LegacyP2pkh`).
+- **A Solana Pay code that asks for a `memo` or a `reference` can be paid**
+  (`PayeeMarks` in `send/solana.rs`, `ScannedPayment.references`; before: the
+  code was refused)
+  - The transfer, SOL's or a token's, carries the memo and names each reference
+    as `@solana/pay` does, and both are in the review digest.
+  - `SendReviewInput` and `SendExecutionRequest` take `references`, and
+    `spectra send build` and `send build-owned` a repeatable `--reference`.
+  - A Solana send takes a text memo of up to 566 bytes without a code too.
+  - The code's memo is locked: the payer sends it unchanged.
+  - A payment with a memo is simulated before its review, and refused where the
+    network refuses it. One that does not fit in one transaction is refused.
+  - A payment code Spectra writes for a Solana address may carry a memo.
+- **SUI and tokens in a Sui address balance can be spent** (`AddressDraw`,
+  `select_funds` in `send/sui.rs`; before: shown, and only coin objects could be
+  sent)
+  - A send or a stake takes from the address balance what its coin objects
+    lack, and the gas of a token's merge too.
+  - The most a send can take is quoted from both.
+  - Such a transaction names its network, its two epochs and a random nonce.
+  - One whose gas no coin object pays cannot be cancelled.
+  - A multisig session still spends coin objects alone, and says so where they
+    hold too little.
+  - A Sui send, merge or stake stored before this does not load.
+- **Dash's test network has a built-in indexer** (`dash.testnet.insight` in
+  `core/data/endpoints.toml`; before: it needed one the user added)
+  - `api/insight.rs` reads Dash Core Group's Insight and Decred's dcrdata, and
+    `UtxoClient` takes it as one of its indexers. An endpoint the user adds for
+    Dash may speak it too.
+  - A Decred transaction in the mempool is listed without a block height
+    (before: 0).
+  - A status that names another transaction than the one asked for is refused.
+- **A Dash address paid by a withdrawal from the Platform can be read**
+  (`decode_dash_transaction` in `api/utxo.rs`; before: the asset unlock was
+  taken for a witness transaction, and reading any of the address's coins
+  failed). Its id is worked out as Dash Core 24 does.
+- **The string tables** (`strings/`) gain three sentences for Solana payments and
+  one for a Sui multisig account, and lose two core no longer says.
+
+- Measured:
+  - 2026-12-26, read-only simulations on Sui's main network: SUI and a token
+    from an address balance alone, SUI from a coin object and the address
+    balance, and a stake succeed; more than the balance is refused.
+  - 2026-12-26, an unsigned simulation on Solana's main network: a transfer with
+    a memo and two references succeeds.
+  - 2026-12-26, read-only requests for six test networks: one keyless provider
+    serves what a send needs, Dash's
+    ([record](../audits/endpoints/notes.md#six-utxo-test-networks-asked-again-2026-12-26)).
+- Tests: 18 new, and the acceptance suite `send_solana_sui.py`
+  - Bitcoin Cash 1: a signature other than libauth's.
+  - Solana payment codes 4, and the suite: a memo or a reference laid out
+    otherwise than `@solana/pay` does, lost between the code and the signature,
+    or carried by another network's send.
+  - Sui address balances 5, and the suite: a transaction other than the official
+    SDK's, and a draw the balance no longer covers.
+  - Insight 8: another transaction's status, an amount misread and a history cut
+    short.
+- Docs: `CHAIN-SUPPORT.md` (memos and payment codes, verified outputs and
+  networks, Dash, Bitcoin Cash, Solana, Sui), `OPEN-ITEMS.md` (Solana Pay and
+  Sui address balances removed, the Bitcoin Cash and test-network items
+  narrowed), `tests/README.md`, `audits/security/`, `audits/endpoints/` and
+  `audits/networks/README.md`.
+- Total: 93 .rs files changed, +2,353 −683 lines; two .py acceptance files
+  changed and one new, one endpoint probe changed, three vector generators new;
+  data files:
+  `core/data/endpoints.toml`, `strings/` (3 changed),
+  `audits/endpoints/candidates.json`, `audits/security/findings.json`, three
+  test fixtures new (`bitcoin-cash-transactions.json`, `solana-pay.json`,
+  `sui-address-balance.json`); crates unchanged, and `tests/vectors` gains
+  `@bitauth/libauth` 3.0.0 and `@mysten/sui` 3.2.0, which no app links;
+  `cargo test` passing 2,614 → 2,632, and 102 → 103 in `make test-cli`.
+
 ## Beta 303: Check the amounts of coins spent; cancel Substrate multisig transfers; claim Babylon rewards
 
 - **The amount of each coin a transaction spends is checked against the

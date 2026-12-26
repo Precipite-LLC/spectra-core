@@ -1546,7 +1546,7 @@ impl StoredSend {
             // bytes; the rent a token payment carries to its recipient's new
             // account is the recipient's, stated with the transfer's terms.
             PreparedPayload::Solana(prepared) => {
-                plain
+                view.additional_payments.is_empty()
                     && prepared.account_seed.is_none()
                     && prepared.stake_rent.is_none()
                     && self.pays_solana_as_viewed(prepared, contract, decimals, amount_u64)?
@@ -1668,7 +1668,8 @@ impl StoredSend {
 
     /// Whether a Solana transfer's message is the one the view makes: SOL
     /// from the sender to the recipient, or the token's transfer of the
-    /// amount between their associated accounts.
+    /// amount between their associated accounts, with the memo and the
+    /// references reviewed.
     fn pays_solana_as_viewed(
         &self,
         prepared: &super::solana::PreparedSolanaTransaction,
@@ -1687,27 +1688,25 @@ impl StoredSend {
         if prepared.payer != payer {
             return Ok(false);
         }
-        let message = match (&prepared.token, mint) {
-            (None, None) => {
-                let mut data = 2u32.to_le_bytes().to_vec();
-                data.extend(amount.to_le_bytes());
-                super::solana::compile_message(
-                    &payer,
-                    &[(payer, true), (recipient, true), ([0; 32], false)],
-                    &[(2, vec![0, 1], data)],
-                    &prepared.blockhash,
-                )?
-            }
-            (Some(token), Some(mint))
-                if token.mint == mint
+        let as_viewed = match (&prepared.token, mint) {
+            (None, None) => true,
+            (Some(token), Some(mint)) => {
+                token.mint == mint
                     && decimals == Some(u32::from(token.decimals))
-                    && token.amount == amount =>
-            {
-                token.message(&payer, &recipient, &prepared.blockhash)?
+                    && token.amount == amount
             }
-            _ => return Ok(false),
+            _ => false,
         };
-        Ok(message == prepared.message)
+        Ok(as_viewed
+            && prepared.message
+                == super::solana::transfer_message(
+                    &payer,
+                    &recipient,
+                    amount,
+                    prepared.token.as_ref(),
+                    &super::solana::PayeeMarks::of(&self.request)?,
+                    &prepared.blockhash,
+                )?)
     }
 
     /// The operation is exactly what the prepared payload does, and a

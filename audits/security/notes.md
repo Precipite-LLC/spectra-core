@@ -2,6 +2,41 @@
 
 What each read of the code for fund safety covered, found correct and found wrong, newest first. The per-area table is in [README.md](README.md); the rows as data are in [findings.json](findings.json).
 
+## Signatures over every coin spent, Solana Pay marks, Sui address balances and Dash asset unlocks, 2026-12-26
+
+Checked: 2026-12-26: what is signed for the four was read against CHIP-2022-02
+and libauth 3.0.0's Bitcoin Cash and eCash virtual machines, `@solana/pay`
+0.2.6's `createTransfer`, Sui's `coin_reservation.rs`, `gas_charger.rs` and
+transaction validity checks with `@mysten/sui` 3.2.0, and Dash Core 24's
+`ComputeStableUnlockHash`.
+
+**Found correct.**
+
+- `SIGHASH_UTXOS` puts a hash of every output spent into the preimage of each
+  input's signature. libauth's Bitcoin Cash machine takes such a transaction
+  and its eCash one refuses it; Bitcoin SV has no such hash type either.
+- A Solana Pay reference is an account that neither signs nor is written, and
+  the Memo program needs no signer: neither can move anything.
+- A Sui coin reservation names its sender, its network, its amount and the
+  epoch it is good in, and the network refuses one above the address balance.
+  Two transactions alike differ by their nonce, so one is never taken for the
+  other. What a gas payment headed by a reservation leaves goes to the address
+  balance and not to the coin objects.
+- An asset unlock's id leaves out the quorum's height, hash and signature and
+  nothing else: its outputs are in the id.
+
+**Findings.** UTXO-TD7, CORE-13 and URI-3 changed text. One is new: UTXO-18.
+
+**Measured.** Read-only and unsigned, by simulation on the main networks. Sui
+took SUI and a token sent from an address balance alone, SUI from a coin object
+and the address balance together, and a stake from the address balance, and
+refused one of more than the balance. Solana took a transfer with a memo and
+two references.
+
+**Not covered.** Nothing was broadcast to a real network. Whether every Bitcoin
+Cash indexer relays the hash type was not asked: it is a consensus rule there
+since May 2023.
+
 ## Amounts a signature does not commit, Substrate cancellations and Babylon claims, 2026-12-26
 
 Checked: 2026-12-26: the reads and refusals below were read against BIP-143,
@@ -844,7 +879,7 @@ dependencies in `Cargo.lock`.
 | CORE-10 | Monero's built-in mainnet daemon was a plain `http://` row, open to anyone on the path to read and rewrite fee estimates, decoys and the broadcast result; it is `https://` now, while Stagenet's rows are still `http://` ("Read Monero Stagenet over HTTPS") and nothing refuses plain HTTP to a remote host. (`core/data/endpoints.toml`; `core/src/api/http.rs`; `core/src/api/grpc.rs`) Plain HTTP to a remote host is now refused for an endpoint a person adds. Stagenet's daemons are now read over HTTPS too. | Fixed |
 | CORE-11 | An ARC-26 code's `amount`, which is microAlgos, was read as whole ALGO, a million times what was asked, and a code naming an `asset` was filled in as an ALGO payment. (`core/src/send/scanned_payment.rs`) | Fixed |
 | CORE-12 | A `ton://transfer` code naming a `jetton` had its `amount` scaled by TON's nine places, so a request for 25 of a six-place jetton was filled in as 0.025. (`core/src/send/scanned_payment.rs`) | Fixed |
-| CORE-13 | A scanned memo, tag or reference was dropped outside the XRP Ledger, Stellar and TON, so a deposit that needs one was not credited; a Cosmos SDK or Hedera memo is now read and a Solana Pay reference or ARC-26 `xnote` refused, a Cardano `memo` is read, and a code with a parameter that does not decode is refused. (`core/src/send/scanned_payment.rs`) | Fixed |
+| CORE-13 | A scanned memo, tag or reference was dropped outside the XRP Ledger, Stellar and TON, so a deposit that needs one was not credited; a Cosmos SDK, Hedera or Cardano memo, an ARC-26 `xnote` and a Solana Pay memo and references are now read and sent, and a code with a parameter that does not decode is refused. (`core/src/send/scanned_payment.rs`) | Fixed |
 | CORE-14 | The new-address warning was cleared by any history row, an incoming transfer an attacker planted included; it now counts sends of a non-zero amount of the network's coin or a listed token, which no contract a stranger deploys supplies. (`core/src/service/send_preflight.rs` `paid_addresses`; `core/src/service/history_decode.rs`) | Fixed |
 | CORE-15 | A VeChainThor address was folded to lower case before validation, so a mixed-case one with a wrong EIP-55 checksum passed and a mistyped character paid an address nobody holds. (`core/src/send/flow.rs` `normalize_address`) | Fixed |
 | CORE-16 | A NEAR token transfer did not read whether the recipient account exists, so a mistyped named account was registered and paid, and whoever later owned that name owned the tokens; a name no account holds is now refused. (`core/src/service/send_stage/near.rs`; `core/src/validation/address.rs`) | Fixed |
@@ -1125,7 +1160,7 @@ builders) and the exports that take a destination or return a secret.
 | DEST-3 | The new-address warning was silenced by any history row, received and zero-amount transfers from a look-alike address included; `paid_addresses` in `core/src/service/send_preflight.rs` now counts non-zero sends of the network's coin or a listed token, so a `Transfer` a stranger's contract records from the wallet's address (`core/src/service/history_decode.rs`) no longer clears the warning. | Fixed |
 | DEST-4 | A VeChainThor address in mixed case with a wrong EIP-55 checksum was accepted, because it was folded to lower case before it was validated (`normalize_address` in `core/src/send/flow.rs`). | Fixed |
 | DEST-5 | A NEAR token transfer registered and paid any well-formed account name without reading whether the account exists, so a mistyped name received tokens nobody held; a name no account holds is now refused (`core/src/service/send_stage/near.rs`, `nep141_transfer_calls` in `core/src/send/near.rs`, `validate_near_address` in `core/src/validation/address.rs`). | Fixed |
-| URI-3 | A scanned code's memo or reference was dropped outside the XRP Ledger, Stellar and TON, so a deposit could arrive without the reference that credits it (`memo` in `core/src/send/scanned_payment.rs`); Cosmos SDK and Hedera memos are now read and Solana Pay's `reference` and `memo` refused, a Cardano `memo` is read, and a code with a parameter whose percent-encoding is invalid is refused (`PaymentCode::parse`). | Fixed |
+| URI-3 | A scanned code's memo or reference was dropped outside the XRP Ledger, Stellar and TON, so a deposit could arrive without the reference that credits it (`memo` in `core/src/send/scanned_payment.rs`); Cosmos SDK, Hedera and Cardano memos and Solana Pay's `reference` and `memo` are now read and sent, and a code with a parameter whose percent-encoding is invalid is refused (`PaymentCode::parse`). | Fixed |
 | URI-4 | A BIP-21 code with a `req-` parameter the wallet does not implement is read as a plain payment, where BIP-21 and BIP-321 state the whole code is invalid (`PaymentCode::request` in `core/src/send/scanned_payment.rs`). A code with any `req-` parameter is now refused. | Fixed |
 | URI-5 | Any path segment of any URL or scheme that passes the address rule is taken as the recipient, so an explorer link yields a token contract, `https://example.com/pay?amount=5` on NEAR pays `example.com`, and `ethereum:…?value=1e18` on VeChainThor reads as 1 VET (`PaymentCode::candidates` and the scheme check in `PaymentCode::request`, `core/src/send/scanned_payment.rs`). A code is now read only in the scheme its network's standard defines, or as a bare address; another network's scheme and any other URL are refused. | Fixed |
 | URI-6 | Parameter handling departs from the standards: a repeated parameter's first value is taken, keys are case-sensitive, SEP-7's `network_passphrase` and a TON code's `exp` are ignored, a SEP-7 `memo` without `memo_type` is taken as text, and an `asset_code` without an issuer reads as XLM (`PaymentCode::param`, `memo` in `core/src/send/scanned_payment.rs`). A repeated parameter now refuses the code, keys are read in any case, `network_passphrase` is held to the network, an expired `exp` is refused, a numeric `memo` without `memo_type` is refused and an `asset_code` needs its issuer; the expiry is checked at the scan alone. The expiry a code states is now held at the build and at signing, not at the scan alone. | Fixed |
@@ -1537,7 +1572,7 @@ and key formats in `core/src/derivation/`, indexer clients in
 | UTXO-TD4 | eCash's balance counts the XEC on token-carrying outputs, which no send spends, so the balance shown exceeds what can be sent by 546 satoshis per token output (`fetch_balance` and `fetch_utxos` in `core/src/api/chronik.rs`). The balance now leaves them out, and the coins page lists them as carrying other assets. | Fixed |
 | UTXO-TD5 | BlockCypher's unspent read asks for no limit and reads one page, so a wallet with more outputs than the default page sees part of its coins (`fetch_utxos` in `core/src/api/blockcypher.rs`); the page size was not read from BlockCypher's documentation. BlockCypher's documentation gives 200 as the default and 2,000 as the most; every page is now read. | Fixed |
 | UTXO-TD6 | Bitcoin Cash's and Dash's static fees are twice the minimum relay fee, and rounding up to a started kilobyte overpays slightly on every legacy network (`static_fee_units` in `core/src/registry/send.rs`, `FeePolicy::fee` in `core/src/service/send_stage/utxo.rs`). Both now pay 1,000 per started kilobyte, their nodes' minimum relay rate; rounding up to a started kilobyte stays and costs less than one kilobyte's fee. | Fixed |
-| UTXO-TD7 | Bitcoin Cash, BSV and eCash sign with one fork id, so a coin from before their splits held under one key can be replayed across them, and nothing in the wallet guards it (`sighash_fork_id` in `core/src/registry/utxo.rs`). The review of a send whose coins all predate a split now names the networks it is valid on too. A multisig session's review now names them too, and a network is left out only where two servers, or the only one, put the newest coin past the split; a coin that descends only from older ones is still not named. | Fixed in part; open: "End the replay of Bitcoin Cash sends at its source" |
+| UTXO-TD7 | Bitcoin Cash, BSV and eCash sign with one fork id, so a coin from before their splits held under one key can be replayed across them, and nothing in the wallet guards it (`sighash_fork_id` in `core/src/registry/utxo.rs`). The review of a send whose coins all predate a split now names the networks it is valid on too. A multisig session's review now names them too, and a network is left out only where two servers, or the only one, put the newest coin past the split. A Bitcoin Cash wallet's own send is now signed with `SIGHASH_UTXOS`, which the other two do not have; in a multisig session, a coin that descends only from older ones is still not named. | Fixed in part; open: "End the replay of Bitcoin Cash multisig spends at its source" |
 | UTXO-TD8 | Peercoin's 0.01 PPC minimum output is enforced for version 3, where consensus applies it only below version 3 (`core/src/send/peercoin.rs`). | Not a defect: Peercoin Core's `IsDust` and its own wallet use the figure whatever the version, and its source gives no other |
 | UTXO-TD9 | Taproot recipients are refused on Qtum and Bitcoin Gold on the word of a comment about activation, not checked against the networks (`core/src/registry/utxo.rs`). Qtum now pays Taproot recipients, active there since block 2,080,512 by its source and its blocks' signalling, though no spent Taproot output was found; Bitcoin Gold refuses them because its deployment timed out. | Fixed |
 | UTXO-10 | A spend whose change did not stand paid for a change output it did not have, and a quoted maximum spent every coin at that price; a spend is now priced over the transaction built. Litecoin's own stage still prices with change. (`core/src/service/send_stage/utxo.rs`, `core/src/service/send_stage/litecoin.rs`). Litecoin's stage and quote now price the transaction built too. | Fixed |
@@ -1548,6 +1583,7 @@ and key formats in `core/src/derivation/`, indexer clients in
 | UTXO-15 | Every Kaspa submission through kaspa-rest was refused: an output's amount was posted as `value`, where the server requires `amount` (`core/src/api/kaspa_rest.rs`). It is now posted as `amount`. | Fixed |
 | UTXO-16 | Blockbook states a height of -1 for a transaction in the mempool, which core read as an unsigned number, so the status of a pending send and a history page holding one failed (`core/src/api/blockbook.rs`). Such a height is now read as unconfirmed. | Fixed |
 | UTXO-17 | On Fractal Bitcoin the inscriptions of an address that holds nothing else were not listed: the NFT list passed over an address with no outputs, and the outputs read there leave out inscribed ones. An address is now passed over only where the outputs read include them. (`core/src/service/send_stage/inscription.rs`, `core/src/api/utxo.rs`) | Fixed |
+| UTXO-18 | An address on Dash paid by an asset unlock, a withdrawal from the Platform, could not be spent from: the transaction spends no input, which was read as the marker of a witness, and its id leaves out the quorum's height, hash and signature, which was not known, so reading the coin failed the read of every other. Both are now read as Dash Core does. (`decode_dash_transaction` in `core/src/api/utxo.rs`) | Fixed |
 
 **Not covered.**
 
@@ -2013,7 +2049,7 @@ their modules in `core/src/derivation/`, `core/src/send/`,
   `core/src/api/nearblocks.rs`, `core/src/api/fastnear.rs`, and the history
   parts of `core/src/api/solana_json_rpc.rs` and
   `core/src/api/sui_graphql.rs`) was read for trust boundaries only.
-- Sui address balances, which cannot be sent.
+- Sui address balances, which no transaction built here spent then.
 - Token-2022 confidential-transfer account states beyond the two flags
   core reads.
 - Aptos dispatchable fungible-asset hooks beyond what a node's simulation

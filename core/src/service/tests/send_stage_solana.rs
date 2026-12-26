@@ -20,11 +20,12 @@ const LAST_VALID: u64 = 200;
 /// The slot of the node's finalized block.
 const FINALIZED: u64 = 900;
 
-/// What the node holds: the sender's lamports, and whether the recipient's
-/// account exists.
+/// What the node holds: the sender's lamports, whether the recipient's
+/// account exists, and what it says of running a transaction.
 struct Ledger {
     sol: u64,
     recipient: bool,
+    refused: Value,
 }
 
 async fn sol_wallet(ledger: Arc<Mutex<Ledger>>) -> (Wallet, wiremock::MockServer) {
@@ -53,6 +54,7 @@ async fn sol_wallet(ledger: Arc<Mutex<Ledger>>) -> (Wallet, wiremock::MockServer
                         "lastValidBlockHeight": LAST_VALID}})
             }
             "isBlockhashValid" => json!({"value": true}),
+            "simulateTransaction" => json!({"value": {"err": ledger.refused}}),
             other => panic!("unexpected Solana request {other}"),
         };
         Some(json!({"jsonrpc": "2.0", "id": body["id"], "result": result}))
@@ -72,6 +74,7 @@ async fn a_sol_transfer_is_signed_only_while_it_can_still_land() {
     let ledger = Arc::new(Mutex::new(Ledger {
         sol: 1_000_000_000,
         recipient: true,
+        refused: Value::Null,
     }));
     let (wallet, _server) = sol_wallet(ledger.clone()).await;
     let built = wallet
@@ -96,6 +99,7 @@ async fn a_sol_transfer_is_signed_only_while_it_can_still_land() {
         *ledger.lock().unwrap() = Ledger {
             sol: 1_000_000_000,
             recipient: true,
+            refused: Value::Null,
         };
         change(&mut ledger.lock().unwrap());
         assert_eq!(refusal(wallet.sign(&built).await), words);
@@ -104,8 +108,80 @@ async fn a_sol_transfer_is_signed_only_while_it_can_still_land() {
     *ledger.lock().unwrap() = Ledger {
         sol: 1_000_000_000,
         recipient: true,
+        refused: Value::Null,
     };
     assert_eq!(wallet.sign(&built).await.unwrap().stage, SendStage::Signed);
+}
+
+/// A payment of a Solana Pay code carries its memo and references through
+/// review and signing: another memo or reference than the ones reviewed is
+/// signed by nothing, the same payment with other references is another
+/// one, and a memo the network will not run is refused before review.
+#[tokio::test]
+async fn a_payment_codes_memo_and_references_are_signed_as_reviewed() {
+    let ledger = Arc::new(Mutex::new(Ledger {
+        sol: 1_000_000_000,
+        recipient: true,
+        refused: Value::Null,
+    }));
+    let (wallet, _server) = sol_wallet(ledger.clone()).await;
+    let reference = |byte: u8| bs58::encode([byte; 32]).into_string();
+    let request = |references: Vec<String>| crate::send::SendExecutionRequest {
+        memo: Some(crate::send::payment_memo::PaymentMemo {
+            kind: crate::registry::PaymentMemoKind::MemoText,
+            value: "Order #42".into(),
+        }),
+        references,
+        ..wallet.request(RECIPIENT, "0.0005")
+    };
+    let built = wallet
+        .build(request(vec![reference(0x99), reference(0x33)]))
+        .await
+        .unwrap();
+    let stored = || async {
+        wallet
+            .service
+            .load_send_artifact(built.id.clone())
+            .await
+            .unwrap()
+    };
+    let PreparedPayload::Solana(prepared) = stored().await.prepared else {
+        panic!("not a Solana transfer")
+    };
+    let message = &prepared.message;
+    let position = |needle: &[u8]| {
+        message
+            .windows(needle.len())
+            .position(|window| window == needle)
+    };
+    assert!(position(b"Order #42").is_some());
+    assert!(position(&[0x99; 32]).unwrap() < position(&[0x33; 32]).unwrap());
+
+    for change in [
+        |request: &mut crate::send::SendExecutionRequest| request.references.reverse(),
+        |request: &mut crate::send::SendExecutionRequest| request.references.clear(),
+    ] {
+        let mut altered = stored().await;
+        change(&mut altered.request);
+        altered.view.review_digest = altered.digest().unwrap();
+        assert!(altered.validate().is_err());
+    }
+    let mut other = stored().await;
+    other.request.references = vec![reference(0x55)];
+    assert!(!crate::service::send_execution::same_payment(
+        &stored().await,
+        &other
+    ));
+    assert_eq!(wallet.sign(&built).await.unwrap().stage, SendStage::Signed);
+
+    ledger.lock().unwrap().refused = json!({"InstructionError": [0, "ProgramFailedToComplete"]});
+    let error = refusal(wallet.build(request(Vec::new())).await);
+    assert!(
+        error.contains("refuses this payment with its memo"),
+        "{error}"
+    );
+    let error = refusal(wallet.build(request(vec!["order42".into()])).await);
+    assert!(!error.is_empty());
 }
 
 /// A balance the fee alone would leave below an empty account's rent
@@ -115,6 +191,7 @@ async fn a_sol_transfer_the_fee_strands_is_not_built() {
     let ledger = Arc::new(Mutex::new(Ledger {
         sol: FEE + KEPT - 1,
         recipient: true,
+        refused: Value::Null,
     }));
     let (wallet, _server) = sol_wallet(ledger).await;
     for amount in ["0.000890879", "0.000000001"] {

@@ -66,7 +66,7 @@ impl AccountBalanceReader {
     async fn balance(&self, address: &str) -> Result<u64, crate::api::error::ApiError> {
         Ok(match self {
             Self::Utxo(client) => client.fetch_balance(address).await?.confirmed_sats,
-            Self::Insight(client) => client.fetch_balance(address).await?.balance_atoms,
+            Self::Insight(client) => client.fetch_balance(address).await?.confirmed_sats,
             Self::Kaspa(client) => client.fetch_balance(address).await?.balance_sompi,
         })
     }
@@ -241,7 +241,7 @@ async fn single_api_balance(
         Api::Insight => InsightClient::new(endpoints)
             .fetch_balance(address)
             .await?
-            .balance_atoms
+            .confirmed_sats
             .to_string(),
         Api::CosmosRest => crate::api::cosmos_rest::CosmosClient::new(endpoints)
             .fetch_balance(chain, address)

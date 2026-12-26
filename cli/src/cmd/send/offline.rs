@@ -158,6 +158,7 @@ struct ScanReport {
     memo_locked: bool,
     expires_at: Option<u64>,
     further_payments: Vec<spectra_core::send::SendPayment>,
+    references: Vec<String>,
 }
 
 impl Report for ScanReport {
@@ -177,6 +178,9 @@ impl Report for ScanReport {
         if let Some(expires_at) = self.expires_at {
             out::field("expires at", &format!("{expires_at} (Unix seconds)"));
         }
+        for reference in &self.references {
+            out::field("reference", reference);
+        }
         for payment in &self.further_payments {
             let memo = payment
                 .memo
@@ -190,10 +194,10 @@ impl Report for ScanReport {
     }
 }
 
-/// The recipient, the amount and memo the code asks for, when it expires, and
-/// a ZIP-321 code's further payments. Exit 3 when the payload carries no address this
-/// chain accepts or asks for something else, so a script can assert the
-/// refusal.
+/// The recipient, the amount and memo the code asks for, when it expires, a
+/// ZIP-321 code's further payments and a Solana Pay code's references. Exit 3
+/// when the payload carries no address this chain accepts or asks for
+/// something else, so a script can assert the refusal.
 pub fn scan(ctx: &Ctx, out: Out, args: ScanArgs) -> CliResult<()> {
     let chain = resolve_chain(&args.chain)?;
     let service = ctx.offline_service()?;
@@ -209,6 +213,7 @@ pub fn scan(ctx: &Ctx, out: Out, args: ScanArgs) -> CliResult<()> {
         memo_locked: payment.memo_locked,
         expires_at: payment.expires_at,
         further_payments: payment.further_payments,
+        references: payment.references,
     })
 }
 

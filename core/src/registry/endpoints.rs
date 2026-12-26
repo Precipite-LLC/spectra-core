@@ -20,7 +20,7 @@ impl Chain {
             Chain::Bitcoin => &[Api::Esplora, Api::Blockcypher],
             Chain::Litecoin => &[Api::Blockbook, Api::Esplora, Api::Blockcypher],
             Chain::Dogecoin => &[Api::Blockcypher, Api::Blockbook],
-            Chain::Dash => &[Api::Blockbook, Api::Blockcypher],
+            Chain::Dash => &[Api::Blockbook, Api::Blockcypher, Api::Insight],
             Chain::BitcoinCash => &[Api::Blockbook, Api::BchRestV2],
             // Zcash's transparent builder asks Blockbook for its consensus
             // branch, which no other indexer reports.
@@ -93,10 +93,13 @@ impl Chain {
     }
 
     /// The chain's reads go through `api::utxo::UtxoClient`, which answers
-    /// the same way in every UTXO indexer API.
+    /// the same way in every UTXO indexer API. Decred's go through its
+    /// Insight's own client, which reads Decred's transaction format.
     pub fn uses_utxo_client(self) -> bool {
         let apis = self.endpoint_apis();
-        !apis.is_empty() && apis.iter().all(|api| api.is_utxo_indexer())
+        self.mainnet_counterpart() != Self::Decred
+            && !apis.is_empty()
+            && apis.iter().all(|api| api.is_utxo_indexer())
     }
 
     /// Whether a wallet's coins can be listed address by address with their

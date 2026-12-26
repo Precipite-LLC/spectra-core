@@ -1,6 +1,168 @@
 {
- "about": "Providers for the UTXO test networks with no built-in indexer, found by search, the networks' own documentation and their communities' explorer directories, and asked read-only and without credentials. Newest first. None is in core/data/endpoints.toml; notes.md says what each check decided.",
+ "about": "Providers for the UTXO test networks with no built-in indexer, found by search, the networks' own documentation and their communities' explorer directories, and asked read-only and without credentials. Newest first. Only Dash testnet's Insight is in core/data/endpoints.toml, since 2026-12-26; notes.md says what each check decided.",
  "checks": [
+  {
+   "checked": "2026-12-26",
+   "check": "The same six networks: each candidate asked its genesis block and tip, and one that answered as its network the reads a send needs. No submission route was called. `found` is what the answers showed.",
+   "candidates": [
+    {
+     "chain": "dash-testnet",
+     "operator": "Dash Core Group",
+     "api": "insight (BitPay's, 4.0.8)",
+     "base": "https://insight.testnet.networks.dash.org/insight-api",
+     "answers": [
+      {
+       "path": "/status",
+       "status": 200,
+       "found": "network testnet, 1617611 blocks, relay fee 0.00001"
+      },
+      {
+       "path": "/block-index/0",
+       "status": 200,
+       "found": "00000bafbc94add76cb75e2ec92894837288a481e5c005f6563d91623bf8bc2c"
+      },
+      {
+       "path": "/addr/{address}?noTxList=1",
+       "status": 200,
+       "found": "balanceSat and unconfirmedBalanceSat, integers"
+      },
+      {
+       "path": "/addr/{address}/utxo",
+       "status": 200,
+       "found": "txid, vout, scriptPubKey, satoshis, height, confirmations"
+      },
+      {
+       "path": "/txs?address={address}&pageNum={n}",
+       "status": 200,
+       "found": "pagesTotal and ten transactions a page, output amounts as text; the last page of 1720 did not answer in 20 s"
+      },
+      {
+       "path": "/tx/{txid}",
+       "status": 200,
+       "found": "blockheight, time, fees; HTTP 404 for an unknown transaction"
+      },
+      {
+       "path": "/rawtx/{txid}",
+       "status": 200,
+       "found": "the transaction's bytes"
+      },
+      {
+       "path": "/utils/estimatefee",
+       "status": 400,
+       "found": "Method not found"
+      }
+     ]
+    },
+    {
+     "chain": "litecoin-testnet",
+     "operator": "BitPay Bitcore",
+     "api": "bitcore (no adapter)",
+     "base": "https://api.bitcore.io/api/LTC/testnet",
+     "answers": [
+      {
+       "path": "/block/0",
+       "status": 200,
+       "found": "4966625a4b2851d9fdee139e56211a0d88575f59ed816ff5e6a63deb4e3e29a0"
+      },
+      {
+       "path": "/block/tip",
+       "status": 200,
+       "found": "height 5183806"
+      },
+      {
+       "path": "/tx/{txid}/coins",
+       "status": 200,
+       "found": "outputs with script and value; inputs without a signature script"
+      },
+      {
+       "path": "/tx/{txid}/raw, /hex and /rawtx",
+       "status": 404,
+       "found": "no route gives a transaction's bytes"
+      }
+     ]
+    },
+    {
+     "chain": "dogecoin-testnet",
+     "operator": "BitPay Bitcore",
+     "api": "bitcore (no adapter)",
+     "base": "https://api.bitcore.io/api/DOGE/testnet",
+     "answers": [
+      {
+       "path": "/block/0",
+       "status": 200,
+       "found": "block 1, whose parent is the network's genesis"
+      },
+      {
+       "path": "/block/tip",
+       "status": 200,
+       "found": "height 68212155"
+      },
+      {
+       "path": "/tx/{txid}/raw, /hex and /rawtx",
+       "status": 404,
+       "found": "no route gives a transaction's bytes"
+      }
+     ]
+    },
+    {
+     "chain": "bitcoin-cash-testnet",
+     "operator": "BitPay Bitcore",
+     "api": "bitcore (no adapter)",
+     "base": "https://api.bitcore.io/api/BCH/testnet",
+     "answers": [
+      {
+       "path": "/block/0",
+       "status": 200,
+       "found": "000000001dd410c4…: testnet4"
+      }
+     ]
+    },
+    {
+     "chain": "litecoin-testnet",
+     "operator": "litecoinspace",
+     "api": "esplora",
+     "base": "https://litecoinspace.org/testnet/api",
+     "answers": [
+      {
+       "status": 502
+      }
+     ]
+    },
+    {
+     "chain": "litecoin-testnet",
+     "operator": "TestnetScan",
+     "api": "esplora",
+     "base": "https://testnetscan.com/ltc-testnet/api",
+     "answers": [
+      {
+       "found": "no answer"
+      }
+     ]
+    },
+    {
+     "chain": "dogecoin-testnet",
+     "operator": "QED",
+     "api": "esplora (not a Dogecoin API)",
+     "base": "https://doge-electrs-testnet-demo.qed.me",
+     "answers": [
+      {
+       "status": 522
+      }
+     ]
+    },
+    {
+     "chain": "decred-testnet",
+     "operator": "dcrdata",
+     "api": "insight",
+     "base": "https://testnet.dcrdata.org/insight/api",
+     "answers": [
+      {
+       "status": 503
+      }
+     ]
+    }
+   ]
+  },
   {
    "checked": "2026-12-11",
    "check": "Candidate providers for Bitcoin Cash Testnet 3, Dogecoin testnet, Zcash testnet, Decred Testnet 3, Dash testnet and Litecoin testnet: each asked its tip and its genesis block where it answered, through the routes of the API it speaks (`candidates` holds the last pass, 23:38 UTC).",

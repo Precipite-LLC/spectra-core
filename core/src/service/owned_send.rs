@@ -763,6 +763,7 @@ impl WalletService {
             memo,
             options,
             expires_at,
+            references,
         } = input;
         let preflight = self
             .send_submit_preflight(
@@ -792,6 +793,7 @@ impl WalletService {
             .as_ref()
             .map(|memo| memo.validated(chain))
             .transpose()?;
+        crate::send::solana::parse_references(chain, &references)?;
         let destination = self
             .resolve_send_destination(chain, destination)
             .await?
@@ -887,6 +889,7 @@ impl WalletService {
             additional_payments: Vec::new(),
             fee_priority: None,
             expires_at,
+            references,
         };
         if let Some(options) = options.filter(|options| !options.is_empty()) {
             options.apply(&mut request)?;

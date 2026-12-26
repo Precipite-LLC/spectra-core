@@ -2,6 +2,55 @@
 
 What each endpoint check found, newest first. The per-endpoint table is in [README.md](README.md).
 
+## Six UTXO test networks asked again, 2026-12-26
+
+Checked: 2026-12-26, read-only and without credentials: the candidates of
+[2026-12-11](#six-utxo-test-networks-without-an-indexer-2026-12-11) again,
+and what three web searches added. Each was asked its genesis block and tip,
+and one that answered as its network everything a send needs: a balance,
+unspent outputs with their scripts, a transaction's bytes, history past its
+first page, a status, and an unknown transaction. No route that submits a
+transaction was called; the submission routes are read from the providers'
+source. The answers are in [candidates.json](candidates.json).
+
+- **Dash testnet has an indexer.** Dash Core Group's Insight
+  (`insight.testnet.networks.dash.org/insight-api`, Insight 4.0.8) names Dash
+  Core's testnet genesis block and a tip under a minute old. It is a row of the
+  [table](README.md), read through the Insight adapter that reads Decred's
+  dcrdata.
+  - It writes an output's amount as text (`"10.00010000"`) where dcrdata
+    writes a number, and puts its status under `info`.
+  - A transaction's bytes hash to its id. An asset unlock's do so only as Dash
+    Core 24 hashes one: of payload version 2, with the quorum's height, hash
+    and signature zeroed. One spends no input, so the server gives it a
+    negative fee.
+  - An unknown transaction is HTTP 404, another network's address HTTP 400,
+    and a history page past the end an empty list. The last page of an address
+    with 17,198 transactions did not answer in 20 seconds; its first did.
+  - `/utils/estimatefee` is HTTP 400 ("Method not found"): the node no longer
+    has the call. A Dash send pays the registry's rate and asks for none.
+  - By [its source](https://github.com/dashevo/insight-api), `POST /tx/send`
+    takes `{"rawtx"}` and has the node refuse a fee over 0.00015 DASH per kB;
+    core's is 1,000 duffs per started kB.
+- **BitPay's Bitcore serves no transaction's bytes.** Its Litecoin and Dogecoin
+  testnets answer as their networks with fresh tips, and list outputs with
+  their scripts and amounts. No route gives a raw transaction (`/raw`, `/hex`
+  and `/rawtx` are HTTP 404, and its source has none), and an input is
+  answered without its signature script, so the bytes cannot be rebuilt. Core
+  reads every coin of a Dogecoin send, and every chosen coin of a Litecoin one,
+  from bytes that hash to the coin's txid, as those signatures commit no amount
+  or only their own input's. A row could show a balance but build no send, so
+  there is no adapter.
+- **Bitcoin Cash testnet3, Zcash testnet and Decred testnet3 have none.**
+  Bitcore's Bitcoin Cash test network is testnet4 (genesis
+  `000000001dd410c4…`); FullStack.cash answers its website and Bitcoin.com's
+  REST redirects to its own. No Zcash testnet Blockbook resolved or answered.
+  `testnet.dcrdata.org` and `testnet.decred.org` answer HTTP 503.
+- **The rest.** litecoinspace's Litecoin testnet is HTTP 502, TestnetScan
+  timed out, and QED's Dogecoin Esplora is HTTP 522. BlockCypher has none of
+  the test networks. `ltctestnet.mempool.space` answers with Bitcoin's main
+  network.
+
 ## Second servers, replaced rows and ZKsync's test network, 2026-12-25
 
 Checked: 2026-12-25, read-only and without credentials. Candidates came from

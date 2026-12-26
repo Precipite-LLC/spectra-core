@@ -8,7 +8,8 @@ pub(super) const UNRESOLVED: &str =
 
 /// Whether two sends of one wallet on one network do the same thing twice:
 /// pay the same amounts of the same asset to the same recipients with the
-/// same memo, or repeat one staking action, wallet operation or EVM call.
+/// same memo and references, or repeat one staking action, wallet operation
+/// or EVM call.
 /// What they pay the network, and the coins or nonce they spend, do not
 /// count.
 pub(super) fn same_payment(
@@ -47,6 +48,7 @@ pub(super) fn same_payment(
     a.view.staking == b.view.staking
         && a.view.operation == b.view.operation
         && a.view.memo == b.view.memo
+        && a.request.references == b.request.references
         && asset(a) == asset(b)
         && call(a) == call(b)
         && payments(a) == payments(b)

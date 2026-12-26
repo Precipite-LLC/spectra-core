@@ -121,6 +121,7 @@ pub(super) mod request_fixture {
             additional_payments: Vec::new(),
             fee_priority: None,
             expires_at: None,
+            references: Vec::new(),
         }
     }
 }
@@ -576,6 +577,7 @@ async fn stored_wallets_reach_solana_sui_aptos_and_tron_submission() {
             additional_payments: Vec::new(),
             fee_priority: None,
             expires_at: None,
+            references: Vec::new(),
         };
         let prepared = service.build_send(request).await.unwrap();
         let signed = service
@@ -1323,6 +1325,7 @@ fn request(chain_id: Chain, token_standard: Option<&str>) -> SendExecutionReques
         additional_payments: Vec::new(),
         fee_priority: None,
         expires_at: None,
+        references: Vec::new(),
     }
 }
 

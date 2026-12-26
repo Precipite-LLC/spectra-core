@@ -1,6 +1,6 @@
 //! The UTXO family's client: one set of answers over every indexer API a
 //! chain speaks — Esplora, Blockbook, BlockCypher, WhatsOnChain, BCH REST,
-//! Chronik and UniSat's Open API.
+//! Chronik, UniSat's Open API and BitPay's Insight.
 //!
 //! Every request goes to every endpoint at once, whatever its API, and the
 //! first success answers. For that to be the same answer whichever endpoint
@@ -17,8 +17,8 @@ use crate::api::endpoint::{Endpoint, EndpointApi};
 use crate::api::http::{HttpClient, first_success};
 use crate::api::{
     bch_rest_v2::BchRestClient, blockbook::BlockbookClient, blockcypher::BlockcypherClient,
-    chronik::ChronikClient, esplora::EsploraClient, unisat_open_api::UnisatOpenApiClient,
-    whatsonchain::WhatsonchainClient,
+    chronik::ChronikClient, esplora::EsploraClient, insight::InsightClient,
+    unisat_open_api::UnisatOpenApiClient, whatsonchain::WhatsonchainClient,
 };
 use crate::registry::Chain;
 
@@ -254,6 +254,7 @@ enum Adapter {
     BchRest(BchRestClient),
     Chronik(ChronikClient),
     Unisat(UnisatOpenApiClient),
+    Insight(InsightClient),
 }
 
 impl UtxoClient {
@@ -273,6 +274,7 @@ impl UtxoClient {
             EndpointApi::UnisatOpenApi => {
                 Adapter::Unisat(UnisatOpenApiClient::new(url, self.chain))
             }
+            EndpointApi::Insight => Adapter::Insight(InsightClient::new(url)),
             api => {
                 return Err(ApiError::InvalidInput(format!(
                     "{} is not a UTXO indexer",
@@ -307,6 +309,7 @@ impl UtxoClient {
                 Adapter::BchRest(c) => c.has_activity(address).await,
                 Adapter::Chronik(c) => c.has_activity(address).await,
                 Adapter::Unisat(c) => c.has_activity(address).await,
+                Adapter::Insight(c) => c.has_activity(address).await,
             }
         })
         .await
@@ -326,6 +329,7 @@ impl UtxoClient {
                 Adapter::BchRest(c) => c.fetch_balance(address).await,
                 Adapter::Chronik(c) => c.fetch_balance(address).await,
                 Adapter::Unisat(c) => c.fetch_balance(address).await,
+                Adapter::Insight(c) => c.fetch_balance(address).await,
             }?;
             if chain.carries_cash_tokens() {
                 adapter.without_cash_tokens(chain, address, balance).await
@@ -354,6 +358,7 @@ impl UtxoClient {
                     Adapter::Blockcypher(c) => c.fetch_block_hash(height).await,
                     Adapter::Chronik(c) => c.fetch_block_hash(height).await,
                     Adapter::Unisat(c) => c.fetch_block_hash(height).await,
+                    Adapter::Insight(c) => c.fetch_block_hash(height).await,
                     Adapter::Whatsonchain(_) | Adapter::BchRest(_) => Err(ApiError::invalid(
                         "This indexer does not name blocks by height",
                     )),
@@ -474,6 +479,9 @@ impl UtxoClient {
                             Adapter::Unisat(client) => {
                                 client.fetch_history_page(address, after).await?
                             }
+                            Adapter::Insight(client) => {
+                                client.fetch_history_page(address, after).await?
+                            }
                         };
                         page.items.sort_by_key(|row| {
                             std::cmp::Reverse(if row.confirmed {
@@ -500,7 +508,7 @@ impl UtxoClient {
     }
 
     /// The fee rate for a `confirmation_target` in blocks. WhatsOnChain, BCH
-    /// REST, Chronik and UniSat's indexer report none.
+    /// REST, Chronik, UniSat's indexer and Insight report none.
     pub async fn fetch_fee_rate(&self, confirmation_target: u32) -> Result<FeeRate, ApiError> {
         self.race(|adapter| async move {
             match adapter {
@@ -510,9 +518,12 @@ impl UtxoClient {
                 Adapter::Whatsonchain(_) => Err(ApiError::InvalidInput(
                     "WhatsOnChain reports no fee rate".into(),
                 )),
-                Adapter::BchRest(_) | Adapter::Chronik(_) | Adapter::Unisat(_) => Err(
-                    ApiError::InvalidInput("This indexer reports no fee rate".into()),
-                ),
+                Adapter::BchRest(_)
+                | Adapter::Chronik(_)
+                | Adapter::Unisat(_)
+                | Adapter::Insight(_) => Err(ApiError::InvalidInput(
+                    "This indexer reports no fee rate".into(),
+                )),
             }
         })
         .await
@@ -763,6 +774,7 @@ impl UtxoClient {
                     Adapter::BchRest(c) => c.broadcast_raw_tx(raw_tx_hex).await,
                     Adapter::Chronik(c) => c.broadcast_raw_tx(raw_tx_hex).await,
                     Adapter::Unisat(c) => c.broadcast_raw_tx(raw_tx_hex).await,
+                    Adapter::Insight(c) => c.broadcast_raw_tx(raw_tx_hex).await,
                 }
             }
         });
@@ -788,6 +800,7 @@ impl Adapter {
             Adapter::BchRest(c) => c.fetch_utxos(address).await,
             Adapter::Chronik(c) => c.fetch_utxos(address).await,
             Adapter::Unisat(c) => c.fetch_utxos(address).await,
+            Adapter::Insight(c) => c.fetch_utxos(address).await,
         }
     }
 
@@ -800,6 +813,7 @@ impl Adapter {
             Adapter::BchRest(c) => c.fetch_tx_status(txid).await,
             Adapter::Chronik(c) => c.fetch_tx_status(txid).await,
             Adapter::Unisat(c) => c.fetch_tx_status(txid).await,
+            Adapter::Insight(c) => c.fetch_tx_status(txid).await,
         }
     }
 
@@ -812,6 +826,7 @@ impl Adapter {
             Adapter::BchRest(c) => c.fetch_tip_height().await,
             Adapter::Chronik(c) => c.fetch_tip_height().await,
             Adapter::Unisat(c) => c.fetch_tip_height().await,
+            Adapter::Insight(c) => c.fetch_tip_height().await,
         }
     }
 
@@ -822,6 +837,7 @@ impl Adapter {
             Adapter::Blockbook(c) => c.fetch_raw_transaction(txid).await,
             Adapter::Blockcypher(c) => c.fetch_raw_transaction(txid).await,
             Adapter::Unisat(c) => c.fetch_raw_transaction(txid).await,
+            Adapter::Insight(c) => c.fetch_raw_transaction(txid).await,
             Adapter::BchRest(c) => c.fetch_raw_transaction(txid).await,
             Adapter::Whatsonchain(c) => c.fetch_raw_transaction(txid).await,
             Adapter::Chronik(c) => c.fetch_raw_transaction(txid).await,
@@ -1174,13 +1190,13 @@ fn is_generated(tx: &bitcoin::Transaction) -> bool {
 /// A transaction on `chain`, read from its bytes and refused unless they
 /// hash to `txid`. Peercoin's versions 1 and 2 carry a timestamp after the
 /// version, Litecoin's MWEB flag an extension, and Dash's special
-/// transactions a payload after the lock time; each is in the hash.
+/// transactions a payload after the lock time; each is in the hash, but for
+/// what [`decode_dash_transaction`] leaves out.
 pub(crate) fn decode_transaction(
     chain: Chain,
     raw: &[u8],
     txid: Txid,
 ) -> Result<bitcoin::Transaction, ApiError> {
-    use bitcoin::hashes::Hash as _;
     let (tx, id) = match chain.mainnet_counterpart() {
         Chain::Peercoin => decode_peercoin_transaction(raw)?,
         Chain::Litecoin if raw.get(4) == Some(&0) && raw.get(5).is_some_and(|f| f & 0x08 != 0) => {
@@ -1190,30 +1206,7 @@ pub(crate) fn decode_transaction(
             let id = tx.canonical.compute_txid();
             (tx.canonical, id)
         }
-        Chain::Dash => {
-            use bitcoin::consensus::Decodable;
-            let mut rest = raw;
-            let tx = bitcoin::Transaction::consensus_decode(&mut rest)
-                .map_err(|e| ApiError::decode(format!("an invalid transaction: {e}")))?;
-            // DIP-2: a version of 3 or more with a type in its high half.
-            let version = tx.version.0 as u32;
-            if version >> 16 != 0 && version & 0xffff >= 3 {
-                let mut payload = crate::derivation::primitives::ByteReader::new(rest, |what| {
-                    ApiError::decode(format!("a Dash payload: {what}"))
-                });
-                let length = usize::try_from(payload.compact_size()?)
-                    .map_err(|_| ApiError::decode("a Dash payload: too long"))?;
-                payload.take(length)?;
-                payload.finished()?;
-            } else if !rest.is_empty() {
-                return Err(ApiError::decode("bytes after a transaction"));
-            }
-            if tx.input.iter().any(|input| !input.witness.is_empty()) {
-                return Err(ApiError::decode("a Dash transaction with a witness"));
-            }
-            let id = bitcoin::Txid::from_raw_hash(bitcoin::hashes::sha256d::Hash::hash(raw));
-            (tx, id)
-        }
+        Chain::Dash => decode_dash_transaction(raw)?,
         _ => {
             let tx: bitcoin::Transaction = bitcoin::consensus::deserialize(raw)
                 .map_err(|e| ApiError::decode(format!("an invalid transaction: {e}")))?;
@@ -1227,6 +1220,67 @@ pub(crate) fn decode_transaction(
         ));
     }
     Ok(tx)
+}
+
+/// A Dash transaction and its id. One of a type (DIP-2: a version of 3 or
+/// more with the type in its high half) has a payload after its lock time.
+/// A quorum commitment, a hard fork signal and an asset unlock spend no
+/// input, and their type says so: a count of no inputs is otherwise the
+/// marker of a witness, which no Dash transaction carries.
+///
+/// The id is the hash of all of it, but an asset unlock's of payload version
+/// 2 or later takes the quorum's height, hash and signature, the payload's
+/// last 132 bytes, as zeros, so that one withdrawal signed again keeps its id
+/// (Dash Core 24's `ComputeStableUnlockHash`).
+fn decode_dash_transaction(raw: &[u8]) -> Result<(bitcoin::Transaction, bitcoin::Txid), ApiError> {
+    use bitcoin::consensus::{Decodable, encode};
+    use bitcoin::hashes::{Hash, sha256d};
+    const QUORUM_COMMITMENT: u32 = 6;
+    const HARD_FORK_SIGNAL: u32 = 7;
+    const ASSET_UNLOCK: u32 = 9;
+    const UNLOCK_PAYLOAD: usize = 145;
+    const UNLOCK_QUORUM_INFO: usize = 132;
+    let invalid = |e: encode::Error| ApiError::decode(format!("an invalid transaction: {e}"));
+    let mut rest = raw;
+    let version: bitcoin::transaction::Version =
+        Decodable::consensus_decode(&mut rest).map_err(invalid)?;
+    let bits = version.0 as u32;
+    let kind = if bits & 0xffff >= 3 { bits >> 16 } else { 0 };
+    let tx = match rest.split_first() {
+        Some((0, after)) if matches!(kind, QUORUM_COMMITMENT | HARD_FORK_SIGNAL | ASSET_UNLOCK) => {
+            rest = after;
+            bitcoin::Transaction {
+                version,
+                input: Vec::new(),
+                output: Decodable::consensus_decode(&mut rest).map_err(invalid)?,
+                lock_time: Decodable::consensus_decode(&mut rest).map_err(invalid)?,
+            }
+        }
+        _ => {
+            rest = raw;
+            bitcoin::Transaction::consensus_decode(&mut rest).map_err(invalid)?
+        }
+    };
+    if tx.input.iter().any(|input| !input.witness.is_empty()) {
+        return Err(ApiError::decode("a Dash transaction with a witness"));
+    }
+    let mut hashed = raw.to_vec();
+    if kind != 0 {
+        let mut reader = crate::derivation::primitives::ByteReader::new(rest, |what| {
+            ApiError::decode(format!("a Dash payload: {what}"))
+        });
+        let length = usize::try_from(reader.compact_size()?)
+            .map_err(|_| ApiError::decode("a Dash payload: too long"))?;
+        let payload = reader.take(length)?;
+        reader.finished()?;
+        if kind == ASSET_UNLOCK && payload.len() == UNLOCK_PAYLOAD && payload[0] >= 2 {
+            hashed[raw.len() - UNLOCK_QUORUM_INFO..].fill(0);
+        }
+    } else if !rest.is_empty() {
+        return Err(ApiError::decode("bytes after a transaction"));
+    }
+    let id = bitcoin::Txid::from_raw_hash(sha256d::Hash::hash(&hashed));
+    Ok((tx, id))
 }
 
 /// A Peercoin transaction and its id. Versions 1 and 2 serialize a

@@ -125,9 +125,20 @@ pub(crate) async fn verify_network(
                 .verify_peercoin_network()
                 .await?
         }
+        // dcrdata says only whether its node is on the test network.
+        Api::Insight if !chain.uses_utxo_client() => {
+            return insight::InsightClient::new(urls)
+                .verify_network(chain)
+                .await;
+        }
         // The indexer names the network's identity block: its genesis block,
         // or a later one where networks share it.
-        Api::Esplora | Api::Blockbook | Api::Blockcypher | Api::Chronik | Api::UnisatOpenApi => {
+        Api::Esplora
+        | Api::Blockbook
+        | Api::Blockcypher
+        | Api::Chronik
+        | Api::UnisatOpenApi
+        | Api::Insight => {
             utxo::UtxoClient::new(
                 chain,
                 vec![Endpoint {
@@ -176,11 +187,6 @@ pub(crate) async fn verify_network(
         }
         Api::BchRestV2 => {
             return bch_rest_v2::BchRestClient::new(urls)
-                .verify_network(chain)
-                .await;
-        }
-        Api::Insight => {
-            return insight::InsightClient::new(urls)
                 .verify_network(chain)
                 .await;
         }

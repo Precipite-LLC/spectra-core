@@ -239,6 +239,8 @@ _KINDS = {
     "i64": (lambda v: _is_int(v, -2**63, 2**63), "an integer"),
     "i32": (lambda v: _is_int(v, -2**31, 2**31), "an i32"),
     "f64": (lambda v: isinstance(v, (int, float)) and not isinstance(v, bool), "a number"),
+    "amount": (lambda v: isinstance(v, (int, float)) and not isinstance(v, bool)
+               or isinstance(v, str) and re.fullmatch(r"[0-9]+(\.[0-9]+)?", v), "a number, or one as text"),
     "str": (lambda v: isinstance(v, str), "a string"),
     "bool": (lambda v: isinstance(v, bool), "a boolean"),
     "any": (lambda v: True, "anything"),
@@ -1596,12 +1598,12 @@ def _unisat(row):
     return _probe(row, checks, sample, notes)
 
 
-# ── Insight (dcrdata) ──────────────────────────────────────────────────────
+# ── Insight (dcrdata, BitPay's) ────────────────────────────────────────────
 
 _INSIGHT_TX = {
     "txid": "str", "~blockheight": "i64", "~time": "u64", "~fees": "f64",
     "~vin": [{"?addr": "str", "~valueSat": "u64", "~value": "f64"}],
-    "~vout": [{"value": "f64", "?scriptPubKey": {"~addresses": ["str"]}}],
+    "~vout": [{"value": "amount", "?scriptPubKey": {"~addresses": ["str"]}}],
 }
 
 
@@ -1648,8 +1650,8 @@ def _insight(row):
         return f"confirmed at {tx['blockheight']}"
 
     def fee():
-        raise NoSample("Spectra's Insight adapter makes no fee request; a Decred send pays the registry's "
-                       "static fee, so this claim has no request behind it")
+        raise NoSample("Spectra's Insight adapter makes no fee request; a Decred or Dash send pays the "
+                       "registry's rate, so this claim has no request behind it")
 
     def broadcast():
         return _refusal(_post(f"{base}/tx/send", {"rawtx": "00"}))

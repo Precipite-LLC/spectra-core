@@ -176,11 +176,14 @@ async fn nodes(contract: String, live: Arc<Mutex<Live>>) -> wiremock::MockServer
                 "Simulate" => {
                     graphql::simulated(live.sui_costs.is_some(), live.sui_costs.unwrap_or_default())
                 }
-                "Balance" => graphql::balance(if native(variables["coinType"].as_str().unwrap()) {
-                    live.native
-                } else {
-                    live.token
-                }),
+                "Balance" => {
+                    let held = if native(variables["coinType"].as_str().unwrap()) {
+                        live.native
+                    } else {
+                        live.token
+                    };
+                    graphql::balance(held, 0)
+                }
                 "Objects" => {
                     let kind = variables["type"].as_str().unwrap();
                     let coin_type = kind
@@ -357,8 +360,8 @@ async fn a_sui_token_send_signs_only_the_coin_objects_it_was_reviewed_with() {
         &live,
         &[
             (|l| l.version += 1, "Sui objects or gas changed"),
-            (|l| l.native = 0, "Insufficient 0x2::sui::SUI coin objects"),
-            (|l| l.token = 0, "::coins::USD coin objects"),
+            (|l| l.native = 0, "Insufficient 0x2::sui::SUI balance"),
+            (|l| l.token = 0, "::coins::USD balance"),
         ],
     )
     .await;
@@ -626,6 +629,7 @@ async fn a_ton_payment_into_the_masterchain_is_quoted_at_its_prices() {
                 overrides: None,
                 memo,
                 expires_at: None,
+                references: Vec::new(),
                 options: None,
             })
             .await
@@ -1032,6 +1036,7 @@ async fn a_token_payment_dearer_than_its_quote_is_refused() {
             overrides: None,
             memo: None,
             expires_at: None,
+            references: Vec::new(),
             options: None,
         })
         .await
@@ -1637,6 +1642,7 @@ fn a_monero_payment_dearer_than_its_quote_is_refused() {
         additional_payments: Vec::new(),
         fee_priority: None,
         expires_at: None,
+        references: Vec::new(),
     };
     let held = |request| require_quoted_spend(Chain::Monero, &request, &prepared);
     let refused = refusal(held(quoted(fee - 1)));
@@ -1752,6 +1758,7 @@ async fn a_payment_from_coins_dearer_than_its_quote_is_refused() {
             overrides: None,
             memo: None,
             expires_at: None,
+            references: Vec::new(),
             options: None,
         };
         let review = wallet

@@ -85,9 +85,6 @@ pub struct SuiBalance {
     /// MIST (1 SUI = 1_000_000_000 MIST), in coin objects and the address
     /// balance together.
     pub mist: u64,
-    /// The part in coin objects, which is all a transaction core builds can
-    /// spend.
-    pub coin_mist: u64,
 }
 
 /// One transaction's effect on an address's holding of one coin type, fee
@@ -284,11 +281,7 @@ impl SuiClient {
     /// What `owner` holds of `coin_type`: in coin objects and its address
     /// balance together, and in coin objects alone. Zero for a type it never
     /// held.
-    pub(crate) async fn balance(
-        &self,
-        owner: &str,
-        coin_type: &str,
-    ) -> Result<(u128, u128), ApiError> {
+    async fn balance(&self, owner: &str, coin_type: &str) -> Result<(u128, u128), ApiError> {
         let data = self
             .query(BALANCE, json!({"owner": owner, "coinType": coin_type}))
             .await?;
@@ -306,11 +299,23 @@ impl SuiClient {
     }
 
     pub async fn fetch_balance(&self, address: &str) -> Result<SuiBalance, ApiError> {
-        let (total, coins) = self.balance(address, SUI_COIN_TYPE).await?;
+        let (total, _) = self.balance(address, SUI_COIN_TYPE).await?;
         Ok(SuiBalance {
             mist: u64::try_from(total).map_err(ApiError::decode)?,
-            coin_mist: u64::try_from(coins).map_err(ApiError::decode)?,
         })
+    }
+
+    /// What `owner` holds of `coin_type` in its address balance, beside its
+    /// coin objects.
+    pub(crate) async fn address_balance(
+        &self,
+        owner: &str,
+        coin_type: &str,
+    ) -> Result<u128, ApiError> {
+        let (total, coins) = self.balance(owner, coin_type).await?;
+        total
+            .checked_sub(coins)
+            .or_decode("Sui balance: coin objects hold more than the total")
     }
 
     /// The raw balance of one coin type (e.g. `0x5d4b…::coin::COIN`), in

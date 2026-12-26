@@ -109,6 +109,7 @@ impl EndpointApi {
                 | Self::BchRestV2
                 | Self::Chronik
                 | Self::UnisatOpenApi
+                | Self::Insight
         )
     }
 }

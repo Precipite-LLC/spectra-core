@@ -311,6 +311,8 @@ fn a_transfer_pays_each_silent_payment_the_key_its_inputs_derive() {
     prepared.outputs[0].1 = 69_000;
     prepared.outputs[1].1 = 30_000;
     assert!(prepared.validate().is_ok());
-    prepared.protocol = AccountProtocol::LegacyP2pkh { fork_id: None };
+    prepared.protocol = AccountProtocol::LegacyP2pkh {
+        hash: crate::send::legacy_p2pkh::LegacyHash::All,
+    };
     assert!(prepared.validate().is_err());
 }

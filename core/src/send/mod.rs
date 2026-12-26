@@ -128,7 +128,7 @@ pub struct SendExecutionRequest {
     /// EVM overrides (nonce, custom gas fees). Typed; Rust assembles the
     /// payload fragment internally — no JSON shuttle from Swift.
     pub evm_overrides: Option<crate::send::ethereum::EvmSendOverridesInput>,
-    /// The XRP destination tag, Stellar memo or TON comment the payment carries.
+    /// The destination tag, memo or comment the payment carries.
     pub memo: Option<payment_memo::PaymentMemo>,
     /// The coins a Bitcoin send spends, all of them; empty lets the wallet
     /// choose.
@@ -142,6 +142,11 @@ pub struct SendExecutionRequest {
     /// When the payment code this send pays stops being valid, in Unix
     /// seconds: the send is neither built nor signed from then on.
     pub expires_at: Option<u64>,
+    /// The references of the Solana Pay code this send pays, base58 and in
+    /// the code's order: keys a Solana transfer's accounts end with, which
+    /// the payee finds the payment by. Empty for every other send.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub references: Vec<String>,
 }
 
 /// One unspent output, by its transaction and index.

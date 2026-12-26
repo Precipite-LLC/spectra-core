@@ -225,6 +225,7 @@ impl WalletService {
             mist,
             GAS_BUDGET,
             self.sui_last_epoch(chain, epochs).await?,
+            None,
         )
         .await?;
         Ok(SessionBody::Sui(SuiSession {

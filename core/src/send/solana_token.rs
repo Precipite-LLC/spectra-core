@@ -9,8 +9,8 @@ use crate::api::solana_json_rpc::{SolanaClient, TransferTokenAccount};
 use crate::derivation::solana::decode_b58_32;
 use crate::send::error::SendError;
 use crate::send::solana::{
-    ASSOCIATED_TOKEN_PROGRAM_ID, SolDebit, compile_message, derive_associated_token_account,
-    find_program_address, sender_pays, sol, token_transfer_data,
+    ASSOCIATED_TOKEN_PROGRAM_ID, PayeeMarks, SolDebit, compile_message,
+    derive_associated_token_account, find_program_address, sender_pays, sol, token_transfer_data,
 };
 use serde::{Deserialize, Serialize};
 
@@ -187,11 +187,13 @@ impl PreparedSolanaTokenTransfer {
     }
 
     /// An idempotent create of the recipient's associated account, then the
-    /// transfer, with the hook's accounts after the transfer's own four.
+    /// transfer, with the hook's accounts after the transfer's own four, and
+    /// `marks` around it.
     pub(crate) fn message(
         &self,
         owner: &[u8; 32],
         recipient: &[u8; 32],
+        marks: &PayeeMarks,
         blockhash: &str,
     ) -> Result<Vec<u8>, SendError> {
         let mint = decode_b58_32(&self.mint)?;
@@ -224,19 +226,10 @@ impl PreparedSolanaTokenTransfer {
                 transfer.push(metas.len() - 1);
             }
         }
-        compile_message(
-            owner,
-            &metas,
-            &[
-                (7, vec![0, 1, 3, 4, 5, 6], vec![1]),
-                (
-                    6,
-                    transfer,
-                    token_transfer_data(self.amount, self.decimals, self.fee),
-                ),
-            ],
-            blockhash,
-        )
+        let data = token_transfer_data(self.amount, self.decimals, self.fee);
+        let mut instructions = vec![(7, vec![0, 1, 3, 4, 5, 6], vec![1])];
+        instructions.extend(marks.around(&mut metas, (6, transfer, data))?);
+        compile_message(owner, &metas, &instructions, blockhash)
     }
 
     /// What the token's rules do to this transfer, when they do anything: a

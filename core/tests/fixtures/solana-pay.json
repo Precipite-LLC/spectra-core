@@ -1,0 +1,205 @@
+{
+  "provenance": "@solana/web3.js 1.98.4; @solana/spl-token 0.4.14; the layout of @solana/pay 0.2.6 createTransfer",
+  "owner": "AKnL4NNf3DGWZJS6cPknBuEGnVsV4A4m5tgebLHaRSZ9",
+  "recipient": "3JF3sEqM796hk5WFqA6EtmEwJQ9quALszsfJyvXNQKy3",
+  "mint": "5bV6jUfhDHCQVA1WfKBUnXUsboJgoKgkzkKcxr3joew5",
+  "decimals": 6,
+  "amount": 1500000,
+  "blockhash": "LbUiWL3xVV8hTFYBVdbTNrpDo41NKS6o3LHHuDzjfcY",
+  "memo": "Order #42: café",
+  "references": [
+    "BLbDu5FZUdSfLrGejhuaWw5iMJBo3j3TVRyPv9rfJyMA",
+    "4Ss5JMkXAD9Z7cktFEdrqeMuT6jGMF1pVozTyPHZ6zT4"
+  ],
+  "cases": {
+    "sol": {
+      "header": [
+        1,
+        0,
+        1
+      ],
+      "accounts": 3,
+      "message_bytes": 150,
+      "instructions": [
+        {
+          "program": "11111111111111111111111111111111",
+          "keys": [
+            {
+              "pubkey": "AKnL4NNf3DGWZJS6cPknBuEGnVsV4A4m5tgebLHaRSZ9",
+              "signer": true,
+              "writable": true
+            },
+            {
+              "pubkey": "3JF3sEqM796hk5WFqA6EtmEwJQ9quALszsfJyvXNQKy3",
+              "signer": false,
+              "writable": true
+            }
+          ],
+          "data": "0200000060e3160000000000"
+        }
+      ]
+    },
+    "sol_memo_references": {
+      "header": [
+        1,
+        0,
+        4
+      ],
+      "accounts": 6,
+      "message_bytes": 267,
+      "instructions": [
+        {
+          "program": "MemoSq4gqABAXKb96qnH8TysNcWxMyWCqXgDLGmfcHr",
+          "keys": [],
+          "data": "4f72646572202334323a20636166c3a9"
+        },
+        {
+          "program": "11111111111111111111111111111111",
+          "keys": [
+            {
+              "pubkey": "AKnL4NNf3DGWZJS6cPknBuEGnVsV4A4m5tgebLHaRSZ9",
+              "signer": true,
+              "writable": true
+            },
+            {
+              "pubkey": "3JF3sEqM796hk5WFqA6EtmEwJQ9quALszsfJyvXNQKy3",
+              "signer": false,
+              "writable": true
+            },
+            {
+              "pubkey": "BLbDu5FZUdSfLrGejhuaWw5iMJBo3j3TVRyPv9rfJyMA",
+              "signer": false,
+              "writable": false
+            },
+            {
+              "pubkey": "4Ss5JMkXAD9Z7cktFEdrqeMuT6jGMF1pVozTyPHZ6zT4",
+              "signer": false,
+              "writable": false
+            }
+          ],
+          "data": "0200000060e3160000000000"
+        }
+      ]
+    },
+    "sol_reference_to_recipient": {
+      "header": [
+        1,
+        0,
+        1
+      ],
+      "accounts": 3,
+      "message_bytes": 151,
+      "instructions": [
+        {
+          "program": "11111111111111111111111111111111",
+          "keys": [
+            {
+              "pubkey": "AKnL4NNf3DGWZJS6cPknBuEGnVsV4A4m5tgebLHaRSZ9",
+              "signer": true,
+              "writable": true
+            },
+            {
+              "pubkey": "3JF3sEqM796hk5WFqA6EtmEwJQ9quALszsfJyvXNQKy3",
+              "signer": false,
+              "writable": true
+            },
+            {
+              "pubkey": "3JF3sEqM796hk5WFqA6EtmEwJQ9quALszsfJyvXNQKy3",
+              "signer": false,
+              "writable": true
+            }
+          ],
+          "data": "0200000060e3160000000000"
+        }
+      ]
+    },
+    "token_memo_references": {
+      "header": [
+        1,
+        0,
+        8
+      ],
+      "accounts": 11,
+      "message_bytes": 437,
+      "instructions": [
+        {
+          "program": "ATokenGPvbdGVxr1b2hvZbsiqW5xWH25efTNsLJA8knL",
+          "keys": [
+            {
+              "pubkey": "AKnL4NNf3DGWZJS6cPknBuEGnVsV4A4m5tgebLHaRSZ9",
+              "signer": true,
+              "writable": true
+            },
+            {
+              "pubkey": "DAsq1XfLopbGciSkdTUXygNz3LdPDrwQBDXv6hpRQcpt",
+              "signer": false,
+              "writable": true
+            },
+            {
+              "pubkey": "3JF3sEqM796hk5WFqA6EtmEwJQ9quALszsfJyvXNQKy3",
+              "signer": false,
+              "writable": false
+            },
+            {
+              "pubkey": "5bV6jUfhDHCQVA1WfKBUnXUsboJgoKgkzkKcxr3joew5",
+              "signer": false,
+              "writable": false
+            },
+            {
+              "pubkey": "11111111111111111111111111111111",
+              "signer": false,
+              "writable": false
+            },
+            {
+              "pubkey": "TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA",
+              "signer": false,
+              "writable": false
+            }
+          ],
+          "data": "01"
+        },
+        {
+          "program": "MemoSq4gqABAXKb96qnH8TysNcWxMyWCqXgDLGmfcHr",
+          "keys": [],
+          "data": "4f72646572202334323a20636166c3a9"
+        },
+        {
+          "program": "TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA",
+          "keys": [
+            {
+              "pubkey": "E4VbB7La8Gwfj9RuJHoAk7uZMkKNJsozVQmLh3HhByjR",
+              "signer": false,
+              "writable": true
+            },
+            {
+              "pubkey": "5bV6jUfhDHCQVA1WfKBUnXUsboJgoKgkzkKcxr3joew5",
+              "signer": false,
+              "writable": false
+            },
+            {
+              "pubkey": "DAsq1XfLopbGciSkdTUXygNz3LdPDrwQBDXv6hpRQcpt",
+              "signer": false,
+              "writable": true
+            },
+            {
+              "pubkey": "AKnL4NNf3DGWZJS6cPknBuEGnVsV4A4m5tgebLHaRSZ9",
+              "signer": true,
+              "writable": true
+            },
+            {
+              "pubkey": "BLbDu5FZUdSfLrGejhuaWw5iMJBo3j3TVRyPv9rfJyMA",
+              "signer": false,
+              "writable": false
+            },
+            {
+              "pubkey": "4Ss5JMkXAD9Z7cktFEdrqeMuT6jGMF1pVozTyPHZ6zT4",
+              "signer": false,
+              "writable": false
+            }
+          ],
+          "data": "0c60e316000000000006"
+        }
+      ]
+    }
+  }
+}

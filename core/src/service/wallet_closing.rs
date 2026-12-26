@@ -254,6 +254,7 @@ impl WalletService {
                 additional_payments: Vec::new(),
                 fee_priority: None,
                 expires_at: None,
+                references: Vec::new(),
             };
             this.save_prepared_send(crate::send::stages::NewArtifact {
                 sender,

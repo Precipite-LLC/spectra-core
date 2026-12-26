@@ -190,7 +190,6 @@ impl WalletService {
                     .broadcast_replacement(transaction)
                     .await?
             }
-            (Api::Insight, Hex(raw)) => InsightClient::new(eps).broadcast_raw_tx(raw).await?,
             (Api::CosmosRest, Base64(tx)) => {
                 crate::api::cosmos_rest::CosmosClient::new(eps)
                     .broadcast(tx)

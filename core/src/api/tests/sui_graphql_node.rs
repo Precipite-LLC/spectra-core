@@ -37,10 +37,10 @@ pub(crate) fn between(effects: Value, epoch: u64, kept: u64) -> Value {
         "serviceConfig": {"availableRange": {"first": {"epoch": {"epochId": kept}}}}})
 }
 
-/// `Balance`, all of it in coin objects.
-pub(crate) fn balance(total: u128) -> Value {
-    json!({"address": {"balance": {"totalBalance": total.to_string(),
-        "coinBalance": total.to_string()}}})
+/// `Balance`: what coin objects hold, and the address balance beside them.
+pub(crate) fn balance(coins: u128, address: u128) -> Value {
+    json!({"address": {"balance": {"totalBalance": (coins + address).to_string(),
+        "coinBalance": coins.to_string()}}})
 }
 
 /// `CoinMetadata`.

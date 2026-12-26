@@ -169,6 +169,7 @@ async fn prepare_sui_staking(
         }
         crate::send::sui::prepare_staking(
             &client,
+            chain,
             owner,
             Some(target),
             amount,
@@ -181,6 +182,7 @@ async fn prepare_sui_staking(
         let object = validate_sui_position(&client, owner, target, amount).await?;
         crate::send::sui::prepare_staking(
             &client,
+            chain,
             owner,
             None,
             0,
@@ -801,6 +803,15 @@ impl WalletService {
                             )
                             .await?;
                     }
+                    if let Some(draw) = &prepared.draw {
+                        crate::send::sui::require_address_balance(
+                            &client,
+                            owner,
+                            crate::api::sui_graphql::SUI_COIN_TYPE,
+                            draw.gas,
+                        )
+                        .await?;
+                    }
                     let expected = crate::send::sui::prepare_staking_data(
                         owner,
                         (request.action == StakingAction::Stake).then_some(target),
@@ -814,6 +825,7 @@ impl WalletService {
                         client.fetch_reference_gas_price().await?,
                         &gas,
                         prepared.last_epoch,
+                        prepared.draw,
                     )?;
                     if expected.bytes != prepared.bytes
                         || prepared.gas_budget != Chain::Sui.sui_staking_gas_budget()?

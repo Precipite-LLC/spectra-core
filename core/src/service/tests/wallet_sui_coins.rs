@@ -47,13 +47,15 @@ async fn wallet() -> (
     MockServer,
     String,
 ) {
-    wallet_answering(4_000_000, [1_000_000, 2_000_000, 2_500_000]).await
+    wallet_answering(4_000_000, 0, [1_000_000, 2_000_000, 2_500_000]).await
 }
 
-/// The wallet, its SUI coins holding `sui` each, and a node whose
-/// simulation reports `simulated` (computation, storage and rebate).
+/// The wallet, its SUI coins holding `sui` each beside an address balance of
+/// `address`, and a node whose simulation reports `simulated` (computation,
+/// storage and rebate).
 async fn wallet_answering(
     sui: u64,
+    address: u64,
     simulated: [u64; 3],
 ) -> (
     crate::service::loopback_service::OpenService,
@@ -82,7 +84,7 @@ async fn wallet_answering(
                         ),
                     },
                 ),
-                "Balance" => node::balance(12_000_000),
+                "Balance" => node::balance(3 * u128::from(sui), address.into()),
                 "CoinMetadata" => node::metadata(6),
                 "Epoch" => node::epoch(10, 1000),
                 "Simulate" => node::simulated(true, simulated),
@@ -175,17 +177,37 @@ async fn a_merge_budgets_its_dry_run_cost_with_a_fifth_to_spare() {
     }
 }
 
+/// A token's merge takes from the address balance what its gas budget lacks in
+/// SUI coins; SUI's own merge joins its coins with what they hold alone.
+#[tokio::test]
+async fn a_token_merge_draws_gas_from_the_address_balance() {
+    let (service, _server, wallet) =
+        wallet_answering(1_000_000, 50_000_000, [1_000_000, 2_000_000, 2_500_000]).await;
+    let built = service
+        .build_coin_merge(wallet.clone(), token())
+        .await
+        .unwrap();
+    let transaction = &service.prepared_json(&built).await["SuiMerge"]["transaction"];
+    assert_eq!(transaction["gas_budget"], 3_600_000);
+    assert_eq!(transaction["draw"]["gas"], 600_000);
+    let refused = service.build_coin_merge(wallet, SUI.to_string()).await;
+    assert!(
+        refused.is_err_and(|error| error.to_string().contains("gas budget")),
+        "3000000 MIST of coins do not pay a budget of 3600000"
+    );
+}
+
 /// SUI coins whose balances overflow their total, or a simulation whose
 /// costs overflow theirs, refuse the merge rather than panicking.
 #[tokio::test]
 async fn balances_or_costs_that_overflow_are_refused() {
-    let (service, _server, wallet) = wallet_answering(u64::MAX, [1, 2, 0]).await;
+    let (service, _server, wallet) = wallet_answering(u64::MAX, 0, [1, 2, 0]).await;
     let merged = service.build_coin_merge(wallet, SUI.to_string()).await;
     assert!(
         matches!(merged, Err(SpectraBridgeError::Decode { .. })),
         "{merged:?}"
     );
-    let (service, _server, wallet) = wallet_answering(4_000_000, [u64::MAX, 1, 0]).await;
+    let (service, _server, wallet) = wallet_answering(4_000_000, 0, [u64::MAX, 1, 0]).await;
     let merged = service.build_coin_merge(wallet, SUI.to_string()).await;
     assert!(
         matches!(merged, Err(SpectraBridgeError::Decode { .. })),

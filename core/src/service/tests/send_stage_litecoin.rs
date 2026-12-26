@@ -44,6 +44,7 @@ fn request(chain: Chain, recipient: String) -> SendExecutionRequest {
         additional_payments: Vec::new(),
         fee_priority: None,
         expires_at: None,
+        references: Vec::new(),
     }
 }
 
@@ -782,6 +783,7 @@ async fn an_owned_litecoin_build_pays_the_fee_its_preview_quoted() {
             overrides: None,
             memo: None,
             expires_at: None,
+            references: Vec::new(),
             options: None,
         };
         let review = wallet.review_owned_send(input.clone()).await.unwrap();
@@ -970,6 +972,7 @@ async fn the_quoted_litecoin_maximum_builds_without_change() {
             overrides: None,
             memo: None,
             expires_at: None,
+            references: Vec::new(),
             options: None,
         };
         let review = wallet.review_owned_send(input.clone()).await.unwrap();

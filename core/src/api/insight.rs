@@ -1,12 +1,21 @@
-//! The Insight REST adapter, as dcrdata serves it for Decred. Insight reports
-//! amounts as JSON numbers of DCR, read as atoms (1e-8) by
-//! [`crate::api::coin_amount`], beside an atom count where it gives one.
+//! The Insight REST adapter: dcrdata's for Decred, and BitPay's, which Dash
+//! Core Group serves for Dash and `api::utxo` reads beside the other
+//! indexers. Both report amounts in whole coins, read as the smallest unit
+//! (1e-8) by [`crate::api::coin_amount`], beside a count of those units where
+//! they give one. They differ in two places: an output's amount is a number
+//! from dcrdata and text from BitPay's, and `GET /status` is at the top of
+//! dcrdata's answer and under `info` in BitPay's.
+//!
+//! No fee rate is read: Decred and Dash pay the registry's, and Dash Core no
+//! longer has the call behind BitPay's `GET /utils/estimatefee`.
 
 use crate::api::error::ApiError;
-use serde::{Deserialize, Serialize};
+use serde::Deserialize;
 
 use crate::api::http::{HttpClient, RetryProfile, race, race_agreed};
-use crate::api::utxo::{Txid, UtxoInput, VerifiedOutput};
+use crate::api::utxo::{
+    Txid, Utxo, UtxoBalance, UtxoHistoryEntry, UtxoInput, UtxoStatus, UtxoTxStatus, VerifiedOutput,
+};
 use crate::registry::Chain;
 
 #[derive(Debug, Deserialize)]
@@ -18,6 +27,9 @@ struct InsightAddress {
         deserialize_with = "crate::api::coin_amount::optional_satoshis"
     )]
     balance: Option<u64>,
+    /// The mempool's net change to the balance.
+    #[serde(default, rename = "unconfirmedBalanceSat")]
+    unconfirmed_balance_sat: i64,
 }
 
 /// What an address's summary says about its use: Insight's own spelling of
@@ -39,6 +51,8 @@ struct InsightUtxo {
     #[serde(default, deserialize_with = "crate::api::coin_amount::satoshis")]
     amount: u64,
     #[serde(default)]
+    height: Option<i64>,
+    #[serde(default)]
     confirmations: u32,
 }
 
@@ -57,12 +71,27 @@ struct InsightTx {
     blockheight: i64,
     #[serde(default)]
     time: u64,
-    #[serde(default, deserialize_with = "crate::api::coin_amount::satoshis")]
-    fees: u64,
+    #[serde(default, deserialize_with = "stated_fee")]
+    fees: Option<u64>,
     #[serde(default)]
     vin: Vec<InsightVin>,
     #[serde(default)]
     vout: Vec<InsightVout>,
+}
+
+impl InsightTx {
+    /// Insight names a height of 0 or below until the transaction is mined,
+    /// and until then its `time` is no block's.
+    fn status(&self) -> UtxoTxStatus {
+        let block_height = u64::try_from(self.blockheight).ok().filter(|h| *h > 0);
+        UtxoTxStatus {
+            txid: self.txid.clone(),
+            confirmed: block_height.is_some(),
+            block_height,
+            block_time: block_height.and((self.time > 0).then_some(self.time)),
+            confirmations: None,
+        }
+    }
 }
 
 #[derive(Debug, Deserialize)]
@@ -76,9 +105,10 @@ struct InsightVin {
 
 #[derive(Debug, Deserialize)]
 struct InsightVout {
-    /// DCR, a JSON number as dcrdata writes it (2026-11-26), like an
-    /// input's `value` and the transaction's `fees`; read as atoms.
-    #[serde(deserialize_with = "crate::api::coin_amount::satoshis")]
+    /// Whole coins: a JSON number as dcrdata writes it (2026-11-26), like an
+    /// input's `value` and the transaction's `fees`, and text as BitPay's
+    /// Insight does (2026-12-26).
+    #[serde(deserialize_with = "crate::api::coin_amount::written_satoshis")]
     value: u64,
     #[serde(rename = "scriptPubKey")]
     script_pub_key: Option<InsightScriptPubKey>,
@@ -90,47 +120,17 @@ struct InsightScriptPubKey {
     addresses: Vec<String>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct DcrBalance {
-    pub balance_atoms: u64,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct DcrUtxo {
-    pub txid: String,
-    pub vout: u32,
-    pub value_atoms: u64,
-    pub confirmations: u32,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct DcrHistoryEntry {
-    pub txid: String,
-    pub block_height: i64,
-    /// `None` while the transaction is unconfirmed.
-    pub timestamp: Option<u64>,
-    pub amount_atoms: i64,
-    pub fee_atoms: u64,
-    pub is_incoming: bool,
-}
-
-impl DcrHistoryEntry {
-    /// Insight reports height 0 (or below) until the transaction is mined.
-    pub(crate) fn history_entry(self) -> Option<crate::api::history_page::HistoryEntry> {
-        Some(crate::api::history_page::HistoryEntry {
-            txid: self.txid,
-            contract: None,
-            amount: crate::api::history_page::HistoryAmount::signed_units(self.amount_atoms),
-            incoming: self.is_incoming,
-            outcome: if self.block_height > 0 {
-                crate::api::history_page::HistoryOutcome::Confirmed
-            } else {
-                crate::api::history_page::HistoryOutcome::Pending
-            },
-            block_height: Some(self.block_height),
-            timestamp: self.timestamp.map(|t| t as f64),
-            counterparty: String::new(),
-        })
+/// A transaction's fee, `None` where the answer states none or a negative
+/// one: BitPay's Insight takes the outputs from the inputs, so a Dash asset
+/// unlock, which the credit pool pays and which spends no input, reads as its
+/// outputs below zero.
+fn stated_fee<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<Option<u64>, D::Error> {
+    let raw = Option::<Box<serde_json::value::RawValue>>::deserialize(deserializer)?;
+    match raw {
+        Some(raw) if !raw.get().trim_start().starts_with('-') => {
+            crate::api::coin_amount::read(&raw).map(Some)
+        }
+        _ => Ok(None),
     }
 }
 
@@ -196,14 +196,45 @@ impl InsightClient {
         Ok(all)
     }
 
-    pub async fn fetch_balance(&self, address: &str) -> Result<DcrBalance, ApiError> {
+    /// The height of the chain's tip: `GET /status`'s block count.
+    pub(crate) async fn fetch_tip_height(&self) -> Result<u64, ApiError> {
+        #[derive(Deserialize)]
+        struct Status {
+            blocks: u64,
+        }
+        #[derive(Deserialize)]
+        #[serde(untagged)]
+        enum Answer {
+            Top(Status),
+            Under { info: Status },
+        }
+        let answer: Answer = self.get("/status").await?;
+        let (Answer::Top(status) | Answer::Under { info: status }) = answer;
+        Ok(status.blocks)
+    }
+
+    /// The hash of the block at `height`: `GET /block-index/{height}`.
+    pub(crate) async fn fetch_block_hash(&self, height: u64) -> Result<String, ApiError> {
+        #[derive(Deserialize)]
+        struct Index {
+            #[serde(rename = "blockHash")]
+            block_hash: String,
+        }
+        Ok(self
+            .get::<Index>(&format!("/block-index/{height}"))
+            .await?
+            .block_hash)
+    }
+
+    /// The confirmed balance and the mempool's net change to it.
+    pub async fn fetch_balance(&self, address: &str) -> Result<UtxoBalance, ApiError> {
         let info: InsightAddress = self.get(&format!("/addr/{address}?noTxList=1")).await?;
-        let atoms = info
-            .balance_sat
-            .or(info.balance)
-            .ok_or_else(|| ApiError::decode("Insight: an address summary with no balance"))?;
-        Ok(DcrBalance {
-            balance_atoms: atoms,
+        Ok(UtxoBalance {
+            confirmed_sats: info
+                .balance_sat
+                .or(info.balance)
+                .ok_or_else(|| ApiError::decode("Insight: an address summary with no balance"))?,
+            unconfirmed_sats: info.unconfirmed_balance_sat,
         })
     }
 
@@ -213,37 +244,53 @@ impl InsightClient {
         Ok(info.transactions > 0 || info.unconfirmed_transactions > 0)
     }
 
-    pub async fn fetch_utxos(&self, address: &str) -> Result<Vec<DcrUtxo>, ApiError> {
+    /// Every unspent output, the mempool's included and those a mempool
+    /// transaction spends left out: Insight lists them all at once.
+    pub async fn fetch_utxos(&self, address: &str) -> Result<Vec<Utxo>, ApiError> {
         let utxos: Vec<InsightUtxo> = self.get(&format!("/addr/{address}/utxo")).await?;
         Ok(utxos
             .into_iter()
             .map(|u| {
-                let atoms = if u.satoshis > 0 { u.satoshis } else { u.amount };
-                DcrUtxo {
+                let confirmed = u.confirmations > 0;
+                Utxo {
                     txid: u.txid,
                     vout: u.vout,
-                    value_atoms: atoms,
-                    confirmations: u.confirmations,
+                    value: if u.satoshis > 0 { u.satoshis } else { u.amount },
+                    status: UtxoStatus {
+                        confirmed,
+                        block_height: u
+                            .height
+                            .and_then(|height| u64::try_from(height).ok())
+                            .filter(|height| confirmed && *height > 0),
+                    },
                 }
             })
             .collect())
     }
 
-    /// An address's unspent outputs, each read from its transaction
-    /// (`GET /rawtx/{txid}`), whose prefix must hash to the outpoint's txid:
-    /// Decred's signature hash commits no input's amount, and its mempool
-    /// takes a spent output's own amount whatever a spend states, so an
-    /// amount the indexer misstated would go to the fee. An output listed
-    /// with another amount than its transaction pays is refused, and one
-    /// whose script is not of version 0 is passed over.
-    pub(crate) async fn fetch_verified_outputs(
-        &self,
-        address: &str,
-    ) -> Result<Vec<VerifiedOutput>, ApiError> {
+    /// A transaction's bytes: `GET /rawtx/{txid}`.
+    pub(crate) async fn fetch_raw_transaction(&self, txid: Txid) -> Result<Vec<u8>, ApiError> {
         #[derive(Deserialize)]
         struct RawTx {
             rawtx: String,
         }
+        Ok(hex::decode(
+            self.get::<RawTx>(&format!("/rawtx/{txid}")).await?.rawtx,
+        )?)
+    }
+
+    /// A Decred address's unspent outputs, each read from its transaction,
+    /// whose prefix must hash to the outpoint's txid: Decred's signature hash
+    /// commits no input's amount, and its mempool takes a spent output's own
+    /// amount whatever a spend states, so an amount the indexer misstated
+    /// would go to the fee. An output listed with another amount than its
+    /// transaction pays is refused, and one whose script is not of version 0
+    /// is passed over. Dash's transactions are Bitcoin's format, which
+    /// [`crate::api::utxo::UtxoClient::fetch_verified_outputs`] reads.
+    pub(crate) async fn fetch_verified_outputs(
+        &self,
+        address: &str,
+    ) -> Result<Vec<VerifiedOutput>, ApiError> {
         let mut transactions = std::collections::BTreeMap::new();
         let mut outpoints = std::collections::BTreeSet::new();
         let mut outputs = Vec::new();
@@ -256,14 +303,14 @@ impl InsightClient {
                 return Err(ApiError::decode("a duplicate unspent output"));
             }
             if let std::collections::btree_map::Entry::Vacant(entry) = transactions.entry(txid) {
-                let raw: RawTx = self.get(&format!("/rawtx/{txid}")).await?;
-                entry.insert(decred_transaction_outputs(&hex::decode(raw.rawtx)?, txid)?);
+                let raw = self.fetch_raw_transaction(txid).await?;
+                entry.insert(decred_transaction_outputs(&raw, txid)?);
             }
             let (value, version, script) = usize::try_from(utxo.vout)
                 .ok()
                 .and_then(|index| transactions[&txid].get(index))
                 .ok_or_else(|| ApiError::decode("an output index past its transaction"))?;
-            if *value != utxo.value_atoms {
+            if *value != utxo.value {
                 return Err(ApiError::decode(
                     "an output amount its transaction does not pay",
                 ));
@@ -278,19 +325,22 @@ impl InsightClient {
                     value: *value,
                     script_pubkey: script.clone(),
                 },
-                confirmed: utxo.confirmations > 0,
-                block_height: None,
+                confirmed: utxo.status.confirmed,
+                block_height: utxo.status.block_height,
                 mature: true,
             });
         }
         Ok(outputs)
     }
 
+    /// A page of ten transactions touching `address`, newest first. A row's
+    /// amount is the change to the address; the fee is the whole
+    /// transaction's.
     pub async fn fetch_history_page(
         &self,
         address: &str,
         cursor: Option<&str>,
-    ) -> Result<crate::api::HistoryPage<DcrHistoryEntry>, ApiError> {
+    ) -> Result<crate::api::HistoryPage<UtxoHistoryEntry>, ApiError> {
         let number = crate::api::history_page::page_number(cursor)?;
         let list: InsightTxList = self
             .get(&format!("/txs?address={address}&pageNum={}", number - 1))
@@ -305,7 +355,7 @@ impl InsightClient {
             }
             None => None,
         };
-        let entries: Result<Vec<Option<DcrHistoryEntry>>, ApiError> = list
+        let entries: Result<Vec<Option<UtxoHistoryEntry>>, ApiError> = list
             .txs
             .into_iter()
             .map(|tx| {
@@ -330,17 +380,18 @@ impl InsightClient {
                             .unwrap_or(false)
                     })
                     .map(|o| o.value);
-                let net =
+                let net_sats =
                     crate::api::history_page::net_change(owned_out, owned_in, "Insight history")?;
-                let timestamp =
-                    crate::api::time::history_time(tx.blockheight > 0, Some(tx.time), &tx.txid)?;
-                Ok((net != 0).then_some(DcrHistoryEntry {
-                    txid: tx.txid,
-                    block_height: tx.blockheight,
-                    timestamp,
-                    amount_atoms: net,
-                    fee_atoms: tx.fees,
-                    is_incoming: net > 0,
+                let status = tx.status();
+                let block_time =
+                    crate::api::time::history_time(status.confirmed, status.block_time, &tx.txid)?;
+                Ok((net_sats != 0).then_some(UtxoHistoryEntry {
+                    txid: status.txid,
+                    confirmed: status.confirmed,
+                    block_height: status.block_height,
+                    block_time,
+                    net_sats,
+                    fee_sats: tx.fees,
                 }))
             })
             .collect();
@@ -351,10 +402,7 @@ impl InsightClient {
         })
     }
 
-    pub async fn fetch_tx_status(
-        &self,
-        txid: &str,
-    ) -> Result<crate::api::utxo::UtxoTxStatus, ApiError> {
+    pub async fn fetch_tx_status(&self, txid: &str) -> Result<UtxoTxStatus, ApiError> {
         race(&self.endpoints, |base| self.tx_status_at(base, txid)).await
     }
 
@@ -363,37 +411,31 @@ impl InsightClient {
     pub(crate) async fn fetch_agreed_tx_status(
         &self,
         txid: &str,
-    ) -> Result<crate::api::utxo::UtxoTxStatus, ApiError> {
+    ) -> Result<UtxoTxStatus, ApiError> {
         race_agreed(
             &self.endpoints,
-            |status: &crate::api::utxo::UtxoTxStatus| status.confirmed,
+            |status: &UtxoTxStatus| status.confirmed,
             |base| self.tx_status_at(base, txid),
         )
         .await
     }
 
     /// Whether a server lists `txid`, and then whether in a block
-    /// ([`crate::api::utxo::UtxoClient::fetch_listing`]). dcrdata reads a
+    /// ([`crate::api::utxo::UtxoClient::fetch_listing`]). Insight reads a
     /// transaction from its node, so it lists what the mempool holds.
     pub(crate) async fn fetch_listing(&self, txid: &str) -> Result<Option<bool>, ApiError> {
         crate::api::utxo::listing_by(&self.endpoints, |base| self.tx_status_at(base, txid)).await
     }
 
-    async fn tx_status_at(
-        &self,
-        base: String,
-        txid: &str,
-    ) -> Result<crate::api::utxo::UtxoTxStatus, ApiError> {
-        let url = format!("{base}/tx/{txid}");
+    async fn tx_status_at(&self, base: String, txid: &str) -> Result<UtxoTxStatus, ApiError> {
+        let url = format!("{}/tx/{txid}", base.trim_end_matches('/'));
         let tx: InsightTx = self.client.get_json(&url, RetryProfile::ChainRead).await?;
-        let height = (tx.blockheight > 0).then_some(tx.blockheight as u64);
-        Ok(crate::api::utxo::UtxoTxStatus {
-            txid: tx.txid,
-            confirmed: height.is_some(),
-            block_height: height,
-            block_time: (tx.time > 0).then_some(tx.time),
-            confirmations: None,
-        })
+        if !tx.txid.eq_ignore_ascii_case(txid) {
+            return Err(ApiError::decode(
+                "Insight: the status of another transaction",
+            ));
+        }
+        Ok(tx.status())
     }
 
     pub async fn broadcast_raw_tx(&self, raw_tx_hex: &str) -> Result<String, ApiError> {
@@ -525,9 +567,79 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(page.items.len(), 1);
-        assert_eq!(page.items[0].amount_atoms, 356_398);
-        assert!(page.items[0].is_incoming);
+        assert_eq!(page.items[0].net_sats, 356_398);
+        assert_eq!(page.items[0].fee_sats, Some(2_530));
+        assert_eq!(page.items[0].block_height, Some(1_135_937));
         assert_eq!(page.next_cursor, None);
+    }
+
+    /// An address in the newest block of Dash's test network on 2026-12-26.
+    /// Its summary, output and two of the transactions below are its server's
+    /// answers of that day, cut to what is read; the mempool's, the
+    /// coinbase's and the malformed ones are written after them.
+    const DASH_ADDRESS: &str = "ySmHyyJk6M77KYcgLBeGyjqEw6QHwxVwRy";
+
+    /// A server that gives `answer` at `at`, and a client for it.
+    async fn serving(at: &str, answer: serde_json::Value) -> (MockServer, InsightClient) {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path(at))
+            .respond_with(ResponseTemplate::new(200).set_body_json(answer))
+            .mount(&server)
+            .await;
+        let client = InsightClient::new(std::sync::Arc::new(vec![server.uri()]));
+        (server, client)
+    }
+
+    /// The confirmed balance stands apart from the mempool's change to it,
+    /// and a summary that gives neither count nor amount is refused.
+    #[tokio::test]
+    async fn a_balance_keeps_the_mempools_change_apart() {
+        let at = format!("/addr/{DASH_ADDRESS}");
+        let summary = |change: i64| {
+            json!({
+                "addrStr": DASH_ADDRESS, "balance": 0.00997423, "balanceSat": 997_423,
+                "unconfirmedBalance": 0, "unconfirmedBalanceSat": change,
+                "unconfirmedTxApperances": 0, "txApperances": 17_198,
+            })
+        };
+        for change in [0, -997_423, 5_000] {
+            let (_server, client) = serving(&at, summary(change)).await;
+            let balance = client.fetch_balance(DASH_ADDRESS).await.unwrap();
+            assert_eq!(
+                (balance.confirmed_sats, balance.unconfirmed_sats),
+                (997_423, change)
+            );
+            assert!(client.has_activity(DASH_ADDRESS).await.unwrap());
+        }
+        let (_server, client) = serving(&at, json!({"addrStr": DASH_ADDRESS})).await;
+        assert!(client.fetch_balance(DASH_ADDRESS).await.is_err());
+        assert!(client.has_activity(DASH_ADDRESS).await.is_err());
+    }
+
+    /// An output in the mempool is listed as unconfirmed and in no block.
+    #[tokio::test]
+    async fn an_output_is_confirmed_once_a_block_has_it() {
+        let output = |height: serde_json::Value, confirmations: u32| {
+            json!([{
+                "address": DASH_ADDRESS, "txid": "c1".repeat(32), "vout": 0,
+                "amount": 0.00997423, "satoshis": 997_423, "height": height,
+                "confirmations": confirmations,
+            }])
+        };
+        let at = format!("/addr/{DASH_ADDRESS}/utxo");
+        for (answer, height) in [
+            (output(json!(1_617_611), 1), Some(1_617_611)),
+            (output(json!(null), 0), None),
+            (output(json!(-1), 0), None),
+        ] {
+            let (_server, client) = serving(&at, answer).await;
+            let outputs = client.fetch_utxos(DASH_ADDRESS).await.unwrap();
+            assert_eq!(outputs.len(), 1);
+            assert_eq!(outputs[0].value, 997_423);
+            assert_eq!(outputs[0].status.confirmed, height.is_some());
+            assert_eq!(outputs[0].status.block_height, height);
+        }
     }
 
     /// Mainnet block 100,000's second transaction, as dcrdata's Insight API
@@ -630,5 +742,138 @@ mod tests {
                 .await;
             assert!(page.is_err(), "{values:?}");
         }
+    }
+
+    /// BitPay's Insight writes an output's amount as text and pages from 0.
+    /// The rows are the changes to the address; a coinbase states no fee and
+    /// an asset unlock, which spends no input, a negative one.
+    #[tokio::test]
+    async fn a_dash_history_reads_to_its_last_page() {
+        let unlocked = "yStvD597am8AEy6wgqb112mExYD1ipKk7C";
+        let pays = |address: &str, value: &str| json!({"value": value, "scriptPubKey": {"addresses": [address]}});
+        let sent = json!({
+            "txid": "c1b881506fca01e698fe77c33050aaec8d1b910a22b408c09d24db44c3119309",
+            "blockheight": 1_617_611, "confirmations": 1, "time": 1_798_266_073,
+            "fees": 0.0000044,
+            "vin": [
+                {"addr": DASH_ADDRESS, "valueSat": 3_000_029_515u64, "value": 30.00029515},
+                {"addr": DASH_ADDRESS, "valueSat": 998_348, "value": 0.00998348},
+            ],
+            "vout": [
+                pays(DASH_ADDRESS, "0.00997423"),
+                pays("yOther1", "10.00010000"),
+                pays("yOther2", "10.00010000"),
+                pays("yOther3", "10.00010000"),
+            ],
+        });
+        let coinbase = json!({
+            "txid": "cb".repeat(32), "blockheight": 1_617_600, "time": 1_798_265_000,
+            "vin": [{"coinbase": "03", "sequence": 0, "n": 0}],
+            "vout": [pays(DASH_ADDRESS, "0.50000000")],
+        });
+        let server = MockServer::start().await;
+        for (page, txs) in [("0", json!([sent])), ("1", json!([coinbase]))] {
+            Mock::given(method("GET"))
+                .and(path("/txs"))
+                .and(wiremock::matchers::query_param("address", DASH_ADDRESS))
+                .and(wiremock::matchers::query_param("pageNum", page))
+                .respond_with(
+                    ResponseTemplate::new(200).set_body_json(json!({"pagesTotal": 2, "txs": txs})),
+                )
+                .mount(&server)
+                .await;
+        }
+        let client = InsightClient::new(std::sync::Arc::new(vec![server.uri()]));
+        let first = client.fetch_history_page(DASH_ADDRESS, None).await.unwrap();
+        assert_eq!(first.items.len(), 1);
+        assert_eq!(first.items[0].net_sats, -3_000_030_440);
+        assert_eq!(first.items[0].fee_sats, Some(440));
+        assert!(first.items[0].confirmed);
+        let last = client
+            .fetch_history_page(DASH_ADDRESS, first.next_cursor.as_deref())
+            .await
+            .unwrap();
+        assert_eq!(last.items[0].net_sats, 50_000_000);
+        assert_eq!(last.items[0].fee_sats, None);
+        assert_eq!(last.next_cursor, None);
+
+        let unlock = json!({"pagesTotal": 1, "txs": [{
+            "txid": "2997f9420f0dbdf4685dc51aee41813ae0247e1787e2137c5be8a9e3f0f87677",
+            "blockheight": 1_617_590, "time": 1_798_263_843, "fees": -1.20360703,
+            "vin": [], "vout": [pays(unlocked, "1.20360703")],
+        }]});
+        let (_server, client) = serving("/txs", unlock).await;
+        let page = client.fetch_history_page(unlocked, None).await.unwrap();
+        assert_eq!(page.items[0].net_sats, 120_360_703);
+        assert_eq!(page.items[0].fee_sats, None);
+    }
+
+    /// A page with an amount that does not read, or a full one that does not
+    /// say how many follow, is refused rather than shown short.
+    #[tokio::test]
+    async fn a_malformed_or_unbounded_page_is_refused() {
+        let row = |value: &str| {
+            json!({
+                "txid": "c1".repeat(32), "blockheight": 7, "time": 1_798_266_073, "vin": [],
+                "vout": [{"value": value, "scriptPubKey": {"addresses": [DASH_ADDRESS]}}],
+            })
+        };
+        for value in ["", "ten", "-1.00000000", "0.123456789"] {
+            let answer = json!({"pagesTotal": 1, "txs": [row(value)]});
+            let (_server, client) = serving("/txs", answer).await;
+            let page = client.fetch_history_page(DASH_ADDRESS, None).await;
+            assert!(page.is_err(), "{value:?}");
+        }
+        let (_server, client) = serving("/txs", json!({"txs": vec![row("1.0"); 10]})).await;
+        assert!(client.fetch_history_page(DASH_ADDRESS, None).await.is_err());
+    }
+
+    /// A transaction is confirmed by the block it names; in the mempool its
+    /// `time` is when it was asked for, which dates nothing. Another
+    /// transaction's answer is refused, and one the node does not know is no
+    /// transaction.
+    #[tokio::test]
+    async fn a_status_is_the_transactions_own() {
+        let txid = "c1b881506fca01e698fe77c33050aaec8d1b910a22b408c09d24db44c3119309";
+        let at = format!("/tx/{txid}");
+        let answer = |txid: &str, height: i64| json!({"txid": txid, "blockheight": height, "time": 1_798_266_073});
+        let (_server, client) = serving(&at, answer(txid, 1_617_611)).await;
+        let mined = client.fetch_tx_status(txid).await.unwrap();
+        assert!(mined.confirmed);
+        assert_eq!(mined.block_height, Some(1_617_611));
+        assert_eq!(mined.block_time, Some(1_798_266_073));
+        assert_eq!(client.fetch_listing(txid).await.unwrap(), Some(true));
+
+        let (_server, client) = serving(&at, answer(txid, -1)).await;
+        let pending = client.fetch_tx_status(txid).await.unwrap();
+        assert!(!pending.confirmed);
+        assert_eq!((pending.block_height, pending.block_time), (None, None));
+        assert_eq!(client.fetch_listing(txid).await.unwrap(), Some(false));
+
+        let (_server, client) = serving(&at, answer(&"ab".repeat(32), 1_617_611)).await;
+        assert!(client.fetch_tx_status(txid).await.is_err());
+
+        let server = MockServer::start().await;
+        Mock::given(path(at))
+            .respond_with(ResponseTemplate::new(404).set_body_string("Not found"))
+            .mount(&server)
+            .await;
+        let client = InsightClient::new(std::sync::Arc::new(vec![server.uri()]));
+        assert!(client.fetch_tx_status(txid).await.is_err());
+        assert_eq!(client.fetch_listing(txid).await.unwrap(), None);
+    }
+
+    /// The tip is `GET /status`'s block count, wherever the server puts it.
+    #[tokio::test]
+    async fn the_tip_is_read_from_either_insight() {
+        for answer in [
+            json!({"info": {"version": 1, "blocks": 1_617_611, "network": "testnet"}}),
+            json!({"blocks": 1_617_611, "testnet": true}),
+        ] {
+            let (_server, client) = serving("/status", answer).await;
+            assert_eq!(client.fetch_tip_height().await.unwrap(), 1_617_611);
+        }
+        let (_server, client) = serving("/status", json!({"info": {}})).await;
+        assert!(client.fetch_tip_height().await.is_err());
     }
 }

@@ -9,8 +9,8 @@ pub struct SendReviewInput {
     pub amount: String,
     pub destination: String,
     pub overrides: Option<crate::send::ethereum::EvmSendOverridesInput>,
-    /// The XRP destination tag, Stellar memo or TON comment for the
-    /// recipient, or a Bitcoin send's `OP_RETURN` text.
+    /// The destination tag, memo or comment for the recipient, or a Bitcoin
+    /// send's `OP_RETURN` text.
     #[uniffi(default = None)]
     pub memo: Option<crate::send::payment_memo::PaymentMemo>,
     /// What the send takes beside its recipient and amount, where the
@@ -23,6 +23,10 @@ pub struct SendReviewInput {
     /// no such code.
     #[uniffi(default = None)]
     pub expires_at: Option<u64>,
+    /// The references the scanned Solana Pay code asks for:
+    /// `ScannedPayment::references`, or none.
+    #[uniffi(default = [])]
+    pub references: Vec<String>,
 }
 #[derive(Debug, Clone, serde::Serialize)]
 pub struct OwnedSendReview {
@@ -267,6 +271,7 @@ mod tests {
             overrides: None,
             memo: None,
             expires_at: None,
+            references: Vec::new(),
             options: None,
         }
     }
@@ -293,6 +298,7 @@ mod tests {
                 additional_payments: Vec::new(),
                 fee_priority: None,
                 expires_at: None,
+                references: Vec::new(),
             },
         }
     }

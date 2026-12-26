@@ -38,8 +38,9 @@ pub struct MemoArgs {
     /// Text memo: Stellar's, up to 28 bytes, a Cosmos network's, up to its
     /// own limit (256 or 512 bytes), Hedera's, up to 100 bytes, a Cardano
     /// transaction's CIP-20 message, up to 256 bytes, a Bitcoin
-    /// transaction's `OP_RETURN` text, up to 80 bytes, or an Algorand
-    /// transaction's note, up to 1,024 bytes.
+    /// transaction's `OP_RETURN` text, up to 80 bytes, an Algorand
+    /// transaction's note, up to 1,024 bytes, or a Solana transaction's, up
+    /// to 566 bytes.
     #[arg(long, value_name = "TEXT")]
     memo_text: Option<String>,
     /// Stellar ID memo, a whole number.

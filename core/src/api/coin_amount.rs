@@ -49,7 +49,8 @@ pub(crate) fn units(number: &str, decimals: u32) -> Option<u64> {
         .ok()
 }
 
-fn read<E: serde::de::Error>(raw: &RawValue) -> Result<u64, E> {
+/// `raw`, a JSON number of whole coins, as satoshis.
+pub(crate) fn read<E: serde::de::Error>(raw: &RawValue) -> Result<u64, E> {
     units(raw.get().trim(), DECIMALS).ok_or_else(|| {
         E::custom(format!(
             "{} is not an amount of whole coins in satoshis",
@@ -71,6 +72,26 @@ pub(crate) fn optional_satoshis<'de, D: Deserializer<'de>>(
     Option::<Box<RawValue>>::deserialize(deserializer)?
         .map(|raw| read(&raw))
         .transpose()
+}
+
+/// [`satoshis`] for a number an indexer may write as text, digit for digit
+/// the same: BitPay's Insight quotes an output's amount.
+pub(crate) fn written_satoshis<'de, D: Deserializer<'de>>(
+    deserializer: D,
+) -> Result<u64, D::Error> {
+    let raw = Box::<RawValue>::deserialize(deserializer)?;
+    let written = raw.get().trim();
+    match written
+        .strip_prefix('"')
+        .and_then(|text| text.strip_suffix('"'))
+    {
+        Some(text) => units(text, DECIMALS).ok_or_else(|| {
+            serde::de::Error::custom(format!(
+                "{written} is not an amount of whole coins in satoshis"
+            ))
+        }),
+        None => read(&raw),
+    }
 }
 
 #[cfg(test)]
@@ -122,6 +143,33 @@ mod tests {
         value: u64,
         #[serde(default, deserialize_with = "optional_satoshis")]
         fee: Option<u64>,
+    }
+
+    /// An amount written as text reads as the number would, and is refused
+    /// where the number would be.
+    #[test]
+    fn a_quoted_number_reads_as_the_number() {
+        #[derive(Deserialize)]
+        struct Written {
+            #[serde(deserialize_with = "written_satoshis")]
+            value: u64,
+        }
+        let read = |value: &str| {
+            serde_json::from_str::<Written>(&format!(r#"{{"value": {value}}}"#)).map(|o| o.value)
+        };
+        assert_eq!(read(r#""10.00010000""#).unwrap(), 1_000_010_000);
+        assert_eq!(read("10.0001").unwrap(), 1_000_010_000);
+        for refused in [
+            r#""""#,
+            r#""-1""#,
+            r#"" 1""#,
+            r#""0.123456789""#,
+            r#""1 DASH""#,
+            "-1",
+            "null",
+        ] {
+            assert!(read(refused).is_err(), "{refused}");
+        }
     }
 
     #[test]

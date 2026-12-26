@@ -740,6 +740,14 @@ chain_id = "dash"
 endpoint = "https://dash.atomicwallet.io"
 capabilities = ["balance", "history", "utxo", "broadcast", "verification"]
 
+# Dash Core Group's own Insight, which Dash's testnet documentation names.
+[[endpoints]]
+id = "dash.testnet.insight"
+api = "insight"
+chain_id = "dash-testnet"
+endpoint = "https://insight.testnet.networks.dash.org/insight-api"
+capabilities = ["balance", "history", "utxo", "broadcast", "verification"]
+
 # Qtum's Blockbook names Qtum's genesis block at height 0; its fee estimate
 # is zero, so a Qtum send pays Qtum Core's minimum relay rate instead.
 [[endpoints]]

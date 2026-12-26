@@ -232,6 +232,7 @@ async fn an_ordinary_send_the_master_key_cannot_make_alone_is_refused_before_it_
             additional_payments: Vec::new(),
             fee_priority: None,
             expires_at: None,
+            references: Vec::new(),
         })
         .await
         .unwrap_err()

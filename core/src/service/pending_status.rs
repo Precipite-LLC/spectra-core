@@ -2308,6 +2308,7 @@ mod tests {
             additional_payments: Vec::new(),
             fee_priority: None,
             expires_at: None,
+            references: Vec::new(),
         };
         let mut replacement = StoredSend::prepared(
             NewArtifact {

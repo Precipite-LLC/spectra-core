@@ -175,6 +175,7 @@ async fn prepare_to(
         recipient,
         fixture["amount"].as_str().unwrap().parse().unwrap(),
         Some((&text(&fixture["mint"]), 6)),
+        &PayeeMarks::default(),
     )
     .await
 }
@@ -375,6 +376,7 @@ async fn transfers_match_spl_token() {
                     &prepared.payer,
                     &crate::derivation::solana::decode_b58_32(&text(&fixture["recipient"]))
                         .unwrap(),
+                    &PayeeMarks::default(),
                     &prepared.blockhash
                 )
                 .unwrap(),
@@ -607,6 +609,7 @@ async fn sol_is_paid_to_a_wallet_alone() {
             to,
             lamports,
             None,
+            &PayeeMarks::default(),
         )
         .await
         .map_err(|error| error.to_string())
@@ -665,6 +668,7 @@ async fn pay_sol(fixture: &Value, sol: u64, lamports: u64, new: bool) -> Result<
         &text(&fixture["recipient"]),
         lamports,
         None,
+        &PayeeMarks::default(),
     )
     .await
     .map(|_| ())

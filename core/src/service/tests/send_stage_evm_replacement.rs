@@ -217,6 +217,7 @@ impl Account {
             additional_payments: Vec::new(),
             fee_priority: None,
             expires_at: None,
+            references: Vec::new(),
         };
         let built = self.service.build_send(request).await.unwrap();
         self.submit(built).await

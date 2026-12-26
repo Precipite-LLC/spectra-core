@@ -32,7 +32,7 @@ fn entries(chain: Chain, raw: &str) -> Vec<HistoryEntry> {
         Chain::Near => read(raw, nearblocks::NearHistoryEntry::history_entry),
         Chain::Icp => read(raw, icp_rosetta::IcpHistoryEntry::history_entry),
         Chain::Kaspa => read(raw, kaspa_rest::KasHistoryEntry::history_entry),
-        Chain::Decred => read(raw, insight::DcrHistoryEntry::history_entry),
+        Chain::Decred => read(raw, utxo::UtxoHistoryEntry::history_entry),
         other => panic!("{other} has no history fixture"),
     }
 }
@@ -228,7 +228,7 @@ const CASES: &[(crate::registry::Chain, &str, &str)] = &[
     ),
     (
         Chain::Decred,
-        r#"[{"txid":"d1","block_height":900000,"timestamp":1700000025,"amount_atoms":250000000,"fee_atoms":2980,"is_incoming":true}]"#,
+        r#"[{"txid":"d1","confirmed":true,"block_height":900000,"block_time":1700000025,"net_sats":250000000,"fee_sats":2980}]"#,
         r#"[{"kind":"receive","status":"confirmed","asset_display_name":"Decred","symbol":"DCR","chain_id":"decred","amount":"2.5","counterparty":"","tx_hash":"d1","block_height":900000,"timestamp":1700000025.0}]"#,
     ),
     (

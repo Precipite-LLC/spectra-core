@@ -836,6 +836,41 @@ fn special_and_extended_transactions_hash_as_their_networks_do() {
     assert!(decode_transaction(Chain::Dash, &trailing, txid(id)).is_err());
     assert!(decode_transaction(Chain::Dogecoin, &trailing, txid(id)).is_err());
 
+    // An asset unlock as Dash's test network serves it (type 9, payload
+    // version 2, 2026-12-26). It spends no input, and the quorum that signed
+    // it is no part of its id, but its output is.
+    let raw = hex::decode(DASH_ASSET_UNLOCK).unwrap();
+    let id: Txid = "2997f9420f0dbdf4685dc51aee41813ae0247e1787e2137c5be8a9e3f0f87677"
+        .parse()
+        .unwrap();
+    let unlock = decode_transaction(Chain::DashTestnet, &raw, id).unwrap();
+    assert!(unlock.input.is_empty() && !is_generated(&unlock));
+    assert_eq!(unlock.output.len(), 1);
+    assert_eq!(unlock.output[0].value.to_sat(), 120_360_703);
+    assert_eq!(
+        hex::encode(unlock.output[0].script_pubkey.as_bytes()),
+        "76a914482551fcc51ba10000202e7d6a7938cba1cd28ef88ac"
+    );
+    let mut signed_again = raw.clone();
+    *signed_again.last_mut().unwrap() ^= 1;
+    assert!(decode_transaction(Chain::DashTestnet, &signed_again, id).is_ok());
+    let mut another_amount = raw.clone();
+    another_amount[6] ^= 1;
+    assert!(decode_transaction(Chain::DashTestnet, &another_amount, id).is_err());
+    assert!(decode_transaction(Chain::DashTestnet, &raw[..raw.len() - 1], id).is_err());
+    assert!(decode_transaction(Chain::DashTestnet, &raw[..5], id).is_err());
+    // Payload version 1's id is the hash of all of it.
+    let mut first = raw.clone();
+    first[45] = 1;
+    let whole = bitcoin::Txid::from_raw_hash(sha256d::Hash::hash(&first));
+    assert!(decode_transaction(Chain::DashTestnet, &first, txid(whole)).is_ok());
+    // A plain transaction of no inputs is a witness's marker, and refused.
+    let mut witness = plain.clone();
+    witness.input[0].witness = Witness::from_slice(&[[7u8; 3]]);
+    let raw = bitcoin::consensus::serialize(&witness);
+    let refused = decode_transaction(Chain::Dash, &raw, txid(witness.compute_txid()));
+    assert!(refused.unwrap_err().to_string().contains("witness"));
+
     // Litecoin's extended format: marker, the MWEB flag, then no MWEB body
     // before the lock time, as a HogEx carries it.
     let mut extended = 1i32.to_le_bytes().to_vec();
@@ -849,4 +884,56 @@ fn special_and_extended_transactions_hash_as_their_networks_do() {
     assert_eq!(decoded.output, plain.output);
     let other: Txid = "ff".repeat(32).parse().unwrap();
     assert!(decode_transaction(Chain::Litecoin, &extended, other).is_err());
+}
+
+const DASH_ASSET_UNLOCK: &str = "030009000001ff8e2c07000000001976a914482551fcc51ba10000202e7d6a7938cba1cd28ef88ac000000009102ea2c000000000000be000000b4ae1800516267617714e4639c4a8ef7fe667b3fc8f4ebe8b1443a9eae768d506b010000853c4e23e8b8b7706cb663c774cfc92911824c47e1f78705125ce2e7617aebe7f342c0d95fd4fc78e6b04f6d4c4a0a9609445aa34bd3e524d55881d21bd8f65593fbe5ef7c6a8bb32264d08c846866fd032b747c0ab579a4a64e774a45030dfc";
+
+/// Dash's test network is read through BitPay's Insight: its outputs are
+/// taken from the transactions that made them, and refused where the
+/// indexer's list says otherwise or a transaction is another's.
+#[tokio::test]
+async fn an_insight_output_is_read_from_its_transaction() {
+    const RAW: &str = "020000000294b5232ab49dca0fbbb84d04715c2e26515d73cd397ac9e76411bfe530e1a404000000006a47304402205ffa43a01870e910fedfa31504a72228750dd1b7584f27c740d333e325022a3d022010d0909e78a6c5df413195d63c7606726e68917705eb2e94b0762c1fba34b6bd012103bdbd11d4760536dc56fb35d5e3ff030c462be765df6e9b7e26756e51a73a28e2feffffff05025830acbac38d11d697d59316818eeba486e2ec998c92d45f16c73efa9b67000000006a4730440220727d2a1219b91a3565bdf50d1230de55703e5eaafd5500150131e8f70139953302203b76973bbb0f7116cd93b914b96756676579601f135ec6df68df4f8f962c3ae7012103bdbd11d4760536dc56fb35d5e3ff030c462be765df6e9b7e26756e51a73a28e2feffffff042f380f00000000001976a91446b42b2fa055a256a62bcd513fbee83f9bc3c4c788ac10f19a3b000000001976a9141dbbc50cd9ddc6c8b9ac2957592df2d5e5405ad488ac10f19a3b000000001976a914279ae295cb8140d2c1937c1655c5ad11be6f877e88ac10f19a3b000000001976a914764a6545b55a537fd5b67a6ca28d4ccd8113c5e088accaae1800";
+    const ID: &str = "c1b881506fca01e698fe77c33050aaec8d1b910a22b408c09d24db44c3119309";
+    let address = "ySmHyyJk6M77KYcgLBeGyjqEw6QHwxVwRy";
+    let script = hex::decode("76a91446b42b2fa055a256a62bcd513fbee83f9bc3c4c788ac").unwrap();
+    for (listed, served, refusal) in [
+        (997_423u64, RAW, None),
+        (997_422, RAW, Some("does not pay")),
+        (997_423, DASH_ASSET_UNLOCK, Some("another txid")),
+    ] {
+        let server = MockServer::start().await;
+        for (at, answer) in [
+            (
+                format!("/addr/{address}/utxo"),
+                serde_json::json!([{
+                    "address": address, "txid": ID, "vout": 0,
+                    "scriptPubKey": hex::encode(&script), "amount": 0.00997423,
+                    "satoshis": listed, "height": 1_617_611, "confirmations": 1,
+                }]),
+            ),
+            (format!("/rawtx/{ID}"), serde_json::json!({"rawtx": served})),
+        ] {
+            Mock::given(method("GET"))
+                .and(path(at))
+                .respond_with(ResponseTemplate::new(200).set_body_json(answer))
+                .mount(&server)
+                .await;
+        }
+        let client = UtxoClient::new(
+            Chain::DashTestnet,
+            vec![endpoint(EndpointApi::Insight, &server)],
+        );
+        match (client.fetch_verified_outputs(address).await, refusal) {
+            (Ok(outputs), None) => {
+                assert_eq!(outputs.len(), 1);
+                assert_eq!(outputs[0].input.value, 997_423);
+                assert_eq!(outputs[0].input.script_pubkey, script);
+                assert!(outputs[0].confirmed && outputs[0].mature);
+                assert_eq!(outputs[0].block_height, Some(1_617_611));
+            }
+            (Err(error), Some(why)) => assert!(error.to_string().contains(why), "{error}"),
+            (read, refusal) => panic!("{listed}: {:?} {refusal:?}", read.is_ok()),
+        }
+    }
 }

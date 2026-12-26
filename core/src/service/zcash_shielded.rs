@@ -1158,6 +1158,7 @@ impl WalletService {
             additional_payments,
             fee_priority: None,
             expires_at: None,
+            references: Vec::new(),
         };
         // A payment is reviewed as any send is; shielding moves the
         // wallet's own funds and warns of nothing.

@@ -1315,7 +1315,8 @@ impl WalletService {
             .iter()
             .map(|input| (input.utxo.txid, input.height))
             .collect();
-        if self.agreed_newest_block(chain, &heights).await.is_none() {
+        if !chain.signs_spent_outputs() && self.agreed_newest_block(chain, &heights).await.is_none()
+        {
             for input in &mut spent {
                 input.height = None;
             }

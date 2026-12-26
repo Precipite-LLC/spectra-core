@@ -7,6 +7,7 @@
 use serde::{Deserialize, Serialize};
 use zeroize::Zeroizing;
 
+use super::legacy_p2pkh::LegacyHash;
 use super::payload::SignedPayload;
 use super::stages::UtxoPreparedInput;
 use super::zcash::ZcashNetworkUpgrade;
@@ -22,10 +23,10 @@ pub(crate) enum AccountProtocol {
     /// replace-by-fee, P2PKH, nested and native P2WPKH and Taproot key-path
     /// inputs.
     Bitcoin,
-    /// Version-1 P2PKH under the legacy hash (Dogecoin, Dash) or, with a
-    /// fork id, BIP143 with SIGHASH_FORKID (Bitcoin Cash, Bitcoin SV, Bitcoin
-    /// Gold, eCash).
-    LegacyP2pkh { fork_id: Option<u32> },
+    /// Version-1 P2PKH under the legacy hash (Dogecoin, Dash), BIP143 with
+    /// SIGHASH_FORKID (Bitcoin SV, Bitcoin Gold, eCash) or that with
+    /// SIGHASH_UTXOS (Bitcoin Cash).
+    LegacyP2pkh { hash: LegacyHash },
     /// Zcash's transparent V5 transaction, mined below `expiry_height` under
     /// the network upgrade it was reviewed in.
     Zcash {
@@ -45,9 +46,14 @@ impl AccountProtocol {
         use crate::registry::UtxoTransfer;
         Ok(match chain.utxo_transfer() {
             Some(UtxoTransfer::Bitcoin) => Self::Bitcoin,
-            Some(UtxoTransfer::LegacyP2pkh) => Self::LegacyP2pkh { fork_id: None },
+            Some(UtxoTransfer::LegacyP2pkh) => Self::LegacyP2pkh {
+                hash: LegacyHash::All,
+            },
+            Some(UtxoTransfer::ForkId(_)) if chain.signs_spent_outputs() => Self::LegacyP2pkh {
+                hash: LegacyHash::ForkIdUtxos,
+            },
             Some(UtxoTransfer::ForkId(fork_id)) => Self::LegacyP2pkh {
-                fork_id: Some(fork_id),
+                hash: LegacyHash::ForkId(fork_id),
             },
             Some(UtxoTransfer::Decred) => Self::Decred,
             Some(UtxoTransfer::Kaspa) => Self::Kaspa,
@@ -122,8 +128,12 @@ pub(crate) fn valid_beside<'a>(
 }
 
 impl PreparedAccountTransfer {
-    /// The networks beside `chain` the transfer is valid on.
+    /// The networks beside `chain` the transfer is valid on: none where its
+    /// signatures commit every output it spends, however old those are.
     pub(crate) fn valid_beside(&self, chain: Chain) -> Vec<Chain> {
+        if chain.signs_spent_outputs() {
+            return Vec::new();
+        }
         valid_beside(
             chain,
             newest_block(self.inputs.iter().map(|input| input.height)),
@@ -209,7 +219,7 @@ impl PreparedAccountTransfer {
                 bitcoin::transaction::Version::TWO,
                 bitcoin::Sequence::ENABLE_RBF_NO_LOCKTIME,
             )?),
-            AccountProtocol::LegacyP2pkh { fork_id } => raw_hex(super::legacy_p2pkh::sign(
+            AccountProtocol::LegacyP2pkh { hash } => raw_hex(super::legacy_p2pkh::sign(
                 &utxos
                     .zip(keys)
                     .map(|(utxo, key)| super::legacy_p2pkh::LegacyInput {
@@ -218,7 +228,7 @@ impl PreparedAccountTransfer {
                     })
                     .collect::<Vec<_>>(),
                 &self.outputs,
-                fork_id,
+                hash,
                 if chain.replaces_by_fee() {
                     bitcoin::Sequence::ENABLE_RBF_NO_LOCKTIME
                 } else {

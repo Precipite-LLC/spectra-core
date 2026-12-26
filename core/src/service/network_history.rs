@@ -634,7 +634,7 @@ async fn fetch_history_page(
         Api::Insight => Ok(InsightClient::new(endpoints)
             .fetch_history_page(address, cursor)
             .await?
-            .filter_map(crate::api::insight::DcrHistoryEntry::history_entry)),
+            .filter_map(crate::api::utxo::UtxoHistoryEntry::history_entry)),
         Api::KaspaRest => Ok(KaspaClient::new(endpoints)
             .fetch_history_page(address, cursor)
             .await?

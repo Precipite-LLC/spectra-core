@@ -150,6 +150,7 @@ impl WalletService {
             additional_payments: Vec::new(),
             fee_priority: Some(priority),
             expires_at: None,
+            references: Vec::new(),
         };
         self.save_prepared_send(NewArtifact {
             sender: original.view.sender.clone(),

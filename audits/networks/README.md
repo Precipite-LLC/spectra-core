@@ -116,7 +116,7 @@ newest check; the column before it lists each check with its date.
 | Zcash Testnet (`zcash-testnet`) | every endpoint's network identity (../endpoints/identity.json) 2026-11-26 | 2026-11-26 |
 | Decred Testnet 3 (`decred-testnet`) | — | not checked |
 | Kaspa Testnet 10 (`kaspa-testnet`) | every endpoint's network identity (../endpoints/identity.json) 2026-11-26 | 2026-11-26 |
-| Dash Testnet (`dash-testnet`) | — | not checked |
+| Dash Testnet (`dash-testnet`) | its endpoint's network identity (../endpoints/notes.md) 2026-12-26 | 2026-12-26 |
 | Peercoin Testnet (`peercoin-testnet`) | every endpoint's network identity (../endpoints/identity.json) 2026-11-26; protocol rules (notes.md) 2026-10-04 | 2026-11-26 |
 | Ethereum Sepolia (`ethereum-sepolia`) | base fees (evm-base-fees.json) 2026-12-16; suggested tips and gas prices (evm-tips.json) 2026-12-15; every endpoint's network identity (../endpoints/identity.json) 2026-11-26 | 2026-12-16 |
 | Ethereum Hoodi (`ethereum-hoodi`) | base fees (evm-base-fees.json) 2026-12-16; suggested tips and gas prices (evm-tips.json) 2026-12-15; every endpoint's network identity (../endpoints/identity.json) 2026-11-26 | 2026-12-16 |

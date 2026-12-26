@@ -657,28 +657,7 @@ impl AccountHistoryReader {
         use crate::api::utxo::UtxoHistoryEntry;
         Ok(match self {
             Self::Utxo(client) => client.fetch_history_page(address, cursor).await?,
-            Self::Insight(client) => {
-                let page = client.fetch_history_page(address, cursor).await?;
-                crate::api::HistoryPage {
-                    items: page
-                        .items
-                        .into_iter()
-                        .map(|entry| {
-                            let confirmed = entry.block_height > 0 && entry.timestamp.is_some();
-                            UtxoHistoryEntry {
-                                txid: entry.txid,
-                                confirmed,
-                                block_height: confirmed.then_some(entry.block_height as u64),
-                                block_time: entry.timestamp,
-                                net_sats: entry.amount_atoms,
-                                fee_sats: Some(entry.fee_atoms),
-                            }
-                        })
-                        .collect(),
-                    next_cursor: page.next_cursor,
-                    truncated_before: page.truncated_before,
-                }
-            }
+            Self::Insight(client) => client.fetch_history_page(address, cursor).await?,
             // Every listed Kaspa transaction is accepted; its accepting
             // block's blue score orders it, as a block height would.
             Self::Kaspa(client) => {

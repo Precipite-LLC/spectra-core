@@ -793,6 +793,7 @@ impl WalletService {
             additional_payments: Vec::new(),
             fee_priority: None,
             expires_at: None,
+            references: Vec::new(),
         };
         let symbol = super::send_records::send_asset_names(&self.app_state().await, chain, None).0;
         self.save_prepared_send(NewArtifact {
@@ -1071,6 +1072,7 @@ impl WalletService {
             additional_payments: Vec::new(),
             fee_priority: None,
             expires_at: None,
+            references: Vec::new(),
         };
         let symbol = super::send_records::send_asset_names(&self.app_state().await, chain, None).0;
         self.save_prepared_send(NewArtifact {

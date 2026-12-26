@@ -1,6 +1,7 @@
 //! A Sui send's last epoch against a mock node: signed only with a whole
 //! epoch ahead of it, broadcast through it, and closed as never landed on
-//! the whole proof alone. And its cancel, which settles with it.
+//! the whole proof alone. And its cancel, which settles with it, and a send
+//! that spends the address balance.
 use super::*;
 use crate::api::sui_graphql::node as graphql;
 use crate::send::stages::SubmissionOutcome;
@@ -26,6 +27,10 @@ struct Ledger {
     landed: Option<String>,
     /// Who last asked for its coins.
     owner: String,
+    /// Whether the wallet holds its one coin object.
+    coin: bool,
+    /// What its address balance holds.
+    address_balance: u128,
 }
 
 fn ledger() -> Arc<Mutex<Ledger>> {
@@ -36,6 +41,8 @@ fn ledger() -> Arc<Mutex<Ledger>> {
         effects: Value::Null,
         landed: None,
         owner: String::new(),
+        coin: true,
+        address_balance: 0,
     }))
 }
 
@@ -64,7 +71,12 @@ async fn imported(ledger: &Arc<Mutex<Ledger>>) -> (Wallet, wiremock::MockServer)
             "Simulate" => graphql::simulated(true, [1_000_000, 1_976_000, 978_120]),
             "Objects" => {
                 ledger.owner = variables["owner"].as_str().unwrap().into();
-                graphql::objects(&ledger.owner, vec![coin()])
+                let coins = ledger.coin.then(coin).into_iter().collect();
+                graphql::objects(&ledger.owner, coins)
+            }
+            "Balance" => {
+                let coins = if ledger.coin { 200_000_000 } else { 0 };
+                graphql::balance(coins, ledger.address_balance)
             }
             "Object" => graphql::owned(coin(), &ledger.owner),
             "Execute" => graphql::executed(ledger.digest.as_deref().unwrap()),
@@ -155,6 +167,68 @@ async fn a_send_lands_through_its_last_epoch_or_closes_on_the_whole_proof() {
             assert_eq!(closed.failure_reason, Some(TransactionFailure::Expired));
         }
     }
+}
+
+/// What the coin objects lack of an amount and its budget comes from the
+/// address balance, and no more than it holds. Two sends alike are two
+/// transactions, and each signs as it was reviewed. One that a coin object
+/// pays in part can be cancelled; one the address balance pays alone uses up
+/// nothing a cancel could take first.
+#[tokio::test]
+async fn a_send_takes_from_the_address_balance_what_coin_objects_lack() {
+    let ledger = ledger();
+    let (wallet, _server) = imported(&ledger).await;
+    let service = &wallet.service;
+    let recipient = format!("0x{}", "22".repeat(32));
+    let build = async |amount: &str| wallet.build(wallet.request(&recipient, amount)).await;
+    let drawn = async |built: &SendArtifact| {
+        service.prepared_json(built).await["Sui"]["draw"]["gas"]
+            .as_u64()
+            .unwrap_or(0)
+    };
+    let short = |error: SpectraBridgeError| {
+        let error = error.to_string();
+        assert!(
+            error.contains("Insufficient 0x2::sui::SUI balance"),
+            "{error}"
+        );
+    };
+
+    ledger.lock().unwrap().address_balance = 100_000_000;
+    // 0.19 SUI and the budget of 0.01 are what the coin holds.
+    assert_eq!(drawn(&build("0.19").await.unwrap()).await, 0);
+    let mixed = build("0.29").await.unwrap();
+    assert_eq!(drawn(&mixed).await, 100_000_000);
+    short(build("0.290000001").await.unwrap_err());
+
+    // Reviewed with more than the address balance holds by the time it is
+    // signed.
+    ledger.lock().unwrap().address_balance = 99_999_999;
+    short(wallet.sign(&mixed).await.unwrap_err());
+    ledger.lock().unwrap().address_balance = 100_000_000;
+    let submit = async |built: &SendArtifact| {
+        let signed = wallet.sign(built).await.unwrap();
+        ledger.lock().unwrap().digest = signed.transaction_hash.clone();
+        wallet.broadcast(&signed).await.unwrap();
+        signed.transaction_hash.unwrap()
+    };
+    let mixed_hash = submit(&mixed).await;
+    let listed = service.replaceable_sends().await.unwrap();
+    assert_eq!(listed.len(), 1);
+
+    ledger.lock().unwrap().coin = false;
+    let alike = [build("0.02").await.unwrap(), build("0.02").await.unwrap()];
+    let hashes = [submit(&alike[0]).await, submit(&alike[1]).await];
+    assert_ne!(hashes[0], hashes[1]);
+    assert_eq!(drawn(&alike[0]).await, 30_000_000);
+    let listed = service.replaceable_sends().await.unwrap();
+    assert_eq!(listed.len(), 1, "{mixed_hash} alone");
+    assert!(
+        service
+            .build_send_cancel(alike[0].id.clone())
+            .await
+            .is_err()
+    );
 }
 
 /// A pending send's cancel is paid with the send's own gas coin and takes

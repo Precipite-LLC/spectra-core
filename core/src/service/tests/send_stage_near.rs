@@ -440,6 +440,7 @@ async fn a_near_token_payment_dearer_than_its_quote_is_refused() {
                 overrides: None,
                 memo: None,
                 expires_at: None,
+                references: Vec::new(),
                 options: None,
             })
             .await

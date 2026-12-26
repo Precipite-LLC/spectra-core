@@ -160,7 +160,7 @@ impl Chain {
             Self::Xrp => &[PaymentMemoKind::DestinationTag],
             Self::Stellar => &[PaymentMemoKind::MemoText, PaymentMemoKind::MemoId],
             Self::Ton => &[PaymentMemoKind::Comment],
-            Self::Hedera | Self::Cardano | Self::Bitcoin | Self::Algorand => {
+            Self::Hedera | Self::Cardano | Self::Bitcoin | Self::Algorand | Self::Solana => {
                 &[PaymentMemoKind::MemoText]
             }
             _ => &[],
@@ -317,6 +317,9 @@ impl Chain {
             Self::Bitcoin => Some(80),
             // go-algorand's `MaxTxnNoteBytes`.
             Self::Algorand => Some(1_024),
+            // What the Memo program's documentation says it logs within an
+            // instruction's compute, of single-byte characters.
+            Self::Solana => Some(566),
             _ => None,
         }
     }

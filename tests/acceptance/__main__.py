@@ -62,6 +62,7 @@ SUITES = {
     'send_near': 'NEAR durable retries and final status recovery',
     'send_cosmos': 'a Cosmos Hub memo send rejected, retried as signed and confirmed',
     'send': 'a password-protected owned send',
+    'send_solana_sui': 'a Solana Pay code paid with its memo and references, and a Sui send from the address balance',
     'send_tokens': 'a TON jetton send with a comment, resolved from its trace across processes',
     'send_icp_zcash': 'ICP and transparent Zcash sends with an identical retry; a Zcash send from a chosen coin to two recipients',
     'endpoints': 'the endpoint listing and health verdict',

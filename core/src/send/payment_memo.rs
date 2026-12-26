@@ -3,11 +3,11 @@
 //! it is. XRP Ledger payments carry a `DestinationTag`, Stellar transactions
 //! a text or ID memo, TON messages a text comment, Cosmos and Hedera
 //! transactions a text memo, Cardano transactions a CIP-20 message, Bitcoin
-//! transactions an `OP_RETURN` text and Algorand transactions a note. A
-//! send takes one, binds it into the review digest, and is refused without
-//! one when the destination asks for it: XRP's `lsfRequireDestTag`,
-//! Stellar's SEP-29 `config.memo_required`. The other networks have no such
-//! flag.
+//! transactions an `OP_RETURN` text, Algorand transactions a note and Solana
+//! transactions an instruction of the Memo program. A send takes one, binds it
+//! into the review digest, and is refused without one when the destination
+//! asks for it: XRP's `lsfRequireDestTag`, Stellar's SEP-29
+//! `config.memo_required`. The other networks have no such flag.
 
 use crate::registry::{Chain, PaymentMemoKind};
 use crate::send::error::SendError;
@@ -137,7 +137,7 @@ impl PaymentMemo {
         }
     }
 
-    /// The text memo a Cosmos, Hedera, Cardano, Bitcoin or Algorand
+    /// The text memo a Cosmos, Hedera, Cardano, Bitcoin, Algorand or Solana
     /// transaction on `chain` carries for `memo`, empty when it names none.
     pub(crate) fn text(memo: Option<&Self>, chain: Chain) -> Result<&str, SendError> {
         match memo.map(|memo| memo.read(chain)).transpose()? {
@@ -208,6 +208,12 @@ mod tests {
                 &"x".repeat(256),
             ),
             (Chain::Hedera, MemoText, "104857600", "104857600"),
+            (
+                Chain::SolanaDevnet,
+                MemoText,
+                &"x".repeat(566),
+                &"x".repeat(566),
+            ),
             (Chain::Hedera, MemoText, &"é".repeat(50), &"é".repeat(50)),
             (
                 Chain::CardanoPreprod,
@@ -253,6 +259,8 @@ mod tests {
             (Chain::CardanoPreprod, MemoId, "1"),
             (Chain::Hedera, MemoText, "dep\0osit"),
             (Chain::Hedera, MemoId, "1"),
+            (Chain::Solana, MemoText, ""),
+            (Chain::Solana, MemoText, &"x".repeat(567)),
             (Chain::Hedera, DestinationTag, "1"),
         ] {
             assert!(
@@ -273,9 +281,11 @@ mod tests {
                     assert_eq!(kinds, [PaymentMemoKind::MemoText, PaymentMemoKind::MemoId])
                 }
                 Chain::Ton => assert_eq!(kinds, [PaymentMemoKind::Comment]),
-                Chain::Hedera | Chain::Cardano | Chain::Bitcoin | Chain::Algorand => {
-                    assert_eq!(kinds, [PaymentMemoKind::MemoText])
-                }
+                Chain::Hedera
+                | Chain::Cardano
+                | Chain::Bitcoin
+                | Chain::Algorand
+                | Chain::Solana => assert_eq!(kinds, [PaymentMemoKind::MemoText]),
                 _ => assert!(kinds.is_empty(), "{chain}"),
             }
         }

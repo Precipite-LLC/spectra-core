@@ -181,6 +181,9 @@ fn the_bitcoin_derived_networks_carry_their_nodes_parameters() {
 /// take transactions.
 #[test]
 fn only_the_utxo_client_speaks_several_apis() {
+    // Dash speaks Insight beside others; Decred's is read by its own client.
+    assert!(Chain::DashTestnet.uses_utxo_client());
+    assert!(!Chain::Decred.uses_utxo_client() && !Chain::DecredTestnet.uses_utxo_client());
     for chain in Chain::all() {
         let apis = chain.endpoint_apis();
         if apis.len() > 1 && !chain.uses_utxo_client() {
@@ -1011,13 +1014,13 @@ mod catalog_agreement_tests {
     /// own rule.
     #[test]
     fn every_network_its_indexers_cannot_name_has_an_identity_block() {
-        use EndpointApi::{Blockbook, Blockcypher, Chronik, Esplora, UnisatOpenApi};
+        use EndpointApi::{Blockbook, Blockcypher, Chronik, Esplora, Insight, UnisatOpenApi};
         for chain in Chain::all().filter(|c| c.mainnet_counterpart() != Chain::Peercoin) {
             let by_block = chain.compatible_endpoint_apis().into_iter().any(|api| {
                 matches!(
                     api,
                     Blockbook | Blockcypher | Chronik | Esplora | UnisatOpenApi
-                )
+                ) || api == Insight && chain.uses_utxo_client()
             });
             assert!(!by_block || chain.identity_block().is_ok(), "{chain}");
         }
@@ -1292,6 +1295,7 @@ mod zcash_schedule {
 #[test]
 fn outputs_whose_spends_commit_no_amount_are_read_from_their_transactions() {
     use crate::send::account_utxo::AccountProtocol;
+    use crate::send::legacy_p2pkh::LegacyHash;
     let p2pkh = [[0x76, 0xa9, 0x14].as_slice(), &[1; 20], &[0x88, 0xac]].concat();
     let p2sh = [[0xa9, 0x14].as_slice(), &[1; 20], &[0x87]].concat();
     let witness = [
@@ -1322,10 +1326,11 @@ fn outputs_whose_spends_commit_no_amount_are_read_from_their_transactions() {
                         },
                     "{chain}"
                 ),
-                AccountProtocol::LegacyP2pkh { fork_id: None } | AccountProtocol::Decred => {
-                    assert!(legacy, "{chain}")
+                AccountProtocol::LegacyP2pkh {
+                    hash: LegacyHash::All,
                 }
-                AccountProtocol::LegacyP2pkh { fork_id: Some(_) }
+                | AccountProtocol::Decred => assert!(legacy, "{chain}"),
+                AccountProtocol::LegacyP2pkh { .. }
                 | AccountProtocol::Zcash { .. }
                 | AccountProtocol::Kaspa => {
                     assert!(!reads(&p2pkh) && !reads(&p2sh), "{chain}")

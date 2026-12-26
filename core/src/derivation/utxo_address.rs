@@ -1,8 +1,13 @@
-//! Parse fixed-fee UTXO addresses without erasing the output script type.
+//! The one reader and writer of a Bitcoin-format address and of the output
+//! script it names. [`ParsedUtxoAddress`] keeps the script type between the
+//! two.
 
+use crate::derivation::bitcoin::base58check_encode;
 use crate::derivation::error::DerivationError;
 use crate::registry::Chain;
 
+/// The output an address pays: a hash or a witness program, whatever its
+/// network. Decred's addresses name the same two hash outputs.
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) enum ParsedUtxoAddress {
     P2pkh([u8; 20]),
@@ -11,6 +16,26 @@ pub(crate) enum ParsedUtxoAddress {
 }
 
 impl ParsedUtxoAddress {
+    /// The output `script` is; `None` for one no address names.
+    fn from_script(script: &[u8]) -> Option<Self> {
+        Some(match script {
+            [0x76, 0xa9, 0x14, hash @ .., 0x88, 0xac] => Self::P2pkh(hash.try_into().ok()?),
+            [0xa9, 0x14, hash @ .., 0x87] => Self::P2sh(hash.try_into().ok()?),
+            [opcode, length, program @ ..] if usize::from(*length) == program.len() => {
+                Self::Witness {
+                    version: match opcode {
+                        0 => 0,
+                        0x51..=0x60 => opcode - 0x50,
+                        _ => return None,
+                    },
+                    program: program.to_vec(),
+                }
+            }
+            _ => return None,
+        })
+    }
+
+    /// The script the output is locked with.
     pub(crate) fn script_pubkey(&self) -> Vec<u8> {
         match self {
             Self::P2pkh(hash) => {
@@ -74,41 +99,28 @@ pub(crate) fn encode_cashaddr(
 /// witness program in its SegWit encoding. `None` for a script no address
 /// on the network names.
 pub(crate) fn script_address(chain: Chain, script: &[u8]) -> Option<String> {
-    use crate::derivation::bitcoin::base58check_encode;
+    let output = ParsedUtxoAddress::from_script(script)?;
     let Ok((p2pkh, p2sh)) = chain.fixed_utxo_address_versions() else {
-        let parsed = match script {
-            [0x76, 0xa9, 0x14, hash @ .., 0x88, 0xac] => {
-                ParsedUtxoAddress::P2pkh(hash.try_into().ok()?)
-            }
-            [0xa9, 0x14, hash @ .., 0x87] => ParsedUtxoAddress::P2sh(hash.try_into().ok()?),
-            _ => return None,
-        };
-        return encode_cashaddr(chain, &parsed).ok();
+        return encode_cashaddr(chain, &output).ok();
     };
-    match script {
-        [0x76, 0xa9, 0x14, hash @ .., 0x88, 0xac] if hash.len() == 20 => {
-            Some(base58check_encode(&[&[p2pkh], hash].concat()))
-        }
-        [0xa9, 0x14, hash @ .., 0x87] if hash.len() == 20 => {
-            Some(base58check_encode(&[&[*p2sh.first()?], hash].concat()))
-        }
-        [opcode, length, program @ ..] if usize::from(*length) == program.len() => {
-            let version = match opcode {
-                0 => 0,
-                0x51..=0x60 => opcode - 0x50,
-                _ => return None,
-            };
+    let base58 =
+        |version: u8, hash: [u8; 20]| Some(base58check_encode(&[&[version][..], &hash].concat()));
+    match output {
+        ParsedUtxoAddress::P2pkh(hash) => base58(p2pkh, hash),
+        ParsedUtxoAddress::P2sh(hash) => base58(*p2sh.first()?, hash),
+        ParsedUtxoAddress::Witness { version, program } => {
             if !chain.fixed_utxo_supports_witness(version, program.len()) {
                 return None;
             }
             let hrp = bech32::Hrp::parse(chain.fixed_utxo_segwit_hrp()?).ok()?;
             let version = bech32::Fe32::try_from(version).ok()?;
-            bech32::segwit::encode(hrp, version, program).ok()
+            bech32::segwit::encode(hrp, version, &program).ok()
         }
-        _ => None,
     }
 }
 
+/// `address` as the output it pays on `chain`, refused when it is not one of
+/// the network's.
 pub(crate) fn parse_utxo_address(
     chain: Chain,
     address: &str,
@@ -211,9 +223,13 @@ fn decode_cashaddr(address: &str, expected_prefix: &str) -> Option<ParsedUtxoAdd
         return None;
     }
     let hash = decoded.get(1..)?.try_into().ok()?;
-    match decoded.first()? {
-        0 => Some(ParsedUtxoAddress::P2pkh(hash)),
-        8 => Some(ParsedUtxoAddress::P2sh(hash)),
+    match *decoded.first()? {
+        CASHADDR_P2PKH => Some(ParsedUtxoAddress::P2pkh(hash)),
+        CASHADDR_P2SH => Some(ParsedUtxoAddress::P2sh(hash)),
         _ => None,
     }
 }
+
+#[cfg(test)]
+#[path = "tests/utxo_address.rs"]
+mod tests;

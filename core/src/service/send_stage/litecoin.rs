@@ -226,7 +226,10 @@ fn canonical_fee(
         )
     };
     let (bare, with_change) = (size(None)?, size(Some(change_script))?);
-    let rate_fee = |vsize| rate.map(|rate| fee_for_vsize(rate, vsize)).transpose();
+    let rate_fee = |vsize| {
+        rate.map(|rate| super::utxo::fee_for_vsize(rate, vsize))
+            .transpose()
+    };
     let policy_fee = |vsize: u64| -> Result<u64, SpectraBridgeError> {
         match rate_fee(vsize)? {
             Some(fee) => Ok(fee),
@@ -289,28 +292,6 @@ pub(super) fn sole_output_fee(
         None,
     )?;
     Ok(super::utxo::fee_or_static(chain, None)?.max(vsize))
-}
-
-/// Exact decimal sat/vB multiplication, rounded up once to whole satoshis.
-pub(in crate::service) fn fee_for_vsize(rate: &str, vsize: u64) -> Result<u64, SpectraBridgeError> {
-    let invalid = || SpectraBridgeError::invalid("Invalid fee rate");
-    let rate = crate::amount::decimal::canonical(rate)
-        .filter(|rate| rate != "0")
-        .ok_or_else(invalid)?;
-    let (whole, fraction) = rate.split_once('.').unwrap_or((&rate, ""));
-    let numerator: u128 = format!("{whole}{fraction}")
-        .parse()
-        .map_err(|_| invalid())?;
-    let denominator = 10u128
-        .checked_pow(fraction.len().try_into().map_err(|_| invalid())?)
-        .ok_or_else(invalid)?;
-    let product = numerator
-        .checked_mul(u128::from(vsize))
-        .ok_or_else(invalid)?;
-    let rounded = (product / denominator)
-        .checked_add(u128::from(product % denominator != 0))
-        .ok_or_else(invalid)?;
-    u64::try_from(rounded).map_err(|_| invalid())
 }
 
 #[cfg(test)]

@@ -7,10 +7,10 @@
 //! Two artifacts spending one outpoint therefore hold one key, however their
 //! indexers spelled it, and the second is refused when it is stored.
 
-use crate::api::utxo::Txid;
+use crate::api::utxo::{Txid, UtxoInput};
 use crate::registry::Chain;
 use crate::send::error::SendError;
-use crate::send::stages::{PreparedPayload, StoredSend, UtxoPreparedInput};
+use crate::send::stages::{PreparedPayload, StoredSend};
 use crate::staking::babylon::PreparedBabylon;
 
 /// A resource one signed transaction consumes.
@@ -107,6 +107,19 @@ impl Reservation {
 }
 
 impl StoredSend {
+    /// The coins of the wallet's account the transaction spends, on a network
+    /// of them.
+    pub(crate) fn account_coins(&self) -> Vec<UtxoInput> {
+        let inputs = match &self.prepared {
+            PreparedPayload::AccountTransfer(p) => &p.inputs,
+            PreparedPayload::Litecoin(p) | PreparedPayload::Peercoin(p) => &p.inputs,
+            PreparedPayload::LitecoinPegIn(p) => &p.inputs,
+            PreparedPayload::Babylon(PreparedBabylon::Stake(stake)) => &stake.inputs,
+            _ => return Vec::new(),
+        };
+        inputs.iter().map(|input| input.utxo.clone()).collect()
+    }
+
     /// Everything this artifact's transaction consumes, read from what it
     /// signs. A protocol whose transactions consume nothing a second one
     /// could (Tron's, a shielded Zcash spend's) reserves nothing.
@@ -121,25 +134,26 @@ impl StoredSend {
             public_key: *public_key,
             nonce,
         };
-        let outpoints = |inputs: &[UtxoPreparedInput]| {
-            inputs
+        let outpoints = || {
+            self.account_coins()
                 .iter()
-                .map(|input| Reservation::Outpoint {
-                    txid: input.utxo.txid,
-                    index: input.utxo.vout,
+                .map(|coin| Reservation::Outpoint {
+                    txid: coin.txid,
+                    index: coin.vout,
                 })
                 .collect()
         };
         Ok(match &self.prepared {
             PreparedPayload::Evm(p) => vec![sequence(p.nonce)],
-            PreparedPayload::AccountTransfer(p) => outpoints(&p.inputs),
-            PreparedPayload::Litecoin(p) | PreparedPayload::Peercoin(p) => outpoints(&p.inputs),
-            PreparedPayload::LitecoinPegIn(p) => outpoints(&p.inputs),
+            PreparedPayload::AccountTransfer(_)
+            | PreparedPayload::Litecoin(_)
+            | PreparedPayload::Peercoin(_)
+            | PreparedPayload::LitecoinPegIn(_) => outpoints(),
             // A stake spends its coins; its registration's Babylon sequence
             // is Babylon's own to refuse twice. An unbonding or withdrawal
             // spends the one output it names.
             PreparedPayload::Babylon(p) => match p {
-                PreparedBabylon::Stake(stake) => outpoints(&stake.inputs),
+                PreparedBabylon::Stake(_) => outpoints(),
                 PreparedBabylon::Unbond(unbond) => vec![Reservation::Outpoint {
                     txid: unbond.staking_txid,
                     index: unbond.staking_index,
@@ -169,9 +183,7 @@ impl StoredSend {
                 .iter()
                 .map(|image| Ok(Reservation::KeyImage(hex::FromHex::from_hex(image)?)))
                 .collect::<Result<_, SendError>>()?,
-            PreparedPayload::Near {
-                public_key, nonce, ..
-            } => vec![access_key(public_key, *nonce)],
+            PreparedPayload::Near(p) => vec![access_key(&p.public_key, p.nonce)],
             PreparedPayload::NearFunctionCall(p) => vec![access_key(&p.public_key, p.nonce)],
             PreparedPayload::NearDeleteKey(p) => vec![access_key(&p.public_key, p.nonce)],
             PreparedPayload::Ton { seqno, .. } => vec![sequence(u64::from(*seqno))],

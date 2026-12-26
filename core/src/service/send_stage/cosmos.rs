@@ -1,11 +1,12 @@
-//! Cosmos SDK networks: building, revalidating, signing and expiring a
-//! transfer of the network's own coin, and its send preview.
+//! Cosmos SDK networks: building a transfer of the network's own coin,
+//! revalidating, signing and expiring a staged transaction, and a transfer's
+//! send preview.
 use std::sync::Arc;
 
 use super::protocols::{StagedAmount, fee_within_review};
 use super::*;
 use crate::api::cosmos_rest::{CosmosAccount, CosmosClient};
-use crate::send::cosmos::{CosmosTransferTerms, PreparedCosmosTransfer};
+use crate::send::cosmos::{CosmosMessage, CosmosTerms, PreparedCosmosTransaction};
 use crate::send::payload::SignedPayload;
 use crate::send::payment_memo::PaymentMemo;
 use crate::send::preview_types::SendPreview;
@@ -112,7 +113,7 @@ pub(in crate::service) async fn existing_account(
 /// The gas limit a transfer needs, from a node's simulation of it.
 async fn transfer_gas_limit(
     client: &CosmosClient,
-    unpriced: &PreparedCosmosTransfer,
+    unpriced: &PreparedCosmosTransaction,
 ) -> Result<u64, SpectraBridgeError> {
     let used = client.simulate(&unpriced.simulation_bytes()).await?;
     if used > MAX_TRANSFER_GAS {
@@ -149,10 +150,12 @@ impl WalletService {
         let height = client.fetch_latest_height().await?;
         let timeout_blocks = chain.cosmos_timeout_blocks()?;
         let memo = PaymentMemo::text(request.memo.as_ref(), chain)?;
-        let terms = |gas_limit: u64, fee: u128| CosmosTransferTerms {
+        let terms = |gas_limit: u64, fee: u128| CosmosTerms {
             sender,
-            recipient: &request.to_address,
-            amount: staged.amount,
+            message: CosmosMessage::Send {
+                recipient: request.to_address.clone(),
+                amount: staged.amount,
+            },
             memo,
             account_number: account.account_number,
             sequence: account.sequence,
@@ -160,8 +163,7 @@ impl WalletService {
             fee,
             timeout_height: height + timeout_blocks,
         };
-        let unpriced =
-            crate::send::cosmos::prepare_transfer(chain, terms(UNSIMULATED_TRANSFER_GAS, 0))?;
+        let unpriced = crate::send::cosmos::prepare(chain, terms(UNSIMULATED_TRANSFER_GAS, 0))?;
         let fees = self
             .cosmos_client(chain, &[EndpointCapability::Fee])
             .await?;
@@ -188,7 +190,7 @@ impl WalletService {
                 [symbol, required.as_str(), symbol],
             ));
         }
-        let prepared = crate::send::cosmos::prepare_transfer(chain, terms(gas_limit, fee))?;
+        let prepared = crate::send::cosmos::prepare(chain, terms(gas_limit, fee))?;
         request.fee_amount = Some(crate::amount::decimal::from_units(
             fee,
             u32::from(chain.native_decimals()),
@@ -196,7 +198,7 @@ impl WalletService {
         Ok(PreparedPayload::Cosmos(prepared))
     }
 
-    /// Recheck a prepared transfer against the chain: the same network and
+    /// Recheck a prepared transaction against the chain: the same network and
     /// account, the sequence still next, the coin to pay for it, and a
     /// timeout height still ahead.
     pub(super) async fn validate_cosmos_state(
@@ -235,7 +237,8 @@ impl WalletService {
             ));
         }
         let required = prepared
-            .amount
+            .message
+            .spends()
             .checked_add(prepared.fee)
             .ok_or_else(|| SpectraBridgeError::failure("Amount overflow"))?;
         if client.fetch_spendable(chain, &prepared.sender).await? < required {
@@ -283,7 +286,7 @@ impl WalletService {
         .await
     }
 
-    /// Whether a signed transfer that a status read did not find landed: a
+    /// Whether a signed transaction that a status read did not find landed: a
     /// verified node whose state is at or past the transaction's timeout
     /// height, and which holds the sender's sequence there at the
     /// transaction's ([`CosmosClient::fetch_account_at_height`]), proves it
@@ -388,12 +391,14 @@ impl WalletService {
                 };
                 let timeout_height = height + chain.cosmos_timeout_blocks()?;
                 let priced = async |amount: u128| {
-                    let unpriced = crate::send::cosmos::prepare_transfer(
+                    let unpriced = crate::send::cosmos::prepare(
                         chain,
-                        CosmosTransferTerms {
+                        CosmosTerms {
                             sender: address,
-                            recipient: &recipient,
-                            amount,
+                            message: CosmosMessage::Send {
+                                recipient: recipient.clone(),
+                                amount,
+                            },
                             memo,
                             account_number: account.account_number,
                             sequence: account.sequence,

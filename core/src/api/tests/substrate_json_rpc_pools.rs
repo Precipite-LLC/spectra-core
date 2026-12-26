@@ -532,7 +532,7 @@ async fn unbond_limit_reads_the_pools_stake_and_nomination() {
     let snapshot = client.nomination_pool_snapshot(&[7; 32]).await.unwrap();
     assert_eq!(
         unbond_limit(&client).await.pool_minimum,
-        snapshot.context.runtime.existential_deposit
+        snapshot.pinned.context.runtime.existential_deposit
     );
 }
 
@@ -555,7 +555,7 @@ async fn rewards_are_payable_while_the_reward_account_keeps_its_deposit_and_free
     assert!(!payable(39_999_999_999, 10_000_000_000).await);
     // Without a freeze it keeps the existential deposit.
     let snapshot = client.nomination_pool_snapshot(&[7; 32]).await.unwrap();
-    let deposit = snapshot.context.runtime.existential_deposit;
+    let deposit = snapshot.pinned.context.runtime.existential_deposit;
     assert!(payable(30_000_000_000 + deposit, 0).await);
     assert!(!payable(30_000_000_000 + deposit - 1, 0).await);
     state.lock().unwrap().pending_rewards = 0;

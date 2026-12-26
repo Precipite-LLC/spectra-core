@@ -159,14 +159,12 @@ async fn stated_decimals(
                 .copied()
                 .or_decode("asset decimals unavailable")
         }
-        Chain::Sui => SuiClient::new(servers)
-            .fetch_coin_decimals(contract)
-            .await
-            .or_decode("coin decimals unavailable"),
-        Chain::Aptos => AptosClient::new(servers)
-            .fetch_token_decimals(contract)
-            .await
-            .or_decode("token decimals unavailable"),
+        Chain::Sui => SuiClient::new(servers).coin_decimals(contract).await,
+        Chain::Aptos => {
+            AptosClient::new(servers)
+                .fetch_token_decimals(contract)
+                .await
+        }
         Chain::Starknet => {
             let token = crate::derivation::starknet::decode_address(chain, contract)
                 .map_err(ApiError::invalid)?;

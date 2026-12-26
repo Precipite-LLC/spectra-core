@@ -58,10 +58,11 @@ fn b58(key: &[u8; 32]) -> String {
 }
 
 impl PreparedSolanaTokenTransfer {
-    /// Read the mint and every account the transfer touches, and refuse what
-    /// the network would refuse or what would not arrive as reviewed: the
-    /// sender's SOL is read too, and must pay the fee and the rent of the
-    /// recipient's account when the transfer opens it.
+    /// Read the mint and every token account the transfer touches, to a
+    /// `recipient` [`super::solana::plan_transfer`] found to be a wallet, and
+    /// refuse what the network would refuse or what would not arrive as
+    /// reviewed: the sender's SOL is read too, and must pay the fee and the
+    /// rent of the recipient's account when the transfer opens it.
     pub(crate) async fn plan(
         client: &SolanaClient,
         owner: &[u8; 32],
@@ -79,7 +80,6 @@ impl PreparedSolanaTokenTransfer {
         }
         let mint_key = decode_b58_32(mint)?;
         let program = transfer_mint.program;
-        super::solana::recipient_is_a_wallet(client, recipient).await?;
         let source = derive_associated_token_account(owner, &mint_key, &program)?;
         let destination = derive_associated_token_account(recipient, &mint_key, &program)?;
         let belongs = |account: &TransferTokenAccount, holder: &[u8; 32]| {

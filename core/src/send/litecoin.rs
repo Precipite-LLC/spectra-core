@@ -1,27 +1,27 @@
 //! Litecoin transparent transactions: P2PKH and native/nested P2WPKH inputs.
 
 use bitcoin::script::Script;
-use bitcoin::secp256k1::{Secp256k1, SecretKey};
 use bitcoin::transaction::Version;
-use bitcoin::{CompressedPublicKey, ScriptBuf, Sequence};
+use bitcoin::{ScriptBuf, Sequence};
 
-pub(crate) use super::bitcoin::InputKind;
+use super::bitcoin::{public_key, validate_key};
+use crate::derivation::types::BitcoinScriptType;
 use crate::derivation::utxo_address::parse_utxo_address;
 use crate::registry::Chain;
 use crate::send::error::SendError;
 
 /// A Litecoin input's kind: a key's P2PKH or P2WPKH, nested or native.
 /// Litecoin wallets hold no Taproot key.
-fn litecoin_kind(script: &Script) -> Result<InputKind, SendError> {
-    match InputKind::from_script(script)? {
-        InputKind::P2tr => Err(SendError::Invalid(
+fn litecoin_kind(script: &Script) -> Result<BitcoinScriptType, SendError> {
+    match BitcoinScriptType::from_script(script)? {
+        BitcoinScriptType::P2tr => Err(SendError::Invalid(
             "Litecoin sender must be P2PKH, P2WPKH or P2SH-P2WPKH".into(),
         )),
         kind => Ok(kind),
     }
 }
 
-fn sender_script(chain: Chain, sender: &str) -> Result<(InputKind, ScriptBuf), SendError> {
+fn sender_script(chain: Chain, sender: &str) -> Result<(BitcoinScriptType, ScriptBuf), SendError> {
     if !matches!(chain, Chain::Litecoin | Chain::LitecoinTestnet) {
         return Err(SendError::Invalid("expected a Litecoin network".into()));
     }
@@ -36,12 +36,7 @@ pub(crate) fn validate_ltc_sender(
     private_key_bytes: &[u8],
 ) -> Result<(), SendError> {
     let (kind, script) = sender_script(chain, sender)?;
-    let secret = SecretKey::from_slice(private_key_bytes).map_err(SendError::invalid)?;
-    let key = CompressedPublicKey(bitcoin::secp256k1::PublicKey::from_secret_key(
-        &Secp256k1::new(),
-        &secret,
-    ));
-    kind.validate_key(&script, &key)
+    validate_key(kind, &script, &public_key(private_key_bytes)?.1)
 }
 
 /// Validate provider amounts against Litecoin Core's consensus MoneyRange
@@ -138,13 +133,11 @@ pub(crate) fn sign_ltc_inputs_with_output_script(
     let change = super::accounting::checked_change([total], amount_sat, fee_sat)?;
     let (change_kind, change_script) = sender_script(chain, change_address)?;
     let change_dust = litecoin_dust_threshold(chain, change_script.as_bytes())?;
-    let secp = Secp256k1::new();
-    let change_secret = SecretKey::from_slice(change_private_key).map_err(SendError::invalid)?;
-    let change_key = CompressedPublicKey(bitcoin::secp256k1::PublicKey::from_secret_key(
-        &secp,
-        &change_secret,
-    ));
-    change_kind.validate_key(&change_script, &change_key)?;
+    validate_key(
+        change_kind,
+        &change_script,
+        &public_key(change_private_key)?.1,
+    )?;
 
     for input in inputs {
         litecoin_kind(Script::from_bytes(&input.utxo.script_pubkey))?;

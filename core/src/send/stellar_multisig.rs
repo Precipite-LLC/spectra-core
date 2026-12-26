@@ -12,13 +12,16 @@
 //! here: one that does not come out byte for byte the same carries
 //! something no review here shows, and is refused.
 
-use ed25519_dalek::{Signer, SigningKey, Verifier, VerifyingKey};
+use ed25519_dalek::{SigningKey, Verifier, VerifyingKey};
 
 use crate::api::horizon::{MAX_SIGNERS, StellarSigners};
 use crate::derivation::primitives::ByteReader;
 use crate::derivation::stellar::{address_from_public_key, decode_stellar_address};
 use crate::send::error::SendError;
 use crate::send::payment_memo::StellarMemo;
+use crate::send::stellar::{
+    StellarOperation, StellarSignature, StellarTransaction, envelope_xdr, transaction_hash,
+};
 
 /// A payment of lumens, every field but the signatures.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -26,7 +29,6 @@ pub(crate) struct StellarPayment {
     pub source: [u8; 32],
     pub fee: u32,
     pub sequence: i64,
-    pub min_time: u64,
     pub max_time: u64,
     pub memo: Option<OwnedMemo>,
     pub destination: [u8; 32],
@@ -48,6 +50,14 @@ impl OwnedMemo {
         })
     }
 
+    /// The memo as the transaction encodes it.
+    fn memo(&self) -> StellarMemo<'_> {
+        match self {
+            Self::Text(text) => StellarMemo::Text(text),
+            Self::Id(id) => StellarMemo::Id(*id),
+        }
+    }
+
     pub(crate) fn text(&self) -> String {
         match self {
             Self::Text(text) => text.clone(),
@@ -56,65 +66,28 @@ impl OwnedMemo {
     }
 }
 
-/// One `DecoratedSignature`.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct StellarSignature {
-    pub hint: [u8; 4],
-    pub signature: Vec<u8>,
-}
-
-fn xdr_bytes(out: &mut Vec<u8>, data: &[u8]) {
-    out.extend((data.len() as u32).to_be_bytes());
-    out.extend(data);
-    out.resize(out.len() + (4 - data.len() % 4) % 4, 0);
-}
-
 impl StellarPayment {
     /// The `Transaction` XDR.
     pub(crate) fn tx(&self) -> Result<Vec<u8>, SendError> {
-        let mut tx = Vec::new();
-        tx.extend(0u32.to_be_bytes()); // MuxedAccount KEY_TYPE_ED25519
-        tx.extend(self.source);
-        tx.extend(self.fee.to_be_bytes());
-        tx.extend(self.sequence.to_be_bytes());
-        tx.extend(1u32.to_be_bytes()); // PRECOND_TIME
-        tx.extend(self.min_time.to_be_bytes());
-        tx.extend(self.max_time.to_be_bytes());
-        match &self.memo {
-            None => tx.extend(0u32.to_be_bytes()),
-            Some(OwnedMemo::Text(text)) => {
-                if text.is_empty() || text.len() > 28 {
-                    return Err(SendError::invalid("A text memo is 1 to 28 bytes of text."));
-                }
-                tx.extend(1u32.to_be_bytes());
-                xdr_bytes(&mut tx, text.as_bytes());
-            }
-            Some(OwnedMemo::Id(id)) => {
-                tx.extend(2u32.to_be_bytes());
-                tx.extend(id.to_be_bytes());
-            }
+        StellarTransaction {
+            source: &self.source,
+            fee: self.fee,
+            sequence: self.sequence,
+            max_time: self.max_time,
+            memo: self.memo.as_ref().map(OwnedMemo::memo),
+            operation: StellarOperation::Payment {
+                to: &self.destination,
+                asset: None,
+                stroops: self.stroops,
+            },
         }
-        tx.extend(1u32.to_be_bytes()); // one operation
-        tx.extend(0u32.to_be_bytes()); // no operation source
-        tx.extend(1u32.to_be_bytes()); // PAYMENT
-        tx.extend(0u32.to_be_bytes()); // destination: KEY_TYPE_ED25519
-        tx.extend(self.destination);
-        tx.extend(0u32.to_be_bytes()); // ASSET_TYPE_NATIVE
-        if self.stroops <= 0 {
-            return Err(SendError::invalid("A payment's amount is above zero."));
-        }
-        tx.extend(self.stroops.to_be_bytes());
-        tx.extend(0u32.to_be_bytes()); // ext
-        Ok(tx)
+        .xdr()
     }
 
     /// The hash each signer signs, which is the transaction's id, on the
     /// network `passphrase` names.
     pub(crate) fn hash(&self, passphrase: &str) -> Result<[u8; 32], SendError> {
-        Ok(super::stellar::transaction_hash(
-            passphrase.as_bytes(),
-            &self.tx()?,
-        ))
+        Ok(transaction_hash(passphrase.as_bytes(), &self.tx()?))
     }
 
     /// The envelope with `signatures`, as the network takes it.
@@ -124,14 +97,7 @@ impl StellarPayment {
                 "An envelope carries at most 20 signatures.",
             ));
         }
-        let mut envelope = 2u32.to_be_bytes().to_vec(); // ENVELOPE_TYPE_TX
-        envelope.extend(self.tx()?);
-        envelope.extend((signatures.len() as u32).to_be_bytes());
-        for signature in signatures {
-            envelope.extend(signature.hint);
-            xdr_bytes(&mut envelope, &signature.signature);
-        }
-        Ok(envelope)
+        Ok(envelope_xdr(&self.tx()?, signatures))
     }
 }
 
@@ -170,10 +136,11 @@ pub(crate) fn decode(
     let source = reader.key()?;
     let fee = reader.u32_be()?;
     let sequence = reader.u64_be()? as i64;
-    if reader.u32_be()? != 1 {
+    // Time bounds, with no earliest time.
+    if reader.u32_be()? != 1 || reader.u64_be()? != 0 {
         return Err(unread());
     }
-    let (min_time, max_time) = (reader.u64_be()?, reader.u64_be()?);
+    let max_time = reader.u64_be()?;
     let memo = match reader.u32_be()? {
         0 => None,
         1 => Some(OwnedMemo::Text(
@@ -210,7 +177,6 @@ pub(crate) fn decode(
         source,
         fee,
         sequence,
-        min_time,
         max_time,
         memo,
         destination,
@@ -228,12 +194,10 @@ pub(crate) fn sign(
     passphrase: &str,
     seed: &[u8; 32],
 ) -> Result<StellarSignature, SendError> {
-    let key = SigningKey::from_bytes(seed);
-    let public = key.verifying_key().to_bytes();
-    Ok(StellarSignature {
-        hint: public[28..].try_into().expect("4 bytes"),
-        signature: key.sign(&payment.hash(passphrase)?).to_bytes().to_vec(),
-    })
+    Ok(StellarSignature::sign(
+        &payment.hash(passphrase)?,
+        &SigningKey::from_bytes(seed),
+    ))
 }
 
 /// The signer key whose signature `signature` is: one of `signers`' keys

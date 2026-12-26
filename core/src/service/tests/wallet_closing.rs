@@ -43,6 +43,27 @@ fn an_xrp_account_with_nothing_blocking_deletes_for_one_owner_reserve() {
     );
 }
 
+/// The ledger burns the whole fee a deletion states, so an owner reserve one
+/// server puts just under the balance is refused rather than signed.
+#[test]
+fn an_xrp_account_does_not_close_for_a_fee_past_the_ceiling() {
+    let mut state = xrp_state();
+    state.reserve_increment = 2_000_000;
+    assert_eq!(
+        xrp_deletion(&state, DESTINATION, false).unwrap().4,
+        2_000_000
+    );
+    for fee in [2_000_001, 24_999_999] {
+        state.reserve_increment = fee;
+        assert_eq!(
+            refusal(xrp_deletion(&state, DESTINATION, false)),
+            format!(
+                "The XRP Ledger asks a fee of {fee} drops, above the 2000000 Spectra pays at most"
+            )
+        );
+    }
+}
+
 /// A sponsored account closes only into its sponsor, freeing no base reserve
 /// of its own, and one that sponsors others does not close.
 #[test]

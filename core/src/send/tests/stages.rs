@@ -92,7 +92,6 @@ mod nft_tests {
             },
             prepared,
             submission: None,
-            substrate_verified_through: None,
             icp_staking_receipts: vec![],
         };
         reseal(&mut stored);
@@ -468,7 +467,6 @@ mod zcash_shielded_tests {
             },
             prepared: PreparedPayload::ZcashShielded(prepared),
             submission: None,
-            substrate_verified_through: None,
             icp_staking_receipts: vec![],
         };
         reseal(&mut stored);
@@ -611,6 +609,223 @@ mod zcash_shielded_tests {
     }
 }
 
+mod own_account_operation_tests {
+    use super::*;
+    use crate::registry::Chain;
+    use crate::send::cosmos::{CosmosMessage, CosmosTerms};
+    use crate::send::substrate::PreparedSubstrateTransaction;
+    use crate::store::wallet_domain::TransactionKind;
+
+    const SENDER: [u8; 32] = [3; 32];
+    const OTHERS: [[u8; 32]; 2] = [[1; 32], [5; 32]];
+
+    /// `operation` of `account`'s own, stating `amount`, as its build stores
+    /// it.
+    fn stored(
+        chain: Chain,
+        account: String,
+        amount: &str,
+        operation: WalletOperation,
+        prepared: PreparedPayload,
+    ) -> StoredSend {
+        let request = crate::send::SendExecutionRequest {
+            chain_id: chain,
+            wallet_id: "wallet".into(),
+            to_address: account.clone(),
+            amount_str: amount.into(),
+            contract_address: None,
+            token_standard: None,
+            token_decimals: None,
+            fee_rate_svb: None,
+            fee_sat: None,
+            gas_budget: None,
+            fee_amount: None,
+            evm_overrides: None,
+            memo: None,
+            coins: Vec::new(),
+            additional_payments: Vec::new(),
+            fee_priority: None,
+            expires_at: None,
+        };
+        StoredSend::prepared(
+            NewArtifact {
+                request,
+                prepared,
+                sender: account,
+                asset: chain.coin_symbol().into(),
+                symbol: chain.coin_symbol().into(),
+                staking: None,
+                operation: Some(operation),
+                review: SendArtifactReview::default(),
+                signing_payload_hex: String::new(),
+            },
+            |_, _| ReviewValues::default(),
+        )
+        .unwrap()
+    }
+
+    /// Whether `edit`, resealed, leaves a send its operation still describes.
+    fn stands(stored: &StoredSend, edit: impl FnOnce(&mut StoredSend)) -> bool {
+        let mut edited = stored.clone();
+        edit(&mut edited);
+        reseal(&mut edited);
+        edited.validate().is_ok()
+    }
+
+    /// The `cancel_as_multi` of the operation on `hash` at `timepoint`.
+    fn cancel(timepoint: (u32, u32), hash: [u8; 32]) -> Vec<u8> {
+        let pallet = crate::api::substrate_json_rpc::multisig::MultisigPallet {
+            index: 41,
+            as_multi: 1,
+            approve_as_multi: 2,
+            cancel_as_multi: 3,
+            deposit_base: 0,
+            deposit_factor: 0,
+            max_signatories: 100,
+        };
+        crate::send::substrate_multisig::cancel_as_multi(&pallet, 2, &OTHERS, timepoint, &hash)
+    }
+
+    /// A cancellation is `cancel_as_multi` of the operation its review
+    /// names and nothing else: not of another account, transfer or
+    /// timepoint, nor any other call.
+    #[test]
+    fn a_cancellation_ends_the_operation_its_review_names() {
+        use crate::derivation::primitives::encode_ss58;
+        let chain = Chain::Polkadot;
+        let address = |key: &[u8; 32]| encode_ss58(key, chain.ss58_prefix().unwrap());
+        let account = address(&crate::derivation::substrate_multisig::account_id(
+            &[OTHERS[0], SENDER, OTHERS[1]],
+            2,
+        ));
+        let prepared = PreparedSubstrateTransaction {
+            runtime: crate::api::substrate_json_rpc::tests::runtime_fixture(chain),
+            sender: SENDER,
+            call_data: cancel((123, 2), [7; 32]),
+            nonce: 0,
+            amount: 0,
+            asset: None,
+            fee: 10_000_000,
+            finalized_number: 200,
+            finalized_hash: [0x11; 32],
+            era_period: 512,
+        };
+        let cancellation = stored(
+            chain,
+            address(&SENDER),
+            "0.20152",
+            WalletOperation::CancelMultisig {
+                session_id: "session".into(),
+                account,
+                transaction: format!("0x{}", "07".repeat(32)),
+                timepoint: "123-2".into(),
+                deposit: "0.20152".into(),
+            },
+            PreparedPayload::Substrate(prepared),
+        );
+        assert_eq!(cancellation.view.kind(), TransactionKind::CancelSend);
+        let fee = cancellation.view.review.network_fee.clone().unwrap();
+        assert_eq!((fee.amount.as_str(), fee.bound), ("0.001", FeeBound::Exact));
+        assert!(stands(&cancellation, |_| {}));
+        fn call(stored: &mut StoredSend) -> &mut PreparedSubstrateTransaction {
+            match &mut stored.prepared {
+                PreparedPayload::Substrate(prepared) => prepared,
+                _ => unreachable!(),
+            }
+        }
+        for (name, call_data) in [
+            ("another timepoint", cancel((123, 3), [7; 32])),
+            ("another transfer", cancel((123, 2), [8; 32])),
+            (
+                "a longer call",
+                [cancel((123, 2), [7; 32]), vec![0]].concat(),
+            ),
+            ("no call", vec![41, 3]),
+        ] {
+            assert!(
+                !stands(&cancellation, |s| call(s).call_data = call_data),
+                "{name}"
+            );
+        }
+        assert!(!stands(&cancellation, |s| call(s).amount = 1));
+        assert!(!stands(&cancellation, |s| call(s).sender = OTHERS[0]));
+        assert!(!stands(&cancellation, |s| {
+            s.view.amount = "1".into();
+            s.request.amount_str = "1".into();
+        }));
+        assert!(!stands(&cancellation, |s| {
+            let Some(WalletOperation::CancelMultisig { account, .. }) = &mut s.view.operation
+            else {
+                unreachable!()
+            };
+            *account = address(&OTHERS[0]);
+        }));
+        assert!(!stands(&cancellation, |s| {
+            s.view.recipient = address(&OTHERS[0]);
+            s.request.to_address = address(&OTHERS[0]);
+        }));
+    }
+
+    /// A claim is Babylon's one message for it, from the account it pays,
+    /// for the rewards its review states.
+    #[test]
+    fn a_claim_withdraws_rewards_and_pays_no_one() {
+        let chain = Chain::Babylon;
+        let account = crate::derivation::cosmos::encode_address(chain, &[7; 20]).unwrap();
+        let prepared = |message: CosmosMessage, memo: &str| {
+            PreparedPayload::Cosmos(
+                crate::send::cosmos::prepare(
+                    chain,
+                    CosmosTerms {
+                        sender: &account,
+                        message,
+                        memo,
+                        account_number: 1,
+                        sequence: 2,
+                        gas_limit: 210_000,
+                        fee: 420,
+                        timeout_height: 1_000,
+                    },
+                )
+                .unwrap(),
+            )
+        };
+        let claim = stored(
+            chain,
+            account.clone(),
+            "12.5",
+            WalletOperation::ClaimStakingRewards {
+                rewards: "12.5".into(),
+            },
+            prepared(CosmosMessage::WithdrawStakingRewards, ""),
+        );
+        assert_eq!(claim.view.kind(), TransactionKind::ClaimRewards);
+        let fee = claim.view.review.network_fee.clone().unwrap();
+        assert_eq!(
+            (fee.amount.as_str(), fee.bound),
+            ("0.00042", FeeBound::Exact)
+        );
+        assert!(stands(&claim, |_| {}));
+        let payment = CosmosMessage::Send {
+            recipient: account.clone(),
+            amount: 12_500_000,
+        };
+        for (name, payload) in [
+            ("a payment", prepared(payment, "")),
+            (
+                "a memo",
+                prepared(CosmosMessage::WithdrawStakingRewards, "104857600"),
+            ),
+        ] {
+            assert!(!stands(&claim, |s| s.prepared = payload), "{name}");
+        }
+        assert!(!stands(&claim, |s| {
+            s.view.amount = "99".into();
+            s.request.amount_str = "99".into();
+        }));
+    }
+}
+
 mod near_storage_refund_tests {
     use super::*;
     use crate::send::near::PreparedNearFunctionCall;
@@ -689,7 +904,6 @@ mod near_storage_refund_tests {
             },
             prepared,
             submission: None,
-            substrate_verified_through: None,
             icp_staking_receipts: vec![],
         };
         reseal(&mut stored);
@@ -766,34 +980,38 @@ mod exact_amount_tests {
     #[test]
     fn prepared_big_integers_are_exact_strings() {
         let yocto = 10u128.pow(24) + 1;
-        let near = PreparedPayload::Near {
-            public_key: [1; 32],
-            nonce: 7,
-            block_hash: [2; 32],
-            amount: yocto,
-            token_contract: Some("usdt.near".into()),
-            fee_budget: yocto + 1,
-            registration_deposit: Some(yocto + 2),
+        let near = |registration_deposit| {
+            PreparedPayload::Near(
+                crate::send::near::PreparedNearTransfer::prepare(
+                    "alice.near",
+                    [1; 32],
+                    7,
+                    "bob.near",
+                    yocto,
+                    Some(crate::send::near::PreparedNearToken {
+                        contract: "usdt.near".into(),
+                        gas: 1,
+                        registration_deposit,
+                    }),
+                    [2; 32],
+                    yocto + 1,
+                )
+                .unwrap(),
+            )
         };
-        let json = serde_json::to_value(&near).unwrap();
+        let json = serde_json::to_value(near(Some(yocto + 2))).unwrap();
         let fields = &json["Near"];
         assert_eq!(fields["amount"], yocto.to_string());
         assert_eq!(fields["fee_budget"], (yocto + 1).to_string());
-        assert_eq!(fields["registration_deposit"], (yocto + 2).to_string());
+        assert_eq!(
+            fields["token"]["registration_deposit"],
+            (yocto + 2).to_string()
+        );
         let read: PreparedPayload = serde_json::from_value(json.clone()).unwrap();
         assert_eq!(serde_json::to_value(&read).unwrap(), json);
 
-        let unregistered = PreparedPayload::Near {
-            public_key: [1; 32],
-            nonce: 7,
-            block_hash: [2; 32],
-            amount: 1,
-            token_contract: None,
-            fee_budget: 1,
-            registration_deposit: None,
-        };
-        let json = serde_json::to_value(&unregistered).unwrap();
-        assert!(json["Near"]["registration_deposit"].is_null());
+        let json = serde_json::to_value(near(None)).unwrap();
+        assert!(json["Near"]["token"]["registration_deposit"].is_null());
         assert!(serde_json::from_value::<PreparedPayload>(json).is_ok());
     }
 }
@@ -885,7 +1103,6 @@ mod monero_tests {
                 encrypted_plan: "{}".into(),
             }),
             submission: None,
-            substrate_verified_through: None,
             icp_staking_receipts: vec![],
         };
         reseal(&mut stored);
@@ -1024,7 +1241,6 @@ mod transfer_binding_tests {
             },
             prepared,
             submission: None,
-            substrate_verified_through: None,
             icp_staking_receipts: vec![],
         };
         reseal(&mut stored);
@@ -1491,53 +1707,83 @@ mod transfer_binding_tests {
         );
     }
 
+    /// A NEAR transfer as a build prepares one.
+    fn near_transfer(
+        signer: &str,
+        recipient: &str,
+        amount: u128,
+        token: Option<(&str, u64, Option<u128>)>,
+        fee_budget: u128,
+    ) -> PreparedPayload {
+        PreparedPayload::Near(
+            crate::send::near::PreparedNearTransfer::prepare(
+                signer,
+                [1; 32],
+                3,
+                recipient,
+                amount,
+                token.map(|(contract, gas, registration_deposit)| {
+                    crate::send::near::PreparedNearToken {
+                        contract: contract.into(),
+                        gas,
+                        registration_deposit,
+                    }
+                }),
+                [2; 32],
+                fee_budget,
+            )
+            .unwrap(),
+        )
+    }
+
+    /// Another byte in the message a NEAR transfer signs, its fields as
+    /// they were.
+    fn another_near_message(stored: &mut StoredSend) {
+        match &mut stored.prepared {
+            PreparedPayload::Near(prepared) => *prepared.message.last_mut().unwrap() ^= 1,
+            _ => unreachable!(),
+        }
+    }
+
+    /// A NEAR transfer's payload names its sender, recipient, amount and
+    /// fee, and holds the message those encode to.
     #[test]
     fn a_near_transfer_pays_what_its_view_shows() {
+        const NEAR: u128 = 1_500_000_000_000_000_000_000_000;
+        const FEE: u128 = 1_000_000_000_000_000_000;
         let stored = transfer(
             Chain::Near,
             ("alice.near", "bob.near", "1.5"),
             None,
-            Some((1_000_000_000_000_000_000, FeeBound::AtMost)),
-            PreparedPayload::Near {
-                public_key: [1; 32],
-                nonce: 3,
-                block_hash: [2; 32],
-                amount: 1_500_000_000_000_000_000_000_000,
-                token_contract: None,
-                fee_budget: 1_000_000_000_000_000_000,
-                registration_deposit: None,
-            },
+            Some((FEE, FeeBound::AtMost)),
+            near_transfer("alice.near", "bob.near", NEAR, None, FEE),
         );
-        let near = |s: &mut StoredSend,
-                    change: &dyn Fn(&mut u128, &mut Option<String>, &mut u128)| {
-            match &mut s.prepared {
-                PreparedPayload::Near {
-                    amount,
-                    token_contract,
-                    fee_budget,
-                    ..
-                } => change(amount, token_contract, fee_budget),
-                _ => unreachable!(),
-            }
-        };
         bound(
             &stored,
-            false,
+            true,
             &[
-                ("another amount", &|s| near(s, &|amount, _, _| *amount += 1)),
+                ("another sender", &|s| {
+                    s.prepared = near_transfer("mallory.near", "bob.near", NEAR, None, FEE)
+                }),
+                ("another recipient", &|s| {
+                    s.prepared = near_transfer("alice.near", "mallory.near", NEAR, None, FEE)
+                }),
+                ("another amount", &|s| {
+                    s.prepared = near_transfer("alice.near", "bob.near", NEAR + 1, None, FEE)
+                }),
                 ("a token sent instead", &|s| {
-                    near(s, &|_, token, _| {
-                        *token = Some("usdt.tether-token.near".into())
-                    })
+                    let token = Some(("usdt.tether-token.near", 30_000_000_000_000, None));
+                    s.prepared = near_transfer("alice.near", "bob.near", NEAR, token, FEE)
                 }),
                 ("a fee above the review", &|s| {
-                    near(s, &|_, _, fee| *fee += 1)
+                    s.prepared = near_transfer("alice.near", "bob.near", NEAR, None, FEE + 1)
                 }),
+                ("another message", &another_near_message),
             ],
         );
     }
 
-    fn cosmos(stored: &mut StoredSend) -> &mut crate::send::cosmos::PreparedCosmosTransfer {
+    fn cosmos(stored: &mut StoredSend) -> &mut crate::send::cosmos::PreparedCosmosTransaction {
         match &mut stored.prepared {
             PreparedPayload::Cosmos(prepared) => prepared,
             _ => unreachable!(),
@@ -1546,21 +1792,25 @@ mod transfer_binding_tests {
 
     #[test]
     fn a_cosmos_transfer_pays_what_its_view_shows() {
+        use crate::send::cosmos::CosmosMessage;
         let chain = Chain::CosmosHub;
         let network = chain.cosmos_network().unwrap();
         let sender = "cosmos19rl4cm2hmr8afy4kldpxz3fka4jguq0auqdal4";
         let recipient = "cosmos1tehv5km5e9y706rc2gzk9yyun9dljjjnvyt3u0";
+        let paying = |recipient: &str, amount| CosmosMessage::Send {
+            recipient: recipient.into(),
+            amount,
+        };
         let stored = transfer(
             chain,
             (sender, recipient, "1.5"),
             None,
             Some((5_000, FeeBound::Exact)),
-            PreparedPayload::Cosmos(crate::send::cosmos::PreparedCosmosTransfer {
+            PreparedPayload::Cosmos(crate::send::cosmos::PreparedCosmosTransaction {
                 chain_id: network.chain_id.into(),
                 sender: sender.into(),
-                recipient: recipient.into(),
                 denom: network.denom.into(),
-                amount: 1_500_000,
+                message: paying(recipient, 1_500_000),
                 memo: String::new(),
                 account_number: 1,
                 sequence: 2,
@@ -1574,9 +1824,14 @@ mod transfer_binding_tests {
             true,
             &[
                 ("another recipient", &|s| {
-                    cosmos(s).recipient = sender.into()
+                    cosmos(s).message = paying(sender, 1_500_000)
                 }),
-                ("another amount", &|s| cosmos(s).amount += 1),
+                ("another amount", &|s| {
+                    cosmos(s).message = paying(recipient, 1_500_001)
+                }),
+                ("a claim of rewards in its place", &|s| {
+                    cosmos(s).message = CosmosMessage::WithdrawStakingRewards
+                }),
                 ("another denomination", &|s| {
                     cosmos(s).denom = "uother".into()
                 }),
@@ -2451,52 +2706,53 @@ mod transfer_binding_tests {
         );
     }
 
-    /// A NEAR token's payload names its contract, amount and the deposit
-    /// that registers the recipient.
+    /// A NEAR token's payload names its contract, recipient, amount, gas
+    /// and the deposit that registers the recipient, and holds the message
+    /// those encode to.
     #[test]
     fn a_near_token_transfer_pays_what_its_view_shows() {
+        const TOKEN: &str = "usdt.tether-token.near";
+        const GAS: u64 = 30_000_000_000_000;
+        const DEPOSIT: Option<u128> = Some(1_250_000_000_000_000_000_000);
+        let payload = |recipient: &str, amount, token| {
+            near_transfer(
+                "alice.near",
+                recipient,
+                amount,
+                token,
+                1_000_000_000_000_000_000,
+            )
+        };
         let stored = transfer(
             Chain::Near,
             ("alice.near", "bob.near", "1.5"),
-            Some(("usdt.tether-token.near", 6)),
+            Some((TOKEN, 6)),
             Some((1_000_000_000_000_000_000, FeeBound::AtMost)),
-            PreparedPayload::Near {
-                public_key: [1; 32],
-                nonce: 3,
-                block_hash: [2; 32],
-                amount: 1_500_000,
-                token_contract: Some("usdt.tether-token.near".into()),
-                fee_budget: 1_000_000_000_000_000_000,
-                registration_deposit: Some(1_250_000_000_000_000_000_000),
-            },
+            payload("bob.near", 1_500_000, Some((TOKEN, GAS, DEPOSIT))),
         );
-        let near =
-            |s: &mut StoredSend,
-             change: &dyn Fn(&mut u128, &mut Option<String>, &mut Option<u128>)| {
-                match &mut s.prepared {
-                    PreparedPayload::Near {
-                        amount,
-                        token_contract,
-                        registration_deposit,
-                        ..
-                    } => change(amount, token_contract, registration_deposit),
-                    _ => unreachable!(),
-                }
-            };
         bound(
             &stored,
-            false,
+            true,
             &[
-                ("another amount", &|s| near(s, &|amount, _, _| *amount += 1)),
+                ("another recipient", &|s| {
+                    s.prepared = payload("mallory.near", 1_500_000, Some((TOKEN, GAS, DEPOSIT)))
+                }),
+                ("another amount", &|s| {
+                    s.prepared = payload("bob.near", 1_500_001, Some((TOKEN, GAS, DEPOSIT)))
+                }),
                 ("another token", &|s| {
-                    near(s, &|_, token, _| *token = Some("wrap.near".into()))
+                    s.prepared = payload("bob.near", 1_500_000, Some(("wrap.near", GAS, DEPOSIT)))
                 }),
                 ("the coin sent instead", &|s| {
-                    near(s, &|_, token, _| *token = None)
+                    s.prepared = payload("bob.near", 1_500_000, None)
+                }),
+                ("more gas than a token call may burn", &|s| {
+                    s.prepared = payload("bob.near", 1_500_000, Some((TOKEN, GAS + 1, DEPOSIT)))
                 }),
                 ("another deposit than shown", &|s| {
-                    near(s, &|_, _, deposit| *deposit = Some(1))
+                    s.prepared = payload("bob.near", 1_500_000, Some((TOKEN, GAS, Some(1))))
                 }),
+                ("another message", &another_near_message),
                 ("other decimals", &|s| s.request.token_decimals = Some(24)),
             ],
         );
@@ -2733,7 +2989,7 @@ mod transfer_binding_tests {
 
     fn substrate(
         stored: &mut StoredSend,
-    ) -> &mut crate::send::polkadot::PreparedPolkadotTransaction {
+    ) -> &mut crate::send::substrate::PreparedSubstrateTransaction {
         match &mut stored.prepared {
             PreparedPayload::Substrate(prepared) => prepared,
             _ => unreachable!(),
@@ -2745,8 +3001,8 @@ mod transfer_binding_tests {
     #[test]
     fn a_substrate_transfer_pays_what_its_view_shows() {
         use crate::api::substrate_json_rpc::AssetTransferCall;
-        use crate::send::polkadot::{
-            PreparedAssetTransfer, PreparedPolkadotTransaction, asset_transfer_call,
+        use crate::send::substrate::{
+            PreparedAssetTransfer, PreparedSubstrateTransaction, asset_transfer_call,
             native_transfer_call,
         };
         let chain = Chain::Polkadot;
@@ -2756,7 +3012,7 @@ mod transfer_binding_tests {
         let (sender, recipient) = (address([1; 32]), address([2; 32]));
         let runtime = crate::api::substrate_json_rpc::tests::runtime_fixture(chain);
         let payload = |call_data, amount, asset| {
-            PreparedPayload::Substrate(PreparedPolkadotTransaction {
+            PreparedPayload::Substrate(PreparedSubstrateTransaction {
                 runtime: runtime.clone(),
                 sender: [1; 32],
                 call_data,
@@ -3234,6 +3490,14 @@ mod high_fee_tests {
                 contract: text(),
                 refund: text(),
             },
+            WalletOperation::CancelMultisig {
+                session_id: text(),
+                account: text(),
+                transaction: text(),
+                timepoint: text(),
+                deposit: text(),
+            },
+            WalletOperation::ClaimStakingRewards { rewards: text() },
         ] {
             assert!(!sends(Some(moves_none.clone())), "{moves_none:?}");
         }

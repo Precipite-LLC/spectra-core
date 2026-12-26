@@ -20,6 +20,7 @@ use crate::send::aptos_multikey::{self as aptos, AptosTransfer, MemberSignature}
 use crate::send::payload::SignedPayload;
 use crate::service::pending_status::UnlandedSend;
 use crate::store::state::WalletState;
+use crate::validation::address::move_address;
 
 /// How long a session gathers signatures unless asked otherwise.
 const DEFAULT_LIFETIME_SECS: u64 = 60 * 60;
@@ -283,8 +284,8 @@ impl WalletService {
             .unwrap_or(DEFAULT_LIFETIME_SECS)
             .max(1);
         let (sender, recipient) = (
-            aptos::account_address(&policy.authentication_key())?,
-            aptos::account_address(to)?,
+            move_address(&policy.authentication_key())?,
+            move_address(to)?,
         );
         let (expiration, chain_id) = (
             crate::store::now_unix() as u64 + lifetime,

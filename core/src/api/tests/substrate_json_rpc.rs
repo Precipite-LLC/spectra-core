@@ -1,5 +1,5 @@
 use super::*;
-use crate::send::polkadot::PreparedPolkadotTransaction;
+use crate::send::substrate::PreparedSubstrateTransaction;
 use parity_scale_codec::{Compact, Decode, Encode};
 use std::sync::{Arc, Mutex};
 use wiremock::{Mock, MockServer, Request, ResponseTemplate, matchers::method};
@@ -195,6 +195,15 @@ pub(crate) fn asks_for_metadata(body: &Value) -> bool {
         && body["params"][1] == "0x0f000000"
 }
 
+/// How many times `server` has been asked for V15 metadata.
+pub(crate) async fn metadata_reads(server: &MockServer) -> usize {
+    let requests = server.received_requests().await.unwrap();
+    requests
+        .iter()
+        .filter(|request| asks_for_metadata(&serde_json::from_slice(&request.body).unwrap()))
+        .count()
+}
+
 /// The metadata hash @polkadot-api/merkleize-metadata computes for the
 /// fixture's runtime (`substrate-metadata-hashes.json`).
 pub(crate) fn independent_metadata_hash(chain: Chain) -> [u8; 32] {
@@ -208,12 +217,12 @@ pub(crate) fn independent_metadata_hash(chain: Chain) -> [u8; 32] {
         .unwrap()
 }
 
-pub(crate) fn runtime_fixture(chain: Chain) -> PolkadotRuntime {
+pub(crate) fn runtime_fixture(chain: Chain) -> SubstrateRuntime {
     let metadata = metadata::Metadata::decode(fixture(chain)).unwrap();
     let (transfer_pallet, transfer_call, existential_deposit, extensions, block_hash_count) =
         metadata.contract(chain).unwrap();
     let (spec_name, spec_version, transaction_version) = runtime_version_fixture(chain);
-    PolkadotRuntime {
+    SubstrateRuntime {
         spec_version,
         transaction_version,
         genesis_hash: chain.substrate_genesis_hash().unwrap().into(),
@@ -329,7 +338,7 @@ fn live_metadata_contracts_select_asset_hub_calls_and_deposits() {
         assert!(
             runtime
                 .extensions
-                .contains(&PolkadotExtension::MetadataHash)
+                .contains(&SubstrateExtension::MetadataHash)
         );
     }
 }
@@ -361,7 +370,7 @@ async fn a_runtime_version_its_metadata_does_not_name_is_refused() {
         let stated = runtime_version_result(Chain::Polkadot);
         live.lock().unwrap().version = stated.clone();
         live.lock().unwrap().version[field] = value;
-        let error = crate::send::polkadot::prepare_transfer(
+        let error = crate::send::substrate::prepare_transfer(
             &client,
             Chain::Polkadot,
             &sender,
@@ -426,7 +435,7 @@ async fn a_balance_needs_no_v15_metadata_and_a_transfer_does() {
                 client.fetch_balance(chain, &[7; 32]).await.unwrap(),
                 balance
             );
-            let built = crate::send::polkadot::prepare_transfer(
+            let built = crate::send::substrate::prepare_transfer(
                 &client,
                 chain,
                 &sender,
@@ -447,7 +456,7 @@ async fn asset_hub_signing_uses_genesis_and_all_current_extensions_and_rechecks_
         .unwrap()
         .expand_to_keypair(schnorrkel::ExpansionMode::Ed25519);
     let sender = crate::derivation::primitives::encode_ss58(&pair.public.to_bytes(), 0);
-    let prepared = crate::send::polkadot::prepare_transfer(
+    let prepared = crate::send::substrate::prepare_transfer(
         &client,
         Chain::Polkadot,
         &sender,
@@ -568,7 +577,7 @@ async fn asset_hub_signing_uses_genesis_and_all_current_extensions_and_rechecks_
     assert!(client.fetch_nonce(&sender).await.is_err());
     live.lock().unwrap().nonce = 7;
     live.lock().unwrap().free = 1u128 << 100;
-    let large = crate::send::polkadot::prepare_transfer(
+    let large = crate::send::substrate::prepare_transfer(
         &client,
         Chain::Polkadot,
         &sender,
@@ -602,7 +611,7 @@ async fn a_transaction_lives_one_era_from_the_finalized_head() {
         .to_bytes();
     let sender = crate::derivation::primitives::encode_ss58(&public, 0);
     live.lock().unwrap().best = 103;
-    let prepared = crate::send::polkadot::prepare_transfer(
+    let prepared = crate::send::substrate::prepare_transfer(
         &client,
         Chain::Polkadot,
         &sender,
@@ -647,7 +656,7 @@ async fn a_transaction_lives_one_era_from_the_finalized_head() {
         .to_string();
     assert!(error.contains("Signed transaction expired"), "{error}");
     // Finality 511 blocks behind leaves nothing to build.
-    let error = crate::send::polkadot::prepare_transfer(
+    let error = crate::send::substrate::prepare_transfer(
         &client,
         Chain::Polkadot,
         &sender,
@@ -659,13 +668,17 @@ async fn a_transaction_lives_one_era_from_the_finalized_head() {
     .to_string();
     assert!(error.contains("Substrate finality has stalled"), "{error}");
     live.lock().unwrap().best = 103;
-    let mut context = client.polkadot_context(Chain::Polkadot).await.unwrap();
+    let mut context = client
+        .pinned_runtime(Chain::Polkadot)
+        .await
+        .unwrap()
+        .context;
     context.runtime.block_hash_count = 300;
     let short =
-        PreparedPolkadotTransaction::new(&context, public, vec![10, 3], 7, 0, None).unwrap();
+        PreparedSubstrateTransaction::new(&context, public, vec![10, 3], 7, 0, None).unwrap();
     assert_eq!(short.era_period, 256);
     context.runtime.block_hash_count = 3;
-    assert!(PreparedPolkadotTransaction::new(&context, public, vec![10, 3], 7, 0, None).is_err());
+    assert!(PreparedSubstrateTransaction::new(&context, public, vec![10, 3], 7, 0, None).is_err());
 }
 
 #[test]
@@ -677,10 +690,10 @@ fn keep_alive_reductions_follow_runtime_freeze_and_reserve_rules() {
     };
     assert_eq!(balance.keep_alive_spendable(20), 70);
     assert_eq!(balance.keep_alive_spendable(50), 50);
-    let prepared = PreparedPolkadotTransaction {
+    let prepared = PreparedSubstrateTransaction {
         runtime: runtime_fixture(Chain::PolkadotWestend),
         sender: [0; 32],
-        call_data: crate::send::polkadot::native_transfer_call(
+        call_data: crate::send::substrate::native_transfer_call(
             &runtime_fixture(Chain::PolkadotWestend),
             &[1; 32],
             u128::MAX,
@@ -704,7 +717,7 @@ async fn finney_signing_uses_runtime_call_extensions_and_balance_width() {
         .unwrap()
         .expand_to_keypair(schnorrkel::ExpansionMode::Ed25519);
     let sender = crate::derivation::primitives::encode_ss58(&pair.public.to_bytes(), 42);
-    let prepared = crate::send::polkadot::prepare_transfer(
+    let prepared = crate::send::substrate::prepare_transfer(
         &client,
         Chain::Bittensor,
         &sender,
@@ -747,14 +760,15 @@ async fn finney_signing_uses_runtime_call_extensions_and_balance_width() {
     live.lock().unwrap().genesis = Chain::Polkadot.substrate_genesis_hash().unwrap().into();
     assert!(
         client
-            .polkadot_context(Chain::Bittensor)
+            .pinned_runtime(Chain::Bittensor)
             .await
-            .unwrap_err()
+            .err()
+            .unwrap()
             .to_string()
             .contains("wrong Substrate")
     );
     assert!(
-        crate::send::polkadot::prepare_transfer(
+        crate::send::substrate::prepare_transfer(
             &client,
             Chain::Bittensor,
             &sender,
@@ -768,6 +782,27 @@ async fn finney_signing_uses_runtime_call_extensions_and_balance_width() {
 
 mod account_tests {
     use super::*;
+
+    /// `record`, a `System.Account` record, as `chain`'s runtime lays it out.
+    fn balance(chain: Chain, record: &[u8]) -> Result<SubstrateBalance, ApiError> {
+        let layout = metadata::Layout::decode(fixture(chain))?;
+        layout.check_account(chain)?;
+        SubstrateBalance::read(&layout.decode_storage("System", "Account", record)?)
+    }
+
+    /// The key a status read makes without metadata is the one every
+    /// runtime's own hashers make.
+    #[test]
+    fn the_account_key_is_the_one_each_runtime_declares() {
+        for chain in Chain::all().filter(|chain| chain.is_substrate()) {
+            let layout = metadata::Layout::decode(fixture(chain)).unwrap();
+            assert_eq!(
+                layout.storage_key("System", "Account", &[7; 32]).unwrap(),
+                system_account_key(&[7; 32]),
+                "{chain}"
+            );
+        }
+    }
 
     /// Records read from `rpc.polkadot.io` (the treasury, `u128` balances)
     /// and `entrypoint-finney.opentensor.ai` (`u64` balances), 2026-09-29.
@@ -784,7 +819,7 @@ mod account_tests {
         );
         let polkadot = hex::decode("000000000000000001000000000000001a8ea401a31900000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000080").unwrap();
         assert_eq!(
-            decode_account_info(&polkadot, 16).unwrap(),
+            balance(Chain::Polkadot, &polkadot).unwrap(),
             SubstrateBalance {
                 free: 28_187_897_925_146,
                 reserved: 0,
@@ -793,7 +828,7 @@ mod account_tests {
         );
         let bittensor = hex::decode("88ff1000000000000100000000000000a006fe05000000000000000000000000000000000000000000000000000000000000000000000080").unwrap();
         assert_eq!(
-            decode_account_info(&bittensor, 8).unwrap(),
+            balance(Chain::Bittensor, &bittensor).unwrap(),
             SubstrateBalance {
                 free: 100_533_920,
                 reserved: 0,
@@ -801,8 +836,13 @@ mod account_tests {
             }
         );
         // Read at the wrong width, either record is refused, not misread.
-        assert!(decode_account_info(&polkadot, 8).is_err());
-        assert!(decode_account_info(&bittensor, 16).is_err());
+        assert!(balance(Chain::Bittensor, &polkadot).is_err());
+        assert!(balance(Chain::Polkadot, &bittensor).is_err());
+        // The nonce a status read takes from its place, the same way.
+        assert_eq!(account_nonce(&polkadot, 16).unwrap(), 0);
+        assert_eq!(account_nonce(&bittensor, 8).unwrap(), 1_113_992);
+        assert!(account_nonce(&polkadot, 8).is_err());
+        assert!(account_nonce(&bittensor, 16).is_err());
     }
 
     /// The treasury's records read at one finalized block from every
@@ -817,7 +857,7 @@ mod account_tests {
             (Chain::Astar, &astar, 304_926_883_343_869_153_836_890_836),
         ] {
             assert_eq!(
-                decode_account_info(record, chain.substrate_balance_bytes().unwrap()).unwrap(),
+                balance(chain, record).unwrap(),
                 SubstrateBalance {
                     free,
                     reserved: 0,
@@ -825,7 +865,7 @@ mod account_tests {
                 },
                 "{chain}"
             );
-            assert!(decode_account_info(record, 8).is_err());
+            assert!(balance(Chain::Bittensor, record).is_err());
         }
     }
 

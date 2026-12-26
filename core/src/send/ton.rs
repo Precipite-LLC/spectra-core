@@ -124,6 +124,42 @@ pub(crate) fn build_jetton_transfer(
     )
 }
 
+/// A relaxed internal message as a wallet or a multisig order sends it: no
+/// source and no fees, `nanotons` to the account, bounceable as `bounce`
+/// says, and `body` inline where it fits.
+pub(super) fn internal_message(
+    workchain: i8,
+    account: &[u8; 32],
+    bounce: bool,
+    nanotons: u64,
+    body: Option<Cell>,
+) -> Result<Cell, SendError> {
+    if nanotons == 0 {
+        return Err(SendError::invalid("TON: amount must be positive"));
+    }
+    let mut message = Cell::default();
+    // int_msg_info: ihr_disabled, bounce, bounced, absent source, destination.
+    message
+        .uint(0, 1)?
+        .uint(1, 1)?
+        .uint(u64::from(bounce), 1)?
+        .uint(0, 1)?
+        .uint(0, 2)?
+        .address(workchain, account)?
+        .coins(nanotons)?
+        .uint(0, 1)?
+        .coins(0)?
+        .coins(0)?
+        .uint(0, 64)?
+        .uint(0, 32)?
+        .uint(0, 1)?;
+    match body {
+        Some(body) => message.body(body)?,
+        None => message.uint(0, 1)?,
+    };
+    Ok(message)
+}
+
 /// An external message from the signer's wallet sending `nanotons` and
 /// `payload` to `to`, bounceable as `to` says.
 pub(crate) fn build_transfer_with_body(
@@ -136,9 +172,6 @@ pub(crate) fn build_transfer_with_body(
     send_mode: u8,
 ) -> Result<Vec<u8>, SendError> {
     use ed25519_dalek::{Signer, SigningKey};
-    if nanotons == 0 {
-        return Err(SendError::Invalid("TON: amount must be positive".into()));
-    }
     // Fixed-value wallet transfers must not carry drain-balance or destroy modes.
     if send_mode != 3 {
         return Err(SendError::Invalid(
@@ -155,27 +188,13 @@ pub(crate) fn build_transfer_with_body(
     let sender = init.hash_depth().0;
     let wallet_id = signer.version.wallet_id(signer.chain)?;
 
-    let mut message = Cell::default();
-    // int_msg_info: ihr_disabled, bounce, bounced, absent source, destination.
-    message
-        .uint(0, 1)?
-        .uint(1, 1)?
-        .uint(u64::from(to.bounceable), 1)?
-        .uint(0, 1)?
-        .uint(0, 2)?
-        .address(to.workchain, &to.account_id)?
-        .coins(nanotons)?
-        .uint(0, 1)?
-        .coins(0)?
-        .coins(0)?
-        .uint(0, 64)?
-        .uint(0, 32)?
-        .uint(0, 1)?;
-    if let Some(payload) = payload {
-        message.body(payload)?;
-    } else {
-        message.uint(0, 1)?;
-    }
+    let message = internal_message(
+        to.workchain,
+        &to.account_id,
+        to.bounceable,
+        nanotons,
+        payload,
+    )?;
 
     let mut signing = Cell::default();
     let mut body = Cell::default();
@@ -397,6 +416,11 @@ mod protocol_tests {
             for mode in [0, 128, 160, 255] {
                 assert!(transfer(&wallet, &to, 7, None, mode).is_err());
             }
+            // Nor a transfer of nothing.
+            let recipient = parse_ton_address(&to).unwrap();
+            assert!(
+                build_transfer_for_address(&wallet, recipient, 0, 7, None, 1800000000, 3).is_err()
+            );
             let other = ed25519_dalek::SigningKey::from_bytes(&[2; 32])
                 .verifying_key()
                 .to_bytes();

@@ -320,7 +320,7 @@ impl WalletService {
                     let hash = record.transaction_hash.as_deref().ok_or_else(|| {
                         SpectraBridgeError::invalid("Missing staking transaction hash")
                     })?;
-                    this.poll_substrate_artifact(chain, &id, hash)
+                    this.poll_substrate_send(chain, &record, hash)
                         .await?
                         .map(|outcome| {
                             crate::api::transaction_status::TransactionStatus::Confirmed {

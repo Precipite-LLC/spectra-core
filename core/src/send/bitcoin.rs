@@ -16,60 +16,22 @@ use bitcoin::{
     Witness,
 };
 
+use crate::derivation::types::BitcoinScriptType;
 use crate::send::error::SendError;
 
-/// The script an input spends, which decides its signature hash and where
-/// the signature goes.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(crate) enum InputKind {
-    P2pkh,
-    P2wpkh,
-    /// P2WPKH nested in P2SH, the only P2SH script a key alone spends.
-    NestedP2wpkh,
-    /// A Taproot output spent by its key path: the key tweaked with no
-    /// script tree, as BIP-86 derives it.
-    P2tr,
-}
-
-impl InputKind {
-    pub(crate) fn from_script(script: &Script) -> Result<Self, SendError> {
-        if script.is_p2pkh() {
-            Ok(Self::P2pkh)
-        } else if script.is_p2wpkh() {
-            Ok(Self::P2wpkh)
-        } else if script.is_p2sh() {
-            Ok(Self::NestedP2wpkh)
-        } else if script.is_p2tr() {
-            Ok(Self::P2tr)
-        } else {
-            Err(SendError::Invalid(
-                "Input must be P2PKH, P2WPKH, P2SH-P2WPKH or P2TR".into(),
-            ))
-        }
+/// Refuse `script`, an output to spend as `kind`, unless it is the one `key`
+/// owns.
+pub(crate) fn validate_key(
+    kind: BitcoinScriptType,
+    script: &Script,
+    key: &CompressedPublicKey,
+) -> Result<(), SendError> {
+    if *script != kind.script(key) {
+        return Err(SendError::Invalid(
+            "Input script does not match the supplied private key".into(),
+        ));
     }
-
-    /// The script `key` owns as this kind.
-    pub(crate) fn script(self, key: &CompressedPublicKey) -> ScriptBuf {
-        match self {
-            Self::P2pkh => ScriptBuf::new_p2pkh(&key.pubkey_hash()),
-            Self::P2wpkh => ScriptBuf::new_p2wpkh(&key.wpubkey_hash()),
-            Self::NestedP2wpkh => ScriptBuf::new_p2wpkh(&key.wpubkey_hash()).to_p2sh(),
-            Self::P2tr => ScriptBuf::new_p2tr(&Secp256k1::verification_only(), key.0.into(), None),
-        }
-    }
-
-    pub(crate) fn validate_key(
-        self,
-        script: &Script,
-        key: &CompressedPublicKey,
-    ) -> Result<(), SendError> {
-        if script != self.script(key).as_script() {
-            return Err(SendError::Invalid(
-                "Input script does not match the supplied private key".into(),
-            ));
-        }
-        Ok(())
-    }
+    Ok(())
 }
 
 /// One input and the key of the address it pays.
@@ -113,9 +75,9 @@ pub(crate) fn sign_inputs(
     for input in inputs {
         let utxo = input.utxo;
         let script = Script::from_bytes(&utxo.script_pubkey);
-        let kind = InputKind::from_script(script)?;
+        let kind = BitcoinScriptType::from_script(script)?;
         let (secret, key) = public_key(input.private_key)?;
-        kind.validate_key(script, &key)?;
+        validate_key(kind, script, &key)?;
         let outpoint = OutPoint {
             txid: utxo.txid.into(),
             vout: utxo.vout,
@@ -152,7 +114,7 @@ pub(crate) fn sign_inputs(
     let mut signatures = Vec::with_capacity(inputs.len());
     for (index, (kind, secret, key)) in identities.iter().enumerate() {
         let signature = match kind {
-            InputKind::P2tr => {
+            BitcoinScriptType::P2tr => {
                 let digest = cache
                     .taproot_key_spend_signature_hash(
                         index,
@@ -172,7 +134,7 @@ pub(crate) fn sign_inputs(
                 }
                 .to_vec()
             }
-            InputKind::P2pkh => {
+            BitcoinScriptType::P2pkh => {
                 let digest = cache
                     .legacy_signature_hash(
                         index,
@@ -182,11 +144,11 @@ pub(crate) fn sign_inputs(
                     .map_err(SendError::invalid)?;
                 ecdsa(&secp, secret, digest.to_byte_array())
             }
-            InputKind::P2wpkh | InputKind::NestedP2wpkh => {
+            BitcoinScriptType::P2wpkh | BitcoinScriptType::P2shP2wpkh => {
                 let digest = cache
                     .p2wpkh_signature_hash(
                         index,
-                        &InputKind::P2wpkh.script(key),
+                        &BitcoinScriptType::P2wpkh.script(key),
                         prevouts[index].value,
                         EcdsaSighashType::All,
                     )
@@ -200,23 +162,24 @@ pub(crate) fn sign_inputs(
     for (index, signature) in signatures.into_iter().enumerate() {
         let (kind, _, key) = &identities[index];
         match kind {
-            InputKind::P2pkh => {
+            BitcoinScriptType::P2pkh => {
                 let signature = PushBytesBuf::try_from(signature).map_err(SendError::invalid)?;
                 tx.input[index].script_sig = Builder::new()
                     .push_slice(signature)
                     .push_slice(key.to_bytes())
                     .into_script();
             }
-            InputKind::P2wpkh | InputKind::NestedP2wpkh => {
-                if *kind == InputKind::NestedP2wpkh {
-                    let redeem = PushBytesBuf::try_from(InputKind::P2wpkh.script(key).into_bytes())
-                        .map_err(SendError::invalid)?;
+            BitcoinScriptType::P2wpkh | BitcoinScriptType::P2shP2wpkh => {
+                if *kind == BitcoinScriptType::P2shP2wpkh {
+                    let redeem =
+                        PushBytesBuf::try_from(BitcoinScriptType::P2wpkh.script(key).into_bytes())
+                            .map_err(SendError::invalid)?;
                     tx.input[index].script_sig = Builder::new().push_slice(redeem).into_script();
                 }
                 tx.input[index].witness =
                     Witness::from_slice(&[signature, key.to_bytes().to_vec()]);
             }
-            InputKind::P2tr => tx.input[index].witness = Witness::from_slice(&[signature]),
+            BitcoinScriptType::P2tr => tx.input[index].witness = Witness::from_slice(&[signature]),
         }
     }
     Ok(bitcoin::consensus::serialize(&*tx))
@@ -269,14 +232,14 @@ pub(crate) fn estimate_vsize<'a>(
     let mut witness_size = 0u64;
     let mut has_witness = false;
     for script in input_scripts {
-        let kind = InputKind::from_script(Script::from_bytes(script))?;
+        let kind = BitcoinScriptType::from_script(Script::from_bytes(script))?;
         let (base, witness) = match kind {
-            InputKind::P2pkh => (148, 1), // empty stack if another input has a witness
-            InputKind::P2wpkh => (41, 108),
-            InputKind::NestedP2wpkh => (64, 108),
-            InputKind::P2tr => (41, 66),
+            BitcoinScriptType::P2pkh => (148, 1), // empty stack if another input has a witness
+            BitcoinScriptType::P2wpkh => (41, 108),
+            BitcoinScriptType::P2shP2wpkh => (64, 108),
+            BitcoinScriptType::P2tr => (41, 66),
         };
-        has_witness |= kind != InputKind::P2pkh;
+        has_witness |= kind != BitcoinScriptType::P2pkh;
         input_count = input_count.checked_add(1).ok_or_else(overflow)?;
         inputs_size = inputs_size.checked_add(base).ok_or_else(overflow)?;
         witness_size = witness_size.checked_add(witness).ok_or_else(overflow)?;

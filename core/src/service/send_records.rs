@@ -123,14 +123,6 @@ impl WalletService {
         &self,
         record: TransactionRecord,
     ) -> Result<(), SpectraBridgeError> {
-        self.save_prepared_send_record(record, false).await
-    }
-
-    pub(super) async fn save_prepared_send_record(
-        &self,
-        record: TransactionRecord,
-        reserve_nonce: bool,
-    ) -> Result<(), SpectraBridgeError> {
         self.write_persisted(move |service| async move {
             let state = service.app_state().await;
             if !state
@@ -144,7 +136,7 @@ impl WalletService {
             }
             let database = service.bound_database().await?;
             tokio::task::spawn_blocking(move || {
-                crate::wallet_db::history_save_send_progress(&database, &record, reserve_nonce)
+                crate::wallet_db::history_save_send_progress(&database, &record)
             })
             .await
             .map_err(SpectraBridgeError::failure)??;

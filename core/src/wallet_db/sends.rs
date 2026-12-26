@@ -59,7 +59,7 @@ impl Row {
         StoredSend::decode(&self.payload).map_err(DbError::from)
     }
 
-    /// The send as the row states it, which nothing vouches for.
+    /// The send as the row states it, whoever stored it.
     fn stated(&self) -> Result<StoredSend, DbError> {
         let stored = StoredSend::decode(&self.payload).map_err(DbError::from)?;
         stored
@@ -109,19 +109,53 @@ pub(crate) fn send_load(database: &WalletDatabase, id: &str) -> Result<StoredSen
     })
 }
 
-/// `id`'s signed send as its row states it, whether or not this device
-/// stored it. For reading what became of it by, once its id is found to
-/// vouch for what is read ([`crate::send::signed_id`]), and for nothing
-/// else: [`send_load`] is every other caller's, and [`send_save`] writes over
-/// no row that fails its authentication.
-pub(crate) fn send_load_unauthenticated(
-    database: &WalletDatabase,
-    id: &str,
-) -> Result<StoredSend, DbError> {
+/// `id`'s send as its row states it, whether or not this device stored it: no
+/// row of a store moved to another device verifies there. For reading what
+/// became of a submitted send, and for nothing else. Such a reading moves the
+/// send's history record, which is as plain a row as this one: whoever could
+/// write this one to have a send called failed could write that. What is
+/// signed, submitted or shown as reviewed comes from [`send_load`], and
+/// [`send_save`] writes over no row that fails its authentication.
+pub(crate) fn send_load_stated(database: &WalletDatabase, id: &str) -> Result<StoredSend, DbError> {
     with_conn(database, |conn| {
         Row::load(conn, id)
             .map_err(|e| DbError::Invalid(format!("Transaction artifact not found: {e}")))?
             .stated()
+    })
+}
+
+/// The last finalized block that was read for the Substrate send `id`, where
+/// one was.
+pub(crate) fn send_scanned_through(
+    database: &WalletDatabase,
+    id: &str,
+) -> Result<Option<u64>, DbError> {
+    with_conn(database, |conn| {
+        conn.query_row(
+            "SELECT through FROM send_scans WHERE artifact_id=?1",
+            [id],
+            |row| row.get(0),
+        )
+        .optional()
+        .map_err(DbError::from)
+    })
+}
+
+/// Store that every finalized block up to `through` was read for the
+/// Substrate send `id`.
+pub(crate) fn send_scanned(
+    database: &WalletDatabase,
+    id: &str,
+    through: u64,
+) -> Result<(), DbError> {
+    with_conn(database, |conn| {
+        conn.execute(
+            "INSERT INTO send_scans(artifact_id,through) VALUES(?1,?2)
+             ON CONFLICT(artifact_id) DO UPDATE SET through=max(through,excluded.through)",
+            params![id, through],
+        )
+        .map_err(DbError::from)?;
+        Ok(())
     })
 }
 
@@ -853,6 +887,46 @@ pub(crate) fn safe_executions(database: &WalletDatabase) -> Result<Vec<SafeExecu
     })
 }
 
+/// A submitted send that cancels a multisig's pending operation.
+#[derive(Debug, PartialEq)]
+pub(crate) struct MultisigCancellation {
+    /// The send's id.
+    pub id: String,
+    /// The multisig session whose operation it ends.
+    pub session_id: String,
+    /// That operation's timepoint, `height-index`.
+    pub timepoint: String,
+}
+
+/// The submitted sends that cancel multisig operations, newest first. Read
+/// from the row's own fields as [`safe_executions`] is: left out, the
+/// operation would be cancelled again.
+pub(crate) fn multisig_cancellations(
+    database: &WalletDatabase,
+) -> Result<Vec<MultisigCancellation>, DbError> {
+    with_conn(database, |conn| {
+        conn.prepare(&format!(
+            "SELECT a.id, json_extract(a.payload, '$.view.operation.session_id'),
+                    json_extract(a.payload, '$.view.operation.timepoint')
+             FROM send_artifacts a
+             WHERE json_extract(a.payload, '$.view.operation.kind') = 'cancel_multisig'
+               AND NOT {UNSUBMITTED}
+             ORDER BY a.rowid DESC"
+        ))
+        .map_err(DbError::from)?
+        .query_map([], |r| {
+            Ok(MultisigCancellation {
+                id: r.get(0)?,
+                session_id: r.get(1)?,
+                timepoint: r.get(2)?,
+            })
+        })
+        .map_err(DbError::from)?
+        .collect::<Result<_, _>>()
+        .map_err(DbError::from)
+    })
+}
+
 /// The wallet's signed sends on `chain`, which decide what it can still
 /// spend. A row this build cannot read fails the read, unless nothing was
 /// submitted of it, as it can never be sent from here and spends nothing, or
@@ -862,83 +936,55 @@ pub(crate) fn signed_sends_for_wallet(
     chain: crate::registry::Chain,
     wallet: &str,
 ) -> Result<Vec<StoredSend>, DbError> {
-    signed_sends(database, chain, wallet, false)
-}
-
-/// The wallet's signed sends on `chain` that this build can read, for
-/// settling what the network says of them. One it cannot read does not keep
-/// the others from settling, and is followed by its history record, with what
-/// [`unauthenticated_signed_sends_for_wallet`] reads of it: a store moved to
-/// a device without its key holds nothing but such rows.
-pub(crate) fn readable_signed_sends_for_wallet(
-    database: &WalletDatabase,
-    chain: crate::registry::Chain,
-    wallet: &str,
-) -> Result<Vec<StoredSend>, DbError> {
-    signed_sends(database, chain, wallet, true)
-}
-
-/// The rest of the wallet's signed sends on `chain`, whose rows fail their
-/// authentication, as [`send_load_unauthenticated`] reads one.
-pub(crate) fn unauthenticated_signed_sends_for_wallet(
-    database: &WalletDatabase,
-    chain: crate::registry::Chain,
-    wallet: &str,
-) -> Result<Vec<StoredSend>, DbError> {
     let key = database.send_keys.reading()?;
-    with_conn(database, |conn| {
-        let rows: Vec<Row> = conn
-            .prepare(&format!(
-                "SELECT {ROW} FROM send_artifacts a
-                 WHERE json_extract(a.payload, '$.view.chain_id') = ?1
-                   AND json_extract(a.payload, '$.view.wallet_id') = ?2
-                   AND json_extract(a.payload, '$.view.stage') = 'Signed'"
-            ))
-            .map_err(DbError::from)?
-            .query_map(params![chain, wallet], Row::of)
-            .map_err(DbError::from)?
-            .collect::<Result<_, _>>()
-            .map_err(DbError::from)?;
-        Ok(rows
-            .iter()
-            .filter(|row| row.read(&key).is_err())
-            .filter_map(|row| row.stated().ok())
-            .collect())
-    })
-}
-
-fn signed_sends(
-    database: &WalletDatabase,
-    chain: crate::registry::Chain,
-    wallet: &str,
-    skip_unreadable: bool,
-) -> Result<Vec<StoredSend>, DbError> {
-    let key = database.send_keys.reading()?;
-    with_conn(database, |conn| {
-        let mut stmt = conn
-            .prepare(&format!(
-                "SELECT {ROW}, {UNSUBMITTED} OR {} FROM send_artifacts a
-                 WHERE json_extract(a.payload, '$.view.chain_id') = ?1
-                   AND json_extract(a.payload, '$.view.wallet_id') = ?2
-                   AND json_extract(a.payload, '$.view.stage') = 'Signed'",
-                settled("a")
-            ))
-            .map_err(DbError::from)?;
-        let rows = stmt
-            .query_map(params![chain, wallet], |row| {
-                Ok((Row::of(row)?, row.get::<_, bool>(4)?))
-            })
-            .map_err(DbError::from)?;
-        let mut sends = Vec::new();
-        for row in rows {
-            let (row, decides_nothing) = row.map_err(DbError::from)?;
-            match row.read(&key) {
-                Ok(stored) => sends.push(stored),
-                Err(_) if decides_nothing || skip_unreadable => {}
-                Err(error) => return Err(error),
-            }
+    let mut sends = Vec::new();
+    for (row, decides_nothing) in signed_rows(database, chain, wallet)? {
+        match row.read(&key) {
+            Ok(stored) => sends.push(stored),
+            Err(_) if decides_nothing => {}
+            Err(error) => return Err(error),
         }
-        Ok(sends)
+    }
+    Ok(sends)
+}
+
+/// The wallet's signed sends on `chain` as their rows state them, for
+/// settling what the network says of them, as [`send_load_stated`] reads one.
+/// One that does not decode does not keep the others from settling, and is
+/// followed by its history record alone.
+pub(crate) fn stated_signed_sends_for_wallet(
+    database: &WalletDatabase,
+    chain: crate::registry::Chain,
+    wallet: &str,
+) -> Result<Vec<StoredSend>, DbError> {
+    Ok(signed_rows(database, chain, wallet)?
+        .iter()
+        .filter_map(|(row, _)| row.stated().ok())
+        .collect())
+}
+
+/// The rows of the wallet's signed sends on `chain`, each with whether it
+/// decides nothing: nothing was submitted of it, or it is settled.
+fn signed_rows(
+    database: &WalletDatabase,
+    chain: crate::registry::Chain,
+    wallet: &str,
+) -> Result<Vec<(Row, bool)>, DbError> {
+    with_conn(database, |conn| {
+        conn.prepare(&format!(
+            "SELECT {ROW}, {UNSUBMITTED} OR {} FROM send_artifacts a
+             WHERE json_extract(a.payload, '$.view.chain_id') = ?1
+               AND json_extract(a.payload, '$.view.wallet_id') = ?2
+               AND json_extract(a.payload, '$.view.stage') = 'Signed'",
+            settled("a")
+        ))
+        .map_err(DbError::from)?
+        .query_map(params![chain, wallet], |row| {
+            Ok((Row::of(row)?, row.get::<_, bool>(4)?))
+        })
+        .map_err(DbError::from)?
+        .collect::<Result<_, _>>()
+        .map_err(DbError::from)
     })
 }
 
@@ -1165,7 +1211,6 @@ mod query_tests {
             },
             prepared: PreparedPayload::IcpStaking(prepared),
             submission: None,
-            substrate_verified_through: None,
             icp_staking_receipts: vec![],
         };
         fn refresh(stored: &mut StoredSend) {
@@ -1294,7 +1339,7 @@ mod query_tests {
                 "{attempts}"
             );
             assert!(
-                readable_signed_sends_for_wallet(&db, crate::registry::Chain::Ethereum, "w")
+                stated_signed_sends_for_wallet(&db, crate::registry::Chain::Ethereum, "w")
                     .unwrap()
                     .is_empty(),
                 "{attempts}"

@@ -40,20 +40,7 @@ pub(crate) enum PreparedPayload {
     Monero(super::monero_local::PreparedMoneroTransaction),
     Litecoin(PreparedAccountUtxoTransaction),
     Peercoin(PreparedAccountUtxoTransaction),
-    Near {
-        public_key: [u8; 32],
-        nonce: u64,
-        block_hash: [u8; 32],
-        #[serde(with = "units_u128")]
-        amount: u128,
-        token_contract: Option<String>,
-        #[serde(with = "units_u128")]
-        fee_budget: u128,
-        /// The yoctoNEAR a token send deposits to register its recipient
-        /// with the token first; `None` when the token has registered it.
-        #[serde(with = "units_u128::option")]
-        registration_deposit: Option<u128>,
-    },
+    Near(super::near::PreparedNearTransfer),
     NearFunctionCall(super::near::PreparedNearFunctionCall),
     NearDeleteKey(super::near::PreparedNearDeleteKey),
     Ton {
@@ -91,14 +78,15 @@ pub(crate) enum PreparedPayload {
         sequence: u64,
         fee_stroops: u64,
     },
-    Substrate(super::polkadot::PreparedPolkadotTransaction),
+    Substrate(super::substrate::PreparedSubstrateTransaction),
     Cardano(super::cardano::PreparedCardanoTransaction),
     Solana(super::solana::PreparedSolanaTransaction),
     SolanaAccountClosure(super::solana::PreparedSolanaAccountClosure),
     Tron(super::tron::PreparedTronTransfer),
     Aptos(super::aptos::PreparedAptosTransfer),
-    /// A Cosmos SDK network's own coin, sent with a bank `MsgSend`.
-    Cosmos(super::cosmos::PreparedCosmosTransfer),
+    /// A Cosmos SDK network's own coin, sent with a bank `MsgSend`, or
+    /// Babylon Genesis's claim of Bitcoin staking rewards.
+    Cosmos(super::cosmos::PreparedCosmosTransaction),
     /// A payment of ALGO.
     Algorand(super::algorand::PreparedAlgorandPayment),
     /// VET or a VIP-180 token on VeChainThor, in a dynamic-fee transaction.
@@ -480,13 +468,9 @@ impl PreparedPayload {
             Self::Solana(prepared) => prepared.token.as_ref()?.terms(),
             Self::XrpIssuedPayment(prepared) => prepared.terms(),
             Self::Cardano(prepared) => prepared.terms(token_decimals?),
-            Self::Near {
-                amount,
-                token_contract: Some(_),
-                registration_deposit: Some(deposit),
-                ..
-            } => {
-                let sent = crate::amount::decimal::from_units(*amount, token_decimals?);
+            Self::Near(prepared) => {
+                let deposit = prepared.token.as_ref()?.registration_deposit?;
+                let sent = crate::amount::decimal::from_units(prepared.amount, token_decimals?);
                 Some(AssetTransferTerms {
                     debited: sent.clone(),
                     received: sent,
@@ -494,7 +478,7 @@ impl PreparedPayload {
                     hook_program: None,
                     carried_native: None,
                     recipient_registration: Some(crate::amount::decimal::from_units(
-                        *deposit,
+                        deposit,
                         u32::from(crate::registry::Chain::Near.native_decimals()),
                     )),
                 })
@@ -534,6 +518,32 @@ pub enum WalletOperation {
         transaction: String,
         /// The Safe's nonce the transaction takes.
         nonce: u64,
+    },
+    /// Ends a transfer a Substrate multisig's signatories have not finished
+    /// approving (`multisig.cancel_as_multi`): the sender is the signatory
+    /// whose approval came first, and the recipient too, as the deposit it
+    /// reserved returns to it, which is `amount`. The approvals given so far
+    /// are gone.
+    CancelMultisig {
+        /// The multisig session that holds the transfer.
+        session_id: String,
+        /// The multisig account the transfer would leave.
+        account: String,
+        /// The transfer's call hash, `0x…`, which its approvals name.
+        transaction: String,
+        /// Where its first approval landed, `height-index`, which tells this
+        /// operation from another on the same transfer.
+        timepoint: String,
+        /// The deposit returned, as an exact decimal of the native coin.
+        deposit: String,
+    },
+    /// Withdraws what the Bitcoin stakes this Babylon Genesis account
+    /// registered have earned, and with it what it earned by staking BABY
+    /// beside them: the account is the recipient and `amount` what they had
+    /// earned at the build. All there is when it lands is paid.
+    ClaimStakingRewards {
+        /// The rewards at the build, as an exact decimal of BABY.
+        rewards: String,
     },
     /// Closes the account: it is removed and everything it holds, less the
     /// fee, goes to `destination`, the artifact's recipient; `amount` is
@@ -727,7 +737,11 @@ impl SendArtifact {
             Some(WalletOperation::TrustAsset { .. }) => Kind::TrustAsset,
             Some(WalletOperation::RemoveTrustLine { .. }) => Kind::RemoveTrustLine,
             Some(WalletOperation::ShieldTransparent { .. }) => Kind::Shield,
-            Some(WalletOperation::ReplaceTransaction { cancel: true, .. }) => Kind::CancelSend,
+            Some(
+                WalletOperation::ReplaceTransaction { cancel: true, .. }
+                | WalletOperation::CancelMultisig { .. },
+            ) => Kind::CancelSend,
+            Some(WalletOperation::ClaimStakingRewards { .. }) => Kind::ClaimRewards,
             Some(WalletOperation::ChildPaysForParent { .. }) => Kind::SpeedUp,
             Some(
                 WalletOperation::CloseAccount { .. }
@@ -747,7 +761,6 @@ pub(crate) struct StoredSend {
     pub request: super::SendExecutionRequest,
     pub prepared: PreparedPayload,
     pub submission: Option<super::payload::PreparedSubmission>,
-    pub substrate_verified_through: Option<u64>,
     pub icp_staking_receipts: Vec<super::icp_staking::IcpStakingReceipt>,
 }
 
@@ -825,7 +838,6 @@ impl StoredSend {
             request,
             prepared,
             submission: None,
-            substrate_verified_through: None,
             icp_staking_receipts: Vec::new(),
         };
         if let Some(operation) = &stored.view.operation {
@@ -1012,6 +1024,8 @@ impl StoredSend {
             Some(
                 WalletOperation::RevokeApproval { .. }
                 | WalletOperation::ExecuteSafe { .. }
+                | WalletOperation::CancelMultisig { .. }
+                | WalletOperation::ClaimStakingRewards { .. }
                 | WalletOperation::CloseAccount { .. }
                 | WalletOperation::CloseTokenAccounts { .. }
                 | WalletOperation::MergeCoins { .. }
@@ -1380,16 +1394,16 @@ impl StoredSend {
                         )
                     })
             }
-            PreparedPayload::Near {
-                amount: sent,
-                token_contract,
-                fee_budget,
-                ..
-            } => {
+            PreparedPayload::Near(prepared) => {
+                let gas = chain.near_token_gas_limit()?;
                 plain
-                    && *sent == amount
-                    && token_contract.as_deref() == contract
-                    && self.fee_within(*fee_budget)
+                    && prepared.signer == view.sender
+                    && prepared.recipient == view.recipient
+                    && prepared.amount == amount
+                    && prepared.token.as_ref().map(|token| token.contract.as_str()) == contract
+                    && prepared.token.as_ref().is_none_or(|token| token.gas == gas)
+                    && prepared.is_exact()
+                    && self.fee_within(prepared.fee_budget)
             }
             PreparedPayload::Tron(prepared) => {
                 use crate::send::tron::Transfer;
@@ -1452,8 +1466,11 @@ impl StoredSend {
                     && contract.is_none()
                     && prepared.chain_id == network.chain_id
                     && prepared.denom == network.denom
-                    && prepared.recipient.eq_ignore_ascii_case(&view.recipient)
-                    && prepared.amount == amount
+                    && matches!(
+                        &prepared.message,
+                        super::cosmos::CosmosMessage::Send { recipient, amount: sent }
+                            if recipient.eq_ignore_ascii_case(&view.recipient) && *sent == amount
+                    )
                     && prepared.memo == text_memo()?
                     && self.fee_within(prepared.fee)
             }
@@ -1571,7 +1588,11 @@ impl StoredSend {
                 let recipient = decode_ss58(chain, &view.recipient)?;
                 let call = match (&prepared.asset, contract) {
                     (None, None) => (prepared.amount == amount).then(|| {
-                        super::polkadot::native_transfer_call(&prepared.runtime, &recipient, amount)
+                        super::substrate::native_transfer_call(
+                            &prepared.runtime,
+                            &recipient,
+                            amount,
+                        )
                     }),
                     (Some(asset), Some(id))
                         if id.parse() == Ok(asset.id)
@@ -1581,7 +1602,7 @@ impl StoredSend {
                             && prepared.amount == 0 =>
                     {
                         match prepared.call_data.as_slice() {
-                            [pallet, call, ..] => Some(super::polkadot::asset_transfer_call(
+                            [pallet, call, ..] => Some(super::substrate::asset_transfer_call(
                                 crate::api::substrate_json_rpc::AssetTransferCall {
                                     pallet: *pallet,
                                     call: *call,
@@ -1926,6 +1947,60 @@ impl StoredSend {
                         && prepared.value_wei == 0,
                     prepared.maximum_fee_wei()?,
                     AtMost,
+                )
+            }
+            // `cancel_as_multi` whole, of the operation the account's
+            // signatories, the sender among them, hold on the named call.
+            (
+                WalletOperation::CancelMultisig {
+                    account,
+                    transaction,
+                    timepoint,
+                    deposit,
+                    ..
+                },
+                PreparedPayload::Substrate(prepared),
+            ) => {
+                use crate::derivation::polkadot::decode_ss58;
+                let chain = self.view.chain_id;
+                let account = decode_ss58(chain, account)?;
+                let ended = super::substrate_multisig::cancelled_operation(
+                    &prepared.sender,
+                    &prepared.call_data,
+                );
+                fee(
+                    self.view.recipient == self.view.sender
+                        && prepared.sender == decode_ss58(chain, &self.view.sender)?
+                        && ended.is_some_and(|ended| {
+                            let (height, index) = ended.timepoint;
+                            ended.account == account
+                                && format!("0x{}", hex::encode(ended.call_hash)) == *transaction
+                                && format!("{height}-{index}") == *timepoint
+                        })
+                        && prepared.amount == 0
+                        && prepared.asset.is_none()
+                        && self.view.amount == *deposit,
+                    prepared.fee,
+                    Exact,
+                )
+            }
+            // The claim alone, from the account it pays.
+            (
+                WalletOperation::ClaimStakingRewards { rewards },
+                PreparedPayload::Cosmos(prepared),
+            ) => {
+                let network = self.view.chain_id.cosmos_network()?;
+                fee(
+                    self.view.chain_id.registers_staking()
+                        && self.view.recipient == self.view.sender
+                        && prepared.sender == self.view.sender
+                        && prepared.chain_id == network.chain_id
+                        && prepared.denom == network.denom
+                        && prepared.message == super::cosmos::CosmosMessage::WithdrawStakingRewards
+                        && prepared.memo.is_empty()
+                        && self.view.amount == *rewards,
+                    prepared.fee,
+                    Exact,
                 )
             }
             // Every transparent output moves to the wallet's own shielded

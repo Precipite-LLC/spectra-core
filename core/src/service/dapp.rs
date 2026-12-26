@@ -424,35 +424,16 @@ fn asset_amount(
     }
 }
 
-/// An address's text: bech32 for a Shelley address or a reward account,
-/// base58 for a Byron one.
-fn address_text(address: &[u8]) -> String {
-    let header = address.first().copied().unwrap_or(0);
-    let mainnet = header & 0x0f == 1;
-    let hrp = match header >> 4 {
-        0..=7 if mainnet => "addr",
-        0..=7 => "addr_test",
-        14 | 15 if mainnet => "stake",
-        14 | 15 => "stake_test",
-        _ => return bs58::encode(address).into_string(),
-    };
-    bech32::encode::<bech32::Bech32>(bech32::Hrp::parse(hrp).expect("a valid hrp"), address)
-        .unwrap_or_else(|_| hex::encode(address))
+/// An address's text.
+fn address_text(address: &[u8]) -> Result<String, PageError> {
+    crate::derivation::cardano::address_text(address).map_err(PageError::invalid)
 }
 
-/// An address a page names, hex or bech32, as raw bytes.
+/// An address a page names, hex or its text, as raw bytes.
 fn page_address(text: &str) -> Result<Vec<u8>, PageError> {
-    if let Ok(bytes) = hex::decode(text) {
-        return Ok(bytes);
-    }
-    match bech32::decode(text) {
-        Ok((hrp, bytes))
-            if ["addr", "addr_test", "stake", "stake_test"].contains(&hrp.as_str()) =>
-        {
-            Ok(bytes)
-        }
-        _ => Err(PageError::invalid("An address is hex or bech32")),
-    }
+    hex::decode(text)
+        .or_else(|_| crate::derivation::cardano::address_bytes(text))
+        .map_err(|_| PageError::invalid("An address is hex or bech32"))
 }
 
 fn digest(wallet_id: &str, origin: &str, request: &PageRequest, review: &impl Serialize) -> String {
@@ -581,8 +562,9 @@ impl DappContext {
 
     /// Its reward account, raw, where its address names a stake key.
     fn reward_account(&self) -> Option<Vec<u8>> {
-        let hash = crate::derivation::cardano::cardano_stake_key_hash(&self.address).ok()??;
-        Some([&[0xe0 | u8::from(self.is_mainnet())][..], &hash].concat())
+        use crate::derivation::cardano::{Credential, cardano_stake_key_hash, reward_account};
+        let hash = cardano_stake_key_hash(&self.address).ok()??;
+        Some(reward_account(Credential::Key(hash), self.is_mainnet()))
     }
 }
 
@@ -930,22 +912,24 @@ impl WalletService {
         let reviewed = |outputs: &[DappOutput]| {
             outputs
                 .iter()
-                .map(|output| DappOutputReview {
-                    address: address_text(&output.address),
-                    ada: ada(output.lovelace),
-                    assets: output
-                        .assets
-                        .iter()
-                        .map(|(asset, quantity)| {
-                            asset_amount(asset, i128::from(*quantity), &decimals)
-                        })
-                        .collect(),
-                    is_script: matches!(
-                        payment_credential(&output.address),
-                        Some(Credential::Script(_))
-                    ),
+                .map(|output| {
+                    Ok(DappOutputReview {
+                        address: address_text(&output.address)?,
+                        ada: ada(output.lovelace),
+                        assets: output
+                            .assets
+                            .iter()
+                            .map(|(asset, quantity)| {
+                                asset_amount(asset, i128::from(*quantity), &decimals)
+                            })
+                            .collect(),
+                        is_script: matches!(
+                            payment_credential(&output.address),
+                            Some(Credential::Script(_))
+                        ),
+                    })
                 })
-                .collect()
+                .collect::<Result<Vec<_>, PageError>>()
         };
         let review = DappTransactionReview {
             transaction_id: hex::encode(transaction.id),
@@ -956,8 +940,8 @@ impl WalletService {
                 .map(|(asset, change)| asset_amount(asset, *change, &decimals))
                 .collect(),
             fee: ada(transaction.fee),
-            outputs: reviewed(&plan.outputs),
-            script_spends: reviewed(&plan.script_spends),
+            outputs: reviewed(&plan.outputs)?,
+            script_spends: reviewed(&plan.script_spends)?,
             collateral: plan.collateral.map(ada),
             mint: transaction
                 .mint
@@ -973,12 +957,11 @@ impl WalletService {
                 .iter()
                 .map(|signer| match signer {
                     DappSigner::Payment { address, .. } => address_text(address),
-                    DappSigner::Stake => context
-                        .reward_account()
-                        .map(|account| address_text(&account))
-                        .unwrap_or_default(),
+                    DappSigner::Stake => {
+                        address_text(&context.reward_account().unwrap_or_default())
+                    }
                 })
-                .collect(),
+                .collect::<Result<_, _>>()?,
         };
         Ok((review, transaction, plan, wallet))
     }
@@ -1020,7 +1003,7 @@ impl WalletService {
                 .any(|c| c.is_control() && !"\n\r\t".contains(c))
         });
         let review = DappDataReview {
-            address: address_text(&address),
+            address: address_text(&address)?,
             stake_key: signer == DappSigner::Stake,
             text,
             hex: hex::encode(&payload),
@@ -1210,7 +1193,7 @@ impl WalletService {
                         crate::derivation::ed25519_extended::sign(&key, &public, &transaction.id)?;
                     witnesses.push((public, signature));
                 }
-                Value::String(hex::encode(crate::send::cardano_dapp::witness_set(
+                Value::String(hex::encode(crate::send::cardano::vkey_witness_set(
                     &witnesses,
                 )))
             }

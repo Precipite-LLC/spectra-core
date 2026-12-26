@@ -6,14 +6,22 @@
 //! a witness for each address the inputs come from, and its charge for the
 //! reference scripts those inputs carry. A transfer may carry a
 //! CIP-20 message. A staking transaction carries the stake key's
-//! certificates and reward withdrawal, and the stake key's witness. A
-//! minimal CBOR encoder and the extended-key witnesses.
+//! certificates and reward withdrawal, and the stake key's witness.
 
 use crate::api::koios::CardanoProtocolParams;
+use crate::derivation::cardano::{
+    CardanoAddress, Credential, decode_cardano_addr_bytes, longest_byron_address, reward_account,
+    verification_key_hash,
+};
+use crate::derivation::cardano_cbor as cbor;
 use crate::registry::cardano_asset::CardanoAssetId;
 use crate::send::error::SendError;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
+
+/// How many slots past the tip it is built at a transaction can still enter
+/// the chain: two hours, a slot being a second.
+pub(crate) const LIFETIME_SLOTS: u64 = 7_200;
 
 /// Some quantity of one native asset.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -155,17 +163,17 @@ pub(crate) fn pool_key_hash(pool: &str) -> Result<String, SendError> {
     }
 }
 
-/// A 28-byte hash from hex, CBOR bytes.
-fn hash28(hash: &str) -> Result<Vec<u8>, SendError> {
-    match hex::decode(hash) {
-        Ok(bytes) if bytes.len() == 28 => Ok(cbor_bytes(&bytes)),
-        _ => Err(refused("A Cardano key hash is 28 bytes")),
-    }
+/// A 28-byte hash from hex.
+fn hash28(hash: &str) -> Result<[u8; 28], SendError> {
+    hex::decode(hash)
+        .ok()
+        .and_then(|bytes| bytes.try_into().ok())
+        .ok_or_else(|| refused("A Cardano key hash is 28 bytes"))
 }
 
 impl CardanoStaking {
     /// The deposits it pays and the refunds it takes, in lovelace.
-    fn deposits(&self) -> Result<(u64, u64), SendError> {
+    pub(crate) fn deposits(&self) -> Result<(u64, u64), SendError> {
         let (mut paid, mut refunded) = (0u64, 0u64);
         for certificate in &self.certificates {
             match certificate {
@@ -185,44 +193,41 @@ impl CardanoStaking {
         Ok((paid, refunded))
     }
 
-    /// The reward account, `0xe0 | network` and the stake key's hash.
-    fn reward_account(&self) -> Result<Vec<u8>, SendError> {
-        let hash = hex::decode(&self.stake_key_hash)
-            .ok()
-            .filter(|hash| hash.len() == 28)
-            .ok_or_else(|| refused("A Cardano key hash is 28 bytes"))?;
-        Ok([[0xe0 | u8::from(self.is_mainnet)].as_slice(), &hash].concat())
-    }
-
     fn encode_certificates(&self) -> Result<Vec<u8>, SendError> {
-        let credential = cbor_array(&[cbor_uint(0), hash28(&self.stake_key_hash)?]);
+        let credential = cbor::array(&[cbor::uint(0), cbor::bytes(&hash28(&self.stake_key_hash)?)]);
         let certificates = self
             .certificates
             .iter()
             .map(|certificate| {
                 Ok(match certificate {
                     CardanoCertificate::Register { deposit } => {
-                        cbor_array(&[cbor_uint(7), credential.clone(), cbor_uint(*deposit)])
+                        cbor::array(&[cbor::uint(7), credential.clone(), cbor::uint(*deposit)])
                     }
                     CardanoCertificate::Deregister { refund } => {
-                        cbor_array(&[cbor_uint(8), credential.clone(), cbor_uint(*refund)])
+                        cbor::array(&[cbor::uint(8), credential.clone(), cbor::uint(*refund)])
                     }
-                    CardanoCertificate::DelegateStake { pool } => {
-                        cbor_array(&[cbor_uint(2), credential.clone(), hash28(pool)?])
-                    }
+                    CardanoCertificate::DelegateStake { pool } => cbor::array(&[
+                        cbor::uint(2),
+                        credential.clone(),
+                        cbor::bytes(&hash28(pool)?),
+                    ]),
                     CardanoCertificate::DelegateVote { drep } => {
                         let drep = match drep {
-                            CardanoDrep::Key(hash) => cbor_array(&[cbor_uint(0), hash28(hash)?]),
-                            CardanoDrep::Script(hash) => cbor_array(&[cbor_uint(1), hash28(hash)?]),
-                            CardanoDrep::AlwaysAbstain => cbor_array(&[cbor_uint(2)]),
-                            CardanoDrep::AlwaysNoConfidence => cbor_array(&[cbor_uint(3)]),
+                            CardanoDrep::Key(hash) => {
+                                cbor::array(&[cbor::uint(0), cbor::bytes(&hash28(hash)?)])
+                            }
+                            CardanoDrep::Script(hash) => {
+                                cbor::array(&[cbor::uint(1), cbor::bytes(&hash28(hash)?)])
+                            }
+                            CardanoDrep::AlwaysAbstain => cbor::array(&[cbor::uint(2)]),
+                            CardanoDrep::AlwaysNoConfidence => cbor::array(&[cbor::uint(3)]),
                         };
-                        cbor_array(&[cbor_uint(9), credential.clone(), drep])
+                        cbor::array(&[cbor::uint(9), credential.clone(), drep])
                     }
                 })
             })
             .collect::<Result<Vec<_>, SendError>>()?;
-        Ok(cbor_tagged_set(&certificates))
+        Ok(cbor::set(&certificates))
     }
 }
 
@@ -314,7 +319,7 @@ fn amounts(sums: &BTreeMap<String, u64>) -> Vec<CardanoAssetAmount> {
 /// and the Cardano Serialization Library order them.
 fn encode_value(lovelace: u64, assets: &[CardanoAssetAmount]) -> Result<Vec<u8>, SendError> {
     if assets.is_empty() {
-        return Ok(cbor_uint(lovelace));
+        return Ok(cbor::uint(lovelace));
     }
     let mut policies: BTreeMap<[u8; 28], BTreeMap<(usize, Vec<u8>), u64>> = BTreeMap::new();
     for amount in assets {
@@ -332,19 +337,19 @@ fn encode_value(lovelace: u64, assets: &[CardanoAssetAmount]) -> Result<Vec<u8>,
         .map(|(policy, names)| {
             let names = names
                 .into_iter()
-                .map(|((_, name), quantity)| (cbor_bytes(&name), cbor_uint(quantity)))
+                .map(|((_, name), quantity)| (cbor::bytes(&name), cbor::uint(quantity)))
                 .collect::<Vec<_>>();
-            (cbor_bytes(&policy), cbor_map(&names))
+            (cbor::bytes(&policy), cbor::map(&names))
         })
         .collect::<Vec<_>>();
-    Ok(cbor_array(&[cbor_uint(lovelace), cbor_map(&encoded)]))
+    Ok(cbor::array(&[cbor::uint(lovelace), cbor::map(&encoded)]))
 }
 
 /// `[address, value]`: the output form without a datum or script.
 fn encode_output(output: &CardanoOutput) -> Result<Vec<u8>, SendError> {
-    let address = crate::derivation::cardano::decode_cardano_addr_bytes(&output.address)?;
-    Ok(cbor_array(&[
-        cbor_bytes(&address),
+    let address = decode_cardano_addr_bytes(&output.address)?;
+    Ok(cbor::array(&[
+        cbor::bytes(&address),
         encode_value(output.lovelace, &output.assets)?,
     ]))
 }
@@ -753,9 +758,23 @@ impl PreparedCardanoTransaction {
     }
 
     /// Refuse what the ledger would: an output short of its minimum ADA or
-    /// whose value is too large, a transaction past the size limit, or
-    /// value and assets that do not balance.
+    /// whose value is too large, a registration paying another deposit than
+    /// the protocol's, a transaction past the size limit, or value and
+    /// assets that do not balance.
     pub(crate) fn within_limits(self, params: &CardanoProtocolParams) -> Result<Self, SendError> {
+        let certificates = self
+            .staking
+            .iter()
+            .flat_map(|staking| &staking.certificates);
+        for certificate in certificates {
+            if let CardanoCertificate::Register { deposit } = certificate
+                && *deposit != params.stake_key_deposit
+            {
+                return Err(refused(
+                    "The stake key's deposit changed; build and review again",
+                ));
+            }
+        }
         for output in &self.outputs {
             if output.lovelace < required_ada(output, params)? {
                 return Err(refused("A Cardano output holds less than its minimum ADA"));
@@ -828,9 +847,9 @@ impl PreparedCardanoTransaction {
                         "input txid must contain exactly 32 bytes".into(),
                     ));
                 }
-                Ok(cbor_array(&[
-                    cbor_bytes(&hash),
-                    cbor_uint(u64::from(input.tx_index)),
+                Ok(cbor::array(&[
+                    cbor::bytes(&hash),
+                    cbor::uint(u64::from(input.tx_index)),
                 ]))
             })
             .collect::<Result<Vec<_>, SendError>>()?;
@@ -842,45 +861,44 @@ impl PreparedCardanoTransaction {
         // {0: inputs, 1: outputs, 2: fee, 3: ttl, 4: certificates,
         // 5: withdrawals, 7: auxiliary data hash, 8: validity start}
         let mut entries = vec![
-            (cbor_uint(0), cbor_tagged_set(&inputs)),
-            (cbor_uint(1), cbor_array(&outputs)),
-            (cbor_uint(2), cbor_uint(self.fee)),
-            (cbor_uint(3), cbor_uint(self.ttl)),
+            (cbor::uint(0), cbor::set(&inputs)),
+            (cbor::uint(1), cbor::array(&outputs)),
+            (cbor::uint(2), cbor::uint(self.fee)),
+            (cbor::uint(3), cbor::uint(self.ttl)),
         ];
         if let Some(staking) = &self.staking {
             if !staking.certificates.is_empty() {
-                entries.push((cbor_uint(4), staking.encode_certificates()?));
+                entries.push((cbor::uint(4), staking.encode_certificates()?));
             }
             if staking.withdrawal > 0 {
+                let stake = Credential::Key(hash28(&staking.stake_key_hash)?);
+                let account = reward_account(stake, staking.is_mainnet);
                 entries.push((
-                    cbor_uint(5),
-                    cbor_map(&[(
-                        cbor_bytes(&staking.reward_account()?),
-                        cbor_uint(staking.withdrawal),
-                    )]),
+                    cbor::uint(5),
+                    cbor::map(&[(cbor::bytes(&account), cbor::uint(staking.withdrawal))]),
                 ));
             }
         }
         if let Some(auxiliary) = self.auxiliary_data() {
             entries.push((
-                cbor_uint(7),
-                cbor_bytes(&crate::derivation::primitives::blake2b::<32>(&[&auxiliary])),
+                cbor::uint(7),
+                cbor::bytes(&crate::derivation::primitives::blake2b::<32>(&[&auxiliary])),
             ));
         }
         if let Some(start) = self.script.as_ref().and_then(|spend| spend.validity_start) {
-            entries.push((cbor_uint(8), cbor_uint(start)));
+            entries.push((cbor::uint(8), cbor::uint(start)));
         }
-        Ok(cbor_map(&entries))
+        Ok(cbor::map(&entries))
     }
 
     /// The CIP-20 message as auxiliary data, `{674: {"msg": [line, …]}}`;
     /// `None` without one.
     pub(crate) fn auxiliary_data(&self) -> Option<Vec<u8>> {
         (!self.message.is_empty()).then(|| {
-            let lines: Vec<Vec<u8>> = self.message.iter().map(|line| cbor_text(line)).collect();
-            cbor_map(&[(
-                cbor_uint(MESSAGE_LABEL),
-                cbor_map(&[(cbor_text("msg"), cbor_array(&lines))]),
+            let lines: Vec<Vec<u8>> = self.message.iter().map(|line| cbor::text(line)).collect();
+            cbor::map(&[(
+                cbor::uint(MESSAGE_LABEL),
+                cbor::map(&[(cbor::text("msg"), cbor::array(&lines))]),
             )])
         })
     }
@@ -901,13 +919,13 @@ impl PreparedCardanoTransaction {
         &self,
         witnesses: &[([u8; 32], [u8; 64])],
     ) -> Result<Vec<u8>, SendError> {
-        let mut entries = vec![(cbor_uint(0), vkey_witnesses(witnesses))];
+        let mut entries = vec![(cbor::uint(0), vkey_witnesses(witnesses))];
         if let Some(spend) = &self.script {
             let script =
                 hex::decode(&spend.script).map_err(|_| refused("A Cardano script is hex CBOR"))?;
-            entries.push((cbor_uint(1), cbor_tagged_set(&[script])));
+            entries.push((cbor::uint(1), cbor::set(&[script])));
         }
-        Ok(cbor_map(&entries))
+        Ok(cbor::map(&entries))
     }
 
     /// `[body, witness set, true, auxiliary data or null]`.
@@ -915,11 +933,11 @@ impl PreparedCardanoTransaction {
         &self,
         witnesses: &[([u8; 32], [u8; 64])],
     ) -> Result<Vec<u8>, SendError> {
-        Ok(cbor_array(&[
+        Ok(cbor::array(&[
             self.encode_body()?,
             self.witness_set(witnesses)?,
-            cbor_bool(true),
-            self.auxiliary_data().unwrap_or_else(cbor_null),
+            cbor::boolean(true),
+            self.auxiliary_data().unwrap_or_else(cbor::null),
         ]))
     }
 
@@ -941,12 +959,7 @@ impl PreparedCardanoTransaction {
             .map(payment_key_hash)
             .collect::<Result<Vec<_>, _>>()?;
         if let Some(staking) = &self.staking {
-            hashes.push(
-                hex::decode(&staking.stake_key_hash)
-                    .ok()
-                    .and_then(|hash| hash.try_into().ok())
-                    .ok_or_else(|| refused("A Cardano key hash is 28 bytes"))?,
-            );
+            hashes.push(hash28(&staking.stake_key_hash)?);
         }
         if keys.len() != hashes.len() {
             return Err(refused(
@@ -956,7 +969,7 @@ impl PreparedCardanoTransaction {
         let hash = self.transaction_hash()?;
         let mut witnesses = Vec::with_capacity(keys.len());
         for (key_hash, (signing_key, verification_key)) in hashes.into_iter().zip(keys) {
-            if key_hash != crate::derivation::cardano::verification_key_hash(verification_key) {
+            if key_hash != verification_key_hash(verification_key) {
                 return Err(refused("A Cardano key is not its address's payment key"));
             }
             let signature =
@@ -1101,14 +1114,14 @@ fn most_ada(
     Err(refused("Cardano fee did not settle"))
 }
 
-/// The payment key hash a Shelley key address names (CIP-19 types 0, 2, 4
-/// and 6); refused for a script's or any other address.
+/// The payment key hash a Shelley address names; refused for a script's or
+/// any other address.
 fn payment_key_hash(address: &str) -> Result<[u8; 28], SendError> {
-    let data = crate::derivation::cardano::decode_cardano_addr_bytes(address)?;
-    match data.first().map(|header| header >> 4) {
-        Some(0 | 2 | 4 | 6) if data.len() >= 29 => {
-            Ok(data[1..29].try_into().expect("checked length"))
-        }
+    match CardanoAddress::parse(address)? {
+        CardanoAddress::Payment {
+            payment: Credential::Key(hash),
+            ..
+        } => Ok(hash),
         _ => Err(refused("A Cardano input address has no payment key")),
     }
 }
@@ -1117,12 +1130,12 @@ fn payment_key_hash(address: &str) -> Result<[u8; 28], SendError> {
 /// longest derivation path the ledger takes, longer than any Shelley
 /// address, so a quote for it never falls short.
 fn longest_recipient(sender: &str) -> Result<String, SendError> {
-    let chain = if sender.starts_with("addr_test") {
-        crate::registry::Chain::CardanoPreprod
-    } else {
+    let chain = if CardanoAddress::parse(sender)?.is_mainnet() {
         crate::registry::Chain::Cardano
+    } else {
+        crate::registry::Chain::CardanoPreprod
     };
-    Ok(crate::derivation::cardano::longest_byron_address(chain)?)
+    Ok(longest_byron_address(chain)?)
 }
 
 /// What a selection of inputs lacks.
@@ -1144,14 +1157,14 @@ enum Balanced {
 fn vkey_witnesses(witnesses: &[([u8; 32], [u8; 64])]) -> Vec<u8> {
     let vkeys: Vec<Vec<u8>> = witnesses
         .iter()
-        .map(|(vkey, signature)| cbor_array(&[cbor_bytes(vkey), cbor_bytes(signature)]))
+        .map(|(vkey, signature)| cbor::array(&[cbor::bytes(vkey), cbor::bytes(signature)]))
         .collect();
-    cbor_tagged_set(&vkeys)
+    cbor::set(&vkeys)
 }
 
 /// A witness set of vkey witnesses alone, `{0: [[vkey, signature], …]}`.
 pub(crate) fn vkey_witness_set(witnesses: &[([u8; 32], [u8; 64])]) -> Vec<u8> {
-    cbor_map(&[(cbor_uint(0), vkey_witnesses(witnesses))])
+    cbor::map(&[(cbor::uint(0), vkey_witnesses(witnesses))])
 }
 
 /// An unspent output as CIP-30 hands it to a dApp, `[[txid, index],
@@ -1161,8 +1174,8 @@ pub(crate) fn encode_unspent_output(input: &CardanoInput) -> Result<Vec<u8>, Sen
         .ok()
         .filter(|hash| hash.len() == 32)
         .ok_or_else(|| SendError::Invalid("input txid must contain exactly 32 bytes".into()))?;
-    Ok(cbor_array(&[
-        cbor_array(&[cbor_bytes(&hash), cbor_uint(u64::from(input.tx_index))]),
+    Ok(cbor::array(&[
+        cbor::array(&[cbor::bytes(&hash), cbor::uint(u64::from(input.tx_index))]),
         encode_output(&CardanoOutput {
             address: input.address.clone(),
             lovelace: input.lovelace,
@@ -1183,89 +1196,6 @@ pub(crate) fn encode_balance(inputs: &[CardanoInput]) -> Result<Vec<u8>, SendErr
             inputs.iter().flat_map(|input| input.assets.clone()),
         )?),
     )
-}
-
-// ── Minimal CBOR encoder
-
-fn cbor_uint(n: u64) -> Vec<u8> {
-    if n <= 23 {
-        vec![n as u8]
-    } else if n <= 0xff {
-        vec![0x18, n as u8]
-    } else if n <= 0xffff {
-        let mut v = vec![0x19];
-        v.extend_from_slice(&(n as u16).to_be_bytes());
-        v
-    } else if n <= 0xffff_ffff {
-        let mut v = vec![0x1a];
-        v.extend_from_slice(&(n as u32).to_be_bytes());
-        v
-    } else {
-        let mut v = vec![0x1b];
-        v.extend_from_slice(&n.to_be_bytes());
-        v
-    }
-}
-
-fn cbor_bytes(data: &[u8]) -> Vec<u8> {
-    let mut out = cbor_len_prefix(2, data.len());
-    out.extend_from_slice(data);
-    out
-}
-
-fn cbor_text(text: &str) -> Vec<u8> {
-    let mut out = cbor_len_prefix(3, text.len());
-    out.extend_from_slice(text.as_bytes());
-    out
-}
-
-fn cbor_array(items: &[Vec<u8>]) -> Vec<u8> {
-    let mut out = cbor_len_prefix(4, items.len());
-    for item in items {
-        out.extend_from_slice(item);
-    }
-    out
-}
-
-fn cbor_tagged_set(items: &[Vec<u8>]) -> Vec<u8> {
-    // Tag 258 = finite set
-    let mut out = vec![0xd9, 0x01, 0x02];
-    out.extend_from_slice(&cbor_array(items));
-    out
-}
-
-fn cbor_map(entries: &[(Vec<u8>, Vec<u8>)]) -> Vec<u8> {
-    let mut out = cbor_len_prefix(5, entries.len());
-    for (k, v) in entries {
-        out.extend_from_slice(k);
-        out.extend_from_slice(v);
-    }
-    out
-}
-
-fn cbor_bool(b: bool) -> Vec<u8> {
-    vec![if b { 0xf5 } else { 0xf4 }]
-}
-
-fn cbor_null() -> Vec<u8> {
-    vec![0xf6]
-}
-
-fn cbor_len_prefix(major: u8, len: usize) -> Vec<u8> {
-    let major = major << 5;
-    if len <= 23 {
-        vec![major | len as u8]
-    } else if len <= 0xff {
-        vec![major | 24, len as u8]
-    } else if len <= 0xffff {
-        let mut v = vec![major | 25];
-        v.extend_from_slice(&(len as u16).to_be_bytes());
-        v
-    } else {
-        let mut v = vec![major | 26];
-        v.extend_from_slice(&(len as u32).to_be_bytes());
-        v
-    }
 }
 
 #[cfg(test)]

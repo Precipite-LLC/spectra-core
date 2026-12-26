@@ -488,7 +488,7 @@ impl WalletService {
             )
             .await?;
         let (fee, _, bytes) = crate::api::http::race(&endpoints, |endpoint| async move {
-            crate::send::polkadot::preview_asset_transfer(
+            crate::send::substrate::preview_asset_transfer(
                 &SubstrateClient::new(Arc::new(vec![endpoint])),
                 chain,
                 address,
@@ -567,7 +567,7 @@ impl WalletService {
                 let (fee, balance, bytes) = crate::api::http::race(&endpoints, |endpoint| {
                     let address = &address;
                     async move {
-                        crate::send::polkadot::preview_transfer(
+                        crate::send::substrate::preview_transfer(
                             &SubstrateClient::new(Arc::new(vec![endpoint])),
                             chain,
                             address,

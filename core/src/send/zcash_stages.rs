@@ -1,5 +1,6 @@
 //! What Zcash's transparent funds can pay. Never asks a server to construct or sign.
 
+use crate::derivation::utxo_address::ParsedUtxoAddress;
 use crate::registry::Chain;
 use crate::send::error::SendError;
 
@@ -13,12 +14,9 @@ pub(crate) fn address_script(address: &str, chain: Chain) -> Result<Vec<u8>, Sen
     match Address::decode(&network, address.trim()) {
         Some(
             Address::Transparent(TransparentAddress::PublicKeyHash(hash)) | Address::Tex(hash),
-        ) => Ok(super::bitcoin_wire::p2pkh_script(&hash)),
+        ) => Ok(ParsedUtxoAddress::P2pkh(hash).script_pubkey()),
         Some(Address::Transparent(TransparentAddress::ScriptHash(hash))) => {
-            let mut script = vec![0xa9, 0x14];
-            script.extend(hash);
-            script.push(0x87);
-            Ok(script)
+            Ok(ParsedUtxoAddress::P2sh(hash).script_pubkey())
         }
         Some(Address::Sapling(_) | Address::Unified(_)) => Err(SendError::invalid(
             "A shielded address is paid from the wallet's shielded funds.",

@@ -124,7 +124,8 @@ async fn an_icp_transfer_is_built_only_at_the_ledger_fee_to_a_checksummed_accoun
 /// the ledger's blocks from before the transfer was made to a minute past
 /// that expiry, however far back, without it. Not before, not when Rosetta
 /// has dropped blocks of that time, and not when one of them is the
-/// transfer: then it takes its outcome.
+/// transfer: then it takes its outcome. A store moved to another device
+/// follows it the same.
 #[tokio::test]
 async fn a_transfer_closes_as_expired_only_on_the_whole_proof() {
     use crate::service::send_stage_support::{Secret, Wallet, node};
@@ -260,6 +261,9 @@ async fn a_transfer_closes_as_expired_only_on_the_whole_proof() {
             (rosetta.time, rosetta.oldest) = (expiry + later, 0);
             // The last block dated no later than the expiry.
             rosetta.landed = found.then_some(TIP - later / 3_000);
+        }
+        if later == 60_000 {
+            wallet.move_to_another_device();
         }
         assert_eq!(poll().await.len(), 1);
         let closed = record().await;

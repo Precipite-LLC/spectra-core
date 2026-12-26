@@ -134,6 +134,10 @@ fn open_new(database_path: &str) -> Result<Connection, DbError> {
              artifact_id TEXT PRIMARY KEY NOT NULL REFERENCES send_artifacts(id) ON DELETE CASCADE,
              mac TEXT NOT NULL
          );
+         CREATE TABLE IF NOT EXISTS send_scans (
+             artifact_id TEXT PRIMARY KEY NOT NULL REFERENCES send_artifacts(id) ON DELETE CASCADE,
+             through INTEGER NOT NULL
+         );
          CREATE TABLE IF NOT EXISTS send_reservations (
              resource TEXT PRIMARY KEY NOT NULL,
              artifact_id TEXT NOT NULL REFERENCES send_artifacts(id)

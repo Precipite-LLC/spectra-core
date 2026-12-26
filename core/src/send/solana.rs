@@ -313,18 +313,7 @@ pub(crate) async fn prepare_transfer(
 ) -> Result<PreparedSolanaTransaction, SendError> {
     let payer = decode_b58_32(from)?;
     let recipient = decode_b58_32(to)?;
-    let token = match token {
-        Some((mint, decimals)) => Some(
-            super::solana_token::PreparedSolanaTokenTransfer::plan(
-                client, &payer, &recipient, mint, decimals, amount,
-            )
-            .await?,
-        ),
-        None => None,
-    };
-    if token.is_none() {
-        native_transfer_can_land(client, &payer, &recipient, amount).await?;
-    }
+    let token = plan_transfer(client, &payer, &recipient, amount, token).await?;
     let blockhash = client.fetch_recent_blockhash().await?;
     let message = match &token {
         Some(token) => token.message(&payer, &recipient, &blockhash.hash)?,
@@ -394,34 +383,43 @@ pub(crate) async fn recipient_is_a_wallet(
     }
 }
 
-/// Refuse a SOL transfer of `amount` lamports from `payer` to `recipient`
-/// that the network would refuse, read before it is built and again before
-/// it is signed: a recipient that is not a wallet or that the amount does
-/// not open, and a sender whose SOL does not pay it.
-pub(crate) async fn native_transfer_can_land(
+/// Refuse a transfer of `amount` from `payer` to `recipient` that the
+/// network would refuse or whose recipient could not spend it, read before
+/// it is built and again before it is signed; of a `token`, by its mint and
+/// decimals, with the plan its message is built from. Whatever is sent, the
+/// recipient has to be a wallet.
+pub(crate) async fn plan_transfer(
     client: &SolanaClient,
     payer: &[u8; 32],
     recipient: &[u8; 32],
     amount: u64,
-) -> Result<(), SendError> {
-    native_recipient_can_be_paid(client, recipient, amount).await?;
-    sender_pays(client, payer, SolDebit::Payment(amount)).await
+    token: Option<(&str, u8)>,
+) -> Result<Option<super::solana_token::PreparedSolanaTokenTransfer>, SendError> {
+    let exists = recipient_is_a_wallet(client, recipient).await?;
+    if let Some((mint, decimals)) = token {
+        return super::solana_token::PreparedSolanaTokenTransfer::plan(
+            client, payer, recipient, mint, decimals, amount,
+        )
+        .await
+        .map(Some);
+    }
+    if !exists {
+        amount_opens_account(client, recipient, amount).await?;
+    }
+    sender_pays(client, payer, SolDebit::Payment(amount)).await?;
+    Ok(None)
 }
 
-/// A SOL transfer's recipient: a wallet, and when nothing is at its address
-/// yet, an amount that opens the account. An account the transfer creates
-/// must end it holding at least an empty account's rent-exempt minimum
-/// (agave's rent-state check: no account goes from nothing to below it). An
-/// account already there takes any amount: one holding less than the
+/// A SOL payment to an address nothing is at yet opens its account, which
+/// must end the transfer holding at least an empty account's rent-exempt
+/// minimum (agave's rent-state check: no account goes from nothing to below
+/// it). An account already there takes any amount: one holding less than the
 /// minimum counts as exempt and may be credited (SIMD-0392).
-async fn native_recipient_can_be_paid(
+async fn amount_opens_account(
     client: &SolanaClient,
     recipient: &[u8; 32],
     amount: u64,
 ) -> Result<(), SendError> {
-    if recipient_is_a_wallet(client, recipient).await? {
-        return Ok(());
-    }
     let minimum = client.fetch_rent_exemption(0).await?;
     if amount < minimum {
         return Err(SendError::refused(

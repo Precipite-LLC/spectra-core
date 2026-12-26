@@ -155,7 +155,10 @@ class Node(JsonRpc):
             return {'epoch': {'validatorSet': {'activeValidators': {'pageInfo': {'hasNextPage': False, 'endCursor': None},
                     'nodes': [{'contents': {'json': {
                         'metadata': {'sui_address': s['target'], 'name': 'Fixture validator', 'description': '', 'project_url': ''},
-                        'commission_rate': '500', 'staking_pool': {'id': '0x' + '99' * 32, 'sui_balance': '2000000000'}}}}]}}}}
+                        'commission_rate': '500', 'staking_pool': {
+                            'id': '0x' + '99' * 32, 'sui_balance': '2000000000', 'rewards_pool': '1000000000',
+                            'exchange_rates': {'id': '0x' + '7a' * 32},
+                            'activation_epoch': '0', 'deactivation_epoch': None}}}}]}}}}
         if operation == 'Objects':
             assert variables['owner'] == s['owner'] and variables['type'] == '0x2::coin::Coin<0x2::sui::SUI>', variables
             return sui_objects(coin)

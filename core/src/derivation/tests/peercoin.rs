@@ -1,6 +1,6 @@
-use super::*;
 use crate::catalog::chains::DerivationProfile;
 use crate::derivation::utxo_address::{ParsedUtxoAddress, parse_utxo_address};
+use crate::registry::Chain;
 
 const PHRASE: &str =
     "abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon about";

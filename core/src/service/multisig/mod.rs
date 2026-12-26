@@ -275,6 +275,10 @@ pub struct MultisigSession {
     pub expires_at_height: Option<u64>,
     /// Enough signers signed for the network to accept it.
     pub complete: bool,
+    /// The wallet on this device that can cancel the transfer now
+    /// (`build_multisig_cancellation`): that of the signatory whose approval
+    /// came first, on a Substrate multisig whose approvals are pending.
+    pub canceller_wallet_id: Option<String>,
     /// What to hand the next signer.
     pub data: String,
     pub submitted_txid: Option<String>,
@@ -388,6 +392,10 @@ pub(crate) struct StoredSession {
     /// stored.
     #[serde(skip)]
     pub failed: bool,
+    /// The timepoints of its operations this device submitted a cancellation
+    /// of, which has not failed: read with it, never stored.
+    #[serde(skip)]
+    pub cancellations: Vec<String>,
     /// The nonce the session's Safe runs next, where it was read: never
     /// stored.
     #[serde(skip)]
@@ -412,6 +420,7 @@ impl StoredSession {
             submitted_txid: None,
             unresolved: false,
             failed: false,
+            cancellations: Vec::new(),
             next_nonce: None,
             newest_input: None,
             body,
@@ -590,6 +599,7 @@ fn unreviewed(
         expires_at: None,
         expires_at_height: None,
         complete: false,
+        canceller_wallet_id: None,
         data: String::new(),
         submitted_txid,
     }
@@ -624,7 +634,11 @@ pub(crate) fn signed_weight(signers: &[MultisigSigner]) -> u64 {
 }
 
 /// A send of `chain`'s coin from `wallet_id` to `to`, its amount to be set.
-fn coin_request(wallet_id: &str, chain: Chain, to: String) -> crate::send::SendExecutionRequest {
+pub(super) fn coin_request(
+    wallet_id: &str,
+    chain: Chain,
+    to: String,
+) -> crate::send::SendExecutionRequest {
     crate::send::SendExecutionRequest {
         chain_id: chain,
         wallet_id: wallet_id.into(),
@@ -779,8 +793,8 @@ impl WalletService {
 
     /// `rows` as stored, each with what became of its submission: a Safe's
     /// from the sends that execute it, a Substrate session's from the
-    /// session itself, which follows its approvals, and every other's from
-    /// its submission's history record.
+    /// session itself, which follows its approvals, beside the send that
+    /// cancels them, and every other's from its submission's history record.
     async fn read_sessions(
         &self,
         rows: Vec<MultisigSessionRow>,
@@ -797,6 +811,15 @@ impl WalletService {
         } else {
             HashMap::new()
         };
+        let cancellations = if sessions
+            .iter()
+            .flatten()
+            .any(|stored| matches!(stored.body, SessionBody::Substrate(_)))
+        {
+            self.multisig_cancellations().await?
+        } else {
+            Vec::new()
+        };
         for stored in sessions.iter_mut().flatten() {
             match &stored.body {
                 SessionBody::Safe(session) => {
@@ -805,7 +828,13 @@ impl WalletService {
                         .ok()
                         .and_then(|id| executions.get(&id).cloned());
                 }
-                SessionBody::Substrate(_) => {}
+                SessionBody::Substrate(_) => {
+                    stored.cancellations = cancellations
+                        .iter()
+                        .filter(|(id, _)| *id == stored.id)
+                        .map(|(_, timepoint)| timepoint.clone())
+                        .collect();
+                }
                 _ => {
                     if let Some(record) = self.history_record(&stored.id).await? {
                         stored.failed = record.status == TransactionStatus::Failed;
@@ -828,6 +857,26 @@ impl WalletService {
             }
         }
         Ok(sessions)
+    }
+
+    /// The cancellations this device submitted, each by the session and the
+    /// timepoint of the operation it ends: on their way, or done. One that
+    /// failed cancelled nothing.
+    async fn multisig_cancellations(&self) -> Result<Vec<(String, String)>, SpectraBridgeError> {
+        let db = self.bound_database().await?;
+        let sends =
+            tokio::task::spawn_blocking(move || crate::wallet_db::multisig_cancellations(&db))
+                .await??;
+        let mut cancellations = Vec::new();
+        for send in sends {
+            let failed = self.history_record(&send.id).await?.is_some_and(|record| {
+                record.status == crate::store::wallet_domain::TransactionStatus::Failed
+            });
+            if !failed {
+                cancellations.push((send.session_id, send.timepoint));
+            }
+        }
+        Ok(cancellations)
     }
 
     /// Refused while no server of `chain` would be sent a transaction, for
@@ -1168,8 +1217,8 @@ impl WalletService {
         let open = stored.submitted_txid.is_none();
         let (notice, takes_signatures) = match &stored.body {
             SessionBody::Substrate(session) if open => (
-                self::substrate::notice(session),
-                self::substrate::takes_approvals(session),
+                self::substrate::notice(session, &stored.cancellations),
+                self::substrate::takes_approvals(session, &stored.cancellations),
             ),
             SessionBody::Safe(session) if open => self::safe::queued(session, stored.next_nonce),
             _ if stored.unresolved => (Some(stored.unresolved_notice()), false),
@@ -1177,6 +1226,16 @@ impl WalletService {
             _ if stored.failed => (Some(failed()), false),
             _ => (None, open),
         };
+        let canceller = match &stored.body {
+            SessionBody::Substrate(session) if open => {
+                self::substrate::canceller(session, &stored.cancellations)
+            }
+            _ => None,
+        };
+        let canceller_wallet_id = signers
+            .iter()
+            .find(|signer| Some(signer.signer.as_str()) == canceller)
+            .and_then(|signer| signer.wallet_id.clone());
         Ok(MultisigSession {
             id: stored.id.clone(),
             wallet_id: stored.wallet_id.clone(),
@@ -1212,6 +1271,7 @@ impl WalletService {
             expires_at: review.expires_at,
             expires_at_height: review.expires_at_height,
             complete: review.complete,
+            canceller_wallet_id,
             data: review.data,
             submitted_txid: stored.submitted_txid.clone(),
         })

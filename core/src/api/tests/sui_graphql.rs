@@ -1,4 +1,4 @@
-use super::*;
+use super::{node as graphql, *};
 use wiremock::{Mock, MockServer, Request, ResponseTemplate, matchers::any};
 
 const ME: &str = "0x7ab9a6a7109dcb9cb357a109f32dfcc78a7aa2d6029084eb924d95133fc71cec";
@@ -346,6 +346,117 @@ async fn coin_objects_are_counted_per_type_across_pages() {
         [
             ("0x2::sui::SUI".to_string(), 2, 10),
             (short_type(CETUS), 1, 1),
+        ]
+    );
+}
+
+/// Withdrawals mainnet made in epochs 1351 and 1352, each with its pool's
+/// rates and the reward its `UnstakingRequestEvent` states; the last two are
+/// from pools whose validators had left the active set.
+#[test]
+fn a_reward_is_what_the_network_pays_for_the_same_withdrawal() {
+    for (principal, then, now, reward) in [
+        (
+            3_000_000_000,
+            (39_714_676_325_251_029, 36_710_118_789_176_496),
+            (39_161_403_970_980_272, 35_531_089_652_954_317),
+            56_368_702,
+        ),
+        (
+            155_590_142_159,
+            (84_942_214_954_522_910, 77_122_076_197_866_977),
+            (84_986_092_640_262_664, 77_124_067_711_382_573),
+            76_351_768,
+        ),
+        (
+            48_000_000_000,
+            (55_773_474_378_276_948, 52_498_854_112_166_401),
+            (80_327_535_478_177_197, 72_826_356_968_627_316),
+            1_835_545_815,
+        ),
+        (
+            40_000_000_000,
+            (29_764_062_012_682_492, 28_024_084_342_530_850),
+            (1_313_001_855_006_278, 1_206_341_055_659_116),
+            991_560_636,
+        ),
+    ] {
+        let rate = |(sui, tokens)| PoolRate { sui, tokens };
+        assert_eq!(stake_reward(principal, rate(then), rate(now)), Some(reward));
+    }
+    // A pool that holds nothing yet is worth what is staked in it.
+    let empty = PoolRate { sui: 0, tokens: 0 };
+    assert_eq!(stake_reward(5, empty, empty), Some(0));
+}
+
+/// A stake's validator is found once it has left the active set, where the
+/// stake earned until the epoch it left in; an epoch whose rate was never
+/// written has the one before it's; and a pool of neither set names no
+/// validator and no reward.
+#[tokio::test]
+async fn stakes_name_departed_validators_and_the_reward_a_withdrawal_pays() {
+    let id = |byte: u8| format!("0x{}", hex::encode([byte; 32]));
+    let (active, departed, unknown) = (id(0xa1), id(0xb1), id(0xc1));
+    let server = node(move |operation, variables| match operation {
+        "Epoch" => graphql::epoch(1352, 1_000),
+        "Validators" => graphql::validators(&[(&id(0xa0), &id(0xa1))]),
+        "Objects" => graphql::objects(
+            ME,
+            vec![
+                graphql::staked(&id(1), 5, &active, 1338, 155_590_142_159),
+                graphql::staked(&id(2), 5, &active, 1353, 1_000_000_000),
+                graphql::staked(&id(3), 5, &departed, 571, 48_000_000_000),
+                graphql::staked(&id(4), 5, &departed, 754, 2_291_134_700_000),
+                graphql::staked(&id(5), 5, &unknown, 700, 1_000_000_000),
+            ],
+        ),
+        "ValidatorSet" => json!({"epoch": {"validatorSet": {"contents": {"json": {
+            "inactive_validators": {"id": id(0xd0)}}}}}}),
+        "Table" if variables["table"] == id(0xd0) => graphql::table(variables, |key| {
+            (key == [0xb1; 32]).then(|| json!({"inner": {"id": id(0xd1), "version": "1"}}))
+        }),
+        "Table" if variables["table"] == id(0xd1) => graphql::table(variables, |version| {
+            assert_eq!(version, 1u64.to_le_bytes());
+            let mut validator = graphql::validator(&id(0xb0), &id(0xb1));
+            validator["staking_pool"]["deactivation_epoch"] = json!("1239");
+            validator["staking_pool"]["rewards_pool"] = json!("50000000000");
+            Some(validator)
+        }),
+        "Table" if variables["table"] == graphql::rates_of(&id(0xa1)) => graphql::rates(
+            variables,
+            &[
+                (1336, 1, 1),
+                (1337, 84_942_214_954_522_910, 77_122_076_197_866_977),
+                (1352, 84_986_092_640_262_664, 77_124_067_711_382_573),
+            ],
+        ),
+        "Table" if variables["table"] == graphql::rates_of(&id(0xb1)) => graphql::rates(
+            variables,
+            &[
+                (571, 55_773_474_378_276_948, 52_498_854_112_166_401),
+                (754, 51_288_885_443_013_768, 47_654_080_239_645_838),
+                (1239, 80_327_535_478_177_197, 72_826_356_968_627_316),
+            ],
+        ),
+        other => panic!("unexpected {other} {variables}"),
+    })
+    .await;
+    let stakes = client(&server).fetch_stakes(ME).await.unwrap();
+    let read: Vec<_> = stakes
+        .iter()
+        .map(|s| (s.validator.as_deref(), s.elected, s.active, s.reward))
+        .collect();
+    let id = |byte: u8| format!("0x{}", hex::encode([byte; 32]));
+    let (elected, left) = (id(0xa0), id(0xb0));
+    assert_eq!(
+        read,
+        [
+            (Some(elected.as_str()), true, true, Some(76_351_768)),
+            (Some(elected.as_str()), true, false, Some(0)),
+            (Some(left.as_str()), false, true, Some(1_835_545_815)),
+            // The network would pay 56.9 SUI; its pool has 50 left to pay.
+            (Some(left.as_str()), false, true, Some(50_000_000_000)),
+            (None, false, true, None),
         ]
     );
 }

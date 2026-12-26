@@ -1,38 +1,23 @@
-//! Bitcoin: BIP-32 derivation, P2PKH / P2SH-P2WPKH / P2WPKH / P2TR encoding,
-//! and the full BIP-39 → BIP-32 → secp256k1 → address pipeline. An address is
-//! read by `utxo_address`.
-//!
-//! Bitcoin-family chains share the address encoders here and the derivation
-//! primitives in `primitives`; this module also owns extended-key serialization.
+//! The Bitcoin family's keys and their outputs: the BIP-39 → BIP-32 →
+//! secp256k1 pipeline, the output script a key owns as each script type, and
+//! the address naming it. An address is read, and written from a script, by
+//! `utxo_address`.
 
 use crate::derivation::error::DerivationError;
+use crate::derivation::types::{BitcoinScriptType, DerivationResult, Wants};
+use crate::derivation::utxo_address::script_address;
+use crate::registry::Chain;
 
-use bech32::Hrp;
+use bitcoin::{CompressedPublicKey, Script, ScriptBuf};
 use ripemd::Ripemd160;
-use secp256k1::{All, PublicKey, Scalar, Secp256k1};
+use secp256k1::{PublicKey, SECP256K1};
 use sha2::{Digest, Sha256};
 
 // ── Hashing primitives ───────────────────────────────────────────────────
 
-// SHA-256 of the input bytes; used internally by hash160 and the Taproot tweak.
-pub(crate) fn sha256(bytes: &[u8]) -> [u8; 32] {
-    let mut hasher = Sha256::new();
-    hasher.update(bytes);
-    let out = hasher.finalize();
-    let mut result = [0u8; 32];
-    result.copy_from_slice(&out);
-    result
-}
-
 /// RIPEMD160(SHA256(bytes)) — Bitcoin's Hash160 primitive.
 pub(crate) fn hash160(bytes: &[u8]) -> [u8; 20] {
-    let sha = sha256(bytes);
-    let mut hasher = Ripemd160::new();
-    hasher.update(sha);
-    let out = hasher.finalize();
-    let mut result = [0u8; 20];
-    result.copy_from_slice(&out);
-    result
+    Ripemd160::digest(Sha256::digest(bytes)).into()
 }
 
 // Base58Check-encode a payload (appends a 4-byte SHA-256² checksum before encoding).
@@ -49,91 +34,52 @@ pub(crate) fn base58check_decode(s: &str) -> Result<Vec<u8>, DerivationError> {
         .map_err(|e| DerivationError::Invalid(format!("base58check decode: {e}").into()))
 }
 
-// ── Address encoding ─────────────────────────────────────────────────────
+// ── A key's outputs ──────────────────────────────────────────────────────
 
-#[derive(Clone, Copy)]
-pub(crate) struct BitcoinNetworkParams {
-    pub p2pkh_version: u8,
-    pub p2sh_version: u8,
-    pub bech32_hrp: &'static str,
+impl BitcoinScriptType {
+    /// What a key spends `script` as. P2SH is read as nested P2WPKH, the
+    /// only P2SH script a key alone spends.
+    pub(crate) fn from_script(script: &Script) -> Result<Self, DerivationError> {
+        if script.is_p2pkh() {
+            Ok(Self::P2pkh)
+        } else if script.is_p2wpkh() {
+            Ok(Self::P2wpkh)
+        } else if script.is_p2sh() {
+            Ok(Self::P2shP2wpkh)
+        } else if script.is_p2tr() {
+            Ok(Self::P2tr)
+        } else {
+            Err(DerivationError::invalid(
+                "Input must be P2PKH, P2WPKH, P2SH-P2WPKH or P2TR",
+            ))
+        }
+    }
+
+    /// The output script `key` owns as this type. Taproot's is BIP-86's:
+    /// the key tweaked with no script tree, spent by its key path.
+    pub(crate) fn script(self, key: &CompressedPublicKey) -> ScriptBuf {
+        match self {
+            Self::P2pkh => ScriptBuf::new_p2pkh(&key.pubkey_hash()),
+            Self::P2wpkh => ScriptBuf::new_p2wpkh(&key.wpubkey_hash()),
+            Self::P2shP2wpkh => ScriptBuf::new_p2wpkh(&key.wpubkey_hash()).to_p2sh(),
+            Self::P2tr => ScriptBuf::new_p2tr(SECP256K1, key.0.into(), None),
+        }
+    }
 }
 
-pub(crate) const BTC_MAINNET: BitcoinNetworkParams = BitcoinNetworkParams {
-    p2pkh_version: 0x00,
-    p2sh_version: 0x05,
-    bech32_hrp: "bc",
-};
-
-pub(crate) const BTC_TESTNET: BitcoinNetworkParams = BitcoinNetworkParams {
-    p2pkh_version: 0x6f,
-    p2sh_version: 0xc4,
-    bech32_hrp: "tb",
-};
-
-// Encode a P2PKH address: version_byte || hash160(pubkey), base58check-encoded.
-pub(crate) fn encode_p2pkh(version: u8, compressed_pubkey: &[u8]) -> String {
-    let mut payload = Vec::with_capacity(21);
-    payload.push(version);
-    payload.extend_from_slice(&hash160(compressed_pubkey));
-    base58check_encode(&payload)
-}
-
-// Encode a P2SH-P2WPKH (wrapped SegWit) address: hash160(redeemScript) with the P2SH version byte.
-pub(crate) fn encode_p2sh_p2wpkh(
-    params: &BitcoinNetworkParams,
-    compressed_pubkey: &[u8],
-) -> String {
-    // redeemScript = OP_0 <20-byte pubkey hash>
-    let mut redeem = Vec::with_capacity(22);
-    redeem.push(0x00);
-    redeem.push(0x14);
-    redeem.extend_from_slice(&hash160(compressed_pubkey));
-    let mut payload = Vec::with_capacity(21);
-    payload.push(params.p2sh_version);
-    payload.extend_from_slice(&hash160(&redeem));
-    base58check_encode(&payload)
-}
-
-// Encode a P2WPKH (native SegWit v0) bech32 address from a compressed public key.
-pub(crate) fn encode_p2wpkh(
-    params: &BitcoinNetworkParams,
-    compressed_pubkey: &[u8],
+/// The address on `chain` of the output `key` owns as `script_type`,
+/// refused where the network has no such output.
+pub(crate) fn encode_address(
+    chain: Chain,
+    script_type: BitcoinScriptType,
+    key: &PublicKey,
 ) -> Result<String, DerivationError> {
-    let program = hash160(compressed_pubkey);
-    let hrp = Hrp::parse(params.bech32_hrp)
-        .map_err(|e| DerivationError::Invalid(format!("bech32 hrp: {e}").into()))?;
-    bech32::segwit::encode_v0(hrp, &program)
-        .map_err(|e| DerivationError::Internal(format!("bech32 encode v0: {e}")))
-}
-
-/// BIP-86 key-path-only Taproot.
-pub(crate) fn encode_p2tr(
-    params: &BitcoinNetworkParams,
-    secp: &Secp256k1<All>,
-    public_key: &PublicKey,
-) -> Result<String, DerivationError> {
-    let (x_only, _parity) = public_key.x_only_public_key();
-    let tag_hash = sha256(b"TapTweak");
-    let mut hasher = Sha256::new();
-    hasher.update(tag_hash);
-    hasher.update(tag_hash);
-    hasher.update(x_only.serialize());
-    let tweak_bytes: [u8; 32] = hasher.finalize().into();
-    let tweak = Scalar::from_be_bytes(tweak_bytes)
-        .map_err(|_| DerivationError::Internal("Taproot tweak out of range".into()))?;
-    let (tweaked, _parity) = x_only
-        .add_tweak(secp, &tweak)
-        .map_err(|e| DerivationError::Internal(format!("taproot tweak: {e}")))?;
-    let hrp = Hrp::parse(params.bech32_hrp)
-        .map_err(|e| DerivationError::Invalid(format!("bech32 hrp: {e}").into()))?;
-    bech32::segwit::encode_v1(hrp, &tweaked.serialize())
-        .map_err(|e| DerivationError::Internal(format!("bech32 encode v1: {e}")))
+    let script = script_type.script(&CompressedPublicKey(*key));
+    script_address(chain, script.as_bytes())
+        .ok_or_else(|| DerivationError::invalid("The network has no address of this script type"))
 }
 
 // ── Derivation pipeline (shared by Bitcoin-family chains) ────────────────
-
-use crate::derivation::types::{BitcoinScriptType, DerivationResult, Wants};
-use crate::registry::Chain;
 
 /// BIP-39 → BIP-32 path walk → (compressed pubkey, raw private bytes).
 fn derive_secp_keypair(
@@ -141,29 +87,10 @@ fn derive_secp_keypair(
     derivation_path: &str,
     passphrase: Option<&str>,
 ) -> Result<(PublicKey, [u8; 32]), DerivationError> {
-    let secp = Secp256k1::new();
     let private_key =
         crate::derivation::bip32::phrase_key(seed_phrase, passphrase, derivation_path)?;
-    let public_key = PublicKey::from_secret_key(&secp, &private_key);
+    let public_key = PublicKey::from_secret_key(SECP256K1, &private_key);
     Ok((public_key, private_key.secret_bytes()))
-}
-
-// Dispatch to the correct address encoder (P2PKH / P2SH-P2WPKH / P2WPKH / P2TR) by script type.
-pub(crate) fn encode_address_inner(
-    params: BitcoinNetworkParams,
-    script_type: BitcoinScriptType,
-    public_key: &PublicKey,
-) -> Result<String, DerivationError> {
-    let compressed = public_key.serialize();
-    match script_type {
-        BitcoinScriptType::P2pkh => Ok(encode_p2pkh(params.p2pkh_version, &compressed)),
-        BitcoinScriptType::P2shP2wpkh => Ok(encode_p2sh_p2wpkh(&params, &compressed)),
-        BitcoinScriptType::P2wpkh => encode_p2wpkh(&params, &compressed),
-        BitcoinScriptType::P2tr => {
-            let secp = Secp256k1::new();
-            encode_p2tr(&params, &secp, public_key)
-        }
-    }
 }
 
 /// Derive a secp256k1 UTXO wallet on `chain` (the Bitcoin, Litecoin,

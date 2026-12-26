@@ -189,7 +189,7 @@ impl WalletService {
         let database = self.bound_database().await?;
         let wallet = wallet_id.to_string();
         let sends = tokio::task::spawn_blocking(move || {
-            crate::wallet_db::readable_signed_sends_for_wallet(&database, chain, &wallet)
+            crate::wallet_db::stated_signed_sends_for_wallet(&database, chain, &wallet)
         })
         .await??;
         let cancelled: BTreeSet<String> = sends
@@ -258,7 +258,7 @@ impl WalletService {
         for wallet in wallets {
             let database = self.bound_database().await?;
             let sends = tokio::task::spawn_blocking(move || {
-                crate::wallet_db::readable_signed_sends_for_wallet(&database, chain, &wallet)
+                crate::wallet_db::stated_signed_sends_for_wallet(&database, chain, &wallet)
             })
             .await??;
             let mut rivals = Vec::new();

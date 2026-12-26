@@ -20,7 +20,7 @@ fn action_amount(request: &StakingRequest) -> Result<u128, SpectraBridgeError> {
             .amount
             .as_deref()
             .ok_or_else(|| refusal("Staking amount is required"))?,
-        10,
+        u32::from(request.chain_id.native_decimals()),
     )?;
     if value == 0 {
         return Err(refusal("Staking amount must be positive"));
@@ -205,7 +205,7 @@ async fn prepare_pool_call(
     let account = crate::derivation::polkadot::decode_ss58(Chain::Polkadot, owner)
         .map_err(SpectraBridgeError::invalid)?;
     let snapshot = client.nomination_pool_snapshot(&account).await?;
-    let at = &snapshot.context.block_hash;
+    let at = &snapshot.pinned.context.block_hash;
     let mut prerequisites = Vec::new();
     if let Some(member) = snapshot.member.as_ref() {
         if member.pool_needs_migration {
@@ -219,14 +219,14 @@ async fn prepare_pool_call(
                 .checked_add(member.unbonding_balance)
                 .and_then(|n| n.checked_add(member.withdrawable_balance))
                 .ok_or_else(|| refusal("Nomination pool balance overflow"))?;
-            if total < snapshot.context.runtime.existential_deposit {
+            if total < snapshot.pinned.context.runtime.existential_deposit {
                 return Err(refusal(
                     "Nomination pool balance is below the delegation migration deposit",
                 ));
             }
             prerequisites.push(PoolCall::MigrateMember { member: account });
         }
-        if member.pending_slash >= snapshot.context.runtime.existential_deposit {
+        if member.pending_slash >= snapshot.pinned.context.runtime.existential_deposit {
             prerequisites.push(PoolCall::ApplySlash { member: account });
         }
     }
@@ -405,12 +405,12 @@ async fn prepare_pool_call(
         prerequisites.push(call);
         PoolCall::BatchAll(prerequisites)
     };
-    let bytes = encode_pool_call(&snapshot.call_metadata()?, &call)?;
-    let prepared = crate::send::polkadot::prepare_call(
+    let bytes = encode_pool_call(&snapshot.pool_calls()?, &call)?;
+    let prepared = crate::send::substrate::prepare_call(
         &client,
         Chain::Polkadot,
         owner,
-        &snapshot.context,
+        &snapshot.pinned,
         bytes,
         spend,
     )
@@ -440,7 +440,7 @@ mod tests {
     async fn prepare(
         service: &WalletService,
         request: StakingRequest,
-    ) -> crate::send::polkadot::PreparedPolkadotTransaction {
+    ) -> crate::send::substrate::PreparedSubstrateTransaction {
         let owner = crate::derivation::primitives::encode_ss58(&[7; 32], 0);
         let PreparedPayload::Substrate(value) = service
             .prepare_substrate_staking(&request, &owner)
@@ -486,16 +486,11 @@ mod tests {
         }
         let unbond = prepare(&service, request(StakingAction::Unstake, Some("90"))).await;
         let (client, _state, _server) = node().await;
-        let metadata = client
-            .nomination_pool_snapshot(&[7; 32])
-            .await
-            .unwrap()
-            .call_metadata()
-            .unwrap();
+        let snapshot = client.nomination_pool_snapshot(&[7; 32]).await.unwrap();
         assert_eq!(
             unbond.call_data,
             encode_pool_call(
-                &metadata,
+                &snapshot.pool_calls().unwrap(),
                 &PoolCall::Unbond {
                     member: [7; 32],
                     points: 1_000_000_000_000
@@ -787,7 +782,7 @@ mod tests {
         assert_eq!(
             withdraw.call_data,
             encode_pool_call(
-                &snapshot.call_metadata().unwrap(),
+                &snapshot.pool_calls().unwrap(),
                 &PoolCall::Withdraw {
                     member: [7; 32],
                     slashing_spans: 0
@@ -858,16 +853,11 @@ mod tests {
         let (client, _state, server) = node().await;
         let service = pool_service(&server);
         let leaves_minimum = prepare(&service, request(StakingAction::Unstake, Some("89"))).await;
-        let metadata = client
-            .nomination_pool_snapshot(&[7; 32])
-            .await
-            .unwrap()
-            .call_metadata()
-            .unwrap();
+        let snapshot = client.nomination_pool_snapshot(&[7; 32]).await.unwrap();
         assert_eq!(
             leaves_minimum.call_data,
             encode_pool_call(
-                &metadata,
+                &snapshot.pool_calls().unwrap(),
                 &PoolCall::Unbond {
                     member: [7; 32],
                     points: 988_888_888_888
@@ -935,7 +925,7 @@ mod tests {
     /// `prepared`, reviewed as a stored staking send from `owner`.
     fn reviewed(
         request: StakingRequest,
-        prepared: crate::send::polkadot::PreparedPolkadotTransaction,
+        prepared: crate::send::substrate::PreparedSubstrateTransaction,
         owner: &str,
     ) -> StoredSend {
         use crate::send::stages::{SendArtifact, SendArtifactReview, SendStage};
@@ -986,7 +976,6 @@ mod tests {
             },
             prepared: PreparedPayload::Substrate(prepared),
             submission: None,
-            substrate_verified_through: None,
             icp_staking_receipts: vec![],
         }
     }

@@ -1,5 +1,198 @@
 # Changelog
 
+## Beta 303: Check the amounts of coins spent; cancel Substrate multisig transfers; claim Babylon rewards
+
+- **The amount of each coin a transaction spends is checked against the
+  transaction that paid it** (`Chain::proves_chosen_coins`, `prove_coins` in
+  `send_stage/utxo.rs`; before: on the witness outputs of Bitcoin, Fractal
+  Bitcoin, DigiByte and Litecoin and every BSV, Bitcoin Gold, eCash and Kaspa
+  one, the amount the indexer stated was signed, and two sends of the same coins
+  with amounts understated could be joined into one that overpays its fee,
+  CVE-2020-14199)
+  - It is read before a send is stored and again before it is signed, and
+    before a multisig session is made and each cosigner signs. A differing
+    amount or script is refused.
+  - WhatsOnChain and Chronik serve the transaction for it (before: neither was
+    asked for one).
+  - A Kaspa coin is proven where its transaction's fields hash to its id
+    (`fetch_proven_outputs` in `api/kaspa_rest.rs`). One that is not proven is
+    spent alone or left out, and a send that would need it beside another is
+    refused with the most one transaction can send.
+- **A Substrate multisig's pending transfer can be cancelled**
+  (`build_multisig_cancellation`, `spectra multisig cancel`; before: its first
+  signatory's deposit stayed reserved until the transfer executed)
+  - The signatory whose approval came first signs `cancel_as_multi`, which
+    drops the approvals and returns the deposit to them. It is a send of that
+    wallet's own, reviewed with its fee.
+  - A session names the wallet here that can cancel it
+    (`MultisigSession.canceller_wallet_id`), and takes no approval while a
+    cancellation is out.
+  - It is refused while the approval that executes the transfer is out, and
+    where the network holds no such operation any more.
+- **A Babylon Genesis wallet claims what its Bitcoin stakes earned**
+  (`service/wallet_staking_rewards.rs`, `spectra wallet staking-rewards` and
+  `claim-rewards`; before: the rewards could not be seen or claimed)
+  - A wallet's page lists `Staking Rewards`, with the BABY earned and not yet
+    claimed, what the stakes earn for BABY staked beside them included.
+  - A claim is `MsgWithdrawReward`, which pays all of it. It is refused where
+    there is nothing to claim, and where the account's rewards go to another
+    address.
+- **What became of every submitted send is read in a store moved to another
+  device** (`send_load_stated` in `wallet_db/sends.rs`, `submitted_send` in
+  `pending_status.rs`; before: only where the send's network id vouched for
+  its row, so a Solana, Substrate, Tezos, TON, Internet Computer or Zcash send
+  and an ICP stake stayed pending there)
+  - The row is read as stated, for that alone: the record its status goes to
+    is a plain row of the same file. Signing and broadcasting still take a row
+    this device stored.
+  - A row that is of another transaction than its record's is refused.
+  - An expired send frees the coins or nonce it holds there too.
+  - How far a Substrate send's blocks were scanned is kept in its own table
+    (`send_scans`), and a stored send no longer has the field
+    `substrate_verified_through`.
+- **A Sui stake shows the reward a withdrawal now would pay, and its validator
+  after that has left the active set** (`fetch_stakes` in
+  `api/sui_graphql.rs`; before: the reward was unknown and the position named
+  its pool)
+  - The reward is worked out from the pool's exchange rates as
+    `staking_pool::calculate_rewards` does, and is the position's pending
+    reward, which both apps show and `spectra stake` now prints.
+  - A departed validator is read from the system state's
+    `inactive_validators`; its stakes earned until the epoch it left in.
+- **Closing an XRP Ledger account is refused for a fee above 2 XRP**
+  (`xrp_deletion` in `wallet_closing.rs`; before: the owner reserve one node
+  answered was signed as the fee, bounded only by the balance)
+- **A funds scan names only the servers it asks** (`FundsScan::endpoints` in
+  `funds_scan.rs`)
+  - The Litecoin MWEB nodes and `lightwalletd` servers, which it never asked,
+    are gone from the list, and TON Center's v3 server and NearBlocks are
+    named with the token history they are asked for.
+  - An empty Cosmos SDK account that was used is found on a network without a
+    history endpoint, by its account record.
+- **The recipient check refuses a Solana address that is no wallet and a NEAR
+  name no account holds** (`recipient_in_use` in `send_destination.rs`; before:
+  the build alone refused the first)
+  - Native NEAR to a name no account holds is refused by the quote and the
+    build too (before: it was built, failed and paid its fee; tokens were
+    refused).
+  - A positive Aptos sequence number says an address is used, without the
+    indexer.
+- **Signing a Monero send builds it again from what was reviewed**
+  (`PreparedMoneroTransaction::sign` in `send/monero_local.rs`; before: the
+  stored plan was compared with copies of the reviewed fields kept beside it)
+  - It is refused unless the same transaction and fee come out, and unless the
+    outputs it spends are the ones the review holds.
+  - The stored plan no longer has those copies: a Monero send stored before
+    this does not load.
+- **A Monero send spends the outputs its quote counted** (`select` in
+  `send/monero_local.rs`): where the fewest outputs cover the exact fee and not
+  the quoted bound, one more is spent. An amount above the balance no longer
+  hides that a send would spend too many outputs.
+- **A shielded Zcash sync stops once its database is deleted or replaced, and a
+  deletion waits for a running step** (`ShieldedDb` in `zcash_shielded.rs`,
+  `delete_zcash_db`; before: the next step made a new database for a removed
+  wallet, and a rescan's new one could be written over). A batch opens the
+  database once (before: at every step).
+- **A Bitcoin-format multisig session's fee is its rate times its size, exactly**
+  (`fee_for_vsize`, `FeePolicy::Multisig` in `send_stage/utxo.rs`; before:
+  floating-point, so 1.1 sat/vB over 190 vB cost 210 and not 209)
+  - It selects coins as a single-key send does, equal ones in outpoint order.
+  - A rate written `1e1` or `+2` is refused.
+- **XRP Ledger and Stellar multisig sessions refuse what a single-key send
+  refuses** (`XrpFields` in `send/xrp.rs`, `StellarTransaction` in
+  `send/stellar.rs`)
+  - An amount or a fee of nothing, and a Stellar transaction without an expiry.
+  - An imported Stellar envelope with an earliest time (before: it was built
+    again without one).
+- **A Cardano address has one reader, which takes one spelling of it**
+  (`CardanoAddress` in `derivation/cardano.rs`)
+  - A bech32m checksum, non-zero padding, a prefix that is not its network's
+    and a wrong length are refused everywhere (before: by some readers).
+  - A dApp transaction that pays a reward address, unreadable bytes or a Byron
+    address of the other network is refused.
+  - Registering a stake key for a deposit other than the protocol's is refused
+    at signing (before: at broadcast), with one read of the parameters.
+- **A Sui or Aptos address is read by one parser** (`move_address`,
+  `MoveType` in `validation/address.rs`)
+  - A builder refuses a short account address (before: it padded one with
+    zeros). A coin type's package may be short, or lack its `0x`.
+  - A Sui coin type's module and name must be Move names, and a bare address
+    is not one.
+- **A stored NEAR transfer holds the message it signs** (`PreparedNearTransfer`
+  in `send/near.rs`), and is refused where its fields do not encode to it. One
+  stored before this does not load.
+- **A failed read of an Aptos or Sui token's decimals gives its reason**
+  (`fetch_token_decimals`, `coin_decimals`; before: "decimals unavailable"
+  whatever it was).
+- **A Substrate operation reads its runtime's metadata once** (`pinned_runtime`
+  in `api/substrate_json_rpc/mod.rs`; before: signing an asset transfer and
+  building a multisig transfer each fetched it twice)
+  - An account's balance is read by the types that runtime declares (before: at
+    fixed places).
+  - A list in a pool's storage may hold 100,000 elements (before: 10,000), and
+    an event's text must be UTF-8.
+- **Repeated code is one copy**
+  - Bitcoin-format addresses are read and written in
+    `derivation/utxo_address.rs`, and a script's kind is `BitcoinScriptType`;
+    `derivation/peercoin.rs` is deleted.
+  - Cardano's CBOR is written by `derivation/cardano_cbor.rs`, its 7,200-slot
+    lifetime is `LIFETIME_SLOTS`, and Koios's numbers have one reader.
+  - `send/polkadot.rs` is merged into `send/substrate.rs`, its types named for
+    Substrate, and SCALE is read and written in `metadata/scale.rs`.
+  - TON's internal message (`internal_message`), the Internet Computer's
+    ingress expiry (`ingress_expiry`), Monero's base58 (`bs58`) and Solana's
+    wallet check (`recipient_is_a_wallet`) each have one place.
+  - The query that lists a shielded wallet's transactions is in
+    `wallet_db/zcash.rs` (`shielded_transactions`).
+  - The history record's own nonce guard is gone (`reserve_nonce`): the
+    reservations table holds it. `send/signed_id.rs` is deleted.
+- **The string tables lose the four sentences core no longer says**
+  (`strings/`) and gain the one of a changed stake key deposit and 24 for the
+  coin amounts, the cancellation and the rewards.
+
+- Measured: 2026-12-26, read-only on Sui's main network: the reward worked out
+  for 46 past withdrawals of 46 is what the network paid.
+- Measured: 2026-12-26, read-only on Kaspa's main network: nearly every
+  sampled transaction's fields hash to its id, but not those of 23 of 59 with a
+  covenant.
+- Measured: 2026-12-26, simulated on Babylon Genesis: a claim uses 147,403 to
+  149,036 gas.
+- Tests: 52 new
+  - Coin amounts 7: an amount or script other than the paying transaction's,
+    signed by a wallet or a cosigner, and an unproven Kaspa coin spent beside
+    another.
+  - Substrate cancellations 4: one the pallet would refuse, of another
+    operation than the reviewed one, or beside an approval that executes.
+  - Babylon rewards 5: a claim that pays another address, nothing, or less than
+    was reviewed.
+  - Moved store and expired sends 1: a send that never landed is closed there,
+    and nothing is signed or broadcast.
+  - Staking 2: a reward other than the network's, and a departed validator.
+  - Funds scan 2: a server named that is not asked, and an emptied Cosmos
+    account missed.
+  - Recipients and closing 5: a payment to an address that cannot take it, and
+    an XRP deletion fee past the ceiling.
+  - Addresses and token types 9: a second spelling, a short or cut address,
+    and one of another kind or network.
+  - Transactions 8: a fee, amount, expiry, deposit or message that is not the
+    one reviewed.
+  - Cardano encoding 2: a length written long, and a number an indexer writes
+    as text.
+  - Substrate metadata 6: a record or a list read other than by its runtime's
+    types, and metadata read twice.
+  - Zcash 1: a sync that writes to a deleted or replaced database.
+- Docs: `ARCHITECTURE.md` (stored sends, staking, multisig accounts, the Zcash
+  database), `CHAIN-SUPPORT.md` (send review, UTXO networks, Bitcoin staking,
+  Kaspa, Solana, XRP Ledger, Stellar, Sui, NEAR, Substrate and Cosmos SDK
+  networks), `OPEN-ITEMS.md` (twelve items gone, "Code to consolidate" with
+  them; one on Kaspa coins added), `tests/README.md` (two acceptance suites, the
+  Cosmos generator), `audits/security/` (two entries, one new finding).
+- Total: 187 .rs files changed (8 new, 4 deleted), +9,537 −6,412 lines; 12 .py
+  acceptance files and one vector generator changed; data files: `strings/` (3
+  changed), `audits/security/findings.json`, two test fixtures
+  (`kaspa-transactions.json` new); dependencies unchanged; `cargo test`
+  passing 2,572 → 2,614, and 102 in `make test-cli`.
+
 ## Beta 302: Cancel Sui, Monero, Decred and Kaspa sends; expire Sui sends; take two daemons' word on Monero
 
 - **A pending Decred or Kaspa send can be cancelled** (`Chain::utxo_replacement`,

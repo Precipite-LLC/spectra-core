@@ -12,7 +12,7 @@ use prost::Message;
 
 use crate::api::error::{ApiError, OrDecode};
 use crate::api::http::{HttpClient, RetryProfile, race};
-use crate::api::utxo::{Utxo, UtxoBalance, UtxoHistoryEntry, UtxoStatus, UtxoTxStatus};
+use crate::api::utxo::{Txid, Utxo, UtxoBalance, UtxoHistoryEntry, UtxoStatus, UtxoTxStatus};
 use crate::registry::Chain;
 
 /// The largest answer read: a page of history or an address's outputs.
@@ -143,6 +143,12 @@ struct BroadcastTxResponse {
     txid: Vec<u8>,
 }
 
+#[derive(Clone, PartialEq, Message)]
+struct RawTx {
+    #[prost(bytes = "vec", tag = "1")]
+    raw_tx: Vec<u8>,
+}
+
 /// A 32-byte hash in wire order, written as explorers write it.
 fn display_hash(bytes: &[u8]) -> Result<String, ApiError> {
     let mut hash: [u8; 32] = bytes
@@ -267,6 +273,12 @@ impl ChronikClient {
             return Err(ApiError::decode("Chronik answered another block"));
         }
         display_hash(&info.hash)
+    }
+
+    /// A transaction's bytes: `GET /raw-tx/{txid}`.
+    pub(crate) async fn fetch_raw_transaction(&self, txid: Txid) -> Result<Vec<u8>, ApiError> {
+        let answer: RawTx = self.get(&format!("/raw-tx/{txid}")).await?;
+        Ok(answer.raw_tx)
     }
 
     async fn script_utxos(&self, address: &str) -> Result<ScriptUtxos, ApiError> {
@@ -551,6 +563,12 @@ pub(crate) fn pending_tx_answer(txid: &str) -> Vec<u8> {
         ..Default::default()
     }
     .encode_to_vec()
+}
+
+/// Chronik's answer giving a transaction's bytes.
+#[cfg(test)]
+pub(crate) fn raw_tx_answer(raw_tx: Vec<u8>) -> Vec<u8> {
+    RawTx { raw_tx }.encode_to_vec()
 }
 
 /// The raw transaction a broadcast request carries, and Chronik's answer

@@ -119,7 +119,8 @@ pub struct StakingPosition {
     pub unbonding_amount_smallest_unit: String,
     pub withdrawable_amount_smallest_unit: String,
     pub claimable_rewards_smallest_unit: Option<String>,
-    /// Rewards already queued for a protocol-delayed payout.
+    /// Rewards earned that a later payout brings: the protocol has queued
+    /// them, or pays them with the stake when it is withdrawn.
     pub pending_rewards_smallest_unit: Option<String>,
     pub rewards_unlock_time_unix: Option<u64>,
     pub unlock_epoch: Option<u64>,

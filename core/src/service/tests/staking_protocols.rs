@@ -164,6 +164,9 @@ fn sui(node: &Node, operation: &str, variables: &Value) -> Value {
         "Chain" => graphql::chain(Chain::Sui),
         "Epoch" => graphql::epoch(10, 1000),
         "Validators" => graphql::validators(&[(&target(Chain::Sui), &pool)]),
+        "Table" if variables["table"] == graphql::rates_of(&pool) => {
+            graphql::rates(variables, &[(8, 1_000, 1_000), (10, 1_100, 1_000)])
+        }
         "Objects" => match variables["type"].as_str().unwrap() {
             "0x3::staking_pool::StakedSui" => graphql::objects(&owner, vec![stake()]),
             "0x2::coin::Coin<0x2::sui::SUI>" => graphql::objects(&owner, vec![coin()]),
@@ -508,14 +511,18 @@ async fn owned_positions_are_discovered_and_naming_their_pool_finds_the_same() {
         let named = staking.positions(vec![position(chain)]).await.unwrap();
         assert_eq!(json_of(&named), json_of(&discovered), "{chain:?}");
         if chain == Chain::Sui {
-            // Earning since epoch 8, with its validator still active; Sui
-            // GraphQL estimates no reward, so the reward is unknown, not zero.
+            // Earning since epoch 8, with its validator still active: its
+            // pool is worth a tenth more now, paid once it is withdrawn.
             assert_eq!(
                 discovered[0].status,
                 crate::staking::StakingPositionStatus::Active
             );
             assert_eq!(discovered[0].validator_identifier, target(Chain::Sui));
             assert_eq!(discovered[0].claimable_rewards_smallest_unit, None);
+            assert_eq!(
+                discovered[0].pending_rewards_smallest_unit.as_deref(),
+                Some("200000000")
+            );
         }
     }
 }

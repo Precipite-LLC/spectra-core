@@ -20,6 +20,7 @@ use crate::api::cosmos_rest::{
 };
 use crate::api::error::ApiError;
 use crate::api::utxo::{Txid, UtxoClient};
+use crate::derivation::utxo_address::{parse_utxo_address, script_address};
 use crate::send::payload::{PreparedSubmission, SignedPayload};
 use crate::send::stages::{PreparedPayload, StoredSend};
 use crate::staking::babylon::{
@@ -30,7 +31,6 @@ use crate::staking::{StakingAction, StakingPosition, StakingPositionStatus, Stak
 use crate::store::wallet_domain::WalletState;
 use bitcoin::secp256k1::SecretKey;
 use std::collections::BTreeMap;
-use std::str::FromStr as _;
 use zeroize::Zeroizing;
 
 /// Bitcoin's decimals, in which a stake's amounts are written.
@@ -102,11 +102,10 @@ fn x_only_key(text: &str) -> Result<[u8; 32], SpectraBridgeError> {
         .ok_or_else(|| SpectraBridgeError::invalid("Choose a finality provider by its key"))
 }
 
-/// The address of `script` on Bitcoin.
-fn address_of(script: &bitcoin::Script) -> Result<String, SpectraBridgeError> {
-    bitcoin::Address::from_script(script, bitcoin::Network::Bitcoin)
-        .map(|address| address.to_string())
-        .map_err(|_| SpectraBridgeError::failure("A stake's output has no address"))
+/// The address of `script`, a stake's output, on `chain`.
+fn address_of(chain: Chain, script: &bitcoin::Script) -> Result<String, SpectraBridgeError> {
+    script_address(chain, script.as_bytes())
+        .ok_or_else(|| SpectraBridgeError::failure("A stake's output has no address"))
 }
 
 /// The terms a delegation Babylon holds was registered under, and its
@@ -619,7 +618,7 @@ impl WalletService {
             return Err(SpectraBridgeError::failure("Bitcoin pays by fee rate"));
         };
         let destination = bitcoin::ScriptBuf::from_bytes(staker.source.script_pubkey.clone());
-        let fee = super::send_stage::litecoin::fee_for_vsize(
+        let fee = super::send_stage::utxo::fee_for_vsize(
             &fee_rate,
             terms.withdrawal_vsize(path, &destination)?,
         )?;
@@ -691,8 +690,14 @@ impl WalletService {
             ),
         ];
         for (path, script, outpoints, blocks) in outputs {
-            if let Some(holding) =
-                Self::held_at(&client, &address_of(&script)?, &outpoints, path, blocks).await?
+            if let Some(holding) = Self::held_at(
+                &client,
+                &address_of(chain, &script)?,
+                &outpoints,
+                path,
+                blocks,
+            )
+            .await?
             {
                 return Ok(holding);
             }
@@ -781,11 +786,7 @@ impl WalletService {
     ) -> Result<Vec<StakingPosition>, SpectraBridgeError> {
         use futures::StreamExt as _;
         let client = self.babylon_client(&[EndpointCapability::Staking]).await?;
-        let owner_script = bitcoin::Address::from_str(owner)
-            .map_err(SpectraBridgeError::invalid)?
-            .require_network(bitcoin::Network::Bitcoin)
-            .map_err(SpectraBridgeError::invalid)?
-            .script_pubkey();
+        let owner_script = parse_utxo_address(chain, owner)?.script_pubkey();
         let candidates = self.babylon_candidates(wallet_id, chain, targets).await?;
         let delegations: Vec<(Txid, BtcDelegation)> = futures::stream::iter(candidates)
             .map(|txid| {
@@ -807,7 +808,7 @@ impl WalletService {
             .into_iter()
             .flatten()
             .filter(|(_, delegation)| {
-                crate::staking::babylon::key_pays(&delegation.staker_key, owner_script.as_bytes())
+                crate::staking::babylon::key_pays(&delegation.staker_key, &owner_script)
             })
             .collect();
         let mut params: BTreeMap<u32, BabylonStakingParams> = BTreeMap::new();
@@ -1073,7 +1074,7 @@ impl WalletService {
                 let spend = withdraw.spend()?;
                 let held = Self::held_at(
                     &utxos,
-                    &address_of(&spend.prevout.script_pubkey)?,
+                    &address_of(chain, &spend.prevout.script_pubkey)?,
                     &[spend.transaction.input[0].previous_output],
                     withdraw.path,
                     u16::try_from(spend.transaction.input[0].sequence.0)

@@ -3,15 +3,6 @@ use super::*;
 use parity_scale_codec::{Decode, Encode};
 use std::sync::Arc;
 
-/// Runtime facts needed by the local nomination-pool call builder.
-#[derive(Clone)]
-pub struct PoolCallMetadata {
-    pub types: scale_info::PortableRegistry,
-    pub pool_pallet: u8,
-    pub pool_call_type: u32,
-    pub utility_pallet: u8,
-    pub batch_all_call: u8,
-}
 #[derive(Debug, Clone)]
 pub struct NominationPool {
     pub id: u32,
@@ -146,38 +137,26 @@ fn pool_account(pallet_id: [u8; 8], kind: u8, id: u32) -> [u8; 32] {
     account
 }
 
-/// A 32-byte account id as the metadata decoder lays it out.
-fn account_id(value: &Value) -> Result<[u8; 32], ApiError> {
-    value
-        .as_array()
-        .and_then(|bytes| {
-            bytes
-                .iter()
-                .map(|v| u8::try_from(number(v).ok()?).ok())
-                .collect::<Option<Vec<_>>>()
-        })
-        .and_then(|bytes| <[u8; 32]>::try_from(bytes).ok())
-        .ok_or_else(invalid)
-}
+/// `owner`'s pool membership at the block `pinned` is of, whose metadata a
+/// pool call is built by.
 pub struct PoolsSnapshot {
-    pub context: PolkadotContext,
+    pub pinned: PinnedRuntime,
     pub minimum_join: u128,
     pub member: Option<PoolMember>,
-    /// The metadata `context` pins, whose hash a pool call signs.
-    metadata: metadata::Metadata,
 }
 
 impl PoolsSnapshot {
     /// The pool and batch calls as the pinned runtime lays them out.
-    pub fn call_metadata(&self) -> Result<PoolCallMetadata, ApiError> {
-        self.metadata.pool_call_metadata()
+    pub fn pool_calls(&self) -> Result<PoolCalls<'_>, ApiError> {
+        self.pinned.metadata.pool_calls()
     }
     /// The account of `kind` of the member's pool, its pallet id read from
     /// the pinned runtime.
     fn member_pool_account(&self, kind: u8) -> Result<[u8; 32], ApiError> {
         let member = self.member.as_ref().ok_or_else(invalid)?;
         Ok(pool_account(
-            self.metadata
+            self.pinned
+                .metadata
                 .pallet_id_constant("NominationPools", "PalletId")?,
             kind,
             member.pool_id,
@@ -187,16 +166,6 @@ impl PoolsSnapshot {
 
 fn invalid() -> ApiError {
     ApiError::Decode("Invalid Nomination Pools state".into())
-}
-fn number(value: &Value) -> Result<u128, ApiError> {
-    value
-        .as_str()
-        .ok_or_else(invalid)?
-        .parse()
-        .map_err(ApiError::decode)
-}
-fn u32_number(value: &Value) -> Result<u32, ApiError> {
-    u32::try_from(number(value)?).map_err(ApiError::decode)
 }
 fn ratio(points: u128, balance: u128, total: u128) -> Result<u128, ApiError> {
     if points == 0 {
@@ -249,13 +218,7 @@ impl SubstrateClient {
         let name = self
             .storage_value(metadata, "NominationPools", "Metadata", &id.encode(), at)
             .await?
-            .and_then(|value| value.as_array().cloned())
-            .and_then(|bytes| {
-                bytes
-                    .iter()
-                    .map(|v| u8::try_from(number(v).ok()?).ok())
-                    .collect::<Option<Vec<_>>>()
-            })
+            .and_then(|value| hex::decode(value.as_str()?).ok())
             .and_then(|bytes| String::from_utf8(bytes).ok())
             .filter(|name| !name.is_empty())
             .unwrap_or_else(|| format!("Pool {id}"));
@@ -301,7 +264,7 @@ impl SubstrateClient {
     pub async fn fetch_nomination_pools(&self) -> Result<Vec<NominationPool>, ApiError> {
         crate::api::http::race(&self.rpc_endpoints, |endpoint| async move {
             let node = Self::new(Arc::new(vec![endpoint]));
-            let (context, metadata) = node.pinned_runtime(Chain::Polkadot).await?;
+            let PinnedRuntime { context, metadata } = node.pinned_runtime(Chain::Polkadot).await?;
             let prefix = format!(
                 "0x{}",
                 hex::encode(metadata.storage_prefix("NominationPools", "BondedPools")?)
@@ -366,24 +329,24 @@ impl SubstrateClient {
         &self,
         owner: &[u8; 32],
     ) -> Result<PoolsSnapshot, ApiError> {
-        let (context, metadata) = self.pinned_runtime(Chain::Polkadot).await?;
+        let pinned = self.pinned_runtime(Chain::Polkadot).await?;
+        let metadata = &pinned.metadata;
         metadata.require_async_staking()?;
-        let at = &context.block_hash;
+        let at = &pinned.context.block_hash;
         let minimum_join = number(
             &self
-                .storage_value(&metadata, "NominationPools", "MinJoinBond", &[], at)
+                .storage_value(metadata, "NominationPools", "MinJoinBond", &[], at)
                 .await?
                 .ok_or_else(invalid)?,
         )?;
         let Some(member) = self
-            .storage_value(&metadata, "NominationPools", "PoolMembers", owner, at)
+            .storage_value(metadata, "NominationPools", "PoolMembers", owner, at)
             .await?
         else {
             return Ok(PoolsSnapshot {
-                context,
+                pinned,
                 minimum_join,
                 member: None,
-                metadata,
             });
         };
         let pool_id = u32_number(&member["pool_id"])?;
@@ -406,7 +369,7 @@ impl SubstrateClient {
             .pool_runtime::<u128>("member_pending_slash", owner, at)
             .await?;
         let era = self
-            .storage_value(&metadata, "Staking", "ActiveEra", &[], at)
+            .storage_value(metadata, "Staking", "ActiveEra", &[], at)
             .await?
             .ok_or_else(invalid)?;
         let era = u32_number(&era["index"])?;
@@ -419,7 +382,7 @@ impl SubstrateClient {
         if !eras.is_empty() {
             let subpools = self
                 .storage_value(
-                    &metadata,
+                    metadata,
                     "NominationPools",
                     "SubPoolsStorage",
                     &pool_id.encode(),
@@ -463,7 +426,7 @@ impl SubstrateClient {
             }
         }
         Ok(PoolsSnapshot {
-            context,
+            pinned,
             minimum_join,
             member: Some(PoolMember {
                 pool_id,
@@ -480,7 +443,6 @@ impl SubstrateClient {
                 pool_needs_migration,
                 pending_slash,
             }),
-            metadata,
         })
     }
     /// Pool `id` at `snapshot`'s block, read by its runtime's types.
@@ -489,7 +451,8 @@ impl SubstrateClient {
         snapshot: &PoolsSnapshot,
         id: u32,
     ) -> Result<NominationPool, ApiError> {
-        self.pool_at(&snapshot.metadata, id, &snapshot.context.block_hash)
+        let pinned = &snapshot.pinned;
+        self.pool_at(&pinned.metadata, id, &pinned.context.block_hash)
             .await
     }
     pub async fn pool_points_for_balance(
@@ -516,8 +479,8 @@ impl SubstrateClient {
     /// member in `snapshot`, at its block.
     pub async fn pool_release(&self, snapshot: &PoolsSnapshot) -> Result<PoolRelease, ApiError> {
         let active = snapshot.member.as_ref().ok_or_else(invalid)?.active_era;
-        let metadata = &snapshot.metadata;
-        let at = &snapshot.context.block_hash;
+        let metadata = &snapshot.pinned.metadata;
+        let at = &snapshot.pinned.context.block_hash;
         // The era before is checked from era 2 on.
         let previous = (active > 1).then(|| active - 1);
         let mut slashes_applied = true;
@@ -564,9 +527,9 @@ impl SubstrateClient {
         account: &[u8; 32],
     ) -> Result<UnbondLimit, ApiError> {
         let member = snapshot.member.as_ref().ok_or_else(invalid)?;
-        let metadata = &snapshot.metadata;
-        let at = &snapshot.context.block_hash;
-        let existential_deposit = snapshot.context.runtime.existential_deposit;
+        let metadata = &snapshot.pinned.metadata;
+        let at = &snapshot.pinned.context.block_hash;
+        let existential_deposit = snapshot.pinned.context.runtime.existential_deposit;
         let room = member.unbonding_eras.len()
             < metadata.u32_constant("NominationPools", "MaxUnbonding")? as usize;
         let bonded = snapshot.member_pool_account(BONDED_ACCOUNT)?;
@@ -662,9 +625,9 @@ impl SubstrateClient {
         let reward = snapshot.member_pool_account(REWARD_ACCOUNT)?;
         Ok(member.pending_rewards
             <= self
-                .fetch_balance_at(Chain::Polkadot, &reward, &snapshot.context.block_hash)
+                .pinned_balance(&snapshot.pinned, &reward)
                 .await?
-                .keep_alive_spendable(snapshot.context.runtime.existential_deposit))
+                .keep_alive_spendable(snapshot.pinned.context.runtime.existential_deposit))
     }
     /// A plain storage value at `at`, or the default the runtime declares
     /// for an item that reads as its default when empty.

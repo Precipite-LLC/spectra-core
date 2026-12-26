@@ -2,11 +2,11 @@
 //! artifact claiming it is refused when it is stored.
 
 use super::*;
-use crate::api::utxo::UtxoInput;
 use crate::send::account_utxo::{AccountProtocol, PreparedAccountTransfer};
 use crate::send::payload::PreparedSubmission;
 use crate::send::stages::{
-    PreparedAccountUtxoTransaction, SendArtifact, SendArtifactReview, SendStage, UtxoSendSource,
+    PreparedAccountUtxoTransaction, SendArtifact, SendArtifactReview, SendStage, UtxoPreparedInput,
+    UtxoSendSource,
 };
 use crate::wallet_db::{
     WalletDatabase, history_fetch_all, send_begin_submission, send_discard,
@@ -112,7 +112,6 @@ fn signed(id: &str, chain: Chain, prepared: PreparedPayload) -> StoredSend {
             transaction_hash: None,
             nonce: None,
         }),
-        substrate_verified_through: None,
         icp_staking_receipts: vec![],
     };
     stored.view.review_digest = stored.digest().unwrap();

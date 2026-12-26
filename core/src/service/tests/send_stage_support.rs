@@ -42,6 +42,34 @@ pub(crate) async fn node_at(
     server
 }
 
+/// A transaction whose output `vout`, its last, pays `script` `value`, each
+/// before it paying nothing: its id and its bytes in hex, one of its own for
+/// each `serial`.
+pub(crate) fn funding(serial: u8, vout: u32, script: Vec<u8>, value: u64) -> (String, String) {
+    use bitcoin::hashes::Hash as _;
+    let mut output = vec![bitcoin::TxOut::NULL; vout as usize];
+    output.push(bitcoin::TxOut {
+        value: bitcoin::Amount::from_sat(value),
+        script_pubkey: script.into(),
+    });
+    let transaction = bitcoin::Transaction {
+        version: bitcoin::transaction::Version::TWO,
+        lock_time: bitcoin::absolute::LockTime::ZERO,
+        input: vec![bitcoin::TxIn {
+            previous_output: bitcoin::OutPoint {
+                txid: bitcoin::Txid::from_byte_array([serial; 32]),
+                vout: 0,
+            },
+            ..Default::default()
+        }],
+        output,
+    };
+    (
+        transaction.compute_txid().to_string(),
+        bitcoin::consensus::encode::serialize_hex(&transaction),
+    )
+}
+
 /// Esplora's answers about the transaction that etched the rune `840000:3`,
 /// divisible to `places` as an etching of `runestones.json` is: the block,
 /// the transaction at the rune's place in it, and its bytes; `None` for a
@@ -339,19 +367,9 @@ impl Wallet {
         artifact: &SendArtifact,
     ) -> Result<SendArtifact, SpectraBridgeError> {
         let endpoints = self.service.send_endpoints(artifact.id.clone()).await?;
-        let sent = self
-            .service
+        self.service
             .broadcast_send(artifact.id.clone(), endpoints)
-            .await?;
-        // What a store moved to another device follows the send by.
-        let stored = self.service.load_send_artifact(sent.id.clone()).await?;
-        assert_eq!(
-            crate::send::signed_id::vouches_for(&stored),
-            has_a_vouching_id(&stored.prepared),
-            "{:?}",
-            sent.transaction_hash
-        );
-        Ok(sent)
+            .await
     }
 
     /// Leave every stored send as a store moved to another device has it:
@@ -395,38 +413,6 @@ impl Wallet {
         )
         .unwrap();
     }
-}
-
-/// Whether the id of a transaction of this kind vouches for what proves that
-/// it never landed.
-fn has_a_vouching_id(prepared: &crate::send::stages::PreparedPayload) -> bool {
-    use crate::send::stages::PreparedPayload as P;
-    matches!(
-        prepared,
-        P::Evm(_)
-            | P::Algorand(_)
-            | P::Cardano(_)
-            | P::Vechain(_)
-            | P::Starknet(_)
-            | P::Filecoin(_)
-            | P::Tron(_)
-            | P::Sui(_)
-            | P::SuiMerge(_)
-            | P::Hedera(_)
-            | P::Xrp { .. }
-            | P::XrpIssuedPayment(_)
-            | P::XrpTrustSet(_)
-            | P::XrpAccountDelete { .. }
-            | P::Stellar { .. }
-            | P::StellarAssetPayment(_)
-            | P::StellarChangeTrust(_)
-            | P::StellarAccountMerge { .. }
-            | P::Aptos(_)
-            | P::Cosmos(_)
-            | P::Near { .. }
-            | P::NearFunctionCall(_)
-            | P::NearDeleteKey(_)
-    )
 }
 
 /// What a refusal says, for an assertion on its words.

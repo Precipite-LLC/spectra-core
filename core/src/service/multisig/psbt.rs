@@ -10,14 +10,14 @@ use super::{
     MultisigAccount, MultisigInput, MultisigOutput, MultisigPermission, MultisigScheme,
     MultisigSigner, MultisigSpend, SessionBody, SessionReview, StoredSession,
 };
-use crate::api::utxo::Txid;
+use crate::api::utxo::{Txid, UtxoInput};
 use crate::derivation::multisig::{MultisigPolicy, Place, UtxoMultisigScript};
 use crate::send::account_utxo::valid_beside;
 use crate::send::p2sh_multisig::{self as p2sh, P2shSpend};
 use crate::send::payload::SignedPayload;
 use crate::send::psbt;
 use crate::send::stages::{ReviewWarning, UtxoPreparedInput, UtxoSendSource};
-use crate::service::send_stage::utxo::{LeftOut, Selection, Unlisted};
+use crate::service::send_stage::utxo::{FeePolicy, LeftOut, Unlisted, fee_or_static, select};
 use crate::store::state::{WalletSigning, WalletState};
 
 fn policy(wallet: &WalletState) -> Result<MultisigPolicy, SpectraBridgeError> {
@@ -531,47 +531,19 @@ impl WalletService {
                 "The amount is below the network's dust threshold",
             ));
         }
-        let rate = match (&spend.fee_rate, policy.script) {
-            (Some(rate), _) => rate.trim().parse::<f64>().ok(),
-            (None, UtxoMultisigScript::Wsh) => {
-                Some(self.bitcoin_fee_rate(chain).await?.whole_sats_per_vbyte() as f64)
-            }
-            (None, UtxoMultisigScript::Sh) => Some(1.0),
-        }
-        .filter(|rate| {
-            rate.is_finite()
-                && *rate > 0.0
-                && *rate <= crate::service::send_stage::utxo::MAX_FEE_RATE as f64
-        })
-        .ok_or_else(|| SpectraBridgeError::invalid("Invalid fee rate"))?;
-        let change_script = policy.script_pubkey((1, 0))?;
-        let change_dust = dust(chain, change_script.as_bytes())?;
         // A P2SH network without a requested rate pays its static fee per
         // started kilobyte, as its ordinary sends do.
-        let per_kilobyte = match (policy.script, &spend.fee_rate) {
-            (UtxoMultisigScript::Sh, None) => Some(
-                crate::service::send_stage::utxo::fee_or_static(chain, None)?,
-            ),
-            _ => None,
+        let fee = FeePolicy::Multisig {
+            base: Box::new(match (spend.fee_rate.as_deref(), policy.script) {
+                (None, UtxoMultisigScript::Sh) => {
+                    FeePolicy::PerKilobyte(fee_or_static(chain, None)?)
+                }
+                (rate, _) => FeePolicy::Rate(self.spend_fee_rate(chain, rate).await?),
+            }),
+            account: policy.clone(),
         };
-        let fee_for = |inputs: usize, change: bool| {
-            let mut scripts = vec![recipient.len()];
-            if change {
-                scripts.push(change_script.len());
-            }
-            match (policy.script, per_kilobyte) {
-                (UtxoMultisigScript::Wsh, _) => {
-                    (psbt::estimate_vsize(&policy, inputs, scripts) as f64 * rate).ceil() as u64
-                }
-                (UtxoMultisigScript::Sh, Some(per_kilobyte)) => {
-                    (p2sh::estimate_size(&policy, inputs, scripts) as u64).div_ceil(1_000)
-                        * per_kilobyte
-                }
-                (UtxoMultisigScript::Sh, None) => {
-                    (p2sh::estimate_size(&policy, inputs, scripts) as f64 * rate).ceil() as u64
-                }
-            }
-        };
+        let change_script = policy.script_pubkey((1, 0))?;
+        let change_dust = dust(chain, change_script.as_bytes())?;
         let pending: std::collections::HashSet<bitcoin::OutPoint> = self
             .multisig_open_sessions(&wallet.id)
             .await?
@@ -597,30 +569,19 @@ impl WalletService {
             txid: input.utxo.txid.into(),
             vout: input.utxo.vout,
         };
+        let payments = [(recipient.to_bytes(), amount)];
         let spend = self
             .select_reading_unlisted(&mut listed, &mut left_out, |mut coins| {
                 coins.retain(|input| !pending.contains(&outpoint(input)));
-                coins.sort_by_key(|input| std::cmp::Reverse(input.utxo.value));
-                let mut total = 0u64;
-                for count in 1..=coins.len() {
-                    total = total
-                        .checked_add(coins[count - 1].utxo.value)
-                        .ok_or_else(|| SpectraBridgeError::invalid("Input total overflow"))?;
-                    let change = total
-                        .checked_sub(amount)
-                        .and_then(|rest| rest.checked_sub(fee_for(count, true)))
-                        .filter(|change| *change >= change_dust)
-                        .unwrap_or(0);
-                    if change > 0 || total >= amount.saturating_add(fee_for(count, false)) {
-                        coins.truncate(count);
-                        return Ok(Selection {
-                            inputs: coins,
-                            fee: total - amount - change,
-                            change,
-                        });
-                    }
-                }
-                Err(crate::send::error::SendError::insufficient_funds().into())
+                select(
+                    Vec::new(),
+                    coins,
+                    &payments,
+                    &fee,
+                    change_script.as_bytes(),
+                    change_dust,
+                    None,
+                )
             })
             .await?;
         let heights: Vec<_> = spend
@@ -636,6 +597,8 @@ impl WalletService {
                 (outpoint(input), input.utxo.value, place)
             })
             .collect();
+        let coins: Vec<UtxoInput> = spend.inputs.into_iter().map(|input| input.utxo).collect();
+        self.prove_coins(chain, &coins).await?;
         let change = (spend.change > 0).then_some(spend.change);
         let change_place = (
             1,
@@ -668,8 +631,9 @@ impl WalletService {
     }
 
     /// Sign every input as the cosigner whose phrase the wallet holds,
-    /// once every input is still one of the wallet's unspent outputs of
-    /// the amount reviewed.
+    /// once every input is still one of the wallet's unspent outputs, of
+    /// the amount reviewed as its own transaction gives it too
+    /// ([`WalletService::prove_coins`]).
     pub(super) async fn sign_psbt(
         &self,
         wallet: &WalletState,
@@ -690,6 +654,19 @@ impl WalletService {
             _ => return Err(SpectraBridgeError::failure("not a UTXO multisig session")),
         };
         self.psbt_inputs_unspent(wallet, &policy, &review).await?;
+        let coins = review
+            .inputs
+            .iter()
+            .map(|input| {
+                Ok(UtxoInput {
+                    txid: input.outpoint.txid.into(),
+                    vout: input.outpoint.vout,
+                    value: input.value,
+                    script_pubkey: policy.script_pubkey(input.place)?.into_bytes(),
+                })
+            })
+            .collect::<Result<Vec<_>, SpectraBridgeError>>()?;
+        self.prove_coins(stored.chain, &coins).await?;
         let mnemonic = crate::secrets::wallet::load_mnemonic(
             &*self.secrets()?,
             &wallet.id,

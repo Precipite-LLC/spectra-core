@@ -8,6 +8,7 @@ fn params() -> CardanoProtocolParams {
         coins_per_utxo_byte: 4310,
         max_tx_size: 16_384,
         max_value_size: 5000,
+        stake_key_deposit: 2_000_000,
     }
 }
 
@@ -859,6 +860,15 @@ fn a_staking_transaction_returns_its_refunds_and_rewards_as_change() {
         5_000_000 + 2_000_000 + 700_000
     );
     leave.conserves().unwrap();
+    // A deposit the protocol no longer asks is refused; a refund is what the
+    // registration paid, whatever it asks now.
+    let raised = CardanoProtocolParams {
+        stake_key_deposit: 2_000_001,
+        ..params()
+    };
+    let refusal = register.within_limits(&raised).unwrap_err().to_string();
+    assert!(refusal.contains("deposit changed"), "{refusal}");
+    leave.within_limits(&raised).unwrap();
     assert!(
         PreparedCardanoTransaction::plan_staking(
             &[utxo(1, 2_100_000, &[])],

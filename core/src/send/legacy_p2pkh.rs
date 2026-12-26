@@ -9,7 +9,9 @@
 
 use secp256k1::{Message, PublicKey, Secp256k1, SecretKey};
 
-use super::bitcoin_wire::{build_input, build_tx, dsha256, p2pkh_script, p2pkh_script_sig, varint};
+use super::bitcoin_wire::{build_input, build_tx, dsha256, p2pkh_script_sig, varint};
+use crate::derivation::bitcoin::hash160;
+use crate::derivation::utxo_address::ParsedUtxoAddress;
 use crate::send::error::SendError;
 
 const SIGHASH_ALL: u8 = 0x01;
@@ -43,7 +45,7 @@ pub(crate) fn sign(
     for input in inputs {
         let secret = SecretKey::from_slice(input.private_key).map_err(SendError::invalid)?;
         let public = PublicKey::from_secret_key(&secp, &secret).serialize();
-        if input.utxo.script_pubkey != p2pkh_script(&crate::derivation::bitcoin::hash160(&public)) {
+        if input.utxo.script_pubkey != ParsedUtxoAddress::P2pkh(hash160(&public)).script_pubkey() {
             return Err(SendError::Invalid(
                 "Input script does not match the supplied private key".into(),
             ));

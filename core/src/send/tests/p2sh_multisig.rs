@@ -290,11 +290,11 @@ fn spends_sign_and_travel_as_each_network_does() {
         let estimate = estimate_size(
             &policy,
             finished.input.len(),
-            finished
+            &finished
                 .output
                 .iter()
                 .map(|output| output.script_pubkey.len())
-                .collect(),
+                .collect::<Vec<_>>(),
         );
         assert!(estimate >= bitcoin::consensus::serialize(&finished).len());
         // Bitcoin Cash's digest commits to the amount; Dogecoin's does not,

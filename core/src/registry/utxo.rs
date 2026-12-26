@@ -329,6 +329,27 @@ impl Chain {
             }
     }
 
+    /// Whether each coin a transaction takes is read from its own transaction
+    /// once it is chosen, before the send is stored or a cosigner signs:
+    /// where a signature commits the amount of its own input alone, so that
+    /// two signings of the same coins, each with another one's amount
+    /// understated, join into one valid transaction that pays the difference
+    /// in fees (CVE-2020-14199). A network whose listed outputs are all read
+    /// so already ([`Self::reads_outputs_from_transactions`]) needs no second
+    /// read, and ZIP-244 (Zcash) commits every amount.
+    pub(crate) fn proves_chosen_coins(self) -> bool {
+        matches!(
+            self.utxo_transfer(),
+            Some(
+                UtxoTransfer::Bitcoin
+                    | UtxoTransfer::Litecoin
+                    | UtxoTransfer::ForkId(_)
+                    | UtxoTransfer::Kaspa
+            )
+        ) && !self.matures_staking_rewards()
+            && !self.carries_cash_tokens()
+    }
+
     /// The hash of the network's genesis block, as an indexer names the
     /// block at height 0.
     pub(crate) fn genesis_block_hash(self) -> Result<String, RegistryError> {
@@ -658,13 +679,19 @@ impl Chain {
         key: &secp256k1::PublicKey,
         script: crate::derivation::types::BitcoinScriptType,
     ) -> Result<String, crate::derivation::error::DerivationError> {
+        use crate::derivation::bitcoin::encode_address;
         use crate::derivation::error::DerivationError;
-        use crate::derivation::{bitcoin as btc, litecoin as ltc};
-        Ok(match self {
-            Self::Bitcoin => return btc::encode_address_inner(btc::BTC_MAINNET, script, key),
-            Self::BitcoinTestnet | Self::BitcoinTestnet4 | Self::BitcoinSignet => {
-                return btc::encode_address_inner(btc::BTC_TESTNET, script, key);
-            }
+        use crate::derivation::types::BitcoinScriptType;
+        match self {
+            Self::Bitcoin
+            | Self::BitcoinTestnet
+            | Self::BitcoinTestnet4
+            | Self::BitcoinSignet
+            | Self::Peercoin
+            | Self::PeercoinTestnet
+            | Self::Qtum
+            | Self::FractalBitcoin
+            | Self::Digibyte => encode_address(self, script, key),
             Self::BitcoinCash
             | Self::BitcoinCashTestnet
             | Self::BitcoinSV
@@ -673,60 +700,28 @@ impl Chain {
             | Self::DogecoinTestnet
             | Self::BitcoinGold
             | Self::Dash
-            | Self::DashTestnet => {
-                btc::encode_p2pkh(self.fixed_utxo_address_versions()?.0, &key.serialize())
-            }
+            | Self::DashTestnet
+            | Self::Ecash => encode_address(self, BitcoinScriptType::P2pkh, key),
             Self::Litecoin | Self::LitecoinTestnet => {
-                return ltc::encode_litecoin_address(self, script, key);
+                crate::derivation::litecoin::encode_litecoin_address(self, script, key)
             }
-            Self::Peercoin | Self::PeercoinTestnet => {
-                return crate::derivation::peercoin::encode_peercoin_address(self, script, key);
-            }
-            Self::Qtum | Self::FractalBitcoin | Self::Digibyte => {
-                return btc::encode_address_inner(self.segwit_network_params()?, script, key);
-            }
-            Self::Ecash => crate::derivation::utxo_address::encode_cashaddr(
-                self,
-                &crate::derivation::utxo_address::ParsedUtxoAddress::P2pkh(btc::hash160(
-                    &key.serialize(),
-                )),
-            )?,
-            Self::Zcash | Self::ZcashTestnet => crate::derivation::zcash::zcash_p2pkh_addr(
+            Self::Zcash | Self::ZcashTestnet => Ok(crate::derivation::zcash::zcash_p2pkh_addr(
                 self.zcash_transparent_p2pkh_version()?,
                 key,
-            ),
+            )),
             Self::Decred | Self::DecredTestnet => crate::derivation::decred::encode_decred_p2pkh(
                 self,
                 &crate::derivation::decred::dcr_hash160(&key.serialize()),
-            )?,
-            Self::Kaspa | Self::KaspaTestnet => {
-                return crate::derivation::kaspa::encode_kaspa_address(
-                    0,
-                    &key.x_only_public_key().0.serialize(),
-                    self.kaspa_address_hrp()?,
-                );
-            }
-            _ => {
-                return Err(DerivationError::invalid(
-                    "chain does not support UTXO discovery",
-                ));
-            }
-        })
-    }
-
-    /// The Base58 versions and SegWit prefix of a network that kept
-    /// Bitcoin's address formats.
-    pub(crate) fn segwit_network_params(
-        self,
-    ) -> Result<crate::derivation::bitcoin::BitcoinNetworkParams, RegistryError> {
-        let (p2pkh_version, p2sh_versions) = self.fixed_utxo_address_versions()?;
-        Ok(crate::derivation::bitcoin::BitcoinNetworkParams {
-            p2pkh_version,
-            p2sh_version: p2sh_versions[0],
-            bech32_hrp: self
-                .fixed_utxo_segwit_hrp()
-                .ok_or_else(|| self.not_in("SegWit UTXO"))?,
-        })
+            ),
+            Self::Kaspa | Self::KaspaTestnet => crate::derivation::kaspa::encode_kaspa_address(
+                0,
+                &key.x_only_public_key().0.serialize(),
+                self.kaspa_address_hrp()?,
+            ),
+            _ => Err(DerivationError::invalid(
+                "chain does not support UTXO discovery",
+            )),
+        }
     }
 
     /// Whether a wallet account on this network spends from its addresses

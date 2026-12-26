@@ -273,6 +273,33 @@ async fn an_asset_transfer_is_built_as_polkadot_js_encodes_it_and_checked_again_
     assert_eq!(wallet.sign(&built).await.unwrap().stage, SendStage::Signed);
 }
 
+/// Building an asset transfer, and checking it again before signing, each
+/// read the runtime's metadata once: the storage, the call and the hash it
+/// signs are all read from that one.
+#[tokio::test]
+async fn an_asset_transfer_reads_its_runtime_once_to_build_and_once_to_sign() {
+    use crate::api::substrate_json_rpc::{SubstrateClient, tests::metadata_reads};
+    let (wallet, server, _) = wallet().await;
+    let client = SubstrateClient::new(Arc::new(vec![server.uri()]));
+    let before = metadata_reads(&server).await;
+    let prepared = crate::send::substrate::prepare_asset_transfer(
+        &client,
+        Chain::Polkadot,
+        &wallet.address,
+        &vector_recipient(),
+        1984,
+        1_234_567,
+    )
+    .await
+    .unwrap();
+    assert_eq!(metadata_reads(&server).await, before + 1);
+    prepared
+        .validate_for_signing(&client, Chain::Polkadot, &wallet.address)
+        .await
+        .unwrap();
+    assert_eq!(metadata_reads(&server).await, before + 2);
+}
+
 /// What the runtime would reject, and what it would take but remove, is
 /// refused before anything is built.
 #[tokio::test]
@@ -625,7 +652,7 @@ async fn kusama_and_astar_refuse_before_building_or_signing() {
 /// finalized the last of them shows from its state that none holds it: here
 /// that the block that took the sender past its nonce holds another
 /// transaction. A node whose state does not reach back to that block does
-/// not say.
+/// not say. The store is one moved to another device.
 #[tokio::test]
 async fn a_transfer_closes_as_expired_once_every_block_of_its_era_is_read() {
     use crate::store::persistence_models::TransactionFailure;
@@ -638,6 +665,7 @@ async fn a_transfer_closes_as_expired_once_every_block_of_its_era_is_read() {
         .unwrap();
     let signed = wallet.sign(&built).await.unwrap();
     wallet.broadcast(&signed).await.unwrap();
+    wallet.move_to_another_device();
     let service = &wallet.service;
     let poll = || async {
         for tracker in service.status_trackers.write().await.values_mut() {
@@ -661,14 +689,13 @@ async fn a_transfer_closes_as_expired_once_every_block_of_its_era_is_read() {
     }
 
     // A poll reads 64 blocks, so the first leaves block 611 unread, as do
-    // the six after it, which the stored cursor stands in for here.
+    // the six after it, which the stored scan stands in for here.
     assert!(poll().await.is_empty());
     assert_eq!(status().await.status, Status::Pending);
-    let mut stored = service.load_send_artifact(built.id.clone()).await.unwrap();
-    assert_eq!(stored.substrate_verified_through, Some(164));
-    stored.substrate_verified_through = Some(547);
-    stored.view.revision += 1;
-    service.save_send_artifact(&stored, &[]).await.unwrap();
+    let scanned = || service.substrate_scanned_through(&built.id);
+    assert_eq!(scanned().await.unwrap(), Some(164));
+    let database = service.bound_database().await.unwrap();
+    crate::wallet_db::send_scanned(&database, &built.id, 547).unwrap();
 
     // The eighth reads it, at a node whose every state has the nonce used.
     live.lock().unwrap().account_nonce = 8;
@@ -723,14 +750,12 @@ async fn a_transfer_one_node_failed_and_another_never_has_closes_after_its_era()
         .await;
     let service = &wallet.service;
     for (scanned, expected) in [(290, Status::Pending), (611, Status::Failed)] {
-        let mut stored = service.load_send_artifact(built.id.clone()).await.unwrap();
-        stored.substrate_verified_through = Some(scanned);
-        stored.view.revision += 1;
-        service.save_send_artifact(&stored, &[]).await.unwrap();
+        let database = service.bound_database().await.unwrap();
+        crate::wallet_db::send_scanned(&database, &built.id, scanned).unwrap();
         service.status_trackers.write().await.clear();
         service.poll_pending_transactions(chain).await.unwrap();
-        let stored = service.load_send_artifact(built.id.clone()).await.unwrap();
-        assert!(stored.substrate_verified_through >= Some(300));
+        let scanned = service.substrate_scanned_through(&built.id).await.unwrap();
+        assert!(scanned >= Some(300));
         let record = service.transaction(built.id.clone()).await.unwrap();
         assert_eq!(record.unwrap().status, expected);
     }
@@ -738,8 +763,8 @@ async fn a_transfer_one_node_failed_and_another_never_has_closes_after_its_era()
 
 /// A signed transfer holds its nonce until the network finalizes the last
 /// block its era allows, and no longer: another transfer at that nonce is
-/// signed once that block is final. Broadcasting it is refused once the
-/// next block is past that block.
+/// signed once that block is final, in a store moved to another device too.
+/// Broadcasting it is refused once the next block is past that block.
 #[tokio::test]
 async fn a_signed_transfer_holds_its_nonce_until_its_era_ends() {
     let (chain, coin, fee, _) = NATIVE[0];
@@ -767,5 +792,10 @@ async fn a_signed_transfer_holds_its_nonce_until_its_era_ends() {
     let error = refusal(wallet.broadcast(&first).await);
     assert!(error.contains("Signed transaction expired"), "{error}");
     assert!(live.lock().unwrap().submitted.is_empty());
-    assert_eq!(wallet.sign(&second).await.unwrap().stage, SendStage::Signed);
+    wallet.move_to_another_device();
+    let third = wallet
+        .build(wallet.request(&recipient_on(chain), "3"))
+        .await
+        .unwrap();
+    assert_eq!(wallet.sign(&third).await.unwrap().stage, SendStage::Signed);
 }

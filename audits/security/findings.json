@@ -529,15 +529,15 @@
   {
    "id": "CORE-TD2",
    "area": "Secrets, derivation, amounts and the send flow",
-   "finding": "Two validators read a Bitcoin address.",
+   "finding": "Two validators read a Bitcoin address. `derivation/utxo_address.rs` is now the one reader and writer of an address on every Bitcoin-format network.",
    "where": [
     "core/src/derivation/bitcoin.rs",
     "core/src/derivation/utxo_address.rs"
    ],
    "severity": "debt",
-   "state": "open",
-   "open_item": "Bitcoin scripts, addresses and fees",
-   "checked": "2026-12-12"
+   "state": "fixed",
+   "open_item": null,
+   "checked": "2026-12-26"
   },
   {
    "id": "CORE-TD3",
@@ -556,15 +556,15 @@
   {
    "id": "CORE-TD4",
    "area": "Secrets, derivation, amounts and the send flow",
-   "finding": "Two guards hold one EVM nonce: `reserve_nonce` on the history record and the reservations table.",
+   "finding": "Two guards hold one EVM nonce: `reserve_nonce` on the history record and the reservations table. The guard on the history record is gone; the reservations table alone holds a nonce.",
    "where": [
     "core/src/wallet_db/history.rs",
     "core/src/wallet_db/sends.rs"
    ],
    "severity": "debt",
-   "state": "open",
-   "open_item": "The send pipeline",
-   "checked": "2026-12-12"
+   "state": "fixed",
+   "open_item": null,
+   "checked": "2026-12-26"
   },
   {
    "id": "CORE-TD5",
@@ -593,7 +593,7 @@
   {
    "id": "CORE-TD7",
    "area": "Secrets, derivation, amounts and the send flow",
-   "finding": "The XRP Ledger's and Stellar's single-key builders lacked the expiry and local hash their multisig builders have; the expiry is set now, and the two builders of each network are still kept apart.",
+   "finding": "The XRP Ledger's and Stellar's single-key builders lacked the expiry and local hash their multisig builders have; the expiry is set now, and the two builders of each network are still kept apart. A network's single-key and multisig builders now write a transaction through one encoder.",
    "where": [
     "core/src/send/xrp.rs",
     "core/src/send/xrp_multisig.rs",
@@ -601,9 +601,9 @@
     "core/src/send/stellar_multisig.rs"
    ],
    "severity": "debt",
-   "state": "fixed-in-part",
-   "open_item": "Account networks",
-   "checked": "2026-12-12"
+   "state": "fixed",
+   "open_item": null,
+   "checked": "2026-12-26"
   },
   {
    "id": "CORE-TD8",
@@ -645,14 +645,14 @@
   {
    "id": "CORE-TD11",
    "area": "Secrets, derivation, amounts and the send flow",
-   "finding": "The lock file holds several generations of `rand`, `getrandom`, `secp256k1` and `sha2`.",
+   "finding": "The lock file holds several generations of `rand`, `getrandom`, `secp256k1` and `sha2`. Each `rand` generation is held by a dependency that takes no other: 0.5 by `grin_secp256k1zkp`, 0.8 by the Monero crates and `secp256k1`, 0.9 by Arti, 0.10 by the Zcash crates.",
    "where": [
     "Cargo.lock"
    ],
    "severity": "debt",
-   "state": "open",
-   "open_item": "The send pipeline",
-   "checked": "2026-12-12"
+   "state": "not-a-defect",
+   "open_item": null,
+   "checked": "2026-12-26"
   },
   {
    "id": "CORE-TD12",
@@ -895,15 +895,15 @@
   {
    "id": "SEND-TD3",
    "area": "Staged send pipeline",
-   "finding": "Two guards hold one EVM nonce: `reserve_nonce` on the history record and the reservations table.",
+   "finding": "Two guards hold one EVM nonce: `reserve_nonce` on the history record and the reservations table. The guard on the history record is gone; the reservations table alone holds a nonce.",
    "where": [
     "core/src/wallet_db/history.rs",
     "core/src/wallet_db/sends.rs"
    ],
    "severity": "debt",
-   "state": "open",
-   "open_item": "The send pipeline",
-   "checked": "2026-12-12"
+   "state": "fixed",
+   "open_item": null,
+   "checked": "2026-12-26"
   },
   {
    "id": "SEND-TD4",
@@ -921,7 +921,7 @@
   {
    "id": "SEND-TD5",
    "area": "Staged send pipeline",
-   "finding": "The XRP Ledger's and Stellar's single-key builders lacked the expiry and hash their multisig builders have; the expiry is set now, and the two builders of each network are still kept apart.",
+   "finding": "The XRP Ledger's and Stellar's single-key builders lacked the expiry and hash their multisig builders have; the expiry is set now, and the two builders of each network are still kept apart. A network's single-key and multisig builders now write a transaction through one encoder.",
    "where": [
     "core/src/send/xrp.rs",
     "core/src/send/xrp_multisig.rs",
@@ -929,9 +929,9 @@
     "core/src/send/stellar_multisig.rs"
    ],
    "severity": "debt",
-   "state": "fixed-in-part",
-   "open_item": "Account networks",
-   "checked": "2026-12-12"
+   "state": "fixed",
+   "open_item": null,
+   "checked": "2026-12-26"
   },
   {
    "id": "SEND-TD6",
@@ -1266,15 +1266,17 @@
   {
    "id": "NET-C1",
    "area": "Network trust and dependencies",
-   "finding": "Witness inputs on Bitcoin and Litecoin, and every input on Bitcoin Cash, BSV, Bitcoin Gold, eCash and Zcash's transparent pool, take the indexer's listed amount without reading the transaction, as do the fee bump, inscription, Babylon and coin-list readers (`core/src/service/send_stage/utxo.rs`).",
+   "finding": "Witness inputs on Bitcoin and Litecoin, and every input on Bitcoin Cash, BSV, Bitcoin Gold, eCash and Zcash's transparent pool, take the indexer's listed amount without reading the transaction, as do the fee bump, inscription, Babylon and coin-list readers (`core/src/service/send_stage/utxo.rs`). Each signature commits to its own input's amount and not to the others', except Taproot's and Zcash's, which commit to all: a misstated amount makes a send that is never mined, and two signings of the same coins and outputs with different inputs understated can be combined into one that pays the difference in fees (CVE-2020-14199). Each coin a transaction takes on Bitcoin, Litecoin, Fractal Bitcoin, DigiByte, BSV, Bitcoin Gold, eCash and Kaspa is now read from its own transaction before the send is stored and before it is signed, and before a cosigner's signature; a Kaspa coin whose transaction no server's answer proves is spent alone, where one signature commits all it spends.",
    "where": [
     "core/src/service/send_stage/utxo.rs",
-    "core/src/registry/utxo.rs"
+    "core/src/service/multisig/psbt.rs",
+    "core/src/registry/utxo.rs",
+    "core/src/api/kaspa_rest.rs"
    ],
    "severity": "funds",
-   "state": "not-a-defect",
+   "state": "fixed",
    "open_item": null,
-   "checked": "2026-12-12"
+   "checked": "2026-12-26"
   },
   {
    "id": "NET-C2",
@@ -1307,15 +1309,15 @@
   {
    "id": "NET-2",
    "area": "Network trust and dependencies",
-   "finding": "The network identity check is a question a dishonest endpoint answers truthfully: it catches a misconfigured endpoint, not a lying one, and a verdict stands for the whole process (`NetworkChecks` in `core/src/api/network.rs`). An ENS name's address, a token's decimals, an EVM nonce, the block a transaction is dated by and the proof that a send failed now take two servers, or the only one there is; a balance is still one server's.",
+   "finding": "The network identity check is a question a dishonest endpoint answers truthfully: it catches a misconfigured endpoint, not a lying one, and a verdict stands for the whole process (`NetworkChecks` in `core/src/api/network.rs`). An ENS name's address, a token's decimals, an EVM nonce, the block a transaction is dated by and the proof that a send failed now take two servers, or the only one there is; a balance is still one server's. A balance stays one server's: read against every network family, a false one makes a send that is refused, or that fails for a fee within its reviewed bound, and moves nothing else; one that is misstated on screen is wrong until the next read. The one amount that could cost more, the owner reserve an XRP Ledger deletion burns, now has a ceiling (MISC-26).",
    "where": [
     "core/src/api/network.rs",
     "core/src/api/http.rs"
    ],
    "severity": "information",
-   "state": "fixed-in-part",
-   "open_item": "Read a balance from more than one endpoint",
-   "checked": "2026-12-25"
+   "state": "fixed",
+   "open_item": null,
+   "checked": "2026-12-26"
   },
   {
    "id": "NET-3",
@@ -1589,7 +1591,7 @@
   {
    "id": "BTC-TD1, BTC-TD2, BTC-TD3, BTC-TD4, BTC-TD5",
    "area": "Bitcoin send path and Babylon staking",
-   "finding": "One fact in several places: a multisig spend priced in f64 beside the exact fee_for_vsize and its coin selection beside select; three script builders; two Bitcoin address parsers; the Taproot tweak by hand and by rust-bitcoin.",
+   "finding": "One fact in several places: a multisig spend priced in f64 beside the exact fee_for_vsize and its coin selection beside select; three script builders; two Bitcoin address parsers; the Taproot tweak by hand and by rust-bitcoin. A session is now priced by `fee_for_vsize` and spends through `select`; an address or hash has one script builder and a key another; one parser reads an address; and the tweak is rust-bitcoin's.",
    "where": [
     "core/src/service/multisig/psbt.rs",
     "core/src/service/send_stage/litecoin.rs",
@@ -1600,9 +1602,9 @@
     "core/src/derivation/bitcoin.rs"
    ],
    "severity": "debt",
-   "state": "open",
-   "open_item": "Bitcoin scripts, addresses and fees",
-   "checked": "2026-12-12"
+   "state": "fixed",
+   "open_item": null,
+   "checked": "2026-12-26"
   },
   {
    "id": "BTC-TD6",
@@ -1659,15 +1661,15 @@
   {
    "id": "BTC-TD10",
    "area": "Bitcoin send path and Babylon staking",
-   "finding": "Network::Bitcoin is written into Babylon's code in place of the chain's network.",
+   "finding": "Network::Bitcoin is written into Babylon's code in place of the chain's network. The code now takes the wallet's network.",
    "where": [
     "core/src/staking/babylon/mod.rs",
     "core/src/service/staking_babylon.rs"
    ],
    "severity": "debt",
-   "state": "open",
-   "open_item": "Bitcoin scripts, addresses and fees",
-   "checked": "2026-12-12"
+   "state": "fixed",
+   "open_item": null,
+   "checked": "2026-12-26"
   },
   {
    "id": "BTC-9",
@@ -2135,16 +2137,16 @@
   {
    "id": "PRIV-TD1, PRIV-TD3, PRIV-TD4, PRIV-TD7",
    "area": "Monero and Zcash shielded",
-   "finding": "Monero code that repeats or hand-parses: largest-first selection in two places; transaction_keys parsing SignableTransaction bytes by hand; PrivatePlan repeating prepared fields to compare them; base58 tables written twice and is_mainnet: bool in the derivation.",
+   "finding": "Monero code that repeats or hand-parses: largest-first selection in two places; transaction_keys parsing SignableTransaction bytes by hand; PrivatePlan repeating prepared fields to compare them; base58 tables written twice and is_mainnet: bool in the derivation. The quote and the build share one selection (`monero_local::select`); one parser (`Plan::read`) reads the stored plan, since monero-wallet gives no access to its outgoing view key or inputs; the stored plan repeats no field, and signing rebuilds the transaction from what was reviewed; base58 is `bs58`'s and addresses monero-address's.",
    "where": [
     "core/src/service/monero_wallet.rs",
     "core/src/send/monero_local.rs",
     "core/src/derivation/monero.rs"
    ],
    "severity": "debt",
-   "state": "open",
-   "open_item": "Monero and Zcash",
-   "checked": "2026-12-12"
+   "state": "fixed",
+   "open_item": null,
+   "checked": "2026-12-26"
   },
   {
    "id": "PRIV-TD2",
@@ -2162,14 +2164,14 @@
   {
    "id": "PRIV-TD5, PRIV-TD6",
    "area": "Monero and Zcash shielded",
-   "finding": "The Zcash database is opened again, with its migration check, in each of about ten closures per sync batch, and history is read with raw SQL over zcash_client_sqlite's views with a hard-coded EPHEMERAL_KEY_SCOPE.",
+   "finding": "The Zcash database is opened again, with its migration check, in each of about ten closures per sync batch, and history is read with raw SQL over zcash_client_sqlite's views with a hard-coded EPHEMERAL_KEY_SCOPE. A sync batch opens the database once and stops where its file is deleted or replaced, and a deletion waits for a running step; the history query stays, in one place (`wallet_db::zcash::shielded_transactions`), since the crate has no call that lists transactions and publishes the views for it.",
    "where": [
     "core/src/service/zcash_shielded.rs"
    ],
    "severity": "debt",
-   "state": "open",
-   "open_item": "Monero and Zcash",
-   "checked": "2026-12-12"
+   "state": "fixed",
+   "open_item": null,
+   "checked": "2026-12-26"
   },
   {
    "id": "PRIV-TD8",
@@ -2436,16 +2438,16 @@
   {
    "id": "EVM-TD10",
    "area": "EVM networks, Safe multisig and ENS",
-   "finding": "What decides a send (an ENS name's address, a token's places, balances, the nonce, a Safe's state) is the first endpoint's answer, with no cross-check between endpoints. The ENS address, a token's decimals and a Safe's state now take two servers that agree, or for the decimals of a token the catalog lists one that gives the catalog's, and the nonce is the highest two reach; balances are one server's. A token's decimals now take two servers on every network, or the only one there is.",
+   "finding": "What decides a send (an ENS name's address, a token's places, balances, the nonce, a Safe's state) is the first endpoint's answer, with no cross-check between endpoints. The ENS address, a token's decimals and a Safe's state now take two servers that agree, or for the decimals of a token the catalog lists one that gives the catalog's, and the nonce is the highest two reach; balances are one server's. A token's decimals now take two servers on every network, or the only one there is. Balances stay one server's: one stated too high makes a transaction the node refuses or that reverts within its reviewed fee.",
    "where": [
     "core/src/api/http.rs",
     "core/src/api/evm_json_rpc.rs",
     "core/src/service/network_tokens.rs"
    ],
    "severity": "funds",
-   "state": "fixed-in-part",
-   "open_item": "Read a balance from more than one endpoint",
-   "checked": "2026-12-25"
+   "state": "fixed",
+   "open_item": null,
+   "checked": "2026-12-26"
   },
   {
    "id": "EVM-7",
@@ -2725,7 +2727,7 @@
   {
    "id": "ACCT-TD3, ACCT-TD6",
    "area": "Solana, Sui, Aptos and NEAR",
-   "finding": "Sui and Aptos addresses are parsed in three places with different leniency; the Aptos MultiKey decoder finds fields by an offset summed by hand.",
+   "finding": "Sui and Aptos addresses are parsed in three places with different leniency; the Aptos MultiKey decoder finds fields by an offset summed by hand. One parser in `core/src/validation/address.rs` now reads them, whole for an account, a pool or an object and shorter only for a type's package; the decoder reads through `ByteReader`.",
    "where": [
     "core/src/validation/address.rs",
     "core/src/send/bcs.rs",
@@ -2733,23 +2735,23 @@
     "core/src/send/aptos_multikey.rs"
    ],
    "severity": "debt",
-   "state": "open",
-   "open_item": "Account networks",
-   "checked": "2026-12-12"
+   "state": "fixed",
+   "open_item": null,
+   "checked": "2026-12-26"
   },
   {
    "id": "ACCT-TD5",
    "area": "Solana, Sui, Aptos and NEAR",
-   "finding": "A NEAR transfer stores no signing payload and builds its bytes at signing, while a NEAR function call and key deletion store their message, so one network's payloads have two shapes.",
+   "finding": "A NEAR transfer stores no signing payload and builds its bytes at signing, while a NEAR function call and key deletion store their message, so one network's payloads have two shapes. A transfer now stores its message too, and all three are signed by one path that refuses a message its fields do not encode to.",
    "where": [
     "core/src/send/stages.rs",
     "core/src/service/send_stage/mod.rs",
     "core/src/send/near.rs"
    ],
    "severity": "debt",
-   "state": "open",
-   "open_item": "Account networks",
-   "checked": "2026-12-12"
+   "state": "fixed",
+   "open_item": null,
+   "checked": "2026-12-26"
   },
   {
    "id": "ACCT-TD7",
@@ -2766,15 +2768,15 @@
   {
    "id": "ACCT-TD8",
    "area": "Solana, Sui, Aptos and NEAR",
-   "finding": "The recipient preflight has no branch for these four networks, so the read of what a Solana recipient is sits in the token builder and not in a step every send shares.",
+   "finding": "The recipient preflight has no branch for these four networks, so the read of what a Solana recipient is sits in the token builder and not in a step every send shares. The recipient check now refuses a Solana address that is no wallet and a NEAR name no account holds, by the rule the build uses, and reads an Aptos account's sequence number; nothing at a Sui address decides it.",
    "where": [
     "core/src/service/send_destination.rs",
     "core/src/send/solana_token.rs"
    ],
    "severity": "debt",
-   "state": "open",
-   "open_item": "Account networks",
-   "checked": "2026-12-12"
+   "state": "fixed",
+   "open_item": null,
+   "checked": "2026-12-26"
   },
   {
    "id": "ACCT-TD9",
@@ -3061,7 +3063,7 @@
   {
    "id": "MISC-TD3",
    "area": "Tron, XRP Ledger and Stellar",
-   "finding": "The XRP Ledger and Stellar each have two models of a payment, the ordinary one and the multisig one.",
+   "finding": "The XRP Ledger and Stellar each have two models of a payment, the ordinary one and the multisig one. `XrpFields` and `StellarTransaction` are now the one model each builder fills.",
    "where": [
     "core/src/send/xrp.rs",
     "core/src/send/xrp_multisig.rs",
@@ -3069,9 +3071,9 @@
     "core/src/send/stellar_multisig.rs"
    ],
    "severity": "debt",
-   "state": "open",
-   "open_item": "Account networks",
-   "checked": "2026-12-12"
+   "state": "fixed",
+   "open_item": null,
+   "checked": "2026-12-26"
   },
   {
    "id": "MISC-TD4",
@@ -3198,6 +3200,18 @@
    "state": "fixed",
    "open_item": "",
    "checked": "2026-12-22"
+  },
+  {
+   "id": "MISC-26",
+   "area": "Tron, XRP Ledger and Stellar",
+   "finding": "Deleting an XRP Ledger account pays one owner reserve, taken from one node's answer and bounded only by the balance, and the ledger burns the whole fee a transaction states, so a node naming a reserve just under the balance would have had the account burned; a fee above 2 XRP, the ceiling of every other XRP Ledger fee, is now refused.",
+   "where": [
+    "core/src/service/wallet_closing.rs"
+   ],
+   "severity": "funds",
+   "state": "fixed",
+   "open_item": null,
+   "checked": "2026-12-26"
   },
   {
    "id": "CTIS-1",
@@ -3395,7 +3409,7 @@
   {
    "id": "CTIS-TD4, CTIS-TD6",
    "area": "Cardano, TON, Internet Computer and Starknet",
-   "finding": "TON's relaxed internal message is built twice; ICP's ingress expiry is computed twice.",
+   "finding": "TON's relaxed internal message is built twice; ICP's ingress expiry is computed twice. One function builds the message (`internal_message` in `send/ton.rs`) and one the expiry (`ingress_expiry` in `send/icp_stages.rs`).",
    "where": [
     "core/src/send/ton.rs",
     "core/src/send/ton_multisig.rs",
@@ -3403,9 +3417,9 @@
     "core/src/send/icp_stages.rs"
    ],
    "severity": "debt",
-   "state": "open",
-   "open_item": "Account networks",
-   "checked": "2026-12-12"
+   "state": "fixed",
+   "open_item": null,
+   "checked": "2026-12-26"
   },
   {
    "id": "CTIS-TD7",
@@ -3422,7 +3436,7 @@
   {
    "id": "CTIS-TD2, CTIS-TD3, CTIS-TD5, CTIS-TD8, CTIS-TD9",
    "area": "Cardano, TON, Internet Computer and Starknet",
-   "finding": "Cardano's 7,200-slot lifetime is three constants; /epoch_params is fetched twice; there are three CBOR writers; address-shape rules sit in four places; Koios's number-or-string fields are parsed per call site.",
+   "finding": "Cardano's 7,200-slot lifetime is three constants; /epoch_params is fetched twice; there are three CBOR writers; address-shape rules sit in four places; Koios's number-or-string fields are parsed per call site. One CBOR writer (`derivation/cardano_cbor.rs`), one lifetime (`send::cardano::LIFETIME_SLOTS`), one read of `/epoch_params`, one reader and writer of addresses (`derivation/cardano.rs`), dApp requests included, and one reader of Koios's numbers.",
    "where": [
     "core/src/service/send_stage/cardano.rs",
     "core/src/service/staking_cardano.rs",
@@ -3435,9 +3449,9 @@
     "core/src/registry/cip113.rs"
    ],
    "severity": "debt",
-   "state": "open",
-   "open_item": "Cardano",
-   "checked": "2026-12-12"
+   "state": "fixed",
+   "open_item": null,
+   "checked": "2026-12-26"
   },
   {
    "id": "CTIS-TD10",
@@ -3528,9 +3542,9 @@
   {
    "id": "SUBCOS-4",
    "area": "Substrate and Cosmos SDK networks",
-   "finding": "Every Substrate transaction is signed immortal, so one that never landed stays valid while its nonce is unused and can be replayed after a reaped account is funded again (`PreparedPolkadotTransaction::extensions` in `core/src/send/polkadot.rs`).",
+   "finding": "Every Substrate transaction is signed immortal, so one that never landed stays valid while its nonce is unused and can be replayed after a reaped account is funded again (`PreparedPolkadotTransaction::extensions` in `core/src/send/substrate.rs`).",
    "where": [
-    "core/src/send/polkadot.rs"
+    "core/src/send/substrate.rs"
    ],
    "severity": "funds",
    "state": "fixed",
@@ -3576,9 +3590,9 @@
   {
    "id": "SUBCOS-8",
    "area": "Substrate and Cosmos SDK networks",
-   "finding": "Call indices and layouts come from one node's metadata with `CheckMetadataHash` off, so a dishonest node could have had an asset transfer signed as another call of the same shape, such as an approval to the same party; every extrinsic now signs the RFC-0078 hash of the V15 metadata its call was built from, which the runtime checks against its own (`core/src/send/polkadot.rs`, `core/src/api/substrate_json_rpc/metadata/`).",
+   "finding": "Call indices and layouts come from one node's metadata with `CheckMetadataHash` off, so a dishonest node could have had an asset transfer signed as another call of the same shape, such as an approval to the same party; every extrinsic now signs the RFC-0078 hash of the V15 metadata its call was built from, which the runtime checks against its own (`core/src/send/substrate.rs`, `core/src/api/substrate_json_rpc/metadata/`).",
    "where": [
-    "core/src/send/polkadot.rs",
+    "core/src/send/substrate.rs",
     "core/src/api/substrate_json_rpc/metadata/"
    ],
    "severity": "funds",
@@ -3674,21 +3688,21 @@
   {
    "id": "SUBCOS-TD3",
    "area": "Substrate and Cosmos SDK networks",
-   "finding": "Runtime metadata is fetched and decoded several times in one operation (`pinned_runtime` in `core/src/api/substrate_json_rpc/mod.rs`, `pool_call_metadata` in `substrate_json_rpc/pools.rs`, `multisig_snapshot` in `substrate_json_rpc/multisig.rs`, the asset reads).",
+   "finding": "Runtime metadata is fetched and decoded several times in one operation (`pinned_runtime` in `core/src/api/substrate_json_rpc/mod.rs`, `pool_call_metadata` in `substrate_json_rpc/pools.rs`, `multisig_snapshot` in `substrate_json_rpc/multisig.rs`, the asset reads). An operation now reads its runtime once (`pinned_runtime`) and hands it to what follows; signing, a separate operation, reads its own.",
    "where": [
     "core/src/api/substrate_json_rpc/mod.rs",
     "core/src/api/substrate_json_rpc/pools.rs",
     "core/src/api/substrate_json_rpc/multisig.rs"
    ],
    "severity": "debt",
-   "state": "open",
-   "open_item": "Substrate",
-   "checked": "2026-12-12"
+   "state": "fixed",
+   "open_item": null,
+   "checked": "2026-12-26"
   },
   {
    "id": "SUBCOS-TD4, SUBCOS-TD8",
    "area": "Substrate and Cosmos SDK networks",
-   "finding": "Three SCALE type walkers (`skip` in `core/src/api/substrate_json_rpc/metadata/mod.rs`, `value` in `metadata/pools.rs`, `Builder` in `core/src/send/polkadot_pools.rs`), and `action_amount` writes 10 decimals in (`core/src/service/staking_substrate.rs`).",
+   "finding": "Three SCALE type walkers (`skip` in `core/src/api/substrate_json_rpc/metadata/mod.rs`, `value` in `metadata/pools.rs`, `Builder` in `core/src/send/polkadot_pools.rs`), and `action_amount` writes 10 decimals in (`core/src/service/staking_substrate.rs`). One reader and its inverse writer (`metadata/scale.rs`) replace the three, and the places are the network's.",
    "where": [
     "core/src/api/substrate_json_rpc/metadata/mod.rs",
     "core/src/api/substrate_json_rpc/metadata/pools.rs",
@@ -3696,34 +3710,34 @@
     "core/src/service/staking_substrate.rs"
    ],
    "severity": "debt",
-   "state": "open",
-   "open_item": "Account networks",
-   "checked": "2026-12-12"
+   "state": "fixed",
+   "open_item": null,
+   "checked": "2026-12-26"
   },
   {
    "id": "SUBCOS-TD5",
    "area": "Substrate and Cosmos SDK networks",
-   "finding": "`System.Account` is decoded at fixed offsets while other storage is decoded by the runtime's types (`decode_account_info` in `core/src/api/substrate_json_rpc/mod.rs`); a record of another length is refused.",
+   "finding": "`System.Account` is decoded at fixed offsets while other storage is decoded by the runtime's types (`decode_account_info` in `core/src/api/substrate_json_rpc/mod.rs`); a record of another length is refused. It is now decoded by the runtime's types; the fixed layout is read for the nonce alone, where a status read has no metadata, and is checked against each runtime's.",
    "where": [
     "core/src/api/substrate_json_rpc/mod.rs"
    ],
    "severity": "debt",
-   "state": "open",
-   "open_item": "Substrate",
-   "checked": "2026-12-12"
+   "state": "fixed",
+   "open_item": null,
+   "checked": "2026-12-26"
   },
   {
    "id": "SUBCOS-TD6",
    "area": "Substrate and Cosmos SDK networks",
-   "finding": "`PolkadotRuntime`, `PreparedPolkadotTransaction` and `polkadot_context` carry Polkadot's name and serve every Substrate network (`core/src/send/polkadot.rs`, `core/src/api/substrate_json_rpc/mod.rs`).",
+   "finding": "`PolkadotRuntime`, `PreparedPolkadotTransaction` and `polkadot_context` carry Polkadot's name and serve every Substrate network (`core/src/send/substrate.rs`, `core/src/api/substrate_json_rpc/mod.rs`). They are now `SubstrateRuntime`, `PreparedSubstrateTransaction` and `SubstrateContext`, in `core/src/send/substrate.rs`.",
    "where": [
-    "core/src/send/polkadot.rs",
+    "core/src/send/substrate.rs",
     "core/src/api/substrate_json_rpc/mod.rs"
    ],
    "severity": "debt",
-   "state": "open",
-   "open_item": "Substrate",
-   "checked": "2026-12-12"
+   "state": "fixed",
+   "open_item": null,
+   "checked": "2026-12-26"
   },
   {
    "id": "SUBCOS-TD7",
@@ -3752,9 +3766,9 @@
   {
    "id": "SUBCOS-TD10",
    "area": "Substrate and Cosmos SDK networks",
-   "finding": "The comment \"Fees are paid in the chain's native asset\" stands above code that also encodes `ChargeAssetTxPayment` (`PreparedPolkadotTransaction::extensions` in `core/src/send/polkadot.rs`).",
+   "finding": "The comment \"Fees are paid in the chain's native asset\" stands above code that also encodes `ChargeAssetTxPayment` (`PreparedPolkadotTransaction::extensions` in `core/src/send/substrate.rs`).",
    "where": [
-    "core/src/send/polkadot.rs"
+    "core/src/send/substrate.rs"
    ],
    "severity": "debt",
    "state": "not-a-defect",

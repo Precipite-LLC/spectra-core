@@ -1,9 +1,13 @@
 use super::*;
 
-fn vectors() -> Vec<serde_json::Value> {
+fn vectors_of(kind: &str) -> Vec<serde_json::Value> {
     let fixture: serde_json::Value =
         serde_json::from_str(include_str!("../../../tests/fixtures/cosmos-vectors.json")).unwrap();
-    fixture["transfers"].as_array().unwrap().clone()
+    fixture[kind].as_array().unwrap().clone()
+}
+
+fn vectors() -> Vec<serde_json::Value> {
+    vectors_of("transfers")
 }
 
 fn number(vector: &serde_json::Value, field: &str) -> u64 {
@@ -13,14 +17,20 @@ fn number(vector: &serde_json::Value, field: &str) -> u64 {
     }
 }
 
-fn prepared(vector: &serde_json::Value) -> (Chain, PreparedCosmosTransfer) {
+fn prepared(vector: &serde_json::Value) -> (Chain, PreparedCosmosTransaction) {
     let chain = Chain::parse(vector["chain"].as_str().unwrap()).unwrap();
-    let transfer = prepare_transfer(
-        chain,
-        CosmosTransferTerms {
-            sender: vector["sender"].as_str().unwrap(),
-            recipient: vector["recipient"].as_str().unwrap(),
+    let message = match vector["recipient"].as_str() {
+        Some(recipient) => CosmosMessage::Send {
+            recipient: recipient.into(),
             amount: vector["amount"].as_str().unwrap().parse().unwrap(),
+        },
+        None => CosmosMessage::WithdrawStakingRewards,
+    };
+    let transaction = prepare(
+        chain,
+        CosmosTerms {
+            sender: vector["sender"].as_str().unwrap(),
+            message,
             memo: vector["memo"].as_str().unwrap(),
             account_number: number(vector, "account_number"),
             sequence: number(vector, "sequence"),
@@ -30,16 +40,20 @@ fn prepared(vector: &serde_json::Value) -> (Chain, PreparedCosmosTransfer) {
         },
     )
     .unwrap();
-    (chain, transfer)
+    (chain, transaction)
 }
 
 fn key(vector: &serde_json::Value) -> SecretKey {
     SecretKey::from_slice(&hex::decode(vector["private_key"].as_str().unwrap()).unwrap()).unwrap()
 }
 
+/// The bank transfers CosmJS writes, and the reward claim whose message
+/// Babylon's own client does.
 #[test]
-fn transfers_sign_to_the_bytes_and_hash_cosmjs_signs() {
-    for vector in vectors() {
+fn transactions_sign_to_the_bytes_and_hash_cosmjs_signs() {
+    let claims = vectors_of("reward_claims");
+    assert!(!claims.is_empty());
+    for vector in vectors().into_iter().chain(claims) {
         let (chain, transfer) = prepared(&vector);
         assert_eq!(
             transfer.chain_id,
@@ -87,10 +101,12 @@ fn a_transfer_the_network_would_refuse_is_not_built() {
     let (chain, _) = prepared(vector);
     let sender = vector["sender"].as_str().unwrap();
     let recipient = vector["recipient"].as_str().unwrap();
-    let terms = |recipient, amount, memo, gas_limit, timeout_height| CosmosTransferTerms {
+    let terms = |recipient: &str, amount, memo, gas_limit, timeout_height| CosmosTerms {
         sender,
-        recipient,
-        amount,
+        message: CosmosMessage::Send {
+            recipient: recipient.into(),
+            amount,
+        },
         memo,
         account_number: 1,
         sequence: 1,
@@ -114,11 +130,17 @@ fn a_transfer_the_network_would_refuse_is_not_built() {
         (recipient, 1, "", 1, 0),
     ] {
         assert!(
-            prepare_transfer(chain, terms(recipient, amount, memo, gas, timeout)).is_err(),
+            prepare(chain, terms(recipient, amount, memo, gas, timeout)).is_err(),
             "{recipient} {amount} {gas} {timeout}"
         );
     }
-    assert!(prepare_transfer(chain, terms(recipient, 1, &"1".repeat(limit), 1, 1)).is_ok());
+    assert!(prepare(chain, terms(recipient, 1, &long[1..], 1, 1)).is_ok());
+    // Another network has no such rewards to withdraw.
+    let claim = CosmosTerms {
+        message: CosmosMessage::WithdrawStakingRewards,
+        ..terms(recipient, 1, "", 1, 1)
+    };
+    assert!(prepare(chain, claim).is_err());
 }
 
 #[test]

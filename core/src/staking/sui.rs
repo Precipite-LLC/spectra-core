@@ -20,7 +20,7 @@ pub(crate) async fn fetch_validators(
                 v.name.clone()
             },
             commission: (v.commission_rate <= 10_000).then(|| v.commission_rate as f64 / 10_000.0),
-            total_stake_smallest_unit: Some(v.staking_pool_sui_balance),
+            total_stake_smallest_unit: Some(v.pool.sui_balance.to_string()),
             is_active: true,
             tags: vec![],
             min_delegation_smallest_unit: crate::registry::Chain::Sui

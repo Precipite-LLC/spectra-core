@@ -122,7 +122,7 @@ pub(super) fn review(
     session: &XrpSession,
 ) -> Result<SessionReview, SpectraBridgeError> {
     let (payment, read) = decoded(session)?;
-    if payment.account != xrp::account_id(&account_address(wallet)?)? {
+    if payment.account != crate::send::xrp::account_id(&account_address(wallet)?)? {
         return Err(SpectraBridgeError::invalid(
             "This payment spends another account.",
         ));
@@ -323,8 +323,8 @@ impl WalletService {
                     SpectraBridgeError::invalid("The deadline is past the ledger's range.")
                 })?;
         let payment = XrpPayment {
-            account: xrp::account_id(&address)?,
-            destination: xrp::account_id(to)?,
+            account: crate::send::xrp::account_id(&address)?,
+            destination: crate::send::xrp::account_id(to)?,
             destination_tag: crate::send::payment_memo::PaymentMemo::destination_tag(
                 spend.memo.as_ref(),
             )?,
@@ -470,7 +470,7 @@ impl WalletService {
                 [signer.name.as_str()],
             ));
         }
-        let own = xrp::account_id(&identity.from_address)?;
+        let own = crate::send::xrp::account_id(&identity.from_address)?;
         if signers.iter().any(|known| known.account == own) {
             return Err(SpectraBridgeError::invalid(
                 "This signer already signed the session.",

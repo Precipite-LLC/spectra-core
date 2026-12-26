@@ -1444,12 +1444,18 @@ fn open_ledger_fee(result: &Value) -> Result<u64, ApiError> {
         .and_then(|v| v.as_str())
         .and_then(|s| s.parse().ok())
         .or_decode("fee: missing open_ledger_fee")?;
+    within_fee_ceiling(drops)?;
+    Ok(drops)
+}
+
+/// Refuses a fee the network asks above [`MAX_FEE_DROPS`].
+pub(crate) fn within_fee_ceiling(drops: u64) -> Result<(), ApiError> {
     if drops > MAX_FEE_DROPS {
         return Err(ApiError::Rejected(format!(
             "The XRP Ledger asks a fee of {drops} drops, above the {MAX_FEE_DROPS} Spectra pays at most"
         )));
     }
-    Ok(drops)
+    Ok(())
 }
 
 #[cfg(test)]

@@ -341,7 +341,7 @@ impl WalletService {
         let ttl = client
             .fetch_latest_slot()
             .await?
-            .checked_add(7200)
+            .checked_add(crate::send::cardano::LIFETIME_SLOTS)
             .ok_or_else(|| SpectraBridgeError::failure("Slot overflow"))?;
         let prepared = crate::send::cardano::PreparedCardanoTransaction::plan(
             &utxos,

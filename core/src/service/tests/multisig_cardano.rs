@@ -101,7 +101,8 @@ async fn koios_at(address: String) -> (MockServer, Arc<Mutex<Koios>>) {
                 }
                 "/epoch_params" => json!([{"epoch_no": 660, "min_fee_a": 44, "min_fee_b": 155381,
                     "min_fee_ref_script_cost_per_byte": 15,
-                    "coins_per_utxo_size": "4310", "max_tx_size": 16384, "max_val_size": 5000}]),
+                    "coins_per_utxo_size": "4310", "max_tx_size": 16384, "max_val_size": 5000,
+                    "key_deposit": "2000000"}]),
                 "/address_utxos" => {
                     let query: Value = serde_json::from_slice(&request.body).unwrap();
                     assert_eq!(query["_addresses"], json!([address]));
@@ -414,6 +415,7 @@ async fn a_session_returns_every_native_asset_to_the_script() {
         coins_per_utxo_byte: 4_310,
         max_tx_size: 16_384,
         max_value_size: 5_000,
+        stake_key_deposit: 2_000_000,
     };
     let token = crate::send::cardano::CardanoAssetAmount {
         asset: format!("{POLICY}.746f6b656e"),

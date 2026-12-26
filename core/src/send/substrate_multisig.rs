@@ -4,13 +4,16 @@
 //! threshold names the transfer by its hash (`approve_as_multi`); that one
 //! carries the call itself, and the weight it may dispatch with
 //! (`as_multi`), and the runtime executes it. All but the first name the
-//! block and extrinsic index of the first, the operation's timepoint.
+//! block and extrinsic index of the first, the operation's timepoint. The
+//! signatory who submitted the first can end the operation instead
+//! (`cancel_as_multi`), which drops its approvals and returns the deposit
+//! that signatory reserved.
 
 use parity_scale_codec::{Compact, Decode, Encode};
 
 use crate::api::substrate_json_rpc::multisig::MultisigPallet;
 use crate::send::error::SendError;
-use crate::send::polkadot::transfer_call_at;
+use crate::send::substrate::transfer_call_at;
 
 /// Where an operation's first approval landed: block height and extrinsic
 /// index.
@@ -115,6 +118,49 @@ pub(crate) fn as_multi(
     out.extend(Compact(max_weight.0).encode());
     out.extend(Compact(max_weight.1).encode());
     out
+}
+
+/// The call ending the operation on `hash` at `timepoint`, which the
+/// runtime takes from the signatory who reserved its deposit alone.
+pub(crate) fn cancel_as_multi(
+    pallet: &MultisigPallet,
+    threshold: u16,
+    others: &[[u8; 32]],
+    timepoint: Timepoint,
+    hash: &[u8; 32],
+) -> Vec<u8> {
+    let mut out = vec![pallet.index, pallet.cancel_as_multi];
+    out.extend((threshold, others, timepoint, hash).encode());
+    out
+}
+
+/// The operation a `cancel_as_multi` ends.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct CancelledOperation {
+    /// The multisig account's id.
+    pub account: [u8; 32],
+    pub timepoint: Timepoint,
+    /// The call its approvals name.
+    pub call_hash: [u8; 32],
+}
+
+/// The operation a `cancel_as_multi` from `sender` ends, read from `call`
+/// whole. Which pallet and call its first two bytes name, only the
+/// network's metadata says; signing compares them with it.
+pub(crate) fn cancelled_operation(sender: &[u8; 32], call: &[u8]) -> Option<CancelledOperation> {
+    let mut arguments = call.get(2..)?;
+    let (threshold, mut signatories, timepoint, call_hash) =
+        <(u16, Vec<[u8; 32]>, Timepoint, [u8; 32])>::decode(&mut arguments).ok()?;
+    if !arguments.is_empty() {
+        return None;
+    }
+    signatories.push(*sender);
+    signatories.sort_unstable();
+    Some(CancelledOperation {
+        account: crate::derivation::substrate_multisig::account_id(&signatories, threshold),
+        timepoint,
+        call_hash,
+    })
 }
 
 #[cfg(test)]

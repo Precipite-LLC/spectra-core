@@ -50,6 +50,10 @@ const COIN_METADATA: &str = "query CoinMetadata($coinType: String!) { \
 const VALIDATORS: &str = "query Validators($after: String) { epoch { validatorSet { \
     activeValidators(first: 50, after: $after) { \
     pageInfo { hasNextPage endCursor } nodes { contents { json } } } } } }";
+const VALIDATOR_SET: &str = "query ValidatorSet { epoch { validatorSet { contents { json } } } }";
+const TABLE: &str = "query Table($table: SuiAddress!, $keys: [DynamicFieldName!]!) { \
+    address(address: $table) { multiGetDynamicFields(keys: $keys) { \
+    value { ... on MoveValue { json } } } } }";
 const HISTORY: &str = "query History($owner: SuiAddress!, $before: String) { \
     address(address: $owner) { transactions(last: 25, before: $before, relation: AFFECTED) { \
     pageInfo { hasPreviousPage startCursor } \
@@ -135,7 +139,7 @@ pub struct SuiCoinPage {
     pub next_cursor: Option<String>,
 }
 
-/// An active validator, from its `0x3::validator::Validator` object.
+/// A validator, from its `0x3::validator::Validator` object.
 #[derive(Debug, Clone)]
 pub struct SuiValidator {
     pub sui_address: String,
@@ -144,9 +148,30 @@ pub struct SuiValidator {
     pub project_url: String,
     /// Basis points: 500 is 5%.
     pub commission_rate: u64,
-    /// MIST.
-    pub staking_pool_sui_balance: String,
-    pub staking_pool_id: String,
+    pub pool: SuiStakingPool,
+}
+
+/// A validator's `0x3::staking_pool::StakingPool`. Amounts are in MIST.
+#[derive(Debug, Clone)]
+pub struct SuiStakingPool {
+    pub id: String,
+    pub sui_balance: u64,
+    /// What it has left to pay as rewards.
+    rewards: u64,
+    /// The table of its exchange rate at each epoch.
+    exchange_rates: String,
+    /// `None` while its validator is a candidate.
+    activation_epoch: Option<u64>,
+    /// The epoch its validator left the active set in; it earns nothing after.
+    deactivation_epoch: Option<u64>,
+}
+
+/// A staking pool's exchange rate at an epoch: this much SUI, in MIST, for
+/// this many of its pool tokens. Zero of either is one for one.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct PoolRate {
+    sui: u64,
+    tokens: u64,
 }
 
 #[derive(Debug, Clone)]
@@ -163,11 +188,16 @@ pub(crate) struct SuiStakedObject {
 pub(crate) struct SuiStake {
     pub id: String,
     pub object: SuiStakedObject,
-    /// The active validator whose pool holds it; `None` once the validator
-    /// has left the active set.
+    /// The validator whose pool holds it, in the active set or departed from
+    /// it; `None` for one that has not joined it.
     pub validator: Option<String>,
-    /// Earning: its activation epoch has begun.
+    /// The validator is in the active set.
+    pub elected: bool,
+    /// Its activation epoch has begun.
     pub active: bool,
+    /// What withdrawing it now pays beyond the principal, in MIST; `None`
+    /// where the pool that would pay it was not found.
+    pub reward: Option<u64>,
 }
 
 // ── Client
@@ -334,7 +364,7 @@ impl SuiClient {
     }
 
     /// A coin type's own decimals, from its metadata.
-    async fn coin_decimals(&self, coin_type: &str) -> Result<u8, ApiError> {
+    pub(crate) async fn coin_decimals(&self, coin_type: &str) -> Result<u8, ApiError> {
         let data = self
             .query(COIN_METADATA, json!({"coinType": coin_type}))
             .await?;
@@ -342,12 +372,6 @@ impl SuiClient {
             &data["coinMetadata"]["decimals"],
             "Sui coin metadata: missing decimals",
         )?))
-    }
-
-    /// A coin type's own decimals; `None` when its metadata is absent or
-    /// exceeds core's supported precision.
-    pub async fn fetch_coin_decimals(&self, coin_type: &str) -> Option<u8> {
-        self.coin_decimals(coin_type).await.ok()
     }
 
     /// One page of `owner`'s objects of exactly `type_`, a filter GraphQL
@@ -712,21 +736,146 @@ impl SuiClient {
         staked_object(&object)
     }
 
-    /// Every `StakedSui` object `owner` holds, with the active validator
-    /// whose pool holds it.
+    /// What a Move table holds under each of `keys`, given as BCS bytes of
+    /// `key_type`: `None` where it holds nothing.
+    async fn table(
+        &self,
+        table: &str,
+        key_type: &str,
+        keys: &[Vec<u8>],
+    ) -> Result<Vec<Option<Value>>, ApiError> {
+        let mut values = Vec::with_capacity(keys.len());
+        for keys in keys.chunks(50) {
+            let names: Vec<Value> = keys
+                .iter()
+                .map(|key| json!({"type": key_type, "bcs": STANDARD.encode(key)}))
+                .collect();
+            let data = self
+                .query(TABLE, json!({"table": table, "keys": names}))
+                .await?;
+            let found = data["address"]["multiGetDynamicFields"]
+                .as_array()
+                .filter(|found| found.len() == keys.len())
+                .or_decode("Sui table: missing values")?;
+            values.extend(found.iter().map(|field| {
+                let value = &field["value"]["json"];
+                (!value.is_null()).then(|| value.clone())
+            }));
+        }
+        Ok(values)
+    }
+
+    /// The validators that left the active set and whose pools these are,
+    /// from the system state's `inactive_validators`. A pool it does not list
+    /// is left out.
+    async fn departed_validators(
+        &self,
+        pools: BTreeSet<String>,
+    ) -> Result<Vec<SuiValidator>, ApiError> {
+        if pools.is_empty() {
+            return Ok(Vec::new());
+        }
+        let data = self.query(VALIDATOR_SET, json!({})).await?;
+        let departed =
+            data["epoch"]["validatorSet"]["contents"]["json"]["inactive_validators"]["id"]
+                .as_str()
+                .or_decode("Sui validators: missing departed validators")?;
+        let ids = pools
+            .iter()
+            .map(|pool| hex::decode(&pool[2..]))
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|_| ApiError::decode("Sui stake: malformed pool"))?;
+        let mut validators = Vec::new();
+        // Each is a `Versioned` object, whose value is under its version.
+        for wrapper in self
+            .table(departed, "0x2::object::ID", &ids)
+            .await?
+            .into_iter()
+            .flatten()
+        {
+            let inner = &wrapper["inner"];
+            let version: u64 = digits(&inner["version"], "Sui validator: missing version")?;
+            let id = inner["id"]
+                .as_str()
+                .or_decode("Sui validator: missing contents")?;
+            let contents = self
+                .table(id, "u64", &[version.to_le_bytes().to_vec()])
+                .await?;
+            let contents = contents[0]
+                .as_ref()
+                .or_decode("Sui validator: missing contents")?;
+            validators.push(validator(contents)?);
+        }
+        Ok(validators)
+    }
+
+    /// `pool`'s exchange rate at each of `epochs`, as
+    /// `staking_pool::pool_token_exchange_rate_at_epoch` finds it: an epoch
+    /// without its own has that of the last one before it that has.
+    async fn pool_rates(
+        &self,
+        pool: &SuiStakingPool,
+        epochs: &BTreeSet<u64>,
+    ) -> Result<HashMap<u64, PoolRate>, ApiError> {
+        let mut rates = HashMap::new();
+        // Each epoch asked for, with the one whose rate is read for it.
+        let mut open: Vec<(u64, Option<u64>)> = epochs
+            .iter()
+            .map(|epoch| {
+                let last = pool.deactivation_epoch.unwrap_or(u64::MAX);
+                (*epoch, Some(last.min(*epoch)))
+            })
+            .collect();
+        for _ in 0..MAX_PAGES {
+            let first = pool.activation_epoch;
+            open.retain(|(epoch, read)| {
+                let earned = first.is_some() && *read >= first;
+                if !earned {
+                    rates.insert(*epoch, PoolRate { sui: 0, tokens: 0 });
+                }
+                earned
+            });
+            if open.is_empty() {
+                return Ok(rates);
+            }
+            let read: Vec<u64> = BTreeSet::from_iter(open.iter().filter_map(|(_, read)| *read))
+                .into_iter()
+                .collect();
+            let keys: Vec<Vec<u8>> = read
+                .iter()
+                .map(|epoch| epoch.to_le_bytes().to_vec())
+                .collect();
+            let found: HashMap<u64, Option<Value>> = read
+                .into_iter()
+                .zip(self.table(&pool.exchange_rates, "u64", &keys).await?)
+                .collect();
+            let mut missing = Vec::new();
+            for (epoch, read) in open {
+                match read.and_then(|read| found[&read].as_ref()) {
+                    Some(rate) => {
+                        let amount = |field| digits(&rate[field], "Sui pool: malformed rate");
+                        rates.insert(
+                            epoch,
+                            PoolRate {
+                                sui: amount("sui_amount")?,
+                                tokens: amount("pool_token_amount")?,
+                            },
+                        );
+                    }
+                    None => missing.push((epoch, read.and_then(|read| read.checked_sub(1)))),
+                }
+            }
+            open = missing;
+        }
+        Err(too_many("exchange rates"))
+    }
+
+    /// Every `StakedSui` object `owner` holds, with the validator whose pool
+    /// holds it and the reward it has earned there.
     pub(crate) async fn fetch_stakes(&self, owner: &str) -> Result<Vec<SuiStake>, ApiError> {
         let ((epoch, _), validators) =
             futures::try_join!(self.epoch(), self.fetch_staking_validators())?;
-        let pools: HashMap<String, String> = validators
-            .into_iter()
-            .map(|validator| {
-                (
-                    long_address(&validator.staking_pool_id),
-                    validator.sui_address,
-                )
-            })
-            .collect();
-        let mut stakes = Vec::new();
+        let mut staked: Vec<(String, SuiStakedObject)> = Vec::new();
         let mut ids = HashSet::new();
         let mut cursor: Option<String> = None;
         let mut seen = HashSet::new();
@@ -741,20 +890,77 @@ impl SuiClient {
                         "Sui stake: malformed or duplicate position",
                     ));
                 }
-                let staked = staked_object(&object)?;
-                stakes.push(SuiStake {
-                    validator: pools.get(&long_address(&staked.pool_id)).cloned(),
-                    active: staked.activation_epoch <= epoch,
-                    id: object.id,
-                    object: staked,
-                });
+                let stake = staked_object(&object)?;
+                staked.push((object.id, stake));
             }
             match next_page(&connection, &mut seen)? {
                 Some(next) => cursor = Some(next),
-                None => return Ok(stakes),
+                None => return self.earned(staked, epoch, validators).await,
             }
         }
         Err(too_many("stakes"))
+    }
+
+    /// `staked`, each with its validator, an active one of `validators` or a
+    /// departed one, and its reward at `epoch`.
+    async fn earned(
+        &self,
+        staked: Vec<(String, SuiStakedObject)>,
+        epoch: u64,
+        validators: Vec<SuiValidator>,
+    ) -> Result<Vec<SuiStake>, ApiError> {
+        let elected: HashSet<String> = validators.iter().map(|v| v.pool.id.clone()).collect();
+        let departed = staked
+            .iter()
+            .map(|(_, stake)| stake.pool_id.clone())
+            .filter(|pool| !elected.contains(pool))
+            .collect();
+        let mut pools = HashMap::new();
+        for validator in validators
+            .into_iter()
+            .chain(self.departed_validators(departed).await?)
+        {
+            let epochs: BTreeSet<u64> = staked
+                .iter()
+                .filter(|(_, stake)| stake.pool_id == validator.pool.id)
+                .map(|(_, stake)| stake.activation_epoch)
+                .filter(|activation| *activation < epoch)
+                .collect();
+            let rates = if epochs.is_empty() {
+                HashMap::new()
+            } else {
+                let epochs = epochs.into_iter().chain([epoch]).collect();
+                self.pool_rates(&validator.pool, &epochs).await?
+            };
+            pools.insert(validator.pool.id.clone(), (validator, rates));
+        }
+        staked
+            .iter()
+            .map(|(id, stake)| {
+                let pool = pools.get(&stake.pool_id);
+                let reward = match pool {
+                    None => None,
+                    Some(_) if stake.activation_epoch >= epoch => Some(0),
+                    Some((validator, rates)) => Some(
+                        stake_reward(
+                            stake.principal,
+                            rates[&stake.activation_epoch],
+                            rates[&epoch],
+                        )
+                        .or_decode("Sui pool: malformed rate")?
+                        .min(validator.pool.rewards),
+                    ),
+                };
+                Ok(SuiStake {
+                    id: id.clone(),
+                    validator: pool.map(|(validator, _)| validator.sui_address.clone()),
+                    elected: elected.contains(&stake.pool_id),
+                    active: stake.activation_epoch <= epoch,
+                    reward,
+                    object: stake.clone(),
+                })
+            })
+            .collect()
     }
 
     pub(crate) async fn validate_owned_sui_coin(
@@ -877,7 +1083,7 @@ fn long_address(address: &str) -> String {
 
 /// A coin type as the catalog writes it, its package without leading zeros.
 fn short_type(repr: &str) -> String {
-    crate::catalog::tokens::normalize_sui_token_identifier(repr.to_string())
+    crate::catalog::tokens::normalize_move_identifier(repr)
 }
 
 /// The coin type `T` of a `0x2::coin::Coin<T>` object type.
@@ -973,10 +1179,11 @@ fn staked_object(object: &MoveObject) -> Result<SuiStakedObject, ApiError> {
         version: object.version,
         digest: object.digest,
         principal: digits(&fields["principal"], "Sui stake: missing principal")?,
-        pool_id: fields["pool_id"]
-            .as_str()
-            .or_decode("Sui stake: missing pool")?
-            .to_string(),
+        pool_id: long_address(
+            fields["pool_id"]
+                .as_str()
+                .or_decode("Sui stake: missing pool")?,
+        ),
         activation_epoch: digits(
             &fields["stake_activation_epoch"],
             "Sui stake: missing activation epoch",
@@ -1000,16 +1207,44 @@ fn validator(fields: &Value) -> Result<SuiValidator, ApiError> {
             &fields["commission_rate"],
             "Sui validator: missing commission",
         )?,
-        staking_pool_sui_balance: digits::<u128>(
-            &fields["staking_pool"]["sui_balance"],
-            "Sui validator: missing pool balance",
-        )?
-        .to_string(),
-        staking_pool_id: fields["staking_pool"]["id"]
-            .as_str()
-            .or_decode("Sui validator: missing pool")?
-            .to_string(),
+        pool: staking_pool(&fields["staking_pool"])?,
     })
+}
+
+fn staking_pool(fields: &Value) -> Result<SuiStakingPool, ApiError> {
+    let epoch = |value: &Value| match value {
+        Value::Null => Ok(None),
+        epoch => digits(epoch, "Sui pool: malformed epoch").map(Some),
+    };
+    Ok(SuiStakingPool {
+        id: long_address(
+            fields["id"]
+                .as_str()
+                .or_decode("Sui validator: missing pool")?,
+        ),
+        sui_balance: digits(&fields["sui_balance"], "Sui pool: missing balance")?,
+        rewards: digits(&fields["rewards_pool"], "Sui pool: missing rewards")?,
+        exchange_rates: fields["exchange_rates"]["id"]
+            .as_str()
+            .or_decode("Sui pool: missing exchange rates")?
+            .to_string(),
+        activation_epoch: epoch(&fields["activation_epoch"])?,
+        deactivation_epoch: epoch(&fields["deactivation_epoch"])?,
+    })
+}
+
+/// What `principal`, staked when its pool's rate was `then`, is worth beyond
+/// itself at `now`, as `staking_pool::calculate_rewards` works it out. `None`
+/// for rates no pool reaches.
+fn stake_reward(principal: u64, then: PoolRate, now: PoolRate) -> Option<u64> {
+    let convert = |amount: u64, from: u64, to: u64| {
+        if from == 0 || to == 0 {
+            return Some(amount);
+        }
+        u64::try_from(u128::from(amount) * u128::from(to) / u128::from(from)).ok()
+    };
+    let tokens = convert(principal, then.sui, then.tokens)?;
+    Some(convert(tokens, now.tokens, now.sui)?.saturating_sub(principal))
 }
 
 /// A digest's status from its effects: pending until a checkpoint holds it,

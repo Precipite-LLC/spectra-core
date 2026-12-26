@@ -16,14 +16,15 @@ pub mod assets;
 mod metadata;
 pub mod multisig;
 pub mod pools;
-pub use metadata::{AssetTransferCall, PolkadotExtension, PolkadotRuntime};
+pub use metadata::{AssetTransferCall, PoolCalls, SubstrateExtension, SubstrateRuntime};
+use metadata::{account_id, number, u32_number};
 
 const SYSTEM_EVENTS_KEY: &str =
     "0x26aa394eea5630e07c48ae0c9558cef780d41e5e16056765bc8461851072c9d7";
 
 #[derive(Debug)]
-pub struct PolkadotContext {
-    pub runtime: PolkadotRuntime,
+pub struct SubstrateContext {
+    pub runtime: SubstrateRuntime,
     /// The best block, whose state the context was read at.
     pub block_hash: String,
     /// Its number: the next block, which a transaction submitted now goes
@@ -32,6 +33,26 @@ pub struct PolkadotContext {
     /// The finalized head, a transaction's birth block: no fork can drop it.
     pub finalized_hash: String,
     pub finalized_number: u64,
+}
+
+/// A runtime at one block of one node: what a transaction needs of it, and
+/// its metadata, which every call is laid out by and every storage item at
+/// that block is read by. An operation pins one and passes
+/// it on, so its metadata is fetched and decoded once.
+pub struct PinnedRuntime {
+    pub context: SubstrateContext,
+    metadata: metadata::Metadata,
+}
+
+/// A finalized block that holds an extrinsic asked about.
+struct ExtrinsicBlock {
+    /// The extrinsic's index in the block.
+    index: u32,
+    number: u64,
+    hash: String,
+    /// The block's parent, whose state holds the runtime that executed the
+    /// block, one that installs a runtime upgrade included.
+    parent: String,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -56,6 +77,17 @@ pub struct SubstrateBalance {
 }
 
 impl SubstrateBalance {
+    /// The balance in a `System.Account` record, as its runtime's types read
+    /// it.
+    fn read(record: &Value) -> Result<Self, ApiError> {
+        let data = &record["data"];
+        Ok(Self {
+            free: number(&data["free"])?,
+            reserved: number(&data["reserved"])?,
+            frozen: number(&data["frozen"])?,
+        })
+    }
+
     /// What the account can move: `free` less the part `frozen` holds beyond
     /// what is already reserved. Staked funds are frozen, so they are not in it.
     pub fn transferable(self) -> u128 {
@@ -80,27 +112,21 @@ fn system_account_key(account: &[u8; 32]) -> String {
     format!("0x{}", hex::encode(key))
 }
 
-/// `AccountInfo`: four `u32` counters (nonce, consumers, providers,
-/// sufficients), then `free`, `reserved` and `frozen` of `balance_bytes` each
-/// and a `u128` of flags, all little-endian. Any other length is refused.
-fn decode_account_info(bytes: &[u8], balance_bytes: usize) -> Result<SubstrateBalance, ApiError> {
-    if balance_bytes > 16 || bytes.len() != 16 + 3 * balance_bytes + 16 {
-        return Err(ApiError::Decode(format!(
-            "Substrate account record is {} bytes, not the expected layout",
-            bytes.len()
-        )));
-    }
-    let read = |index: usize| {
-        let start = 16 + index * balance_bytes;
-        let mut word = [0u8; 16];
-        word[..balance_bytes].copy_from_slice(&bytes[start..start + balance_bytes]);
-        u128::from_le_bytes(word)
-    };
-    Ok(SubstrateBalance {
-        free: read(0),
-        reserved: read(1),
-        frozen: read(2),
-    })
+/// The nonce an `AccountInfo` starts with: four `u32` counters, three
+/// balances of `balance_bytes` each and a `u128` of flags, and any other
+/// length is refused. A status read, which has no metadata, takes it from
+/// its place instead of downloading the metadata for one number.
+fn account_nonce(record: &[u8], balance_bytes: usize) -> Result<u32, ApiError> {
+    record
+        .first_chunk::<4>()
+        .filter(|_| record.len() == 16 + 3 * balance_bytes + 16)
+        .map(|nonce| u32::from_le_bytes(*nonce))
+        .ok_or_else(|| {
+            ApiError::Decode(format!(
+                "Substrate account record is {} bytes, not the expected layout",
+                record.len()
+            ))
+        })
 }
 
 pub struct SubstrateClient {
@@ -165,20 +191,13 @@ impl SubstrateClient {
         Ok(actual)
     }
 
-    /// Call on a single endpoint so the metadata, storage and quote share one
-    /// network and one explicitly pinned state, even while a runtime upgrades.
-    pub async fn polkadot_context(&self, chain: Chain) -> Result<PolkadotContext, ApiError> {
-        Ok(self.pinned_runtime(chain).await?.0)
-    }
-
-    /// The pinned context and the runtime metadata it was read from: the
-    /// metadata every call is built by is the one whose hash it signs. A
-    /// node whose runtime version is not the one the metadata names is
-    /// refused: the name and version go into that hash and are signed.
-    async fn pinned_runtime(
-        &self,
-        chain: Chain,
-    ) -> Result<(PolkadotContext, metadata::Metadata), ApiError> {
+    /// The runtime at the best block of a node verified to be `chain`'s, and
+    /// the metadata it was read from. Call on a single endpoint, so that the
+    /// metadata, storage and quote share one network and one explicitly
+    /// pinned state, even while a runtime upgrades. A node whose runtime
+    /// version is not the one the metadata names is refused: the name and
+    /// version go into the metadata hash and are signed.
+    pub async fn pinned_runtime(&self, chain: Chain) -> Result<PinnedRuntime, ApiError> {
         let genesis_hash = self.verify_substrate_genesis(chain).await?;
         let block_hash = decode_hash(&self.rpc_call("chain_getBlockHash", json!([])).await?)?;
         let best_number = self.header_number(&block_hash).await?;
@@ -197,9 +216,9 @@ impl SubstrateClient {
             metadata.contract(chain)?;
         let metadata_hash = metadata.metadata_hash(chain, &spec_name, spec_version)?;
         let (finalized_hash, finalized_number) = self.finalized_head().await?;
-        Ok((
-            PolkadotContext {
-                runtime: PolkadotRuntime {
+        Ok(PinnedRuntime {
+            context: SubstrateContext {
+                runtime: SubstrateRuntime {
                     spec_version,
                     transaction_version,
                     genesis_hash,
@@ -216,7 +235,7 @@ impl SubstrateClient {
                 finalized_number,
             },
             metadata,
-        ))
+        })
     }
 
     /// The runtime's V15 metadata at block `at`, through the runtime API
@@ -298,32 +317,36 @@ impl SubstrateClient {
         )?))
     }
 
-    pub async fn fetch_balance_at(
+    /// `account`'s balance at block `at`, read by `layout`, which lays
+    /// `System.Account` out as `Layout::check_account` has checked. An
+    /// account without a record holds nothing.
+    async fn balance_at(
         &self,
-        chain: Chain,
+        layout: &metadata::Layout,
         account: &[u8; 32],
-        block_hash: &str,
+        at: &str,
     ) -> Result<SubstrateBalance, ApiError> {
-        let value = self
-            .rpc_call(
-                "state_getStorage",
-                json!([system_account_key(account), block_hash]),
-            )
-            .await?;
-        match value {
-            Value::Null => Ok(SubstrateBalance {
+        match self
+            .storage_value(layout, "System", "Account", account, at)
+            .await?
+        {
+            Some(record) => SubstrateBalance::read(&record),
+            None => Ok(SubstrateBalance {
                 free: 0,
                 reserved: 0,
                 frozen: 0,
             }),
-            Value::String(hex) => decode_account_info(
-                &decode_hex(&hex)?,
-                chain
-                    .substrate_balance_bytes()
-                    .or_decode("Unsupported Substrate balance layout")?,
-            ),
-            _ => Err(ApiError::Decode("Invalid System.Account storage".into())),
         }
+    }
+
+    /// `account`'s balance at the block `pinned` is of.
+    pub async fn pinned_balance(
+        &self,
+        pinned: &PinnedRuntime,
+        account: &[u8; 32],
+    ) -> Result<SubstrateBalance, ApiError> {
+        self.balance_at(&pinned.metadata, account, &pinned.context.block_hash)
+            .await
     }
 
     /// A verified runtime and storage snapshot from one concrete network.
@@ -334,8 +357,8 @@ impl SubstrateClient {
     ) -> Result<SubstrateBalance, ApiError> {
         crate::api::http::race(&self.rpc_endpoints, |endpoint| async move {
             let node = Self::new(std::sync::Arc::new(vec![endpoint]));
-            let (block_hash, _) = node.pinned_layout(chain).await?;
-            node.fetch_balance_at(chain, account, &block_hash).await
+            let (block_hash, layout) = node.pinned_layout(chain).await?;
+            node.balance_at(&layout, account, &block_hash).await
         })
         .await
     }
@@ -351,7 +374,7 @@ impl SubstrateClient {
             let node = Self::new(std::sync::Arc::new(vec![endpoint]));
             let (block_hash, layout) = node.pinned_layout(chain).await?;
             Ok((
-                node.fetch_balance_at(chain, account, &block_hash).await?,
+                node.balance_at(&layout, account, &block_hash).await?,
                 layout.existential_deposit(chain)?,
             ))
         })
@@ -492,27 +515,20 @@ impl SubstrateClient {
             .await?
         {
             Value::Null => Ok(None),
-            Value::String(record) => {
-                let bytes = decode_hex(&record)?;
-                decode_account_info(
-                    &bytes,
-                    chain
-                        .substrate_balance_bytes()
-                        .or_decode("Unsupported Substrate balance layout")?,
-                )?;
-                Ok(Some(u32::from_le_bytes(
-                    bytes
-                        .get(..4)
-                        .and_then(|nonce| nonce.try_into().ok())
-                        .or_decode("Invalid System.Account storage")?,
-                )))
-            }
+            Value::String(record) => account_nonce(
+                &decode_hex(&record)?,
+                chain
+                    .substrate_balance_bytes()
+                    .or_decode("Unsupported Substrate balance layout")?,
+            )
+            .map(Some),
             _ => Err(ApiError::Decode("Invalid System.Account storage".into())),
         }
     }
 
-    /// Scan a bounded contiguous range of finalized blocks. The returned
-    /// cursor is safe to persist; an error never skips unverified blocks.
+    /// What became of `transaction_hash`, looked for in the finalized blocks
+    /// after `after`, at most `limit` of them; and the last block read, safe
+    /// to resume after.
     pub async fn finalized_outcome(
         &self,
         chain: Chain,
@@ -520,8 +536,36 @@ impl SubstrateClient {
         after: u64,
         limit: u64,
     ) -> Result<(Option<SubstrateFinalizedOutcome>, u64), ApiError> {
+        let (block, through) = self
+            .finalized_extrinsic(chain, transaction_hash, after, limit)
+            .await?;
+        let Some(block) = block else {
+            return Ok((None, through));
+        };
+        let layout = self.layout_at(&block.parent).await?;
+        let succeeded = layout.dispatch_outcome(&self.events_in(&block).await?, block.index)?;
+        Ok((
+            Some(SubstrateFinalizedOutcome {
+                succeeded,
+                block_number: block.number,
+            }),
+            through,
+        ))
+    }
+
+    /// The block that holds `extrinsic` (its hash) among the finalized ones
+    /// after `after`, at most `limit` of them, on `chain`'s network. The
+    /// cursor beside it is the last block read, that one where it is found,
+    /// and safe to persist: an error never skips an unread block.
+    async fn finalized_extrinsic(
+        &self,
+        chain: Chain,
+        extrinsic: &str,
+        after: u64,
+        limit: u64,
+    ) -> Result<(Option<ExtrinsicBlock>, u64), ApiError> {
         self.verify_substrate_genesis(chain).await?;
-        let expected = decode_hash(&Value::String(transaction_hash.to_string()))?;
+        let expected = decode_hash(&Value::String(extrinsic.to_string()))?;
         let (_, finalized) = self.finalized_head().await?;
         let end = finalized.min(after.saturating_add(limit));
         if end <= after {
@@ -538,44 +582,32 @@ impl SubstrateClient {
             let extrinsics = block["block"]["extrinsics"]
                 .as_array()
                 .or_decode("Missing finalized extrinsics")?;
-            let mut found = None;
-            for (index, extrinsic) in extrinsics.iter().enumerate() {
-                if blake2_hash(&decode_hex(
-                    extrinsic
-                        .as_str()
-                        .or_decode("Invalid finalized extrinsic")?,
-                )?) == expected
-                {
-                    found = Some(u32::try_from(index).map_err(ApiError::decode)?);
-                    break;
+            for (index, held) in extrinsics.iter().enumerate() {
+                let bytes = decode_hex(held.as_str().or_decode("Invalid finalized extrinsic")?)?;
+                if blake2_hash(&bytes) == expected {
+                    let found = ExtrinsicBlock {
+                        index: u32::try_from(index).map_err(ApiError::decode)?,
+                        number,
+                        parent: decode_hash(&block["block"]["header"]["parentHash"])?,
+                        hash,
+                    };
+                    return Ok((Some(found), number));
                 }
-            }
-            if let Some(index) = found {
-                // The parent state contains the runtime which executed this
-                // block, including a block that installs a runtime upgrade.
-                let parent = decode_hash(&block["block"]["header"]["parentHash"])?;
-                let metadata = self.layout_at(&parent).await?;
-                let events = self
-                    .rpc_call("state_getStorage", json!([SYSTEM_EVENTS_KEY, hash]))
-                    .await?;
-                let succeeded = metadata.dispatch_outcome(
-                    &decode_hex(
-                        events
-                            .as_str()
-                            .or_decode("Missing finalized dispatch events")?,
-                    )?,
-                    index,
-                )?;
-                return Ok((
-                    Some(SubstrateFinalizedOutcome {
-                        succeeded,
-                        block_number: number,
-                    }),
-                    number,
-                ));
             }
         }
         Ok((None, end))
+    }
+
+    /// `block`'s `System.Events`, undecoded.
+    async fn events_in(&self, block: &ExtrinsicBlock) -> Result<Vec<u8>, ApiError> {
+        let events = self
+            .rpc_call("state_getStorage", json!([SYSTEM_EVENTS_KEY, block.hash]))
+            .await?;
+        decode_hex(
+            events
+                .as_str()
+                .or_decode("Missing finalized dispatch events")?,
+        )
     }
 }
 

@@ -17,7 +17,8 @@ use bitcoin::secp256k1::{Message, Secp256k1};
 use bitcoin::sighash::{EcdsaSighashType, Prevouts, SighashCache, TapSighashType};
 use bitcoin::{ScriptBuf, Transaction, TxOut, Witness};
 
-use super::bitcoin::{InputKind, public_key};
+use super::bitcoin::{public_key, validate_key};
+use crate::derivation::types::BitcoinScriptType;
 use crate::send::error::SendError;
 
 /// The most inputs a dapp's PSBT spends: each is read from the network.
@@ -49,7 +50,7 @@ pub(crate) fn decode(text: &str) -> Result<Psbt, SendError> {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct WalletInput {
     pub index: usize,
-    pub kind: InputKind,
+    pub kind: BitcoinScriptType,
     pub hash_type: SignatureHash,
 }
 
@@ -145,8 +146,8 @@ pub(crate) fn wallet_inputs(
                     [index.to_string()],
                 ));
             }
-            let kind = InputKind::from_script(&prevouts[index].script_pubkey)?;
-            if kind == InputKind::P2tr
+            let kind = BitcoinScriptType::from_script(&prevouts[index].script_pubkey)?;
+            if kind == BitcoinScriptType::P2tr
                 && (input.tap_merkle_root.is_some() || !input.tap_scripts.is_empty())
             {
                 return Err(SendError::invalid(
@@ -163,7 +164,10 @@ pub(crate) fn wallet_inputs(
 }
 
 /// The hash type an input asks for, where the wallet signs with it.
-fn hash_type(kind: InputKind, asked: Option<PsbtSighashType>) -> Result<SignatureHash, SendError> {
+fn hash_type(
+    kind: BitcoinScriptType,
+    asked: Option<PsbtSighashType>,
+) -> Result<SignatureHash, SendError> {
     let refused = || {
         SendError::invalid(
             "The wallet signs only a hash of every output: SIGHASH_ALL, Taproot's default, or ALL|ANYONECANPAY.",
@@ -172,7 +176,7 @@ fn hash_type(kind: InputKind, asked: Option<PsbtSighashType>) -> Result<Signatur
     let Some(asked) = asked else {
         return Ok(SignatureHash::All);
     };
-    if kind == InputKind::P2tr {
+    if kind == BitcoinScriptType::P2tr {
         return match asked.taproot_hash_ty().map_err(|_| refused())? {
             TapSighashType::Default | TapSighashType::All => Ok(SignatureHash::All),
             TapSighashType::AllPlusAnyoneCanPay => Ok(SignatureHash::AllAnyoneCanPay),
@@ -207,9 +211,9 @@ pub(crate) fn sign(
         let index = input.index;
         let prevout = &prevouts[index];
         let (secret, key) = public_key(private_key)?;
-        input.kind.validate_key(&prevout.script_pubkey, &key)?;
+        validate_key(input.kind, &prevout.script_pubkey, &key)?;
         let target = &mut psbt.inputs[index];
-        if input.kind == InputKind::P2tr {
+        if input.kind == BitcoinScriptType::P2tr {
             // ALL as the PSBT asks it, or the default it means.
             let asked = target
                 .sighash_type
@@ -246,14 +250,14 @@ pub(crate) fn sign(
             SignatureHash::AllAnyoneCanPay => EcdsaSighashType::AllPlusAnyoneCanPay,
         };
         let digest = match input.kind {
-            InputKind::P2pkh => cache
+            BitcoinScriptType::P2pkh => cache
                 .legacy_signature_hash(index, &prevout.script_pubkey, hash_type.to_u32())
                 .map_err(SendError::invalid)?
                 .to_byte_array(),
             _ => cache
                 .p2wpkh_signature_hash(
                     index,
-                    &InputKind::P2wpkh.script(&key),
+                    &BitcoinScriptType::P2wpkh.script(&key),
                     prevout.value,
                     hash_type,
                 )
@@ -264,8 +268,8 @@ pub(crate) fn sign(
             signature: secp.sign_ecdsa(&Message::from_digest(digest), &secret),
             sighash_type: hash_type,
         };
-        let redeem =
-            (input.kind == InputKind::NestedP2wpkh).then(|| InputKind::P2wpkh.script(&key));
+        let redeem = (input.kind == BitcoinScriptType::P2shP2wpkh)
+            .then(|| BitcoinScriptType::P2wpkh.script(&key));
         if !finalize {
             target.partial_sigs.insert(key.into(), signature);
             if let Some(redeem) = redeem {
@@ -275,7 +279,7 @@ pub(crate) fn sign(
         }
         let push = |bytes: Vec<u8>| PushBytesBuf::try_from(bytes).map_err(SendError::invalid);
         *target = match input.kind {
-            InputKind::P2pkh => finalized(
+            BitcoinScriptType::P2pkh => finalized(
                 target,
                 Some(
                     Builder::new()

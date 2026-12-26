@@ -65,10 +65,11 @@ impl WalletService {
     /// core's.
     ///
     /// The history signal is one question: has this address transacted on
-    /// this chain. EVM adds the nonce because the balance probe returns it
-    /// anyway and it needs no explorer key. A UTXO count is not that question
-    /// — an address that received and later spent everything has history and
-    /// no UTXOs.
+    /// this chain. EVM adds the nonce, and Aptos the sequence number, because
+    /// the chain's own node answers it without an explorer. A UTXO count is
+    /// not that question — an address that received and later spent everything
+    /// has history and no UTXOs. An address the network shows no payment
+    /// should go to is refused, whatever it holds.
     ///
     /// `destination_input` is what the user typed. Resolving it here rather
     /// than trusting a caller-supplied address keeps the probe asking about
@@ -99,6 +100,7 @@ impl WalletService {
                 .await?
                 .address;
 
+            let recipient_read = this.recipient_in_use(chain, &address, token.is_some());
             let balance_read = async {
                 let raw = match token {
                     Some(descriptor) => this
@@ -132,6 +134,21 @@ impl WalletService {
                         return Ok(true);
                     }
                 }
+                // As a nonce: an account not on the network yet, which the
+                // first payment to it opens, has none.
+                if chain.mainnet_counterpart() == Chain::Aptos {
+                    let client = AptosClient::new(
+                        this.endpoints_for(chain, &[EndpointCapability::Verification])
+                            .await?,
+                    );
+                    if client
+                        .fetch_account_auth(&address)
+                        .await?
+                        .is_some_and(|(sequence, _)| sequence > 0)
+                    {
+                        return Ok(true);
+                    }
+                }
                 // An account contract exists only once it has sent its own
                 // deployment; one that has not has never sent anything.
                 if chain.is_starknet() {
@@ -148,7 +165,9 @@ impl WalletService {
                 }
                 this.has_history(chain_id, &address).await
             };
-            let (balance, history) = tokio::join!(balance_read, history_read);
+            let (in_use, balance, history) =
+                tokio::join!(recipient_read, balance_read, history_read);
+            let in_use = in_use?;
             let balance_is_zero = balance?;
             // A balance is itself history: something was sent here. Only an
             // empty address needs the history read to tell used from unused,
@@ -156,8 +175,8 @@ impl WalletService {
             // explorer — every testnet — could never be checked at all, even
             // for an address its RPC shows holding funds.
             let has_history = match history {
-                Ok(has_history) => has_history,
-                Err(_) if !balance_is_zero => true,
+                Ok(has_history) => in_use || has_history,
+                Err(_) if in_use || !balance_is_zero => true,
                 Err(error) => return Err(error),
             };
 
@@ -171,6 +190,40 @@ impl WalletService {
 }
 
 impl WalletService {
+    /// Refuse a recipient the network itself shows no payment should go to,
+    /// as a build refuses it: on Solana an address that is no wallet, on
+    /// NEAR a name no account holds. Says whether the network shows the
+    /// address in use; where it does not, the address's balance and history
+    /// tell. Other networks hold nothing at an address that decides either:
+    /// a Sui address has no record of its own, and an Aptos account is opened
+    /// by the first payment to it.
+    async fn recipient_in_use(
+        &self,
+        chain: Chain,
+        address: &str,
+        token: bool,
+    ) -> Result<bool, SpectraBridgeError> {
+        match chain.mainnet_counterpart() {
+            Chain::Solana => {
+                let client = SolanaClient::new(
+                    self.endpoints_for(chain, &[EndpointCapability::Verification])
+                        .await?,
+                );
+                let recipient = crate::derivation::solana::decode_b58_32(address)?;
+                Ok(crate::send::solana::recipient_is_a_wallet(&client, &recipient).await?)
+            }
+            Chain::Near => {
+                let client = NearClient::new(
+                    self.endpoints_for(chain, &[EndpointCapability::Verification])
+                        .await?,
+                );
+                Self::require_near_recipient(&client, chain, address, token).await?;
+                Ok(false)
+            }
+            _ => Ok(false),
+        }
+    }
+
     /// Bind the user's review to an address. A changed name requires a new review.
     ///
     /// Not exported: the build binds the review itself, and the CLI calls it

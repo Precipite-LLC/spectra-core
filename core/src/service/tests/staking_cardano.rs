@@ -24,6 +24,8 @@ struct Account {
     pool_status: &'static str,
     retiring_epoch: Option<u64>,
     drep_status: &'static str,
+    /// What registering a stake key pays now.
+    deposit: u64,
 }
 
 impl Default for Account {
@@ -36,6 +38,7 @@ impl Default for Account {
             pool_status: "registered",
             retiring_epoch: None,
             drep_status: "registered",
+            deposit: DEPOSIT,
         }
     }
 }
@@ -43,7 +46,7 @@ impl Default for Account {
 struct Staking {
     wallet: Wallet,
     account: Arc<Mutex<Account>>,
-    _server: wiremock::MockServer,
+    server: wiremock::MockServer,
 }
 
 impl Staking {
@@ -59,7 +62,7 @@ impl Staking {
                 "/epoch_params" => json!([{"epoch_no": 660, "min_fee_a": 44, "min_fee_b": 155381,
                     "min_fee_ref_script_cost_per_byte": 15,
                     "coins_per_utxo_size": "4310", "max_tx_size": 16384, "max_val_size": 5000,
-                    "key_deposit": DEPOSIT.to_string()}]),
+                    "key_deposit": chain.deposit.to_string()}]),
                 "/genesis" => json!([{"networkmagic": "764824073", "networkid": "Mainnet"}]),
                 "/tip" => json!([{"abs_slot": 0}]),
                 "/account_addresses" => json!([]),
@@ -97,7 +100,7 @@ impl Staking {
         Self {
             wallet,
             account,
-            _server: server,
+            server,
         }
     }
 
@@ -310,6 +313,28 @@ async fn a_stake_key_changed_since_review_refuses_signing() {
     staking.account.lock().unwrap().rewards = 2_000_000;
     let error = refusal(staking.wallet.sign(&built).await);
     assert!(error.contains("changed; build and review again"), "{error}");
+    assert!(staking.wallet.stored(&built).await.signed_payload.is_none());
+}
+
+/// A build reads the epoch's parameters once, the deposit with the fees,
+/// and so does a signing, which refuses a deposit changed since the review.
+#[tokio::test]
+async fn a_deposit_changed_since_review_refuses_signing() {
+    let staking = Staking::new(Account::default()).await;
+    let reads = async || {
+        let requests = staking.server.received_requests().await.unwrap();
+        let read = |request: &&wiremock::Request| request.url.path() == "/epoch_params";
+        requests.iter().filter(read).count()
+    };
+    let built = staking
+        .build(StakingAction::Stake, vectors()["pool"].as_str())
+        .await
+        .unwrap();
+    assert_eq!(reads().await, 1);
+    staking.account.lock().unwrap().deposit = DEPOSIT + 1;
+    let error = refusal(staking.wallet.sign(&built).await);
+    assert!(error.contains("deposit changed"), "{error}");
+    assert_eq!(reads().await, 2);
     assert!(staking.wallet.stored(&built).await.signed_payload.is_none());
 }
 

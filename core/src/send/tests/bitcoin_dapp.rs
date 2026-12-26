@@ -50,10 +50,10 @@ fn wallet_key(case: &Case, script: &[u8]) -> Option<Vec<u8>> {
     case.keys[..2].iter().find_map(|key| {
         let (_, public) = public_key(key).unwrap();
         [
-            InputKind::P2pkh,
-            InputKind::P2wpkh,
-            InputKind::NestedP2wpkh,
-            InputKind::P2tr,
+            BitcoinScriptType::P2pkh,
+            BitcoinScriptType::P2wpkh,
+            BitcoinScriptType::P2shP2wpkh,
+            BitcoinScriptType::P2tr,
         ]
         .into_iter()
         .any(|kind| kind.script(&public).as_bytes() == script)

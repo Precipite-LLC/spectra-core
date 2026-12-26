@@ -13,7 +13,9 @@ events for it (`substrate-multisig.json`) showing the transfer succeeded,
 which listing the sessions reads with no signer named; then a further
 approval is refused, and so is a discard until its history record is polled to
 confirmed. A session stored in a form no longer read is listed with why,
-refused a signature and discarded by its id. The rules each step is held to are
+refused a signature and discarded by its id. A second transfer's approval is
+cancelled by the signatory who gave it, in a send of its own that only the
+directory holding that signatory's wallet builds. The rules each step is held to are
 core's tests (service::multisig_substrate, send::substrate_multisig, the
 Substrate API's).
 """
@@ -60,11 +62,17 @@ def read_compact(raw):
 
 
 def apply(live, sender, call):
-    """pallet-multisig's dispatch of an approval, as the mock keeps it."""
+    """pallet-multisig's dispatch of an approval or a cancellation, as the
+    mock keeps it."""
     assert call[0] == MULTISIG, call
     index = call[1]
     count, rest = read_compact(call[4:])
     rest = rest[count * 32:]
+    if index == VECTORS['multisig']['calls']['cancel_as_multi']:
+        timepoint, call_hash = (int.from_bytes(rest[:4], 'little'), int.from_bytes(rest[4:8], 'little')), rest[8:]
+        pending = live['pending'].pop(call_hash)
+        assert (pending['when'], pending['depositor']) == (timepoint, sender), pending
+        return
     timepoint = None
     if rest[0] == 1:
         timepoint, rest = (int.from_bytes(rest[1:5], 'little'), int.from_bytes(rest[5:9], 'little')), rest[9:]
@@ -200,6 +208,31 @@ if __name__ == '__main__':
         b.run('multisig', 'discard', unread['id'], '--yes')
         assert b.run('multisig', 'list', 'Vault')['sessions'] == []
         assert len(live['submitted']) == 2, live['submitted']
+
+        # Another transfer, whose first signatory takes it back: only the
+        # directory holding that signatory's wallet builds the cancellation.
+        created = a.run('multisig', 'create', 'Vault', '--to', ss58(RECIPIENT), '--amount', '1')['session']
+        by_s0 = a.sign(created, 'S0')
+        at_b = b.run('multisig', 'import', 'Vault', '--data', by_s0['data'])['session']
+        refusal = b.fail('multisig', 'cancel', at_b['id'], code=REJECTED)
+        assert addresses['S0'] in refusal['error'] and at_b['cancellerWalletId'] is None, refusal
+        cancellation = a.run('multisig', 'cancel', created['id'])['artifact']
+        operation = cancellation['operation']
+        assert (operation['kind'], operation['transaction']) == ('cancel_multisig', created['transactionId']), operation
+        assert operation['deposit'] == f'{DEPOSIT / SCALE:.10f}'.rstrip('0'), operation
+        signed = a.run('send', 'sign', cancellation['id'], '--review-digest', cancellation['review_digest'])['artifact']
+        assert len(live['pending']) == 1 and len(live['submitted']) == 3, live
+        a.run('send', 'broadcast-signed', signed['id'], '--endpoint', node.url, '--yes')
+        assert not live['pending'] and live['submitted'][3:] == [account_of(addresses['S0'])], live
+        refusal = b.fail('multisig', 'sign', at_b['id'], '--review-digest', at_b['reviewDigest'], '--signer', 'S1')
+        assert 'executed or cancelled' in refusal['error'] and len(live['submitted']) == 4, refusal
+        # Nothing of the other directory's is in flight: it reads the network by reading the transfer again.
+        b.run('multisig', 'import', 'Vault', '--data', at_b['data'])
+        for signer, session in [(a, created), (b, at_b)]:
+            ended = signer.run('multisig', 'show', session['id'])['session']
+            assert not ended['takesSignatures'] and ended['cancellerWalletId'] is None, ended
+            signer.run('multisig', 'discard', session['id'], '--yes')
+        assert len(live['executed']) == 1, live['executed']
     print('PASS asset hub multisig: a transfer approved by hash in one data directory and with its call in '
           'another, executed once, its session there sent once its block showed it succeeded; one no longer read listed '
-          'with why and only discarded')
+          'with why and only discarded; another transfer cancelled by the signatory who approved it first')

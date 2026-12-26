@@ -286,6 +286,18 @@ fn real_daemon_fixture_keeps_keys_local_and_binds_reviewed_content() {
     changed = prepared.clone();
     changed.account = 1;
     assert!(changed.sign(&private, &key, &wallet).is_err());
+    changed = prepared.clone();
+    changed.fee -= 10_000;
+    assert!(changed.sign(&private, &key, &wallet).is_err());
+    // An output of the wallet's that the plan does not spend, or one of
+    // those it spends left unnamed.
+    let unspent = wallet.outputs.iter().filter(|output| !output.spent);
+    let other = unspent
+        .filter_map(|output| output.key_image.clone())
+        .find(|image| !prepared.input_key_images.contains(image));
+    changed = prepared.clone();
+    changed.input_key_images = other.into_iter().collect();
+    assert!(changed.sign(&private, &key, &wallet).is_err());
     assert!(prepared.sign(&private, &[0; 32], &wallet).is_err());
     let mut spent = wallet.clone();
     for o in &mut spent.outputs {
@@ -317,20 +329,20 @@ async fn a_cancel_spends_the_same_outputs_in_the_same_rings() {
         .pair()
         .unwrap();
     let rate = ::monero_wallet::interface::FeeRate::new(20_000, 10_000).unwrap();
-    let cancel = monero_local::prepare_cancel(&wallet, pair, &send, rate, &key)
+    let cancel = monero_local::prepare_cancel(&wallet, &pair, &send, rate, &key)
         .await
         .unwrap();
     assert_eq!(cancel.input_key_images, send.input_key_images);
     assert_eq!(cancel.payments[0].address, wallet.sender);
     assert_eq!(
-        cancel.inputs(&key).unwrap().1,
-        send.inputs(&key).unwrap().1,
+        cancel.plan(&key).unwrap().inputs,
+        send.plan(&key).unwrap().inputs,
         "each output, its decoys and their order"
     );
     let held: u64 = send
-        .inputs(&key)
+        .plan(&key)
         .unwrap()
-        .1
+        .inputs
         .iter()
         .map(|input| input.commitment().amount)
         .sum();
@@ -453,32 +465,39 @@ fn fixture_wallet() -> LocalWallet {
     .unwrap()
 }
 
+/// `count` copies of the fixture wallet's largest output in account 0, each
+/// to another key, as monero-wallet takes no input twice.
+fn copies(count: u64) -> Vec<::monero_wallet::WalletOutput> {
+    use curve25519_dalek::{constants::ED25519_BASEPOINT_TABLE, scalar::Scalar};
+    let output = monero_local::accounts(&fixture_wallet())
+        .unwrap()
+        .remove(&0)
+        .unwrap()
+        .remove(0);
+    let bytes = output.serialize();
+    let key = output.key().compress().to_bytes();
+    let at = bytes.windows(32).position(|w| w == key).unwrap();
+    (1..=count)
+        .map(|i| {
+            let mut changed = bytes.clone();
+            let point = &Scalar::from(i) * ED25519_BASEPOINT_TABLE;
+            changed[at..at + 32].copy_from_slice(&point.compress().to_bytes());
+            ::monero_wallet::WalletOutput::read(&mut changed.as_slice()).unwrap()
+        })
+        .collect()
+}
+
 /// More outputs than one transaction can spend: the most it spends is as
 /// many as fit under the relay rule's size limit, with the fee bound for
 /// those, and one more is refused.
 #[test]
 fn one_transaction_spends_at_most_what_fits_the_size_limit() {
     use crate::send::monero_local::{fee_bound, most_at_once};
-    let wallet = fixture_wallet();
-    let output = wallet.unlocked().unwrap().remove(0);
-    let address = MoneroAddress::from_str_with_unchecked_network(&wallet.sender).unwrap();
+    let address = MoneroAddress::from_str_with_unchecked_network(&fixture_wallet().sender).unwrap();
     let rate = ::monero_wallet::interface::prelude::FeeRate::new(20_000, 10_000).unwrap();
     let change = ::monero_wallet::send::Change::fingerprintable(Some(address));
     let payments = [(address, 1)];
-    // Distinct outputs, as monero-wallet takes no input twice: the
-    // fixture's, each with another key.
-    let bytes = output.serialize();
-    let key = output.key().compress().to_bytes();
-    let at = bytes.windows(32).position(|w| w == key).unwrap();
-    let many: Vec<_> = (1..=400_u64)
-        .map(|i| {
-            use curve25519_dalek::{constants::ED25519_BASEPOINT_TABLE, scalar::Scalar};
-            let mut changed = bytes.clone();
-            let point = &Scalar::from(i) * ED25519_BASEPOINT_TABLE;
-            changed[at..at + 32].copy_from_slice(&point.compress().to_bytes());
-            ::monero_wallet::WalletOutput::read(&mut changed.as_slice()).unwrap()
-        })
-        .collect();
+    let many = copies(400);
     let few = &many[..3];
     assert_eq!(
         most_at_once(rate, few, &payments, &change).unwrap(),
@@ -491,6 +510,51 @@ fn one_transaction_spends_at_most_what_fits_the_size_limit() {
         fee_bound(rate, &many[..most], &payments, change.clone()).unwrap()
     );
     assert!(fee_bound(rate, &many[..=most], &payments, change).is_err());
+}
+
+/// A send spends the fewest outputs that cover its payments and the fee
+/// bound for spending them, and as many as fit one transaction where none
+/// do, whatever the amounts asked for. The quote and the build take them
+/// alike.
+#[test]
+fn a_send_spends_the_fewest_outputs_that_cover_it_and_its_fee_bound() {
+    use crate::send::monero_local::{LocalOutput, fee_bound, most_at_once, quote};
+    use ::monero_wallet::{address::SubaddressIndex, interface::prelude::FeeRate, send::Change};
+    let many = copies(400);
+    let mut wallet = fixture_wallet();
+    wallet.outputs = many
+        .iter()
+        .map(|output| LocalOutput {
+            encoded: hex::encode(output.serialize()),
+            key_image: None,
+            received_height: 0,
+            spent: false,
+        })
+        .collect();
+    let address = MoneroAddress::from_str_with_unchecked_network(&wallet.sender).unwrap();
+    let keys = monero_local::ScanKeys::signing(Chain::Monero, &fixture_private()).unwrap();
+    let pair = keys.view.pair().unwrap();
+    let rate = FeeRate::new(20_000, 10_000).unwrap();
+    let change = Change::new(pair.clone(), SubaddressIndex::new(0, 0));
+    let bound =
+        |count: usize| fee_bound(rate, &many[..count], &[(address, 1)], change.clone()).unwrap();
+    let (most, most_bound) = most_at_once(rate, &many, &[(address, 1)], &change).unwrap();
+    let each = many[0].commitment().amount;
+
+    let within_one = each - bound(1);
+    for (amount, fee) in [
+        (0, bound(1)),
+        (within_one, bound(1)),
+        (within_one + 1, bound(2)),
+        (each, bound(2)),
+        (u64::MAX, most_bound),
+    ] {
+        let quote = quote(&wallet, &pair, rate, &[(address, amount)]).unwrap();
+        assert_eq!(quote.fee, fee, "{amount}");
+        assert_eq!(quote.held, 400 * u128::from(each));
+        let spent = most as u128 * u128::from(each);
+        assert_eq!(quote.max, spent - u128::from(most_bound));
+    }
 }
 
 /// An output a pool transaction spends is not spendable while it waits.
@@ -731,7 +795,6 @@ fn signed_send(wallet: &LocalWallet) -> crate::send::stages::StoredSend {
             transaction_hash: hash,
             nonce: None,
         }),
-        substrate_verified_through: None,
         icp_staking_receipts: vec![],
     };
     stored.view.review_digest = stored.digest().unwrap();

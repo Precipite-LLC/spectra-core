@@ -19,6 +19,26 @@ const UNLANDED_MARGIN_BLOCKS: u64 = 150;
 const LANDING_WINDOW_BLOCKS: usize = 152;
 
 impl WalletService {
+    /// The nodes that answer what a transfer needs read, of a token or of
+    /// SOL.
+    async fn solana_transfer_client(
+        &self,
+        chain: Chain,
+        token: bool,
+    ) -> Result<SolanaClient, SpectraBridgeError> {
+        let capabilities: &[EndpointCapability] = if token {
+            &[
+                EndpointCapability::Verification,
+                EndpointCapability::TokenBalance,
+            ]
+        } else {
+            &[EndpointCapability::Verification]
+        };
+        Ok(SolanaClient::new(
+            self.endpoints_for(chain, capabilities).await?,
+        ))
+    }
+
     /// Recheck a prepared Solana transaction against the chain.
     pub(super) async fn validate_solana_state(
         &self,
@@ -26,32 +46,33 @@ impl WalletService {
         stored: &StoredSend,
     ) -> Result<(), SpectraBridgeError> {
         match &stored.prepared {
-            PreparedPayload::Solana(prepared) if stored.view.staking.is_none() => {
-                if let Some(token) = &prepared.token {
-                    // Read every rule again: a fee, a hook account or an
-                    // account state changed since review is a new transfer.
-                    let client = SolanaClient::new(
-                        self.endpoints_for(
-                            chain,
-                            &[
-                                EndpointCapability::Verification,
-                                EndpointCapability::TokenBalance,
-                            ],
-                        )
-                        .await?,
-                    );
-                    let owner = crate::derivation::solana::decode_b58_32(&stored.view.sender)?;
-                    let recipient =
-                        crate::derivation::solana::decode_b58_32(&stored.view.recipient)?;
-                    let fresh = crate::send::solana_token::PreparedSolanaTokenTransfer::plan(
-                        &client,
-                        &owner,
-                        &recipient,
-                        &token.mint,
-                        token.decimals,
-                        token.amount,
-                    )
-                    .await?;
+            // A transfer: what its recipient is, the sender's SOL and the
+            // token's rules may have changed since review.
+            PreparedPayload::Solana(prepared)
+                if stored.view.staking.is_none()
+                    && (prepared.token.is_some()
+                        || prepared.account_seed.is_none() && prepared.stake_rent.is_none()) =>
+            {
+                let token = prepared.token.as_ref();
+                let client = self.solana_transfer_client(chain, token.is_some()).await?;
+                let owner = crate::derivation::solana::decode_b58_32(&stored.view.sender)?;
+                let recipient = crate::derivation::solana::decode_b58_32(&stored.view.recipient)?;
+                let amount = match token {
+                    Some(token) => token.amount,
+                    None => protocol_u64(crate::amount::input::parse_raw_amount(
+                        &stored.view.amount,
+                        u32::from(chain.native_decimals()),
+                    )?)?,
+                };
+                let fresh = crate::send::solana::plan_transfer(
+                    &client,
+                    &owner,
+                    &recipient,
+                    amount,
+                    token.map(|token| (token.mint.as_str(), token.decimals)),
+                )
+                .await?;
+                if let (Some(fresh), Some(token)) = (&fresh, token) {
                     // The review states the rent of the recipient's account
                     // the transfer opens; opened or closed since, or at
                     // another rent, it would state what is not paid.
@@ -68,24 +89,6 @@ impl WalletService {
                             "The token's transfer fee or hook accounts changed; build and review again",
                         ));
                     }
-                } else if prepared.account_seed.is_none() && prepared.stake_rent.is_none() {
-                    // A SOL transfer: what its recipient is, and the
-                    // sender's SOL, may have changed since review.
-                    let client = SolanaClient::new(
-                        self.endpoints_for(chain, &[EndpointCapability::Verification])
-                            .await?,
-                    );
-                    let amount = protocol_u64(crate::amount::input::parse_raw_amount(
-                        &stored.view.amount,
-                        u32::from(chain.native_decimals()),
-                    )?)?;
-                    crate::send::solana::native_transfer_can_land(
-                        &client,
-                        &crate::derivation::solana::decode_b58_32(&stored.view.sender)?,
-                        &crate::derivation::solana::decode_b58_32(&stored.view.recipient)?,
-                        amount,
-                    )
-                    .await?;
                 }
             }
             PreparedPayload::SolanaAccountClosure(closure) => {
@@ -158,20 +161,9 @@ impl WalletService {
         let prepared = match chain.mainnet_counterpart() {
             Chain::Solana => {
                 crate::send::solana::prepare_transfer(
-                    &SolanaClient::new(
-                        self.endpoints_for(
-                            chain,
-                            if request.contract_address.is_some() {
-                                &[
-                                    EndpointCapability::Verification,
-                                    EndpointCapability::TokenBalance,
-                                ]
-                            } else {
-                                &[EndpointCapability::Verification]
-                            },
-                        )
+                    &self
+                        .solana_transfer_client(chain, request.contract_address.is_some())
                         .await?,
-                    ),
                     sender,
                     to,
                     amount_u64,
@@ -239,16 +231,7 @@ impl WalletService {
         recipient: &str,
         mint: &str,
     ) -> Result<Option<u64>, SpectraBridgeError> {
-        let client = SolanaClient::new(
-            self.endpoints_for(
-                chain,
-                &[
-                    EndpointCapability::Verification,
-                    EndpointCapability::TokenBalance,
-                ],
-            )
-            .await?,
-        );
+        let client = self.solana_transfer_client(chain, true).await?;
         let transfer_mint = client.fetch_transfer_mint(mint).await?;
         let account = crate::send::solana::derive_associated_token_account(
             &crate::derivation::solana::decode_b58_32(recipient)?,

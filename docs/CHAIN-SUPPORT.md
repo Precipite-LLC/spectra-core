@@ -193,7 +193,7 @@ transaction what it pays (the recipient, the amount, the asset or token,
 the memo and, except on Tron, that the transaction cannot cost more than the
 review's fee) and refuses the send if any differs from the review, even when
 the review digest was recomputed to match. Where the prepared transaction
-holds no recipient or memo (XRP Ledger, Stellar, TON, NEAR), its signer
+holds no recipient or memo (XRP Ledger, Stellar, TON), its signer
 reads them from the request the review is held to. A Sui transfer is compared
 only on the gas budget it signs, and rebuilt from its request before it is
 signed. A row this device did not store, or that was altered since, is refused
@@ -431,10 +431,18 @@ BLAKE-256), and an amount the indexer lists that the transaction does not pay
 is refused before a build and again at signing; an output whose transaction
 pays another script than its address's is not spent. BlockCypher's unspent
 outputs are read 2,000 at a time, each page below the last block read, to the
-end of `hasMore`; an address with more than 10,000 is refused. A native witness output
-and every output under a fork id (BSV, Bitcoin Gold, eCash),
-ZIP-244 (Zcash) or Kaspa's signature hash, which commit the amounts they spend,
-take the indexer's listing.
+end of `hasMore`; an address with more than 10,000 is refused.
+
+A native witness output, and every output under a fork id (BSV, Bitcoin Gold,
+eCash) or Kaspa's signature hash, is listed with the amount the indexer states:
+a signature commits the amount of its own input. It does not commit the other
+inputs' amounts, and two signings of the same coins, each with another one
+understated, could be joined into a transaction that pays the difference in
+fees. So the coins a transaction takes are read from their own transactions
+before it is stored and again before it is signed, a multisig session's
+included, and nothing is built or signed where the indexer states another
+amount or script. ZIP-244 (Zcash) commits every amount, and its outputs take
+the indexer's listing.
 
 **Cancelling a pending send.** A pending send Spectra signed is cancelled by
 one that spends every coin it spends back to the wallet, at a fee core sets. A
@@ -799,7 +807,19 @@ checked as a valid BIP-322 signature by the same key. A delegation read from
 Babylon Genesis rebuilds into the same transactions, and its committee's
 signatures verify against them.
 
-**Not offered.** Claiming the BABY rewards, staking to more than one finality
+**Rewards.** A stake earns BABY for the Babylon Genesis account that registered
+it. That wallet's own page shows what its Bitcoin stakes have earned and it has
+not claimed: what the `BTC_STAKER` and `COSTAKER` reward gauges hold less what
+was withdrawn, an account with neither having earned nothing. A claim is
+`MsgWithdrawReward` for `btc_staker`, which pays both gauges whole to the
+account's withdraw address, and goes through the send stages. It is refused
+where nothing is claimable, where the withdraw address is another one, and
+where the balance does not cover its fee, which is the gas a simulation uses
+with two fifths more at the network's gas price (a simulation of more than
+1,000,000 gas is refused). A claim that would pay less than was reviewed is not
+signed. Its encoding is checked against `@babylonlabs-io/babylon-proto-ts`.
+
+**Not offered.** Staking to more than one finality
 provider or for a shorter time, and staking through Babylon's dApp, whose
 `window.btcwallet` signs no script path ([dApps](#bitcoin)).
 
@@ -1224,6 +1244,15 @@ than a tenth of a kaspa from a large coin, is refused. The fee is the
 100 sompi a gram rusty-kaspa relays at, of its compute mass, counted over its
 estimated serialized size (94 bytes, 118 an input, and 18 and its script an
 output).
+
+**Amounts.** A Kaspa server serves a transaction's fields, not its bytes, and
+leaves out its lock time and its inputs' sequences. The fields prove the
+amounts a coin's transaction paid where they hash to its id with a lock time of
+0 and the sequences wallets write (0, 1, the highest, or each input's place). A
+coin no server's answer proves is not spent beside another: a send leaves it
+out where the others suffice, else spends the largest that pays for the send by
+itself, as the signature of a transaction's only input commits all it spends.
+A send neither pays is refused with the most that one transaction can send.
 
 **Messages.** Signed from a Schnorr address with BIP-340 over a keyed Blake2b
 hash.
@@ -1725,9 +1754,9 @@ since review, or a changed rent, refuses signing. The recipient is a wallet's
 address, read from the network before building and again before signing: an
 account the System program owns, or an address on the curve with nothing at it
 yet. A token account or a mint, an account another program owns and an address
-off the curve with nothing at it are refused, since the associated account
-derived from one may be out of anyone's reach; a token account is not paid
-directly. Token-2022 rules are read from the mint before building and again
+off the curve with nothing at it are refused, by the recipient check too, since
+the associated account derived from one may be out of anyone's reach; a token
+account is not paid directly. Token-2022 rules are read from the mint before building and again
 before signing. A transfer fee is computed for the current epoch as the program
 computes it (basis points of the amount, rounded up and capped) and stated with
 `TransferCheckedWithFee`, so a fee changed after review fails the transfer
@@ -1927,7 +1956,8 @@ rippled marks); more than 1,000 owned objects; reserves sponsored for other
 accounts; a sequence (or minted-NFT sequence) within 256 ledgers of the current
 one; and a destination that does not exist, requires a tag the deletion lacks,
 takes only payments it has authorized, or is not the account that sponsors this
-one's reserve.
+one's reserve. The ledger burns the whole fee a deletion states, so one above
+2 XRP is refused, whatever owner reserve the node answers.
 
 **Issued currencies.** A trust-line token (`CODE.rIssuer`) is identified by its
 code and issuer together, so two currencies with one code are two tokens in the
@@ -2038,11 +2068,13 @@ and merges are not listed.
 thresholds are read from the network; signer keys' wallets sign, and the
 envelope carries every signature and time bounds. An ordinary send is refused
 before signing when the wallet's key weight is below the operation's threshold.
-`SetOptions` is not offered. A session, and an envelope imported from another
-signer, is refused when it is built or imported and again before each signature
-and the submission when its fee is above 1 XLM (the most a send bids for its
-one operation), its destination does not exist or requires a memo the payment
-lacks, or the account's available balance does not cover the amount and fee.
+`SetOptions` is not offered. An imported envelope is one payment of lumens
+that expires and states no earliest time, which a review would not show. A
+session, and an envelope imported from another signer, is refused when it is
+built or imported and again before each signature and the submission when its
+fee is above 1 XLM (the most a send bids for its one operation), its
+destination does not exist or requires a memo the payment lacks, or the
+account's available balance does not cover the amount and fee.
 
 **Messages.** SEP-53.
 
@@ -2347,7 +2379,7 @@ network whose checkpoint-zero digest it answers as its chain identifier.
 
 **Addresses.** A recipient is the whole address, `0x` and 64 hex digits; a
 shorter one is refused, not padded with zeros. A coin type's package address
-may be short, as `0x2::sui::SUI`.
+may be short, as `0x2::sui::SUI`, and its module and type must be Move names.
 
 **Balances and transfers.** A transfer signs a gas budget of 0.01 SUI, the most
 it can cost. Its preview and review state as the fee what a simulation of it is
@@ -2397,9 +2429,13 @@ was asked for. It is neither signed nor sent after that epoch.
 
 **Staking.** System staking of at least 1 SUI, with a 0.01 SUI gas budget, and
 whole withdrawal of owned `StakedSui` objects, including the chain's reward
-payout in that withdrawal. No artificial unlock delay. A position's reward is unknown, as Sui GraphQL estimates none; a position
-in the pool of a validator that has left the active set is inactive, named by
-its pool's id, and can still be withdrawn.
+payout in that withdrawal. No artificial unlock delay. A position's pending
+reward is what withdrawing it now would pay beyond its principal, worked out
+from its pool's exchange rates at the epoch it began earning and now, as
+`staking_pool::calculate_rewards` does. A position in the pool of a validator
+that has left the active set is inactive, earned until the epoch it left in,
+and can still be withdrawn. One in the pool of a validator that has not joined
+the set is named by the pool's id, with its reward unknown.
 
 **Messages.** Sui's personal message, returned as its serialized signature.
 
@@ -2561,6 +2597,13 @@ bytes do not cap the gas price. Native and NEP-141 sends keep the local hash,
 checked against official SDK vectors; a foreign node's receipt remains
 uncertain.
 
+**Recipients.** NEAR and tokens go to a named account only where one exists: a
+transfer to a name no account holds would fail and still pay its fee, and a
+token's contract would credit the name, for whoever creates it. An implicit
+account, named by its key, is paid whether or not the network holds it yet. The
+quote, the recipient check, the build and the check before signing each refuse
+a name no account holds.
+
 **Sends that never land.** A status read asks a node for what it holds without
 waiting, so a transaction it does not hold reads pending. One no status read
 finds is closed as failed, as expired, once a verified node's newest final
@@ -2576,16 +2619,13 @@ token has not registered it, the transaction calls `storage_deposit` with
 `registration_only` and `storage_balance_bounds().min` before `ft_transfer`,
 its budget covers both calls and the deposit is quoted and reviewed as part of
 the cost: a build above the quote is refused, and so is a deposit above 0.1
-NEAR. A contract that answers neither query is refused. A recipient named by an
-account that does not exist is refused: the contract would register and credit
-the name, for whoever creates it; an implicit account, named by its key, is
-paid whether or not the network holds it yet. The recipient's registration is
-checked again before signing or submitting. A wallet lists the token contracts
-its NearBlocks inventory, holdings and history name that hold a NEP-145 deposit
-while the account holds none of their token, and returns one deposit per
-transaction with `storage_unregister`: empty arguments, so never `force`, and
-one yoctoNEAR. A held balance or a missing deposit is refused, and both are
-read again before signing or submitting.
+NEAR. A contract that answers neither query is refused. The recipient's
+registration is checked again before signing or submitting. A wallet lists the
+token contracts its NearBlocks inventory, holdings and history name that hold a
+NEP-145 deposit while the account holds none of their token, and returns one
+deposit per transaction with `storage_unregister`: empty arguments, so never
+`force`, and one yoctoNEAR. A held balance or a missing deposit is refused, and
+both are read again before signing or submitting.
 
 **Access keys.** A wallet lists its account's access keys. An Ed25519
 function-call key can be deleted; a full-access key is listed only. The key,
@@ -2728,8 +2768,8 @@ offered.
 `pallet-multisig` account whose policy is `{"threshold", "signatories": [SS58
 …]}`, of 2 to 100 signatories (the runtime's `MaxSignatories` read again) and a
 threshold of at least 2: each signatory's wallet submits its approval, and the
-approval meeting the threshold executes the call. A threshold of one and
-cancelling a pending operation (`cancel_as_multi`) are not offered. Each review
+approval meeting the threshold executes the call. A threshold of one is not
+offered. Each review
 states what the next approval costs its signatory: the fee, quoted as an
 ordinary transfer's, and for the first approval the deposit the pallet reserves
 until the operation ends (`DepositBase` + threshold × `DepositFactor`, read
@@ -2744,13 +2784,21 @@ one holds it or its block shows it failed, and the session takes another; one a
 block recorded in an operation the network no longer holds ends the session,
 which takes no further approval. A signatory with an approval out is refused a
 second. Why an approval came to nothing stays on the session until the next
-goes out. An
-operation that ended on chain while the session held its timepoint takes no
+goes out. An operation that ended on chain while the session held its timepoint takes no
 further approval. If the call failed, the operation has ended, nothing was
 sent, and the session starts again from a first approval. If the executing
 approval's last valid block is finalized without it, nothing was sent, and the
 session takes the network's state again. A runtime whose Multisig pallet lacks
 that event is refused.
+
+While a transfer waits for approvals, the signatory whose approval came first
+can cancel it from its session (`cancel_as_multi`), which drops the approvals
+and returns the deposit to them; the pallet takes it from no one else. The
+cancellation is that wallet's own transaction, through the send stages, and its
+review names the transfer, its first approval and the deposit. It is refused
+while the approval that executes the transfer is out, and at signing where the
+network holds another operation of the transfer, or none. From its broadcast to
+its block the session takes no approval.
 
 **Staking.** On Polkadot, Asset Hub nomination-pool join and top-up, unbond,
 withdraw and claim, using live runtime metadata, pool points, migration and
@@ -2876,8 +2924,9 @@ the end of the history on a node that keeps every block. A page past a node's
 last ends a direction.
 
 **Not offered.** Tokens (IBC denominations, CW-20s), staking and multisig. A
-Babylon Genesis wallet signs and pays for the registration of a Bitcoin stake
-([Bitcoin staking](#bitcoin-staking)) and stakes no BABY of its own.
+Babylon Genesis wallet signs and pays for the registration of a Bitcoin stake,
+claims what the stake earns ([Bitcoin staking](#bitcoin-staking)), and stakes
+no BABY of its own.
 Evidence is in [the 2026-11-24 audit](../audits/networks/notes.md#thirteen-cosmos-sdk-mainnets-2026-11-24),
 and for the test networks [the 2026-11-30 one](../audits/networks/notes.md#three-cosmos-sdk-test-networks-2026-11-30).
 

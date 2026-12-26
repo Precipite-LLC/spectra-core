@@ -13,15 +13,12 @@ use super::{
     MultisigSpend, SessionBody, SessionReview, StoredSession,
 };
 use crate::derivation::cardano_script::NativeScript;
-use crate::send::cardano::{CardanoTransfer, PreparedCardanoTransaction};
+use crate::send::cardano::{CardanoTransfer, LIFETIME_SLOTS, PreparedCardanoTransaction};
 use crate::send::cardano_multisig::{self as cardano, Witness};
 use crate::send::payload::SignedPayload;
 use crate::service::pending_status::UnlandedSend;
 use crate::store::state::{WalletSigning, WalletState};
 
-/// How long, in slots (seconds), a session gathers witnesses unless asked
-/// otherwise: what an ordinary send allows.
-const DEFAULT_LIFETIME_SLOTS: u64 = 7200;
 /// How many of a phrase's CIP-1854 keys are searched for a cosigner's.
 const COSIGNER_KEYS: u32 = 20;
 
@@ -309,12 +306,7 @@ impl WalletService {
         let client = self.koios(chain).await?;
         let slot = client.fetch_latest_slot().await?;
         let last = slot
-            .checked_add(
-                spend
-                    .expires_in_secs
-                    .unwrap_or(DEFAULT_LIFETIME_SLOTS)
-                    .max(1),
-            )
+            .checked_add(spend.expires_in_secs.unwrap_or(LIFETIME_SLOTS).max(1))
             .ok_or_else(|| SpectraBridgeError::failure("Slot overflow"))?;
         // Every key the script names counts as able to sign: a cosigner's
         // key is found only when its phrase signs, often on another device.

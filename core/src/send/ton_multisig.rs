@@ -11,6 +11,7 @@
 
 use crate::derivation::ton_cell::{Cell, dictionary, single_entry_dictionary};
 use crate::send::error::SendError;
+use crate::send::ton::{comment_cell, internal_message};
 
 /// The multisig contract's code hash (v2, as deployed by its UI).
 pub(crate) const MULTISIG_CODE_HASH: &str =
@@ -162,45 +163,21 @@ pub(crate) struct TonTransferOrder {
 }
 
 impl TonTransferOrder {
-    /// The transfer as a relaxed internal message: no source, no fees, the
-    /// body inline where it fits.
-    fn message(&self) -> Result<Cell, SendError> {
-        let mut message = Cell::default();
-        message
-            .uint(0, 1)?
-            .uint(1, 1)?
-            .uint(u64::from(self.bounce), 1)?
-            .uint(0, 1)?
-            .uint(0, 2)?
-            .address(self.destination.0, &self.destination.1)?
-            .coins(self.nanotons)?
-            .uint(0, 1)?
-            .coins(0)?
-            .coins(0)?
-            .uint(0, 64)?
-            .uint(0, 32)?
-            .uint(0, 1)?;
-        match self.comment.as_deref().filter(|text| !text.is_empty()) {
-            Some(text) => {
-                message.body(crate::send::ton::comment_cell(text)?)?;
-            }
-            None => {
-                message.uint(0, 1)?;
-            }
-        }
-        Ok(message)
-    }
-
     /// The order: action 0, `send_message` in mode 3.
     pub(crate) fn order(&self) -> Result<Cell, SendError> {
-        if self.nanotons == 0 {
-            return Err(SendError::invalid("TON: amount must be positive"));
-        }
+        let comment = self
+            .comment
+            .as_deref()
+            .filter(|text| !text.is_empty())
+            .map(comment_cell)
+            .transpose()?;
+        let (workchain, account) = &self.destination;
+        let message = internal_message(*workchain, account, self.bounce, self.nanotons, comment)?;
         let mut action = Cell::default();
         action
             .uint(ACTION_SEND_MESSAGE, 32)?
             .uint(SEND_MODE, 8)?
-            .reference(self.message()?)?;
+            .reference(message)?;
         let mut value = Cell::default();
         value.reference(action)?;
         Ok(single_entry_dictionary(8, 0, value)?)

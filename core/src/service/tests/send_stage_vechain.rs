@@ -650,57 +650,48 @@ async fn a_quote_prices_vet_and_vtho_in_vtho() {
     ));
 }
 
-/// In a store moved to another device no stored send is authentic. A transfer
-/// that never landed closes there by its row all the same, as the id its
-/// record holds vouches for it, and not by a row whose last block was moved
-/// up. Neither is broadcast from there.
+/// In a store moved to another device no stored send is authentic, so none is
+/// signed or broadcast there; what became of a submitted one is still read, by
+/// its row. A row of another transaction than its record's closes nothing.
 #[tokio::test]
-async fn a_moved_store_closes_only_a_transfer_its_id_vouches_for() {
+async fn a_moved_store_closes_a_transfer_that_never_landed_and_sends_nothing() {
     use crate::store::persistence_models::TransactionFailure;
     use crate::store::wallet_domain::TransactionStatus as Status;
-    for altered in [true, false] {
-        let ledger = Arc::new(Mutex::new(Ledger::default()));
-        let (wallet, _server) = imported(&ledger).await;
-        let built = wallet.build(wallet.request(RECIPIENT, "1")).await.unwrap();
-        sign_and_broadcast(&wallet, &ledger, &built).await;
-        wallet.move_to_another_device();
+    let ledger = Arc::new(Mutex::new(Ledger::default()));
+    let (wallet, _server) = imported(&ledger).await;
+    let built = wallet.build(wallet.request(RECIPIENT, "1")).await.unwrap();
+    sign_and_broadcast(&wallet, &ledger, &built).await;
+    let unsigned = wallet.build(wallet.request(RECIPIENT, "2")).await.unwrap();
+    wallet.move_to_another_device();
+    {
         // Built on block 26,498,961, for the 60 blocks after it.
-        let last = 26_498_961 + 60;
-        if altered {
-            wallet.rewrite(&built, |payload| {
-                let mut stored: StoredSend = serde_json::from_value(payload.take()).unwrap();
-                let PreparedPayload::Vechain(prepared) = &mut stored.prepared else {
-                    panic!("not a VeChainThor transfer");
-                };
-                prepared.expiration -= 1;
-                stored.view.review_digest = stored.digest().unwrap();
-                stored.validate().unwrap();
-                *payload = serde_json::to_value(&stored).unwrap();
-            });
-        }
-        {
-            let mut ledger = ledger.lock().unwrap();
-            ledger.finalized = if altered { last - 1 } else { last };
-            (ledger.has_finalized, ledger.receipt) = (true, None);
-        }
-        let service = &wallet.service;
+        let mut ledger = ledger.lock().unwrap();
+        (ledger.finalized, ledger.has_finalized, ledger.receipt) = (26_498_961 + 60, true, None);
+    }
+    let service = &wallet.service;
+    let poll = || async {
         service.status_trackers.write().await.clear();
-        service
-            .poll_pending_transactions(Chain::Vechain)
-            .await
-            .unwrap();
+        let _ = service.poll_pending_transactions(Chain::Vechain).await;
         let record = service.transaction(built.id.clone()).await;
         let record = record.unwrap().unwrap();
-        assert_eq!(
-            (record.status, record.failure_reason),
-            if altered {
-                (Status::Pending, None)
-            } else {
-                (Status::Failed, Some(TransactionFailure::Expired))
-            }
-        );
-        assert!(refusal(wallet.broadcast(&built).await).contains("altered"));
-    }
+        (record.status, record.failure_reason)
+    };
+    let hash = |hash: Value| {
+        wallet.rewrite(&built, |payload| {
+            payload["submission"]["transaction_hash"] = hash.clone();
+            payload["view"]["transaction_hash"] = hash;
+        })
+    };
+    hash(json!(format!("0x{}", "ab".repeat(32))));
+    assert_eq!(poll().await, (Status::Pending, None));
+    let own = service.transaction(built.id.clone()).await.unwrap();
+    hash(json!(own.unwrap().transaction_hash));
+    assert_eq!(
+        poll().await,
+        (Status::Failed, Some(TransactionFailure::Expired))
+    );
+    assert!(refusal(wallet.broadcast(&built).await).contains("altered"));
+    assert!(refusal(wallet.sign(&unsigned).await).contains("altered"));
 }
 
 /// A transfer no status read finds closes as failed for its expiration once

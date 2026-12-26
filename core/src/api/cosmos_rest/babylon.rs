@@ -1,7 +1,8 @@
 //! Babylon Genesis's Bitcoin staking modules, read through the same REST
 //! gateway as its bank and auth: the staking parameters in force at a
 //! Bitcoin height, the Bitcoin light client's tip, the finality providers
-//! and the active set, and one delegation by its staking transaction.
+//! and the active set, one delegation by its staking transaction, and what
+//! an account's stakes have earned.
 
 use std::sync::Arc;
 
@@ -254,6 +255,29 @@ pub(crate) fn btc_delegation(delegation: &Value) -> Result<BtcDelegation, ApiErr
     })
 }
 
+/// What a reward gauge still holds of `denom`: what was earned less what was
+/// withdrawn.
+fn unclaimed(gauge: &Value, denom: &str) -> Result<u128, ApiError> {
+    let total = |coins: &Value| {
+        coins
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter(|coin| coin["denom"] == denom)
+            .try_fold(0u128, |total, coin| {
+                total.checked_add(coin["amount"].as_str()?.parse().ok()?)
+            })
+            .or_decode("Babylon rewards: bad amount")
+    };
+    total(&gauge["coins"])?
+        .checked_sub(total(&gauge["withdrawn_coins"])?)
+        .or_decode("Babylon rewards: more withdrawn than earned")
+}
+
+/// The reward gauges a Bitcoin staker's claim empties together: what its
+/// Bitcoin stakes earned, and what they earned for BABY staked beside them.
+const BTC_STAKER_GAUGES: [&str; 2] = ["BTC_STAKER", "COSTAKER"];
+
 impl CosmosClient {
     /// What `read` answers alike on two servers, or on the only one there is
     /// ([`agreed`](crate::api::http::agreed)): for what bitcoin is locked
@@ -384,5 +408,47 @@ impl CosmosClient {
             |node| async move { node.fetch_btc_delegation(staking_txid).await },
         )
         .await
+    }
+    /// What a Bitcoin staker's claim would pay `address` now, in base units
+    /// of `denom`. Zero for an account that never earned any.
+    pub(crate) async fn fetch_btc_staker_rewards(
+        &self,
+        address: &str,
+        denom: &str,
+    ) -> Result<u128, ApiError> {
+        let response = match self
+            .get(&format!(
+                "/babylon/incentive/address/{address}/reward_gauge"
+            ))
+            .await
+        {
+            Ok(response) => response,
+            Err(error) if is_not_found(&error) => return Ok(0),
+            Err(error) => return Err(error),
+        };
+        let gauges = response["reward_gauges"]
+            .as_object()
+            .or_decode("Babylon rewards: missing gauges")?;
+        BTC_STAKER_GAUGES
+            .iter()
+            .filter_map(|name| gauges.get(*name))
+            .try_fold(0u128, |total, gauge| {
+                total
+                    .checked_add(unclaimed(gauge, denom)?)
+                    .or_decode("Babylon rewards: amount overflows")
+            })
+    }
+
+    /// The address the chain pays `address`'s rewards to: its own unless the
+    /// account named another.
+    pub(crate) async fn fetch_reward_address(&self, address: &str) -> Result<String, ApiError> {
+        self.get(&format!(
+            "/babylon/incentive/delegators/{address}/withdraw_address"
+        ))
+        .await?["withdraw_address"]
+            .as_str()
+            .filter(|address| !address.is_empty())
+            .map(str::to_string)
+            .or_decode("Babylon rewards: missing withdraw address")
     }
 }

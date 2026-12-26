@@ -97,7 +97,8 @@ fn a_wallets_seqno_is_read_from_its_data() {
 /// A transfer no status read finds closes as failed for its expiry once its
 /// `valid_until` is a minute behind this device's clock and behind the
 /// block a node's state of the wallet is of, the wallet's seqno there still
-/// the transfer's. Not before, and not while the seqno has moved on.
+/// the transfer's. Not before, and not while the seqno has moved on. The
+/// store that closes it is one moved to another device.
 #[tokio::test]
 async fn a_transfer_closes_as_expired_only_on_the_whole_proof() {
     use crate::derivation::ton::TonWalletVersion;
@@ -192,6 +193,7 @@ async fn a_transfer_closes_as_expired_only_on_the_whole_proof() {
     assert!(poll().await.is_empty());
     assert_eq!(record().await.status, TransactionStatus::Pending);
     let expiry = expired(600).await;
+    wallet.move_to_another_device();
     for (seqno, time) in [(7, expiry + 59), (8, expiry + 60)] {
         *ledger.lock().unwrap() = Ledger { seqno, time };
         assert!(poll().await.is_empty(), "{seqno} {time}");
@@ -534,7 +536,6 @@ async fn expired_uncertain_submission_queries_execution_before_refusing_rebroadc
                 transaction_hash: Some(hash.clone()),
                 nonce: Some(7),
             }),
-            substrate_verified_through: None,
             icp_staking_receipts: vec![],
         };
         stored.view.review_digest = stored.digest().unwrap();

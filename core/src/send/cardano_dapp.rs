@@ -10,7 +10,8 @@
 //! the caller resolves them, and [`DappTransaction::plan`] weighs them
 //! against the keys the wallet signs with and the addresses it lists.
 
-use crate::derivation::cardano::CardanoKeyPath;
+pub(crate) use crate::derivation::cardano::Credential;
+use crate::derivation::cardano::{CardanoAddress, CardanoKeyPath};
 use crate::registry::cardano_asset::CardanoAssetId;
 use crate::send::cardano::CardanoDrep;
 use crate::send::error::SendError;
@@ -33,14 +34,6 @@ impl OutputReference {
     pub(crate) fn koios(&self) -> String {
         format!("{}#{}", hex::encode(self.tx_hash), self.index)
     }
-}
-
-/// A key's hash or a script's: what an address, a certificate or a reward
-/// account names.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum Credential {
-    Key([u8; 28]),
-    Script([u8; 28]),
 }
 
 /// An output's address, as raw bytes, and what it holds.
@@ -536,28 +529,10 @@ impl DappTransaction {
 
 // ── Weighing it against the wallet
 
-/// An address's header type, as CIP-19 numbers it.
-fn address_type(address: &[u8]) -> Option<u8> {
-    address.first().map(|header| header >> 4)
-}
-
-/// A Shelley address's network: 1 mainnet, 0 a test network. `None` for a
-/// Byron address, whose network its attributes name.
-fn address_network(address: &[u8]) -> Option<u8> {
-    let kind = address_type(address)?;
-    (kind <= 7 || kind == 14 || kind == 15).then(|| address[0] & 0x0f)
-}
-
 /// The credential an address's payment part, or a reward account, names.
-/// `None` for a Byron address.
+/// `None` for a Byron address, and for bytes that are no address.
 pub(crate) fn payment_credential(address: &[u8]) -> Option<Credential> {
-    let kind = address_type(address)?;
-    let hash: [u8; 28] = address.get(1..29)?.try_into().ok()?;
-    match kind {
-        0 | 2 | 4 | 6 | 14 => Some(Credential::Key(hash)),
-        1 | 3 | 5 | 7 | 15 => Some(Credential::Script(hash)),
-        _ => None,
-    }
+    CardanoAddress::read(address).ok()?.credential()
 }
 
 /// A key the wallet signs with.
@@ -649,25 +624,29 @@ impl DappTransaction {
         wallet: &DappWallet,
         resolved: &BTreeMap<OutputReference, DappOutput>,
     ) -> Result<DappPlan, SendError> {
-        let network = u8::from(wallet.is_mainnet);
         let other_network = || invalid("The transaction is for another network");
-        if self.network_id.is_some_and(|id| id != u64::from(network)) {
+        if self
+            .network_id
+            .is_some_and(|id| id != u64::from(wallet.is_mainnet))
+        {
             return Err(other_network());
         }
-        for address in self
-            .outputs
-            .iter()
-            .chain(&self.collateral_return)
-            .map(|output| &output.address)
-            .chain(self.withdrawals.iter().map(|(account, _)| account))
-        {
-            if address_network(address).is_some_and(|id| id != network) {
-                return Err(other_network());
+        for output in self.outputs.iter().chain(&self.collateral_return) {
+            match CardanoAddress::read(&output.address) {
+                Ok(CardanoAddress::Reward { .. }) | Err(_) => {
+                    return Err(invalid("An output's address is not one a payment goes to"));
+                }
+                Ok(address) if address.is_mainnet() != wallet.is_mainnet => {
+                    return Err(other_network());
+                }
+                Ok(_) => {}
             }
         }
         for (account, _) in &self.withdrawals {
-            if !matches!(address_type(account), Some(14 | 15)) || account.len() != 29 {
-                return Err(invalid("A withdrawal names a reward account"));
+            match CardanoAddress::read(account) {
+                Ok(CardanoAddress::Reward { mainnet, .. }) if mainnet == wallet.is_mainnet => {}
+                Ok(CardanoAddress::Reward { .. }) => return Err(other_network()),
+                _ => return Err(invalid("A withdrawal names a reward account")),
             }
         }
 
@@ -840,13 +819,6 @@ impl DappTransaction {
             withdrawal,
         })
     }
-}
-
-/// The witness set of `witnesses`, each a public key and its signature of
-/// the transaction's id: `{0: [[vkey, signature], …]}`, what CIP-30's
-/// `signTx` returns.
-pub(crate) fn witness_set(witnesses: &[([u8; 32], [u8; 64])]) -> Vec<u8> {
-    crate::send::cardano::vkey_witness_set(witnesses)
 }
 
 #[cfg(test)]

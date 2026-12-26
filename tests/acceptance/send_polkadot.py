@@ -7,7 +7,6 @@ write. A USDT send is an `Assets.transfer` of asset 1984, built and signed
 in separate processes. The quote, runtime, fund and asset rules are tested
 in core."""
 import hashlib
-import json
 import sqlite3
 
 from harness import (ABANDON, POLKADOT_ASSET_HUB_VERSION, JsonRpc, RpcError, Spectra, asks_for_metadata,
@@ -69,8 +68,8 @@ if __name__ == '__main__':
 
         def verified_through(id):
             with sqlite3.connect(db_path) as db:
-                payload = db.execute('SELECT payload FROM send_artifacts WHERE id=?', (id,)).fetchone()[0]
-                return json.loads(payload)['substrate_verified_through']
+                row = db.execute('SELECT through FROM send_scans WHERE artifact_id=?', (id,)).fetchone()
+                return row and row[0]
 
         def signed_send():
             prepared = run('send', 'build', 'DOT', '--to', RECIPIENT, '--amount', '1',

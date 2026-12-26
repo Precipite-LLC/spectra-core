@@ -47,6 +47,19 @@ const P2PKH: [u8; 25] = {
     script
 };
 
+/// A rate is multiplied as the decimal written and rounded up once: 1.1
+/// over 110 vB is 121, which a binary float rounds to 122.
+#[test]
+fn a_fee_rate_is_priced_exactly_and_rounded_up() {
+    assert_eq!(fee_for_vsize("1.1", 110).unwrap(), 121);
+    assert_eq!(fee_for_vsize("1.001", 141).unwrap(), 142);
+    assert_eq!(fee_for_vsize("0.0000000000000000001", 141).unwrap(), 1);
+    assert_eq!(fee_for_vsize("18446744073709551615", 1).unwrap(), u64::MAX);
+    for rate in ["0", "-1", "NaN", "1e3", "18446744073709551616"] {
+        assert!(fee_for_vsize(rate, 2).is_err(), "{rate}");
+    }
+}
+
 /// The largest outputs are spent first, only as many as the amount and
 /// their fee need; change below the dust floor joins the fee; a reviewed fee
 /// below what the inputs now take is refused, and too little is refused.
@@ -500,8 +513,9 @@ struct Ledger {
     /// Whether Esplora refuses every submission, as a node does one whose
     /// fee is under its floor.
     refuses: bool,
-    /// The raw transactions behind the outputs, where a send reads each
-    /// output from its transaction: txid to hex and confirmations.
+    /// The raw transactions behind the outputs, which a send reads each
+    /// output it spends from: txid to hex and confirmations; Kaspa's to
+    /// kaspa-rest's JSON.
     transactions: HashMap<String, (String, u64)>,
     /// A block hash the indexer names in place of the network's identity
     /// block: another network's indexer.
@@ -660,6 +674,16 @@ fn indexer_response(chain: Chain, ledger: &mut Ledger, request: &Request) -> Res
                 .push(body["txhex"].as_str().unwrap().into());
             ResponseTemplate::new(200).set_body_json(json!(ledger.accepted_hash))
         }
+        (EndpointApi::Whatsonchain, ["tx", txid, "hex"]) => match ledger.transactions.get(*txid) {
+            Some((hex, _)) => ResponseTemplate::new(200).set_body_string(hex.clone()),
+            None => ResponseTemplate::new(404),
+        },
+        (EndpointApi::Chronik, ["raw-tx", txid]) => match ledger.transactions.get(*txid) {
+            Some((raw, _)) => ResponseTemplate::new(200).set_body_bytes(
+                crate::api::chronik::raw_tx_answer(hex::decode(raw).unwrap()),
+            ),
+            None => ResponseTemplate::new(404),
+        },
         (EndpointApi::Whatsonchain, ["tx", "hash", txid]) => {
             if ledger.gone.contains(*txid) || !ledger.transactions.contains_key(*txid) {
                 return ResponseTemplate::new(404);
@@ -701,9 +725,13 @@ fn indexer_response(chain: Chain, ledger: &mut Ledger, request: &Request) -> Res
             ResponseTemplate::new(200).set_body_json(json!({"transactionId": ledger.accepted_hash}))
         }
         // kaspa-rest lists the transactions of blocks alone.
-        (EndpointApi::KaspaRest, ["transactions", _]) => {
-            ResponseTemplate::new(404).set_body_json(json!({"detail": "Transaction not found"}))
-        }
+        (EndpointApi::KaspaRest, ["transactions", txid]) => match ledger.transactions.get(*txid) {
+            Some((served, _)) => ResponseTemplate::new(200)
+                .set_body_json(serde_json::from_str::<Value>(served).unwrap()),
+            None => {
+                ResponseTemplate::new(404).set_body_json(json!({"detail": "Transaction not found"}))
+            }
+        },
         _ => ResponseTemplate::new(200).set_body_json(indexer_answer(chain, ledger, request)),
     }
 }
@@ -1155,22 +1183,72 @@ impl Account {
         }
     }
 
-    /// One output of `value` at `address`, output 1 of its transaction:
-    /// a real one where a send reads outputs from their transactions.
+    /// One output of `value` at `address`, output 1 of its transaction,
+    /// which the indexer serves.
     fn fund(&self, address: &str, serial: u64, value: u64) {
         let script = crate::send::account_utxo::source_script(self.chain, address).unwrap();
         let output = if self.chain.mainnet_counterpart() == Chain::Decred {
             self.decred_transaction(serial, script, value)
-        } else if self.chain.reads_outputs_from_transactions(&script) {
-            self.transaction(serial, (P2PKH.to_vec(), 1), (script, value), 6)
+        } else if self.chain.mainnet_counterpart() == Chain::Kaspa {
+            self.kaspa_transaction(serial, script, value)
         } else {
-            (format!("{serial:064x}"), 1, value)
+            self.transaction(serial, (P2PKH.to_vec(), 1), (script, value), 6)
         };
         self.ledger
             .lock()
             .unwrap()
             .outputs
             .insert(address.into(), vec![output]);
+    }
+
+    /// An output of `value` at `address`, output `vout` of a transaction the
+    /// indexer serves, which lists it nowhere yet.
+    fn coin(&self, address: &str, serial: u8, vout: u32, value: u64) -> (String, u32, u64) {
+        let script = crate::send::account_utxo::source_script(self.chain, address).unwrap();
+        let (txid, raw) = crate::service::send_stage_support::funding(serial, vout, script, value);
+        let mut ledger = self.ledger.lock().unwrap();
+        ledger.transactions.insert(txid.clone(), (raw, 6));
+        (txid, vout, value)
+    }
+
+    /// A Kaspa transaction whose second output pays `script` `value`, that
+    /// the indexer serves as kaspa-rest does; the outpoint of that output.
+    fn kaspa_transaction(&self, serial: u64, script: Vec<u8>, value: u64) -> (String, u32, u64) {
+        use crate::api::kaspa_rest::{KaspaIdBody, KaspaIdOutput};
+        let spent = hex::encode([serial as u8; 32]);
+        let outputs = [(P2PKH.to_vec(), 1), (script, value)];
+        let output = |(script, amount): &(Vec<u8>, u64)| KaspaIdOutput {
+            amount: *amount,
+            script_version: 0,
+            script: script.clone(),
+            covenant: None,
+        };
+        let body = KaspaIdBody {
+            version: 0,
+            inputs: vec![(spent.parse().unwrap(), 0)],
+            outputs: outputs.iter().map(output).collect(),
+            subnetwork: [0; 20],
+            payload: Vec::new(),
+        };
+        let txid = hex::encode(body.id(|_| 0));
+        let listed: Vec<Value> = outputs
+            .iter()
+            .enumerate()
+            .map(|(index, (script, amount))| {
+                json!({"index": index, "amount": amount, "script_public_key": hex::encode(script)})
+            })
+            .collect();
+        let served = json!({
+            "transaction_id": txid, "version": 0, "payload": null,
+            "subnetwork_id": "00".repeat(20), "outputs": listed,
+            "inputs": [{"index": 0, "previous_outpoint_hash": spent, "previous_outpoint_index": "0"}],
+        });
+        self.ledger
+            .lock()
+            .unwrap()
+            .transactions
+            .insert(txid.clone(), (served.to_string(), 6));
+        (txid, 1, value)
     }
 
     /// A transaction of two outputs, `first` and `second` (script, value),
@@ -1475,19 +1553,15 @@ async fn an_output_spent_after_review_is_refused_at_signing() {
     }
 }
 
-/// Where a signature would not commit to an input's amount, an output the
-/// indexer lists for less than its transaction pays is refused before
-/// anything is built: the amount is the transaction's, so a difference
-/// cannot go unseen to the fee.
+/// An output the indexer lists for less than its transaction pays is
+/// refused, and nothing is stored to sign: the difference would go unseen to
+/// the fee where a signature commits no amount, or only its own input's
+/// (two signings, each with another input understated, join into one valid
+/// transaction). Zcash's signatures commit every amount.
 #[tokio::test]
-async fn an_understated_input_is_refused_where_signatures_commit_no_amount() {
-    let mut read = Vec::new();
+async fn an_understated_input_is_refused_unless_signatures_commit_every_amount() {
     for (chain, scale) in account_networks() {
         let account = Account::new(chain).await;
-        let script = crate::send::account_utxo::source_script(chain, &account.root).unwrap();
-        if !chain.reads_outputs_from_transactions(&script) {
-            continue;
-        }
         account.fund(&account.root, 1, 1_000_000 * scale);
         account
             .ledger
@@ -1497,19 +1571,91 @@ async fn an_understated_input_is_refused_where_signatures_commit_no_amount() {
             .get_mut(&account.root)
             .unwrap()[0]
             .2 /= 10;
-        let refused = account
+        let built = account
             .service
             .build_send(account.request(chain, 50_000 * scale))
-            .await
-            .unwrap_err();
+            .await;
+        if chain.mainnet_counterpart() == Chain::Zcash {
+            assert!(built.is_ok(), "{chain}: {built:?}");
+            continue;
+        }
+        let refused = built.unwrap_err().to_string();
+        let script = crate::send::account_utxo::source_script(chain, &account.root).unwrap();
+        let reason = if chain.reads_outputs_from_transactions(&script) {
+            "does not pay"
+        } else {
+            "states another amount or address for coin"
+        };
+        assert!(refused.contains(reason), "{chain}: {refused}");
         assert!(
-            refused.to_string().contains("does not pay"),
-            "{chain}: {refused}"
+            account.service.list_sends().await.unwrap().is_empty(),
+            "{chain}"
         );
-        read.push(chain.mainnet_counterpart());
     }
-    for chain in [Chain::Dogecoin, Chain::Dash, Chain::Decred, Chain::Qtum] {
-        assert!(read.contains(&chain), "{chain}: {read:?}");
+}
+
+/// kaspa-rest leaves out a transaction's lock time and its inputs'
+/// sequences, so a coin whose transaction has unusual ones cannot be shown
+/// to be of the amount listed. It is spent alone, its one signature
+/// committing the whole of what is spent, and beside no other coin: a spend
+/// takes the others in its place, and one that only the two together would
+/// pay is refused with what one transaction can send.
+#[tokio::test]
+async fn a_kaspa_coin_no_transaction_proves_is_spent_alone() {
+    let chain = Chain::Kaspa;
+    let account = Account::new(chain).await;
+    account.fund(&account.root, 1, 500_000_000);
+    account.fund(&account.receive.0, 2, 300_000_000);
+    let script = crate::send::account_utxo::source_script(chain, &account.root).unwrap();
+    let another = account.kaspa_transaction(3, script, 400_000_000);
+    {
+        let mut ledger = account.ledger.lock().unwrap();
+        ledger.outputs.get_mut(&account.root).unwrap().push(another);
+        let (txid, ..) = ledger.held(chain, &account.root)[0].clone();
+        // A payload the id does not commit to stands for a lock time the
+        // server does not state.
+        let mut served: Value = serde_json::from_str(&ledger.transactions[&txid].0).unwrap();
+        served["payload"] = json!("00");
+        ledger.transactions.insert(txid, (served.to_string(), 6));
+    }
+    let refused = account
+        .service
+        .build_send(account.request(chain, 900_000_000))
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(refused.contains("only sent by itself"), "{refused}");
+    assert!(refused.contains("6.99"), "{refused}");
+    assert!(account.service.list_sends().await.unwrap().is_empty());
+    for (amount, spent) in [
+        (450_000_000, vec![500_000_000]),
+        (600_000_000, vec![400_000_000, 300_000_000]),
+    ] {
+        let quoted = account
+            .service
+            .preview_account_send(
+                chain,
+                "w",
+                &crate::amount::decimal::from_units(u128::from(amount), 8),
+                "",
+                None,
+            )
+            .await
+            .unwrap();
+        let built = account
+            .service
+            .build_send(account.request(chain, amount))
+            .await
+            .unwrap();
+        let prepared = prepared_transfer(&account, &built.id).await;
+        let values: Vec<u64> = prepared.inputs.iter().map(|i| i.utxo.value).collect();
+        assert_eq!(values, spent, "{amount}");
+        assert_eq!(
+            quoted.estimated_network_fee,
+            crate::amount::decimal::from_units(u128::from(prepared.fee), 8),
+            "{amount}"
+        );
+        account.service.discard_send(built.id).await.unwrap();
     }
 }
 
@@ -1621,8 +1767,8 @@ async fn coins_the_ordinals_indexer_does_not_list_are_read_alone_once_needed() {
     use crate::send::preview_types::SendFeeTerms;
     let chain = Chain::Bitcoin;
     let account = Account::new(chain).await;
-    let outputs = [(1u8, 300_000u64), (2, 200_000)]
-        .map(|(n, value)| (format!("{n:064x}"), 0, value))
+    let outputs = [(1, 300_000), (2, 200_000)]
+        .map(|(n, value)| account.coin(&account.root, n, 0, value))
         .to_vec();
     {
         let mut ledger = account.ledger.lock().unwrap();
@@ -1673,8 +1819,8 @@ async fn a_coin_the_ordinals_indexer_does_not_list_is_spent_only_if_plain() {
     let chain = Chain::Bitcoin;
     for passed_over in ["inscribed", "unindexed", "frozen"] {
         let account = Account::new(chain).await;
-        let outputs = [(1u8, 300_000u64), (2, 200_000), (3, 100_000)]
-            .map(|(n, value)| (format!("{n:064x}"), 0, value))
+        let outputs = [(1, 300_000), (2, 200_000), (3, 100_000)]
+            .map(|(n, value)| account.coin(&account.root, n, 0, value))
             .to_vec();
         let second = (outputs[1].0.clone(), outputs[1].1);
         {
@@ -1722,7 +1868,7 @@ async fn a_build_reads_only_so_many_coins_alone() {
     let chain = Chain::Bitcoin;
     let account = Account::new(chain).await;
     let outputs = (1..=61u8)
-        .map(|n| (format!("{n:064x}"), 0, 10_000))
+        .map(|n| account.coin(&account.root, n, 0, 10_000))
         .collect();
     {
         let mut ledger = account.ledger.lock().unwrap();
@@ -5089,14 +5235,12 @@ async fn an_inscription_is_sent_whole_to_its_recipient_first() {
     let chain = Chain::BitcoinTestnet;
     let account = Account::new(chain).await;
     account.fund(&account.root, 1, 100_000);
-    let inscribed = (format!("{:064x}", 2), 0u32);
+    let coin = account.coin(&account.receive.0, 2, 0, 546);
+    let inscribed = (coin.0.clone(), 0u32);
     let id = format!("{}i0", inscribed.0);
     {
         let mut ledger = account.ledger.lock().unwrap();
-        ledger.outputs.insert(
-            account.receive.0.clone(),
-            vec![(inscribed.0.clone(), 0, 546)],
-        );
+        ledger.outputs.insert(account.receive.0.clone(), vec![coin]);
         ledger
             .inscriptions
             .push((id.clone(), 77, inscribed.clone()));
@@ -5269,7 +5413,10 @@ async fn a_rune_is_sent_by_its_runestone_and_the_rest_comes_back() {
     let account = Account::new(chain).await;
     account.fund(&account.root, 1, 100_000);
     let rune = "840000:3";
-    let outpoint = |n: u64, vout: u32| (format!("{n:064x}"), vout);
+    let outpoint = |n: u8, vout: u32| {
+        let (txid, ..) = account.coin(&account.receive.0, n, vout, 330);
+        (txid, vout)
+    };
     let (large, small, inscribed) = (outpoint(0xa, 0), outpoint(0xb, 1), outpoint(0xc, 0));
     {
         let mut ledger = account.ledger.lock().unwrap();
@@ -5656,7 +5803,8 @@ async fn a_rune_is_not_sent_where_the_inscribed_coins_are_listed_in_part() {
     account.fund(&account.root, 1, 100_000);
     let rune = "840000:3";
     let outpoint = |n: u64| (format!("{n:064x}"), 0u32);
-    let (plain, inscribed) = (outpoint(0xa), outpoint(0xb));
+    let plain = (account.coin(&account.receive.0, 0xa, 0, 546).0, 0u32);
+    let inscribed = outpoint(0xb);
     // More inscribed coins than the indexer pages, the one holding the
     // rune listed last.
     let others: Vec<_> = (0..600).map(|n| outpoint(0x1000 + n)).collect();
@@ -6000,14 +6148,12 @@ async fn an_inscription_is_not_sent_where_its_postage_is_dust() {
 
     let account = Account::new(chain).await;
     account.fund(&account.root, 1, 100_000);
-    let inscribed = (format!("{:064x}", 2), 0u32);
+    let coin = account.coin(&account.receive.0, 2, 0, 330);
+    let inscribed = (coin.0.clone(), 0u32);
     let id = format!("{}i0", inscribed.0);
     {
         let mut ledger = account.ledger.lock().unwrap();
-        ledger.outputs.insert(
-            account.receive.0.clone(),
-            vec![(inscribed.0.clone(), 0, 330)],
-        );
+        ledger.outputs.insert(account.receive.0.clone(), vec![coin]);
         ledger
             .inscriptions
             .push((id.clone(), 77, inscribed.clone()));

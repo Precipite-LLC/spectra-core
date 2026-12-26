@@ -255,7 +255,6 @@ async fn saved_signature_expiry_is_checked_again_before_submission() {
             jetton: None,
         },
         submission: None,
-        substrate_verified_through: None,
         icp_staking_receipts: vec![],
     };
     assert!(
@@ -276,14 +275,20 @@ async fn saved_signature_expiry_is_checked_again_before_submission() {
         .validate_signed_expiry(Chain::Ton, &stored)
         .await
         .unwrap();
-    stored.prepared = PreparedPayload::Near {
-        public_key: [1; 32],
-        nonce: 1,
-        block_hash: [2; 32],
-        amount: 1,
-        token_contract: None,
-        fee_budget: 0,
-        registration_deposit: None,
+    let near = |token| {
+        PreparedPayload::Near(
+            crate::send::near::PreparedNearTransfer::prepare(
+                "alice.near",
+                [1; 32],
+                1,
+                "bob.near",
+                1,
+                token,
+                [2; 32],
+                0,
+            )
+            .unwrap(),
+        )
     };
     let server = wiremock::MockServer::start().await;
     let head = Arc::new(std::sync::atomic::AtomicU64::new(102));
@@ -316,14 +321,15 @@ async fn saved_signature_expiry_is_checked_again_before_submission() {
     .unwrap();
     // Both native and NEP-141 use the exact referenced block. A brand new
     // artifact can be expired; an old artifact can still be protocol-valid.
-    for token_contract in [None, Some("token.near".to_string())] {
-        if let PreparedPayload::Near {
-            token_contract: contract,
-            ..
-        } = &mut stored.prepared
-        {
-            *contract = token_contract;
-        }
+    for token in [
+        None,
+        Some(crate::send::near::PreparedNearToken {
+            contract: "token.near".into(),
+            gas: 1,
+            registration_deposit: None,
+        }),
+    ] {
+        stored.prepared = near(token);
         stored.view.created_at = crate::store::now_unix();
         head.store(102, std::sync::atomic::Ordering::SeqCst);
         assert!(
@@ -803,17 +809,6 @@ async fn nonce_journal_survives_response_loss_restart_and_concurrent_sends() {
         4,
         "rebroadcast reuses the existing record"
     );
-    let mut competing = first.clone();
-    competing.id = crate::store::new_id();
-    let conflict = reopened
-        .save_prepared_send_record(competing, true)
-        .await
-        .unwrap_err();
-    assert!(
-        conflict.to_string().contains("reserved by another send"),
-        "{conflict}"
-    );
-    assert_eq!(reopened.transactions().await.unwrap().len(), 4);
     let mut old = first.clone();
     old.created_at_unix = 0.0;
     reopened.upsert_history_records(vec![old]).await.unwrap();

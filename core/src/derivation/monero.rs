@@ -1,4 +1,4 @@
-//! Monero: address derivation + chunked-base58 address encoding.
+//! Monero: a wallet's keys and addresses, and Monero's base58.
 //!
 //! A Monero wallet is restored from one of Monero's own phrases, never from
 //! BIP-39, which no Monero wallet reads:
@@ -16,123 +16,76 @@
 //!     private_spend = sc_reduce32(key)
 //!     private_view  = sc_reduce32(Keccak256(private_spend))
 //!
-//! Address encoding uses Monero's chunked Base58 with the chain-specific
-//! network byte (0x12 = mainnet, 0x18 = stagenet).
+//! An address is written for its chain's network by `monero-address`.
 
 use crate::derivation::error::DerivationError;
-
+use crate::derivation::types::{DerivationResult, Wants};
+use crate::registry::Chain;
+use curve25519_dalek::scalar::Scalar as DalekScalar;
+use monero_wallet::{
+    ViewPair,
+    address::{AddressType, MoneroAddress, Network, SubaddressIndex},
+    ed25519::{Point, Scalar},
+};
+use sha3::{Digest, Keccak256};
 use zeroize::Zeroizing;
 
-/// Expand a 32-byte spend seed into (private_spend, public_spend,
-/// private_view, public_view) via sc_reduce32 + Keccak256.
-pub(crate) fn derive_monero_keys_from_spend_seed(
-    spend_seed: &[u8; 32],
-) -> Result<([u8; 32], [u8; 32], [u8; 32], [u8; 32]), DerivationError> {
-    use curve25519_dalek::constants::ED25519_BASEPOINT_POINT;
-    use curve25519_dalek::scalar::Scalar as DalekScalar;
+/// How many characters Monero's base58 writes a block of each length in, 0
+/// to 8 bytes.
+const BLOCK_CHARACTERS: [usize; 9] = [0, 2, 3, 5, 6, 7, 9, 10, 11];
 
-    let private_spend = DalekScalar::from_bytes_mod_order(*spend_seed).to_bytes();
-
-    use sha3::{Digest, Keccak256};
-    let spend_hash: [u8; 32] = Keccak256::digest(private_spend).into();
-    let private_view = DalekScalar::from_bytes_mod_order(spend_hash).to_bytes();
-
-    let public_spend = (DalekScalar::from_bytes_mod_order(private_spend) * ED25519_BASEPOINT_POINT)
-        .compress()
-        .to_bytes();
-    let public_view = (DalekScalar::from_bytes_mod_order(private_view) * ED25519_BASEPOINT_POINT)
-        .compress()
-        .to_bytes();
-
-    Ok((private_spend, public_spend, private_view, public_view))
-}
-
-/// Encode a Monero standard address: `network_byte || public_spend (32) ||
-/// public_view (32) || keccak256(prev)[0..4]`, then chunked Base58.
-/// Network byte: 0x12 for `Chain::Monero`, 0x18 for `Chain::MoneroStagenet`.
-/// Encode a Monero standard address from public spend + view keys with the given network byte.
-pub(crate) fn encode_monero_main_address(
-    public_spend: &[u8; 32],
-    public_view: &[u8; 32],
-    is_mainnet: bool,
-) -> Result<String, DerivationError> {
-    let network_byte: u8 = if is_mainnet { 0x12 } else { 0x18 };
-    let mut payload = Vec::with_capacity(69);
-    payload.push(network_byte);
-    payload.extend_from_slice(public_spend);
-    payload.extend_from_slice(public_view);
-    use sha3::{Digest, Keccak256};
-    let digest: [u8; 32] = Keccak256::digest(&payload).into();
-    payload.extend_from_slice(&digest[..4]);
-    Ok(monero_base58_encode(&payload))
-}
-
-/// Monero's chunked Base58: split the input into 8-byte blocks, each
-/// encoding to a fixed-width 11-char chunk. The alphabet differs in
-/// ordering from BIP-58 but uses the same 58 characters.
-/// Monero chunked Base58: split input into 8-byte blocks, encode each to a fixed-width 11-char chunk.
+/// Monero's base58: each 8-byte block of `data` in 11 characters of
+/// Bitcoin's alphabet, and a shorter last one in as many as its length
+/// takes, a smaller number padded with `1`, the zero.
 pub(crate) fn monero_base58_encode(data: &[u8]) -> String {
-    const ALPHABET: &[u8; 58] = b"123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz";
-    const FULL_BLOCK_SIZE: usize = 8;
-    const FULL_ENCODED_BLOCK_SIZE: usize = 11;
-    const ENCODED_BLOCK_SIZES: [usize; FULL_BLOCK_SIZE + 1] = [0, 2, 3, 5, 6, 7, 9, 10, 11];
-
-    let mut out = String::new();
-    let full_blocks = data.len() / FULL_BLOCK_SIZE;
-    let remainder = data.len() % FULL_BLOCK_SIZE;
-
-    for i in 0..full_blocks {
-        let start = i * FULL_BLOCK_SIZE;
-        let block = &data[start..start + FULL_BLOCK_SIZE];
-        let mut value: u64 = 0;
-        for &b in block {
-            value = (value << 8) | u64::from(b);
-        }
-        let mut chars = [b'1'; FULL_ENCODED_BLOCK_SIZE];
-        for j in (0..FULL_ENCODED_BLOCK_SIZE).rev() {
-            chars[j] = ALPHABET[(value % 58) as usize];
-            value /= 58;
-        }
-        out.push_str(std::str::from_utf8(&chars).unwrap());
-    }
-    if remainder > 0 {
-        let block = &data[full_blocks * FULL_BLOCK_SIZE..];
-        let mut value: u64 = 0;
-        for &b in block {
-            value = (value << 8) | u64::from(b);
-        }
-        let encoded_len = ENCODED_BLOCK_SIZES[remainder];
-        let mut chars = vec![b'1'; encoded_len];
-        for j in (0..encoded_len).rev() {
-            chars[j] = ALPHABET[(value % 58) as usize];
-            value /= 58;
-        }
-        out.push_str(std::str::from_utf8(&chars).unwrap());
-    }
-    out
+    data.chunks(8)
+        .map(|block| {
+            let width = BLOCK_CHARACTERS[block.len()];
+            format!("{:1>width$}", bs58::encode(block).into_string())
+        })
+        .collect()
 }
 
 /// The inverse of [`monero_base58_encode`]: `None` for an unknown
 /// character, a last block of a length no block encodes to, or a block
 /// whose value overflows its bytes.
 pub(crate) fn monero_base58_decode(text: &str) -> Option<Vec<u8>> {
-    const ALPHABET: &[u8; 58] = b"123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz";
-    const ENCODED_BLOCK_SIZES: [usize; 9] = [0, 2, 3, 5, 6, 7, 9, 10, 11];
-    let text = text.as_bytes();
-    let mut out = Vec::with_capacity(text.len() / 11 * 8 + 8);
-    for block in text.chunks(11) {
-        let size = ENCODED_BLOCK_SIZES.iter().position(|n| *n == block.len())?;
-        let mut value: u128 = 0;
-        for character in block {
-            let digit = ALPHABET.iter().position(|a| a == character)?;
-            value = value * 58 + digit as u128;
-        }
-        if value >> (8 * size) != 0 {
-            return None;
-        }
-        out.extend(&value.to_be_bytes()[16 - size..]);
+    let mut data = Vec::with_capacity(text.len());
+    for block in text.as_bytes().chunks(11) {
+        let size = BLOCK_CHARACTERS.iter().position(|n| *n == block.len())?;
+        let decoded = bs58::decode(block).into_vec().ok()?;
+        // bs58 writes a zero byte for each leading `1`.
+        let zeros = decoded.iter().take_while(|byte| **byte == 0).count();
+        let value = &decoded[zeros..];
+        data.resize(data.len() + size.checked_sub(value.len())?, 0);
+        data.extend(value);
     }
-    Some(out)
+    Some(data)
+}
+
+/// The public key of the private `key`.
+fn public_key(key: &DalekScalar) -> Point {
+    Point::from(key * curve25519_dalek::constants::ED25519_BASEPOINT_TABLE)
+}
+
+/// The private key `bytes` spell, unless they are the group order or above.
+fn canonical(bytes: [u8; 32]) -> Option<DalekScalar> {
+    DalekScalar::from_canonical_bytes(bytes).into()
+}
+
+/// The primary address on `chain` of the wallet with these public keys.
+fn primary_address(
+    chain: Chain,
+    spend: Point,
+    view: Point,
+) -> Result<MoneroAddress, DerivationError> {
+    let network = address_network(chain)?;
+    Ok(MoneroAddress::new(
+        network,
+        AddressType::Legacy,
+        spend,
+        view,
+    ))
 }
 
 /// The spend key a Monero phrase stands for: 25 words are a Monero seed, 16
@@ -167,25 +120,23 @@ pub(crate) fn derive_from_spend_seed(
     spend_seed: &[u8; 32],
     wants: Wants,
 ) -> Result<DerivationResult, DerivationError> {
-    let (private_spend, public_spend, private_view, public_view) =
-        derive_monero_keys_from_spend_seed(spend_seed)?;
-
+    let spend = Zeroizing::new(DalekScalar::from_bytes_mod_order(*spend_seed));
+    let view = Zeroizing::new(DalekScalar::from_bytes_mod_order(
+        Keccak256::digest(spend.as_bytes()).into(),
+    ));
+    let (public_spend, public_view) = (public_key(&spend), public_key(&view));
     let address = if wants.address {
-        Some(encode_monero_main_address(
-            &public_spend,
-            &public_view,
-            address_network(chain)? == Network::Mainnet,
-        )?)
+        Some(primary_address(chain, public_spend, public_view)?.to_string())
     } else {
         None
     };
 
     let mut public = [0u8; 64];
-    public[..32].copy_from_slice(&public_spend);
-    public[32..].copy_from_slice(&public_view);
+    public[..32].copy_from_slice(&public_spend.compress().to_bytes());
+    public[32..].copy_from_slice(&public_view.compress().to_bytes());
     let mut private = Zeroizing::new([0u8; 64]);
-    private[..32].copy_from_slice(&private_spend);
-    private[32..].copy_from_slice(&private_view);
+    private[..32].copy_from_slice(spend.as_bytes());
+    private[32..].copy_from_slice(view.as_bytes());
 
     Ok(DerivationResult {
         address,
@@ -194,16 +145,7 @@ pub(crate) fn derive_from_spend_seed(
     })
 }
 
-use crate::derivation::types::{DerivationResult, Wants};
-
 // ── Subaddresses and the view key ───────────────────────────────────────
-
-use crate::registry::Chain;
-use monero_wallet::{
-    ViewPair,
-    address::{AddressType, MoneroAddress, Network, SubaddressIndex},
-    ed25519::{Point, Scalar},
-};
 
 /// The address network `chain` writes Monero addresses for.
 pub(crate) fn address_network(chain: Chain) -> Result<Network, DerivationError> {
@@ -228,32 +170,25 @@ impl ViewKeys {
     /// The scan keys of the wallet `private` (the spend key, then the view
     /// key, 64 bytes in hex) holds on `chain`.
     pub(crate) fn from_private(chain: Chain, private: &str) -> Result<Self, DerivationError> {
-        let raw = Zeroizing::new(hex::decode(private.trim()).map_err(|_| {
-            DerivationError::invalid("Monero signing identity must contain spend and view keys")
-        })?);
+        let malformed =
+            || DerivationError::invalid("Monero signing identity must contain spend and view keys");
+        let raw = Zeroizing::new(hex::decode(private.trim()).map_err(|_| malformed())?);
         let (Ok(spend), Ok(view)) = (
             <[u8; 32]>::try_from(raw.get(..32).unwrap_or_default()),
             <[u8; 32]>::try_from(raw.get(32..).unwrap_or_default()),
         ) else {
-            return Err(DerivationError::invalid(
-                "Monero signing identity must contain spend and view keys",
-            ));
+            return Err(malformed());
         };
-        let spend = Zeroizing::new(spend);
+        let (spend, view) = (Zeroizing::new(spend), Zeroizing::new(view));
         let public = |key: &[u8; 32]| {
-            Option::<curve25519_dalek::scalar::Scalar>::from(
-                curve25519_dalek::scalar::Scalar::from_canonical_bytes(*key),
-            )
-            .map(|scalar| {
-                (&scalar * curve25519_dalek::constants::ED25519_BASEPOINT_TABLE)
-                    .compress()
-                    .to_bytes()
-            })
-            .ok_or_else(|| DerivationError::invalid("Not a Monero private key"))
+            canonical(*key)
+                .map(|key| public_key(&key))
+                .ok_or_else(|| DerivationError::invalid("Not a Monero private key"))
         };
-        let address =
-            encode_monero_main_address(&public(&spend)?, &public(&view)?, chain == Chain::Monero)?;
-        view_keys(chain, &address, &hex::encode(view))
+        Ok(Self {
+            address: primary_address(chain, public(&spend)?, public(&view)?)?,
+            view,
+        })
     }
 
     /// The keys a scanner reads outputs with.
@@ -292,12 +227,8 @@ pub(crate) fn view_keys(
         .and_then(|bytes| bytes.try_into().ok())
         .ok_or_else(not_a_key)?;
     let view = Zeroizing::new(view);
-    let scalar = Option::<curve25519_dalek::scalar::Scalar>::from(
-        curve25519_dalek::scalar::Scalar::from_canonical_bytes(*view),
-    )
-    .ok_or_else(not_a_key)?;
-    if Point::from(&scalar * curve25519_dalek::constants::ED25519_BASEPOINT_TABLE) != parsed.view()
-    {
+    let key = canonical(*view).ok_or_else(not_a_key)?;
+    if public_key(&key) != parsed.view() {
         return Err(DerivationError::invalid(
             "This private view key does not belong to the address.",
         ));

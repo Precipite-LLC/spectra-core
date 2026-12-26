@@ -264,7 +264,6 @@ pub fn history_clear(database: &WalletDatabase) -> Result<(), DbError> {
 pub(crate) fn history_save_send_progress(
     database: &WalletDatabase,
     incoming: &TransactionRecord,
-    reserve_nonce: bool,
 ) -> Result<(), DbError> {
     use rusqlite::OptionalExtension;
     with_conn(database, |conn| {
@@ -284,37 +283,6 @@ pub(crate) fn history_save_send_progress(
             .map_err(DbError::from)?;
         if !present {
             return Err(DbError::Invalid("wallet removed during submission".into()));
-        }
-        // The in-process sender lock orders normal sends. This reservation also
-        // refuses a stale nonce selected by another process before it broadcasts.
-        // Explicit replacement requests intentionally bypass this check.
-        if reserve_nonce {
-            let nonce = incoming
-                .nonce
-                .ok_or_else(|| DbError::Invalid("missing EVM nonce reservation".into()))?;
-            let source = incoming
-                .source_address
-                .as_deref()
-                .ok_or_else(|| DbError::Invalid("missing EVM sender".into()))?;
-            let conflict: bool = tx
-                .query_row(
-                    concat!(
-                "SELECT EXISTS(SELECT 1 FROM history_records WHERE chain_id = ?1 AND id != ?2
-                 AND lower(json_extract(payload, '$.sourceAddress')) = lower(?3)
-                 AND json_extract(payload, '$.nonce') = ?4
-                 AND ",
-                super::submitted_kind!(),
-                " AND json_extract(payload, '$.status') = 'pending')"
-                ),
-                    params![incoming.chain_id, incoming.id, source, nonce],
-                    |row| row.get(0),
-                )
-                .map_err(DbError::from)?;
-            if conflict {
-                return Err(DbError::Invalid(
-                    "EVM nonce was reserved by another send; retry with a fresh nonce".into(),
-                ));
-            }
         }
         let previous: Option<String> = tx
             .query_row(

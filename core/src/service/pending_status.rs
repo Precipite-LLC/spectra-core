@@ -363,7 +363,7 @@ impl WalletService {
                         let Some(hash) = record.transaction_hash.as_deref() else {
                             continue;
                         };
-                        match this.poll_substrate_artifact(chain, &record.id, hash).await {
+                        match this.poll_substrate_send(chain, record, hash).await {
                             Ok(Some(outcome)) => {
                                 let Ok(block) = i64::try_from(outcome.block_number) else {
                                     this.record_status_poll(
@@ -509,29 +509,25 @@ impl WalletService {
         .await
     }
 
-    /// `record`'s signed send, to prove by it that the transaction never
-    /// landed and for nothing else. A row that fails its authentication, as
-    /// every one of a store moved to another device does, is one where the
-    /// record's transaction id vouches for what it states
-    /// ([`is_the_transaction_of`]), and otherwise the refusal it is to
-    /// everything else.
-    async fn submitted_send(
+    /// `record`'s signed send as its row states it, to read by it what became
+    /// of the transaction and for nothing else
+    /// ([`send_load_stated`](crate::wallet_db::send_load_stated)). A row that
+    /// is of another transaction than the record's is refused.
+    pub(super) async fn submitted_send(
         &self,
         record: &crate::store::persistence_models::TransactionRecord,
     ) -> Result<crate::send::stages::StoredSend, SpectraBridgeError> {
-        let refusal = match self.load_send_artifact(record.id.clone()).await {
-            Ok(stored) => return Ok(stored),
-            Err(refusal) => refusal,
-        };
-        let database = self.bound_database().await?;
-        let id = record.id.clone();
-        tokio::task::spawn_blocking(move || {
-            crate::wallet_db::send_load_unauthenticated(&database, &id)
-        })
-        .await?
-        .ok()
-        .filter(|stored| is_the_transaction_of(stored, record))
-        .ok_or(refusal)
+        let stored = self.load_stated_send(record.id.clone()).await?;
+        if stored.view.chain_id != record.chain_id
+            || record.wallet_id.as_ref() != Some(&stored.view.wallet_id)
+            || stored.view.transaction_hash.is_none()
+            || stored.view.transaction_hash != record.transaction_hash
+        {
+            return Err(SpectraBridgeError::failure(
+                "Stored transaction is not the one its record follows",
+            ));
+        }
+        Ok(stored)
     }
 
     /// What `record`'s signed send's validity window says of it, where the
@@ -583,12 +579,6 @@ impl WalletService {
             return Ok(found);
         }
         let stored = self.submitted_send(record).await?;
-        if stored.view.chain_id != chain
-            || stored.view.transaction_hash.is_none()
-            || stored.view.transaction_hash != record.transaction_hash
-        {
-            return Ok(UnlandedSend::Open);
-        }
         match &stored.prepared {
             crate::send::stages::PreparedPayload::Algorand(_) => {
                 self.algorand_unlanded(chain, &stored).await
@@ -956,24 +946,6 @@ pub(super) fn contested_hashes(
     Ok(contested)
 }
 
-/// Whether `stored`, a row that fails its authentication, states the
-/// transaction `record` follows, so that what became of it can be read by
-/// it: the record has its wallet, network, sender, time and id, and the id
-/// vouches for the rest ([`vouches_for`](crate::send::signed_id::vouches_for)).
-pub(super) fn is_the_transaction_of(
-    stored: &crate::send::stages::StoredSend,
-    record: &crate::store::persistence_models::TransactionRecord,
-) -> bool {
-    let view = &stored.view;
-    view.id == record.id
-        && record.wallet_id.as_ref() == Some(&view.wallet_id)
-        && record.chain_id == view.chain_id
-        && record.source_address.as_ref() == Some(&view.sender)
-        && record.created_at_unix == view.created_at
-        && record.transaction_hash == view.transaction_hash
-        && crate::send::signed_id::vouches_for(stored)
-}
-
 /// A transaction hash or an EVM address as [`contested_hashes`] compares it.
 pub(super) fn folded(text: &str) -> String {
     text.trim().to_ascii_lowercase()
@@ -1198,8 +1170,7 @@ impl WalletService {
         use crate::api::transaction_status::TransactionStatus;
         use EndpointApi as Api;
         if chain == Chain::Icp && record.kind.is_staking() {
-            let stored = self.load_send_artifact(record.id.clone()).await?;
-            stored.validate()?;
+            let stored = self.submitted_send(record).await?;
             return self.icp_staking_receipts(&stored, None).await;
         }
         let hash = record
@@ -1222,15 +1193,7 @@ impl WalletService {
             // A multisig's order, followed through its contracts.
             Some(execution)
         } else if api == Api::ToncenterV3 {
-            let stored = self.load_send_artifact(record.id.clone()).await?;
-            stored.validate()?;
-            if stored.view.chain_id != chain
-                || stored.view.transaction_hash.as_deref() != Some(&hash)
-            {
-                return Err(SpectraBridgeError::failure(
-                    "TON status: stored transaction identity mismatch",
-                ));
-            }
+            let stored = self.submitted_send(record).await?;
             let crate::send::stages::PreparedPayload::Ton {
                 amount,
                 seqno,
@@ -1326,39 +1289,30 @@ impl WalletService {
         }
     }
 
-    pub(super) async fn poll_substrate_artifact(
+    /// What the finality scan has found of `record`'s send `hash`: 64 more
+    /// finalized blocks a poll, from the one after its birth block on.
+    pub(super) async fn poll_substrate_send(
         &self,
         chain: Chain,
-        id: &str,
+        record: &crate::store::persistence_models::TransactionRecord,
         hash: &str,
     ) -> Result<Option<crate::api::substrate_json_rpc::SubstrateFinalizedOutcome>, SpectraBridgeError>
     {
         // A multisig session follows the approval that executes it itself.
-        if let Some(outcome) = self.multisig_execution_outcome(id, hash).await? {
+        if let Some(outcome) = self.multisig_execution_outcome(&record.id, hash).await? {
             return Ok(outcome);
         }
-        let mut stored = self.load_send_artifact(id.to_string()).await?;
-        let finalized_number = match &stored.prepared {
-            crate::send::stages::PreparedPayload::Substrate(prepared) => prepared.finalized_number,
-            _ => {
-                return Err(SpectraBridgeError::failure(
-                    "Missing Substrate transaction artifact",
-                ));
-            }
+        let stored = self.submitted_send(record).await?;
+        let crate::send::stages::PreparedPayload::Substrate(prepared) = &stored.prepared else {
+            return Err(SpectraBridgeError::failure(
+                "Missing Substrate transaction artifact",
+            ));
         };
-        if stored.view.chain_id != chain || stored.view.transaction_hash.as_deref() != Some(hash) {
-            return Err(SpectraBridgeError::failure(
-                "Substrate transaction identity mismatch",
-            ));
-        }
-        let after = stored
-            .substrate_verified_through
-            .unwrap_or(finalized_number);
-        if after < finalized_number {
-            return Err(SpectraBridgeError::failure(
-                "Invalid Substrate finality cursor",
-            ));
-        }
+        let after = self
+            .substrate_scanned_through(&record.id)
+            .await?
+            .unwrap_or_default()
+            .max(prepared.finalized_number);
         let configured = self
             .configured_chain_endpoints(chain, &[EndpointCapability::Verification])
             .await;
@@ -1407,20 +1361,26 @@ impl WalletService {
         // A found outcome and the history status commit in different writes.
         // Keep its block discoverable until that status is durable.
         if outcome.is_none() && through > after {
-            stored.substrate_verified_through = Some(through);
-            stored.view.revision = stored
-                .view
-                .revision
-                .checked_add(1)
-                .ok_or_else(|| SpectraBridgeError::failure("Transaction revision overflow"))?;
-            // Status maintenance follows the artifact's stored network even
-            // when the wallet's selected network has changed.
+            let id = record.id.clone();
             let _writer = self.state_writer.lock().await;
             let db = self.bound_database().await?;
-            tokio::task::spawn_blocking(move || crate::wallet_db::send_save(&db, &stored, &[]))
+            tokio::task::spawn_blocking(move || crate::wallet_db::send_scanned(&db, &id, through))
                 .await??;
         }
         Ok(outcome)
+    }
+
+    /// The last finalized block the finality scan has read for the send `id`.
+    pub(super) async fn substrate_scanned_through(
+        &self,
+        id: &str,
+    ) -> Result<Option<u64>, SpectraBridgeError> {
+        let db = self.bound_database().await?;
+        let id = id.to_string();
+        Ok(
+            tokio::task::spawn_blocking(move || crate::wallet_db::send_scanned_through(&db, &id))
+                .await??,
+        )
     }
 }
 

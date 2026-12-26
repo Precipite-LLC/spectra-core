@@ -6,6 +6,7 @@ use crate::derivation::primitives::blake2b;
 use crate::send::error::SendError;
 use crate::send::keys::Ed25519Seed;
 use crate::send::stages::PreparedPayload;
+use crate::validation::address::{move_address, move_package_address};
 use base64::{Engine, engine::general_purpose::STANDARD};
 
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -37,8 +38,8 @@ pub(crate) fn prepare_transfer(
     coins: &[GasCoin],
     last_epoch: Option<u64>,
 ) -> Result<PreparedSuiTransfer, SendError> {
-    let sender = bcs::address(from)?;
-    let to = bcs::address(to)?;
+    let sender = move_address(from)?;
+    let to = move_address(to)?;
     if amount == 0 || gas_budget == 0 || gas_price == 0 || coins.is_empty() || coins.len() > 256 {
         return Err(SendError::Invalid(
             "invalid Sui amount or gas payment".into(),
@@ -202,8 +203,8 @@ pub(crate) async fn prepare_native_transfer(
     gas_budget: u64,
     last_epoch: u64,
 ) -> Result<PreparedSuiTransfer, SendError> {
-    bcs::address(from)?;
-    bcs::address(to)?;
+    move_address(from)?;
+    move_address(to)?;
     if mist == 0 || gas_budget == 0 {
         return Err(SendError::Invalid(
             "Sui amount and gas budget must be positive".into(),
@@ -226,7 +227,7 @@ pub(crate) async fn prepare_native_transfer(
                 .checked_add(coin.balance)
                 .ok_or_else(|| SendError::Invalid("Sui coin balance overflow".into()))?;
             coins.push(GasCoin {
-                id: bcs::address(&coin.object_id)?,
+                id: move_address(&coin.object_id)?,
                 version: coin.version,
                 digest: coin.digest,
                 balance: coin.balance,
@@ -298,7 +299,7 @@ pub(crate) async fn owned_coins(
             .await?;
         for coin in page.coins {
             coins.push(GasCoin {
-                id: bcs::address(&coin.object_id)?,
+                id: move_address(&coin.object_id)?,
                 version: coin.version,
                 digest: coin.digest,
                 balance: coin.balance,
@@ -339,7 +340,7 @@ pub(crate) async fn select_coins(
                 .checked_add(coin.balance)
                 .ok_or_else(|| SendError::invalid("Sui coin balance overflow"))?;
             coins.push(GasCoin {
-                id: bcs::address(&coin.object_id)?,
+                id: move_address(&coin.object_id)?,
                 version: coin.version,
                 digest: coin.digest,
                 balance: coin.balance,
@@ -379,8 +380,8 @@ pub(crate) fn prepare_coin_transfer(
     tokens: &[GasCoin],
     last_epoch: Option<u64>,
 ) -> Result<PreparedSuiTransfer, SendError> {
-    let sender = bcs::address(from)?;
-    let recipient = bcs::address(to)?;
+    let sender = move_address(from)?;
+    let recipient = move_address(to)?;
     if amount == 0
         || gas_budget == 0
         || gas_price == 0
@@ -543,7 +544,7 @@ pub(crate) fn prepare_coin_merge(
     merged: &[GasCoin],
     last_epoch: Option<u64>,
 ) -> Result<PreparedSuiTransfer, SendError> {
-    let sender = bcs::address(from)?;
+    let sender = move_address(from)?;
     let native = merged.is_empty();
     if gas_budget == 0
         || gas_price == 0
@@ -652,7 +653,7 @@ pub(crate) fn prepare_staking_data(
     gas: &[GasCoin],
     last_epoch: Option<u64>,
 ) -> Result<PreparedSuiTransfer, SendError> {
-    let sender = bcs::address(owner)?;
+    let sender = move_address(owner)?;
     let (package, system, version) = crate::registry::Chain::Sui
         .sui_staking_system()
         .map_err(SendError::invalid)?;
@@ -687,7 +688,7 @@ pub(crate) fn prepare_staking_data(
     let mut bytes = vec![0, 0];
     bcs::uleb(if validator.is_some() { 3 } else { 2 }, &mut bytes);
     bytes.extend([1, 1]); // CallArg::Object(SharedObject)
-    bytes.extend(bcs::address(system)?);
+    bytes.extend(move_package_address(system)?);
     bytes.extend(version.to_le_bytes());
     bytes.push(1);
     let mut objects = gas.to_vec();
@@ -695,7 +696,7 @@ pub(crate) fn prepare_staking_data(
         bytes.push(0);
         bcs::bytes(&amount.to_le_bytes(), &mut bytes);
         bytes.push(0);
-        bcs::bytes(&bcs::address(validator)?, &mut bytes);
+        bcs::bytes(&move_address(validator)?, &mut bytes);
         bytes.push(2); // two commands
         bytes.extend([2, 0, 1]);
         input(1, &mut bytes); // SplitCoins(GasCoin,[Input(1)])
@@ -706,7 +707,7 @@ pub(crate) fn prepare_staking_data(
     } else {
         let (id, object) = staked.ok_or_else(|| SendError::invalid("Missing StakedSui object"))?;
         let coin = GasCoin {
-            id: bcs::address(id)?,
+            id: move_address(id)?,
             version: object.version,
             digest: object.digest,
             balance: object.principal,
@@ -721,7 +722,7 @@ pub(crate) fn prepare_staking_data(
         ("request_withdraw_stake", vec![vec![1, 0, 0], vec![1, 1, 0]])
     };
     bytes.push(0); // Command::MoveCall
-    bytes.extend(bcs::address(package)?);
+    bytes.extend(move_package_address(package)?);
     bcs::bytes(b"sui_system", &mut bytes);
     bcs::bytes(function.as_bytes(), &mut bytes);
     bytes.push(0);
@@ -892,12 +893,12 @@ mod token_tests {
         }
         let sender = fixtures["sui"][0]["sender"].as_str().unwrap();
         assert!(
-            prepare_coin_transfer(sender, "0x22", 1, 10000000, 1000, &gas, &gas, None).is_err()
+            prepare_coin_transfer(sender, sender, 1, 10000000, 1000, &gas, &gas, None).is_err()
         );
         assert!(
             prepare_coin_transfer(
                 sender,
-                "0x22",
+                sender,
                 200000000,
                 10000000,
                 1000,

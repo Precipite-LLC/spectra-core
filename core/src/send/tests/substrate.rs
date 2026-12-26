@@ -60,7 +60,7 @@ fn native_transfers_match_polkadot_js_on_every_network() {
         );
         for case in vectors["cases"].as_array().unwrap() {
             let amount: u128 = case["amount"].as_str().unwrap().parse().unwrap();
-            let prepared = PreparedPolkadotTransaction {
+            let prepared = PreparedSubstrateTransaction {
                 call_data: native_transfer_call(&runtime, &recipient, amount),
                 runtime: runtime.clone(),
                 sender,
@@ -146,7 +146,7 @@ fn multisig_approvals_sign_the_metadata_hash_as_polkadot_js_does() {
             ),
             "{chain}"
         );
-        let prepared = PreparedPolkadotTransaction {
+        let prepared = PreparedSubstrateTransaction {
             runtime,
             sender,
             call_data: bytes(&vector["call"]),
@@ -171,4 +171,34 @@ fn multisig_approvals_sign_the_metadata_hash_as_polkadot_js_does() {
             "{chain}"
         );
     }
+}
+
+/// Each era @polkadot/types builds from a period and a block, decoded
+/// back from its bytes (`substrate-transfers.json`, from
+/// tests/vectors/generate-substrate-transfer-vectors.cjs): the period
+/// rounded and clamped, the phase quantized above 4096, and the birth.
+#[test]
+fn eras_encode_as_polkadot_js_does() {
+    let fixture: Value = serde_json::from_str(include_str!(
+        "../../../tests/fixtures/substrate-transfers.json"
+    ))
+    .unwrap();
+    let eras = fixture["eras"].as_array().unwrap();
+    for vector in eras {
+        let number = |key: &str| vector[key].as_u64().unwrap();
+        let era = MortalEra::new(number("requestedPeriod"), number("current"));
+        let context = format!("{vector}");
+        assert_eq!(
+            format!("0x{}", hex::encode(era.encode())),
+            vector["encoded"],
+            "{context}"
+        );
+        assert_eq!(
+            (era.period, era.phase),
+            (number("period"), number("phase")),
+            "{context}"
+        );
+        assert_eq!(era.birth(number("current")), number("birth"), "{context}");
+    }
+    assert!(eras.len() >= 12);
 }

@@ -1,6 +1,5 @@
 //! Bitcoin's legacy wire format, shared by every chain that inherited it.
 //!
-//! `varint` had nine identical copies across this folder and `dsha256` six.
 //! A txid arrives parsed as [`Txid`], so a bad one is refused where it is read,
 //! never swallowed into an empty prevout here.
 
@@ -16,15 +15,6 @@ pub(crate) fn varint(n: usize) -> Vec<u8> {
 /// SHA-256 applied twice — Bitcoin's `HASH256`.
 pub(crate) fn dsha256(data: &[u8]) -> [u8; 32] {
     Sha256::digest(Sha256::digest(data)).into()
-}
-
-/// `OP_DUP OP_HASH160 <20-byte hash> OP_EQUALVERIFY OP_CHECKSIG`.
-pub(crate) fn p2pkh_script(hash: &[u8; 20]) -> Vec<u8> {
-    let mut script = vec![0x76u8, 0xa9, 0x14];
-    script.extend_from_slice(hash);
-    script.push(0x88);
-    script.push(0xac);
-    script
 }
 
 /// `<sig> <pubkey>`, each behind its own length byte. Both are well under the
@@ -89,21 +79,13 @@ mod tests {
     }
 
     #[test]
-    fn a_p2pkh_script_is_twenty_five_bytes() {
-        let script = p2pkh_script(&[0x11; 20]);
-        assert_eq!(script.len(), 25);
-        assert_eq!(&script[..3], &[0x76, 0xa9, 0x14]);
-        assert_eq!(&script[23..], &[0x88, 0xac]);
-    }
-
-    #[test]
     fn a_transaction_frames_its_inputs_and_outputs() {
         let txid = "00000000000000000000000000000000000000000000000000000000000000ff"
             .parse()
             .unwrap();
         let input = build_input(&txid, 1, &[0xaa], 0xffff_ffff);
         assert_eq!(input[0], 0xff, "an outpoint carries its txid reversed");
-        let raw = build_tx(&[input], &[(p2pkh_script(&[0x22; 20]), 1_000)]);
+        let raw = build_tx(&[input], &[(vec![0x22; 25], 1_000)]);
         assert_eq!(&raw[..4], &1u32.to_le_bytes());
         assert_eq!(raw[4], 1, "one input");
         assert_eq!(&raw[raw.len() - 4..], &0u32.to_le_bytes(), "locktime");

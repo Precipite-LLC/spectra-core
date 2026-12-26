@@ -85,6 +85,9 @@ pub(crate) struct CardanoProtocolParams {
     pub max_tx_size: u64,
     /// The most bytes one output's value may take.
     pub max_value_size: u64,
+    /// Lovelace a stake key's registration pays, refunded when it is
+    /// deregistered.
+    pub stake_key_deposit: u64,
 }
 
 /// The most `txFeePerByte`, `txFeeFixed`, `minFeeRefScriptCostPerByte` and
@@ -103,14 +106,8 @@ const MAX_COINS_PER_UTXO_BYTE: u64 = 6_500;
 /// The parameters in an `epoch_params` row, each fee parameter refused
 /// above its ceiling.
 fn protocol_params(row: &serde_json::Value) -> Result<CardanoProtocolParams, ApiError> {
-    // Koios writes some of these as numbers and some as strings.
-    let field = |name: &str| {
-        let value = &row[name];
-        value
-            .as_u64()
-            .or_else(|| value.as_str().and_then(|text| text.parse().ok()))
-            .or_decode("Koios: missing protocol parameter")
-    };
+    let field =
+        |name: &str| whole_number(&row[name]).or_decode("Koios: missing protocol parameter");
     let bounded = |name: &str, parameter: &str, ceiling: u64| {
         let value = field(name)?;
         if value > ceiling {
@@ -135,6 +132,7 @@ fn protocol_params(row: &serde_json::Value) -> Result<CardanoProtocolParams, Api
         )?,
         max_tx_size: field("max_tx_size")?,
         max_value_size: field("max_val_size")?,
+        stake_key_deposit: field("key_deposit")?,
     })
 }
 
@@ -162,9 +160,16 @@ fn script_size(script: &serde_json::Value) -> Option<u64> {
 
 // ── Koios response types (shared within the chain module)
 
-#[derive(Debug, Deserialize)]
-pub(crate) struct KoiosAddressInfo {
-    pub(crate) balance: String,
+/// A whole number Koios answers with, which it writes as a JSON number in
+/// some fields and as a string of digits in others.
+fn whole_number(value: &serde_json::Value) -> Option<u64> {
+    value.as_u64().or_else(|| value.as_str()?.parse().ok())
+}
+
+/// [`whole_number`] as a field of a response type.
+fn read_whole_number<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<u64, D::Error> {
+    whole_number(&serde_json::Value::deserialize(deserializer)?)
+        .ok_or_else(|| serde::de::Error::custom("not a whole number"))
 }
 
 #[derive(Debug, Deserialize)]
@@ -172,12 +177,26 @@ pub(crate) struct KoiosUtxo {
     pub(crate) address: String,
     pub(crate) tx_hash: String,
     pub(crate) tx_index: u32,
-    pub(crate) value: String,
+    #[serde(deserialize_with = "read_whole_number")]
+    pub(crate) value: u64,
     pub(crate) asset_list: Vec<CardanoAsset>,
     #[serde(default)]
     pub(crate) reference_script: Option<serde_json::Value>,
     #[serde(default)]
     pub(crate) is_spent: bool,
+}
+
+impl From<KoiosUtxo> for CardanoUtxo {
+    fn from(utxo: KoiosUtxo) -> Self {
+        Self {
+            address: utxo.address,
+            tx_hash: utxo.tx_hash,
+            tx_index: utxo.tx_index,
+            lovelace: utxo.value,
+            assets: utxo.asset_list,
+            script_size: utxo.reference_script.as_ref().map_or(Some(0), script_size),
+        }
+    }
 }
 
 #[derive(Debug, Deserialize)]
@@ -193,8 +212,8 @@ pub(crate) struct KoiosTxInfo {
     pub(crate) block_height: u64,
     #[serde(default)]
     pub(crate) tx_timestamp: Option<u64>,
-    #[serde(default)]
-    pub(crate) fee: String,
+    #[serde(deserialize_with = "read_whole_number")]
+    pub(crate) fee: u64,
     #[serde(default)]
     pub(crate) inputs: Vec<KoiosTxIo>,
     #[serde(default)]
@@ -204,7 +223,8 @@ pub(crate) struct KoiosTxInfo {
 #[derive(Debug, Deserialize)]
 pub(crate) struct KoiosTxIo {
     pub(crate) payment_addr: KoiosPaymentAddr,
-    pub(crate) value: String,
+    #[serde(deserialize_with = "read_whole_number")]
+    pub(crate) value: u64,
     #[serde(default)]
     pub(crate) asset_list: Vec<CardanoAsset>,
 }
@@ -226,21 +246,20 @@ fn cardano_history_from_transactions(
     smart_wallet: Option<(&str, &std::collections::BTreeSet<[u8; 28]>)>,
     decimals: &std::collections::HashMap<CardanoAssetId, u8>,
 ) -> Result<Vec<CardanoHistoryEntry>, ApiError> {
-    let paid = |ios: &[KoiosTxIo]| -> Result<Vec<u64>, ApiError> {
+    let paid = |ios: &[KoiosTxIo]| -> Vec<u64> {
         ios.iter()
             .filter(|io| owned.contains(&io.payment_addr.bech32))
-            .map(|io| io.value.parse().ok().or_decode("Koios lovelace value"))
+            .map(|io| io.value)
             .collect()
     };
     // Koios lists only transactions already in a block.
     let mut entries = Vec::new();
     for tx in txs {
         let net = crate::api::history_page::net_change(
-            paid(&tx.outputs)?,
-            paid(&tx.inputs)?,
+            paid(&tx.outputs),
+            paid(&tx.inputs),
             "Koios history",
         )?;
-        let fee_lovelace: u64 = tx.fee.parse().ok().or_decode("Koios transaction fee")?;
         let mut assets: std::collections::BTreeMap<CardanoAssetId, i128> = Default::default();
         for (ios, sign) in [(&tx.outputs, 1i128), (&tx.inputs, -1)] {
             for io in ios {
@@ -270,7 +289,7 @@ fn cardano_history_from_transactions(
             block: tx.block_height.to_string(),
             is_incoming,
             amount_lovelace,
-            fee_lovelace,
+            fee_lovelace: tx.fee,
             contract: None,
             amount_display: None,
         };
@@ -353,7 +372,7 @@ fn cardano_nft(info: &serde_json::Value, id: &CardanoAssetId) -> Option<CardanoN
             name: named(name),
         });
     }
-    if info["total_supply"].as_str() != Some("1") {
+    if whole_number(&info["total_supply"]) != Some(1) {
         return None;
     }
     let keyed = |map: &serde_json::Value, bytes: &[u8], text: Option<&str>| {
@@ -864,12 +883,7 @@ impl KoiosClient {
             if !addresses.contains(&address_key(&row)?) {
                 return Err(ApiError::decode("Koios: an address not asked for"));
             }
-            let row: KoiosAddressInfo = serde_json::from_value(row)?;
-            let balance: u64 = row
-                .balance
-                .parse()
-                .ok()
-                .or_decode("Koios address balance")?;
+            let balance = whole_number(&row["balance"]).or_decode("Koios address balance")?;
             lovelace = lovelace
                 .checked_add(balance)
                 .or_decode("Koios address balance overflow")?;
@@ -880,7 +894,7 @@ impl KoiosClient {
     /// Every unspent output of `addresses`, with the address and assets each
     /// holds, read in pages.
     pub async fn fetch_utxos(&self, addresses: &[String]) -> Result<Vec<CardanoUtxo>, ApiError> {
-        let utxos = self
+        let rows = self
             .post_outputs(
                 &Question {
                     path: "/address_utxos",
@@ -889,29 +903,21 @@ impl KoiosClient {
                 },
                 addresses,
             )
-            .await?
-            .into_iter()
-            .map(serde_json::from_value::<KoiosUtxo>)
-            .collect::<Result<Vec<_>, _>>()?;
-        utxos
-            .into_iter()
-            .filter(|u| !u.is_spent)
-            .map(|u| {
-                if !addresses.contains(&u.address) {
-                    return Err(ApiError::decode(
-                        "Koios: an output of an address not asked for",
-                    ));
-                }
-                Ok(CardanoUtxo {
-                    address: u.address,
-                    tx_hash: u.tx_hash,
-                    tx_index: u.tx_index,
-                    lovelace: u.value.parse().map_err(ApiError::decode)?,
-                    assets: u.asset_list,
-                    script_size: u.reference_script.as_ref().map_or(Some(0), script_size),
-                })
-            })
-            .collect::<Result<Vec<_>, ApiError>>()
+            .await?;
+        let mut utxos = Vec::new();
+        for row in rows {
+            let utxo: KoiosUtxo = serde_json::from_value(row)?;
+            if utxo.is_spent {
+                continue;
+            }
+            if !addresses.contains(&utxo.address) {
+                return Err(ApiError::decode(
+                    "Koios: an output of an address not asked for",
+                ));
+            }
+            utxos.push(utxo.into());
+        }
+        Ok(utxos)
     }
 
     /// The outputs `references` name, `hash#index` each, with whether each
@@ -933,18 +939,9 @@ impl KoiosClient {
         .await?
         .into_values()
         .map(|row| {
-            let row: KoiosUtxo = serde_json::from_value(row)?;
-            Ok((
-                CardanoUtxo {
-                    address: row.address,
-                    tx_hash: row.tx_hash,
-                    tx_index: row.tx_index,
-                    lovelace: row.value.parse().map_err(ApiError::decode)?,
-                    assets: row.asset_list,
-                    script_size: row.reference_script.as_ref().map_or(Some(0), script_size),
-                },
-                row.is_spent,
-            ))
+            let utxo: KoiosUtxo = serde_json::from_value(row)?;
+            let spent = utxo.is_spent;
+            Ok((utxo.into(), spent))
         })
         .collect()
     }
@@ -1018,12 +1015,7 @@ impl KoiosClient {
         let genesis: Vec<serde_json::Value> = self.get("/genesis").await?;
         let magic = genesis
             .first()
-            .and_then(|row| row.get("networkmagic"))
-            .and_then(|magic| {
-                magic
-                    .as_u64()
-                    .or_else(|| magic.as_str().and_then(|text| text.parse().ok()))
-            })
+            .and_then(|row| whole_number(&row["networkmagic"]))
             .or_decode("Koios genesis: missing network magic")?;
         if magic != chain.cardano_network_magic().map_err(ApiError::invalid)? {
             return Err(ApiError::wrong_network(
@@ -1033,26 +1025,13 @@ impl KoiosClient {
         Ok(())
     }
 
-    /// The latest epoch's fee, output and size parameters, refused above
-    /// the ceilings [`protocol_params`] holds them to.
+    /// What the latest epoch asks of a transaction, its fee parameters
+    /// refused above the ceilings [`protocol_params`] holds them to.
     pub(crate) async fn fetch_protocol_params(&self) -> Result<CardanoProtocolParams, ApiError> {
         let rows: Vec<serde_json::Value> = self
             .get("/epoch_params?order=epoch_no.desc&limit=1")
             .await?;
         protocol_params(rows.first().or_decode("Koios: no epoch parameters")?)
-    }
-
-    /// The deposit a stake key's registration pays, in lovelace, from the
-    /// latest epoch's parameters.
-    pub(crate) async fn fetch_stake_key_deposit(&self) -> Result<u64, ApiError> {
-        let rows: Vec<serde_json::Value> = self
-            .get("/epoch_params?order=epoch_no.desc&limit=1")
-            .await?;
-        let value = &rows.first().or_decode("Koios: no epoch parameters")?["key_deposit"];
-        value
-            .as_u64()
-            .or_else(|| value.as_str().and_then(|text| text.parse().ok()))
-            .or_decode("Koios: missing key deposit")
     }
 
     /// Each asset's decimals (see [`Self::fetch_asset_info`]).
@@ -1409,10 +1388,7 @@ impl KoiosClient {
         for row in rows {
             let lovelace = |field: &str| match &row[field] {
                 serde_json::Value::Null => Ok(0),
-                value => value
-                    .as_str()
-                    .and_then(|text| text.parse::<u64>().ok())
-                    .or_decode("Koios pool: invalid amount"),
+                value => whole_number(value).or_decode("Koios pool: invalid amount"),
             };
             pools.push(CardanoPool {
                 id: row["pool_id_bech32"]
@@ -1463,9 +1439,7 @@ impl KoiosClient {
                     active: row["active"]
                         .as_bool()
                         .or_decode("Koios DRep: invalid status")?,
-                    voting_power: row["amount"]
-                        .as_str()
-                        .and_then(|text| text.parse().ok())
+                    voting_power: whole_number(&row["amount"])
                         .or_decode("Koios DRep: invalid voting power")?,
                     name: None,
                     id,
@@ -1624,12 +1598,8 @@ fn cardano_stake_account(
             )),
         }
     };
-    let lovelace = |field: &str| -> Result<u64, ApiError> {
-        row[field]
-            .as_str()
-            .and_then(|lovelace| lovelace.parse().ok())
-            .or_decode("Koios account: invalid amount")
-    };
+    let lovelace =
+        |field: &str| whole_number(&row[field]).or_decode("Koios account: invalid amount");
     Ok(CardanoStakeAccount {
         registered,
         rewards_available: lovelace("rewards_available")?,
@@ -1806,20 +1776,39 @@ mod history_tests {
     /// read as 0.
     #[test]
     fn a_malformed_value_or_fee_is_refused_rather_than_read_as_zero() {
-        for (value, fee) in [("1x", "170000"), ("2000000", "")] {
-            let txs: Vec<KoiosTxInfo> = serde_json::from_value(serde_json::json!([{
+        let read = |value: &str, fee: &str| {
+            serde_json::from_value::<KoiosTxInfo>(serde_json::json!({
                 "tx_hash": "bad", "block_height": 1, "tx_timestamp": 100, "fee": fee,
                 "inputs": [{"payment_addr": {"bech32": THEM}, "value": "9000000"}],
                 "outputs": [{"payment_addr": {"bech32": ME}, "value": value}]
-            }]))
-            .unwrap();
-            assert!(
-                matches!(
-                    cardano_history_from_transactions(txs, &[ME.into()], None, &Default::default()),
-                    Err(ApiError::Decode(_))
-                ),
-                "{value} {fee}"
-            );
+            }))
+        };
+        assert!(read("2000000", "170000").is_ok());
+        assert!(read("1x", "170000").is_err());
+        assert!(read("2000000", "").is_err());
+        let unsaid = serde_json::json!({"tx_hash": "bad", "tx_timestamp": 100});
+        assert!(serde_json::from_value::<KoiosTxInfo>(unsaid).is_err());
+    }
+
+    /// Koios writes a whole number as a JSON number or a string of digits,
+    /// and either is read; anything else is none.
+    #[test]
+    fn a_whole_number_is_read_in_either_spelling() {
+        use serde_json::json;
+        for (value, read) in [
+            (json!(4310), Some(4_310)),
+            (json!("4310"), Some(4_310)),
+            (json!(u64::MAX), Some(u64::MAX)),
+            (json!(u64::MAX.to_string()), Some(u64::MAX)),
+            (json!("18446744073709551616"), None),
+            (json!(-1), None),
+            (json!("-1"), None),
+            (json!(1.5), None),
+            (json!("1.5"), None),
+            (json!(""), None),
+            (json!(null), None),
+        ] {
+            assert_eq!(whole_number(&value), read, "{value}");
         }
     }
 
@@ -1917,8 +1906,8 @@ mod history_tests {
     #[test]
     fn amounts_that_overflow_are_refused() {
         let max = u64::MAX.to_string();
-        let tx = |value: &str, quantity: &str| -> Vec<KoiosTxInfo> {
-            serde_json::from_value(serde_json::json!([{
+        let tx = |value: &str, quantity: &str| -> Result<Vec<KoiosTxInfo>, ApiError> {
+            Ok(serde_json::from_value(serde_json::json!([{
                 "tx_hash": "t", "block_height": 1, "tx_timestamp": 1, "fee": "1",
                 "outputs": [
                     {"payment_addr": {"bech32": ME}, "value": value, "asset_list": [
@@ -1926,11 +1915,11 @@ mod history_tests {
                     ]},
                     {"payment_addr": {"bech32": ME}, "value": value}
                 ]
-            }]))
-            .unwrap()
+            }]))?)
         };
-        let read =
-            |txs| cardano_history_from_transactions(txs, &[ME.into()], None, &Default::default());
+        let read = |txs: Result<Vec<KoiosTxInfo>, ApiError>| {
+            cardano_history_from_transactions(txs?, &[ME.into()], None, &Default::default())
+        };
         assert!(read(tx("1", "1")).is_ok());
         assert!(read(tx(&max, "1")).is_err());
         assert!(read(tx("340282366920938463463374607431768211455", "1")).is_err());
@@ -2482,7 +2471,12 @@ mod paging_tests {
     /// details is an error rather than a gap.
     #[tokio::test]
     async fn a_history_of_many_addresses_is_one_list() {
-        let addresses: Vec<String> = (1..=120).map(long_address).collect();
+        // A Byron address first: it has no smart wallet to read beside it.
+        let addresses: Vec<String> = std::iter::once(
+            "FHnt4NL7yPYBmmHUX5URkTbcvce1idt6BLb34NncTNqz6yMVfKgQ3YYTbCspFQE".into(),
+        )
+        .chain((1..=120).map(long_address))
+        .collect();
         let page = async |unknown: Vec<serde_json::Value>, cursor: Option<&str>| {
             let server = keyed_node(5_120, 1000, unknown).await;
             KoiosClient::new(Arc::new(vec![server.uri()]))
@@ -2682,7 +2676,7 @@ mod stake_account_tests {
         assert!(cardano_stake_account(&[row.clone(), row.clone()], STAKE).is_err());
         for (field, value) in [
             ("status", json!("retired")),
-            ("rewards_available", json!(1000000)),
+            ("rewards_available", json!("1.5")),
             ("delegated_pool", json!(7)),
         ] {
             let mut bad = row.clone();
@@ -2799,7 +2793,8 @@ mod protocol_params_tests {
     fn mainnet() -> serde_json::Value {
         json!({"epoch_no": 674, "min_fee_a": 44, "min_fee_b": 155381,
             "min_fee_ref_script_cost_per_byte": 15,
-            "coins_per_utxo_size": "4310", "max_tx_size": 16384, "max_val_size": 5000})
+            "coins_per_utxo_size": "4310", "max_tx_size": 16384, "max_val_size": 5000,
+            "key_deposit": "2000000"})
     }
 
     /// A fee parameter one server states is paid as written: each is read up
@@ -2816,6 +2811,7 @@ mod protocol_params_tests {
                 coins_per_utxo_byte: 4_310,
                 max_tx_size: 16_384,
                 max_value_size: 5_000,
+                stake_key_deposit: 2_000_000,
             }
         );
         for (name, ceiling) in [

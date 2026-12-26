@@ -8,6 +8,8 @@ use crate::derivation::types::{BitcoinScriptType, Wants};
 use crate::registry::Chain;
 use ed25519_dalek::SigningKey;
 
+mod peercoin;
+
 const MNEMONIC: &str =
     "abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon about";
 const ALL_ALL: &str = "all all all all all all all all all all all all";

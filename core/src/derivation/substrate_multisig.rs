@@ -17,6 +17,16 @@ use crate::registry::Chain;
 /// `MaxSignatories`, read again from the runtime before each approval.
 pub(crate) const MAX_SIGNATORIES: usize = 100;
 
+/// The id of the account of `signatories`, sorted, and `threshold`:
+/// `blake2_256("modlpy/utilisuba" ‖ (signatories, threshold))`,
+/// SCALE-encoded.
+pub(crate) fn account_id(signatories: &[[u8; 32]], threshold: u16) -> [u8; 32] {
+    crate::derivation::primitives::blake2b::<32>(&[
+        b"modlpy/utilisuba",
+        &(signatories, threshold).encode(),
+    ])
+}
+
 #[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 struct Written {
@@ -99,13 +109,8 @@ impl SubstrateMultisig {
         crate::derivation::primitives::encode_ss58(account, self.prefix)
     }
 
-    /// The account id: `blake2_256("modlpy/utilisuba" ‖ (signatories,
-    /// threshold))`, SCALE-encoded, the signatories sorted.
     pub(crate) fn account_id(&self) -> [u8; 32] {
-        crate::derivation::primitives::blake2b::<32>(&[
-            b"modlpy/utilisuba",
-            &(&self.signatories, self.threshold).encode(),
-        ])
+        account_id(&self.signatories, self.threshold)
     }
 
     pub(crate) fn address(&self) -> String {

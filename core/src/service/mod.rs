@@ -165,6 +165,8 @@ pub(crate) mod cardano_account;
 mod cip113_terms;
 mod wallet_held_tokens;
 pub use wallet_held_tokens::WalletHeldToken;
+mod wallet_staking_rewards;
+pub use wallet_staking_rewards::StakingRewards;
 mod wallet_token_accounts;
 pub use wallet_token_accounts::EmptyTokenAccounts;
 mod wallet_trust_lines;

@@ -12,6 +12,7 @@ request fails the run.
 """
 import atexit
 import contextlib
+import hashlib
 import http.server
 import importlib.util
 import json
@@ -191,6 +192,48 @@ def segwit_script(address):
             bits -= 8
             program.append((value >> bits) & 0xff)
     return bytes([version + 0x50 if version else 0, len(program)] + program).hex()
+
+
+def txid(raw):
+    """A transaction's id as a node names it: the double SHA-256 of its
+    serialization without witnesses, byte-reversed."""
+    tx = bytes.fromhex(raw)
+    if tx[4:6] == b'\x00\x01':
+        def count(at):
+            first = tx[at]
+            size = {0xfd: 2, 0xfe: 4, 0xff: 8}.get(first, 0)
+            return (int.from_bytes(tx[at + 1:at + 1 + size], 'little') if size else first), at + 1 + size
+
+        inputs, at = count(6)
+        for _ in range(inputs):
+            script, at = count(at + 36)
+            at += script + 4
+        outputs, at = count(at)
+        for _ in range(outputs):
+            script, at = count(at + 8)
+            at += script
+        tx = tx[:4] + tx[6:at] + tx[-4:]
+    return hashlib.sha256(hashlib.sha256(tx).digest()).digest()[::-1].hex()
+
+
+def transaction(inputs, outputs):
+    """A version-2 transaction without witnesses: `inputs` are (txid,
+    vout), `outputs` (script hex, value)."""
+    raw = (2).to_bytes(4, 'little') + bytes([len(inputs)])
+    for spent, vout in inputs:
+        raw += bytes.fromhex(spent)[::-1] + vout.to_bytes(4, 'little') + b'\x00' + b'\xfd\xff\xff\xff'
+    raw += bytes([len(outputs)])
+    for script, value in outputs:
+        raw += value.to_bytes(8, 'little') + bytes([len(script) // 2]) + bytes.fromhex(script)
+    return (raw + (0).to_bytes(4, 'little')).hex()
+
+
+def coin(serial, vout, script, value):
+    """A coin of `value` paying `script` (hex), the last output of a
+    transaction of its own that `serial` tells from another's: its (txid,
+    vout, value), and the bytes a node serves that transaction by."""
+    raw = transaction([(f'{serial:02x}' * 32, 0)], [('', 0)] * vout + [(script, value)])
+    return (txid(raw), vout, value), raw
 
 
 def unisat_available(address, held):

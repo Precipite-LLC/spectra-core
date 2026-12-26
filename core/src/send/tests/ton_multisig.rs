@@ -130,6 +130,12 @@ fn orders_and_bodies_encode_as_ton_core_does() {
         TonTransferOrder::decode(&long.order().unwrap()).unwrap(),
         long
     );
+    // A transfer of nothing is no order.
+    let nothing = TonTransferOrder {
+        nanotons: 0,
+        ..plain
+    };
+    assert!(nothing.order().is_err());
     // A proposal is no order; nor is a transfer under another key.
     assert!(TonTransferOrder::decode(&proposal).is_err());
     let mut action = Cell::default();

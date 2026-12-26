@@ -20,7 +20,9 @@ use crate::send::stages::{
 use crate::send::zcash_shielded::PreparedZcashShielded;
 use crate::store::state::{WalletSigning, WalletState};
 use crate::store::wallet_domain::TransactionKind;
-use crate::wallet_db::zcash::{ZcashDb, open_zcash_db, zcash_db_path};
+use crate::wallet_db::zcash::{
+    ZcashDb, file_at, keep_zcash_files, open_zcash_db, shielded_transactions, zcash_db_path,
+};
 use zcash_client_backend::data_api::chain::{
     BlockSource, ChainState, CommitmentTreeRoot, error::Error as ChainError, scan_cached_blocks,
 };
@@ -225,6 +227,51 @@ fn unified_address(db: &ZcashDb, network: &Network) -> Result<Option<String>, Sp
     Ok(Some(address.encode(network)))
 }
 
+/// A wallet's shielded database, opened once for a sync batch, whose steps
+/// between requests each run on it in a blocking task.
+struct ShieldedDb {
+    path: std::path::PathBuf,
+    /// The file it opened at `path`.
+    file: Option<(u64, u64)>,
+    db: Arc<std::sync::Mutex<ZcashDb>>,
+}
+
+impl ShieldedDb {
+    async fn open(path: std::path::PathBuf, network: Network) -> Result<Self, SpectraBridgeError> {
+        let opened = path.clone();
+        let (db, file) = tokio::task::spawn_blocking(move || {
+            let _kept = keep_zcash_files();
+            let db = open_zcash_db(&opened, network)?;
+            Ok::<_, SpectraBridgeError>((db, file_at(&opened)))
+        })
+        .await??;
+        Ok(Self {
+            path,
+            file,
+            db: Arc::new(std::sync::Mutex::new(db)),
+        })
+    }
+
+    /// Run `f` on the database, refused once its file is gone or another is
+    /// in its place: the wallet was removed, or is to be scanned again from
+    /// nothing.
+    async fn run<T: Send + 'static>(
+        &self,
+        f: impl FnOnce(&mut ZcashDb) -> Result<T, SpectraBridgeError> + Send + 'static,
+    ) -> Result<T, SpectraBridgeError> {
+        let (path, file, db) = (self.path.clone(), self.file, self.db.clone());
+        tokio::task::spawn_blocking(move || {
+            let _kept = keep_zcash_files();
+            if file.is_none() || file_at(&path) != file {
+                return Err(internal("Wallet data removed during the shielded scan"));
+            }
+            let mut db = db.lock().map_err(internal)?;
+            f(&mut db)
+        })
+        .await?
+    }
+}
+
 fn decimal(zatoshis: zcash_protocol::value::Zatoshis) -> String {
     crate::amount::decimal::from_units(
         u128::from(u64::from(zatoshis)),
@@ -242,86 +289,14 @@ fn shielded_history(
     path: &std::path::Path,
     chain: Chain,
 ) -> Result<Vec<crate::service::network_history::NormalizedHistoryItem>, SpectraBridgeError> {
-    let conn = rusqlite::Connection::open(path).map_err(internal)?;
-    let mut statement = conn
-        .prepare(
-            "SELECT t.txid, t.mined_height, t.block_time, t.is_shielding, t.expired_unmined,
-                (SELECT IFNULL(SUM(o.value), 0) FROM v_tx_outputs o
-                  WHERE o.txid = t.txid AND o.to_account_uuid = t.account_uuid
-                    AND o.output_pool != 0 AND IFNULL(o.is_change, 0) = 0),
-                (SELECT IFNULL(SUM(o.value), 0) FROM v_tx_outputs o
-                  WHERE o.txid = t.txid AND o.to_account_uuid = t.account_uuid
-                    AND o.output_pool != 0),
-                (SELECT IFNULL(SUM(o.value), 0) FROM v_tx_outputs o
-                  WHERE o.txid = t.txid AND o.from_account_uuid = t.account_uuid
-                    AND (o.to_account_uuid IS NULL OR o.to_account_uuid != t.account_uuid
-                         OR o.output_pool = 0)
-                    AND IFNULL(o.is_change, 0) = 0
-                    AND IFNULL(o.recipient_key_scope, -1) != ?1),
-                (SELECT o.to_address FROM v_tx_outputs o
-                  WHERE o.txid = t.txid AND o.from_account_uuid = t.account_uuid
-                    AND (o.to_account_uuid IS NULL OR o.to_account_uuid != t.account_uuid
-                         OR o.output_pool = 0)
-                    AND IFNULL(o.is_change, 0) = 0
-                    AND IFNULL(o.recipient_key_scope, -1) != ?1
-                  ORDER BY o.output_index LIMIT 1),
-                (SELECT o.memo FROM v_tx_outputs o
-                  WHERE o.txid = t.txid AND o.to_account_uuid = t.account_uuid
-                    AND o.output_pool != 0 AND IFNULL(o.is_change, 0) = 0
-                    AND substr(o.memo, 1, 1) < x'F5'
-                  ORDER BY o.output_index LIMIT 1),
-                (SELECT o.memo FROM v_tx_outputs o
-                  WHERE o.txid = t.txid AND o.from_account_uuid = t.account_uuid
-                    AND (o.to_account_uuid IS NULL OR o.to_account_uuid != t.account_uuid)
-                    AND o.output_pool != 0 AND IFNULL(o.is_change, 0) = 0
-                    AND substr(o.memo, 1, 1) < x'F5'
-                  ORDER BY o.output_index LIMIT 1)
-             FROM v_transactions t",
-        )
-        .map_err(internal)?;
-    // A TEX payment's hop to the account's own ephemeral address moves
-    // nothing out of the wallet: the second transaction is the payment.
-    let rows = statement
-        .query_map([EPHEMERAL_KEY_SCOPE], |row| {
-            Ok((
-                row.get::<_, Vec<u8>>(0)?,
-                row.get::<_, Option<i64>>(1)?,
-                row.get::<_, Option<i64>>(2)?,
-                row.get::<_, Option<bool>>(3)?.unwrap_or(false),
-                row.get::<_, Option<bool>>(4)?.unwrap_or(false),
-                row.get::<_, i64>(5)?,
-                row.get::<_, i64>(6)?,
-                row.get::<_, i64>(7)?,
-                row.get::<_, Option<String>>(8)?,
-                row.get::<_, Option<Vec<u8>>>(9)?,
-                row.get::<_, Option<Vec<u8>>>(10)?,
-            ))
-        })
-        .map_err(internal)?;
     let mut items = Vec::new();
-    for row in rows {
-        let (
-            txid,
-            mined,
-            time,
-            shielding,
-            expired,
-            received,
-            received_all,
-            sent,
-            recipient,
-            received_memo,
-            sent_memo,
-        ) = row.map_err(internal)?;
-        let txid: [u8; 32] = txid
-            .try_into()
-            .map_err(|_| internal("zcash database: invalid txid"))?;
-        let txid = zcash_primitives::transaction::TxId::from_bytes(txid).to_string();
+    for transaction in shielded_transactions(path)? {
+        let txid = zcash_primitives::transaction::TxId::from_bytes(transaction.txid).to_string();
         // Core's status, not the wallet database's `TransactionStatus`.
         use crate::store::wallet_domain::TransactionStatus as Status;
-        let status = if mined.is_some() {
+        let status = if transaction.mined_height.is_some() {
             Status::Confirmed
-        } else if expired {
+        } else if transaction.expired {
             Status::Failed
         } else {
             Status::Pending
@@ -340,45 +315,43 @@ fn shielded_history(
                 ),
                 counterparty,
                 tx_hash: txid.clone(),
-                block_height: mined,
-                timestamp: time.map_or_else(crate::store::now_unix, |time| time as f64),
+                block_height: transaction.mined_height,
+                timestamp: transaction
+                    .block_time
+                    .map_or_else(crate::store::now_unix, |time| time as f64),
                 memo: memo.as_deref().and_then(text_memo),
             }
         };
-        if shielding {
-            if received_all > 0 {
+        if transaction.shielding {
+            if transaction.received_with_change > 0 {
                 items.push(item(
                     TransactionKind::Shield,
-                    received_all,
+                    transaction.received_with_change,
                     String::new(),
                     None,
                 ));
             }
             continue;
         }
-        if received > 0 {
+        if transaction.received > 0 {
             items.push(item(
                 TransactionKind::Receive,
-                received,
+                transaction.received,
                 String::new(),
-                received_memo,
+                transaction.received_memo,
             ));
         }
-        if sent > 0 {
+        if transaction.sent > 0 {
             items.push(item(
                 TransactionKind::Send,
-                sent,
-                recipient.unwrap_or_default(),
-                sent_memo,
+                transaction.sent,
+                transaction.recipient.unwrap_or_default(),
+                transaction.sent_memo,
             ));
         }
     }
     Ok(items)
 }
-
-/// zcash_client_sqlite's `key_scope` of an ephemeral transparent address
-/// (`KeyScope::Ephemeral`).
-const EPHEMERAL_KEY_SCOPE: i64 = 2;
 
 /// A stored memo's text: `None` for an empty memo, and for one that holds
 /// arbitrary data rather than UTF-8 (ZIP-302).
@@ -611,6 +584,7 @@ impl WalletService {
             let (wallet, network, path) = this.zcash_shielded_wallet(&wallet_id).await?;
             let restore_height = wallet.restore_height.unwrap_or_default();
             tokio::task::spawn_blocking(move || {
+                let _kept = keep_zcash_files();
                 let db = open_zcash_db(&path, network)?;
                 status_of(&db, &network, &wallet_id, restore_height)
             })
@@ -709,19 +683,15 @@ impl WalletService {
         crate::service::worker::run(async move {
             let (wallet, network, path) = this.zcash_shielded_wallet(&wallet_id).await?;
             spending_account(&wallet)?;
-            let prepared = this
-                .with_locked_zcash_db(&wallet, network, path.clone(), move |db| {
-                    Ok(crate::send::zcash_shielded::propose_shielding_all(
-                        db, &network,
-                    )?)
+            let (prepared, address) = this
+                .with_locked_zcash_db(&wallet, network, path, move |db| {
+                    let prepared =
+                        crate::send::zcash_shielded::propose_shielding_all(db, &network)?;
+                    let address = unified_address(db, &network)?
+                        .ok_or_else(|| internal("The shielded account has no address"))?;
+                    Ok((prepared, address))
                 })
                 .await?;
-            let address = tokio::task::spawn_blocking(move || {
-                let db = open_zcash_db(&path, network)?;
-                unified_address(&db, &network)
-            })
-            .await??
-            .ok_or_else(|| internal("The shielded account has no address"))?;
             let amount = crate::amount::decimal::from_units(u128::from(prepared.change_zat), 8);
             let operation = WalletOperation::ShieldTransparent {
                 amount: amount.clone(),
@@ -753,6 +723,7 @@ impl WalletService {
         let restore_height = wallet.restore_height.unwrap_or_default();
         let wallet_id = wallet_id.to_string();
         let status = tokio::task::spawn_blocking(move || {
+            let _kept = keep_zcash_files();
             let db = open_zcash_db(&path, network)?;
             status_of(&db, &network, &wallet_id, restore_height)
         })
@@ -792,6 +763,7 @@ impl WalletService {
             .lock_sender(wallet.chain_id, &format!("zcash-shielded:{}", wallet.id))
             .await?;
         tokio::task::spawn_blocking(move || {
+            let _kept = keep_zcash_files();
             let mut db = open_zcash_db(&path, network)?;
             f(&mut db)
         })
@@ -824,29 +796,24 @@ impl WalletService {
         let client = LightwalletdClient::new(Arc::new(endpoints));
         let mut session = client.session_on(chain).await?;
         let tip = session.tip;
-        let db_path = path.clone();
-        let stored = tokio::task::spawn_blocking(move || {
-            account_birthday(&open_zcash_db(&db_path, network)?)
-        })
-        .await??;
+        let db = ShieldedDb::open(path.clone(), network).await?;
+        let stored = db.run(|db| account_birthday(db)).await?;
         let birthday = batch_birthday(&wallet, stored, tip)?;
         if stored.is_none() {
-            self.create_zcash_account(&wallet, password, network, &path, &mut session, birthday)
+            self.create_zcash_account(&wallet, password, network, &db, &mut session, birthday)
                 .await?;
         }
 
         // The tip, and the completed subtrees of each note commitment tree:
         // Sapling's, Orchard's and Ironwood's.
-        let roots_from = {
-            let path = path.clone();
-            tokio::task::spawn_blocking(move || {
-                let mut db = open_zcash_db(&path, network)?;
+        let roots_from = db
+            .run(move |db| {
                 db.update_chain_tip(BlockHeight::from(tip))
                     .map_err(internal)?;
                 let summary = db
                     .get_wallet_summary(ConfirmationsPolicy::default())
                     .map_err(internal)?;
-                Ok::<_, SpectraBridgeError>(summary.map_or((0, 0, 0), |summary| {
+                Ok(summary.map_or((0, 0, 0), |summary| {
                     (
                         summary.next_sapling_subtree_index(),
                         summary.next_orchard_subtree_index(),
@@ -854,8 +821,7 @@ impl WalletService {
                     )
                 }))
             })
-            .await??
-        };
+            .await?;
         let sapling_roots = session
             .subtree_roots(ShieldedProtocol::Sapling, roots_from.0 as u32)
             .await?;
@@ -865,59 +831,55 @@ impl WalletService {
         let ironwood_roots = session
             .subtree_roots(ShieldedProtocol::Ironwood, roots_from.2 as u32)
             .await?;
-        {
-            let path = path.clone();
-            tokio::task::spawn_blocking(move || {
-                let mut db = open_zcash_db(&path, network)?;
-                let read = |roots: &[crate::api::lightwalletd::SubtreeRoot]| {
-                    roots
-                        .iter()
-                        .map(|root| {
-                            Ok(CommitmentTreeRoot::from_parts(
-                                BlockHeight::from_u32(
-                                    u32::try_from(root.completing_block_height)
-                                        .map_err(|_| internal("subtree root height"))?,
-                                ),
-                                root.root_hash.clone(),
-                            ))
-                        })
-                        .collect::<Result<Vec<_>, SpectraBridgeError>>()
-                };
-                let sapling = read(&sapling_roots)?
+        db.run(move |db| {
+            let read = |roots: &[crate::api::lightwalletd::SubtreeRoot]| {
+                roots
+                    .iter()
+                    .map(|root| {
+                        Ok(CommitmentTreeRoot::from_parts(
+                            BlockHeight::from_u32(
+                                u32::try_from(root.completing_block_height)
+                                    .map_err(|_| internal("subtree root height"))?,
+                            ),
+                            root.root_hash.clone(),
+                        ))
+                    })
+                    .collect::<Result<Vec<_>, SpectraBridgeError>>()
+            };
+            let sapling = read(&sapling_roots)?
+                .into_iter()
+                .map(|root| {
+                    let hash = <sapling_crypto::Node as zcash_primitives::merkle_tree::HashSer>::read(
+                        &root.root_hash()[..],
+                    )
+                    .map_err(internal)?;
+                    Ok(CommitmentTreeRoot::from_parts(root.subtree_end_height(), hash))
+                })
+                .collect::<Result<Vec<_>, SpectraBridgeError>>()?;
+            // Orchard and Ironwood trees hash alike.
+            let orchard_family = |roots: &[crate::api::lightwalletd::SubtreeRoot]| {
+                read(roots)?
                     .into_iter()
                     .map(|root| {
-                        let hash = <sapling_crypto::Node as zcash_primitives::merkle_tree::HashSer>::read(
+                        let hash = <orchard::tree::MerkleHashOrchard as zcash_primitives::merkle_tree::HashSer>::read(
                             &root.root_hash()[..],
                         )
                         .map_err(internal)?;
                         Ok(CommitmentTreeRoot::from_parts(root.subtree_end_height(), hash))
                     })
-                    .collect::<Result<Vec<_>, SpectraBridgeError>>()?;
-                // Orchard and Ironwood trees hash alike.
-                let orchard_family = |roots: &[crate::api::lightwalletd::SubtreeRoot]| {
-                    read(roots)?
-                        .into_iter()
-                        .map(|root| {
-                            let hash = <orchard::tree::MerkleHashOrchard as zcash_primitives::merkle_tree::HashSer>::read(
-                                &root.root_hash()[..],
-                            )
-                            .map_err(internal)?;
-                            Ok(CommitmentTreeRoot::from_parts(root.subtree_end_height(), hash))
-                        })
-                        .collect::<Result<Vec<_>, SpectraBridgeError>>()
-                };
-                let orchard = orchard_family(&orchard_roots)?;
-                let ironwood = orchard_family(&ironwood_roots)?;
-                db.put_sapling_subtree_roots(roots_from.0, &sapling)
-                    .map_err(internal)?;
-                db.put_orchard_subtree_roots(roots_from.1, &orchard)
-                    .map_err(internal)?;
-                db.put_ironwood_subtree_roots(roots_from.2, &ironwood)
-                    .map_err(internal)?;
-                Ok::<_, SpectraBridgeError>(())
-            })
-            .await??;
-        }
+                    .collect::<Result<Vec<_>, SpectraBridgeError>>()
+            };
+            let orchard = orchard_family(&orchard_roots)?;
+            let ironwood = orchard_family(&ironwood_roots)?;
+            db.put_sapling_subtree_roots(roots_from.0, &sapling)
+                .map_err(internal)?;
+            db.put_orchard_subtree_roots(roots_from.1, &orchard)
+                .map_err(internal)?;
+            db.put_ironwood_subtree_roots(roots_from.2, &ironwood)
+                .map_err(internal)?;
+            Ok(())
+        })
+        .await?;
 
         // Transparent outputs the account can shield, at its own addresses,
         // whatever height they were mined at: one below the account's
@@ -926,66 +888,48 @@ impl WalletService {
         // filters the node's whole list of the addresses' unspent outputs by
         // the start height, so asking from genesis costs nothing more. The
         // account's ephemeral addresses are asked about apart, below.
-        let addresses = {
-            let path = path.clone();
-            tokio::task::spawn_blocking(move || {
-                let db = open_zcash_db(&path, network)?;
-                let account = crate::send::zcash_shielded::account_id(&db)?;
-                Ok::<_, SpectraBridgeError>(
-                    db.get_transparent_receivers(account, true, false)
-                        .map_err(internal)?
-                        .into_keys()
-                        .map(|address| {
-                            zcash_keys::encoding::AddressCodec::encode(&address, &network)
-                        })
-                        .collect::<Vec<String>>(),
-                )
+        let addresses = db
+            .run(move |db| {
+                let account = crate::send::zcash_shielded::account_id(db)?;
+                Ok(db
+                    .get_transparent_receivers(account, true, false)
+                    .map_err(internal)?
+                    .into_keys()
+                    .map(|address| zcash_keys::encoding::AddressCodec::encode(&address, &network))
+                    .collect::<Vec<String>>())
             })
-            .await??
-        };
+            .await?;
         let utxos = session.utxos(addresses, 0).await?;
-        {
-            let path = path.clone();
-            tokio::task::spawn_blocking(move || {
-                store_unspent_outputs(&mut open_zcash_db(&path, network)?, utxos)
-            })
-            .await??;
-        }
+        db.run(|db| store_unspent_outputs(db, utxos)).await?;
 
         // One range of blocks, the most urgent first.
-        let range = {
-            let path = path.clone();
-            tokio::task::spawn_blocking(move || {
-                let db = open_zcash_db(&path, network)?;
-                Ok::<_, SpectraBridgeError>(
-                    db.suggest_scan_ranges()
-                        .map_err(internal)?
-                        .into_iter()
-                        .find(|range| range.priority() > ScanPriority::Scanned)
-                        .map(|range| {
-                            let start = u32::from(range.block_range().start);
-                            let end = u32::from(range.block_range().end)
-                                .min(start.saturating_add(BATCH_BLOCKS));
-                            (start, end)
-                        }),
-                )
+        let range = db
+            .run(|db| {
+                Ok(db
+                    .suggest_scan_ranges()
+                    .map_err(internal)?
+                    .into_iter()
+                    .find(|range| range.priority() > ScanPriority::Scanned)
+                    .map(|range| {
+                        let start = u32::from(range.block_range().start);
+                        let end = u32::from(range.block_range().end)
+                            .min(start.saturating_add(BATCH_BLOCKS));
+                        (start, end)
+                    }))
             })
-            .await??
-        };
+            .await?;
         let range = range.filter(|(start, end)| end > start);
         let scanned = range.is_some();
         if let Some((start, end)) = range {
             let blocks = session.blocks(start, end - 1).await?;
             let prior = session.tree_state(start - 1).await?;
-            let path = path.clone();
-            tokio::task::spawn_blocking(move || {
-                let mut db = open_zcash_db(&path, network)?;
+            db.run(move |db| {
                 let state = prior_state(&prior, &blocks)?;
                 let count = blocks.len();
                 match scan_cached_blocks(
                     &network,
                     &Blocks(blocks),
-                    &mut db,
+                    db,
                     BlockHeight::from_u32(start),
                     &state,
                     count,
@@ -1001,69 +945,58 @@ impl WalletService {
                     Err(error) => Err(internal(format!("Zcash scan: {error}"))),
                 }
             })
-            .await??;
+            .await?;
         }
 
         // Whole transactions, for what compact blocks leave out.
-        let requests = {
-            let path = path.clone();
-            tokio::task::spawn_blocking(move || {
-                let db = open_zcash_db(&path, network)?;
-                Ok::<_, SpectraBridgeError>(
-                    db.transaction_data_requests()
-                        .map_err(internal)?
-                        .into_iter()
-                        .filter_map(|request| match request {
-                            TransactionDataRequest::GetStatus(txid) => Some((txid, false)),
-                            TransactionDataRequest::Enhancement(txid) => Some((txid, true)),
-                            _ => None,
-                        })
-                        .take(BATCH_ENHANCEMENTS)
-                        .collect::<Vec<_>>(),
-                )
+        let requests = db
+            .run(|db| {
+                Ok(db
+                    .transaction_data_requests()
+                    .map_err(internal)?
+                    .into_iter()
+                    .filter_map(|request| match request {
+                        TransactionDataRequest::GetStatus(txid) => Some((txid, false)),
+                        TransactionDataRequest::Enhancement(txid) => Some((txid, true)),
+                        _ => None,
+                    })
+                    .take(BATCH_ENHANCEMENTS)
+                    .collect::<Vec<_>>())
             })
-            .await??
-        };
+            .await?;
         let read = requests.iter().any(|(_, enhance)| *enhance);
         for (txid, enhance) in requests {
             let fetched = session.transaction(*txid.as_ref()).await?;
-            let path = path.clone();
-            tokio::task::spawn_blocking(move || {
-                let mut db = open_zcash_db(&path, network)?;
-                match fetched {
-                    None => db
-                        .set_transaction_status(txid, TransactionStatus::TxidNotRecognized)
-                        .map_err(internal),
-                    Some((_, None)) if !enhance => db
-                        .set_transaction_status(txid, TransactionStatus::NotInMainChain)
-                        .map_err(internal),
-                    Some((_, Some(height))) if !enhance => db
-                        .set_transaction_status(
-                            txid,
-                            TransactionStatus::Mined(BlockHeight::from_u32(height)),
-                        )
-                        .map_err(internal),
-                    Some((raw, height)) => {
-                        let branch = BranchId::for_height(
-                            &network,
-                            BlockHeight::from_u32(height.unwrap_or(tip + 1)),
-                        );
-                        let tx = crate::api::lightwalletd::bound_transaction(
-                            &raw,
-                            txid.as_ref(),
-                            branch,
-                        )?;
-                        zcash_client_backend::data_api::wallet::decrypt_and_store_transaction(
-                            &network,
-                            &mut db,
-                            &tx,
-                            height.map(BlockHeight::from_u32),
-                        )
-                        .map_err(internal)
-                    }
+            db.run(move |db| match fetched {
+                None => db
+                    .set_transaction_status(txid, TransactionStatus::TxidNotRecognized)
+                    .map_err(internal),
+                Some((_, None)) if !enhance => db
+                    .set_transaction_status(txid, TransactionStatus::NotInMainChain)
+                    .map_err(internal),
+                Some((_, Some(height))) if !enhance => db
+                    .set_transaction_status(
+                        txid,
+                        TransactionStatus::Mined(BlockHeight::from_u32(height)),
+                    )
+                    .map_err(internal),
+                Some((raw, height)) => {
+                    let branch = BranchId::for_height(
+                        &network,
+                        BlockHeight::from_u32(height.unwrap_or(tip + 1)),
+                    );
+                    let tx =
+                        crate::api::lightwalletd::bound_transaction(&raw, txid.as_ref(), branch)?;
+                    zcash_client_backend::data_api::wallet::decrypt_and_store_transaction(
+                        &network,
+                        db,
+                        &tx,
+                        height.map(BlockHeight::from_u32),
+                    )
+                    .map_err(internal)
                 }
             })
-            .await??;
+            .await?;
         }
 
         // One ephemeral address whose time has come, once the scan has
@@ -1071,10 +1004,8 @@ impl WalletService {
         // then left for about a day. What a TEX payment left there becomes
         // spendable once it is seen unspent after its second transaction's
         // expiry.
-        let due = {
-            let path = path.clone();
-            tokio::task::spawn_blocking(move || {
-                let mut db = open_zcash_db(&path, network)?;
+        let due = db
+            .run(|db| {
                 let behind = db
                     .suggest_scan_ranges()
                     .map_err(internal)?
@@ -1083,10 +1014,9 @@ impl WalletService {
                 if behind {
                     return Ok(None);
                 }
-                due_ephemeral_check(&mut db, std::time::SystemTime::now())
+                due_ephemeral_check(db, std::time::SystemTime::now())
             })
-            .await??
-        };
+            .await?;
         if let Some(check) = due {
             let address = zcash_keys::encoding::AddressCodec::encode(&check.address(), &network);
             let utxos = client
@@ -1094,18 +1024,12 @@ impl WalletService {
                 .await?
                 .utxos(vec![address], u32::from(check.block_range_start()))
                 .await?;
-            let path = path.clone();
-            tokio::task::spawn_blocking(move || {
-                record_ephemeral_check(&mut open_zcash_db(&path, network)?, &check, utxos)
-            })
-            .await??;
+            db.run(move |db| record_ephemeral_check(db, &check, utxos))
+                .await?;
         }
 
         // What the scan found, in the wallet's history.
-        let history = {
-            let path = path.clone();
-            tokio::task::spawn_blocking(move || shielded_history(&path, chain)).await??
-        };
+        let history = tokio::task::spawn_blocking(move || shielded_history(&path, chain)).await??;
         let target = super::history_refresh::Target {
             wallet_id: wallet.id.clone(),
             wallet_name: wallet.name.clone(),
@@ -1121,11 +1045,9 @@ impl WalletService {
         .await?;
 
         let wallet_id = wallet_id.to_string();
-        let status = tokio::task::spawn_blocking(move || {
-            let db = open_zcash_db(&path, network)?;
-            status_of(&db, &network, &wallet_id, birthday)
-        })
-        .await??;
+        let status = db
+            .run(move |db| status_of(db, &network, &wallet_id, birthday))
+            .await?;
         // A batch either moves the scan on or finishes it: callers repeat
         // until `complete`, and one that moved nothing would be repeated
         // forever.
@@ -1145,7 +1067,7 @@ impl WalletService {
         wallet: &WalletState,
         password: Option<&str>,
         network: Network,
-        path: &std::path::Path,
+        db: &ShieldedDb,
         session: &mut LightwalletdSession,
         birthday: u64,
     ) -> Result<(), SpectraBridgeError> {
@@ -1172,11 +1094,9 @@ impl WalletService {
         let height = u32::try_from(birthday)
             .map_err(|_| SpectraBridgeError::invalid("Invalid restore height"))?;
         let tree = session.tree_state(height.saturating_sub(1)).await?;
-        let path = path.to_path_buf();
-        tokio::task::spawn_blocking(move || {
+        db.run(move |db| {
             let birthday = AccountBirthday::from_treestate(tree, None)
                 .map_err(|_| internal("lightwalletd: unreadable tree state"))?;
-            let mut db = open_zcash_db(&path, network)?;
             match source {
                 Source::Seed(seed, account) => db
                     .import_account_hd(
@@ -1197,10 +1117,9 @@ impl WalletService {
                     )
                     .map(drop),
             }
-            .map_err(internal)?;
-            Ok::<_, SpectraBridgeError>(())
+            .map_err(internal)
         })
-        .await?
+        .await
     }
 
     /// Store a built shielded transaction as a send artifact.

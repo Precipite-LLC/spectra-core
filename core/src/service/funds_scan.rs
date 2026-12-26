@@ -4,11 +4,27 @@
 //! exists, so it never starts on its own: a front end begins it, can show
 //! whom it will ask (`endpoints`) first, and advances it one batch at a time.
 use super::*;
+use crate::api::endpoint::EndpointApi;
 use crate::derivation::funds_finder::{
     FundsFinderCandidate, FundsFinderRequest, SCANNED_ACCOUNTS, chain_candidates,
     generate_funds_finder_candidates,
 };
 use futures::{StreamExt, stream};
+
+/// What a scan asks an endpoint of `api` on `chain`, of what the endpoint
+/// declares: its [`FundsScan::read`]s, and nothing it does not contact.
+fn asked_of(chain: Chain, api: EndpointApi) -> &'static [EndpointCapability] {
+    use EndpointCapability::{Balance, History, TokenHistory};
+    match api {
+        // They serve the shielded scans of a wallet that exists.
+        EndpointApi::Lightwalletd | EndpointApi::LitecoinP2p => &[],
+        // An account's record on its nodes says whether it was used.
+        _ if chain.is_cosmos() => &[Balance],
+        // Token transfers are read apart from the coin's.
+        EndpointApi::ToncenterV3 | EndpointApi::Nearblocks => &[History, TokenHistory],
+        _ => &[Balance, History],
+    }
+}
 
 #[derive(Clone, uniffi::Record)]
 pub struct FundsScanRead {
@@ -119,19 +135,7 @@ impl FundsScan {
         }
         let mut endpoints = Vec::new();
         for chain in chains {
-            let configured = self.service.configured_endpoints_on(chain).await;
-            endpoints.extend(
-                super::setup_summary::reading(
-                    &configured,
-                    &[EndpointCapability::Balance, EndpointCapability::History],
-                )
-                .into_iter()
-                .map(|endpoint| FundsScanEndpoint {
-                    chain_id: chain,
-                    endpoint: endpoint.endpoint,
-                    capabilities: endpoint.capabilities,
-                }),
-            );
+            endpoints.extend(self.asked_on(chain).await);
         }
         endpoints
     }
@@ -161,9 +165,27 @@ impl FundsScan {
     }
 }
 impl FundsScan {
-    /// One candidate's balance, and its history when the balance is empty
-    /// and the network has a history endpoint. A failed read is reported as
-    /// unread, never as an unused account.
+    /// The endpoints on `chain` the scan contacts, each with what it is asked.
+    async fn asked_on(&self, chain: Chain) -> Vec<FundsScanEndpoint> {
+        self.service
+            .configured_endpoints_on(chain)
+            .await
+            .into_iter()
+            .filter_map(|endpoint| {
+                let mut capabilities = endpoint.capabilities;
+                capabilities.retain(|read| asked_of(chain, endpoint.api).contains(read));
+                (!capabilities.is_empty()).then_some(FundsScanEndpoint {
+                    chain_id: chain,
+                    endpoint: endpoint.endpoint,
+                    capabilities,
+                })
+            })
+            .collect()
+    }
+
+    /// One candidate's balance, and when the balance is empty whether the
+    /// account was used, where the network has an endpoint that says so. A
+    /// failed read is reported as unread, never as an unused account.
     async fn read(&self, candidate: FundsFinderCandidate) -> FundsScanRead {
         let chain = candidate.chain_id;
         let address = candidate.address.clone();
@@ -174,12 +196,12 @@ impl FundsScan {
                 .await?;
             let is_funded = funded(&balance.smallest_unit)?;
             let has_history = !is_funded
-                && self
-                    .service
-                    .configured_endpoints_on(chain)
-                    .await
-                    .iter()
-                    .any(|e| e.capabilities.contains(&EndpointCapability::History));
+                && (chain.is_cosmos()
+                    || self
+                        .asked_on(chain)
+                        .await
+                        .iter()
+                        .any(|e| e.capabilities.contains(&EndpointCapability::History)));
             let used =
                 is_funded || (has_history && self.service.has_history(chain, &address).await?);
             Ok::<_, SpectraBridgeError>((balance, is_funded, used))
@@ -322,6 +344,105 @@ mod scan_tests {
         assert!(scan.next_batch().await.reads.is_empty());
     }
 
+    fn candidate(chain: Chain, account: u32, address: &str) -> FundsFinderCandidate {
+        FundsFinderCandidate {
+            chain_id: chain,
+            profile: Some(crate::catalog::chains::DerivationProfile::Standard),
+            account,
+            ton_wallet_version: None,
+            derivation_path: String::new(),
+            address: address.into(),
+        }
+    }
+
+    fn scan_of(service: &WalletService, candidates: Vec<FundsFinderCandidate>) -> FundsScan {
+        FundsScan {
+            service: service.clone(),
+            checked: Arc::new(tokio::sync::Mutex::new(0)),
+            candidates: Arc::new(candidates),
+        }
+    }
+
+    /// Of the catalog's servers a scan names those it asks: not the nodes and
+    /// servers that only a shielded wallet scans, and the one that lists a TON
+    /// address's token transfers.
+    #[tokio::test]
+    async fn a_scan_names_no_server_it_does_not_ask() {
+        let service = WalletService::new_catalog().unwrap();
+        for (chain, api, named) in [
+            (Chain::Litecoin, EndpointApi::LitecoinP2p, false),
+            (Chain::Litecoin, EndpointApi::Blockbook, true),
+            (Chain::Zcash, EndpointApi::Lightwalletd, false),
+            (Chain::Zcash, EndpointApi::Blockbook, true),
+            (Chain::Ton, EndpointApi::ToncenterV2, true),
+            (Chain::Ton, EndpointApi::ToncenterV3, true),
+        ] {
+            let servers = service.configured_api_endpoints(chain, api, &[]).await;
+            assert!(!servers.is_empty(), "{chain:?} {api:?}");
+            let scan = scan_of(&service, vec![candidate(chain, 0, "address")]);
+            let endpoints = scan.endpoints().await;
+            for server in servers {
+                assert_eq!(
+                    endpoints.iter().any(|named| named.endpoint == server),
+                    named,
+                    "{server}"
+                );
+            }
+        }
+    }
+
+    /// A Cosmos account's record says that it was used, on a node that keeps
+    /// no transaction index too.
+    #[tokio::test]
+    async fn an_emptied_cosmos_account_is_used_without_a_history_endpoint() {
+        use wiremock::matchers::path;
+        let server = MockServer::start().await;
+        for address in ["emptied", "unused"] {
+            Mock::given(path(format!(
+                "/cosmos/bank/v1beta1/balances/{address}/by_denom"
+            )))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_json(json!({"balance": {"denom": "uatom", "amount": "0"}})),
+            )
+            .mount(&server)
+            .await;
+        }
+        Mock::given(path("/cosmos/auth/v1beta1/accounts/emptied"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({"account": {
+                "@type": "/cosmos.auth.v1beta1.BaseAccount",
+                "address": "emptied", "account_number": "7", "sequence": "3"
+            }})))
+            .mount(&server)
+            .await;
+        Mock::given(path("/cosmos/auth/v1beta1/accounts/unused"))
+            .respond_with(ResponseTemplate::new(404).set_body_json(json!({
+                "code": 5, "message": "account unused not found"
+            })))
+            .mount(&server)
+            .await;
+        let chain = Chain::CosmosHub;
+        let service = WalletService::serving(vec![ChainEndpoints {
+            capabilities: vec![EndpointCapability::Balance],
+            chain_id: chain,
+            endpoints: vec![server.uri()],
+        }])
+        .unwrap();
+        let scan = scan_of(
+            &service,
+            vec![
+                candidate(chain, 0, "emptied"),
+                candidate(chain, 1, "unused"),
+            ],
+        );
+        let reads = scan.next_batch().await.reads;
+        assert!(reads.iter().all(|read| read.error.is_none()));
+        assert_eq!(
+            reads.iter().map(|read| read.used).collect::<Vec<_>>(),
+            [true, false]
+        );
+    }
+
     /// An emptied account with history was used; a history read that fails
     /// is reported unread, not unused; the reads keep the candidates' order;
     /// and the scan names the endpoints it will ask before it asks them.
@@ -383,20 +504,9 @@ mod scan_tests {
                 });
         }
         let candidates: Vec<_> = (1..=3)
-            .map(|n| FundsFinderCandidate {
-                chain_id: chain,
-                profile: Some(crate::catalog::chains::DerivationProfile::Standard),
-                account: u32::from(n) - 1,
-                ton_wallet_version: None,
-                derivation_path: format!("m/44'/60'/{}'/0/0", n - 1),
-                address: address(n),
-            })
+            .map(|n| candidate(chain, u32::from(n) - 1, &address(n)))
             .collect();
-        let scan = FundsScan {
-            service: (*service).clone(),
-            checked: Arc::new(tokio::sync::Mutex::new(0)),
-            candidates: Arc::new(candidates.clone()),
-        };
+        let scan = scan_of(&service, candidates.clone());
         assert_eq!(
             scan.endpoints().await,
             [

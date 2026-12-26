@@ -6,6 +6,7 @@ use super::*;
 use crate::send::stages::SendStage;
 use crate::service::send_stage_support::{Secret, Wallet, node, refusal};
 use serde_json::{Value, json};
+use sha2::Digest as _;
 use std::sync::Mutex;
 
 const PHRASE: &str =
@@ -149,8 +150,11 @@ async fn near(account: Arc<Mutex<Account>>) -> wiremock::MockServer {
                 let signed = base64::engine::general_purpose::STANDARD
                     .decode(params[0].as_str().unwrap())
                     .unwrap();
+                // The transaction without its Ed25519 signature is what is
+                // hashed.
+                let unsigned = &signed[..signed.len() - 65];
                 json!({"transaction": {"hash":
-                    crate::send::near::signed_transaction_hash(&signed).unwrap()}})
+                    bs58::encode(sha2::Sha256::digest(unsigned)).into_string()}})
             }
             "tx" => {
                 let found = if live.unfound_reads > 0 {
@@ -276,7 +280,7 @@ async fn a_near_token_send_reviews_the_prepayment_its_calls_cost() {
     let built = wallet.build(token(&wallet)).await.unwrap();
     let near = prepared(&wallet, &built).await;
     assert_eq!(near["fee_budget"], budget.to_string());
-    assert_eq!(near["registration_deposit"], Value::Null);
+    assert_eq!(near["token"]["registration_deposit"], Value::Null);
     assert_eq!(
         wallet
             .service
@@ -336,28 +340,30 @@ async fn a_near_send_the_account_cannot_pay_or_sign_is_never_built() {
     }
 }
 
-/// A token contract registers and credits whatever name it is given, so a
-/// name no account holds yet would be paid for its future creator. A named
-/// account that exists is paid, and so is an implicit one, which is its key
-/// holder's whether or not the network holds it yet.
+/// A name no account holds yet is not paid. A token contract registers and
+/// credits whatever name it is given, so tokens would be its future
+/// creator's; NEAR sent to it fails and still pays its fee. A named account
+/// that exists is paid, and so is an implicit one, which is its key holder's
+/// whether or not the network holds it yet.
 #[tokio::test]
-async fn a_token_is_not_sent_to_a_name_no_account_holds() {
+async fn nothing_is_sent_to_a_name_no_account_holds() {
     let (wallet, _server, account) = wallet().await;
     account.lock().unwrap().nep145 = Nep145::Unregistered;
     let to = |name: &str| wallet.token_request(name, "123.456789", CONTRACT, 6);
     let error = refusal(wallet.build(to("nobody.near")).await);
     assert!(error.contains("does not exist"), "{error}");
+    let error = refusal(wallet.build(wallet.request("nobody.near", "1")).await);
+    assert!(error.contains("has no account nobody.near"), "{error}");
     assert!(wallet.built_nothing().await);
     assert!(wallet.build(to("somebody.near")).await.is_ok());
     assert!(wallet.build(token(&wallet)).await.is_ok());
-    // NEAR itself creates nothing at a name: the network refuses the
-    // transfer, so it is built as before.
     assert!(
         wallet
-            .build(wallet.request("nobody.near", "1"))
+            .build(wallet.request("somebody.near", "1"))
             .await
             .is_ok()
     );
+    assert!(wallet.build(native(&wallet)).await.is_ok());
 }
 
 /// A recipient the token has not registered gets `storage_deposit` at the
@@ -388,7 +394,10 @@ async fn a_recipient_the_token_has_not_registered_is_registered_at_the_reviewed_
     let built = wallet.build(token(&wallet)).await.unwrap();
     let near = prepared(&wallet, &built).await;
     assert_eq!(near["fee_budget"], budget.to_string());
-    assert_eq!(near["registration_deposit"], REGISTRATION.to_string());
+    assert_eq!(
+        near["token"]["registration_deposit"],
+        REGISTRATION.to_string()
+    );
     assert_eq!(
         built
             .review

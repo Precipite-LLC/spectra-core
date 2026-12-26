@@ -1,8 +1,9 @@
-//! Cosmos SDK: a bank `MsgSend` of the network's own coin with its memo,
-//! encoded as the SDK's protobuf and signed in `SIGN_MODE_DIRECT`. Reads and
-//! submission are `api::cosmos_rest`.
+//! Cosmos SDK: a bank `MsgSend` of the network's own coin with its memo, or
+//! Babylon Genesis's `MsgWithdrawReward`, encoded as the SDK's protobuf and
+//! signed in `SIGN_MODE_DIRECT`. Reads and submission are
+//! `api::cosmos_rest`.
 //!
-//! The prepared transfer holds the terms a review binds; the bytes are a
+//! The prepared transaction holds the terms a review binds; the bytes are a
 //! function of them and of the signing key's public key, which the
 //! transaction's `AuthInfo` names. A wallet stores no public key, so the
 //! `AuthInfo` is written when the key is at hand, at signing: it adds no
@@ -17,7 +18,7 @@ use crate::amount::units_u128;
 use crate::registry::{Chain, CosmosKey};
 use crate::send::error::SendError;
 
-/// The SDK's protobuf messages a transfer is written in, field for field.
+/// The SDK's protobuf messages a transaction is written in, field for field.
 /// prost leaves out a field at its default, as the SDK's own encoder and
 /// CosmJS do, so the bytes are the ones a sign document is checked against.
 pub(crate) mod proto {
@@ -38,6 +39,15 @@ pub(crate) mod proto {
         pub to_address: String,
         #[prost(message, repeated, tag = "3")]
         pub amount: Vec<Coin>,
+    }
+
+    /// `babylon.incentive.MsgWithdrawReward`.
+    #[derive(Clone, PartialEq, prost::Message)]
+    pub struct MsgWithdrawReward {
+        #[prost(string, tag = "1")]
+        pub r#type: String,
+        #[prost(string, tag = "2")]
+        pub address: String,
     }
 
     /// `google.protobuf.Any`.
@@ -137,18 +147,73 @@ pub(crate) mod proto {
 const SIGN_MODE_DIRECT: i32 = 1;
 
 const MSG_SEND: &str = "/cosmos.bank.v1beta1.MsgSend";
+const MSG_WITHDRAW_REWARD: &str = "/babylon.incentive.MsgWithdrawReward";
 
-/// A transfer of a Cosmos network's own coin, built and ready to sign.
+/// The stakeholder a claim names: Babylon's `incentive` module withdraws
+/// what the address's Bitcoin stakes earned, and with it what it earned by
+/// staking BABY beside them.
+const BTC_STAKER: &str = "btc_staker";
+
+/// What a transaction does.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub(crate) struct PreparedCosmosTransfer {
+#[serde(rename_all = "snake_case")]
+pub(crate) enum CosmosMessage {
+    /// Sends the network's own coin.
+    Send {
+        recipient: String,
+        #[serde(with = "units_u128")]
+        amount: u128,
+    },
+    /// Withdraws the rewards of the Bitcoin stakes the sender registered on
+    /// Babylon Genesis: all of them, whatever they are when it lands, to
+    /// the address the module pays them to.
+    WithdrawStakingRewards,
+}
+
+impl CosmosMessage {
+    /// What it takes from the sender beside the fee.
+    pub(crate) fn spends(&self) -> u128 {
+        match self {
+            Self::Send { amount, .. } => *amount,
+            Self::WithdrawStakingRewards => 0,
+        }
+    }
+
+    fn encoded(&self, sender: &str, denom: &str) -> proto::Any {
+        match self {
+            Self::Send { recipient, amount } => proto::Any {
+                type_url: MSG_SEND.into(),
+                value: proto::MsgSend {
+                    from_address: sender.into(),
+                    to_address: recipient.clone(),
+                    amount: vec![proto::Coin {
+                        denom: denom.into(),
+                        amount: amount.to_string(),
+                    }],
+                }
+                .encode_to_vec(),
+            },
+            Self::WithdrawStakingRewards => proto::Any {
+                type_url: MSG_WITHDRAW_REWARD.into(),
+                value: proto::MsgWithdrawReward {
+                    r#type: BTC_STAKER.into(),
+                    address: sender.into(),
+                }
+                .encode_to_vec(),
+            },
+        }
+    }
+}
+
+/// A Cosmos network's transaction, built and ready to sign.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct PreparedCosmosTransaction {
     /// The chain id the sign document binds.
     pub(crate) chain_id: String,
     pub(crate) sender: String,
-    pub(crate) recipient: String,
     pub(crate) denom: String,
-    #[serde(with = "units_u128")]
-    pub(crate) amount: u128,
-    /// Empty when the transfer carries none.
+    pub(crate) message: CosmosMessage,
+    /// Empty when the transaction carries none.
     pub(crate) memo: String,
     pub(crate) account_number: u64,
     pub(crate) sequence: u64,
@@ -160,11 +225,10 @@ pub(crate) struct PreparedCosmosTransfer {
     pub(crate) timeout_height: u64,
 }
 
-/// The terms a Cosmos transfer is built from.
-pub(crate) struct CosmosTransferTerms<'a> {
+/// The terms a Cosmos transaction is built from.
+pub(crate) struct CosmosTerms<'a> {
     pub sender: &'a str,
-    pub recipient: &'a str,
-    pub amount: u128,
+    pub message: CosmosMessage,
     pub memo: &'a str,
     pub account_number: u64,
     pub sequence: u64,
@@ -173,19 +237,36 @@ pub(crate) struct CosmosTransferTerms<'a> {
     pub timeout_height: u64,
 }
 
-/// A transfer of `chain`'s own coin, checked for what the network would
+/// `chain`'s transaction on `terms`, checked for what the network would
 /// refuse before any of it is signed: addresses that are not this
-/// network's, a zero amount, no gas and a memo over the limit.
-pub(crate) fn prepare_transfer(
+/// network's, a zero amount, a message it does not know, no gas and a memo
+/// over the limit.
+pub(crate) fn prepare(
     chain: Chain,
-    terms: CosmosTransferTerms<'_>,
-) -> Result<PreparedCosmosTransfer, SendError> {
+    terms: CosmosTerms<'_>,
+) -> Result<PreparedCosmosTransaction, SendError> {
     let network = chain.cosmos_network()?;
     crate::derivation::cosmos::decode_address(chain, terms.sender)?;
-    crate::derivation::cosmos::decode_address(chain, terms.recipient)?;
-    if terms.amount == 0 {
-        return Err(SendError::invalid("Amount must be greater than zero"));
-    }
+    let message = match terms.message {
+        CosmosMessage::Send { recipient, amount } => {
+            crate::derivation::cosmos::decode_address(chain, &recipient)?;
+            if amount == 0 {
+                return Err(SendError::invalid("Amount must be greater than zero"));
+            }
+            CosmosMessage::Send {
+                recipient: recipient.to_ascii_lowercase(),
+                amount,
+            }
+        }
+        CosmosMessage::WithdrawStakingRewards if chain.registers_staking() => {
+            CosmosMessage::WithdrawStakingRewards
+        }
+        CosmosMessage::WithdrawStakingRewards => {
+            return Err(SendError::invalid(
+                "Only Babylon Genesis pays the rewards of Bitcoin stakes",
+            ));
+        }
+    };
     if terms.gas_limit == 0 {
         return Err(SendError::invalid("A Cosmos transaction needs a gas limit"));
     }
@@ -200,12 +281,11 @@ pub(crate) fn prepare_transfer(
     {
         return Err(SendError::invalid("Memo is too long for this network"));
     }
-    Ok(PreparedCosmosTransfer {
+    Ok(PreparedCosmosTransaction {
         chain_id: network.chain_id.to_string(),
         sender: terms.sender.to_ascii_lowercase(),
-        recipient: terms.recipient.to_ascii_lowercase(),
         denom: network.denom.to_string(),
-        amount: terms.amount,
+        message,
         memo: terms.memo.to_string(),
         account_number: terms.account_number,
         sequence: terms.sequence,
@@ -215,25 +295,14 @@ pub(crate) fn prepare_transfer(
     })
 }
 
-impl PreparedCosmosTransfer {
-    /// The transaction its terms make: one `MsgSend`.
+impl PreparedCosmosTransaction {
+    /// The transaction its terms make: one message.
     fn transaction(&self) -> CosmosTransaction<'_> {
-        let send = proto::MsgSend {
-            from_address: self.sender.clone(),
-            to_address: self.recipient.clone(),
-            amount: vec![proto::Coin {
-                denom: self.denom.clone(),
-                amount: self.amount.to_string(),
-            }],
-        };
         CosmosTransaction {
             chain_id: &self.chain_id,
             denom: &self.denom,
             sender: &self.sender,
-            messages: vec![proto::Any {
-                type_url: MSG_SEND.into(),
-                value: send.encode_to_vec(),
-            }],
+            messages: vec![self.message.encoded(&self.sender, &self.denom)],
             memo: &self.memo,
             timeout_height: self.timeout_height,
             account_number: self.account_number,
@@ -243,7 +312,7 @@ impl PreparedCosmosTransfer {
         }
     }
 
-    /// The `TxBody`: one `MsgSend`, the memo and the timeout height.
+    /// The `TxBody`: the message, the memo and the timeout height.
     #[cfg(test)]
     pub(crate) fn body_bytes(&self) -> Vec<u8> {
         self.transaction().body_bytes()
@@ -259,20 +328,6 @@ impl PreparedCosmosTransfer {
         key: &SecretKey,
     ) -> Result<(Vec<u8>, String), SendError> {
         self.transaction().sign(chain, key)
-    }
-
-    /// The hash `signed`, the `TxRaw` [`Self::sign`] made, lands under.
-    /// `None` where it is not this transfer signed at its sequence.
-    pub(crate) fn hash_of_signed(&self, signed: &[u8]) -> Option<String> {
-        let raw = proto::TxRaw::decode(signed).ok()?;
-        let signers = proto::AuthInfo::decode(raw.auth_info_bytes.as_slice())
-            .ok()?
-            .signer_infos;
-        let [signer] = signers.as_slice() else {
-            return None;
-        };
-        (raw.body_bytes == self.transaction().body_bytes() && signer.sequence == self.sequence)
-            .then(|| signed_hash(signed))
     }
 }
 

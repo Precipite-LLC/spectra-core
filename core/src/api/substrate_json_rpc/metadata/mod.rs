@@ -12,10 +12,13 @@ use crate::registry::SubstrateFeePayment;
 mod assets;
 pub use assets::AssetTransferCall;
 mod multisig;
-pub(crate) use multisig::decode_pending;
 mod pools;
+pub use pools::PoolCalls;
+mod scale;
 use frame_metadata::{RuntimeMetadata, RuntimeMetadataPrefixed, v15::*, v16};
 use parity_scale_codec::{Compact, Decode};
+use scale::take_byte;
+pub(super) use scale::{account_id, number, u32_number};
 use scale_info::{PortableRegistry, TypeDef, TypeDefPrimitive, form::PortableForm};
 
 /// The most types a transaction's format may reach. The metadata hash's
@@ -25,7 +28,7 @@ use scale_info::{PortableRegistry, TypeDef, TypeDefPrimitive, form::PortableForm
 const MAX_TRANSACTION_TYPES: usize = 2_000;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub enum PolkadotExtension {
+pub enum SubstrateExtension {
     Unit,
     SpecVersion,
     TransactionVersion,
@@ -38,7 +41,7 @@ pub enum PolkadotExtension {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct PolkadotRuntime {
+pub struct SubstrateRuntime {
     pub spec_version: u32,
     pub transaction_version: u32,
     pub genesis_hash: String,
@@ -49,7 +52,7 @@ pub struct PolkadotRuntime {
     pub transfer_pallet: u8,
     pub transfer_call: u8,
     pub existential_deposit: u128,
-    pub extensions: Vec<PolkadotExtension>,
+    pub extensions: Vec<SubstrateExtension>,
     /// `System::BlockHashCount`: how many past blocks' hashes the runtime
     /// keeps (`BlockHash`). A mortal transaction's birth block must be one
     /// of them for as long as it is valid, so its period stays within this.
@@ -59,7 +62,7 @@ pub struct PolkadotRuntime {
 /// What `contract` reads from a runtime for a transfer: `Balances`'
 /// pallet and `transfer_keep_alive` indices, the existential deposit, the
 /// transaction extensions and `System::BlockHashCount`.
-pub(super) type Contract = (u8, u8, u128, Vec<PolkadotExtension>, u32);
+pub(super) type Contract = (u8, u8, u128, Vec<SubstrateExtension>, u32);
 
 /// A runtime's types and pallets, in V15's form: what a storage item, a
 /// constant and an event are read by. It says nothing about a transaction,
@@ -336,34 +339,34 @@ impl Metadata {
                 | "StorageWeightReclaim"
                     if self.unit(ty) && unit_additional =>
                 {
-                    PolkadotExtension::Unit
+                    SubstrateExtension::Unit
                 }
                 own if network.inert_extensions.contains(&own)
                     && self.unit(ty)
                     && unit_additional =>
                 {
-                    PolkadotExtension::Unit
+                    SubstrateExtension::Unit
                 }
                 "CheckSpecVersion"
                     if self.unit(ty) && self.primitive(additional, TypeDefPrimitive::U32) =>
                 {
-                    PolkadotExtension::SpecVersion
+                    SubstrateExtension::SpecVersion
                 }
                 "CheckTxVersion"
                     if self.unit(ty) && self.primitive(additional, TypeDefPrimitive::U32) =>
                 {
-                    PolkadotExtension::TransactionVersion
+                    SubstrateExtension::TransactionVersion
                 }
                 "CheckGenesis" if self.unit(ty) && self.bytes(additional, 32) => {
-                    PolkadotExtension::Genesis
+                    SubstrateExtension::Genesis
                 }
                 // `Era`: `Immortal` at 0, then `Mortal1`..`Mortal255`, each
                 // its first byte as the index and its second as a `u8`.
                 "CheckMortality" if self.bytes(additional, 32) && self.era(ty) => {
-                    PolkadotExtension::Mortality
+                    SubstrateExtension::Mortality
                 }
                 "CheckNonce" if self.compact(ty, TypeDefPrimitive::U32) && unit_additional => {
-                    PolkadotExtension::Nonce
+                    SubstrateExtension::Nonce
                 }
                 "ChargeAssetTxPayment"
                     if network.fee_payment == SubstrateFeePayment::Asset && unit_additional =>
@@ -379,14 +382,14 @@ impl Metadata {
                     {
                         return Err(unsupported());
                     }
-                    PolkadotExtension::AssetPayment
+                    SubstrateExtension::AssetPayment
                 }
                 "ChargeTransactionPayment"
                     if network.fee_payment == SubstrateFeePayment::Native
                         && self.compact(ty, balance_type.clone())
                         && unit_additional =>
                 {
-                    PolkadotExtension::NativePayment
+                    SubstrateExtension::NativePayment
                 }
                 // `Mode { Disabled, Enabled }`, and the hash in the payload.
                 "CheckMetadataHash"
@@ -404,7 +407,7 @@ impl Metadata {
                                     })
                         }) =>
                 {
-                    PolkadotExtension::MetadataHash
+                    SubstrateExtension::MetadataHash
                 }
                 _ => {
                     return Err(ApiError::Decode(format!(
@@ -486,12 +489,8 @@ impl Layout {
         Self::decode(&versioned(bytes)?)
     }
 
-    fn types(&self) -> &PortableRegistry {
-        &self.types
-    }
-
     fn ty(&self, id: u32) -> Result<&scale_info::Type<PortableForm>, ApiError> {
-        self.types().resolve(id).ok_or_else(unsupported)
+        self.types.resolve(id).ok_or_else(unsupported)
     }
 
     fn peel(&self, mut id: u32) -> Result<u32, ApiError> {
@@ -684,35 +683,14 @@ impl Layout {
             .iter()
             .find(|c| c.name == "Version")
             .ok_or_else(unsupported)?;
-        let TypeDef::Composite(fields) = &self.ty(version.ty.id)?.type_def else {
-            return Err(unsupported());
-        };
-        let mut input = version.value.as_slice();
-        let (mut name, mut spec, mut transaction) = (None, None, None);
-        for field in &fields.fields {
-            let ty = field.ty.id;
-            let number = |input: &mut &[u8]| {
-                if !self.primitive(ty, TypeDefPrimitive::U32) {
-                    return Err(unsupported());
-                }
-                u32::decode(input).map_err(ApiError::decode)
-            };
-            match field.name.as_deref() {
-                Some("spec_name") if self.primitive(ty, TypeDefPrimitive::Str) => {
-                    name = Some(String::decode(&mut input).map_err(ApiError::decode)?);
-                }
-                Some("spec_version") => spec = Some(number(&mut input)?),
-                Some("transaction_version") => transaction = Some(number(&mut input)?),
-                _ => self.skip(ty, &mut input, 0)?,
-            }
-        }
-        if !input.is_empty() {
-            return Err(unsupported());
-        }
+        let version = self.decode_value(version.ty.id, &version.value)?;
         Ok((
-            name.ok_or_else(unsupported)?,
-            spec.ok_or_else(unsupported)?,
-            transaction.ok_or_else(unsupported)?,
+            version["spec_name"]
+                .as_str()
+                .ok_or_else(unsupported)?
+                .to_string(),
+            u32_number(&version["spec_version"])?,
+            u32_number(&version["transaction_version"])?,
         ))
     }
 
@@ -825,14 +803,14 @@ impl Layout {
                     outcome = Some(event.name == "ExtrinsicSuccess");
                 }
                 for field in &event.fields {
-                    self.skip(field.ty.id, &mut input, 0)?;
+                    self.value(field.ty.id, &mut input, 0)?;
                 }
             } else {
                 for field in &pallet_event.fields {
-                    self.skip(field.ty.id, &mut input, 0)?;
+                    self.value(field.ty.id, &mut input, 0)?;
                 }
             }
-            self.skip(record.fields[2].ty.id, &mut input, 0)?;
+            self.value(record.fields[2].ty.id, &mut input, 0)?;
         }
         if !input.is_empty() {
             return Err(unsupported());
@@ -840,101 +818,6 @@ impl Layout {
         outcome
             .ok_or_else(|| ApiError::Decode("Finalized extrinsic has no dispatch outcome".into()))
     }
-
-    fn skip(&self, id: u32, input: &mut &[u8], depth: usize) -> Result<(), ApiError> {
-        if depth > 64 {
-            return Err(unsupported());
-        }
-        match &self.ty(id)?.type_def {
-            TypeDef::Composite(c) => {
-                for f in &c.fields {
-                    self.skip(f.ty.id, input, depth + 1)?;
-                }
-            }
-            TypeDef::Tuple(t) => {
-                for f in &t.fields {
-                    self.skip(f.id, input, depth + 1)?;
-                }
-            }
-            TypeDef::Variant(v) => {
-                let index = take_byte(input)?;
-                let variant = v
-                    .variants
-                    .iter()
-                    .find(|v| v.index == index)
-                    .ok_or_else(unsupported)?;
-                for f in &variant.fields {
-                    self.skip(f.ty.id, input, depth + 1)?;
-                }
-            }
-            TypeDef::Sequence(s) => {
-                let count = Compact::<u32>::decode(input).map_err(ApiError::decode)?.0;
-                if count > 100_000 {
-                    return Err(unsupported());
-                }
-                for _ in 0..count {
-                    self.skip(s.type_param.id, input, depth + 1)?;
-                }
-            }
-            TypeDef::Array(a) => {
-                if a.len > 100_000 {
-                    return Err(unsupported());
-                }
-                for _ in 0..a.len {
-                    self.skip(a.type_param.id, input, depth + 1)?;
-                }
-            }
-            TypeDef::Compact(_) => {
-                Compact::<u128>::decode(input).map_err(ApiError::decode)?;
-            }
-            TypeDef::Primitive(p) => {
-                let size = match p {
-                    TypeDefPrimitive::Bool => {
-                        if take_byte(input)? > 1 {
-                            return Err(unsupported());
-                        }
-                        return Ok(());
-                    }
-                    TypeDefPrimitive::U8 | TypeDefPrimitive::I8 => 1,
-                    TypeDefPrimitive::U16 | TypeDefPrimitive::I16 => 2,
-                    TypeDefPrimitive::U32 | TypeDefPrimitive::I32 | TypeDefPrimitive::Char => 4,
-                    TypeDefPrimitive::U64 | TypeDefPrimitive::I64 => 8,
-                    TypeDefPrimitive::U128 | TypeDefPrimitive::I128 => 16,
-                    TypeDefPrimitive::U256 | TypeDefPrimitive::I256 => 32,
-                    TypeDefPrimitive::Str => {
-                        Compact::<u32>::decode(input).map_err(ApiError::decode)?.0 as usize
-                    }
-                };
-                take(input, size)?;
-            }
-            TypeDef::BitSequence(b) => {
-                let bits = Compact::<u32>::decode(input).map_err(ApiError::decode)?.0 as usize;
-                let width = match self.ty(b.bit_store_type.id)?.type_def {
-                    TypeDef::Primitive(TypeDefPrimitive::U8) => 1,
-                    TypeDef::Primitive(TypeDefPrimitive::U16) => 2,
-                    TypeDef::Primitive(TypeDefPrimitive::U32) => 4,
-                    TypeDef::Primitive(TypeDefPrimitive::U64) => 8,
-                    _ => return Err(unsupported()),
-                };
-                take(input, bits.div_ceil(width * 8) * width)?;
-            }
-        }
-        Ok(())
-    }
-}
-
-fn take(input: &mut &[u8], size: usize) -> Result<(), ApiError> {
-    if input.len() < size {
-        return Err(ApiError::Decode("Truncated SCALE event".into()));
-    }
-    *input = &input[size..];
-    Ok(())
-}
-
-fn take_byte(input: &mut &[u8]) -> Result<u8, ApiError> {
-    let byte = *input.first().ok_or_else(unsupported)?;
-    take(input, 1)?;
-    Ok(byte)
 }
 
 #[cfg(test)]
@@ -1245,8 +1128,8 @@ mod tests {
         .unwrap();
         let (pallet, call, _, extensions, _) = metadata.contract(Chain::Bittensor).unwrap();
         assert_eq!((pallet, call), (5, 3));
-        assert!(extensions.contains(&PolkadotExtension::NativePayment));
-        assert!(extensions.contains(&PolkadotExtension::MetadataHash));
+        assert!(extensions.contains(&SubstrateExtension::NativePayment));
+        assert!(extensions.contains(&SubstrateExtension::MetadataHash));
         assert!(metadata.contract(Chain::Polkadot).is_err());
     }
 
@@ -1300,9 +1183,9 @@ mod tests {
         assert!(kusama.contract(Chain::Astar).is_err());
         assert!(astar.contract(Chain::Kusama).is_err());
         let (_, _, _, extensions, _) = astar.contract(Chain::Astar).unwrap();
-        assert!(extensions.contains(&PolkadotExtension::NativePayment));
-        assert!(!extensions.contains(&PolkadotExtension::AssetPayment));
+        assert!(extensions.contains(&SubstrateExtension::NativePayment));
+        assert!(!extensions.contains(&SubstrateExtension::AssetPayment));
         let (_, _, _, extensions, _) = kusama.contract(Chain::Kusama).unwrap();
-        assert!(extensions.contains(&PolkadotExtension::AssetPayment));
+        assert!(extensions.contains(&SubstrateExtension::AssetPayment));
     }
 }

@@ -12,12 +12,12 @@ child-pays-for-parent (core/src/service/tests/send_stage_utxo.rs)."""
 import subprocess
 from urllib.parse import unquote, urlsplit
 
-from harness import BINARY, Handler, Spectra, fixture, scratch, segwit_script, serve, unisat_available, unisat_indexed
-from multisig_psbt import BLOCK_ONE, NETWORK, PHRASES, txid
+from harness import (BINARY, Handler, Spectra, coin, scratch, segwit_script, serve, txid, unisat_available,
+                     unisat_indexed)
+from multisig_psbt import BLOCK_ONE, NETWORK, PHRASES
 
 RECIPIENT = NETWORK['psbt']['recipient']['address']
 SECOND = next(a['address'] for a in NETWORK['addresses'] if (a['branch'], a['index']) == (0, 1))
-PLAIN, FROZEN, INSCRIBED = ('aa' * 32, 0, 100_000), ('bb' * 32, 1, 200_000), ('cc' * 32, 2, 500_000)
 REJECTED = 3
 
 
@@ -38,8 +38,8 @@ class Node(Handler):
         if parts[:3] == ['ordinals', 'v1', 'indexer'] and (indexed := unisat_indexed(parts[3:])):
             return self.reply(indexed)
         if parts[:4] == ['ordinals', 'v1', 'indexer', 'address'] and parts[5:] == ['available-utxo-data']:
-            coins = [coin for coin in self.state['funds'].get(parts[4], []) if coin != INSCRIBED]
-            return self.reply(unisat_available(parts[4], coins))
+            coins = self.state['funds'].get(parts[4], [])
+            return self.reply(unisat_available(parts[4], [held for held in coins if held != self.state['inscribed']]))
         if parts[0] == 'address' and len(parts) == 2:
             stats = {'funded_txo_sum': sum(v for _, _, v in held), 'spent_txo_sum': 0, 'tx_count': len(held)}
             return self.reply({'address': parts[1], 'chain_stats': stats,
@@ -53,8 +53,9 @@ class Node(Handler):
         sent = {txid(raw): raw for raw in self.state['broadcasts']}
         if parts[0] == 'tx' and parts[2:] == ['status']:
             return self.reply({'confirmed': parts[1] not in sent} | ({} if parts[1] in sent else {'block_height': 1}))
-        if parts[0] == 'tx' and parts[2:] == ['hex'] and parts[1] in sent:
-            return self.text(sent[parts[1]])
+        known = {txid(raw): raw for raw in self.state['funding']} | sent
+        if parts[0] == 'tx' and parts[2:] == ['hex'] and parts[1] in known:
+            return self.text(known[parts[1]])
         # Nothing spends what was broadcast.
         if parts[0] == 'tx' and parts[2:] == ['outspends'] and parts[1] in sent:
             return self.reply([{'spent': False}] * output_count(sent[parts[1]]))
@@ -105,7 +106,7 @@ def output(script, value):
 
 
 if __name__ == '__main__':
-    with serve(Node, funds={}, broadcasts=[]) as node, scratch('bitcoin') as directory:
+    with serve(Node, funds={}, funding=[], inscribed=None, broadcasts=[]) as node, scratch('bitcoin') as directory:
         spectra = Spectra(directory, SPECTRA_SEED=PHRASES[0])
         spectra.run('wallet', 'import', '--chain', 'bitcoin', '--name', 'Bitcoin', '--no-password')
         spectra.run('endpoints', 'add', '--chain', 'bitcoin', '--api', 'esplora',
@@ -114,23 +115,26 @@ if __name__ == '__main__':
                     '--capabilities', 'verification,ordinals', f'{node.url}/ordinals')
         spectra.run('endpoints', 'custom-only', '--chain', 'bitcoin', 'true')
         own = spectra.run('wallet', 'show', 'Bitcoin')['wallet']['address']
-        node.state['funds'][own] = [PLAIN, FROZEN, INSCRIBED]
+        coins = [coin(vout, vout, segwit_script(own), value) for vout, value in enumerate([100_000, 200_000, 500_000])]
+        plain, frozen, inscribed = [held for held, _ in coins]
+        node.state.update(funds={own: [plain, frozen, inscribed]}, inscribed=inscribed,
+                          funding=[raw for _, raw in coins])
         assert spectra.run('balance', 'Bitcoin')['smallestUnit'] == '800000'
 
         # Frozen in one process, refused by the next; the inscribed coin is
         # never spent.
-        spectra.run('wallet', 'freeze', 'Bitcoin', f'{FROZEN[0]}:{FROZEN[1]}')
+        spectra.run('wallet', 'freeze', 'Bitcoin', f'{frozen[0]}:{frozen[1]}')
         send = ('send', 'build-owned', 'Bitcoin', '--holding', 'bitcoin:native', '--to', RECIPIENT,
                 '--amount', '0.0004', '--pay', f'{SECOND}=0.0003', '--memo-text', 'rent', '--fee-rate', '3')
-        for coin, reason in [(FROZEN, 'frozen'), (INSCRIBED, 'inscription')]:
-            refusal = spectra.fail(*send, '--coin', f'{coin[0]}:{coin[1]}', code=REJECTED)
+        for held, reason in [(frozen, 'frozen'), (inscribed, 'inscription')]:
+            refusal = spectra.fail(*send, '--coin', f'{held[0]}:{held[1]}', code=REJECTED)
             assert reason in refusal['error'], refusal
-        built = spectra.run(*send, '--coin', f'{PLAIN[0]}:{PLAIN[1]}')['artifact']
+        built = spectra.run(*send, '--coin', f'{plain[0]}:{plain[1]}')['artifact']
         assert built['additional_payments'] == [{'address': SECOND, 'amount': '0.0003'}], built
 
         signed = spectra.run('send', 'sign', built['id'], '--review-digest', built['review_digest'])['artifact']
         raw = signed['signed_payload']
-        assert not node.state['broadcasts'] and first_outpoint(raw) == PLAIN[:2], raw
+        assert not node.state['broadcasts'] and first_outpoint(raw) == plain[:2], raw
         for paid in [output(segwit_script(RECIPIENT), 40_000), output(segwit_script(SECOND), 30_000),
                      output('6a0472656e74', 0)]:
             assert paid in raw, (paid, raw)
@@ -147,7 +151,7 @@ if __name__ == '__main__':
         resigned = spectra.run('send', 'sign', bumped['id'], '--review-digest', bumped['review_digest'])['artifact']
         spectra.run('send', 'broadcast-signed', resigned['id'], '--endpoint', node.url, '--yes')
         assert node.state['broadcasts'] == [raw, resigned['signed_payload']]
-        assert first_outpoint(resigned['signed_payload']) == PLAIN[:2]
+        assert first_outpoint(resigned['signed_payload']) == plain[:2]
         original = spectra.run('txs', 'show', signed['id'])['record']
         assert original['status'] == 'failed' and original['failureReason'] == {
             'kind': 'replaced', 'transactionHash': resigned['transaction_hash']}, original

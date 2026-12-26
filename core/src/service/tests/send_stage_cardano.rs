@@ -38,7 +38,8 @@ async fn koios(live: Arc<Mutex<Koios>>) -> wiremock::MockServer {
         Some(match url.path() {
             "/epoch_params" => json!([{"epoch_no": 660, "min_fee_a": 44, "min_fee_b": 155381,
                 "min_fee_ref_script_cost_per_byte": 15,
-                "coins_per_utxo_size": "4310", "max_tx_size": 16384, "max_val_size": 5000}]),
+                "coins_per_utxo_size": "4310", "max_tx_size": 16384, "max_val_size": 5000,
+                "key_deposit": "2000000"}]),
             "/genesis" => json!([{"networkmagic": live.magic, "networkid": "Mainnet"}]),
             "/tip" => json!([{"abs_slot": live.tip, "block_height": live.tip / 20}]),
             // The account has used no address but the wallet's own.
@@ -375,7 +376,8 @@ async fn a_cardano_wallet_spends_from_its_accounts_other_addresses() {
         Some(match url.path() {
             "/epoch_params" => json!([{"epoch_no": 660, "min_fee_a": 44, "min_fee_b": 155381,
                 "min_fee_ref_script_cost_per_byte": 15,
-                "coins_per_utxo_size": "4310", "max_tx_size": 16384, "max_val_size": 5000}]),
+                "coins_per_utxo_size": "4310", "max_tx_size": 16384, "max_val_size": 5000,
+                "key_deposit": "2000000"}]),
             "/genesis" => json!([{"networkmagic": MAINNET, "networkid": "Mainnet"}]),
             "/tip" => json!([{"abs_slot": 0}]),
             "/account_addresses" => used.clone(),

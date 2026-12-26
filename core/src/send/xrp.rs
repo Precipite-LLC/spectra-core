@@ -16,6 +16,13 @@ pub(crate) fn validate_drops(drops: u128) -> Result<(), SendError> {
     Ok(())
 }
 
+/// A classic address's account id.
+pub(crate) fn account_id(address: &str) -> Result<[u8; 20], SendError> {
+    decode_xrp_address(address)?
+        .try_into()
+        .map_err(|_| SendError::invalid("Not an XRP address."))
+}
+
 // ── XRP binary codec (Payment, TrustSet and AccountDelete)
 
 /// An issued-currency amount: a value of one issuer's currency.
@@ -30,7 +37,7 @@ impl IssuedAmount {
     fn encode(&self, out: &mut Vec<u8>) -> Result<(), SendError> {
         out.extend_from_slice(&self.value.to_bytes());
         out.extend_from_slice(&self.issue.currency.0);
-        out.extend_from_slice(&decode_xrp_address(&self.issue.issuer)?);
+        out.extend_from_slice(&account_id(&self.issue.issuer)?);
         Ok(())
     }
 }
@@ -43,8 +50,7 @@ pub(crate) enum PaymentAmount {
 }
 
 /// The transaction types Spectra signs, by their `TransactionType` code.
-#[derive(Clone)]
-enum XrpTransaction<'a> {
+pub(super) enum XrpTransaction<'a> {
     /// Delivers `amount` to `Destination`, spending at most `send_max` of
     /// the sender's issued currency when an issuer's transfer rate takes a
     /// share on the way.
@@ -73,7 +79,7 @@ const TF_SET_NO_RIPPLE: u32 = 0x0002_0000;
 pub(crate) const LAST_LEDGER_OFFSET: u32 = 20;
 
 /// The `LastLedgerSequence` of a transaction this module signed, from its
-/// blob: the fields before it are the ones `encode_fields` writes.
+/// blob: the fields before it are the ones [`XrpFields::encode`] writes.
 pub(crate) fn last_ledger_sequence(signed_hex: &str) -> Result<u32, SendError> {
     let malformed = || SendError::invalid("XRP: the signed transaction is not one Spectra wrote");
     let blob = hex::decode(signed_hex).map_err(|_| malformed())?;
@@ -94,18 +100,6 @@ pub(crate) fn last_ledger_sequence(signed_hex: &str) -> Result<u32, SendError> {
         )),
         _ => Err(malformed()),
     }
-}
-
-/// The `Sequence` of a transaction this module signed, from its blob, where
-/// [`last_ledger_sequence`] reads that field too.
-pub(crate) fn sequence(signed_hex: &str) -> Result<u32, SendError> {
-    last_ledger_sequence(signed_hex)?;
-    let blob = hex::decode(signed_hex).map_err(SendError::invalid)?;
-    // After TransactionType, Flags and its own tag.
-    blob.get(9..13)
-        .and_then(|sequence| sequence.try_into().ok())
-        .map(u32::from_be_bytes)
-        .ok_or_else(|| SendError::invalid("XRP: the signed transaction has no sequence"))
 }
 
 /// Build and sign an XRP Payment transaction.
@@ -131,12 +125,14 @@ pub(crate) fn build_signed_payment(
         ));
     }
     build_signed(
-        XrpTransaction::Payment { amount, send_max },
-        from,
-        Some((to, destination_tag)),
-        fee_drops,
-        sequence,
-        last_ledger_sequence,
+        &XrpFields {
+            transaction: XrpTransaction::Payment { amount, send_max },
+            account: account_id(from)?,
+            destination: Some((account_id(to)?, destination_tag)),
+            fee_drops,
+            sequence,
+            last_ledger_sequence,
+        },
         private_key_bytes,
         public_key_hex,
     )
@@ -159,12 +155,14 @@ pub(crate) fn build_signed_trust_set(
         ));
     }
     build_signed(
-        XrpTransaction::TrustSet { limit },
-        from,
-        None,
-        fee_drops,
-        sequence,
-        last_ledger_sequence,
+        &XrpFields {
+            transaction: XrpTransaction::TrustSet { limit },
+            account: account_id(from)?,
+            destination: None,
+            fee_drops,
+            sequence,
+            last_ledger_sequence,
+        },
         private_key_bytes,
         public_key_hex,
     )
@@ -190,45 +188,32 @@ pub fn build_signed_account_delete(
         ));
     }
     build_signed(
-        XrpTransaction::AccountDelete,
-        from,
-        Some((to, destination_tag)),
-        fee_drops,
-        sequence,
-        last_ledger_sequence,
+        &XrpFields {
+            transaction: XrpTransaction::AccountDelete,
+            account: account_id(from)?,
+            destination: Some((account_id(to)?, destination_tag)),
+            fee_drops,
+            sequence,
+            last_ledger_sequence,
+        },
         private_key_bytes,
         public_key_hex,
     )
 }
 
-/// `to` is the destination and its tag, when the transaction has one.
+/// `fields` signed by the one key `public_key_hex` names, in uppercase hex.
 fn build_signed(
-    transaction: XrpTransaction<'_>,
-    from: &str,
-    to: Option<(&str, Option<u32>)>,
-    fee_drops: u64,
-    sequence: u32,
-    last_ledger_sequence: u32,
+    fields: &XrpFields<'_>,
     private_key_bytes: &[u8],
     public_key_hex: &str,
 ) -> Result<String, SendError> {
     use secp256k1::{Message, Secp256k1, SecretKey};
 
-    let fields = |signature: Option<&[u8]>| {
-        encode_fields(
-            transaction.clone(),
-            from,
-            to,
-            fee_drops,
-            sequence,
-            last_ledger_sequence,
-            public_key_hex,
-            signature,
-        )
-    };
+    let public_key = hex::decode(public_key_hex)
+        .map_err(|e| SendError::Invalid(format!("pubkey hex: {e}").into()))?;
     // Signing payload: "STX\0" and the canonical unsigned fields.
     let mut signing_payload = b"STX\0".to_vec();
-    signing_payload.extend_from_slice(&fields(None)?);
+    signing_payload.extend_from_slice(&fields.encode(&public_key, None)?);
 
     let msg_hash = sha512_half(&signing_payload);
     let secp = Secp256k1::new();
@@ -238,107 +223,115 @@ fn build_signed(
         .map_err(|e| SendError::Internal(format!("msg: {e}")))?;
     let sig = secp.sign_ecdsa(&msg, &secret_key);
     let der_sig = sig.serialize_der();
-    Ok(hex::encode_upper(fields(Some(der_sig.as_ref()))?))
+    Ok(hex::encode_upper(
+        fields.encode(&public_key, Some(der_sig.as_ref()))?,
+    ))
 }
 
-/// Encode the canonical STObject, optionally including its signature.
-/// Fields go in type-code then field-code order.
-fn encode_fields(
-    transaction: XrpTransaction<'_>,
-    from: &str,
-    to: Option<(&str, Option<u32>)>,
-    fee_drops: u64,
-    sequence: u32,
-    last_ledger_sequence: u32,
-    public_key_hex: &str,
-    signature: Option<&[u8]>,
-) -> Result<Vec<u8>, SendError> {
-    validate_drops(u128::from(fee_drops))?;
-    let mut out = Vec::new();
-    // TransactionType, field 2, type 1 (UInt16): Payment 0, TrustSet 20,
-    // AccountDelete 21.
-    let (code, flags): (u16, u32) = match transaction {
-        XrpTransaction::Payment { .. } => (0, 0),
-        XrpTransaction::TrustSet { .. } => (20, TF_SET_NO_RIPPLE),
-        XrpTransaction::AccountDelete => (21, 0),
-    };
-    out.push(0x12);
-    out.extend_from_slice(&code.to_be_bytes());
-    // Flags, field 2, type 2 (UInt32)
-    out.push(0x22);
-    out.extend_from_slice(&flags.to_be_bytes());
-    // Sequence, field 4, type 2
-    out.push(0x24);
-    out.extend_from_slice(&sequence.to_be_bytes());
-    if let Some((_, Some(tag))) = to {
-        // DestinationTag, field 14, type 2
-        out.push(0x2e);
-        out.extend_from_slice(&tag.to_be_bytes());
-    }
-    // LastLedgerSequence, field 27, type 2: a field code past 15 takes a
-    // byte of its own.
-    out.extend_from_slice(&[0x20, 0x1b]);
-    out.extend_from_slice(&last_ledger_sequence.to_be_bytes());
-    match &transaction {
-        XrpTransaction::Payment { amount, .. } => {
-            // Amount, field 1, type 6 (Amount); XRP is 0x4000000000000000 | drops.
-            out.push(0x61);
-            match amount {
-                PaymentAmount::Drops(drops) => {
-                    validate_drops(u128::from(*drops))?;
-                    out.extend_from_slice(&(0x4000_0000_0000_0000 | drops).to_be_bytes());
-                }
-                PaymentAmount::Issued(issued) => {
-                    if issued.value.is_zero() || issued.value.negative {
-                        return Err(SendError::invalid(
-                            "XRP: a payment delivers a positive amount",
-                        ));
+/// A transaction, every field but the ones that authorize it: the signing
+/// key and its signature, or a multi-signed transaction's `Signers`.
+pub(super) struct XrpFields<'a> {
+    pub transaction: XrpTransaction<'a>,
+    pub account: [u8; 20],
+    /// The destination and its tag, when the transaction has one.
+    pub destination: Option<([u8; 20], Option<u32>)>,
+    pub fee_drops: u64,
+    pub sequence: u32,
+    pub last_ledger_sequence: u32,
+}
+
+impl XrpFields<'_> {
+    /// The canonical STObject, its fields in type-code then field-code
+    /// order, with `signing_key` as its `SigningPubKey` and `signature` once
+    /// there is one. A multi-signed transaction's key is empty, and its
+    /// `Signers` go after every field here.
+    pub(super) fn encode(
+        &self,
+        signing_key: &[u8],
+        signature: Option<&[u8]>,
+    ) -> Result<Vec<u8>, SendError> {
+        validate_drops(u128::from(self.fee_drops))?;
+        let mut out = Vec::new();
+        // TransactionType, field 2, type 1 (UInt16): Payment 0, TrustSet 20,
+        // AccountDelete 21.
+        let (code, flags): (u16, u32) = match &self.transaction {
+            XrpTransaction::Payment { .. } => (0, 0),
+            XrpTransaction::TrustSet { .. } => (20, TF_SET_NO_RIPPLE),
+            XrpTransaction::AccountDelete => (21, 0),
+        };
+        out.push(0x12);
+        out.extend_from_slice(&code.to_be_bytes());
+        // Flags, field 2, type 2 (UInt32)
+        out.push(0x22);
+        out.extend_from_slice(&flags.to_be_bytes());
+        // Sequence, field 4, type 2
+        out.push(0x24);
+        out.extend_from_slice(&self.sequence.to_be_bytes());
+        if let Some((_, Some(tag))) = self.destination {
+            // DestinationTag, field 14, type 2
+            out.push(0x2e);
+            out.extend_from_slice(&tag.to_be_bytes());
+        }
+        // LastLedgerSequence, field 27, type 2: a field code past 15 takes a
+        // byte of its own.
+        out.extend_from_slice(&[0x20, 0x1b]);
+        out.extend_from_slice(&self.last_ledger_sequence.to_be_bytes());
+        match &self.transaction {
+            XrpTransaction::Payment { amount, .. } => {
+                // Amount, field 1, type 6 (Amount); XRP is 0x4000000000000000 | drops.
+                out.push(0x61);
+                match amount {
+                    PaymentAmount::Drops(drops) => {
+                        validate_drops(u128::from(*drops))?;
+                        out.extend_from_slice(&(0x4000_0000_0000_0000 | drops).to_be_bytes());
                     }
-                    issued.encode(&mut out)?;
+                    PaymentAmount::Issued(issued) => {
+                        if issued.value.is_zero() || issued.value.negative {
+                            return Err(SendError::invalid(
+                                "XRP: a payment delivers a positive amount",
+                            ));
+                        }
+                        issued.encode(&mut out)?;
+                    }
                 }
             }
+            XrpTransaction::TrustSet { limit } => {
+                // LimitAmount, field 3, type 6
+                out.push(0x63);
+                limit.encode(&mut out)?;
+            }
+            XrpTransaction::AccountDelete => {}
         }
-        XrpTransaction::TrustSet { limit } => {
-            // LimitAmount, field 3, type 6
-            out.push(0x63);
-            limit.encode(&mut out)?;
+        // Fee, field 8, type 6
+        out.push(0x68);
+        out.extend_from_slice(&(0x4000_0000_0000_0000 | self.fee_drops).to_be_bytes());
+        if let XrpTransaction::Payment {
+            send_max: Some(send_max),
+            ..
+        } = &self.transaction
+        {
+            // SendMax, field 9, type 6
+            out.push(0x69);
+            send_max.encode(&mut out)?;
         }
-        XrpTransaction::AccountDelete => {}
+        // SigningPubKey, field 3, type 7 (VL)
+        out.push(0x73);
+        push_vl(&mut out, signing_key);
+        if let Some(signature) = signature {
+            // TxnSignature, field 4, type 7 (VL)
+            out.push(0x74);
+            push_vl(&mut out, signature);
+        }
+        // Account, field 1, type 8 (AccountID)
+        out.push(0x81);
+        push_vl(&mut out, &self.account);
+        if let Some((destination, _)) = &self.destination {
+            // Destination, field 3, type 8
+            out.push(0x83);
+            push_vl(&mut out, destination);
+        }
+        Ok(out)
     }
-    // Fee, field 8, type 6
-    out.push(0x68);
-    let fee_encoded: u64 = 0x4000_0000_0000_0000 | fee_drops;
-    out.extend_from_slice(&fee_encoded.to_be_bytes());
-    if let XrpTransaction::Payment {
-        send_max: Some(send_max),
-        ..
-    } = &transaction
-    {
-        // SendMax, field 9, type 6
-        out.push(0x69);
-        send_max.encode(&mut out)?;
-    }
-    // SigningPubKey, field 3, type 7 (VL)
-    out.push(0x73);
-    let pk_bytes = hex::decode(public_key_hex)
-        .map_err(|e| SendError::Invalid(format!("pubkey hex: {e}").into()))?;
-    push_vl(&mut out, &pk_bytes);
-    if let Some(signature) = signature {
-        // TxnSignature, field 4, type 7 (VL)
-        out.push(0x74);
-        push_vl(&mut out, signature);
-    }
-    // Account (from), field 1, type 8 (AccountID)
-    out.push(0x81);
-    let from_bytes = decode_xrp_address(from)?;
-    push_vl(&mut out, &from_bytes);
-    if let Some((to, _)) = to {
-        // Destination (to), field 3, type 8
-        out.push(0x83);
-        let to_bytes = decode_xrp_address(to)?;
-        push_vl(&mut out, &to_bytes);
-    }
-    Ok(out)
 }
 
 /// A signed transaction's id, single- or multi-signed: SHA-512Half of the

@@ -581,7 +581,8 @@ async fn one_server_does_not_expire_a_signed_transfer() {
 /// node's head is two blocks past the last level that can include it (its
 /// branch's level, `max_operations_ttl` and one more) and the source's
 /// counter in the state that block left is still below the transfer's.
-/// Not before, and not while the counter has reached the transfer's.
+/// Not before, and not while the counter has reached the transfer's. The
+/// store is one moved to another device.
 #[tokio::test]
 async fn a_transfer_closes_as_expired_only_on_the_whole_proof() {
     use crate::store::persistence_models::TransactionFailure;
@@ -613,6 +614,7 @@ async fn a_transfer_closes_as_expired_only_on_the_whole_proof() {
             .unwrap()
             .unwrap()
     };
+    wallet.move_to_another_device();
     // Branch 998, so level 998 + 600 + 1 is the last that can include it.
     let last = 998 + 600 + 1;
 

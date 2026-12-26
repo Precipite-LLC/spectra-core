@@ -46,7 +46,6 @@ pub struct AssetHolding {
 /// An asset and both sides of a transfer of it, at one block.
 #[derive(Debug)]
 pub struct AssetTransferState {
-    pub context: PolkadotContext,
     pub call: AssetTransferCall,
     pub details: AssetDetails,
     pub decimals: u8,
@@ -58,14 +57,6 @@ pub struct AssetTransferState {
 
 fn invalid() -> ApiError {
     ApiError::Decode("Invalid Assets pallet state".into())
-}
-
-fn number(value: &Value) -> Result<u128, ApiError> {
-    value
-        .as_str()
-        .ok_or_else(invalid)?
-        .parse()
-        .map_err(ApiError::decode)
 }
 
 impl SubstrateClient {
@@ -130,26 +121,24 @@ impl SubstrateClient {
         u8::try_from(number(&value["decimals"])?).map_err(ApiError::decode)
     }
 
-    /// The asset `id` and both sides of a transfer of it, from one pinned
-    /// state of this endpoint.
+    /// The asset `id` and both sides of a transfer of it, at the block
+    /// `pinned` is of.
     pub async fn asset_transfer_state(
         &self,
-        chain: Chain,
+        pinned: &PinnedRuntime,
         id: u32,
         sender: &[u8; 32],
         recipient: &[u8; 32],
     ) -> Result<AssetTransferState, ApiError> {
-        let (context, metadata) = self.pinned_runtime(chain).await?;
-        let call = metadata.asset_transfer_call()?;
-        let at = context.block_hash.clone();
+        let metadata = &pinned.metadata;
+        let at = &pinned.context.block_hash;
         Ok(AssetTransferState {
-            call,
-            details: self.asset_details(&metadata, id, &at).await?,
-            decimals: self.asset_decimals_at(&metadata, id, &at).await?,
-            sender: self.asset_holding(&metadata, id, sender, &at).await?,
-            recipient: self.asset_holding(&metadata, id, recipient, &at).await?,
-            recipient_native: self.fetch_balance_at(chain, recipient, &at).await?,
-            context,
+            call: metadata.asset_transfer_call()?,
+            details: self.asset_details(metadata, id, at).await?,
+            decimals: self.asset_decimals_at(metadata, id, at).await?,
+            sender: self.asset_holding(metadata, id, sender, at).await?,
+            recipient: self.asset_holding(metadata, id, recipient, at).await?,
+            recipient_native: self.pinned_balance(pinned, recipient).await?,
         })
     }
 

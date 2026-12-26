@@ -252,10 +252,7 @@ impl WalletService {
 
 /// The endpoints in `configured` that serve any of `reads`, each with just
 /// those it serves.
-pub(crate) fn reading(
-    configured: &[SetupEndpoint],
-    reads: &[EndpointCapability],
-) -> Vec<SetupEndpoint> {
+fn reading(configured: &[SetupEndpoint], reads: &[EndpointCapability]) -> Vec<SetupEndpoint> {
     configured
         .iter()
         .filter_map(|endpoint| {

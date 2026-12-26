@@ -540,6 +540,21 @@ fn render_operation(artifact: &SendArtifact, operation: &WalletOperation) {
             field("safe", safe);
             field("nonce", &nonce.to_string());
         }
+        WalletOperation::CancelMultisig {
+            account,
+            transaction,
+            timepoint,
+            deposit,
+            ..
+        } => {
+            field("cancels", transaction);
+            field("approved", timepoint);
+            field("multisig", account);
+            field("returns", &format!("{deposit} {symbol}"));
+        }
+        WalletOperation::ClaimStakingRewards { rewards } => {
+            field("claims", &format!("{rewards} {symbol}"));
+        }
         WalletOperation::CloseAccount {
             destination,
             reserve,

@@ -721,27 +721,6 @@ impl PreparedTronTransfer {
         hex::encode(Sha256::digest(&self.raw))
     }
 
-    /// Whether `raw`, which the id is the hash of, states `reference`: the
-    /// block it references, its expiration and, behind its contract, its
-    /// time.
-    pub(crate) fn states_reference(&self) -> bool {
-        let mut before = Vec::new();
-        bytes(1, &self.reference.ref_bytes, &mut before);
-        bytes(4, &self.reference.ref_hash, &mut before);
-        integer(8, self.reference.expiration, &mut before);
-        // The contract's tag; its length and bytes follow.
-        leb128::write(11u64 * 8 + 2, &mut before);
-        let mut after = Vec::new();
-        integer(14, self.reference.timestamp, &mut after);
-        self.raw
-            .strip_prefix(before.as_slice())
-            .and_then(|mut rest| {
-                let length = prost::decode_length_delimiter(&mut rest).ok()?;
-                rest.get(length..)
-            })
-            .is_some_and(|rest| rest.starts_with(&after))
-    }
-
     /// When the network stops taking it, in Unix milliseconds.
     pub(crate) fn expiration(&self) -> u64 {
         self.reference.expiration

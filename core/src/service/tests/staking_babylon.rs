@@ -12,6 +12,7 @@ use crate::service::send_stage_support::refusal;
 use crate::staking::babylon::registration::proto::MsgCreateBtcDelegation;
 use bitcoin::consensus::encode::deserialize;
 use serde_json::{Value, json};
+use std::str::FromStr as _;
 use std::sync::Mutex;
 use wiremock::{Mock, MockServer, Request, ResponseTemplate, matchers::any};
 
@@ -87,6 +88,8 @@ struct Coin {
 struct Ledger {
     tip: u64,
     coins: Vec<Coin>,
+    /// The transaction the wallet's first coin is of: its id and its bytes.
+    funding: (String, String),
     /// Every transaction Bitcoin took, the coins each spent, and the
     /// height each confirmed at.
     sent: Vec<bitcoin::Transaction>,
@@ -284,6 +287,7 @@ impl Ledger {
                 Some(height) => json!({"confirmed": true, "block_height": height}),
                 None => json!({"confirmed": false}),
             }),
+            ["tx", txid, "hex"] if self.funding.0 == *txid => text(self.funding.1.clone()),
             ["tx", txid, "hex"] => match self
                 .sent
                 .iter()
@@ -474,6 +478,7 @@ impl Staking {
         let ledger = Arc::new(Mutex::new(Ledger {
             tip: 900,
             coins: Vec::new(),
+            funding: Default::default(),
             sent: Vec::new(),
             spent: HashMap::new(),
             confirmed: HashMap::new(),
@@ -546,13 +551,18 @@ impl Staking {
         let (bitcoin, owner) = import(&service, Chain::Bitcoin).await;
         let (babylon, _) = import(&service, Chain::Babylon).await;
         let script = script_of(&owner);
-        ledger.lock().unwrap().coins.push(Coin {
-            txid: "aa".repeat(32),
-            vout: 0,
-            value: HELD,
-            script,
-            height: Some(800),
-        });
+        let funding = crate::service::send_stage_support::funding(0xaa, 0, script.clone(), HELD);
+        {
+            let mut ledger = ledger.lock().unwrap();
+            ledger.coins.push(Coin {
+                txid: funding.0.clone(),
+                vout: 0,
+                value: HELD,
+                script,
+                height: Some(800),
+            });
+            ledger.funding = funding;
+        }
         Self {
             service,
             bitcoin,

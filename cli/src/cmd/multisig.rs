@@ -1,8 +1,8 @@
 //! A multisig account: its signers, and its spends — create one, read one
 //! a signer or another coordinator wrote (joining its signatures to an
 //! open session of the same transaction), sign it as one of the signers,
-//! finalize and submit it, or build the transaction in which a Safe's owner
-//! executes it. Core reviews every session against the account's policy;
+//! finalize and submit it, build the transaction in which a Safe's owner
+//! executes it, or the one that cancels a Substrate multisig's. Core reviews every session against the account's policy;
 //! this only forwards.
 
 use clap::{Args, Subcommand};
@@ -41,6 +41,11 @@ pub enum MultisigCommand {
     /// session, paying its gas: review it, then `send sign` and
     /// `send broadcast-signed`.
     Execute(ExecuteArgs),
+    /// Build the transaction that cancels a Substrate multisig's transfer
+    /// while its approvals are pending, from the wallet of the signatory
+    /// whose approval came first, whose deposit it returns: review it, then
+    /// `send sign` and `send broadcast-signed`.
+    Cancel { id: String },
     /// Forget a session.
     Discard {
         id: String,
@@ -258,6 +263,9 @@ impl Report for SessionReport {
         if let Some(height) = session.expires_at_height {
             println!("  expires after  {height}");
         }
+        if let Some(wallet) = &session.canceller_wallet_id {
+            println!("  can be cancelled by  wallet {wallet}");
+        }
         println!(
             "  signed  {}/{}{}",
             session.signed_weight,
@@ -392,6 +400,10 @@ pub fn run(ctx: &Ctx, out: Out, command: MultisigCommand) -> CliResult<()> {
             let artifact = ctx
                 .rt
                 .block_on(service.build_safe_execution(args.id, executor.id))?;
+            return out.report(&super::send::ArtifactReport { artifact });
+        }
+        MultisigCommand::Cancel { id } => {
+            let artifact = ctx.rt.block_on(service.build_multisig_cancellation(id))?;
             return out.report(&super::send::ArtifactReport { artifact });
         }
         MultisigCommand::Discard { id, yes } => {

@@ -23,6 +23,14 @@ marks one the second pass could not settle from the code alone.
   Bitcoin Cash Node that completes a PSBT carrying such a signature: its
   `walletprocesspsbt` checks the input without the other inputs' outputs,
   which that signature hash reads.
+- [ ] **Prove a Kaspa coin whose server leaves out part of its transaction.**
+  A Kaspa coin is spent beside others only once its transaction's fields hash
+  to its id, and kaspa-rest serves neither a transaction's lock time nor its
+  inputs' sequences (`KaspaClient::fetch_proven_outputs` in
+  `core/src/api/kaspa_rest.rs` tries the usual ones). A coin paid by a
+  transaction with others is spent alone, so a payment larger than any such
+  coin takes several sends. It needs kaspa-rest to serve the missing fields,
+  or a node's own RPC.
 
 ### Answers taken from one server
 
@@ -50,9 +58,6 @@ marks one the second pass could not settle from the code alone.
   server), for the start of a Solana node's ledger, and for transparent Zcash
   and Stellar, whose Horizon states its latest ledger only in a header
   (`core/src/service/send_stage/`).
-- [ ] **Read a balance from more than one endpoint.** A balance is the first
-  endpoint's answer everywhere, when a send is quoted and when it is built
-  (`core/src/service/network_tokens.rs`). Reported.
 - [ ] **Read the inscription index's own height.** The height coins are
   held to is the lower of UniSat's runes and BRC-20 heights
   (`fetch_indexed_height` in `core/src/api/unisat_open_api.rs`): no endpoint
@@ -70,15 +75,6 @@ marks one the second pass could not settle from the code alone.
 
 ### What a wallet shows
 
-- [ ] **Settle every send of a store moved to another device.** None of its
-  rows verifies there. One whose network id vouches for what a proof reads is
-  still closed (`core/src/send/signed_id.rs`). A Solana, Substrate, Tezos,
-  TON, Internet Computer or Zcash send is not, nor an ICP stake: it stays
-  pending if it never landed, and `discard_send` refuses it. A pending TON or
-  Substrate send and an ICP stake are not polled there either, as their status
-  is read through the row (`load_send_artifact` in
-  `core/src/service/pending_status.rs`). Their history records would have to
-  hold what the proof reads: the last height or time, and the nonce or seqno.
 - [ ] **Recognise Dogecoin and Litecoin inscriptions by more than value.**
   `inscription_postage_limit` (`core/src/registry/utxo.rs`) holds back small
   outputs alone: an inscription in a larger one is spent, and an ordinary
@@ -87,13 +83,6 @@ marks one the second pass could not settle from the code alone.
   held coins count in the balance though no plain send spends them; reading
   Bitcoin's from the Ordinals indexer would hang every balance on one
   rate-limited service.
-- [ ] **Name only the endpoints a funds scan asks.** `FundsScan::endpoints`
-  (`core/src/service/funds_scan.rs`) lists every configured endpoint that
-  declares balance or history, so the catalog's three Litecoin nodes
-  (`litecoin-p2p`, for MWEB) and three `lightwalletd` servers on Zcash are among
-  them. The scan's reads go through `chain_endpoints` there, which never asks
-  either: they serve the shielded scans of a wallet that exists. Both apps'
-  Funds Finder and accounts scan, and the CLI, show the list.
 
 ### Dependencies
 
@@ -202,11 +191,6 @@ cosigners as data, as PSBTs do. What remains:
   currencies and Stellar assets, Cardano native assets and TON jettons each
   need their transfer encoded in the session, decoded back on review and
   checked against the token's identity, as single-key sends already do.
-- [ ] **Cancel a pending Substrate multisig operation.** A `pallet-multisig`
-  operation whose first approval is on chain keeps its depositor's deposit
-  reserved until it executes or the depositor cancels it (`cancel_as_multi`).
-  Discarding the session here leaves it pending; offer the cancel to the
-  depositor's wallet, with the timepoint read from the chain.
 
 ### History and provider coverage
 
@@ -282,13 +266,6 @@ cosigners as data, as PSBTs do. What remains:
   preparation/signing, explicit broadcast, final execution proof and durable
   recovery. Prove the whole action lifecycle and wrong-owner/network refusal
   through the CLI before enabling a network in the registry.
-- [ ] **Read Sui staking rewards and departed validators.** Sui GraphQL
-  reports neither a stake's reward estimate nor the validator of a pool that
-  left the active set, so a Sui position's reward is unknown and such a
-  position is named by its pool's id. Compute the reward from the pool's
-  exchange rates at the stake's activation epoch and now, and read a departed
-  pool's validator from the system state's inactive validators, checked
-  against `@mysten/sui`'s staking reads.
 - [ ] **Stake bitcoin through Babylon's dApp.** A Bitcoin wallet stakes
   through Babylon natively ([CHAIN-SUPPORT.md](CHAIN-SUPPORT.md#bitcoin-staking)),
   but not through Babylon's own dApp: `window.btcwallet` signs no Taproot
@@ -297,11 +274,6 @@ cosigners as data, as PSBTs do. What remains:
   Sign those script paths only against the transactions rebuilt from the
   page's parameters, as the native stake builds them, and answer `bbnwallet`
   from a Babylon Genesis wallet the user picks.
-- [ ] **Claim Babylon staking rewards.** A Bitcoin stake's BABY rewards
-  accrue to the Babylon Genesis wallet that registered it, which cannot claim
-  them: offer the `incentive` module's `MsgWithdrawReward` from that wallet,
-  with its pending rewards read from Babylon's `incentive` API, checked
-  against Babylon's own client.
 - [ ] **Sign Bitcoin dApps' marketplace PSBTs.** A Bitcoin dApp's PSBT is
   signed only with a hash of every output and only over the wallet's plain
   coins, so a listing that signs an inscribed or rune-holding coin with
@@ -323,49 +295,3 @@ cosigners as data, as PSBTs do. What remains:
   authority, key-access, process-lifetime and recovery model; a staking catalog
   entry alone is not an implementation. Resolve those requirements in core
   and prove the lifecycle through the CLI before exposing the action.
-
-## Code to consolidate
-
-One fact written in more than one place. None changes what a transaction pays
-today.
-
-- [ ] **Bitcoin scripts, addresses and fees.** Two address parsers
-  (`core/src/derivation/bitcoin.rs`, `derivation/utxo_address.rs`) and three
-  script builders (`core/src/send/bitcoin_wire.rs`, `send/bitcoin.rs`,
-  `derivation/utxo_address.rs`); the Taproot tweak by hand and by
-  rust-bitcoin; a multisig session priced in `f64` beside the exact
-  `fee_for_vsize`, which lives in `send_stage/litecoin.rs`, and its coin
-  selection beside `select`; `Network::Bitcoin` written into Babylon's code.
-- [ ] **Cardano.** Three CBOR writers (`core/src/send/cardano.rs`,
-  `derivation/cardano_script.rs`, `send/message/cardano.rs`); the
-  7,200-slot lifetime in three constants; `/epoch_params` fetched twice
-  (`core/src/api/koios.rs`); address-shape rules in four places; Koios's
-  number-or-string fields parsed per call site.
-- [ ] **Account networks.** XRP Ledger and Stellar single-key and multisig
-  builders kept apart; TON's relaxed internal message built in
-  `send/ton.rs` and `send/ton_multisig.rs`; ICP's ingress expiry computed
-  twice; Sui and Aptos addresses parsed in three places and
-  `core/src/send/bcs.rs` still padding short ones for callers that validate
-  first; offsets summed by hand in `core/src/send/aptos_multikey.rs`; three
-  SCALE walkers and `action_amount`'s 10 decimals written in
-  (`core/src/service/staking_substrate.rs`); a NEAR transfer's bytes built
-  at signing while a function call's and a key deletion's are stored
-  (`PreparedPayload::Near` in `core/src/send/stages.rs`); no recipient
-  preflight branch for Solana, Sui, Aptos or NEAR
-  (`core/src/service/send_destination.rs`), so the read of a Solana
-  recipient sits in the token builder.
-- [ ] **Substrate.** Runtime metadata fetched and decoded several times in
-  one operation (`pinned_runtime`, `pool_call_metadata`,
-  `multisig_snapshot` under `core/src/api/substrate_json_rpc/`);
-  `System.Account` decoded at fixed offsets beside storage decoded by the
-  runtime's types (`decode_account_info`); `PolkadotRuntime`,
-  `PreparedPolkadotTransaction` and `polkadot_context` named for one
-  network and serving all (`core/src/send/polkadot.rs`).
-- [ ] **Monero and Zcash.** Largest-first selection in
-  `service/monero_wallet.rs` and `send/monero_local.rs`;
-  `transaction_keys` parsing `SignableTransaction` bytes by hand;
-  `PrivatePlan` repeating prepared fields; base58 tables written twice; the
-  Zcash database reopened per closure and read with raw SQL over
-  zcash_client_sqlite's views (`core/src/service/zcash_shielded.rs`).
-- [ ] **The send pipeline.** Two EVM nonce guards (`reserve_nonce`,
-  `send_reservations`); four generations of `rand` in the lock file.

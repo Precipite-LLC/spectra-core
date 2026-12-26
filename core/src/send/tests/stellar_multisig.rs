@@ -22,7 +22,6 @@ fn payment(fixture: &serde_json::Value, vector: &serde_json::Value) -> StellarPa
         source: decode_stellar_address(fixture["keys"]["p0"]["address"].as_str().unwrap()).unwrap(),
         fee: vector["xdr_fee"].as_u64().unwrap() as u32,
         sequence: vector["seq_num"].as_str().unwrap().parse().unwrap(),
-        min_time: vector["time_bounds"]["minTime"].as_u64().unwrap(),
         max_time: vector["time_bounds"]["maxTime"].as_u64().unwrap(),
         memo: match vector["memo"]["type"].as_str().unwrap() {
             "none" => None,
@@ -154,4 +153,34 @@ fn foreign_signatures_and_unread_envelopes_are_refused() {
     sourced.extend(&tx[..at]);
     sourced.extend(1u32.to_be_bytes());
     assert!(decode(&sourced).is_err());
+}
+
+/// Refused, written or read: a payment that never expires or moves nothing.
+/// Refused when read: one with an earliest time, which no review shows.
+#[test]
+fn envelopes_without_an_expiry_or_an_amount_are_refused() {
+    let fixture = fixture();
+    let payment = payment(&fixture, &fixture["transactions"][0]);
+    let endless = StellarPayment {
+        max_time: 0,
+        ..payment.clone()
+    };
+    let empty = StellarPayment {
+        stroops: 0,
+        ..payment.clone()
+    };
+    for refused in [endless, empty] {
+        assert!(refused.tx().is_err(), "{refused:?}");
+        assert!(refused.envelope(&[]).is_err(), "{refused:?}");
+    }
+    // The time bounds follow the envelope type, source, fee, sequence and
+    // their own kind.
+    let envelope = payment.envelope(&[]).unwrap();
+    assert!(decode(&envelope).is_ok());
+    let mut early = envelope.clone();
+    early[63] = 1;
+    assert!(decode(&early).is_err());
+    let mut endless = envelope;
+    endless[64..72].fill(0);
+    assert!(decode(&endless).is_err());
 }

@@ -2,6 +2,7 @@
 
 use serde::{Deserialize, Serialize};
 
+use crate::derivation::error::DerivationError;
 use crate::registry::Chain;
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -331,28 +332,70 @@ fn validate_xrp_address(value: &str) -> AddressValidationResult {
     invalid_result()
 }
 
-/// A Sui or Aptos account address: all 64 hex digits of its 32 bytes, with
-/// or without `0x`, as `@mysten/sui`'s `isValidSuiAddress` reads one. The
-/// address has no checksum, so its length is all that tells a whole address
-/// from one that lost a character on the way; a shorter one is not padded
-/// into another account's. AIP-40 writes only Aptos's special addresses
-/// `0x0` to `0xf` short, and none of those is an account a payment goes to.
 fn validate_move_address(value: &str) -> AddressValidationResult {
-    let lowered = value.to_lowercase();
-    let body = lowered.strip_prefix("0x").unwrap_or(&lowered);
-    if body.len() != 64 || !is_hex(body) {
-        return invalid_result();
+    match move_address(value) {
+        Ok(address) => make_result(format!("0x{}", hex::encode(address))),
+        Err(_) => invalid_result(),
     }
-    make_result(format!("0x{body}"))
 }
 
-/// The package or account address in front of a Move type: `0x` and 1 to 64
-/// hex digits, since the framework's own are written short (`0x2::sui::SUI`,
-/// `0x1::aptos_coin::AptosCoin`).
-fn is_move_type_address(value: &str) -> bool {
+/// The hex digits of a Move address, written with or without `0x`.
+fn move_digits(value: &str) -> &str {
     value
         .strip_prefix("0x")
-        .is_some_and(|body| !body.is_empty() && body.len() <= 64 && is_hex(body))
+        .or_else(|| value.strip_prefix("0X"))
+        .unwrap_or(value)
+}
+
+fn move_address_of(digits: &str) -> Result<[u8; 32], DerivationError> {
+    <[u8; 32] as hex::FromHex>::from_hex(digits)
+        .map_err(|_| DerivationError::invalid("invalid 32-byte address"))
+}
+
+/// A Sui or Aptos account or object address: all 64 hex digits of its 32
+/// bytes, with or without `0x`, as `@mysten/sui`'s `isValidSuiAddress` reads
+/// one. The address has no checksum, so its length is all that tells a whole
+/// address from one that lost a character on the way; a shorter one is not
+/// padded into another account's. AIP-40 writes only Aptos's special
+/// addresses `0x0` to `0xf` short, and none of those is an account a payment
+/// goes to.
+pub(crate) fn move_address(value: &str) -> Result<[u8; 32], DerivationError> {
+    move_address_of(move_digits(value))
+}
+
+/// The address in front of a Move type, or of a fungible asset's metadata
+/// object: 1 to 64 hex digits, since both networks write their own packages
+/// and objects short (`0x2::sui::SUI`, `0xa`).
+pub(crate) fn move_package_address(value: &str) -> Result<[u8; 32], DerivationError> {
+    let digits = move_digits(value);
+    if digits.is_empty() {
+        return move_address_of(digits);
+    }
+    move_address_of(&format!("{digits:0>64}"))
+}
+
+/// A Move struct type without type arguments: `address::module::Name`.
+pub(crate) struct MoveType<'a> {
+    pub address: [u8; 32],
+    pub module: &'a str,
+    pub name: &'a str,
+}
+
+impl<'a> MoveType<'a> {
+    pub(crate) fn parse(value: &'a str) -> Option<Self> {
+        let identifier = |text: &str| {
+            text.starts_with(|c: char| c.is_ascii_alphabetic() || c == '_')
+                && text.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
+        };
+        let mut parts = value.split("::");
+        let parsed = Self {
+            address: move_package_address(parts.next()?).ok()?,
+            module: parts.next()?,
+            name: parts.next()?,
+        };
+        (parts.next().is_none() && identifier(parsed.module) && identifier(parsed.name))
+            .then_some(parsed)
+    }
 }
 
 fn validate_ton_address(value: &str, testnet: bool) -> AddressValidationResult {
@@ -438,116 +481,25 @@ fn validate_monero_address(chain: Chain, value: &str) -> AddressValidationResult
     }
 }
 
-/// A payment address of `chain`'s own network. A Shelley address is written
-/// in lowercase: bech32 under `addr` on mainnet or `addr_test` on a test
-/// network, its checksum checked, and a CIP-19 header whose network nibble
-/// agrees (1 mainnet, 0 a test network) and whose type's length matches. A
-/// Byron address is base58 as written, its bytes read as the ledger reads
-/// them and naming the network's protocol magic, or none on mainnet
-/// (`derivation::cardano::byron_on`).
+/// A payment address of `chain`'s own network, Shelley or Byron, read whole
+/// (`derivation::cardano::CardanoAddress`). A Shelley address is written in
+/// lowercase, a Byron one in base58 as typed.
 fn validate_cardano_address(chain: Chain, value: &str) -> AddressValidationResult {
+    use crate::derivation::cardano::CardanoAddress;
     let lowered = value.to_lowercase();
-    let mainnet = !chain.is_testnet();
-    let Ok((hrp, data)) = bech32::decode(&lowered) else {
-        return match bs58::decode(value).into_vec() {
-            Ok(bytes) if crate::derivation::cardano::byron_on(&bytes, chain).is_ok_and(|on| on) => {
-                make_result(value.to_string())
-            }
-            _ => invalid_result(),
-        };
+    let text = if lowered.starts_with("addr") {
+        lowered
+    } else {
+        value.to_string()
     };
-    if hrp.as_str() != if mainnet { "addr" } else { "addr_test" } {
-        return invalid_result();
-    }
-    let Some(&header) = data.first() else {
-        return invalid_result();
-    };
-    let length_fits = match header >> 4 {
-        // Base addresses: a payment and a stake credential.
-        0..=3 => data.len() == 57,
-        // Pointer addresses: a payment credential, then the slot, the
-        // transaction index and the certificate index, and nothing after.
-        4 | 5 => {
-            let mut at = 29;
-            data.len() > at
-                && pointer_natural(&data, &mut at, 32).is_some()
-                && pointer_natural(&data, &mut at, 16).is_some()
-                && pointer_natural(&data, &mut at, 16).is_some()
-                && at == data.len()
-        }
-        // Enterprise addresses: a payment credential alone.
-        6 | 7 => data.len() == 29,
-        _ => false,
-    };
-    if !length_fits || header & 0x0f != u8::from(mainnet) {
-        return invalid_result();
-    }
-    make_result(lowered)
-}
-
-/// One of a pointer address's naturals at `at`, as cardano-ledger reads it
-/// since protocol version 9: seven bits a byte, most significant first, the
-/// top bit set on every byte but the last, in no more bytes than `bits`
-/// need and no larger than `bits` hold.
-fn pointer_natural(data: &[u8], at: &mut usize, bits: u32) -> Option<u64> {
-    let mut value = 0u64;
-    for _ in 0..bits.div_ceil(7) {
-        let byte = *data.get(*at)?;
-        *at += 1;
-        value = value << 7 | u64::from(byte & 0x7f);
-        if byte & 0x80 == 0 {
-            return (value >> bits == 0).then_some(value);
-        }
-    }
-    None
-}
-
-/// A Sui coin type: a package address, or `0xADDR::module::NAME`.
-///
-/// Same shape as the Aptos rule beside it: the address component has to be
-/// an address, so a mistyped package address is refused rather than stored.
-pub fn validate_sui_coin_type(value: &str) -> AddressValidationResult {
-    let value = value.trim();
-    let normalized = value.trim().to_lowercase();
-    if normalized.is_empty() {
-        return invalid_result();
-    }
-
-    if is_move_type_address(&normalized) {
-        return make_result(normalized);
-    }
-
-    let Some((address_component, rest)) = normalized.split_once("::") else {
-        return invalid_result();
-    };
-    if !is_move_type_address(address_component) {
-        return invalid_result();
-    }
-    // `module::NAME`: both halves have to be there, and neither may be empty.
-    match rest.split_once("::") {
-        Some((module, name)) if !module.is_empty() && !name.is_empty() && !name.contains("::") => {
-            make_result(normalized)
+    match CardanoAddress::parse(&text) {
+        Ok(address @ (CardanoAddress::Payment { .. } | CardanoAddress::Byron { .. }))
+            if address.is_on(chain) =>
+        {
+            make_result(text)
         }
         _ => invalid_result(),
     }
-}
-
-pub fn validate_aptos_token_type(value: &str) -> AddressValidationResult {
-    let trimmed = value.trim();
-    // The address in front, or the whole of a fungible asset's metadata
-    // address, which Aptos also writes without `0x` and short (`0xa`). A
-    // Move module's and struct's names keep their case: `AptosCoin` and
-    // `aptoscoin` are two types.
-    let (address, names) = trimmed.split_at(trimmed.find("::").unwrap_or(trimmed.len()));
-    let address = address.to_lowercase();
-    let prefixed = match address.strip_prefix("0x") {
-        Some(_) => address,
-        None => format!("0x{address}"),
-    };
-    if !is_move_type_address(&prefixed) {
-        return invalid_result();
-    }
-    make_result(format!("{prefixed}{names}"))
 }
 
 #[cfg(test)]
@@ -751,69 +703,58 @@ mod tests {
         assert!(!result.is_valid);
     }
 
-    /// A Sui coin type is a package address or `address::module::NAME`.
-    ///
-    /// The composer judged this with `hasPrefix("0x") && (contains("::") || count > 2)`,
-    /// which takes every string below that is now refused.
+    /// A coin type is an address and two Move identifiers. The address in
+    /// front may be short, as the framework's own is written; what is no
+    /// whole type is refused.
     #[test]
-    fn validates_sui_coin_types() {
-        let package = "0x0000000000000000000000000000000000000000000000000000000000000002";
-        // Short form is a real Sui address — `0x2` is the framework package —
-        // so it is a coin type on its own and as the address half of one.
+    fn a_move_type_is_an_address_and_two_names() {
+        let package = format!("0x{:0>64}", "2");
         for good in [
-            package,
-            "0x2",
             &format!("{package}::sui::SUI"),
-            &format!("{package}::coin::COIN"),
             "0x2::sui::SUI",
+            "0X2::sui::SUI",
+            "2::sui::SUI",
         ] {
-            assert!(
-                validate_sui_coin_type(good).is_valid,
-                "{good} should be a coin type"
-            );
+            let read = MoveType::parse(good).unwrap_or_else(|| panic!("{good}"));
+            assert_eq!(hex::encode(read.address), package[2..], "{good}");
+            assert_eq!((read.module, read.name), ("sui", "SUI"));
         }
         for bad in [
             "",
-            "0xzz",
-            "0x",
-            &format!("{package}::"),
-            &format!("{package}::sui"),
-            &format!("{package}::sui::SUI::EXTRA"),
-            &format!("{package}::::SUI"),
+            "0x2",
+            "0x::sui::SUI",
+            "0xzz::sui::SUI",
+            "::sui::SUI",
             "sui::SUI",
+            "0x2::",
+            "0x2::sui",
+            "0x2::sui::",
+            "0x2::::SUI",
+            "0x2::sui::SUI::EXTRA",
+            "0x2::1sui::SUI",
+            "0x2::sui::S UI",
+            "0x2::coin::Coin<0x2::sui::SUI>",
+            &format!("0x{}::sui::SUI", "1".repeat(65)),
         ] {
-            assert!(
-                !validate_sui_coin_type(bad).is_valid,
-                "{bad:?} should not be a coin type"
-            );
+            assert!(MoveType::parse(bad).is_none(), "{bad:?}");
         }
     }
 
+    /// A short address is read only where a type or an asset names one; as
+    /// an account it is refused, whatever the prefix.
     #[test]
-    fn validates_aptos_token_types() {
-        let result = validate_aptos_token_type("0x1::aptos_coin::AptosCoin");
-
-        assert!(result.is_valid);
-        assert_eq!(
-            result.normalized_value.as_deref(),
-            Some("0x1::aptos_coin::AptosCoin")
-        );
-        // The address is read in any case and without its prefix; the
-        // names stay as written.
-        assert_eq!(
-            validate_aptos_token_type("1A::Coin::T")
-                .normalized_value
-                .as_deref(),
-            Some("0x1a::Coin::T")
-        );
-        // A fungible asset is named by its metadata address alone, and
-        // APT's own is the short `0xa`.
-        for (written, read) in [("0xa", "0xa"), ("A", "0xa")] {
-            let result = validate_aptos_token_type(written);
-            assert_eq!(result.normalized_value.as_deref(), Some(read));
+    fn only_a_package_address_may_be_short() {
+        for short in ["0xa", "a", "0X00A"] {
+            assert_eq!(move_package_address(short).unwrap()[31], 0xa, "{short}");
+            assert!(move_address(short).is_err(), "{short}");
         }
-        for bad in ["", "0x", "0xzz::coin::T", "::coin::T", &"a".repeat(65)] {
-            assert!(!validate_aptos_token_type(bad).is_valid, "{bad:?}");
+        let whole = "ab".repeat(32);
+        for written in [whole.clone(), format!("0x{}", whole.to_uppercase())] {
+            assert_eq!(move_address(&written).unwrap(), [0xab; 32]);
+            assert_eq!(move_package_address(&written).unwrap(), [0xab; 32]);
+        }
+        for bad in ["", "0x", "0xzz", "0x0x2", &"a".repeat(65)] {
+            assert!(move_package_address(bad).is_err(), "{bad:?}");
         }
     }
 

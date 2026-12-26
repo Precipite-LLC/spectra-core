@@ -560,6 +560,20 @@ impl WalletService {
         let db = self.bound_database().await?;
         Ok(tokio::task::spawn_blocking(move || crate::wallet_db::send_load(&db, &id)).await??)
     }
+
+    /// The send `id` as its row states it, to follow what the network says of
+    /// it and for nothing else ([`crate::wallet_db::send_load_stated`]).
+    pub(super) async fn load_stated_send(
+        &self,
+        id: String,
+    ) -> Result<StoredSend, SpectraBridgeError> {
+        let db = self.bound_database().await?;
+        Ok(
+            tokio::task::spawn_blocking(move || crate::wallet_db::send_load_stated(&db, &id))
+                .await??,
+        )
+    }
+
     /// Store a newly prepared artifact and return what a front end reviews.
     pub(super) async fn save_prepared_send(
         &self,
@@ -569,6 +583,8 @@ impl WalletService {
         let stored = StoredSend::prepared(new, |request, fee| {
             super::send_preflight::review_values(&state, request, fee)
         })?;
+        self.prove_coins(stored.view.chain_id, &stored.account_coins())
+            .await?;
         self.save_send_artifact(&stored, &[]).await?;
         Ok(stored.view)
     }
@@ -601,7 +617,7 @@ impl WalletService {
         let holders: std::collections::HashSet<String> = held.values().cloned().collect();
         for id in holders {
             // One this build cannot read cannot be asked whether it expired.
-            let Ok(holder) = self.load_send_artifact(id.clone()).await else {
+            let Ok(holder) = self.load_stated_send(id.clone()).await else {
                 continue;
             };
             if holder.submission.is_none()
@@ -799,10 +815,7 @@ impl WalletService {
                 .transaction_hash
                 .as_deref()
                 .ok_or_else(|| SpectraBridgeError::failure("Missing committed extrinsic hash"))?;
-            if let Some(outcome) = self
-                .poll_substrate_artifact(chain, &stored.view.id, hash)
-                .await?
-            {
+            if let Some(outcome) = self.poll_substrate_send(chain, &record, hash).await? {
                 self.apply_polled_pending_statuses(
                     chain,
                     vec![crate::store::ResolvedPendingStatus {

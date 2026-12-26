@@ -1,7 +1,9 @@
 //! Local ICP ingress construction. Each governance step has its own request ID;
 //! funding a neuron never stands in for executing its management commands.
 use super::error::SendError;
-use super::icp_stages::{bytes, encode, envelope, map, request_hash, text};
+use super::icp_stages::{
+    bytes, encode, envelope, ingress_expiry, map, request_hash, text, unix_ns,
+};
 use super::keys::Secp256k1Key;
 use crate::api::icp_replica::{ClaimResponse, ClaimResult, ManageReply, ManageResponse};
 use crate::derivation::icp::{account_from_principal, principal};
@@ -188,16 +190,6 @@ pub(crate) fn funding_call(
         kind: IcpStakingCallKind::Fund,
     })
 }
-pub(crate) fn expiry() -> Result<u64, SendError> {
-    let now = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map_err(SendError::invalid)?
-        .as_nanos();
-    u64::try_from(now)
-        .ok()
-        .and_then(|n| n.checked_add(240_000_000_000))
-        .ok_or_else(|| SendError::invalid("ICP ingress timestamp overflow"))
-}
 fn self_describing(value: Cbor) -> Result<Vec<u8>, SendError> {
     encode(&Cbor::Tag(55799, Box::new(value)))
 }
@@ -215,7 +207,10 @@ pub(crate) fn signed_query(
             ("method_name", text(method)),
             ("arg", bytes(argument)),
             ("sender", bytes(&principal(&key.public_key()))),
-            ("ingress_expiry", Cbor::Integer(expiry()?.into())),
+            (
+                "ingress_expiry",
+                Cbor::Integer(ingress_expiry(unix_ns()?)?.into()),
+            ),
         ]),
         key,
     )?)

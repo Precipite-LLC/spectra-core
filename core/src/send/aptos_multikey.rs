@@ -12,12 +12,8 @@ use sha2::Digest as _;
 use sha3::Sha3_256;
 
 use crate::derivation::aptos_multikey::{AptosKey, AptosMultiKey};
+use crate::derivation::primitives::ByteReader;
 use crate::send::error::SendError;
-
-/// An account address, `0x` and up to 64 hex digits, as 32 bytes.
-pub(crate) fn account_address(text: &str) -> Result<[u8; 32], SendError> {
-    super::bcs::address(text)
-}
 
 /// The APT coin type every transfer here names.
 pub(crate) const APT: &str = "0x1::aptos_coin::AptosCoin";
@@ -66,32 +62,30 @@ fn unread() -> SendError {
 /// `raw` as an APT transfer, refused unless encoding it again gives `raw`
 /// byte for byte.
 pub(crate) fn decode(raw: &[u8]) -> Result<AptosTransfer, SendError> {
-    let take = |at: usize, length: usize| raw.get(at..at + length).ok_or_else(unread);
-    let u64_at = |at: usize| -> Result<u64, SendError> {
-        Ok(u64::from_le_bytes(
-            take(at, 8)?.try_into().expect("8 bytes"),
-        ))
-    };
-    let sender: [u8; 32] = take(0, 32)?.try_into().expect("32 bytes");
-    let sequence = u64_at(32)?;
-    // The entry function `0x1::coin::transfer<APT>` and its two arguments'
-    // lengths are fixed; what follows them is the recipient and the amount.
-    let head = take(40, 1 + 32 + 5 + 9 + 1 + 1 + 32 + 11 + 10 + 1 + 1 + 1)?;
-    let recipient: [u8; 32] = take(40 + head.len(), 32)?.try_into().expect("32 bytes");
-    let after = 40 + head.len() + 32;
-    if take(after, 1)? != [8] {
+    /// The entry function `0x1::coin::transfer<APT>` and its first
+    /// argument's length: the payload's variant, the function's account,
+    /// module and name, the one struct type argument's account, module, name
+    /// and no arguments of its own, the count of arguments and the length.
+    const CALL: usize = 1 + (32 + 5 + 9) + 2 + (32 + 11 + 10 + 1) + 1 + 1;
+    let mut reader = ByteReader::new(raw, |_| unread());
+    let sender = reader.array()?;
+    let sequence = reader.u64_le()?;
+    // The call is the same in every transfer, so what it says is compared
+    // whole below.
+    reader.take(CALL)?;
+    let recipient = reader.array()?;
+    if reader.u8()? != 8 {
         return Err(unread());
     }
-    let amount = u64_at(after + 1)?;
     let transfer = AptosTransfer {
         sender,
         sequence,
         recipient,
-        amount,
-        max_gas: u64_at(after + 9)?,
-        gas_price: u64_at(after + 17)?,
-        expiration: u64_at(after + 25)?,
-        chain_id: *take(after + 33, 1)?.first().expect("one byte"),
+        amount: reader.u64_le()?,
+        max_gas: reader.u64_le()?,
+        gas_price: reader.u64_le()?,
+        expiration: reader.u64_le()?,
+        chain_id: reader.u8()?,
     };
     if transfer.raw()? != raw {
         return Err(unread());

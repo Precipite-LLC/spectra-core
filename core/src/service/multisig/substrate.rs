@@ -21,6 +21,13 @@
 //! ended. Why one did not count stays on the session until the next goes
 //! out.
 //!
+//! The signatory whose approval came first can end the operation instead:
+//! `cancel_as_multi` drops the approvals and returns the deposit that
+//! signatory reserved. It is a send of that signatory's own
+//! ([`WalletOperation::CancelMultisig`]), built from the session and signed
+//! and broadcast as any send is; while it is out the session takes no
+//! approval.
+//!
 //! The approval that executes is the one that spends from the account: a
 //! history record under the session's id follows it, written before it is
 //! sent, and settles on what the session reads came of it.
@@ -36,7 +43,10 @@ use crate::api::substrate_json_rpc::multisig::{
 use crate::derivation::substrate_multisig::SubstrateMultisig;
 use crate::error::LocalizableMessage;
 use crate::send::payload::SignedPayload;
-use crate::send::polkadot::PreparedPolkadotTransaction;
+use crate::send::stages::{
+    NewArtifact, PreparedPayload, SendArtifact, SendArtifactReview, StoredSend, WalletOperation,
+};
+use crate::send::substrate::PreparedSubstrateTransaction;
 use crate::send::substrate_multisig::{self as substrate, MultisigTransfer, Timepoint};
 use crate::service::pending_status::UnlandedSend;
 use crate::store::state::WalletState;
@@ -58,6 +68,9 @@ pub(crate) struct SubstrateSession {
     /// once the network no longer holds the operation: it ended, executed
     /// or cancelled, and takes no further approval.
     pub timepoint: Option<Timepoint>,
+    /// Who reserved the deposit of the operation on chain and how much, as
+    /// its record says.
+    pub reserved: Option<Reserved>,
     /// The signatories whose approvals are on chain, or in `sent`;
     /// addresses.
     pub approvals: Vec<String>,
@@ -79,6 +92,17 @@ pub(crate) struct SubstrateSession {
     /// Why the last approval from this device that came to nothing did,
     /// until the next goes out.
     pub notice: Option<Notice>,
+}
+
+/// The deposit an operation on chain holds: the signatory it returns to is
+/// the only one the pallet lets cancel the operation.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub(crate) struct Reserved {
+    /// An address.
+    pub depositor: String,
+    #[serde(with = "crate::amount::units_u128")]
+    pub deposit: u128,
 }
 
 /// Why an approval sent from this device came to nothing.
@@ -124,6 +148,18 @@ fn executing() -> LocalizableMessage {
     LocalizableMessage::sentence(
         "The approval that executes the transfer is not in a finalized block yet; try again shortly.",
     )
+}
+
+/// Why no approval goes out while a cancellation is.
+fn cancelling() -> LocalizableMessage {
+    LocalizableMessage::sentence(
+        "The cancellation of this transfer is not in a block yet, so it takes no approval.",
+    )
+}
+
+/// The operation's timepoint as a session shows it.
+fn sequence((height, index): Timepoint) -> String {
+    format!("{height}-{index}")
 }
 
 /// An approval short of the threshold, submitted from this device.
@@ -303,9 +339,7 @@ pub(super) fn review(
         }],
         // The next approval's own, paid by its signatory.
         fee: session.cost.fee.to_string(),
-        sequence: session
-            .timepoint
-            .map(|(height, index)| format!("{height}-{index}")),
+        sequence: session.timepoint.map(sequence),
         expires_at: None,
         expires_at_height: None,
         complete: approved >= u64::from(policy.threshold),
@@ -319,23 +353,50 @@ pub(super) fn deposit(session: &SubstrateSession) -> Option<String> {
     (session.cost.deposit > 0).then(|| session.cost.deposit.to_string())
 }
 
+/// Whether one of `cancellations`, each named by its operation's timepoint,
+/// is of the operation the session's approvals went to: an operation begun
+/// since is another one.
+fn cancelled(session: &SubstrateSession, cancellations: &[String]) -> bool {
+    !session.ended
+        && session
+            .timepoint
+            .is_some_and(|timepoint| cancellations.contains(&sequence(timepoint)))
+}
+
 /// What the session waits for, or why its last approval came to nothing.
-pub(super) fn notice(session: &SubstrateSession) -> Option<LocalizableMessage> {
-    if session.execution.is_some() {
-        return Some(executing());
-    }
+/// `cancellations` are those this device sent.
+pub(super) fn notice(
+    session: &SubstrateSession,
+    cancellations: &[String],
+) -> Option<LocalizableMessage> {
     if session.ended {
         return Some(LocalizableMessage::sentence(
             "The network no longer holds this transfer's approvals: it was executed or cancelled, and takes no more.",
         ));
     }
+    if cancelled(session, cancellations) {
+        return Some(cancelling());
+    }
+    if session.execution.is_some() {
+        return Some(executing());
+    }
     session.notice.map(Notice::message)
 }
 
 /// Whether a signatory's approval could go out now: not while the one that
-/// executes is, nor once the operation ended.
-pub(super) fn takes_approvals(session: &SubstrateSession) -> bool {
-    session.execution.is_none() && !session.ended
+/// executes is, nor the operation's cancellation, nor once it ended.
+pub(super) fn takes_approvals(session: &SubstrateSession, cancellations: &[String]) -> bool {
+    session.execution.is_none() && !session.ended && !cancelled(session, cancellations)
+}
+
+/// The signatory that could cancel the operation now, an address.
+pub(super) fn canceller<'a>(
+    session: &'a SubstrateSession,
+    cancellations: &[String],
+) -> Option<&'a str> {
+    takes_approvals(session, cancellations)
+        .then_some(session.reserved.as_ref()?)
+        .map(|reserved| reserved.depositor.as_str())
 }
 
 pub(super) fn account(wallet: &WalletState) -> Result<MultisigAccount, SpectraBridgeError> {
@@ -379,9 +440,9 @@ async fn approval(
     timepoint: Option<Timepoint>,
 ) -> Result<(Vec<u8>, u128), SpectraBridgeError> {
     let others = policy.others(signatory);
-    let context = &snapshot.context;
+    let context = &snapshot.pinned.context;
     if executes {
-        let dispatch = PreparedPolkadotTransaction::new(
+        let dispatch = PreparedSubstrateTransaction::new(
             context,
             policy.account_id(),
             call.to_vec(),
@@ -442,8 +503,8 @@ async fn quote(
         client, snapshot, policy, &signatory, call, executes, timepoint,
     )
     .await?;
-    let quoted = PreparedPolkadotTransaction::new(
-        &snapshot.context,
+    let quoted = PreparedSubstrateTransaction::new(
+        &snapshot.pinned.context,
         signatory,
         call_data,
         u32::MAX,
@@ -452,7 +513,10 @@ async fn quote(
     )?;
     Ok(ApprovalCost {
         fee: client
-            .query_fee(&quoted.fee_extrinsic()?, &snapshot.context.block_hash)
+            .query_fee(
+                &quoted.fee_extrinsic()?,
+                &snapshot.pinned.context.block_hash,
+            )
             .await?,
         deposit,
     })
@@ -490,7 +554,7 @@ async fn in_flight(
         .as_ref()
         .map(|pending| approvals_of(policy, pending))
         .unwrap_or_default();
-    let context = &snapshot.context;
+    let context = &snapshot.pinned.context;
     // No later than the block the operation was read at, so that a block
     // that records an approval it does not list says the operation ended.
     let finalized = context.finalized_number.min(context.best_number);
@@ -516,6 +580,7 @@ async fn in_flight(
             .min(OUTCOME_BLOCKS);
         let (outcome, through) = client
             .approval_outcome(
+                Some(&snapshot.pinned),
                 chain,
                 &approval.extrinsic,
                 &policy.account_id(),
@@ -556,6 +621,10 @@ async fn observed(
     prior: Option<&SubstrateSession>,
     in_flight: InFlight,
 ) -> Result<SubstrateSession, SpectraBridgeError> {
+    let reserved = snapshot.pending.as_ref().map(|pending| Reserved {
+        depositor: policy.address_of(&pending.depositor),
+        deposit: pending.deposit,
+    });
     let (timepoint, mut approvals, sent, ended) = match (&snapshot.pending, prior) {
         (Some(pending), _) => (
             Some((pending.height, pending.index)),
@@ -579,6 +648,7 @@ async fn observed(
         indices,
         cost: quote(client, snapshot, policy, call, approvals.len(), timepoint).await?,
         timepoint,
+        reserved,
         approvals,
         sent,
         execution: None,
@@ -608,8 +678,9 @@ enum Approval {
     /// The approval, built and not yet signed, and the session once it is
     /// out.
     Ready {
-        prepared: Box<PreparedPolkadotTransaction>,
+        prepared: Box<PreparedSubstrateTransaction>,
         timepoint: Option<Timepoint>,
+        reserved: Option<Reserved>,
         /// The signatories approved once it is out, those in flight
         /// included; addresses.
         approvals: Vec<String>,
@@ -668,41 +739,26 @@ impl WalletService {
             &self.substrate_endpoints(chain).await?,
             |endpoint| async move {
                 let client = SubstrateClient::new(Arc::new(vec![endpoint]));
-                let indices = {
-                    let context = client.polkadot_context(chain).await?;
-                    (
-                        context.runtime.transfer_pallet,
-                        context.runtime.transfer_call,
-                    )
-                };
+                let pinned = client.pinned_runtime(chain).await?;
+                let runtime = &pinned.context.runtime;
+                let indices = (runtime.transfer_pallet, runtime.transfer_call);
+                let existential = runtime.existential_deposit;
                 let transfer = MultisigTransfer { recipient, amount };
                 let call = substrate::transfer_call(indices, &transfer);
                 let snapshot = client
-                    .multisig_snapshot(chain, account, &substrate::call_hash(&call))
+                    .multisig_snapshot(pinned, chain, account, &substrate::call_hash(&call))
                     .await?;
-                if (
-                    snapshot.context.runtime.transfer_pallet,
-                    snapshot.context.runtime.transfer_call,
-                ) != indices
-                {
-                    return Err(SpectraBridgeError::invalid(
-                        "The runtime changed while the transfer was built; build it again.",
-                    ));
-                }
                 if snapshot.pallet.max_signatories < policy.signatories.len() as u32 {
                     return Err(SpectraBridgeError::invalid(
                         "The runtime takes fewer signatories than this account has.",
                     ));
                 }
-                let existential = snapshot.context.runtime.existential_deposit;
                 if amount > snapshot.balance.keep_alive_spendable(existential) {
                     return Err(SpectraBridgeError::invalid(
                         "The account cannot pay this and keep its existential deposit.",
                     ));
                 }
-                let destination = client
-                    .fetch_balance_at(chain, &recipient, &snapshot.context.block_hash)
-                    .await?;
+                let destination = client.pinned_balance(&snapshot.pinned, &recipient).await?;
                 if destination
                     .free
                     .checked_add(amount)
@@ -772,12 +828,13 @@ impl WalletService {
             &self.substrate_endpoints(chain).await?,
             |endpoint| async move {
                 let client = SubstrateClient::new(Arc::new(vec![endpoint]));
-                let snapshot = client.multisig_snapshot(chain, account, hash).await?;
-                let indices = (
-                    snapshot.context.runtime.transfer_pallet,
-                    snapshot.context.runtime.transfer_call,
-                );
+                let pinned = client.pinned_runtime(chain).await?;
+                let runtime = &pinned.context.runtime;
+                let indices = (runtime.transfer_pallet, runtime.transfer_call);
                 substrate::decode_transfer(call, indices)?;
+                let snapshot = client
+                    .multisig_snapshot(pinned, chain, account, hash)
+                    .await?;
                 let in_flight = match prior {
                     Some(prior) => {
                         in_flight(&client, chain, &snapshot, policy, hash, &prior.sent).await?
@@ -820,6 +877,11 @@ impl WalletService {
                 reason: executing(),
             });
         }
+        if cancelled(session, &stored.cancellations) {
+            return Err(SpectraBridgeError::InvalidInput {
+                reason: cancelling(),
+            });
+        }
         let chain = wallet.chain_id;
         let signer_wallet_id = signer_wallet_id
             .ok_or_else(|| SpectraBridgeError::invalid("Name the wallet that signs."))?;
@@ -860,8 +922,11 @@ impl WalletService {
         let plan =
             crate::api::http::race(&self.substrate_endpoints(chain).await?, |endpoint| async move {
                 let client = SubstrateClient::new(Arc::new(vec![endpoint]));
-                let snapshot = client.multisig_snapshot(chain, account_ref, &hash).await?;
-                let context = &snapshot.context;
+                let pinned = client.pinned_runtime(chain).await?;
+                let snapshot = client
+                    .multisig_snapshot(pinned, chain, account_ref, &hash)
+                    .await?;
+                let context = &snapshot.pinned.context;
                 if (context.runtime.transfer_pallet, context.runtime.transfer_call)
                     != session_ref.indices
                 {
@@ -909,8 +974,8 @@ impl WalletService {
                     &client, &snapshot, policy_ref, &signatory, call_ref, executes, timepoint,
                 )
                 .await?;
-                let prepared = crate::send::polkadot::prepare_call(
-                    &client, chain, sender_ref, context, approval, reserve,
+                let prepared = crate::send::substrate::prepare_call(
+                    &client, chain, sender_ref, &snapshot.pinned, approval, reserve,
                 )
                 .await?;
                 // Approvals sent from here before this one that the
@@ -959,6 +1024,10 @@ impl WalletService {
                 Ok::<_, SpectraBridgeError>(Approval::Ready {
                     prepared: Box::new(prepared),
                     timepoint,
+                    reserved: snapshot.pending.as_ref().map(|pending| Reserved {
+                        depositor: policy_ref.address_of(&pending.depositor),
+                        deposit: pending.deposit,
+                    }),
                     approvals,
                     carried,
                     executes,
@@ -967,26 +1036,28 @@ impl WalletService {
                 })
             })
             .await?;
-        let (prepared, timepoint, approvals, mut carried, executes, next, finalized) = match plan {
-            Approval::Ready {
-                prepared,
-                timepoint,
-                approvals,
-                carried,
-                executes,
-                next,
-                finalized,
-            } => (
-                prepared, timepoint, approvals, carried, executes, next, finalized,
-            ),
-            Approval::Dearer(current) => {
-                stored.body = SessionBody::Substrate(current);
-                self.multisig_save(stored).await?;
-                return Err(SpectraBridgeError::invalid(
-                    "The session is not the one reviewed; review it again.",
-                ));
-            }
-        };
+        let (prepared, timepoint, reserved, approvals, mut carried, executes, next, finalized) =
+            match plan {
+                Approval::Ready {
+                    prepared,
+                    timepoint,
+                    reserved,
+                    approvals,
+                    carried,
+                    executes,
+                    next,
+                    finalized,
+                } => (
+                    prepared, timepoint, reserved, approvals, carried, executes, next, finalized,
+                ),
+                Approval::Dearer(current) => {
+                    stored.body = SessionBody::Substrate(current);
+                    self.multisig_save(stored).await?;
+                    return Err(SpectraBridgeError::invalid(
+                        "The session is not the one reviewed; review it again.",
+                    ));
+                }
+            };
         let key = zeroize::Zeroizing::new(hex::decode(identity.private_key_hex.as_str())?);
         let raw = prepared.sign(&key, &signatory)?;
         let last_valid = prepared.last_valid_block();
@@ -995,6 +1066,7 @@ impl WalletService {
             call: session.call.clone(),
             indices: session.indices,
             timepoint,
+            reserved,
             approvals,
             cost: next,
             sent: Vec::new(),
@@ -1053,8 +1125,9 @@ impl WalletService {
     /// without it, it stays out. Otherwise, and for the other approvals,
     /// the session takes the network's state, keeping those that may still
     /// land. Why an approval came to nothing stays on the session, and is
-    /// returned by the read that found it. A session with nothing in flight
-    /// is not read. What changed is saved.
+    /// returned by the read that found it. A cancellation sent from this
+    /// device is in flight until the network no longer holds the operation.
+    /// A session with nothing in flight is not read. What changed is saved.
     pub(super) async fn refresh_substrate(
         &self,
         wallet: &WalletState,
@@ -1063,7 +1136,8 @@ impl WalletService {
         let SessionBody::Substrate(session) = &stored.body else {
             return Ok(None);
         };
-        if session.execution.is_none() && session.sent.is_empty() {
+        let cancelling = cancelled(session, &stored.cancellations);
+        if session.execution.is_none() && session.sent.is_empty() && !cancelling {
             return Ok(None);
         }
         let session = session.clone();
@@ -1099,6 +1173,7 @@ impl WalletService {
                         let approving = signatory_key(policy, &execution.signatory)?;
                         let (found, through) = client
                             .approval_outcome(
+                                None,
                                 chain,
                                 &execution.extrinsic,
                                 account,
@@ -1125,7 +1200,10 @@ impl WalletService {
                             }
                         }
                     }
-                    let snapshot = client.multisig_snapshot(chain, account, hash).await?;
+                    let pinned = client.pinned_runtime(chain).await?;
+                    let snapshot = client
+                        .multisig_snapshot(pinned, chain, account, hash)
+                        .await?;
                     let in_flight =
                         in_flight(&client, chain, &snapshot, policy, hash, &session.sent).await?;
                     let (prior, notice) = match outcome {
@@ -1173,6 +1251,7 @@ impl WalletService {
                 (
                     SubstrateSession {
                         execution: None,
+                        reserved: None,
                         settled: extrinsic.clone().map(|extrinsic| Settled {
                             extrinsic,
                             block: Some(block),
@@ -1203,6 +1282,218 @@ impl WalletService {
         Ok(notice.map(|notice| SpectraBridgeError::InvalidInput {
             reason: notice.message(),
         }))
+    }
+
+    /// What cancelling the session's operation takes now, read from one
+    /// node: the operation's deposit, its timepoint and the call that ends
+    /// it. Refused while the approval that executes the transfer is out,
+    /// where the network holds no operation, and for any signatory but the
+    /// one that reserved its deposit.
+    async fn cancellation(
+        &self,
+        wallet: &WalletState,
+        session: &SubstrateSession,
+        sender: &str,
+        client: &SubstrateClient,
+    ) -> Result<Cancellation, SpectraBridgeError> {
+        if session.execution.is_some() {
+            return Err(SpectraBridgeError::InvalidInput {
+                reason: executing(),
+            });
+        }
+        let chain = wallet.chain_id;
+        let (policy, call, _) = read(wallet, session)?;
+        let hash = substrate::call_hash(&call);
+        let pinned = client.pinned_runtime(chain).await?;
+        let snapshot = client
+            .multisig_snapshot(pinned, chain, &policy.account_id(), &hash)
+            .await?;
+        let pending = snapshot.pending.ok_or_else(|| {
+            SpectraBridgeError::invalid(
+                "No approval of this transfer is pending: the first is not in a block yet, or the transfer was executed or cancelled.",
+            )
+        })?;
+        let depositor = policy.address_of(&pending.depositor);
+        if depositor != sender {
+            return Err(SpectraBridgeError::refused(
+                "Only %@, whose approval came first, can cancel this transfer.",
+                [depositor],
+            ));
+        }
+        let timepoint = (pending.height, pending.index);
+        Ok(Cancellation {
+            call: substrate::cancel_as_multi(
+                &snapshot.pallet,
+                policy.threshold,
+                &policy.others(&pending.depositor),
+                timepoint,
+                &hash,
+            ),
+            timepoint,
+            deposit: pending.deposit,
+            pinned: snapshot.pinned,
+        })
+    }
+
+    /// Before a cancellation is signed, and before it is first broadcast:
+    /// the pallet would still take it, for the deposit reviewed.
+    pub(in crate::service) async fn validate_multisig_cancellation(
+        &self,
+        stored: &StoredSend,
+    ) -> Result<(), SpectraBridgeError> {
+        let (
+            Some(WalletOperation::CancelMultisig {
+                session_id,
+                deposit,
+                ..
+            }),
+            PreparedPayload::Substrate(prepared),
+        ) = (&stored.view.operation, &stored.prepared)
+        else {
+            return Ok(());
+        };
+        let held = self.multisig_load(session_id).await?;
+        let (wallet, _) = self.multisig_wallet(&held.wallet_id).await?;
+        let SessionBody::Substrate(session) = &held.body else {
+            return Err(SpectraBridgeError::failure("not a Substrate session"));
+        };
+        let decimals = u32::from(wallet.chain_id.native_decimals());
+        let (wallet, sender) = (&wallet, &stored.view.sender);
+        let endpoints = self.substrate_endpoints(wallet.chain_id).await?;
+        crate::api::http::race(&endpoints, |endpoint| async move {
+            let client = SubstrateClient::new(Arc::new(vec![endpoint]));
+            let now = self.cancellation(wallet, session, sender, &client).await?;
+            if now.call != prepared.call_data
+                || crate::amount::decimal::from_units(now.deposit, decimals) != *deposit
+            {
+                return Err(SpectraBridgeError::invalid(
+                    "The transfer's approvals changed; build the cancellation and review it again.",
+                ));
+            }
+            Ok(())
+        })
+        .await
+    }
+
+    /// The artifact [`Self::build_multisig_cancellation`] answers.
+    async fn build_cancellation(
+        &self,
+        session_id: &str,
+    ) -> Result<SendArtifact, SpectraBridgeError> {
+        let mut held = self.multisig_load(session_id).await?;
+        let (wallet, _) = self.multisig_wallet(&held.wallet_id).await?;
+        if !matches!(held.body, SessionBody::Substrate(_)) {
+            return Err(SpectraBridgeError::invalid(
+                "Only a Substrate multisig's approvals can be cancelled.",
+            ));
+        }
+        if held.submitted_txid.is_some() {
+            return Err(SpectraBridgeError::invalid(
+                "This session was already submitted.",
+            ));
+        }
+        if let Some(notice) = self.multisig_refresh(&wallet, &mut held).await? {
+            return Err(notice);
+        }
+        // One that cannot be reviewed is refused.
+        let shown = self.multisig_view(&wallet, &held).await?;
+        let SessionBody::Substrate(session) = &held.body else {
+            return Err(SpectraBridgeError::failure("not a Substrate session"));
+        };
+        if session.execution.is_some() {
+            return Err(SpectraBridgeError::InvalidInput {
+                reason: executing(),
+            });
+        }
+        if cancelled(session, &held.cancellations) {
+            return Err(SpectraBridgeError::InvalidInput {
+                reason: cancelling(),
+            });
+        }
+        let depositor = session.reserved.as_ref().map(|held| &held.depositor);
+        let canceller = match (&shown.canceller_wallet_id, depositor) {
+            (Some(id), _) => self.stored_wallet(id).await?,
+            (None, Some(depositor)) if !session.ended => {
+                return Err(SpectraBridgeError::refused(
+                    "Only %@, whose approval came first, can cancel this transfer.",
+                    [depositor],
+                ));
+            }
+            _ => {
+                return Err(SpectraBridgeError::invalid(
+                    "No approval of this transfer is pending: the first is not in a block yet, or the transfer was executed or cancelled.",
+                ));
+            }
+        };
+        let chain = wallet.chain_id;
+        let sender = canceller
+            .address_on(chain)
+            .ok_or_else(|| SpectraBridgeError::failure("Wallet has no address on this network"))?;
+        let wallet = &wallet;
+        let endpoints = self.substrate_endpoints(chain).await?;
+        let (cancellation, prepared) = crate::api::http::race(&endpoints, |endpoint| async move {
+            let client = SubstrateClient::new(Arc::new(vec![endpoint]));
+            let cancellation = self.cancellation(wallet, session, sender, &client).await?;
+            let prepared = crate::send::substrate::prepare_call(
+                &client,
+                chain,
+                sender,
+                &cancellation.pinned,
+                cancellation.call.clone(),
+                0,
+            )
+            .await?;
+            Ok::<_, SpectraBridgeError>((cancellation, prepared))
+        })
+        .await?;
+        let decimals = u32::from(chain.native_decimals());
+        let deposit = crate::amount::decimal::from_units(cancellation.deposit, decimals);
+        let mut request = super::coin_request(&canceller.id, chain, sender.to_string());
+        request.amount_str = deposit.clone();
+        request.fee_amount = Some(crate::amount::decimal::from_units(prepared.fee, decimals));
+        self.save_prepared_send(NewArtifact {
+            sender: sender.to_string(),
+            asset: chain.coin_symbol().into(),
+            symbol: chain.coin_symbol().into(),
+            staking: None,
+            operation: Some(WalletOperation::CancelMultisig {
+                session_id: held.id.clone(),
+                account: policy(wallet)?.address(),
+                transaction: shown.transaction_id,
+                timepoint: sequence(cancellation.timepoint),
+                deposit,
+            }),
+            review: SendArtifactReview::default(),
+            signing_payload_hex: hex::encode(prepared.signing_payload()?),
+            request,
+            prepared: PreparedPayload::Substrate(prepared),
+        })
+        .await
+    }
+}
+
+/// The call that ends an operation, as one node shows the operation now.
+struct Cancellation {
+    call: Vec<u8>,
+    timepoint: Timepoint,
+    deposit: u128,
+    pinned: crate::api::substrate_json_rpc::PinnedRuntime,
+}
+
+#[uniffi::export(async_runtime = "tokio")]
+impl WalletService {
+    /// The transaction that ends the transfer a Substrate multisig's session
+    /// waits to have approved, from the signatory whose approval came first
+    /// ([`MultisigSession::canceller_wallet_id`]): the approvals given are
+    /// gone and that signatory's deposit returns. Prepared and stored like
+    /// any send, its review stating the fee and the deposit, to be signed
+    /// and broadcast through the same stages.
+    pub async fn build_multisig_cancellation(
+        &self,
+        session_id: String,
+    ) -> Result<SendArtifact, SpectraBridgeError> {
+        let this = self.clone();
+        crate::service::worker::run(async move { this.build_cancellation(&session_id).await }).await
     }
 }
 

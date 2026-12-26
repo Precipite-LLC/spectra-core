@@ -131,6 +131,9 @@ fn calls_encode_as_polkadot_js_does() {
             approve_as_multi: vector["multisig"]["calls"]["approve_as_multi"]
                 .as_u64()
                 .unwrap() as u8,
+            cancel_as_multi: vector["multisig"]["calls"]["cancel_as_multi"]
+                .as_u64()
+                .unwrap() as u8,
             deposit_base: 0,
             deposit_factor: 0,
             max_signatories: 100,
@@ -185,6 +188,33 @@ fn calls_encode_as_polkadot_js_does() {
         assert_eq!(
             approve_as_multi(&pallet, 2, &others("approve_as_multi_first"), None, &hash),
             approve
+        );
+
+        let others = others("cancel_as_multi");
+        let cancel = cancel_as_multi(&pallet, 2, &others, timepoint, &hash);
+        assert_eq!(
+            cancel,
+            unhex(&vector["calls"]["cancel_as_multi"]["hex"]),
+            "{runtime}"
+        );
+        // The signatory left out of the others is who submits it.
+        let sender = bytes32(&fixture["signatories"][0]["public_key"]);
+        let mut signatories = others.clone();
+        signatories.push(sender);
+        signatories.sort_unstable();
+        assert_eq!(
+            cancelled_operation(&sender, &cancel),
+            Some(CancelledOperation {
+                account: crate::derivation::substrate_multisig::account_id(&signatories, 2),
+                timepoint,
+                call_hash: hash,
+            })
+        );
+        let longer = [cancel.as_slice(), &[0]].concat();
+        assert_eq!(cancelled_operation(&sender, &longer), None);
+        assert_eq!(
+            cancelled_operation(&sender, &cancel[..cancel.len() - 1]),
+            None
         );
 
         let mut other = call.clone();

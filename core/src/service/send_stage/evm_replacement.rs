@@ -368,7 +368,7 @@ impl WalletService {
             let mut sends: BTreeMap<(String, u64), Vec<NonceSend>> = BTreeMap::new();
             let mut signed_here = HashSet::new();
             for stored in
-                crate::wallet_db::readable_signed_sends_for_wallet(&database, chain, &wallet)?
+                crate::wallet_db::stated_signed_sends_for_wallet(&database, chain, &wallet)?
             {
                 let Some((at, send)) = signed_send(&stored) else {
                     continue;
@@ -377,25 +377,6 @@ impl WalletService {
                 if records.iter().any(|record| hash_of(record) == send.hash) {
                     sends.entry(at).or_default().push(send);
                 }
-            }
-            // A row that fails its authentication, as in a store moved to
-            // another device, is grouped by what its id vouches for. What it
-            // says a node accepted is not that.
-            for stored in crate::wallet_db::unauthenticated_signed_sends_for_wallet(
-                &database, chain, &wallet,
-            )? {
-                let vouched = records.iter().any(|record| {
-                    crate::service::pending_status::is_the_transaction_of(&stored, record)
-                });
-                let Some((at, send)) = signed_send(&stored).filter(|_| vouched) else {
-                    continue;
-                };
-                signed_here.insert(send.hash.clone());
-                sends.entry(at).or_default().push(NonceSend {
-                    bid: None,
-                    accepted: false,
-                    ..send
-                });
             }
             for record in records.iter().filter(|_| chain.is_evm()) {
                 let (Some(sender), Some(nonce)) = (

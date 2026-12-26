@@ -500,7 +500,7 @@ async fn a_pending_message_is_replaced_at_its_nonce() {
 /// A message whose nonce another used is closed by the tipset that used it,
 /// once 900 epochs are above that one. One the node's own search misses,
 /// though that tipset holds it, is not taken for lost. The store is one moved
-/// to another device, whose rows only their ids vouch for.
+/// to another device, where a send is followed as in its own.
 #[tokio::test]
 async fn a_nonce_used_outside_the_wallet_closes_the_message_at_it() {
     use crate::store::persistence_models::TransactionFailure;

@@ -1,6 +1,7 @@
 use super::*;
 use crate::derivation::setup::WalletSetupMethod;
 use crate::derivation::setup::tests::{fixture, service};
+use crate::wallet_db::zcash::EPHEMERAL_KEY_SCOPE;
 use zcash_client_backend::data_api::chain::ChainState;
 use zcash_primitives::block::BlockHash;
 
@@ -272,6 +273,30 @@ fn an_account_receives_at_its_reference_unified_address() {
         ("0", "0")
     );
     assert!(shielded_history(&path, Chain::Zcash).unwrap().is_empty());
+}
+
+/// A sync batch whose wallet is removed under it, its shielded database
+/// deleted, stops there and leaves no new one behind; and one whose wallet
+/// is scanned again meanwhile leaves the new one alone.
+#[tokio::test]
+async fn a_batch_stops_once_its_database_is_deleted() {
+    let path = crate::test_support::temp_path("wallet.sqlite");
+    let db = ShieldedDb::open(path.to_path_buf(), Network::MainNetwork)
+        .await
+        .unwrap();
+    assert_eq!(db.run(|db| account_birthday(db)).await.unwrap(), None);
+    crate::wallet_db::zcash::delete_zcash_db(&path).unwrap();
+    let refused = || async {
+        let refusal = db.run(|db| account_birthday(db)).await.unwrap_err();
+        assert!(refusal.to_string().contains("removed"), "{refusal}");
+    };
+    refused().await;
+    assert!(!path.exists());
+    let again = ShieldedDb::open(path.to_path_buf(), Network::MainNetwork)
+        .await
+        .unwrap();
+    refused().await;
+    assert_eq!(again.run(|db| account_birthday(db)).await.unwrap(), None);
 }
 
 /// An ephemeral address is asked about only once its own time has come, the

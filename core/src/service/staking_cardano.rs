@@ -6,14 +6,11 @@
 use super::*;
 use crate::api::koios::{CardanoStakeAccount, KoiosClient};
 use crate::send::cardano::{
-    CardanoCertificate, CardanoDrep, CardanoStaking, PreparedCardanoTransaction, pool_key_hash,
+    CardanoCertificate, CardanoDrep, CardanoStaking, LIFETIME_SLOTS, PreparedCardanoTransaction,
+    pool_key_hash,
 };
 use crate::send::stages::{PreparedPayload, StoredSend};
 use crate::staking::{StakingAction, StakingPosition, StakingPositionStatus, StakingRequest};
-
-/// How many slots past the tip a staking transaction lives, as a transfer
-/// does.
-const TTL_SLOTS: u64 = 7200;
 
 /// The stake key a wallet's address names: its hash and its reward address.
 struct StakeKey {
@@ -71,14 +68,15 @@ fn position(owner: &str, key: &StakeKey, account: &CardanoStakeAccount) -> Optio
 }
 
 /// The certificates and withdrawal `request` makes of the stake key, as
-/// `account` stands: a key not yet registered is registered first for the
-/// current deposit.
+/// `account` stands: a key not yet registered is registered first, for
+/// `deposit`.
 async fn plan(
     client: &KoiosClient,
     chain: Chain,
     request: &StakingRequest,
     key: &StakeKey,
     account: &CardanoStakeAccount,
+    deposit: u64,
 ) -> Result<CardanoStaking, SpectraBridgeError> {
     let refused = SpectraBridgeError::invalid;
     if request.amount.is_some() {
@@ -128,9 +126,7 @@ async fn plan(
                 return Err(refused("This stake pool is not registered or is retiring"));
             }
             if !account.registered {
-                certificates.push(CardanoCertificate::Register {
-                    deposit: client.fetch_stake_key_deposit().await?,
-                });
+                certificates.push(CardanoCertificate::Register { deposit });
             }
             certificates.push(CardanoCertificate::DelegateStake { pool: hash });
         }
@@ -152,9 +148,7 @@ async fn plan(
                 return Err(refused("This DRep is not registered"));
             }
             if !account.registered {
-                certificates.push(CardanoCertificate::Register {
-                    deposit: client.fetch_stake_key_deposit().await?,
-                });
+                certificates.push(CardanoCertificate::Register { deposit });
             }
             certificates.push(CardanoCertificate::DelegateVote { drep });
         }
@@ -228,7 +222,9 @@ impl WalletService {
         let key = StakeKey::of(owner)?;
         let client = self.cardano_staking_client(chain).await?;
         let account = client.fetch_stake_account(&key.address).await?;
-        let staking = plan(&client, chain, request, &key, &account).await?;
+        let params = client.fetch_protocol_params().await?;
+        let deposit = params.stake_key_deposit;
+        let staking = plan(&client, chain, request, &key, &account, deposit).await?;
         let utxos = self.cardano_inputs(chain, owner).await?;
         let overflow = || SpectraBridgeError::failure("Cardano balance overflow");
         let amount = match request.action {
@@ -243,24 +239,23 @@ impl WalletService {
         let ttl = client
             .fetch_latest_slot()
             .await?
-            .checked_add(TTL_SLOTS)
+            .checked_add(LIFETIME_SLOTS)
             .ok_or_else(|| SpectraBridgeError::failure("Slot overflow"))?;
         // The wallet's holdings count what a signed send still spends; its
         // coins are not this transaction's to pay with.
         let (utxos, spent) = self.unheld_cardano_inputs(chain, utxos).await?;
-        let prepared = PreparedCardanoTransaction::plan_staking(
-            &utxos,
-            &client.fetch_protocol_params().await?,
-            owner,
-            ttl,
-            staking,
-        )
-        .map_err(|error| crate::service::send_stage::cardano::short_of_spent(error, &spent))?;
+        let prepared =
+            PreparedCardanoTransaction::plan_staking(&utxos, &params, owner, ttl, staking)
+                .map_err(|error| {
+                    crate::service::send_stage::cardano::short_of_spent(error, &spent)
+                })?;
         Ok((PreparedPayload::Cardano(prepared), amount))
     }
 
     /// The stake key still stands as it did at the review: the same
-    /// certificates and withdrawal would be made of it now.
+    /// certificates and withdrawal would be made of it now, for the deposit
+    /// reviewed, which signing holds to the protocol's
+    /// ([`PreparedCardanoTransaction::within_limits`]).
     pub(super) async fn validate_cardano_staking_state(
         &self,
         stored: &StoredSend,
@@ -282,7 +277,13 @@ impl WalletService {
         let key = StakeKey::of(&stored.view.sender)?;
         let client = self.cardano_staking_client(chain).await?;
         let account = client.fetch_stake_account(&key.address).await?;
-        let current = plan(&client, chain, request, &key, &account).await?;
+        let (deposit, _) = prepared
+            .staking
+            .as_ref()
+            .map(CardanoStaking::deposits)
+            .transpose()?
+            .unwrap_or_default();
+        let current = plan(&client, chain, request, &key, &account, deposit).await?;
         if prepared.staking.as_ref() != Some(&current) {
             return Err(SpectraBridgeError::invalid(
                 "The stake key's registration, delegation or rewards changed; build and review again",

@@ -525,7 +525,7 @@ pub(crate) fn finalize(
 /// The size of a transaction spending `inputs` of the account to outputs
 /// of `scripts` lengths, every input carrying the threshold's signatures at
 /// their longest.
-pub(crate) fn estimate_size(policy: &MultisigPolicy, inputs: usize, scripts: Vec<usize>) -> usize {
+pub(crate) fn estimate_size(policy: &MultisigPolicy, inputs: usize, scripts: &[usize]) -> usize {
     let redeem = policy.witness_script_len();
     let redeem_push = redeem + if redeem > 0xff { 3 } else { 2 };
     let script_sig = 1 + policy.threshold * 74 + redeem_push;

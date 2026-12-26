@@ -501,25 +501,31 @@ mod tests {
     /// row reads it exactly, after the payload's variant.
     #[test]
     fn a_near_payload_reads_its_amount_exactly() {
-        let near = PreparedPayload::Near {
-            public_key: [0; 32],
-            nonce: 9,
-            block_hash: [0xff; 32],
-            amount: 10u128.pow(24),
-            token_contract: None,
-            fee_budget: 1,
-            registration_deposit: None,
-        };
+        let near = PreparedPayload::Near(
+            crate::send::near::PreparedNearTransfer::prepare(
+                "alice.near",
+                [0; 32],
+                9,
+                "bob.near",
+                10u128.pow(24),
+                None,
+                [0xff; 32],
+                1,
+            )
+            .unwrap(),
+        );
         let fields = prepared_fields(&near).unwrap();
         assert_eq!(
-            fields[0],
-            field("public_key", &format!("0x{}", "00".repeat(32)))
+            fields[..7],
+            [
+                field("signer", "alice.near"),
+                field("public_key", &format!("0x{}", "00".repeat(32))),
+                field("nonce", "9"),
+                field("recipient", "bob.near"),
+                field("amount", "1000000000000000000000000"),
+                field("token", "—"),
+                field("block_hash", &format!("0x{}", "ff".repeat(32))),
+            ]
         );
-        assert_eq!(
-            fields[2],
-            field("block_hash", &format!("0x{}", "ff".repeat(32)))
-        );
-        assert_eq!(fields[3], field("amount", "1000000000000000000000000"));
-        assert_eq!(fields[4], field("token_contract", "—"));
     }
 }

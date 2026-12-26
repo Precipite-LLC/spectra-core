@@ -42,6 +42,32 @@ impl NearSendQuote {
 }
 
 impl WalletService {
+    /// Refuse a named recipient no account holds yet. NEAR sent to one fails
+    /// and still pays its fee, and a token contract registers and credits any
+    /// name, so tokens would be its creator's, whoever that will be. An implicit
+    /// account is its key holder's before the network holds it, and the first
+    /// NEAR sent to it opens it.
+    pub(in crate::service) async fn require_near_recipient(
+        client: &NearClient,
+        chain: Chain,
+        recipient: &str,
+        token: bool,
+    ) -> Result<(), SpectraBridgeError> {
+        if client.named_account_exists(recipient).await? {
+            return Ok(());
+        }
+        Err(if token {
+            SpectraBridgeError::invalid(
+                "The recipient account does not exist; tokens sent to its name would belong to whoever creates it",
+            )
+        } else {
+            SpectraBridgeError::refused(
+                "%@ has no account %@: a transfer to it would fail and still pay its fee.",
+                [chain.chain_display_name(), recipient],
+            )
+        })
+    }
+
     pub(super) async fn near_send_quote(
         &self,
         chain: Chain,
@@ -68,14 +94,8 @@ impl WalletService {
             } else {
                 destination
             };
+            Self::require_near_recipient(&client, chain, destination, contract.is_some()).await?;
             let (budget, token_balance, registration) = if let Some(contract) = contract {
-                // A token contract registers and credits any name. One no
-                // account holds yet is its creator's, whoever that will be.
-                if !client.named_account_exists(destination).await? {
-                    return Err(SpectraBridgeError::invalid(
-                        "The recipient account does not exist; tokens sent to its name would belong to whoever creates it",
-                    ));
-                }
                 let registration = client
                     .fetch_storage_registration(contract, destination)
                     .await?;
@@ -160,26 +180,14 @@ impl WalletService {
         })
     }
 
-    pub(super) async fn validate_near_transfer_state(
+    async fn validate_near_transfer_state(
         &self,
         stored: &StoredSend,
+        prepared: &crate::send::near::PreparedNearTransfer,
     ) -> Result<(), SpectraBridgeError> {
-        let PreparedPayload::Near {
-            amount,
-            token_contract,
-            fee_budget,
-            registration_deposit,
-            public_key,
-            nonce,
-            ..
-        } = &stored.prepared
-        else {
-            return Err(SpectraBridgeError::invalid(
-                "Missing prepared NEAR transfer",
-            ));
-        };
         let chain = stored.view.chain_id;
-        if token_contract != &stored.request.contract_address {
+        let contract = prepared.token.as_ref().map(|token| token.contract.as_str());
+        if contract != stored.request.contract_address.as_deref() {
             return Err(SpectraBridgeError::invalid(
                 "NEAR token differs from reviewed transfer",
             ));
@@ -188,13 +196,14 @@ impl WalletService {
             .request
             .token_decimals
             .unwrap_or(u32::from(chain.native_decimals()));
-        if crate::amount::input::parse_raw_amount(&stored.request.amount_str, decimals)? != *amount
+        if crate::amount::input::parse_raw_amount(&stored.request.amount_str, decimals)?
+            != prepared.amount
         {
             return Err(SpectraBridgeError::invalid(
                 "NEAR amount differs from reviewed transfer",
             ));
         }
-        if let Some(contract) = token_contract {
+        if let Some(contract) = contract {
             let actual = self
                 .token_decimals(chain, contract, MetadataRead::Fresh)
                 .await?;
@@ -207,11 +216,11 @@ impl WalletService {
                 chain,
                 &stored.view.sender,
                 &stored.view.recipient,
-                *amount,
-                token_contract.as_deref(),
+                prepared.amount,
+                contract,
             )
             .await?;
-        let reviewed = *fee_budget;
+        let reviewed = prepared.fee_budget;
         if stored
             .request
             .fee_amount
@@ -233,11 +242,11 @@ impl WalletService {
         if client
             .fetch_full_access_key_nonce(
                 &stored.view.sender,
-                &bs58::encode(public_key).into_string(),
+                &bs58::encode(prepared.public_key).into_string(),
             )
             .await?
             .checked_add(1)
-            != Some(*nonce)
+            != Some(prepared.nonce)
         {
             return Err(SpectraBridgeError::invalid(
                 "NEAR access-key nonce changed; review again",
@@ -248,17 +257,25 @@ impl WalletService {
                 "NEAR fee exceeds reviewed budget; review again",
             ));
         }
-        if quote.token_balance.is_some_and(|balance| balance < *amount) {
+        if quote
+            .token_balance
+            .is_some_and(|balance| balance < prepared.amount)
+        {
             return Err(SpectraBridgeError::invalid("Insufficient NEP-141 balance"));
         }
         // The recipient's registration, read again: registered or not, and
         // at what deposit, as reviewed.
-        if quote.registration != *registration_deposit {
+        if quote.registration
+            != prepared
+                .token
+                .as_ref()
+                .and_then(|token| token.registration_deposit)
+        {
             return Err(SpectraBridgeError::invalid(
                 "The recipient's registration with the token changed; build and review again",
             ));
         }
-        let required = quote.required(*amount, token_contract.is_none())?;
+        let required = quote.required(prepared.amount, contract.is_none())?;
         if quote.spendable < required {
             return Err(SpectraBridgeError::invalid(
                 "Insufficient spendable NEAR for amount, protocol fee and storage stake",
@@ -279,7 +296,9 @@ impl WalletService {
         stored: &StoredSend,
     ) -> Result<(), SpectraBridgeError> {
         match &stored.prepared {
-            PreparedPayload::Near { .. } => self.validate_near_transfer_state(stored).await?,
+            PreparedPayload::Near(prepared) => {
+                self.validate_near_transfer_state(stored, prepared).await?
+            }
             // Staking is validated apart; a NEAR call that is not staking is
             // a storage refund.
             PreparedPayload::NearFunctionCall(prepared) => {
@@ -351,15 +370,24 @@ impl WalletService {
                 let block_hash = crate::derivation::solana::decode_b58_32(
                     &client.fetch_latest_block_hash().await?,
                 )?;
-                PreparedPayload::Near {
+                let token = match &request.contract_address {
+                    Some(contract) => Some(crate::send::near::PreparedNearToken {
+                        contract: contract.clone(),
+                        gas: chain.near_token_gas_limit()?,
+                        registration_deposit: quote.registration,
+                    }),
+                    None => None,
+                };
+                PreparedPayload::Near(crate::send::near::PreparedNearTransfer::prepare(
+                    sender,
                     public_key,
                     nonce,
-                    block_hash,
+                    to,
                     amount,
-                    token_contract: request.contract_address.clone(),
-                    fee_budget: quote.budget,
-                    registration_deposit: quote.registration,
-                }
+                    token,
+                    block_hash,
+                    quote.budget,
+                )?)
             }
             _ => {
                 return Err(SpectraBridgeError::failure("Not a NEAR network"));
@@ -373,98 +401,25 @@ impl WalletService {
         stored: &StoredSend,
         signer: &crate::service::send_identity::ResolvedSendIdentity,
     ) -> Result<(SignedPayload, Option<String>), SpectraBridgeError> {
-        let eps = self
-            .endpoints_for(chain, &[EndpointCapability::Verification])
-            .await?;
-        let seed = || crate::send::keys::Ed25519Seed::from_hex(&signer.private_key_hex);
-        Ok(match &stored.prepared {
-            PreparedPayload::NearDeleteKey(p) => {
-                if !NearClient::new(eps)
-                    .transaction_block_is_valid(&p.block_hash)
-                    .await?
-                {
-                    return Err(SpectraBridgeError::invalid(
-                        "NEAR block reference is stale; review again",
-                    ));
-                }
-                let (raw, hash) = p.sign(&seed()?)?;
-                (SignedPayload::Base64(STANDARD.encode(raw)), Some(hash))
-            }
-            PreparedPayload::NearFunctionCall(p) => {
-                if !NearClient::new(eps)
-                    .transaction_block_is_valid(&p.block_hash)
-                    .await?
-                {
-                    return Err(SpectraBridgeError::invalid(
-                        "NEAR block reference is stale; review again",
-                    ));
-                }
-                let (raw, hash) = p.sign(&seed()?)?;
-                (SignedPayload::Base64(STANDARD.encode(raw)), Some(hash))
-            }
-            PreparedPayload::Near {
-                public_key,
-                nonce,
-                block_hash,
-                amount,
-                token_contract,
-                registration_deposit,
-                ..
-            } => {
-                let client = NearClient::new(eps);
-                if seed()?.public_key() != *public_key
-                    || client
-                        .fetch_full_access_key_nonce(
-                            &stored.view.sender,
-                            &bs58::encode(public_key).into_string(),
-                        )
-                        .await?
-                        .checked_add(1)
-                        != Some(*nonce)
-                    || !client.transaction_block_is_valid(block_hash).await?
-                {
-                    return Err(crate::error::SpectraBridgeError::failure(
-                        "NEAR signer, nonce or block reference is stale; build and review again",
-                    ));
-                }
-                let bytes = zeroize::Zeroizing::new(hex::decode(signer.private_key_hex.as_str())?);
-                let key: &[u8; 32] = bytes
-                    .as_slice()
-                    .try_into()
-                    .map_err(|_| SpectraBridgeError::failure("Invalid NEAR seed"))?;
-                let raw = if let Some(contract) = token_contract {
-                    crate::send::near::build_near_function_call_tx(
-                        &stored.view.sender,
-                        public_key,
-                        *nonce,
-                        contract,
-                        &crate::send::near::nep141_transfer_calls(
-                            &stored.view.recipient,
-                            *amount,
-                            *registration_deposit,
-                            chain.near_token_gas_limit()?,
-                        )?,
-                        block_hash,
-                        key,
-                    )?
-                } else {
-                    crate::send::near::build_near_transfer_tx(
-                        &stored.view.sender,
-                        public_key,
-                        *nonce,
-                        &stored.view.recipient,
-                        *amount,
-                        block_hash,
-                        key,
-                    )?
-                };
-                let hash = crate::send::near::signed_transaction_hash(&raw)?;
-                (SignedPayload::Base64(STANDARD.encode(raw)), Some(hash))
-            }
-            _ => {
-                return Err(SpectraBridgeError::failure("Not a NEAR transaction"));
-            }
-        })
+        let not_near = || SpectraBridgeError::failure("Not a NEAR transaction");
+        let block_hash = near_block_hash(&stored.prepared).ok_or_else(not_near)?;
+        let client = NearClient::new(
+            self.endpoints_for(chain, &[EndpointCapability::Verification])
+                .await?,
+        );
+        if !client.transaction_block_is_valid(block_hash).await? {
+            return Err(SpectraBridgeError::invalid(
+                "NEAR signer, nonce or block reference is stale; build and review again",
+            ));
+        }
+        let seed = crate::send::keys::Ed25519Seed::from_hex(&signer.private_key_hex)?;
+        let (raw, hash) = match &stored.prepared {
+            PreparedPayload::Near(p) => p.sign(&seed)?,
+            PreparedPayload::NearFunctionCall(p) => p.sign(&seed)?,
+            PreparedPayload::NearDeleteKey(p) => p.sign(&seed)?,
+            _ => return Err(not_near()),
+        };
+        Ok((SignedPayload::Base64(STANDARD.encode(raw)), Some(hash)))
     }
 
     /// Whether a signed NEAR transaction can no longer land.
@@ -506,12 +461,7 @@ impl WalletService {
         use crate::api::transaction_status::TransactionStatus;
         use crate::service::pending_status::UnlandedSend;
         let (signer, public_key, nonce, reference) = match &stored.prepared {
-            PreparedPayload::Near {
-                public_key,
-                nonce,
-                block_hash,
-                ..
-            } => (stored.view.sender.as_str(), public_key, *nonce, block_hash),
+            PreparedPayload::Near(p) => (p.signer.as_str(), &p.public_key, p.nonce, &p.block_hash),
             PreparedPayload::NearFunctionCall(p) => {
                 (p.signer.as_str(), &p.public_key, p.nonce, &p.block_hash)
             }
@@ -563,7 +513,7 @@ impl WalletService {
 /// The block a NEAR transaction references, which expires it.
 fn near_block_hash(prepared: &PreparedPayload) -> Option<&[u8; 32]> {
     match prepared {
-        PreparedPayload::Near { block_hash, .. } => Some(block_hash),
+        PreparedPayload::Near(p) => Some(&p.block_hash),
         PreparedPayload::NearFunctionCall(p) => Some(&p.block_hash),
         PreparedPayload::NearDeleteKey(p) => Some(&p.block_hash),
         _ => None,

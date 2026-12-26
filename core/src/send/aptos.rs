@@ -6,7 +6,15 @@ use crate::api::aptos_rest::{AptosClient, AptosSimulation};
 use crate::error::SpectraBridgeError;
 use crate::send::error::SendError;
 use crate::send::keys::Ed25519Seed;
+use crate::validation::address::{MoveType, move_address, move_package_address};
 use sha3::{Digest, Sha3_256};
+
+/// `0x1`, the account that holds the framework's modules.
+const FRAMEWORK: [u8; 32] = {
+    let mut address = [0; 32];
+    address[31] = 1;
+    address
+};
 
 /// The most gas a transaction is signed for, in gas units, and the maximum
 /// its measuring simulation carries: one that needs more runs out of gas
@@ -158,8 +166,8 @@ pub(crate) fn prepare_token_transfer(
     chain_id: u8,
     identifier: &str,
 ) -> Result<PreparedAptosTransfer, SendError> {
-    let sender = bcs::address(from)?;
-    let recipient = bcs::address(to)?;
+    let sender = move_address(from)?;
+    let recipient = move_address(to)?;
     if amount == 0 || gas_price == 0 || max_gas == 0 || expiration == 0 {
         return Err(SendError::Invalid(
             "invalid Aptos amount, gas or expiration".into(),
@@ -169,8 +177,7 @@ pub(crate) fn prepare_token_transfer(
     message.extend_from_slice(&sender);
     message.extend_from_slice(&sequence.to_le_bytes());
     message.push(2); // TransactionPayload::EntryFunction
-    let one = bcs::address("0x1")?;
-    message.extend_from_slice(&one);
+    message.extend_from_slice(&FRAMEWORK);
     let (module, coin_type, arguments) = if identifier.contains("::") {
         (
             "coin",
@@ -182,30 +189,21 @@ pub(crate) fn prepare_token_transfer(
             "primary_fungible_store",
             "0x1::fungible_asset::Metadata",
             vec![
-                bcs::address(identifier)?.to_vec(),
+                move_package_address(identifier)?.to_vec(),
                 recipient.to_vec(),
                 amount.to_le_bytes().to_vec(),
             ],
         )
     };
-    let parts: Vec<_> = coin_type.split("::").collect();
-    let valid_name = |s: &str| {
-        !s.is_empty()
-            && s.bytes()
-                .next()
-                .is_some_and(|b| b.is_ascii_alphabetic() || b == b'_')
-            && s.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
-    };
-    if parts.len() != 3 || !valid_name(parts[1]) || !valid_name(parts[2]) {
-        return Err(SendError::invalid("Invalid Aptos token type"));
-    }
+    let coin_type =
+        MoveType::parse(coin_type).ok_or_else(|| SendError::invalid("Invalid Aptos token type"))?;
     bcs::bytes(module.as_bytes(), &mut message);
     bcs::bytes(b"transfer", &mut message);
     message.push(1); // one type argument
     message.push(7); // TypeTag::Struct
-    message.extend_from_slice(&bcs::address(parts[0])?);
-    bcs::bytes(parts[1].as_bytes(), &mut message);
-    bcs::bytes(parts[2].as_bytes(), &mut message);
+    message.extend_from_slice(&coin_type.address);
+    bcs::bytes(coin_type.module.as_bytes(), &mut message);
+    bcs::bytes(coin_type.name.as_bytes(), &mut message);
     message.push(0);
     bcs::uleb(arguments.len(), &mut message);
     for argument in &arguments {
@@ -298,24 +296,6 @@ impl PreparedAptosTransfer {
         let hash = signed_hash(&signed);
         Ok((signed, hash))
     }
-
-    /// The hash `signed`, the BCS [`Self::sign`] made, lands under. `None`
-    /// where it is not this transaction signed, or this one's sender,
-    /// sequence number and expiration are not the ones its bytes state.
-    pub(crate) fn hash_of_signed(&self, signed: &[u8]) -> Option<String> {
-        /// What [`Self::signed_transaction`] adds: the authenticator's
-        /// variant, and the key and the signature, each with its length.
-        const AUTHENTICATOR: usize = 1 + (1 + 32) + (1 + 64);
-        let raw = self.raw().ok()?;
-        // The expiration is the last field but the chain id's one byte.
-        let expiration = raw.len().checked_sub(9)?;
-        (signed.len() == raw.len() + AUTHENTICATOR
-            && signed.starts_with(raw)
-            && raw.starts_with(&self.sender)
-            && raw.get(32..40)? == self.sequence.to_le_bytes()
-            && raw.get(expiration..expiration + 8)? == self.expiration.to_le_bytes())
-        .then(|| signed_hash(signed))
-    }
 }
 
 fn signed_hash(signed: &[u8]) -> String {
@@ -359,13 +339,13 @@ pub(crate) fn prepare_delegation(
             "Invalid Aptos delegation amount, gas or expiration",
         ));
     }
-    let sender = bcs::address(from)?;
-    let pool = bcs::address(pool)?;
+    let sender = move_address(from)?;
+    let pool = move_address(pool)?;
     let mut message = Sha3_256::digest(b"APTOS::RawTransaction").to_vec();
     message.extend_from_slice(&sender);
     message.extend_from_slice(&sequence.to_le_bytes());
     message.push(2);
-    message.extend_from_slice(&bcs::address("0x1")?);
+    message.extend_from_slice(&FRAMEWORK);
     bcs::bytes(b"delegation_pool", &mut message);
     bcs::bytes(function.as_bytes(), &mut message);
     message.push(0); // no type arguments

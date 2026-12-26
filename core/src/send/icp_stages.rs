@@ -23,6 +23,28 @@ pub(crate) struct PreparedIcpTransaction {
     pub argument_hex: String,
 }
 
+/// How far past its making, in nanoseconds, an ingress states its expiry:
+/// within the five minutes ahead of its own clock a replica takes one
+/// (`MAX_INGRESS_TTL` in dfinity/ic's `rs/limits`).
+const INGRESS_LIFETIME_NS: u64 = 240_000_000_000;
+
+/// This device's time in nanoseconds since the Unix epoch, as the ledger and
+/// a replica count it.
+pub(crate) fn unix_ns() -> Result<u64, SendError> {
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_err(SendError::invalid)?
+        .as_nanos();
+    u64::try_from(now).map_err(|_| SendError::invalid("ICP timestamp overflow"))
+}
+
+/// The `ingress_expiry` of a request made at `made_at_ns`.
+pub(crate) fn ingress_expiry(made_at_ns: u64) -> Result<u64, SendError> {
+    made_at_ns
+        .checked_add(INGRESS_LIFETIME_NS)
+        .ok_or_else(|| SendError::invalid("ICP expiry overflow"))
+}
+
 fn leb(n: u64) -> Vec<u8> {
     super::leb128::encode(n)
 }
@@ -222,12 +244,7 @@ pub(crate) async fn prepare_transfer(
             "ICP ledger fee changed or is unsupported".into(),
         ));
     }
-    let now = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map_err(SendError::invalid)?
-        .as_nanos();
-    let now =
-        u64::try_from(now).map_err(|_| SendError::Invalid("ICP timestamp overflow".into()))?;
+    let now = unix_ns()?;
     let mut prepared = PreparedIcpTransaction {
         sender: sender.to_lowercase(),
         recipient: recipient.to_lowercase(),
@@ -235,9 +252,7 @@ pub(crate) async fn prepare_transfer(
         fee,
         memo: rand::random(),
         created_at_time_ns: now,
-        ingress_expiry_ns: now
-            .checked_add(240_000_000_000)
-            .ok_or_else(|| SendError::Invalid("ICP expiry overflow".into()))?,
+        ingress_expiry_ns: ingress_expiry(now)?,
         ledger_canister: Chain::Icp.icp_ledger_id()?.into(),
         argument_hex: String::new(),
     };

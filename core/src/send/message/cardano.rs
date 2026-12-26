@@ -4,49 +4,35 @@
 //! `{"signature", "key"}` object.
 
 use super::*;
-
-fn bytes_header(length: usize, major: u8) -> Vec<u8> {
-    let major = major << 5;
-    match length {
-        0..=23 => vec![major | length as u8],
-        24..=0xff => vec![major | 24, length as u8],
-        0x100..=0xffff => [vec![major | 25], (length as u16).to_be_bytes().to_vec()].concat(),
-        _ => [vec![major | 26], (length as u32).to_be_bytes().to_vec()].concat(),
-    }
-}
-
-fn bstr(bytes: &[u8]) -> Vec<u8> {
-    [bytes_header(bytes.len(), 2), bytes.to_vec()].concat()
-}
+use crate::derivation::cardano::{CardanoAddress, Credential, verification_key_hash};
+use crate::derivation::cardano_cbor as cbor;
 
 /// `{1: -8, "address": address}`: EdDSA and the signing address.
 fn protected(address: &[u8]) -> Vec<u8> {
-    [&[0xa2, 0x01, 0x27, 0x67][..], b"address", &bstr(address)].concat()
+    cbor::map(&[
+        (cbor::uint(1), cbor::int(-8)),
+        (cbor::text("address"), cbor::bytes(address)),
+    ])
 }
 
 /// `["Signature1", protected, h'', payload]`, what the key signs.
 fn sig_structure(protected: &[u8], payload: &[u8]) -> Vec<u8> {
-    [
-        &[0x84, 0x6a][..],
-        b"Signature1",
-        &bstr(protected),
-        &[0x40],
-        &bstr(payload),
-    ]
-    .concat()
+    cbor::array(&[
+        cbor::text("Signature1"),
+        cbor::bytes(protected),
+        cbor::bytes(&[]),
+        cbor::bytes(payload),
+    ])
 }
 
 /// The key hash that signs for `address`: its payment key's, or a reward
 /// address's stake key's, as CIP-30's `signData` takes them; `None` where
 /// a script stands there.
-fn signing_key_hash(address: &[u8]) -> Option<&[u8]> {
-    let header = *address.first()?;
-    let kind = header >> 4;
-    (kind <= 7 && header & 0x10 == 0 || kind == 14).then(|| address.get(1..29))?
-}
-
-fn key_hash(public: &[u8; 32]) -> [u8; 28] {
-    crate::derivation::primitives::blake2b::<28>(&[public])
+fn signing_key_hash(address: &[u8]) -> Option<[u8; 28]> {
+    match CardanoAddress::read(address).ok()?.credential()? {
+        Credential::Key(hash) => Some(hash),
+        Credential::Script(_) => None,
+    }
 }
 
 /// Whether `address` signs with a payment key at all.
@@ -73,7 +59,7 @@ pub(crate) fn sign_data(
 ) -> Result<(String, String), SendError> {
     let public = crate::derivation::ed25519_extended::public_key(key)
         .map_err(|e| SendError::Invalid(e.to_string().into()))?;
-    if signing_key_hash(address) != Some(key_hash(&public).as_slice()) {
+    if signing_key_hash(address) != Some(verification_key_hash(&public)) {
         return Err(SendError::Invalid(
             "This key is not the address's payment key".into(),
         ));
@@ -84,23 +70,22 @@ pub(crate) fn sign_data(
         &public,
         &sig_structure(&protected, payload),
     )?;
-    let sign1 = [
-        &[0x84][..],
-        &bstr(&protected),
-        // {"hashed": false}: the payload is the message itself.
-        &[0xa1, 0x66],
-        b"hashed",
-        &[0xf4],
-        &bstr(payload),
-        &bstr(&signature),
-    ]
-    .concat();
-    // {1: 1 (OKP), 3: -8 (EdDSA), -1: 6 (Ed25519), -2: the key}.
-    let cose_key = [
-        &[0xa4, 0x01, 0x01, 0x03, 0x27, 0x20, 0x06, 0x21][..],
-        &bstr(&public),
-    ]
-    .concat();
+    let sign1 = cbor::array(&[
+        cbor::bytes(&protected),
+        // The payload is the message itself.
+        cbor::map(&[(cbor::text("hashed"), cbor::boolean(false))]),
+        cbor::bytes(payload),
+        cbor::bytes(&signature),
+    ]);
+    let cose_key = cbor::map(&[
+        // The key's type, OKP.
+        (cbor::uint(1), cbor::uint(1)),
+        // Its algorithm, EdDSA.
+        (cbor::uint(3), cbor::int(-8)),
+        // Its curve, Ed25519.
+        (cbor::int(-1), cbor::uint(6)),
+        (cbor::int(-2), cbor::bytes(&public)),
+    ]);
     Ok((hex::encode(sign1), hex::encode(cose_key)))
 }
 
@@ -129,7 +114,7 @@ fn verified(address: &str, message: &str, signature: &str) -> Option<bool> {
         .ok()?;
     if entry(&cose_key, Value::from(1)) != Some(Value::from(1))
         || entry(&cose_key, Value::from(3)) != Some(Value::from(-8))
-        || signing_key_hash(&address) != Some(key_hash(&public).as_slice())
+        || signing_key_hash(&address) != Some(verification_key_hash(&public))
     {
         return Some(false);
     }

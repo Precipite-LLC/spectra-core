@@ -1,8 +1,7 @@
 //! Litecoin: legacy and SegWit addresses.
 
+use crate::derivation::bitcoin::encode_address;
 use crate::derivation::error::DerivationError;
-
-use crate::derivation::bitcoin::{BitcoinNetworkParams, encode_address_inner};
 use crate::derivation::types::BitcoinScriptType;
 use crate::registry::Chain;
 use secp256k1::PublicKey;
@@ -22,15 +21,7 @@ pub(crate) fn encode_litecoin_address(
             "Litecoin wallets support P2PKH, P2SH-P2WPKH and P2WPKH addresses",
         ));
     }
-    let (p2pkh_version, p2sh_versions) = chain.fixed_utxo_address_versions()?;
-    let params = BitcoinNetworkParams {
-        p2pkh_version,
-        p2sh_version: p2sh_versions[0],
-        bech32_hrp: chain.fixed_utxo_segwit_hrp().ok_or_else(|| {
-            DerivationError::invalid("Litecoin network has no SegWit address prefix")
-        })?,
-    };
-    encode_address_inner(params, script_type, public_key)
+    encode_address(chain, script_type, public_key)
 }
 
 #[cfg(test)]

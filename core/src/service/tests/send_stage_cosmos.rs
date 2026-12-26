@@ -172,7 +172,7 @@ async fn a_transfer_is_priced_by_simulation_signed_and_accepted() {
     };
     assert_eq!(prepared.gas_limit, 98_000);
     assert_eq!(prepared.fee, 1_176);
-    assert_eq!(prepared.amount, 1_500_000);
+    assert_eq!(prepared.message.spends(), 1_500_000);
     assert_eq!(prepared.sequence, 7);
     assert_eq!(prepared.account_number, 789_012);
     assert_eq!(prepared.memo, "104857600");
@@ -312,7 +312,7 @@ async fn the_quoted_maximum_builds() {
                 else {
                     panic!("not a Cosmos transfer");
                 };
-                let spent = prepared.amount + prepared.fee;
+                let spent = prepared.message.spends() + prepared.fee;
                 assert!(spent <= 5_000_000, "{to} {text:?}");
                 // The costliest transfer the quote priced leaves nothing.
                 if text == Some(longest.as_str()) && to.len() == recipients.last().unwrap().len() {
@@ -446,7 +446,7 @@ async fn the_composers_quote_is_priced_on_the_memo_entered() {
     };
     assert_eq!(prepared.memo, "104857600");
     assert_eq!(prepared.fee, fee);
-    assert_eq!(prepared.amount + prepared.fee, 5_000_000);
+    assert_eq!(prepared.message.spends() + prepared.fee, 5_000_000);
 }
 
 /// The quote is the fee the build prices: of the amount entered, which

@@ -15,10 +15,10 @@ Core's tests own the rules: coin selection, fees, review digests, spent
 inputs and foreign coins (core/src/service/tests/multisig_psbt.rs,
 core/src/send/tests/psbt.rs).
 """
-import hashlib
 from urllib.parse import unquote, urlsplit
 
-from harness import Handler, Spectra, fixture, scratch, serve, signed_by, unisat_available, unisat_indexed
+from harness import (Handler, Spectra, coin, fixture, scratch, segwit_script, serve, signed_by, txid, unisat_available,
+                     unisat_indexed)
 
 FIXTURE = fixture('multisig-psbt.json')
 PHRASES = FIXTURE['phrases']
@@ -27,28 +27,6 @@ NETWORK = next(entry for entry in FIXTURE['networks'] if entry['chain'] == 'bitc
 # Bitcoin's by, which shares its genesis block.
 BLOCK_ONE = '00000000839a8e6886ab5951d76f411475428afc90947ee320161bbf18eb6048'
 USAGE = 2
-
-
-def txid(raw):
-    """A transaction's id as a node names it: the double SHA-256 of its
-    serialization without witnesses, byte-reversed."""
-    tx = bytes.fromhex(raw)
-    if tx[4:6] == b'\x00\x01':
-        def count(at):
-            first = tx[at]
-            size = {0xfd: 2, 0xfe: 4, 0xff: 8}.get(first, 0)
-            return (int.from_bytes(tx[at + 1:at + 1 + size], 'little') if size else first), at + 1 + size
-
-        inputs, at = count(6)
-        for _ in range(inputs):
-            script, at = count(at + 36)
-            at += script + 4
-        outputs, at = count(at)
-        for _ in range(outputs):
-            script, at = count(at + 8)
-            at += script
-        tx = tx[:4] + tx[6:at] + tx[-4:]
-    return hashlib.sha256(hashlib.sha256(tx).digest()).digest()[::-1].hex()
 
 
 class Esplora(Handler):
@@ -77,6 +55,8 @@ class Esplora(Handler):
                                for t, n, v in held])
         if parts[0] == 'address' and parts[2:3] == ['txs']:
             return self.reply([])
+        if parts[0] == 'tx' and parts[2:] == ['hex'] and parts[1] in FUNDING:
+            return self.text(FUNDING[parts[1]])
         self.send_error(404, self.path)
 
     def do_POST(self):
@@ -94,11 +74,11 @@ def descriptor(cosigners):
 
 address = {(a['branch'], a['index']): a['address'] for a in NETWORK['addresses']}
 recipient = NETWORK['psbt']['recipient']['address']
-funds = {
-    address[(0, 0)]: [('aa' * 32, 0, 100_000)],
-    address[(0, 2)]: [('bb' * 32, 1, 300_000)],
-    address[(1, 0)]: [('cc' * 32, 2, 50_000)],
-}
+# Each address's one coin, and by its id the transaction that pays it.
+funds, FUNDING = {}, {}
+for vout, (at, value) in enumerate([((0, 0), 100_000), ((0, 2), 300_000), ((1, 0), 50_000)]):
+    held, raw = coin(vout, vout, segwit_script(address[at]), value)
+    funds[address[at]], FUNDING[held[0]] = [held], raw
 if __name__ == '__main__':
     with serve(Esplora, funds=funds, broadcasts=[]) as node, scratch('multisig') as directory:
         spectra = Spectra(directory, SPECTRA_PASSWORD='multisig-password')

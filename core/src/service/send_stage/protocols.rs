@@ -144,7 +144,11 @@ impl WalletService {
             PreparedPayload::Ton { .. } => self.validate_ton_state(chain, stored).await?,
             PreparedPayload::Tron(_) => self.validate_tron_state(chain, stored).await?,
             PreparedPayload::Aptos(_) => self.validate_aptos_state(chain, stored).await?,
-            PreparedPayload::Cosmos(_) => self.validate_cosmos_state(chain, stored).await?,
+            PreparedPayload::Cosmos(_) => {
+                self.validate_cosmos_state(chain, stored).await?;
+                self.validate_reward_claim(chain, stored).await?
+            }
+            PreparedPayload::Substrate(_) => self.validate_multisig_cancellation(stored).await?,
             PreparedPayload::Algorand(_) => self.validate_algorand_state(chain, stored).await?,
             PreparedPayload::Vechain(_) => self.validate_vechain_state(chain, stored).await?,
             PreparedPayload::Filecoin(_) => self.validate_filecoin_state(chain, stored).await?,

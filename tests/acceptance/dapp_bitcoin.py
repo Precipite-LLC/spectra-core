@@ -11,23 +11,11 @@ import base64
 import json
 from urllib.parse import unquote, urlsplit
 
-from harness import Handler, Spectra, scratch, segwit_script, serve, unisat_available, unisat_indexed
-from multisig_psbt import BLOCK_ONE, NETWORK, PHRASES, txid
+from harness import Handler, Spectra, scratch, segwit_script, serve, transaction, txid, unisat_available, unisat_indexed
+from multisig_psbt import BLOCK_ONE, NETWORK, PHRASES
 
 ORIGIN = 'https://dapp.example'
 RECIPIENT = NETWORK['psbt']['recipient']['address']
-
-
-def transaction(inputs, outputs):
-    """A version-2 transaction without witnesses: `inputs` are (txid,
-    vout), `outputs` (script hex, value)."""
-    raw = (2).to_bytes(4, 'little') + bytes([len(inputs)])
-    for spent, vout in inputs:
-        raw += bytes.fromhex(spent)[::-1] + vout.to_bytes(4, 'little') + b'\x00' + b'\xfd\xff\xff\xff'
-    raw += bytes([len(outputs)])
-    for script, value in outputs:
-        raw += value.to_bytes(8, 'little') + bytes([len(script) // 2]) + bytes.fromhex(script)
-    return (raw + (0).to_bytes(4, 'little')).hex()
 
 
 def psbt(unsigned):

@@ -96,17 +96,58 @@ pub(crate) fn system_state() -> Value {
             "json": {}}}}})
 }
 
+/// A validator and its pool, in the active set since epoch 0. The pool's
+/// rates are in the table [`rates_of`] names.
+pub(crate) fn validator(address: &str, pool: &str) -> Value {
+    json!({
+        "metadata": {"sui_address": address, "name": "Fixture validator",
+            "description": "", "project_url": ""},
+        "commission_rate": "500",
+        "staking_pool": {"id": pool, "sui_balance": "2000000000",
+            "rewards_pool": "1000000000", "exchange_rates": {"id": rates_of(pool)},
+            "activation_epoch": "0", "deactivation_epoch": null}})
+}
+
+/// The table of `pool`'s exchange rates.
+pub(crate) fn rates_of(pool: &str) -> String {
+    format!("0x7a{}", &pool[4..])
+}
+
+/// `Table`: what `value` gives for each key asked for, by its BCS bytes.
+pub(crate) fn table(variables: &Value, value: impl Fn(&[u8]) -> Option<Value>) -> Value {
+    use base64::Engine;
+    let values: Vec<Value> = variables["keys"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|key| {
+            let bytes = base64::engine::general_purpose::STANDARD
+                .decode(key["bcs"].as_str().unwrap())
+                .unwrap();
+            value(&bytes).map_or(Value::Null, |value| json!({"value": {"json": value}}))
+        })
+        .collect();
+    json!({"address": {"multiGetDynamicFields": values}})
+}
+
+/// `Table`: a pool's `(epoch, SUI, pool tokens)` rates.
+pub(crate) fn rates(variables: &Value, rates: &[(u64, u64, u64)]) -> Value {
+    table(variables, |key| {
+        let epoch = u64::from_le_bytes(key.try_into().unwrap());
+        rates
+            .iter()
+            .find(|(at, ..)| *at == epoch)
+            .map(|(_, sui, tokens)| {
+                json!({"sui_amount": sui.to_string(), "pool_token_amount": tokens.to_string()})
+            })
+    })
+}
+
 /// `Validators`: one page of validators, each `(address, pool id)`.
 pub(crate) fn validators(validators: &[(&str, &str)]) -> Value {
     let nodes: Vec<Value> = validators
         .iter()
-        .map(|(address, pool)| {
-            json!({"contents": {"json": {
-                "metadata": {"sui_address": address, "name": "Fixture validator",
-                    "description": "", "project_url": ""},
-                "commission_rate": "500",
-                "staking_pool": {"id": pool, "sui_balance": "2000000000"}}}})
-        })
+        .map(|(address, pool)| json!({"contents": {"json": validator(address, pool)}}))
         .collect();
     json!({"epoch": {"validatorSet": {"activeValidators": {
         "pageInfo": {"hasNextPage": false, "endCursor": null}, "nodes": nodes}}}})

@@ -142,6 +142,12 @@ pub enum WalletCommand {
     /// function-call keys; sign and broadcast it with `send sign` and
     /// `send broadcast-signed`.
     DeleteKey(account::DeleteKeyArgs),
+    /// What the Bitcoin stakes a Babylon Genesis wallet registered have
+    /// earned and it has not claimed.
+    StakingRewards(WalletArg),
+    /// Build the transaction that claims them; sign and broadcast it with
+    /// `send sign` and `send broadcast-signed`.
+    ClaimRewards(WalletArg),
     /// The NEAR token contracts holding a storage deposit the account can
     /// have back: registered, with none of their token left in it.
     TokenStorage(WalletArg),
@@ -263,6 +269,8 @@ pub fn run(ctx: &Ctx, out: Out, command: WalletCommand) -> CliResult<()> {
         W::Untrust(args) => account::trust(ctx, out, args, true),
         W::Keys(args) => account::keys(ctx, out, args),
         W::DeleteKey(args) => account::delete_key(ctx, out, args),
+        W::StakingRewards(args) => account::staking_rewards(ctx, out, args),
+        W::ClaimRewards(args) => account::claim_rewards(ctx, out, args),
         W::TokenStorage(args) => account::token_storage(ctx, out, args),
         W::RefundStorage(args) => account::refund_storage(ctx, out, args),
         W::Objects(args) => account::objects(ctx, out, args),

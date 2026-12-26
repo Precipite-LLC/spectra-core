@@ -31,6 +31,9 @@ pub enum WalletAction {
     AddKeys,
     /// This wallet's staking positions, and staking from it.
     Stake,
+    /// What the Bitcoin stakes a Babylon Genesis wallet registered have
+    /// earned, and claiming it.
+    StakingRewards,
     /// Scan blocks on this device for the wallet's funds (Monero).
     ScanBlocks,
     /// Import the key images a view-only wallet's own software exports, so
@@ -111,7 +114,7 @@ pub enum WalletActionSection {
 
 impl WalletAction {
     /// Every action, in the order a wallet's page offers them.
-    pub(crate) const ALL: [Self; 32] = [
+    pub(crate) const ALL: [Self; 33] = [
         Self::Send,
         Self::Multisig,
         Self::Receive,
@@ -119,6 +122,7 @@ impl WalletAction {
         Self::OpenInExplorer,
         Self::AddKeys,
         Self::Stake,
+        Self::StakingRewards,
         Self::ScanBlocks,
         Self::ImportKeyImages,
         Self::Proofs,
@@ -153,6 +157,7 @@ impl WalletAction {
             | Self::OpenInExplorer
             | Self::AddKeys
             | Self::Stake
+            | Self::StakingRewards
             | Self::ScanBlocks
             | Self::ImportKeyImages
             | Self::Proofs
@@ -196,6 +201,9 @@ impl WalletAction {
                 "Add the phrase or key that holds this address, so the wallet can sign. It keeps its name and history."
             }
             Self::Stake => "This wallet's staking positions, and staking from it.",
+            Self::StakingRewards => {
+                "What the Bitcoin stakes registered from this wallet have earned in BABY, and claiming it."
+            }
             Self::ScanBlocks => "Scan blocks on this device for this wallet's funds.",
             Self::ImportKeyImages => {
                 "Import the key images this wallet's own software exports, so this view-only wallet sees what it spent."
@@ -331,10 +339,11 @@ pub(crate) fn offers(wallet: &WalletState, action: WalletAction) -> bool {
                         )
                     }))
                 && (chain.staking_registration_chain().is_none()
-                    || wallet
-                        .address_on(chain)
-                        .is_some_and(crate::staking::babylon::address_stakes))
+                    || wallet.address_on(chain).is_some_and(|address| {
+                        crate::staking::babylon::address_stakes(chain, address)
+                    }))
         }
+        WalletAction::StakingRewards => chain.registers_staking(),
         // The scan reads with the wallet's own keys, or a view-only
         // wallet's view key.
         WalletAction::ScanBlocks => chain.scans_for_balance(),

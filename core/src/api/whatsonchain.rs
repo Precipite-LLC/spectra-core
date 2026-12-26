@@ -6,6 +6,7 @@
 //!   height, isSpentInMempoolTx}], nextPageToken, error}`, a page at a time
 //!   (`?token=` the last page's `nextPageToken`). The unpaged
 //!   `/address/{addr}/unspent` stops at 1,000 outputs without saying so.
+//! - `GET /tx/{hash}/hex` → a transaction's bytes, as text
 //! - `POST /tx/raw`                 → body `{"txhex": "..."}` returning a txid string
 //!
 //! `api::utxo` decides which adapter serves a request.
@@ -15,7 +16,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::json;
 
 use crate::api::http::{HttpClient, RetryProfile, race};
-use crate::api::utxo::{Utxo, UtxoBalance, UtxoHistoryEntry, UtxoStatus, UtxoTxStatus};
+use crate::api::utxo::{Txid, Utxo, UtxoBalance, UtxoHistoryEntry, UtxoStatus, UtxoTxStatus};
 use crate::registry::Chain;
 
 // ── WhatsOnChain response types
@@ -54,6 +55,9 @@ struct WocUnspentPage {
 /// The most pages of unspent outputs one read takes, a thousand outputs
 /// each; an address with more is refused rather than listed short.
 const UNSPENT_PAGES: usize = 10;
+
+/// The longest transaction read, in hex: 16 MB. Bitcoin SV limits none.
+const RAW_TRANSACTION_HEX_LIMIT: usize = 32 * 1024 * 1024;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub(crate) struct WocHistoryItem {
@@ -358,6 +362,19 @@ impl WhatsonchainClient {
             next_cursor,
             truncated_before: None,
         })
+    }
+
+    /// A transaction's bytes: `GET /tx/{txid}/hex`, as text.
+    pub(crate) async fn fetch_raw_transaction(&self, txid: Txid) -> Result<Vec<u8>, ApiError> {
+        race(&self.endpoints, |base| async move {
+            let url = format!("{}/tx/{txid}/hex", base.trim_end_matches('/'));
+            let text = self
+                .client
+                .get_bytes(&url, RAW_TRANSACTION_HEX_LIMIT)
+                .await?;
+            Ok(hex::decode(text.trim_ascii())?)
+        })
+        .await
     }
 
     /// Fetch confirmation status for a single txid via WoC `/tx/hash/{txid}`.

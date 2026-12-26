@@ -1337,6 +1337,34 @@ fn outputs_whose_spends_commit_no_amount_are_read_from_their_transactions() {
     assert!(seen > 20, "{seen}");
 }
 
+/// The coins a transaction takes are read from their own transactions once,
+/// when listed or when chosen, on every network of them but Zcash, whose
+/// signatures commit every amount.
+#[test]
+fn chosen_coins_are_proven_where_listed_ones_are_not() {
+    let p2pkh = [[0x76, 0xa9, 0x14].as_slice(), &[1; 20], &[0x88, 0xac]].concat();
+    for chain in Chain::all() {
+        let chosen = chain.proves_chosen_coins();
+        if !chain.uses_account_utxo() {
+            assert!(!chosen, "{chain}");
+            continue;
+        }
+        match chain.mainnet_counterpart() {
+            Chain::Zcash => assert!(!chosen, "{chain}"),
+            // Its legacy scripts are proven when listed, its witness
+            // programs when chosen.
+            Chain::Bitcoin | Chain::Litecoin | Chain::Digibyte | Chain::FractalBitcoin => {
+                assert!(chosen, "{chain}")
+            }
+            _ => assert_ne!(
+                chosen,
+                chain.reads_outputs_from_transactions(&p2pkh),
+                "{chain}"
+            ),
+        }
+    }
+}
+
 /// Each account fact holds on exactly its networks, a testnet's the same as
 /// its mainnet's.
 #[test]

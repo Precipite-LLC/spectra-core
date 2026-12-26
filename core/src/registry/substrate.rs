@@ -129,7 +129,7 @@ impl Chain {
     }
 
     /// Whether this is a Substrate network, read through
-    /// `api::substrate_json_rpc` and signed by `send::polkadot`.
+    /// `api::substrate_json_rpc` and signed by `send::substrate`.
     pub fn is_substrate(self) -> bool {
         self.substrate().is_some()
     }

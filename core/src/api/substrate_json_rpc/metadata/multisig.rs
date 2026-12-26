@@ -1,10 +1,10 @@
 //! `pallet-multisig` as the pinned runtime declares it: the calls an
-//! approval makes, the deposit it reserves, the `Multisigs` record of an
+//! approval and a cancellation make, the deposit an approval reserves, the `Multisigs` record of an
 //! operation in flight, and the `MultisigExecuted` event that tells what its
 //! call came to, each checked against the runtime's own types before a byte
 //! is encoded or read.
 use super::*;
-use crate::api::substrate_json_rpc::multisig::{ApprovalOutcome, MultisigPallet, PendingMultisig};
+use crate::api::substrate_json_rpc::multisig::{ApprovalOutcome, MultisigPallet};
 
 impl Layout {
     fn sequence_of_accounts(&self, id: u32) -> bool {
@@ -48,9 +48,9 @@ impl Layout {
 }
 
 impl Metadata {
-    /// The runtime's Multisig pallet: its `as_multi` and `approve_as_multi`
-    /// calls laid out as the encoder writes them, reachable from the
-    /// runtime's call enum, and its deposit and signatory constants.
+    /// The runtime's Multisig pallet: its `as_multi`, `approve_as_multi` and
+    /// `cancel_as_multi` calls laid out as the encoder writes them, reachable
+    /// from the runtime's call enum, and its deposit and signatory constants.
     pub(crate) fn multisig_pallet(&self, chain: Chain) -> Result<MultisigPallet, ApiError> {
         let balance_type = Layout::balance_type(chain)?;
         let balance_bytes = chain.substrate_balance_bytes().ok_or_else(unsupported)?;
@@ -113,6 +113,26 @@ impl Metadata {
         };
         let as_multi = call("as_multi", ["call", "max_weight"])?;
         let approve_as_multi = call("approve_as_multi", ["call_hash", "max_weight"])?;
+        let cancel_as_multi = self
+            .variants(calls)?
+            .iter()
+            .find(|v| v.name == "cancel_as_multi")
+            .ok_or_else(unsupported)?;
+        let names = ["threshold", "other_signatories", "timepoint", "call_hash"];
+        let fields: Vec<u32> = cancel_as_multi.fields.iter().map(|f| f.ty.id).collect();
+        if fields.len() != names.len()
+            || !cancel_as_multi
+                .fields
+                .iter()
+                .zip(names)
+                .all(|(field, name)| field.name.as_deref() == Some(name))
+            || !self.primitive(fields[0], TypeDefPrimitive::U16)
+            || !self.sequence_of_accounts(fields[1])
+            || !self.timepoint(fields[2])
+            || !self.bytes(fields[3], 32)
+        {
+            return Err(unsupported());
+        }
         // An approval that executes is submitted only where its result can
         // be read back.
         self.executed_event(pallet)?;
@@ -127,6 +147,7 @@ impl Metadata {
             index: pallet.index,
             as_multi,
             approve_as_multi,
+            cancel_as_multi: cancel_as_multi.index,
             deposit_base: self.balance_constant(
                 pallet,
                 "DepositBase",
@@ -296,9 +317,9 @@ impl Layout {
                 .ok_or_else(unsupported)?;
             if !(applies && pallet_index == pallet.index) {
                 for field in &runtime_event.fields {
-                    self.skip(field.ty.id, &mut input, 0)?;
+                    self.value(field.ty.id, &mut input, 0)?;
                 }
-                self.skip(topics_ty, &mut input, 0)?;
+                self.value(topics_ty, &mut input, 0)?;
                 continue;
             }
             let event_index = take_byte(&mut input)?;
@@ -309,9 +330,9 @@ impl Layout {
                 .ok_or_else(unsupported)?;
             if event.index != executed.index {
                 for field in &event.fields {
-                    self.skip(field.ty.id, &mut input, 0)?;
+                    self.value(field.ty.id, &mut input, 0)?;
                 }
-                self.skip(topics_ty, &mut input, 0)?;
+                self.value(topics_ty, &mut input, 0)?;
                 continue;
             }
             let approver = <[u8; 32]>::decode(&mut input).map_err(ApiError::decode)?;
@@ -321,12 +342,12 @@ impl Layout {
             let succeeded = match take_byte(&mut input)? {
                 0 => true,
                 1 => {
-                    self.skip(error, &mut input, 0)?;
+                    self.value(error, &mut input, 0)?;
                     false
                 }
                 _ => return Err(unsupported()),
             };
-            self.skip(topics_ty, &mut input, 0)?;
+            self.value(topics_ty, &mut input, 0)?;
             // One approval executes at most one operation, and its own.
             if result.is_some()
                 || multisig != *account
@@ -342,54 +363,13 @@ impl Layout {
         }
         Ok(result.map_or(ApprovalOutcome::Approved, ApprovalOutcome::Executed))
     }
-
-    /// The `Multisigs` key of `account`'s operation on `call_hash`.
-    pub(crate) fn multisigs_key(
-        &self,
-        account: &[u8; 32],
-        call_hash: &[u8; 32],
-    ) -> Result<String, ApiError> {
-        let mut key = self.storage_prefix("Multisig", "Multisigs")?;
-        key.extend(xxhash_rust::xxh64::xxh64(account, 0).to_le_bytes());
-        key.extend(account);
-        key.extend(crate::derivation::primitives::blake2b::<16>(&[call_hash]));
-        key.extend(call_hash);
-        Ok(format!("0x{}", hex::encode(key)))
-    }
-}
-
-/// A `Multisigs` record, laid out as `multisigs_layout` checked: a
-/// `balance_bytes` deposit, the rest fixed.
-pub(crate) fn decode_pending(
-    bytes: &[u8],
-    balance_bytes: usize,
-) -> Result<PendingMultisig, ApiError> {
-    let mut input = bytes;
-    let height = u32::decode(&mut input).map_err(ApiError::decode)?;
-    let index = u32::decode(&mut input).map_err(ApiError::decode)?;
-    if input.len() < balance_bytes + 32 {
-        return Err(unsupported());
-    }
-    let mut word = [0u8; 16];
-    word[..balance_bytes].copy_from_slice(&input[..balance_bytes]);
-    input = &input[balance_bytes..];
-    let depositor = <[u8; 32]>::decode(&mut input).map_err(ApiError::decode)?;
-    let approvals = Vec::<[u8; 32]>::decode(&mut input).map_err(ApiError::decode)?;
-    if !input.is_empty() || approvals.is_empty() {
-        return Err(unsupported());
-    }
-    Ok(PendingMultisig {
-        height,
-        index,
-        deposit: u128::from_le_bytes(word),
-        depositor,
-        approvals,
-    })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::api::substrate_json_rpc::multisig::PendingMultisig;
+    use parity_scale_codec::Encode;
 
     fn fixture() -> Value {
         serde_json::from_str(include_str!(
@@ -429,6 +409,9 @@ mod tests {
                     approve_as_multi: vector["multisig"]["calls"]["approve_as_multi"]
                         .as_u64()
                         .unwrap() as u8,
+                    cancel_as_multi: vector["multisig"]["calls"]["cancel_as_multi"]
+                        .as_u64()
+                        .unwrap() as u8,
                     deposit_base: number(&vector["multisig"]["deposit_base"]),
                     deposit_factor: number(&vector["multisig"]["deposit_factor"]),
                     max_signatories: vector["multisig"]["max_signatories"].as_u64().unwrap() as u32,
@@ -438,13 +421,17 @@ mod tests {
             let account: [u8; 32] = unhex(&storage["multisig_account"]).try_into().unwrap();
             let hash: [u8; 32] = unhex(&storage["call_hash"]).try_into().unwrap();
             assert_eq!(
-                metadata.multisigs_key(&account, &hash).unwrap(),
+                metadata
+                    .storage_key("Multisig", "Multisigs", &(account, hash).encode())
+                    .unwrap(),
                 storage["key"].as_str().unwrap()
             );
             let input = &storage["value"]["input"];
             let record = unhex(&storage["value"]["hex"]);
-            let pending =
-                decode_pending(&record, chain.substrate_balance_bytes().unwrap()).unwrap();
+            let read = |record: &[u8]| {
+                PendingMultisig::read(&metadata.decode_storage("Multisig", "Multisigs", record)?)
+            };
+            let pending = read(&record).unwrap();
             assert_eq!(
                 (pending.height, pending.index),
                 (
@@ -458,7 +445,7 @@ mod tests {
             assert_eq!(pending.approvals[0].to_vec(), unhex(&input["approvals"][0]));
             let mut longer = record.clone();
             longer.push(0);
-            assert!(decode_pending(&longer, chain.substrate_balance_bytes().unwrap()).is_err());
+            assert!(read(&longer).is_err());
         }
         let westend = Metadata::decode(crate::api::substrate_json_rpc::tests::fixture(
             Chain::PolkadotWestend,

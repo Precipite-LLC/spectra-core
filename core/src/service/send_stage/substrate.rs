@@ -26,13 +26,13 @@ impl WalletService {
                     let client = SubstrateClient::new(Arc::new(vec![endpoint]));
                     match asset {
                         Some(id) => {
-                            crate::send::polkadot::prepare_asset_transfer(
+                            crate::send::substrate::prepare_asset_transfer(
                                 &client, chain, sender, to, id, amount,
                             )
                             .await
                         }
                         None => {
-                            crate::send::polkadot::prepare_transfer(
+                            crate::send::substrate::prepare_transfer(
                                 &client, chain, sender, to, amount,
                             )
                             .await
@@ -128,8 +128,8 @@ impl WalletService {
     }
 
     /// Whether a signed transaction that the finality scan did not find
-    /// landed. Asked once the scan's cursor (`substrate_verified_through`)
-    /// has covered every finalized block that can hold it, from the one after
+    /// landed. Asked once the scan ([`Self::substrate_scanned_through`]) has
+    /// covered every finalized block that can hold it, from the one after
     /// its birth block through its last valid block, each read from a node
     /// whose genesis was verified; open until then. Each node then answers
     /// from its own finalized state
@@ -147,7 +147,8 @@ impl WalletService {
             return Ok(UnlandedSend::Open);
         };
         let (born, last) = (prepared.finalized_number, prepared.last_valid_block());
-        if stored.substrate_verified_through.unwrap_or(born) < last {
+        let scanned = self.substrate_scanned_through(&stored.view.id).await?;
+        if scanned.unwrap_or(born) < last {
             return Ok(UnlandedSend::Open);
         }
         let hash = stored

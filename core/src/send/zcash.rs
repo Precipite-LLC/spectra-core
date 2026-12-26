@@ -9,8 +9,10 @@
 
 use crate::send::error::SendError;
 
-use super::bitcoin_wire::{p2pkh_script, varint};
+use super::bitcoin_wire::varint;
 use crate::api::utxo::UtxoInput;
+use crate::derivation::bitcoin::hash160;
+use crate::derivation::utxo_address::ParsedUtxoAddress;
 
 // ── Network upgrade descriptor ────────────────────────────────────────────
 
@@ -91,7 +93,7 @@ pub(crate) fn sign_transaction(
     for (utxo, private_key) in utxos.iter().zip(private_keys) {
         let key = SecretKey::from_slice(private_key).map_err(SendError::invalid)?;
         let pubkey_bytes = secp256k1::PublicKey::from_secret_key(&secp, &key).serialize();
-        if utxo.script_pubkey != p2pkh_script(&crate::derivation::bitcoin::hash160(&pubkey_bytes)) {
+        if utxo.script_pubkey != ParsedUtxoAddress::P2pkh(hash160(&pubkey_bytes)).script_pubkey() {
             return Err(SendError::Invalid(
                 "Zcash input does not belong to the signing key".into(),
             ));
@@ -343,7 +345,7 @@ mod zip244_tests {
             })
             .collect();
         let script =
-            |owner: usize| p2pkh_script(&crate::derivation::bitcoin::hash160(&public[owner]));
+            |owner: usize| ParsedUtxoAddress::P2pkh(hash160(&public[owner])).script_pubkey();
         let owners = [0usize, 1, 0];
         let inputs: Vec<_> = owners
             .iter()

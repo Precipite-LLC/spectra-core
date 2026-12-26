@@ -915,6 +915,129 @@ mod destination_probe_tests {
         assert!(!risk.has_history);
         assert!(risk.balance_is_zero);
     }
+
+    /// What the probe says of `destination` when `answer` gives the result of
+    /// each JSON-RPC call, or its error.
+    async fn json_rpc_probe(
+        chain: Chain,
+        symbol: &str,
+        destination: String,
+        answer: impl Fn(&str, &serde_json::Value) -> Result<serde_json::Value, serde_json::Value>
+        + Send
+        + Sync
+        + 'static,
+    ) -> Result<SendDestinationRisk, String> {
+        let server = MockServer::start().await;
+        Mock::given(any())
+            .respond_with(move |request: &Request| {
+                let body: serde_json::Value = request.body_json().unwrap();
+                ResponseTemplate::new(200).set_body_json(
+                    match answer(body["method"].as_str().unwrap(), &body["params"]) {
+                        Ok(result) => json!({"jsonrpc":"2.0","id":body["id"],"result":result}),
+                        Err(error) => json!({"jsonrpc":"2.0","id":body["id"],"error":error}),
+                    },
+                )
+            })
+            .mount(&server)
+            .await;
+        let service = WalletService::serving(vec![ChainEndpoints {
+            capabilities: EndpointCapability::ALL.to_vec(),
+            chain_id: chain,
+            endpoints: vec![server.uri()],
+        }])
+        .unwrap();
+        let key = seed_probe_holding(&service, chain, symbol, None).await;
+        service
+            .send_destination_risk("probe-wallet".into(), key, destination)
+            .await
+            .map_err(|error| error.to_string())
+    }
+
+    /// A Solana token account holds SOL and has a history, so its balance
+    /// says nothing against it; what it is refuses it. A wallet's account is
+    /// in use, whatever it holds.
+    #[tokio::test]
+    async fn a_solana_recipient_that_is_no_wallet_is_refused_by_the_check() {
+        let probe = async |owner: &'static str, lamports: u64| {
+            json_rpc_probe(
+                Chain::Solana,
+                "SOL",
+                bs58::encode([0x22; 32]).into_string(),
+                move |method, _| match method {
+                    "getAccountInfo" => Ok(json!({"value":{"owner":owner,"data":["","base64"]}})),
+                    "getBalance" => Ok(json!({"value":lamports})),
+                    _ => Err(json!({"code":-32000,"message":"offline"})),
+                },
+            )
+            .await
+        };
+        let error = probe("TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA", 2_039_280)
+            .await
+            .unwrap_err();
+        assert!(error.contains("a token account or a mint"), "{error}");
+        let risk = probe("11111111111111111111111111111111", 0).await.unwrap();
+        assert_eq!(risk.activity, SendDestinationActivity::EmptyPreviouslyUsed);
+    }
+
+    #[tokio::test]
+    async fn a_near_name_no_account_holds_is_refused_by_the_check() {
+        let error = json_rpc_probe(
+            Chain::Near,
+            "NEAR",
+            "nobody.near".into(),
+            |method, params| {
+                assert_eq!(method, "query");
+                assert_eq!(params["account_id"], "nobody.near");
+                Err(
+                    json!({"name":"HANDLER_ERROR","cause":{"name":"UNKNOWN_ACCOUNT",
+                    "info":{"requested_account_id":"nobody.near"}},
+                    "code":-32000,"message":"Server error"}),
+                )
+            },
+        )
+        .await
+        .unwrap_err();
+        assert!(error.contains("has no account nobody.near"), "{error}");
+    }
+
+    /// An Aptos account's sequence number counts what it has sent, so a
+    /// positive one proves use when the indexer cannot be read.
+    #[tokio::test]
+    async fn a_positive_aptos_sequence_proves_use_without_the_indexer() {
+        let address = format!("0x{}", "44".repeat(32));
+        for (sequence, used) in [("3", true), ("0", false)] {
+            let server = MockServer::start().await;
+            let account = format!("/accounts/{address}");
+            Mock::given(any())
+                .respond_with(move |request: &Request| match request.url.path() {
+                    "/view" => ResponseTemplate::new(200).set_body_json(json!(["0"])),
+                    path if path == account => ResponseTemplate::new(200).set_body_json(json!({
+                        "sequence_number":sequence,
+                        "authentication_key":format!("0x{}", "44".repeat(32))})),
+                    _ => ResponseTemplate::new(400),
+                })
+                .mount(&server)
+                .await;
+            let service = WalletService::serving(vec![ChainEndpoints {
+                capabilities: EndpointCapability::ALL.to_vec(),
+                chain_id: Chain::Aptos,
+                endpoints: vec![server.uri()],
+            }])
+            .unwrap();
+            let key = seed_probe_holding(&service, Chain::Aptos, "APT", None).await;
+            let risk = service
+                .send_destination_risk("probe-wallet".into(), key, address.clone())
+                .await;
+            if used {
+                assert_eq!(
+                    risk.unwrap().activity,
+                    SendDestinationActivity::EmptyPreviouslyUsed
+                );
+            } else {
+                assert!(risk.is_err());
+            }
+        }
+    }
 }
 
 #[cfg(test)]

@@ -189,6 +189,10 @@ async fn node(ledger: Arc<Mutex<Ledger>>) -> MockServer {
                     json!({"sequence_number": ledger.sequence.to_string(),
                         "authentication_key": SENDER})
                 }
+                path if path.starts_with("/accounts/") => {
+                    return ResponseTemplate::new(404)
+                        .set_body_json(json!({"error_code": "account_not_found"}));
+                }
                 other => panic!("unexpected request {other}"),
             };
             ResponseTemplate::new(200)

@@ -3,7 +3,7 @@
 //! chain shares: addresses, preflight, fees and affordability.
 
 use super::*;
-use crate::derivation::utxo_address::parse_utxo_address;
+use crate::derivation::utxo_address::{ParsedUtxoAddress, parse_utxo_address};
 use crate::registry::Chain;
 use crate::{derivation::dispatch::derive_for_chain, send::keys::Ed25519Seed};
 use ::bitcoin::hashes::Hash;
@@ -75,7 +75,7 @@ fn aptos_mnemonic_address_and_signed_message_match_official_sdk() {
         .unwrap();
     let wrong = aptos::prepare_transfer(
         &format!("0x{}", "55".repeat(32)),
-        "0x22",
+        &format!("0x{}", "22".repeat(32)),
         1,
         7,
         100,
@@ -122,7 +122,7 @@ fn sui_local_ptb_and_intent_signature_match_official_sdk() {
     );
     assert_eq!(signature, expected["signature"]);
     assert!(
-        prepare("0x11", 123456789, 10_000_000)
+        prepare(&format!("0x{}", "11".repeat(32)), 123456789, 10_000_000)
             .unwrap()
             .sign(&key(&d))
             .is_err()
@@ -321,7 +321,7 @@ fn local_builders_refuse_unfunded_or_mismatched_inputs() {
     assert!(
         sui::prepare_transfer(
             d.address.as_deref().unwrap(),
-            "0x22",
+            &format!("0x{}", "22".repeat(32)),
             1,
             10000,
             1000,
@@ -330,6 +330,30 @@ fn local_builders_refuse_unfunded_or_mismatched_inputs() {
         )
         .is_err()
     );
+}
+
+/// A Sui or Aptos recipient is a whole address: a short one is a framework
+/// package or a slip of the hand, and neither is paid. An asset is still
+/// named as its network writes it.
+#[test]
+fn a_move_builder_takes_no_short_recipient() {
+    let sender = format!("0x{}", "11".repeat(32));
+    let whole = format!("0x{}", "22".repeat(32));
+    let coins = [sui::GasCoin {
+        id: [0x33; 32],
+        version: 7,
+        digest: [0; 32],
+        balance: 200_000_000,
+    }];
+    let aptos = |to: &str| {
+        aptos::prepare_token_transfer(&sender, to, 1, 7, 100, 10_000, 1_800_000_000, 1, "0xa")
+            .is_ok()
+    };
+    let sui = |to: &str| sui::prepare_transfer(&sender, to, 1, 10_000, 1000, &coins, None).is_ok();
+    assert!(aptos(&whole) && sui(&whole));
+    for short in ["0x22", "22", &whole[..whole.len() - 1]] {
+        assert!(!aptos(short) && !sui(short), "{short}");
+    }
 }
 
 #[tokio::test]
@@ -415,12 +439,12 @@ fn signed_transaction(chain: Chain, to: &str) -> ::bitcoin::Transaction {
         &"11".repeat(32),
         0,
         100_000,
-        bitcoin_wire::p2pkh_script(&hash),
+        ParsedUtxoAddress::P2pkh(hash).script_pubkey(),
     )];
     let recipient = parse_utxo_address(chain, to).unwrap().script_pubkey();
     let outputs = vec![
         (recipient.clone(), 50_000),
-        (bitcoin_wire::p2pkh_script(&hash), 49_000),
+        (ParsedUtxoAddress::P2pkh(hash).script_pubkey(), 49_000),
     ];
     let legacy = |fork_id| {
         legacy_p2pkh::sign(
@@ -498,7 +522,7 @@ fn every_fixed_utxo_signer_pays_the_recipient_script_type() {
             assert_eq!(tx.output[1].value.to_sat(), change);
             assert_eq!(
                 tx.output[1].script_pubkey.as_bytes(),
-                bitcoin_wire::p2pkh_script(&sender_hash(&[1; 32]))
+                ParsedUtxoAddress::P2pkh(sender_hash(&[1; 32])).script_pubkey()
             );
         }
     }

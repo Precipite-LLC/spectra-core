@@ -422,115 +422,19 @@ pub fn built_in_known_tokens() -> &'static [KnownToken] {
 // Pure token-identifier + endpoint normalization helpers (string munging,
 // URL validation, CSV parsing). No mutable state — testable in isolation.
 
-/// Strip leading zeros from a `0x…` hex string, keeping at least one digit.
-/// Returns the value unchanged if it doesn't start with `0x`.
-fn strip_hex_leading_zeros(value: &str) -> String {
-    if !value.starts_with("0x") {
+/// A Move type, or a fungible asset's metadata address, as the catalog
+/// writes one: the address in front as `0x` and its digits without leading
+/// zeros, and the names, whose case tells two types apart, as written. A
+/// text no address starts is returned as it is, for the validator to refuse.
+pub(crate) fn normalize_move_identifier(value: &str) -> String {
+    let value = value.trim();
+    let (address, names) = value.split_at(value.find("::").unwrap_or(value.len()));
+    let Ok(address) = crate::validation::address::move_package_address(address) else {
         return value.to_string();
-    }
-    let hex_part = &value[2..];
-    let significant: String = hex_part.chars().skip_while(|c| *c == '0').collect();
-    format!(
-        "0x{}",
-        if significant.is_empty() {
-            "0"
-        } else {
-            &significant
-        }
-    )
-}
-
-/// Canonicalize a `0x…` hex string: strip leading zeroes, keep at least one.
-/// Unchanged if the prefix is not `0x`.
-/// Internal: `normalize_aptos_token_identifier` calls it. Exported until its
-/// Swift forwarder turned out to have no caller.
-pub(crate) fn canonical_aptos_hex_address(value: String) -> String {
-    strip_hex_leading_zeros(&value.to_ascii_lowercase())
-}
-
-/// Normalize an Aptos coin-type / identifier string: preserve type case, rewrite
-/// every `0x…` hex run in place with [`canonical_aptos_hex_address`].
-/// Internal: `normalize_token_identifier` is the one entry point, and it
-/// dispatches here by chain.
-pub(crate) fn normalize_aptos_token_identifier(value: String) -> String {
-    let trimmed = value.trim().to_string();
-    let first = trimmed.split("::").next().unwrap_or_default();
-    let body = first
-        .strip_prefix("0x")
-        .or_else(|| first.strip_prefix("0X"))
-        .unwrap_or(first);
-    let trimmed =
-        if !body.is_empty() && body.len() <= 64 && body.bytes().all(|b| b.is_ascii_hexdigit()) {
-            format!(
-                "{}{}",
-                canonical_aptos_hex_address(format!("0x{body}")),
-                &trimmed[first.len()..]
-            )
-        } else {
-            trimmed
-        };
-    // An identifier is ASCII, and everything below indexes it by byte. Handing
-    // back anything else untouched is what keeps those indices sound — and it
-    // is why the copy loop can move one byte at a time without re-encoding.
-    // Copying bytes as `char` did the Latin-1 thing to any multi-byte sequence
-    // that reached it, silently rewriting the identifier rather than refusing.
-    if !trimmed.is_ascii() || trimmed.is_empty() {
-        return trimmed;
-    }
-    let bytes = trimmed.as_bytes();
-    let mut out = String::with_capacity(trimmed.len());
-    let mut i = 0;
-    while i < bytes.len() {
-        if bytes[i..].starts_with(b"0x") {
-            let start = i;
-            let mut end = i + 2;
-            while end < bytes.len() && bytes[end].is_ascii_hexdigit() {
-                end += 1;
-            }
-            out.push_str(&canonical_aptos_hex_address(
-                trimmed[start..end].to_string(),
-            ));
-            i = end;
-        } else {
-            // A slice, not a byte cast: correct by construction for the ASCII
-            // this function has already established, and a compile error
-            // rather than a corruption if that ever stops being true.
-            out.push_str(&trimmed[i..i + 1]);
-            i += 1;
-        }
-    }
-    out
-}
-
-/// Canonicalize just a Sui package identifier: `0x…` with trimmed zeroes.
-/// Internal: `normalize_sui_token_identifier` calls it.
-pub(crate) fn normalize_sui_package_component(value: String) -> String {
-    strip_hex_leading_zeros(&value.to_ascii_lowercase())
-}
-
-/// Normalize a Sui token identifier: preserve type case, split on `::`, canonicalize
-/// the first (package) component, rejoin.
-/// Internal: see `normalize_aptos_token_identifier`.
-pub(crate) fn normalize_sui_token_identifier(value: String) -> String {
-    let trimmed = value.trim().to_string();
-    if trimmed.is_empty() {
-        return String::new();
-    }
-    let parts: Vec<&str> = trimmed.split("::").collect();
-    let first = match parts.first() {
-        Some(p) => *p,
-        None => return trimmed,
     };
-    let normalized_package = normalize_sui_package_component(first.to_string());
-    if parts.len() <= 1 {
-        return normalized_package;
-    }
-    let mut out = normalized_package;
-    for rest in &parts[1..] {
-        out.push_str("::");
-        out.push_str(rest);
-    }
-    out
+    let digits = hex::encode(address);
+    let digits = digits.trim_start_matches('0');
+    format!("0x{}{names}", if digits.is_empty() { "0" } else { digits })
 }
 
 /// Validate the deployment's own standard and identifier together. A chain's
@@ -568,10 +472,11 @@ pub fn validate_protocol_identifier(
         // A fungible asset's metadata object, by its address alone. Unlike a
         // recipient it may be written without its leading zeros: the node
         // reads either spelling as the same object.
-        S::Aip21 if identifier.contains("::") => {
-            return Err(E::invalid("invalid token identifier for protocol"));
+        S::Aip21 => {
+            crate::validation::address::move_package_address(&identifier)
+                .map_err(|_| E::invalid("invalid token identifier for protocol"))?;
+            return Ok(identifier);
         }
-        S::Aip21 => crate::validation::address::validate_aptos_token_type(&identifier),
         S::Trc10 => {
             let id = identifier
                 .parse::<i64>()
@@ -601,31 +506,18 @@ pub fn validate_protocol_identifier(
                 .ok_or_else(|| E::invalid("invalid Asset Hub asset ID"))?;
             return Ok(id.to_string());
         }
-        S::SuiCoin => crate::validation::address::validate_sui_coin_type(&identifier),
-        S::AptosCoin => {
-            let components = identifier.split("::").collect::<Vec<_>>();
-            let move_name = |s: &str| {
-                !s.is_empty()
-                    && s.bytes()
-                        .next()
-                        .is_some_and(|b| b.is_ascii_alphabetic() || b == b'_')
-                    && s.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
-            };
-            if components.len() != 3 || !move_name(components[1]) || !move_name(components[2]) {
-                return Err(E::invalid("invalid Aptos coin type"));
+        S::SuiCoin | S::AptosCoin => {
+            if crate::validation::address::MoveType::parse(&identifier).is_none() {
+                return Err(E::invalid("invalid token identifier for protocol"));
             }
-            crate::validation::address::validate_aptos_token_type(&identifier)
+            return Ok(identifier);
         }
     };
     if !result.is_valid {
         return Err(E::invalid("invalid token identifier for protocol"));
     }
-    // Move type names and base58 identifiers are case-significant. Their
-    // validator may case-fold only for checking; identity keeps their case.
-    if standard == S::Aip21 {
-        return normalize_token_identifier(result.normalized_value, chain)
-            .ok_or_else(|| E::invalid("invalid token identifier for protocol"));
-    }
+    // Base58 identifiers are case-significant. Their validator may case-fold
+    // only for checking; identity keeps their case.
     Ok(identifier)
 }
 
@@ -732,8 +624,7 @@ pub fn normalize_token_identifier(
     }
     use crate::registry::Chain;
     match chain.mainnet_counterpart() {
-        Chain::Sui => Some(normalize_sui_token_identifier(trimmed.to_string())),
-        Chain::Aptos => Some(normalize_aptos_token_identifier(trimmed.to_string())),
+        Chain::Sui | Chain::Aptos => Some(normalize_move_identifier(trimmed)),
         Chain::Ton => {
             let address = crate::derivation::ton::parse_ton_address(trimmed)
                 .ok()?
@@ -844,33 +735,25 @@ mod tests {
         );
     }
 
+    /// Every spelling of one type's address is one identity; its names are
+    /// not touched, whatever they hold.
     #[test]
-    fn canonical_hex_strips_leading_zeros() {
-        assert_eq!(canonical_aptos_hex_address("0x0000abcd".into()), "0xabcd");
-        assert_eq!(canonical_aptos_hex_address("0x0".into()), "0x0");
-        assert_eq!(canonical_aptos_hex_address("0x00000".into()), "0x0");
-        assert_eq!(canonical_aptos_hex_address("nohex".into()), "nohex");
-    }
-
-    #[test]
-    fn normalize_aptos_rewrites_embedded_hex() {
-        assert_eq!(
-            normalize_aptos_token_identifier("0x001::coin::USDC".into()),
-            "0x1::coin::USDC"
-        );
-        assert_eq!(normalize_aptos_token_identifier("   ".into()), "");
-    }
-
-    #[test]
-    fn normalize_sui_roundtrip() {
-        assert_eq!(
-            normalize_sui_token_identifier("0x0002::Foo::bar".into()),
-            "0x2::Foo::bar"
-        );
-        assert_eq!(
-            normalize_sui_token_identifier("plaintext".into()),
-            "plaintext"
-        );
+    fn a_move_identifier_has_one_spelling() {
+        for (written, read) in [
+            ("0x0000abcd", "0xabcd"),
+            ("0XABCD", "0xabcd"),
+            ("abcd", "0xabcd"),
+            ("0x00000", "0x0"),
+            (" 0x001::coin::USDC ", "0x1::coin::USDC"),
+            ("0x0002::Foo::bar", "0x2::Foo::bar"),
+            ("2::sui::SUI", "0x2::sui::SUI"),
+            ("0x1::a0x0b::T0x0C", "0x1::a0x0b::T0x0C"),
+            ("plaintext", "plaintext"),
+            ("0x", "0x"),
+            ("   ", ""),
+        ] {
+            assert_eq!(normalize_move_identifier(written), read, "{written}");
+        }
     }
 
     /// One normalizer, keyed by the chain.
@@ -1201,6 +1084,9 @@ description = "A coin."
             (Chain::Aptos, "AIP-21", "0x1::coin::T"),
             (Chain::Aptos, "Aptos Coin", "0x1"),
             (Chain::Aptos, "Aptos Coin", "0x1::coin"),
+            (Chain::Sui, "Sui Coin", "0x2"),
+            (Chain::Sui, "Sui Coin", "0x2::sui"),
+            (Chain::Sui, "Sui Coin", "0x2::sui::S UI"),
         ] {
             let standard = crate::registry::TokenStandard::parse(standard).unwrap();
             assert!(

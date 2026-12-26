@@ -25,7 +25,9 @@
 
 use crate::send::error::SendError;
 
-use crate::api::kaspa_rest::{KaspaTransaction, KaspaTransactionInput, KaspaTransactionOutput};
+use crate::api::kaspa_rest::{
+    KaspaIdBody, KaspaIdOutput, KaspaTransaction, KaspaTransactionInput, KaspaTransactionOutput,
+};
 use crate::api::utxo::{Txid, UtxoInput};
 use crate::derivation::kaspa::decode_kaspa_address;
 use crate::registry::Chain;
@@ -34,7 +36,6 @@ const TX_VERSION: u16 = 0;
 const SIGHASH_ALL: u8 = 1;
 const SIG_OP_COUNT_DEFAULT: u8 = 1;
 const KASPA_SIGHASH_KEY: &[u8] = b"TransactionSigningHash";
-const KASPA_TRANSACTION_ID_KEY: &[u8] = b"TransactionID";
 
 /// KIP-9's storage mass parameter C: 10^12, ten thousand kaspa in sompi.
 const STORAGE_MASS_PARAMETER: u64 = 1_000_000_000_000;
@@ -215,32 +216,28 @@ pub(crate) fn sign(
     ))
 }
 
-/// rusty-kaspa's `id_v0`: keyed BLAKE2b-256 (key `"TransactionID"`) of the
-/// version-0 transaction with each signature script written empty and its
-/// sig-op count and the mass left out, so signing does not change it. The
-/// lock time is 0, on the native subnetwork with no gas or payload.
+/// The id of the version-0 transaction signed here: its lock time is 0, on
+/// the native subnetwork with no gas or payload.
 fn transaction_id(inputs: &[KaspaInputBuild], outputs: &[KaspaOutputBuild]) -> String {
-    let mut buf = Vec::new();
-    buf.extend_from_slice(&TX_VERSION.to_le_bytes());
-    buf.extend_from_slice(&(inputs.len() as u64).to_le_bytes());
-    for input in inputs {
-        buf.extend_from_slice(&input.txid.display_bytes());
-        buf.extend_from_slice(&input.vout.to_le_bytes());
-        buf.extend_from_slice(&0u64.to_le_bytes()); // an empty signature script
-        buf.extend_from_slice(&input.sequence.to_le_bytes());
-    }
-    buf.extend_from_slice(&(outputs.len() as u64).to_le_bytes());
-    for output in outputs {
-        buf.extend_from_slice(&output.amount.to_le_bytes());
-        buf.extend_from_slice(&output.script_version.to_le_bytes());
-        buf.extend_from_slice(&(output.script_pubkey.len() as u64).to_le_bytes());
-        buf.extend_from_slice(&output.script_pubkey);
-    }
-    buf.extend_from_slice(&0u64.to_le_bytes()); // lock time
-    buf.extend_from_slice(&[0u8; 20]); // subnetwork_id (zero for native)
-    buf.extend_from_slice(&0u64.to_le_bytes()); // gas
-    buf.extend_from_slice(&0u64.to_le_bytes()); // an empty payload
-    hex::encode(blake2b256_keyed(KASPA_TRANSACTION_ID_KEY, &buf))
+    let body = KaspaIdBody {
+        version: TX_VERSION,
+        inputs: inputs
+            .iter()
+            .map(|input| (input.txid, input.vout))
+            .collect(),
+        outputs: outputs
+            .iter()
+            .map(|output| KaspaIdOutput {
+                amount: output.amount,
+                script_version: output.script_version,
+                script: output.script_pubkey.clone(),
+                covenant: None,
+            })
+            .collect(),
+        subnetwork: [0; 20],
+        payload: Vec::new(),
+    };
+    hex::encode(body.id(|at| inputs[at].sequence))
 }
 
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]

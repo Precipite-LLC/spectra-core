@@ -3,9 +3,9 @@ use crate::api::utxo::UtxoInput;
 use bitcoin::absolute::LockTime;
 use bitcoin::hashes::Hash;
 use bitcoin::script::{Builder, PushBytesBuf};
-use bitcoin::secp256k1::Message;
 use bitcoin::secp256k1::ecdsa::Signature;
-use bitcoin::{Amount, OutPoint, Transaction, TxIn, TxOut, Witness};
+use bitcoin::secp256k1::{Message, Secp256k1, SecretKey};
+use bitcoin::{Amount, CompressedPublicKey, OutPoint, Transaction, TxIn, TxOut, Witness};
 use sha2::{Digest, Sha256};
 
 fn public_key(key: &[u8]) -> CompressedPublicKey {
@@ -15,19 +15,19 @@ fn public_key(key: &[u8]) -> CompressedPublicKey {
     ))
 }
 
-fn address(chain: Chain, kind: InputKind, key: &[u8]) -> String {
+fn address(chain: Chain, kind: BitcoinScriptType, key: &[u8]) -> String {
     let key = public_key(key);
     let (p2pkh, p2sh) = chain.fixed_utxo_address_versions().unwrap();
     let (version, hash) = match kind {
-        InputKind::P2pkh => (p2pkh, key.pubkey_hash().to_byte_array()),
-        InputKind::NestedP2wpkh => (
+        BitcoinScriptType::P2pkh => (p2pkh, key.pubkey_hash().to_byte_array()),
+        BitcoinScriptType::P2shP2wpkh => (
             p2sh[0],
             ScriptBuf::new_p2wpkh(&key.wpubkey_hash())
                 .script_hash()
                 .to_byte_array(),
         ),
-        InputKind::P2tr => unreachable!("Litecoin wallets hold no Taproot key"),
-        InputKind::P2wpkh => {
+        BitcoinScriptType::P2tr => unreachable!("Litecoin wallets hold no Taproot key"),
+        BitcoinScriptType::P2wpkh => {
             return bech32::segwit::encode(
                 bech32::Hrp::parse(chain.fixed_utxo_segwit_hrp().unwrap()).unwrap(),
                 bech32::segwit::VERSION_0,
@@ -41,7 +41,7 @@ fn address(chain: Chain, kind: InputKind, key: &[u8]) -> String {
     bs58::encode(payload).with_check().into_string()
 }
 
-fn input(index: u8, kind: InputKind, key: &[u8]) -> UtxoInput {
+fn input(index: u8, kind: BitcoinScriptType, key: &[u8]) -> UtxoInput {
     UtxoInput::fixture(
         &format!("{index:02x}").repeat(32),
         index.into(),
@@ -142,10 +142,10 @@ fn independent_txid(tx: &Transaction) -> String {
     hex::encode(hash)
 }
 
-fn verify_input(tx: &Transaction, index: usize, kind: InputKind, key: &[u8], amount: u64) {
+fn verify_input(tx: &Transaction, index: usize, kind: BitcoinScriptType, key: &[u8], amount: u64) {
     let pubkey = public_key(key);
     let input = &tx.input[index];
-    let (signature, encoded_key) = if kind == InputKind::P2pkh {
+    let (signature, encoded_key) = if kind == BitcoinScriptType::P2pkh {
         assert!(input.witness.is_empty());
         let script = input.script_sig.as_bytes();
         let sig_len = script[0] as usize;
@@ -153,7 +153,7 @@ fn verify_input(tx: &Transaction, index: usize, kind: InputKind, key: &[u8], amo
         (&script[1..sig_len + 1], &script[sig_len + 2..])
     } else {
         assert_eq!(input.witness.len(), 2);
-        if kind == InputKind::P2wpkh {
+        if kind == BitcoinScriptType::P2wpkh {
             assert!(input.script_sig.is_empty());
         } else {
             let mut redeem_push = vec![22];
@@ -171,12 +171,12 @@ fn verify_input(tx: &Transaction, index: usize, kind: InputKind, key: &[u8], amo
         index,
         script_code.as_bytes(),
         amount,
-        kind != InputKind::P2pkh,
+        kind != BitcoinScriptType::P2pkh,
     );
     let secp = Secp256k1::verification_only();
     secp.verify_ecdsa(&Message::from_digest(digest), &signature, &pubkey.0)
         .unwrap();
-    if kind != InputKind::P2pkh {
+    if kind != BitcoinScriptType::P2pkh {
         let wrong_digest = signature_hash(tx, index, script_code.as_bytes(), amount + 1, true);
         assert!(
             secp.verify_ecdsa(&Message::from_digest(wrong_digest), &signature, &pubkey.0)
@@ -228,7 +228,11 @@ fn legacy_native_and_nested_spends_sign_each_network_and_return_same_type_change
     let key = [1; 32];
     let destination = ScriptBuf::new_p2pkh(&bitcoin::PubkeyHash::from_byte_array([0x33; 20]));
     for chain in [Chain::Litecoin, Chain::LitecoinTestnet] {
-        for kind in [InputKind::P2pkh, InputKind::P2wpkh, InputKind::NestedP2wpkh] {
+        for kind in [
+            BitcoinScriptType::P2pkh,
+            BitcoinScriptType::P2wpkh,
+            BitcoinScriptType::P2shP2wpkh,
+        ] {
             let sender = address(chain, kind, &key);
             validate_ltc_sender(chain, &sender, &key).unwrap();
             let utxos = vec![input(1, kind, &key), input(2, kind, &key)];
@@ -250,7 +254,7 @@ fn legacy_native_and_nested_spends_sign_each_network_and_return_same_type_change
                 verify_input(&tx, index, kind, &key, utxo.value);
             }
             assert_eq!(tx.compute_txid().to_string(), independent_txid(&tx));
-            if kind == InputKind::P2pkh {
+            if kind == BitcoinScriptType::P2pkh {
                 assert_eq!(
                     tx.compute_txid().to_string(),
                     tx.compute_wtxid().to_string()
@@ -276,7 +280,11 @@ fn legacy_native_and_nested_spends_sign_each_network_and_return_same_type_change
 #[test]
 fn restored_addresses_spend_different_keys_and_scripts_into_fresh_change() {
     let keys = [[1; 32], [2; 32], [3; 32]];
-    let kinds = [InputKind::P2pkh, InputKind::P2wpkh, InputKind::NestedP2wpkh];
+    let kinds = [
+        BitcoinScriptType::P2pkh,
+        BitcoinScriptType::P2wpkh,
+        BitcoinScriptType::P2shP2wpkh,
+    ];
     let utxos: Vec<_> = keys
         .iter()
         .zip(kinds)
@@ -292,7 +300,7 @@ fn restored_addresses_spend_different_keys_and_scripts_into_fresh_change() {
         })
         .collect();
     let change_key = [4; 32];
-    let change = address(Chain::Litecoin, InputKind::P2wpkh, &change_key);
+    let change = address(Chain::Litecoin, BitcoinScriptType::P2wpkh, &change_key);
     // A Taproot recipient output is independent from the wallet's supported
     // input scripts and its native SegWit change output.
     let mut recipient = vec![0x51, 0x20];
@@ -311,7 +319,7 @@ fn restored_addresses_spend_different_keys_and_scripts_into_fresh_change() {
     assert_eq!(tx.output[0].script_pubkey.as_bytes(), recipient);
     assert_eq!(
         tx.output[1].script_pubkey,
-        InputKind::P2wpkh.script(&public_key(&change_key))
+        BitcoinScriptType::P2wpkh.script(&public_key(&change_key))
     );
     for (index, ((kind, key), utxo)) in kinds.iter().zip(&keys).zip(&utxos).enumerate() {
         verify_input(&tx, index, *kind, key, utxo.value);
@@ -330,7 +338,7 @@ fn restored_addresses_spend_different_keys_and_scripts_into_fresh_change() {
 fn sender_and_input_validation_refuse_unowned_and_unsupported_scripts() {
     let key = [1; 32];
     let wrong_key = [2; 32];
-    let sender = address(Chain::Litecoin, InputKind::P2wpkh, &key);
+    let sender = address(Chain::Litecoin, BitcoinScriptType::P2wpkh, &key);
     assert!(validate_ltc_sender(Chain::Litecoin, &sender, &wrong_key).is_err());
     assert!(validate_ltc_sender(Chain::LitecoinTestnet, &sender, &key).is_err());
     assert!(validate_ltc_sender(Chain::Bitcoin, &sender, &key).is_err());
@@ -339,8 +347,8 @@ fn sender_and_input_validation_refuse_unowned_and_unsupported_scripts() {
         let unsupported = bech32::segwit::encode(hrp, version, &[0x55; 32]).unwrap();
         assert!(validate_ltc_sender(Chain::Litecoin, &unsupported, &key).is_err());
     }
-    let utxo = input(1, InputKind::P2wpkh, &key);
-    let destination = InputKind::P2pkh.script(&public_key(&key));
+    let utxo = input(1, BitcoinScriptType::P2wpkh, &key);
+    let destination = BitcoinScriptType::P2pkh.script(&public_key(&key));
     let sign = |utxos: &[UtxoInput], change: &str, key: &[u8]| {
         sign_ltc_with_output_script(
             Chain::Litecoin,
@@ -352,7 +360,7 @@ fn sender_and_input_validation_refuse_unowned_and_unsupported_scripts() {
             key,
         )
     };
-    let wrong_sender = address(Chain::Litecoin, InputKind::P2wpkh, &wrong_key);
+    let wrong_sender = address(Chain::Litecoin, BitcoinScriptType::P2wpkh, &wrong_key);
     assert!(sign(std::slice::from_ref(&utxo), &sender, &wrong_key).is_err());
     assert!(sign(std::slice::from_ref(&utxo), &wrong_sender, &key).is_err());
     assert!(sign(&[utxo.clone(), utxo.clone()], &sender, &key).is_err());
@@ -390,7 +398,7 @@ fn sender_and_input_validation_refuse_unowned_and_unsupported_scripts() {
             ..utxo.clone()
         },
         UtxoInput {
-            script_pubkey: InputKind::P2wpkh
+            script_pubkey: BitcoinScriptType::P2wpkh
                 .script(&public_key(&wrong_key))
                 .into_bytes(),
             ..utxo.clone()
@@ -420,8 +428,8 @@ fn dust_policy_and_recipient_boundary_match_litecoin_core() {
         (ScriptBuf::from_bytes(taproot), 3_300),
     ];
     for chain in [Chain::Litecoin, Chain::LitecoinTestnet] {
-        let sender = address(chain, InputKind::P2wpkh, &key);
-        let utxo = input(1, InputKind::P2wpkh, &key);
+        let sender = address(chain, BitcoinScriptType::P2wpkh, &key);
+        let utxo = input(1, BitcoinScriptType::P2wpkh, &key);
         for (script, expected) in &scripts {
             assert_eq!(
                 litecoin_dust_threshold(chain, script.as_bytes()).unwrap(),
@@ -448,9 +456,9 @@ fn dust_policy_and_recipient_boundary_match_litecoin_core() {
 #[test]
 fn dust_boundary_and_checked_accounting_return_only_spendable_change() {
     let key = [1; 32];
-    let sender = address(Chain::Litecoin, InputKind::P2wpkh, &key);
-    let utxo = input(1, InputKind::P2wpkh, &key);
-    let destination = InputKind::P2pkh.script(&public_key(&key));
+    let sender = address(Chain::Litecoin, BitcoinScriptType::P2wpkh, &key);
+    let utxo = input(1, BitcoinScriptType::P2wpkh, &key);
+    let destination = BitcoinScriptType::P2pkh.script(&public_key(&key));
     for (change, output_count) in [(2_939, 1), (2_940, 2), (0, 1)] {
         let raw = sign_ltc_with_output_script(
             Chain::Litecoin,
@@ -501,10 +509,10 @@ fn money_range_rejects_invalid_provider_values_before_signing() {
         ] {
             assert!(validate_ltc_values(chain, values).is_err());
         }
-        let mut utxo = input(1, InputKind::P2wpkh, &key);
+        let mut utxo = input(1, BitcoinScriptType::P2wpkh, &key);
         utxo.value = maximum;
-        let sender = address(chain, InputKind::P2wpkh, &key);
-        let script = InputKind::P2pkh.script(&public_key(&key));
+        let sender = address(chain, BitcoinScriptType::P2wpkh, &key);
+        let script = BitcoinScriptType::P2pkh.script(&public_key(&key));
         let sign = |utxo: &UtxoInput, amount, fee| {
             sign_ltc_with_output_script(
                 chain,
@@ -519,7 +527,7 @@ fn money_range_rejects_invalid_provider_values_before_signing() {
         let raw = sign(&utxo, maximum - 1_000, 1_000).unwrap();
         let tx: Transaction = bitcoin::consensus::deserialize(&raw).unwrap();
         assert_eq!(tx.output.len(), 1);
-        verify_input(&tx, 0, InputKind::P2wpkh, &key, maximum);
+        verify_input(&tx, 0, BitcoinScriptType::P2wpkh, &key, maximum);
         assert!(sign(&utxo, 0, 1_000).is_err());
         assert!(sign(&utxo, maximum + 1, 0).is_err());
         assert!(sign(&utxo, maximum, 1).is_err());
@@ -534,7 +542,11 @@ fn money_range_rejects_invalid_provider_values_before_signing() {
 fn virtual_size_upper_bound_covers_mixed_inputs_and_compact_size_boundary() {
     let key = public_key(&[1; 32]);
     for count in [1, 2, 252, 253] {
-        for kind in [InputKind::P2pkh, InputKind::P2wpkh, InputKind::NestedP2wpkh] {
+        for kind in [
+            BitcoinScriptType::P2pkh,
+            BitcoinScriptType::P2wpkh,
+            BitcoinScriptType::P2shP2wpkh,
+        ] {
             let script = kind.script(&key);
             let estimate = estimate_ltc_vsize(
                 std::iter::repeat_n(script.as_bytes(), count),
@@ -549,15 +561,15 @@ fn virtual_size_upper_bound_covers_mixed_inputs_and_compact_size_boundary() {
                 sequence: Sequence::MAX,
                 witness: Witness::new(),
             };
-            if kind == InputKind::P2pkh {
+            if kind == BitcoinScriptType::P2pkh {
                 tx_input.script_sig = Builder::new()
                     .push_slice(signature)
                     .push_slice(key.to_bytes())
                     .into_script();
             } else {
-                if kind == InputKind::NestedP2wpkh {
+                if kind == BitcoinScriptType::P2shP2wpkh {
                     let redeem =
-                        PushBytesBuf::try_from(InputKind::P2wpkh.script(&key).into_bytes())
+                        PushBytesBuf::try_from(BitcoinScriptType::P2wpkh.script(&key).into_bytes())
                             .unwrap();
                     tx_input.script_sig = Builder::new().push_slice(redeem).into_script();
                 }
@@ -571,7 +583,7 @@ fn virtual_size_upper_bound_covers_mixed_inputs_and_compact_size_boundary() {
                 output: vec![
                     TxOut {
                         value: Amount::from_sat(1),
-                        script_pubkey: InputKind::P2pkh.script(&key),
+                        script_pubkey: BitcoinScriptType::P2pkh.script(&key),
                     },
                     TxOut {
                         value: Amount::from_sat(1),
@@ -583,8 +595,8 @@ fn virtual_size_upper_bound_covers_mixed_inputs_and_compact_size_boundary() {
         }
     }
     let scripts = [
-        InputKind::P2pkh.script(&key),
-        InputKind::P2wpkh.script(&key),
+        BitcoinScriptType::P2pkh.script(&key),
+        BitcoinScriptType::P2wpkh.script(&key),
     ];
     assert_eq!(
         estimate_ltc_vsize(scripts.iter().map(|s| s.as_bytes()), 25, None).unwrap(),

@@ -97,8 +97,10 @@ fn xrp_deletion(
         }
         Some(_) => {}
     }
-    // The network charges one owner reserve to delete an account.
+    // The network charges one owner reserve to delete an account, and burns
+    // whatever fee the transaction states.
     let fee = state.reserve_increment;
+    crate::api::xrpl_json_rpc::within_fee_ceiling(fee)?;
     if source.balance_drops <= fee {
         return Err(SpectraBridgeError::invalid(
             "The account's balance does not cover the fee to close it.",

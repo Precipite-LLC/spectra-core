@@ -1,6 +1,8 @@
 //! Stellar send: XDR Payment (native XLM or a credit asset), ChangeTrust
 //! and AccountMerge builders and Ed25519 signer.
 
+use ed25519_dalek::{Signer, SigningKey};
+
 use crate::registry::stellar_asset::StellarAsset;
 use crate::send::error::SendError;
 use crate::send::payment_memo::StellarMemo;
@@ -10,7 +12,7 @@ use crate::derivation::stellar::decode_stellar_address;
 // ── XDR transaction builder
 
 /// The one operation a Spectra transaction carries.
-enum StellarOperation<'a> {
+pub(super) enum StellarOperation<'a> {
     /// PAYMENT of native XLM, or of `asset` when there is one.
     Payment {
         to: &'a [u8; 32],
@@ -58,22 +60,6 @@ pub(crate) fn transaction_hash(network_passphrase: &[u8], tx_xdr: &[u8]) -> [u8;
     Sha256::digest(&payload).into()
 }
 
-/// The hash `envelope`, which this module signed, lands under. `None` where
-/// it states another sequence number than `sequence`.
-pub(crate) fn hash_of_signed(
-    network_passphrase: &[u8],
-    envelope: &[u8],
-    sequence: u64,
-) -> Option<String> {
-    /// The one signature: their count, its key's hint, its length and itself.
-    const SIGNATURES: usize = 4 + 4 + 4 + 64;
-    // After the envelope type.
-    let tx_xdr = envelope.get(4..envelope.len().checked_sub(SIGNATURES)?)?;
-    // After the source account and the fee too.
-    (envelope.get(44..52)? == sequence.to_be_bytes())
-        .then(|| hex::encode(transaction_hash(network_passphrase, tx_xdr)))
-}
-
 /// A signed `TransactionEnvelope` and the hash the network names it by.
 pub(crate) struct SignedEnvelope {
     pub envelope: Vec<u8>,
@@ -98,11 +84,6 @@ pub(crate) fn build_signed_payment_xdr(
 ) -> Result<SignedEnvelope, SendError> {
     let _from_bytes = decode_stellar_address(from)?;
     let to = decode_stellar_address(to)?;
-    if stroops <= 0 {
-        return Err(SendError::invalid(
-            "Stellar: a payment moves a positive amount",
-        ));
-    }
     build_signed(
         StellarOperation::Payment {
             to: &to,
@@ -193,10 +174,18 @@ fn build_signed(
     private_key: &[u8; 64],
     public_key: &[u8; 32],
 ) -> Result<SignedEnvelope, SendError> {
-    use ed25519_dalek::{Signer, SigningKey};
-
-    // TransactionV0/Transaction XDR encoding (manual).
-    let tx_xdr = encode_tx(&operation, memo, base_fee, sequence, max_time, public_key)?;
+    let tx_xdr = StellarTransaction {
+        source: public_key,
+        // `fee` is a uint32: a larger number is refused, not cut to its low
+        // bits, which would sign another fee than the one reviewed.
+        fee: u32::try_from(base_fee)
+            .map_err(|_| SendError::invalid("The Stellar fee is out of range"))?,
+        sequence: sequence as i64,
+        max_time,
+        memo,
+        operation,
+    }
+    .xdr()?;
     let hash = transaction_hash(network_passphrase, &tx_xdr);
 
     let signing_key = SigningKey::from_bytes(
@@ -204,20 +193,43 @@ fn build_signed(
             .try_into()
             .map_err(|_| SendError::Invalid("privkey too short".into()))?,
     );
-    let signature = signing_key.sign(&hash);
+    let signature = StellarSignature::sign(&hash, &signing_key);
 
-    // TransactionEnvelope: type=ENVELOPE_TYPE_TX(2), tx, signatures
-    let mut envelope = Vec::new();
-    envelope.extend_from_slice(&2u32.to_be_bytes()); // ENVELOPE_TYPE_TX
-    envelope.extend_from_slice(&tx_xdr);
-    // DecoratedSignature array (1 item)
-    envelope.extend_from_slice(&1u32.to_be_bytes()); // array length
-    // hint = last 4 bytes of public key
-    envelope.extend_from_slice(&public_key[28..32]);
-    // signature (VarOpaque, max 64)
-    xdr_write_bytes(&mut envelope, signature.to_bytes().as_ref());
+    Ok(SignedEnvelope {
+        envelope: envelope_xdr(&tx_xdr, &[signature]),
+        hash,
+    })
+}
 
-    Ok(SignedEnvelope { envelope, hash })
+/// One `DecoratedSignature`: a signature and its key's last four bytes,
+/// which hint at who signed.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct StellarSignature {
+    pub hint: [u8; 4],
+    pub signature: Vec<u8>,
+}
+
+impl StellarSignature {
+    /// `key`'s signature of a transaction's `hash`.
+    pub(super) fn sign(hash: &[u8; 32], key: &SigningKey) -> Self {
+        let public = key.verifying_key().to_bytes();
+        Self {
+            hint: public[28..].try_into().expect("4 bytes"),
+            signature: key.sign(hash).to_bytes().to_vec(),
+        }
+    }
+}
+
+/// The `TransactionEnvelope` of a `Transaction` XDR and its signatures.
+pub(super) fn envelope_xdr(tx_xdr: &[u8], signatures: &[StellarSignature]) -> Vec<u8> {
+    let mut envelope = 2u32.to_be_bytes().to_vec(); // ENVELOPE_TYPE_TX
+    envelope.extend_from_slice(tx_xdr);
+    envelope.extend_from_slice(&(signatures.len() as u32).to_be_bytes());
+    for signature in signatures {
+        envelope.extend_from_slice(&signature.hint);
+        xdr_write_bytes(&mut envelope, &signature.signature);
+    }
+    envelope
 }
 
 /// An `Asset`: native, or `credit_alphanum4`/`12` with the code padded
@@ -237,82 +249,88 @@ fn encode_asset(tx: &mut Vec<u8>, asset: Option<&StellarAsset>) -> Result<(), Se
     Ok(())
 }
 
-fn encode_tx(
-    operation: &StellarOperation<'_>,
-    memo: Option<StellarMemo<'_>>,
-    base_fee: u64,
-    sequence: u64,
-    max_time: u64,
-    public_key: &[u8; 32],
-) -> Result<Vec<u8>, SendError> {
-    let mut tx = Vec::new();
-    // sourceAccount: PUBLIC_KEY_TYPE_ED25519(0) + key
-    tx.extend_from_slice(&0u32.to_be_bytes());
-    tx.extend_from_slice(public_key);
-    // `fee` is a uint32: a larger number is refused, not cut to its low
-    // bits, which would sign another fee than the one reviewed.
-    let fee = u32::try_from(base_fee)
-        .map_err(|_| SendError::invalid("The Stellar fee is out of range"))?;
-    tx.extend_from_slice(&fee.to_be_bytes());
-    // seqNum (SequenceNumber = Int64)
-    tx.extend_from_slice(&(sequence as i64).to_be_bytes());
-    // cond: PRECOND_TIME(1), a `TimeBounds` of no earliest time and
-    // `max_time` as the last ledger close time the transaction is valid at.
-    // A transaction with no bounds stays valid for as long as its sequence
-    // is unused.
-    if max_time == 0 {
-        return Err(SendError::invalid("A Stellar transaction needs an expiry"));
-    }
-    tx.extend_from_slice(&1u32.to_be_bytes());
-    tx.extend_from_slice(&0u64.to_be_bytes());
-    tx.extend_from_slice(&max_time.to_be_bytes());
-    match memo {
-        // MEMO_NONE
-        None => tx.extend_from_slice(&0u32.to_be_bytes()),
-        // MEMO_TEXT: string<28>
-        Some(StellarMemo::Text(text)) => {
-            if text.is_empty() || text.len() > 28 {
-                return Err(SendError::invalid("Stellar: a text memo is 1 to 28 bytes"));
+/// A transaction, every field but the signatures.
+pub(super) struct StellarTransaction<'a> {
+    pub source: &'a [u8; 32],
+    pub fee: u32,
+    pub sequence: i64,
+    /// The last ledger close time it is valid at.
+    pub max_time: u64,
+    pub memo: Option<StellarMemo<'a>>,
+    pub operation: StellarOperation<'a>,
+}
+
+impl StellarTransaction<'_> {
+    /// The `Transaction` XDR.
+    pub(super) fn xdr(&self) -> Result<Vec<u8>, SendError> {
+        let mut tx = Vec::new();
+        // sourceAccount: PUBLIC_KEY_TYPE_ED25519(0) + key
+        tx.extend_from_slice(&0u32.to_be_bytes());
+        tx.extend_from_slice(self.source);
+        tx.extend_from_slice(&self.fee.to_be_bytes());
+        // seqNum (SequenceNumber = Int64)
+        tx.extend_from_slice(&self.sequence.to_be_bytes());
+        // cond: PRECOND_TIME(1), a `TimeBounds` of no earliest time and
+        // `max_time` as the last ledger close time the transaction is valid
+        // at. A transaction with no bounds stays valid for as long as its
+        // sequence is unused.
+        if self.max_time == 0 {
+            return Err(SendError::invalid("A Stellar transaction needs an expiry"));
+        }
+        tx.extend_from_slice(&1u32.to_be_bytes());
+        tx.extend_from_slice(&0u64.to_be_bytes());
+        tx.extend_from_slice(&self.max_time.to_be_bytes());
+        match self.memo {
+            // MEMO_NONE
+            None => tx.extend_from_slice(&0u32.to_be_bytes()),
+            // MEMO_TEXT: string<28>
+            Some(StellarMemo::Text(text)) => {
+                if text.is_empty() || text.len() > 28 {
+                    return Err(SendError::invalid("A text memo is 1 to 28 bytes of text."));
+                }
+                tx.extend_from_slice(&1u32.to_be_bytes());
+                xdr_write_bytes(&mut tx, text.as_bytes());
             }
-            tx.extend_from_slice(&1u32.to_be_bytes());
-            xdr_write_bytes(&mut tx, text.as_bytes());
+            // MEMO_ID: uint64
+            Some(StellarMemo::Id(id)) => {
+                tx.extend_from_slice(&2u32.to_be_bytes());
+                tx.extend_from_slice(&id.to_be_bytes());
+            }
         }
-        // MEMO_ID: uint64
-        Some(StellarMemo::Id(id)) => {
-            tx.extend_from_slice(&2u32.to_be_bytes());
-            tx.extend_from_slice(&id.to_be_bytes());
+        // operations: array of 1
+        tx.extend_from_slice(&1u32.to_be_bytes());
+        // Operation: sourceAccount optional=0 (no override)
+        tx.extend_from_slice(&0u32.to_be_bytes());
+        match &self.operation {
+            StellarOperation::Payment { to, asset, stroops } => {
+                if *stroops <= 0 {
+                    return Err(SendError::invalid("A payment's amount is above zero."));
+                }
+                tx.extend_from_slice(&1u32.to_be_bytes()); // PAYMENT op type
+                // PaymentOp: destination (PUBLIC_KEY_TYPE_ED25519 + key)
+                tx.extend_from_slice(&0u32.to_be_bytes());
+                tx.extend_from_slice(*to);
+                encode_asset(&mut tx, *asset)?;
+                // amount: Int64
+                tx.extend_from_slice(&stroops.to_be_bytes());
+            }
+            StellarOperation::ChangeTrust { asset, limit } => {
+                tx.extend_from_slice(&6u32.to_be_bytes()); // CHANGE_TRUST op type
+                // ChangeTrustAsset: a credit asset, as an Asset.
+                encode_asset(&mut tx, Some(asset))?;
+                tx.extend_from_slice(&limit.to_be_bytes());
+            }
+            StellarOperation::AccountMerge { to } => {
+                tx.extend_from_slice(&8u32.to_be_bytes()); // ACCOUNT_MERGE op type
+                // destination: MuxedAccount KEY_TYPE_ED25519 + key
+                tx.extend_from_slice(&0u32.to_be_bytes());
+                tx.extend_from_slice(*to);
+            }
         }
+        // ext: 0
+        tx.extend_from_slice(&0u32.to_be_bytes());
+        Ok(tx)
     }
-    // operations: array of 1
-    tx.extend_from_slice(&1u32.to_be_bytes());
-    // Operation: sourceAccount optional=0 (no override)
-    tx.extend_from_slice(&0u32.to_be_bytes());
-    match operation {
-        StellarOperation::Payment { to, asset, stroops } => {
-            tx.extend_from_slice(&1u32.to_be_bytes()); // PAYMENT op type
-            // PaymentOp: destination (PUBLIC_KEY_TYPE_ED25519 + key)
-            tx.extend_from_slice(&0u32.to_be_bytes());
-            tx.extend_from_slice(*to);
-            encode_asset(&mut tx, *asset)?;
-            // amount: Int64
-            tx.extend_from_slice(&stroops.to_be_bytes());
-        }
-        StellarOperation::ChangeTrust { asset, limit } => {
-            tx.extend_from_slice(&6u32.to_be_bytes()); // CHANGE_TRUST op type
-            // ChangeTrustAsset: a credit asset, as an Asset.
-            encode_asset(&mut tx, Some(asset))?;
-            tx.extend_from_slice(&limit.to_be_bytes());
-        }
-        StellarOperation::AccountMerge { to } => {
-            tx.extend_from_slice(&8u32.to_be_bytes()); // ACCOUNT_MERGE op type
-            // destination: MuxedAccount KEY_TYPE_ED25519 + key
-            tx.extend_from_slice(&0u32.to_be_bytes());
-            tx.extend_from_slice(*to);
-        }
-    }
-    // ext: 0
-    tx.extend_from_slice(&0u32.to_be_bytes());
-    Ok(tx)
 }
 
 fn xdr_write_bytes(out: &mut Vec<u8>, data: &[u8]) {
@@ -329,7 +347,7 @@ fn xdr_write_bytes(out: &mut Vec<u8>, data: &[u8]) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use ed25519_dalek::{Signature, SigningKey};
+    use ed25519_dalek::Signature;
     use sha2::{Digest, Sha256};
 
     #[test]

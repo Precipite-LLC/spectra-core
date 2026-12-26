@@ -244,9 +244,11 @@ impl WalletService {
                 }
                 let result: Result<(), SpectraBridgeError> = async {
                     if let Some(id) = &rescan {
-                        crate::wallet_db::delete_sqlite_files(
-                            &crate::wallet_db::zcash::zcash_db_path(&database, id)?,
-                        )?;
+                        let shielded = crate::wallet_db::zcash::zcash_db_path(&database, id)?;
+                        tokio::task::spawn_blocking(move || {
+                            crate::wallet_db::zcash::delete_zcash_db(&shielded)
+                        })
+                        .await??;
                     }
                     if let (Some(store), Some(view)) = (&secrets, &scan_key) {
                         for wallet in &wallets {

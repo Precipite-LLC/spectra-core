@@ -189,7 +189,7 @@ async fn node() -> (MockServer, Arc<Mutex<Pallet>>) {
 fn assert_signs_metadata_hash(body: &[u8], finalized: u64) {
     let mut runtime = crate::api::substrate_json_rpc::tests::runtime_fixture(CHAIN);
     runtime.metadata_hash = crate::api::substrate_json_rpc::tests::independent_metadata_hash(CHAIN);
-    let mut prepared = crate::send::polkadot::PreparedPolkadotTransaction {
+    let mut prepared = crate::send::substrate::PreparedSubstrateTransaction {
         runtime,
         sender: body[2..34].try_into().unwrap(),
         call_data: Vec::new(),
@@ -229,7 +229,7 @@ struct Account {
     policy: SubstrateMultisig,
     keys: HashMap<&'static str, [u8; 32]>,
     live: Arc<Mutex<Pallet>>,
-    _server: MockServer,
+    server: MockServer,
     _database: crate::test_support::TempPath,
 }
 
@@ -306,7 +306,7 @@ async fn account_of(threshold: u16) -> Account {
         policy,
         keys,
         live,
-        _server: server,
+        server,
         _database: db,
     }
 }
@@ -916,6 +916,33 @@ async fn a_first_approval_whose_operation_ended_takes_no_other() {
     assert_eq!(account.submitted(), [account.keys["s0"]]);
 }
 
+/// Building a transfer reads the runtime's metadata once, and so does a
+/// refresh that also reads the events of an approval in flight, whose block
+/// ran the same runtime.
+#[tokio::test]
+async fn a_session_reads_its_runtime_once_an_operation() {
+    use crate::api::substrate_json_rpc::tests::metadata_reads;
+    let account = account().await;
+    let before = metadata_reads(&account.server).await;
+    account
+        .service
+        .create_multisig("vault".into(), account.spend("1"))
+        .await
+        .unwrap();
+    assert_eq!(metadata_reads(&account.server).await, before + 1);
+
+    first_approval_spent(&account).await;
+    account.finalize("failed");
+    let before = metadata_reads(&account.server).await;
+    let sessions = account.list().await;
+    assert!(
+        sessions
+            .iter()
+            .any(|session| noticed(session).contains("refused the approval"))
+    );
+    assert_eq!(metadata_reads(&account.server).await, before + 1);
+}
+
 /// A refresh records an approval sent from here once the operation lists
 /// it, with the operation's timepoint.
 #[tokio::test]
@@ -963,6 +990,7 @@ async fn a_session_that_cannot_be_reviewed_is_listed_and_only_discarded() {
             timepoint: None,
             approvals: Vec::new(),
             cost: ApprovalCost::default(),
+            reserved: None,
             sent: Vec::new(),
             execution: None,
             settled: None,
@@ -1082,4 +1110,197 @@ async fn a_later_approval_in_flight_is_its_signatorys_until_it_cannot_land() {
     assert_eq!(current.signed_weight, 1);
     account.sign(&current, "s1").await.unwrap();
     assert_eq!(account.submitted().len(), 3);
+}
+
+impl Account {
+    /// A session for 1 DOT whose first approval, by `s0`, is on chain, and
+    /// which reads as the network shows it.
+    async fn pending(&self) -> MultisigSession {
+        let created = self
+            .service
+            .create_multisig("vault".into(), self.spend("1"))
+            .await
+            .unwrap();
+        assert_eq!(created.canceller_wallet_id, None);
+        self.sign(&created, "s0").await.unwrap();
+        self.hold((201, 1), "s0");
+        self.service
+            .import_multisig("vault".into(), created.data)
+            .await
+            .unwrap()
+    }
+
+    /// The network holds an operation at `when`, first approved by `signer`.
+    fn hold(&self, when: (u32, u32), signer: &str) {
+        self.live.lock().unwrap().pending = Some(Pending {
+            when,
+            depositor: self.keys[signer],
+            approvals: vec![self.keys[signer]],
+        });
+    }
+
+    async fn cancel(&self, session: &MultisigSession) -> Result<SendArtifact, String> {
+        self.service
+            .build_multisig_cancellation(session.id.clone())
+            .await
+            .map_err(|error| error.to_string())
+    }
+
+    async fn sign_send(&self, built: &SendArtifact) -> Result<SendArtifact, String> {
+        self.service
+            .sign_send(built.id.clone(), built.review_digest.clone(), None, None)
+            .await
+            .map_err(|error| error.to_string())
+    }
+}
+
+/// The signatory whose approval came first ends the operation from the
+/// session, in a send of its own whose review names it and the deposit that
+/// returns. While that is out the session takes no approval and builds no
+/// second one; once the network no longer holds the operation it has ended.
+#[tokio::test]
+async fn the_first_signatory_cancels_a_pending_transfer() {
+    let account = account().await;
+    let pending = account.pending().await;
+    assert_eq!(pending.canceller_wallet_id.as_deref(), Some("s0"));
+    let built = account.cancel(&pending).await.unwrap();
+    assert_eq!(built.wallet_id, "s0");
+    assert_eq!(
+        (built.amount.as_str(), &built.recipient),
+        ("0.20152", &built.sender)
+    );
+    assert_eq!(
+        built.operation,
+        Some(WalletOperation::CancelMultisig {
+            session_id: pending.id.clone(),
+            account: account.policy.address(),
+            transaction: pending.transaction_id.clone(),
+            timepoint: "201-1".into(),
+            deposit: "0.20152".into(),
+        })
+    );
+    assert_eq!(built.review.network_fee.as_ref().unwrap().amount, "0.001");
+    // Built and signed, it is not out: the session still takes approvals.
+    let signed = account.sign_send(&built).await.unwrap();
+    assert!(account.session(&pending).await.takes_signatures);
+
+    let endpoints = account
+        .service
+        .send_endpoints(signed.id.clone())
+        .await
+        .unwrap();
+    account
+        .service
+        .broadcast_send(signed.id.clone(), endpoints)
+        .await
+        .unwrap();
+    assert_eq!(account.submitted(), [account.keys["s0"]; 2]);
+    let record = account
+        .service
+        .history_record(&signed.id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        record.kind,
+        crate::store::wallet_domain::TransactionKind::CancelSend
+    );
+    let waiting = account.session(&pending).await;
+    assert!(noticed(&waiting).contains("not in a block yet"));
+    assert_eq!(
+        (
+            waiting.takes_signatures,
+            waiting.canceller_wallet_id.clone()
+        ),
+        (false, None)
+    );
+    for refusal in [
+        account.sign(&waiting, "s1").await.unwrap_err(),
+        account.cancel(&waiting).await.unwrap_err(),
+    ] {
+        assert!(refusal.contains("not in a block yet"), "{refusal}");
+    }
+
+    account.live.lock().unwrap().pending = None;
+    let ended = account.session(&pending).await;
+    assert!(noticed(&ended).contains("executed or cancelled"));
+    assert!(!ended.takes_signatures && ended.submitted_txid.is_none());
+    let refusal = account.cancel(&ended).await.unwrap_err();
+    assert!(refusal.contains("executed or cancelled"), "{refusal}");
+
+    // Another signatory starts the same transfer again: the cancellation
+    // was of the first operation, and this one takes approvals.
+    account.hold((205, 1), "s1");
+    let again = account
+        .service
+        .import_multisig("vault".into(), pending.data.clone())
+        .await
+        .unwrap();
+    assert!(again.takes_signatures);
+    assert_eq!(again.canceller_wallet_id.as_deref(), Some("s1"));
+}
+
+/// A cancellation the pallet would refuse is not built, and one reviewed is
+/// not signed once the operation is another.
+#[tokio::test]
+async fn a_cancellation_the_pallet_would_refuse_is_not_signed() {
+    let account = account().await;
+    let created = account
+        .service
+        .create_multisig("vault".into(), account.spend("1"))
+        .await
+        .unwrap();
+    let refusal = account.cancel(&created).await.unwrap_err();
+    assert!(
+        refusal.contains("No approval of this transfer"),
+        "{refusal}"
+    );
+    account
+        .service
+        .discard_multisig(created.id.clone())
+        .await
+        .unwrap();
+
+    let pending = account.pending().await;
+    let built = account.cancel(&pending).await.unwrap();
+    // Cancelled elsewhere and begun again, by the same signatory.
+    account.hold((204, 3), "s0");
+    let refusal = account.sign_send(&built).await.unwrap_err();
+    assert!(refusal.contains("approvals changed"), "{refusal}");
+    account.hold((204, 3), "s1");
+    let refusal = account.sign_send(&built).await.unwrap_err();
+    assert!(refusal.contains("whose approval came first"), "{refusal}");
+    account.live.lock().unwrap().pending = None;
+    let refusal = account.sign_send(&built).await.unwrap_err();
+    assert!(refusal.contains("executed or cancelled"), "{refusal}");
+    account.hold((201, 1), "s0");
+    account.sign_send(&built).await.unwrap();
+
+    // The first signatory's wallet is not on this device.
+    let away = account_of(2).await;
+    let pending = away.pending().await;
+    away.service
+        .apply_state_command(crate::store::state::StateCommand::RemoveWallet {
+            wallet_id: "s0".into(),
+        })
+        .await
+        .unwrap();
+    assert_eq!(away.session(&pending).await.canceller_wallet_id, None);
+    let refusal = away.cancel(&pending).await.unwrap_err();
+    let first = away.policy.address_of(&away.keys["s0"]);
+    assert!(refusal.contains(&format!("Only {first}")), "{refusal}");
+}
+
+/// Nothing is cancelled while the approval that executes the transfer is
+/// out: which of the two lands first is not known.
+#[tokio::test]
+async fn an_executing_transfer_is_not_cancelled() {
+    let account = account().await;
+    let executing = account.executing().await;
+    assert_eq!(executing.canceller_wallet_id, None);
+    let refusal = account.cancel(&executing).await.unwrap_err();
+    assert!(
+        refusal.contains("not in a finalized block yet"),
+        "{refusal}"
+    );
 }

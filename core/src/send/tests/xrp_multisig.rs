@@ -2,6 +2,7 @@
 //! tests/vectors/generate-xrp-multisig-vectors.cjs).
 
 use super::*;
+use crate::send::xrp::account_id;
 
 fn fixture() -> serde_json::Value {
     serde_json::from_str(include_str!("../../../tests/fixtures/xrp-multisig.json")).unwrap()
@@ -133,4 +134,41 @@ fn foreign_signers_and_unread_blobs_are_refused() {
     memo.insert(memo.len() - 1, 0x00);
     assert!(decode(&memo).is_err());
     assert!(decode(&blob[..blob.len() - 1]).is_err());
+}
+
+/// A payment of nothing or with no fee, which the ledger takes from no
+/// signer list, is neither signed nor read.
+#[test]
+fn a_payment_without_an_amount_or_a_fee_is_refused() {
+    let fixture = fixture();
+    let payment = payment(&fixture["transactions"][0]["tx"]);
+    let blob = payment.blob(&[]).unwrap();
+    assert!(decode(&blob).is_ok());
+    for (header, drops, emptied) in [
+        (
+            0x61,
+            payment.amount_drops,
+            XrpPayment {
+                amount_drops: 0,
+                ..payment.clone()
+            },
+        ),
+        (
+            0x68,
+            payment.fee_drops,
+            XrpPayment {
+                fee_drops: 0,
+                ..payment.clone()
+            },
+        ),
+    ] {
+        assert!(emptied.multisigning_data(&payment.account).is_err());
+        assert!(emptied.blob(&[]).is_err());
+        let mut field = vec![header];
+        field.extend((0x4000_0000_0000_0000 | drops).to_be_bytes());
+        let at = blob.windows(9).position(|bytes| bytes == field).unwrap();
+        let mut zero = blob.clone();
+        zero[at + 2..at + 9].fill(0);
+        assert!(decode(&zero).is_err());
+    }
 }

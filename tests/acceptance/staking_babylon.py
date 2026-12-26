@@ -9,7 +9,7 @@ until the covenant committee signs, then sends to Bitcoin the very transaction
 Babylon holds. A data directory restored from the phrase finds the stake in
 the wallet's history. The stake unbonds with the committee's quorum, is
 refused a withdrawal until the unbonding has passed, and is then withdrawn to
-the wallet.
+the wallet. What it earned is claimed from the Babylon Genesis wallet, once.
 
 The committee here signs with keys this suite holds, over the BIP-341
 script-path sighash it computes itself, and the unbonding transaction's
@@ -21,12 +21,13 @@ import base64
 import hashlib
 from urllib.parse import unquote, urlsplit
 
-from harness import ABANDON, Handler, Spectra, protobuf, scratch, segwit_script, serve, unisat_available, unisat_indexed
+from harness import (ABANDON, Handler, Spectra, coin, protobuf, scratch, segwit_script, serve, txid, unisat_available,
+                     unisat_indexed)
 from multisig_psbt import BLOCK_ONE
 
 REJECTED = 3
+CLAIM = '/babylon.incentive.MsgWithdrawReward'
 HELD, STAKE, UNBONDING, UNBONDING_FEE, STAKING_BLOCKS = 1_000_000, 500_000, 20, 2_000, 1_000
-FUNDING = ('aa' * 32, 0, HELD)
 
 # secp256k1 and BIP-340, enough to make the committee's keys and signatures
 # and to check the wallet's.
@@ -168,12 +169,16 @@ def script_path_sighash(tx, prevouts, leaf):
     return tagged('TapSighash', message)
 
 
-def registration(raw):
-    """A submitted `TxRaw`'s `MsgCreateBTCDelegation`, field by field."""
+def submitted(raw):
+    """A submitted `TxRaw`'s one message: its type and its bytes."""
     [body] = [value for number, value in protobuf(raw) if number == 1]
     [message] = [value for number, value in protobuf(body) if number == 1]
-    fields = protobuf(message)
-    [value] = [value for number, value in fields if number == 2]
+    fields = dict(protobuf(message))
+    return fields[1].decode(), fields[2]
+
+
+def registration(value):
+    """A `MsgCreateBTCDelegation`, field by field."""
     msg = {}
     for number, field in protobuf(value):
         if number == 4:
@@ -252,6 +257,10 @@ class Node(Handler):
         if parts[0] == 'tx' and parts[2:] == ['status']:
             height = s['confirmed'].get(parts[1])
             return self.reply({'confirmed': height is not None} | ({'block_height': height} if height else {}))
+        if parts[0] == 'tx' and parts[2:] == ['hex']:
+            for raw in s['sent'] + s['funding']:
+                if txid(raw) == parts[1]:
+                    return self.text(raw)
         self.send_error(404, self.path)
 
     def babylon(self, parts):
@@ -290,16 +299,30 @@ class Node(Handler):
                                            'account_number': '42', 'sequence': str(s['sequence'])}})
         if parts[:3] == ['cosmos', 'bank', 'v1beta1'] and parts[-1] == 'by_denom':
             return self.reply({'balance': {'denom': 'ubbn', 'amount': '1000000'}})
+        if parts[:3] == ['babylon', 'incentive', 'address'] and parts[4:] == ['reward_gauge']:
+            if not s['earned']:
+                return self.reply({'code': 2, 'message': 'reward gauge not found'}, 500)
+            coins = lambda amount: [{'denom': 'ubbn', 'amount': str(amount)}] if amount else []
+            return self.reply({'reward_gauges': {
+                'BTC_STAKER': {'coins': coins(s['earned']), 'withdrawn_coins': coins(s['withdrawn'])}}})
+        if parts[:3] == ['babylon', 'incentive', 'delegators'] and parts[4:] == ['withdraw_address']:
+            return self.reply({'withdraw_address': parts[3]})
         self.send_error(404, self.path)
 
     def do_POST(self):
         s = self.state
         if self.path == '/babylon/cosmos/tx/v1beta1/simulate':
-            return self.reply({'gas_info': {'gas_wanted': '0', 'gas_used': '1000000'}})
+            kind, _ = submitted(base64.b64decode(self.body()['tx_bytes']))
+            return self.reply({'gas_info': {'gas_wanted': '0', 'gas_used': '150000' if kind == CLAIM else '1000000'}})
         if self.path == '/babylon/cosmos/tx/v1beta1/txs':
             raw = base64.b64decode(self.body()['tx_bytes'])
-            s['registered'].append(raw)
-            s['delegation'], s['status'], s['sequence'] = registration(raw), 'PENDING', s['sequence'] + 1
+            kind, value = submitted(raw)
+            if kind == CLAIM:
+                s['claimed'].append(dict(protobuf(value)))
+                s['withdrawn'], s['sequence'] = s['earned'], s['sequence'] + 1
+            else:
+                s['registered'].append(raw)
+                s['delegation'], s['status'], s['sequence'] = registration(value), 'PENDING', s['sequence'] + 1
             return self.reply({'tx_response': {'code': 0, 'txhash': hashlib.sha256(raw).hexdigest().upper()}})
         if self.path.rstrip('/') == '/tx':
             raw = self.raw_body().decode()
@@ -345,8 +368,9 @@ def staged(spectra, *build):
 
 
 if __name__ == '__main__':
-    with serve(Node, tip=900, coins=[], sent=[], spent={}, confirmed={}, owner='', sequence=3, registered=[],
-               delegation=None, status=None, signatures=[]) as node, scratch('babylon-staking') as directory:
+    with serve(Node, tip=900, coins=[], funding=[], sent=[], spent={}, confirmed={}, owner='', sequence=3,
+               registered=[], delegation=None, status=None, signatures=[], earned=0, withdrawn=0,
+               claimed=[]) as node, scratch('babylon-staking') as directory:
         s, url = node.state, node.url
         spectra = Spectra(directory, SPECTRA_SEED=ABANDON)
         spectra.run('wallet', 'import', '--chain', 'bitcoin', '--name', 'Bitcoin', '--no-password')
@@ -354,8 +378,9 @@ if __name__ == '__main__':
                               '--no-password')['wallet']['address']
         connect(spectra, url)
         s['owner'] = spectra.run('wallet', 'show', 'Bitcoin')['wallet']['address']
-        txid, vout, value = FUNDING
-        s['coins'].append({'txid': txid, 'vout': vout, 'value': value, 'script': segwit_script(s['owner']),
+        (funded, vout, value), raw = coin(0, 0, segwit_script(s['owner']), HELD)
+        s['funding'].append(raw)
+        s['coins'].append({'txid': funded, 'vout': vout, 'value': value, 'script': segwit_script(s['owner']),
                            'height': 800})
         [validator] = spectra.run('staking', 'validators', '--chain', 'bitcoin')['validators']
         assert validator['identifier'] == PROVIDER, validator
@@ -455,5 +480,21 @@ if __name__ == '__main__':
         mine(s)
         assert spectra.run('staking', 'positions', 'Bitcoin')['positions'] == []
         assert len(s['registered']) == 1 and len(s['sent']) == 3
+
+        # What it earned, claimed from the wallet that registered it.
+        assert spectra.run('wallet', 'staking-rewards', 'Babylon')['rewards'] == '0'
+        refused = spectra.fail('wallet', 'claim-rewards', 'Babylon', code=REJECTED)
+        assert 'no staking rewards' in refused['error'], refused
+        s['earned'] = 12_500_000
+        earned = spectra.run('wallet', 'staking-rewards', 'Babylon')
+        assert (earned['rewards'], earned['claimable'], earned['paidElsewhere']) == ('12.5', True, None), earned
+        claim = spectra.run('wallet', 'claim-rewards', 'Babylon')['artifact']
+        assert claim['operation'] == {'kind': 'claim_staking_rewards', 'rewards': '12.5'}, claim
+        claim = spectra.run('send', 'sign', claim['id'], '--review-digest', claim['review_digest'])['artifact']
+        assert not s['claimed'], 'signing sends nothing'
+        spectra.run('send', 'broadcast-signed', claim['id'], '--endpoint', f'{url}/babylon', '--yes')
+        assert s['claimed'] == [{1: b'btc_staker', 2: babylon.encode()}], s['claimed']
+        refused = spectra.fail('wallet', 'claim-rewards', 'Babylon', code=REJECTED)
+        assert 'no staking rewards' in refused['error'], refused
     print('Babylon staking: registered on Babylon before Bitcoin, held for the committee, found again from '
-          'history, unbonded with its quorum and withdrawn once the unbonding passed')
+          'history, unbonded with its quorum and withdrawn once the unbonding passed; its rewards claimed once')

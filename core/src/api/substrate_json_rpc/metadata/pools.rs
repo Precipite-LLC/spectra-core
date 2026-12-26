@@ -1,5 +1,6 @@
 //! Pool storage and calls are interpreted through the pinned runtime's types.
 use super::*;
+use parity_scale_codec::Encode;
 
 impl Layout {
     /// Asset Hub uses staking-async; its obsolete slashing-span argument is
@@ -156,117 +157,49 @@ impl Layout {
         };
         self.decode_value(ty, bytes)
     }
+}
 
-    fn decode_value(&self, id: u32, bytes: &[u8]) -> Result<Value, ApiError> {
-        let mut input = bytes;
-        let value = self.value(id, &mut input, 0)?;
-        if !input.is_empty() {
-            return Err(unsupported());
+/// The `NominationPools` calls, and the `Utility.batch_all` that batches
+/// them, as one runtime lays them out.
+pub struct PoolCalls<'a> {
+    layout: &'a Layout,
+    pallet: u8,
+    calls: &'a [scale_info::Variant<PortableForm>],
+    utility: u8,
+    batch_all: u8,
+}
+
+impl PoolCalls<'_> {
+    /// `NominationPools`' call `name` of `arguments`, each in the form
+    /// [`Layout::value`] reads.
+    pub(crate) fn call(&self, name: &str, arguments: &[Value]) -> Result<Vec<u8>, ApiError> {
+        let call = self
+            .calls
+            .iter()
+            .find(|v| v.name == name && v.fields.len() == arguments.len())
+            .ok_or_else(unsupported)?;
+        let mut bytes = vec![self.pallet, call.index];
+        for (field, argument) in call.fields.iter().zip(arguments) {
+            self.layout
+                .encode_value(field.ty.id, argument, &mut bytes, 0)?;
         }
-        Ok(value)
+        Ok(bytes)
     }
 
-    fn value(&self, id: u32, input: &mut &[u8], depth: usize) -> Result<Value, ApiError> {
-        if depth > 64 {
-            return Err(unsupported());
-        }
-        Ok(match &self.ty(id)?.type_def {
-            TypeDef::Composite(c) => {
-                if c.fields.len() == 1 && c.fields[0].name.is_none() {
-                    self.value(c.fields[0].ty.id, input, depth + 1)?
-                } else {
-                    let mut result = serde_json::Map::new();
-                    for (i, f) in c.fields.iter().enumerate() {
-                        result.insert(
-                            f.name.clone().unwrap_or_else(|| i.to_string()),
-                            self.value(f.ty.id, input, depth + 1)?,
-                        );
-                    }
-                    Value::Object(result)
-                }
-            }
-            TypeDef::Tuple(t) => Value::Array(
-                t.fields
-                    .iter()
-                    .map(|f| self.value(f.id, input, depth + 1))
-                    .collect::<Result<_, _>>()?,
-            ),
-            TypeDef::Variant(v) => {
-                let index = take_byte(input)?;
-                let variant = v
-                    .variants
-                    .iter()
-                    .find(|v| v.index == index)
-                    .ok_or_else(unsupported)?;
-                if variant.name == "None" && variant.fields.is_empty() {
-                    Value::Null
-                } else if variant.name == "Some" && variant.fields.len() == 1 {
-                    self.value(variant.fields[0].ty.id, input, depth + 1)?
-                } else if variant.fields.is_empty() {
-                    json!(variant.name)
-                } else {
-                    json!({"variant":variant.name,"fields":variant.fields.iter().map(|f|self.value(f.ty.id,input,depth+1)).collect::<Result<Vec<_>,_>>()?})
-                }
-            }
-            TypeDef::Sequence(s) => {
-                let count = Compact::<u32>::decode(input).map_err(ApiError::decode)?.0;
-                if count > 10_000 {
-                    return Err(unsupported());
-                }
-                Value::Array(
-                    (0..count)
-                        .map(|_| self.value(s.type_param.id, input, depth + 1))
-                        .collect::<Result<_, _>>()?,
-                )
-            }
-            TypeDef::Array(a) => {
-                if a.len > 10_000 {
-                    return Err(unsupported());
-                }
-                Value::Array(
-                    (0..a.len)
-                        .map(|_| self.value(a.type_param.id, input, depth + 1))
-                        .collect::<Result<_, _>>()?,
-                )
-            }
-            TypeDef::Compact(_) => json!(
-                Compact::<u128>::decode(input)
-                    .map_err(ApiError::decode)?
-                    .0
-                    .to_string()
-            ),
-            TypeDef::Primitive(p) => {
-                let bytes = match p {
-                    TypeDefPrimitive::Bool => {
-                        return Ok(json!(bool::decode(input).map_err(ApiError::decode)?));
-                    }
-                    TypeDefPrimitive::U8 => 1,
-                    TypeDefPrimitive::U16 => 2,
-                    TypeDefPrimitive::U32 => 4,
-                    TypeDefPrimitive::U64 => 8,
-                    TypeDefPrimitive::U128 => 16,
-                    _ => return Err(unsupported()),
-                };
-                if input.len() < bytes {
-                    return Err(unsupported());
-                }
-                let mut word = [0; 16];
-                word[..bytes].copy_from_slice(&input[..bytes]);
-                take(input, bytes)?;
-                json!(u128::from_le_bytes(word).to_string())
-            }
-            _ => return Err(unsupported()),
-        })
+    /// `Utility.batch_all` of `calls`, each encoded: all of them take effect,
+    /// or none does.
+    pub(crate) fn batch_all(&self, calls: &[Vec<u8>]) -> Result<Vec<u8>, ApiError> {
+        let mut bytes = vec![self.utility, self.batch_all];
+        bytes.extend(Compact(u32::try_from(calls.len()).map_err(ApiError::decode)?).encode());
+        bytes.extend(calls.concat());
+        Ok(bytes)
     }
 }
 
 impl Metadata {
-    pub(crate) fn pool_call_metadata(
-        &self,
-    ) -> Result<super::super::pools::PoolCallMetadata, ApiError> {
+    pub(crate) fn pool_calls(&self) -> Result<PoolCalls<'_>, ApiError> {
         let pools = self.pallet("NominationPools")?;
         let pool_call_type = pools.calls.as_ref().ok_or_else(unsupported)?.ty.id;
-        self.variants(pool_call_type)?;
         let utility = self.pallet("Utility")?;
         let batch = self
             .variants(utility.calls.as_ref().ok_or_else(unsupported)?.ty.id)?
@@ -288,12 +221,12 @@ impl Metadata {
         }) {
             return Err(unsupported());
         }
-        Ok(super::super::pools::PoolCallMetadata {
-            types: self.types().clone(),
-            pool_pallet: pools.index,
-            pool_call_type,
-            utility_pallet: utility.index,
-            batch_all_call: batch.index,
+        Ok(PoolCalls {
+            layout: &self.layout,
+            pallet: pools.index,
+            calls: self.variants(pool_call_type)?,
+            utility: utility.index,
+            batch_all: batch.index,
         })
     }
 }
@@ -325,7 +258,6 @@ fn twox128(bytes: &[u8]) -> Vec<u8> {
 mod tests {
     use super::*;
     use crate::send::polkadot_pools::{PoolCall, encode_pool_call};
-    use parity_scale_codec::Encode;
 
     fn fixture() -> Value {
         serde_json::from_str(include_str!(
@@ -390,9 +322,7 @@ mod tests {
             assert_eq!(
                 format!(
                     "0x{}",
-                    hex::encode(
-                        encode_pool_call(&metadata.pool_call_metadata().unwrap(), &call).unwrap()
-                    )
+                    hex::encode(encode_pool_call(&metadata.pool_calls().unwrap(), &call).unwrap())
                 ),
                 fixture["calls"][name],
                 "{name}"

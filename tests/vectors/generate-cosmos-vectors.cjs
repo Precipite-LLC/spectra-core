@@ -2,7 +2,9 @@
 // Spectra lists, test networks included, and bank MsgSend transfers, three of
 // them under a test network's chain id, built, signed and hashed by CosmJS
 // (SDK secp256k1) and by CosmJS's protobuf with ethers.js's signing key
-// (Ethermint eth_secp256k1, as Injective and Dymension take it).
+// (Ethermint eth_secp256k1, as Injective and Dymension take it); and Babylon
+// Genesis's claim of Bitcoin staking rewards, its message built by Babylon's
+// own babylon-proto-ts.
 // node tests/vectors/generate-cosmos-vectors.cjs
 const fs = require('node:fs');
 const { DirectSecp256k1HdWallet, makeAuthInfoBytes, makeSignDoc, makeSignBytes, encodePubkey } = require('@cosmjs/proto-signing');
@@ -11,6 +13,7 @@ const { toBech32, toHex, toBase64 } = require('@cosmjs/encoding');
 const { TxBody, TxRaw } = require('cosmjs-types/cosmos/tx/v1beta1/tx');
 const { MsgSend } = require('cosmjs-types/cosmos/bank/v1beta1/tx');
 const { PubKey } = require('cosmjs-types/cosmos/crypto/secp256k1/keys');
+const { incentivetx, txs: babylonTxs } = require('@babylonlabs-io/babylon-proto-ts');
 const { SigningKey, computeAddress, keccak256, getBytes } = require('ethers');
 
 const MNEMONIC = 'abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon about';
@@ -56,28 +59,36 @@ async function address(network, account) {
   return { path, address: bech32, public_key: toHex(pubkey) };
 }
 
-function body(transfer) {
-  return TxBody.encode(TxBody.fromPartial({
-    messages: [{
-      typeUrl: '/cosmos.bank.v1beta1.MsgSend',
-      value: MsgSend.encode(MsgSend.fromPartial({
-        fromAddress: transfer.sender,
-        toAddress: transfer.recipient,
-        amount: [{ denom: transfer.denom, amount: transfer.amount }],
-      })).finish(),
-    }],
-    memo: transfer.memo,
-    timeoutHeight: BigInt(transfer.timeout_height),
-  })).finish();
+function send(transfer) {
+  return {
+    typeUrl: '/cosmos.bank.v1beta1.MsgSend',
+    value: MsgSend.encode(MsgSend.fromPartial({
+      fromAddress: transfer.sender,
+      toAddress: transfer.recipient,
+      amount: [{ denom: transfer.denom, amount: transfer.amount }],
+    })).finish(),
+  };
+}
+
+function rewardClaim(claim) {
+  const { typeUrl, value } = babylonTxs.btc.createClaimRewardMsg({ address: claim.sender });
+  return { typeUrl, value: incentivetx.MsgWithdrawReward.encode(value).finish() };
 }
 
 async function transfer(network, terms) {
+  return signed(network, { recipient: (await address(network, 1)).address, ...terms }, send);
+}
+
+async function signed(network, terms, message) {
   const path = `m/44'/${network.coinType}'/0'/0/0`;
   const { privkey, compressed } = await keyAt(path);
   const sender = (await address(network, 0)).address;
-  const recipient = (await address(network, 1)).address;
-  const fixture = { chain: network.chain, derivation_path: path, private_key: toHex(privkey), sender, recipient, ...terms };
-  const bodyBytes = body(fixture);
+  const fixture = { chain: network.chain, derivation_path: path, private_key: toHex(privkey), sender, ...terms };
+  const bodyBytes = TxBody.encode(TxBody.fromPartial({
+    messages: [message(fixture)],
+    memo: fixture.memo,
+    timeoutHeight: BigInt(fixture.timeout_height),
+  })).finish();
   const pubkey = network.eth
     ? { typeUrl: network.eth, value: PubKey.encode(PubKey.fromPartial({ key: compressed })).finish() }
     : encodePubkey({ type: 'tendermint/PubKeySecp256k1', value: toBase64(compressed) });
@@ -147,11 +158,18 @@ async function transfer(network, terms) {
       gas_limit: 128805, fee: '64402500000000', timeout_height: '150982073',
     }),
   ];
+  const rewardClaims = [
+    await signed(byChain.babylon, {
+      chain_id: 'bbn-1', denom: 'ubbn', memo: '', account_number: 20417, sequence: 5,
+      gas_limit: 210000, fee: '1470', timeout_height: '4200321',
+    }, rewardClaim),
+  ];
   const fixture = {
-    provenance: '@cosmjs/proto-signing 0.39.0, @cosmjs/crypto 0.39.0, @cosmjs/encoding 0.39.0, cosmjs-types 0.11.0, ethers 6.17.0',
+    provenance: '@cosmjs/proto-signing 0.39.0, @cosmjs/crypto 0.39.0, @cosmjs/encoding 0.39.0, cosmjs-types 0.11.0, ethers 6.17.0, @babylonlabs-io/babylon-proto-ts 1.22.1',
     mnemonic: MNEMONIC,
     addresses,
     transfers,
+    reward_claims: rewardClaims,
   };
   fs.writeFileSync('core/tests/fixtures/cosmos-vectors.json', JSON.stringify(fixture, null, 2) + '\n');
 })();

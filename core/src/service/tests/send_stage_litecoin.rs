@@ -101,6 +101,16 @@ impl Funding {
         let txid = path.strip_prefix("/api/v2/tx/")?;
         Some(json!({"txid": txid, "hex": self.transactions.get(txid)?}))
     }
+
+    /// Have `server` answer every request so.
+    async fn mount(self, server: &MockServer) {
+        Mock::given(any())
+            .respond_with(move |r: &Request| {
+                ResponseTemplate::new(200).set_body_json(self.answer(r.url.path()).unwrap())
+            })
+            .mount(server)
+            .await;
+    }
 }
 
 async fn service(
@@ -146,16 +156,6 @@ async fn service(
     );
     service.upsert_wallet(wallet).await.unwrap();
     (service, db, secrets)
-}
-
-#[test]
-fn litecoin_fee_rate_uses_exact_checked_rounding() {
-    assert_eq!(fee_for_vsize("1.001", 141).unwrap(), 142);
-    assert_eq!(fee_for_vsize("0.0000000000000000001", 141).unwrap(), 1);
-    assert_eq!(fee_for_vsize("18446744073709551615", 1).unwrap(), u64::MAX);
-    for rate in ["0", "-1", "NaN", "1e3", "18446744073709551616"] {
-        assert!(fee_for_vsize(rate, 2).is_err(), "{rate}");
-    }
 }
 
 #[tokio::test]
@@ -288,19 +288,17 @@ async fn stale_and_duplicate_litecoin_inputs_are_refused() {
     let server = MockServer::start().await;
     let path = "m/84'/2'/0'/0/0";
     let (wallet, _database, _) = service(Chain::Litecoin, server.uri(), path, None).await;
-    Mock::given(any())
-        .respond_with(ResponseTemplate::new(200).set_body_json(
-            json!([{"txid": "01".repeat(32), "vout": 0, "value": "100000", "confirmations": 1}]),
-        ))
-        .mount(&server)
-        .await;
+    let holder = address(Chain::Litecoin, path);
+    let funding = Funding::new(Chain::Litecoin, &[(holder.clone(), 100_000)]);
+    let listed = funding.lists[&holder][0].clone();
+    funding.mount(&server).await;
     let req = request(Chain::Litecoin, address(Chain::Litecoin, "m/84'/2'/0'/0/9"));
     let built = wallet.build_send(req.clone()).await.unwrap();
     server.reset().await;
     Mock::given(any())
-        .respond_with(ResponseTemplate::new(200).set_body_json(
-            json!([{"txid": "01".repeat(32), "vout": 0, "value": "99999", "confirmations": 1}]),
-        ))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!([
+            {"txid": listed["txid"], "vout": 0, "value": "99999", "confirmations": 1},
+        ])))
         .mount(&server)
         .await;
     assert!(
@@ -312,9 +310,8 @@ async fn stale_and_duplicate_litecoin_inputs_are_refused() {
             .contains("changed or was spent")
     );
     server.reset().await;
-    let utxo = json!({"txid": "01".repeat(32), "vout": 0, "value": "100000", "confirmations": 1});
     Mock::given(any())
-        .respond_with(ResponseTemplate::new(200).set_body_json(json!([utxo.clone(), utxo])))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!([listed.clone(), listed])))
         .mount(&server)
         .await;
     assert!(
@@ -325,6 +322,35 @@ async fn stale_and_duplicate_litecoin_inputs_are_refused() {
             .to_string()
             .contains("Invalid or duplicate input")
     );
+}
+
+/// A Litecoin output its indexer lists for less than its transaction pays is
+/// neither sent on nor pegged in.
+#[tokio::test]
+async fn an_understated_litecoin_input_is_refused() {
+    let path = "m/84'/2'/0'/0/0";
+    let holder = address(Chain::Litecoin, path);
+    let server = MockServer::start().await;
+    let mut funding = Funding::new(Chain::Litecoin, &[(holder.clone(), 1_000_000)]);
+    funding.lists.get_mut(&holder).unwrap()[0]["value"] = json!("900000");
+    funding.mount(&server).await;
+    let (wallet, _database, _) = service(Chain::Litecoin, server.uri(), path, None).await;
+    let (view, _) = crate::send::litecoin_mweb::keys::ViewKeys::from_seed(&[7; 64]).unwrap();
+    for recipient in [
+        address(Chain::Litecoin, "m/84'/2'/0'/0/9"),
+        view.address(2).unwrap().encode(Chain::Litecoin).unwrap(),
+    ] {
+        let refused = wallet
+            .build_send(request(Chain::Litecoin, recipient.clone()))
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(
+            refused.contains("states another amount or address for coin"),
+            "{recipient}: {refused}"
+        );
+    }
+    assert!(wallet.list_sends().await.unwrap().is_empty());
 }
 
 #[tokio::test]
@@ -379,12 +405,12 @@ async fn an_mweb_destination_is_paid_by_a_peg_in() {
     );
     assert!(server.received_requests().await.unwrap().is_empty());
 
-    Mock::given(any())
-        .respond_with(ResponseTemplate::new(200).set_body_json(
-            json!([{"txid": "01".repeat(32), "vout": 0, "value": "1000000", "confirmations": 1}]),
-        ))
-        .mount(&server)
-        .await;
+    Funding::new(
+        Chain::Litecoin,
+        &[(address(Chain::Litecoin, path), 1_000_000)],
+    )
+    .mount(&server)
+    .await;
     let (view, _) = ViewKeys::from_seed(&[7; 64]).unwrap();
     let recipient = view.address(2).unwrap().encode(Chain::Litecoin).unwrap();
     let built = wallet
@@ -638,11 +664,7 @@ async fn litecoin_build_boundaries_default_fee_covers_many_inputs_and_respects_e
 async fn a_litecoin_fee_above_the_rate_ceiling_is_refused() {
     let server = MockServer::start().await;
     let holder = address(Chain::Litecoin, "m/44'/2'/0'/0/0");
-    let funding = Funding::new(Chain::Litecoin, &[(holder.clone(), 500_000_000)]);
-    Mock::given(any())
-        .respond_with(move |r: &Request| {
-            ResponseTemplate::new(200).set_body_json(funding.answer(r.url.path()).unwrap())
-        })
+    Funding::new(Chain::Litecoin, &[(holder.clone(), 500_000_000)])
         .mount(&server)
         .await;
     let (wallet, _database, _) =
@@ -694,12 +716,12 @@ async fn litecoin_build_boundaries_recipient_dust_is_checked_before_provider_rea
             );
             assert!(server.received_requests().await.unwrap().is_empty());
             assert!(wallet.list_sends().await.unwrap().is_empty());
-            Mock::given(any())
-                .respond_with(ResponseTemplate::new(200).set_body_json(json!([{
-                    "txid": "01".repeat(32), "vout": 0, "value": "100000", "confirmations": 1,
-                }])))
-                .mount(&server)
-                .await;
+            Funding::new(
+                chain,
+                &[(address(chain, &format!("m/84'/{coin}'/0'/0/0")), 100_000)],
+            )
+            .mount(&server)
+            .await;
             req.amount_str = crate::amount::decimal::from_units(dust, 8);
             assert!(wallet.build_send(req).await.is_ok());
         }

@@ -462,7 +462,7 @@ fn the_wallets_witnesses_are_the_sdks() {
             )
         })
         .collect();
-    let ours = witness_set(&witnesses);
+    let ours = crate::send::cardano::vkey_witness_set(&witnesses);
     assert_eq!(
         hex::encode(&ours),
         text(&vectors["dapp"]["witness_set"]),
@@ -619,38 +619,58 @@ fn what_is_not_read_is_refused() {
     assert!(DappTransaction::parse(&transaction_of(spending(), true, Value::Null)).is_ok());
 }
 
-/// An output or a withdrawal on another network is refused, and so is a
-/// body naming another network.
+/// An output or a withdrawal on another network is refused, a Byron output
+/// by the network its attributes name; so are a body naming another network,
+/// an output to a reward address or to bytes that are no address, and a
+/// withdrawal from anything but a reward account.
 #[test]
-fn another_networks_transaction_is_refused() {
+fn a_transaction_paying_or_drawing_where_none_can_is_refused() {
     let vectors = vectors();
     let wallet = wallet(&vectors);
     let resolved = resolved(&vectors);
-    let mut testnet_address = address(text(&vectors["own"]));
-    testnet_address[0] &= 0xf0;
-    let mut body = spending();
-    body[1].1 = Value::Array(vec![Value::Array(vec![
-        Value::Bytes(testnet_address),
-        int(2_000_000),
-    ])]);
-    let transaction = DappTransaction::parse(&transaction_of(body, true, Value::Null)).unwrap();
-    assert!(
-        transaction
+    let refusal = |body| {
+        DappTransaction::parse(&transaction_of(body, true, Value::Null))
+            .unwrap()
             .plan(&wallet, &resolved)
             .unwrap_err()
             .to_string()
-            .contains("another network")
-    );
-    let mut body = spending();
-    body.push((int(15), int(0)));
-    let transaction = DappTransaction::parse(&transaction_of(body, true, Value::Null)).unwrap();
-    assert!(
-        transaction
-            .plan(&wallet, &resolved)
-            .unwrap_err()
-            .to_string()
-            .contains("another network")
-    );
+    };
+    let paying = |address: Vec<u8>| {
+        let mut body = spending();
+        body[1].1 = Value::Array(vec![Value::Array(vec![
+            Value::Bytes(address),
+            int(2_000_000),
+        ])]);
+        refusal(body)
+    };
+    let drawing = |account: Vec<u8>| {
+        let mut body = spending();
+        body.push((int(5), Value::Map(vec![(Value::Bytes(account), int(1))])));
+        refusal(body)
+    };
+    let own = address(text(&vectors["own"]));
+    let reward = hex::decode(text(&vectors["reward_hex"])).unwrap();
+    let on_testnet = |mut bytes: Vec<u8>| {
+        bytes[0] &= 0xf0;
+        bytes
+    };
+    let other = "another network";
+    let preprod = address("FHnt4NL7yPYBmmHUX5URkTbcvce1idt6BLb34NncTNqz6yMVfKgQ3YYTbCspFQE");
+    let mut elsewhere = spending();
+    elsewhere.push((int(15), int(0)));
+    let no_payment = "not one a payment goes to";
+    let no_account = "names a reward account";
+    for (refused, words) in [
+        (paying(on_testnet(own.clone())), other),
+        (paying(preprod), other),
+        (refusal(elsewhere), other),
+        (paying(own[..56].to_vec()), no_payment),
+        (paying(reward.clone()), no_payment),
+        (drawing(on_testnet(reward)), other),
+        (drawing(own), no_account),
+    ] {
+        assert!(refused.contains(words), "{words}: {refused}");
+    }
 }
 
 /// The id is the hash of the body's own bytes, however the dApp encoded

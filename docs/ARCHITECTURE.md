@@ -155,13 +155,12 @@ it verifies: a row this device did not store is neither shown as reviewed,
 signed nor broadcast. The review digest commits to the exact prepared content
 and is what a person's confirmation names; it does not say who wrote the row.
 The MAC does not tell a row from an earlier copy of the same send. In a store
-moved to another device no row verifies. What became of a submitted send is
-still read by its row there, for that alone, where the id its history record
-holds is a hash of signed bytes that state what the proof reads, or a Hedera
-id, which states it itself (`send/signed_id.rs`): not on Solana, Substrate
-networks, Tezos, TON, the Internet Computer or Zcash. A database needs the
-platform's `SecretStore` to read or write a send, whether or not the
-wallet has a secret.
+moved to another device no row verifies, so none of its sends is shown, signed
+or broadcast there. What became of a submitted send is read by its row as
+stated, for that alone (`send_load_stated`), on every device: what a false row
+could change is the status its history record shows, and that record is a plain
+row of the same file. A database needs the platform's `SecretStore` to read or
+write a send, whether or not the wallet has a secret.
 
 `stored_sends` lists every artifact with its `send_progress`, whatever the
 wallets can send now, and apart from them each row that cannot be read, with
@@ -482,6 +481,8 @@ when broken, since a broken embedded file is a build defect.
   on it, to `staking_protocols.rs`, `staking_substrate.rs`, `staking_icp.rs`
   or `staking_cardano.rs`; `staking::fetch_validators` reads each network's
   validator directory, and `staking::fetch_vote_delegates` Cardano's DReps.
+  What Bitcoin stakes earn a Babylon Genesis account is no position of that
+  network's: `service/wallet_staking_rewards.rs` reads and claims it.
 - `service/history_refresh.rs` reads an account UTXO wallet's history over
   every address its account is known to hold. `service/bitcoin_history.rs`
   owns provider pagination and buffered block-cohort aggregation; a display
@@ -511,7 +512,10 @@ when broken, since a broken embedded file is a build defect.
   session's transaction, or the approval that executes it, is sent: under a
   history record whose id is the session's, stored first, which
   `service/pending_status.rs` polls and `multisig_unlanded` closes on the
-  session's own expiry proof.
+  session's own expiry proof. A Substrate operation's cancellation is not the
+  session's transaction but its signatory's own staged send
+  (`WalletOperation::CancelMultisig`), which holds the session's approvals
+  until it settles.
 - `send/bitcoin_wire.rs` contains only Bitcoin-format serialization.
   Other UTXO protocols must establish byte compatibility before reusing it.
   Kaspa owns its own hash preimage encoding. Solana compiles a unique account
@@ -528,7 +532,8 @@ when broken, since a broken embedded file is a build defect.
   a Zcash wallet's shielded state is librustzcash's own database
   (`zcash/<wallet id>.sqlite` beside Spectra's), which only
   `service::zcash_shielded` and `send::zcash_shielded` open, and which wallet
-  removal deletes with the wallet's secrets. `wallet_db::scan_cache` holds
+  removal deletes with the wallet's secrets, once no step is running on it
+  (`delete_zcash_db`). `wallet_db::scan_cache` holds
   what a scan with a wallet's own key finds — a Monero wallet's outputs, a
   Litecoin wallet's MWEB outputs — encrypted under a key derived from that
   scan key, which the SecretStore keeps device-sealed as

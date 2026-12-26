@@ -11,18 +11,25 @@ fn public(secret: &Scalar) -> [u8; 32] {
 
 #[test]
 fn base58_reads_back_a_last_partial_block() {
+    let mixed = |i: usize| (i as u8).wrapping_mul(37) ^ 0xa5;
+    // A block that starts with zero bytes is as wide as any other.
+    let zeros_first = |i: usize| if i % 8 < 5 { 0 } else { 7 };
     for length in 0..=40 {
-        let data: Vec<u8> = (0..length as u8)
-            .map(|i| i.wrapping_mul(37) ^ 0xa5)
-            .collect();
-        assert_eq!(
-            monero_base58_decode(&monero_base58_encode(&data)),
-            Some(data)
-        );
+        for data in [
+            (0..length).map(mixed).collect::<Vec<u8>>(),
+            (0..length).map(zeros_first).collect(),
+            vec![0xff; length],
+        ] {
+            let text = monero_base58_encode(&data);
+            assert_eq!(text.len(), (length * 11).div_ceil(8));
+            assert_eq!(monero_base58_decode(&text), Some(data));
+        }
     }
-    // One character is no block's length; "zz" is more than one byte holds.
-    assert_eq!(monero_base58_decode("1"), None);
-    assert_eq!(monero_base58_decode("zz"), None);
+    // One character is no block's length; "zz" is more than one byte holds,
+    // and eleven of them more than eight; "0" is no base58 character.
+    for refused in ["1", "zz", "zzzzzzzzzzz", "10"] {
+        assert_eq!(monero_base58_decode(refused), None, "{refused}");
+    }
 }
 
 #[test]

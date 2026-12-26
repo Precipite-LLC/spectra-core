@@ -230,16 +230,11 @@ impl WalletService {
         chain: Chain,
         record: &crate::store::persistence_models::TransactionRecord,
     ) -> Result<Option<UnlandedSend>, SpectraBridgeError> {
-        let stored = self.load_send_artifact(record.id.clone()).await?;
+        let stored = self.submitted_send(record).await?;
         if !matches!(stored.prepared, PreparedPayload::ZcashShielded(_)) {
             return Ok(None);
         }
-        stored.validate()?;
-        let Some(submission) = stored.submission.as_ref().filter(|submission| {
-            stored.view.chain_id == chain
-                && submission.transaction_hash.is_some()
-                && submission.transaction_hash == record.transaction_hash
-        }) else {
+        let Some(submission) = &stored.submission else {
             return Ok(Some(UnlandedSend::Open));
         };
         let send = ShieldedSend::read(chain, &submission.payload)?;

@@ -223,6 +223,9 @@ impl Report for PositionsReport {
             if let Some(rewards) = &position.claimable_rewards_smallest_unit {
                 println!("     rewards {} {symbol}", amount(rewards));
             }
+            if let Some(rewards) = &position.pending_rewards_smallest_unit {
+                println!("     rewards to come {} {symbol}", amount(rewards));
+            }
             if let Some(drep) = &position.vote_delegate_identifier {
                 println!("     vote delegated to {drep}");
             }

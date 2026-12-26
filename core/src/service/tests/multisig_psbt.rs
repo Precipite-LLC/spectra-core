@@ -603,6 +603,32 @@ async fn a_session_is_not_priced_above_the_rate_ceiling() {
         .unwrap();
 }
 
+/// A session's fee is its rate, as the decimal asked, over its size: one
+/// input, a P2SH payment and P2WSH change are 190 vB, at 1.1 sat/vB 209.
+#[tokio::test]
+async fn a_session_pays_a_fractional_rate_exactly() {
+    use crate::derivation::utxo_address::{ParsedUtxoAddress, script_address};
+    let account = Account::psbt(Chain::Bitcoin);
+    let funds = Funds::default();
+    funds
+        .lock()
+        .unwrap()
+        .insert(account.at(0, 0), vec![("aa".repeat(32), 0, 10_000_000)]);
+    let server = indexer(Chain::Bitcoin, funds, Posted::default()).await;
+    let (service, _database) = service(Chain::Bitcoin, &server).await;
+    let vault = account.watch(&service).await;
+    let recipient = script_address(
+        Chain::Bitcoin,
+        &ParsedUtxoAddress::P2sh([7; 20]).script_pubkey(),
+    )
+    .unwrap();
+    let session = service
+        .create_multisig(vault, spend(&recipient, "0.0005", Some("1.1")))
+        .await
+        .unwrap();
+    assert_eq!(session.fee, "209");
+}
+
 /// A signature is given only by a wallet holding a cosigner's key, and only
 /// for the session as reviewed: the watching coordinator, which holds no
 /// key, is refused, and so is a cosigner naming another review digest;
@@ -712,6 +738,75 @@ async fn a_spent_or_changed_input_stops_the_signature() {
         .await
         .unwrap();
     assert_eq!(signed_by(&signed), [account.fingerprints[0].clone()]);
+}
+
+/// An input its indexer lists for less than its transaction pays is in no
+/// PSBT built here, and a cosigner whose indexer agrees with the PSBT of
+/// another coordinator that understates one does not sign it.
+#[tokio::test]
+async fn a_psbt_of_an_understated_input_is_neither_built_nor_signed() {
+    use base64::Engine as _;
+    let base64 = base64::engine::general_purpose::STANDARD;
+    let account = Account::psbt(Chain::Bitcoin);
+    let funds = Funds::default();
+    let holder = account.at(0, 0);
+    funds
+        .lock()
+        .unwrap()
+        .insert(holder.clone(), vec![("aa".repeat(32), 0, 100_000)]);
+    let server = indexer(Chain::Bitcoin, funds, Posted::default()).await;
+    let (service, _database) = service(Chain::Bitcoin, &server).await;
+    let vault = account.cosigner(&service, 0).await;
+    let request = spend(&account.recipient, "0.0005", Some("2"));
+    let honest = service
+        .create_multisig(vault.clone(), request.clone())
+        .await
+        .unwrap();
+    service.discard_multisig(honest.id).await.unwrap();
+
+    let (txid, _) = funding(Chain::Bitcoin, &holder, &"aa".repeat(32), 0, 100_000);
+    let listed = json!([{"txid": txid, "vout": 0, "value": 99_900,
+        "status": {"confirmed": true, "block_height": 1}}]);
+    let plain = crate::api::unisat_open_api::available_answer(
+        Chain::Bitcoin,
+        &holder,
+        &[(txid.clone(), 0, 99_900)],
+    );
+    for (path, body) in [
+        (format!("/address/{holder}/utxo"), listed),
+        (
+            format!("/ordinals/v1/indexer/address/{holder}/available-utxo-data"),
+            plain,
+        ),
+    ] {
+        Mock::given(wiremock::matchers::path(path))
+            .respond_with(ResponseTemplate::new(200).set_body_json(body))
+            .with_priority(1)
+            .mount(&server)
+            .await;
+    }
+    let refused = service
+        .create_multisig(vault.clone(), request)
+        .await
+        .unwrap_err()
+        .to_string();
+    let reason = "states another amount or address for coin";
+    assert!(refused.contains(reason), "{refused}");
+
+    let mut psbt = bitcoin::Psbt::deserialize(&base64.decode(honest.data.trim()).unwrap()).unwrap();
+    psbt.inputs[0].witness_utxo.as_mut().unwrap().value = bitcoin::Amount::from_sat(99_900);
+    let given = service
+        .import_multisig(vault, base64.encode(psbt.serialize()))
+        .await
+        .unwrap();
+    let refused = service
+        .sign_multisig(given.id.clone(), given.review_digest, None, None)
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(refused.contains(reason), "{refused}");
+    let kept = service.multisig_session(given.id).await.unwrap();
+    assert!(signed_by(&kept).is_empty());
 }
 
 /// A P2SH spend made without a fee rate pays the network's static fee for

@@ -17,6 +17,8 @@
 
 use serde::{Deserialize, Serialize};
 
+use crate::derivation::cardano::Credential;
+use crate::derivation::cardano_cbor as cbor;
 use crate::derivation::error::DerivationError;
 use crate::registry::Chain;
 
@@ -59,33 +61,6 @@ pub(crate) enum NativeScript {
     Before {
         slot: u64,
     },
-}
-
-fn cbor_uint(n: u64) -> Vec<u8> {
-    let mut out = Vec::new();
-    match n {
-        0..=23 => out.push(n as u8),
-        24..=0xff => out.extend([0x18, n as u8]),
-        0x100..=0xffff => {
-            out.push(0x19);
-            out.extend((n as u16).to_be_bytes());
-        }
-        0x1_0000..=0xffff_ffff => {
-            out.push(0x1a);
-            out.extend((n as u32).to_be_bytes());
-        }
-        _ => {
-            out.push(0x1b);
-            out.extend(n.to_be_bytes());
-        }
-    }
-    out
-}
-
-fn cbor_head(major: u8, length: usize) -> Vec<u8> {
-    let mut head = cbor_uint(length as u64);
-    head[0] |= major << 5;
-    head
 }
 
 impl NativeScript {
@@ -201,44 +176,21 @@ impl NativeScript {
     /// The script in CBOR: `[0, keyhash]`, `[1, scripts]`, `[2, scripts]`,
     /// `[3, n, scripts]`, `[4, slot]`, `[5, slot]`.
     pub(crate) fn cbor(&self) -> Vec<u8> {
-        let list = |scripts: &[Self]| {
-            let mut out = cbor_head(4, scripts.len());
-            for script in scripts {
-                out.extend(script.cbor());
-            }
-            out
-        };
-        let mut out = Vec::new();
-        match self {
-            Self::Sig { key_hash } => {
-                out.extend([0x82, 0x00]);
-                let bytes = hex::decode(key_hash).expect("checked");
-                out.extend(cbor_head(2, bytes.len()));
-                out.extend(bytes);
-            }
-            Self::All { scripts } => {
-                out.extend([0x82, 0x01]);
-                out.extend(list(scripts));
-            }
-            Self::Any { scripts } => {
-                out.extend([0x82, 0x02]);
-                out.extend(list(scripts));
-            }
+        let list =
+            |scripts: &[Self]| cbor::array(&scripts.iter().map(Self::cbor).collect::<Vec<_>>());
+        cbor::array(&match self {
+            Self::Sig { key_hash } => vec![
+                cbor::uint(0),
+                cbor::bytes(&hex::decode(key_hash).expect("checked")),
+            ],
+            Self::All { scripts } => vec![cbor::uint(1), list(scripts)],
+            Self::Any { scripts } => vec![cbor::uint(2), list(scripts)],
             Self::AtLeast { required, scripts } => {
-                out.extend([0x83, 0x03]);
-                out.extend(cbor_uint(*required));
-                out.extend(list(scripts));
+                vec![cbor::uint(3), cbor::uint(*required), list(scripts)]
             }
-            Self::After { slot } => {
-                out.extend([0x82, 0x04]);
-                out.extend(cbor_uint(*slot));
-            }
-            Self::Before { slot } => {
-                out.extend([0x82, 0x05]);
-                out.extend(cbor_uint(*slot));
-            }
-        }
-        out
+            Self::After { slot } => vec![cbor::uint(4), cbor::uint(*slot)],
+            Self::Before { slot } => vec![cbor::uint(5), cbor::uint(*slot)],
+        })
     }
 
     /// The script's hash: Blake2b-224 of the native-script tag (0) and its
@@ -250,7 +202,11 @@ impl NativeScript {
     /// The account's address on `chain`: a Shelley enterprise address of the
     /// script's hash.
     pub(crate) fn address(&self, chain: Chain) -> Result<String, DerivationError> {
-        crate::derivation::cardano::script_enterprise_address(&self.hash(), !chain.is_testnet())
+        crate::derivation::cardano::payment_address(
+            Credential::Script(self.hash()),
+            None,
+            !chain.is_testnet(),
+        )
     }
 
     /// Every key hash the script names, each once, in the order named.

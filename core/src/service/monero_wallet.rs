@@ -456,12 +456,7 @@ impl WalletService {
     }
 
     /// A Monero send's quote at `priority`, from the synced wallet, for its
-    /// recipient and each of `further`. A send spends from one account, the
-    /// richest, so the most it can send is that account's unlocked funds
-    /// less the most fee spending all of them can need, and less what the
-    /// further recipients are paid; the fee is that bound for the outputs
-    /// the payments spend there. The bound asks the daemon for no decoys,
-    /// and the build, which draws its own, pays no more than it.
+    /// recipient and each of `further` ([`monero_local::quote`]).
     pub(super) async fn preview_monero_send(
         &self,
         chain: Chain,
@@ -482,27 +477,18 @@ impl WalletService {
             u64::try_from(crate::amount::input::parse_raw_amount(amount, decimals)?)
                 .map_err(|_| SpectraBridgeError::invalid("Amount exceeds protocol range"))
         };
-        let amount = units_of(amount)?;
         let network = crate::derivation::monero::address_network(chain)?;
         // An address not yet typed is priced as the wallet's own: the fee
         // depends on the payment's kind of address, not on its keys.
         let recipient = MoneroAddress::from_str(network, destination)
             .or_else(|_| MoneroAddress::from_str(network, &wallet.sender))
             .map_err(SpectraBridgeError::failure)?;
-        let mut others = Vec::new();
-        let mut further_total = 0_u128;
+        let mut payments = vec![(recipient, units_of(amount)?)];
         for payment in further {
             let address = MoneroAddress::from_str(network, &payment.address)
                 .map_err(SpectraBridgeError::invalid)?;
-            let paid = units_of(&payment.amount)?;
-            further_total += u128::from(paid);
-            others.push((address, paid));
+            payments.push((address, units_of(&payment.amount)?));
         }
-        let paying = |first: u64| {
-            let mut payments = vec![(recipient, first)];
-            payments.extend_from_slice(&others);
-            payments
-        };
         let pair = self
             .monero_view_keys(wallet_id, chain, &wallet.sender)?
             .ok_or_else(|| SpectraBridgeError::failure("Monero view key missing"))?
@@ -512,61 +498,12 @@ impl WalletService {
             Ok(monero_local::fee_rate(&daemon, priority).await?)
         })
         .await?;
-        let accounts = monero_local::accounts(&wallet)?;
-        let total = |outputs: &[::monero_wallet::WalletOutput]| {
-            outputs
-                .iter()
-                .map(|o| u128::from(o.commitment().amount))
-                .sum::<u128>()
-        };
-        let held: u128 = accounts.values().map(|outputs| total(outputs)).sum();
-        let change = |account: u32| {
-            ::monero_wallet::send::Change::new(
-                pair.clone(),
-                ::monero_wallet::address::SubaddressIndex::new(account, 0),
-            )
-        };
-        // The account the build spends from: the richest, the lowest of
-        // equals.
-        let (max, fee) = match accounts
-            .iter()
-            .max_by_key(|(account, outputs)| (total(outputs), std::cmp::Reverse(**account)))
-        {
-            None => (0, 0),
-            Some((&account, outputs)) => {
-                // The most one transaction spends: the account's largest
-                // outputs, as many as fit.
-                let (most, all) =
-                    monero_local::most_at_once(rate, outputs, &paying(1), &change(account))?;
-                let outputs = &outputs[..most];
-                // The fee for the fewest of them that cover the payments and
-                // their own fee, as the build takes them.
-                let mut fee = all;
-                let mut spent = 0_u128;
-                for count in 1..=most {
-                    spent += u128::from(outputs[count - 1].commitment().amount);
-                    let needed = monero_local::fee_bound(
-                        rate,
-                        &outputs[..count],
-                        &paying(amount.max(1)),
-                        change(account),
-                    )?;
-                    if spent >= u128::from(amount) + further_total + u128::from(needed) {
-                        fee = needed;
-                        break;
-                    }
-                }
-                (
-                    total(outputs).saturating_sub(u128::from(all) + further_total),
-                    fee,
-                )
-            }
-        };
+        let quote = monero_local::quote(&wallet, &pair, rate, &payments)?;
         let units = |value: u128| crate::amount::decimal::from_units(value, decimals);
         Ok(crate::send::preview_types::SendPreview {
-            estimated_network_fee: units(u128::from(fee)),
-            spendable_balance: units(held),
-            max_sendable: units(max),
+            estimated_network_fee: units(u128::from(quote.fee)),
+            spendable_balance: units(quote.held),
+            max_sendable: units(quote.max),
             fee_basis: Some(crate::error::LocalizableMessage::sentence(
                 if priority == crate::send::FeePriority::Normal {
                     "Normal priority, for this transaction's size; a send spends from one account"
@@ -613,8 +550,8 @@ impl WalletService {
         let priority = request.fee_priority.unwrap_or_default();
         let daemons = self.monero_daemons(chain).await?;
         let prepared = monero_local::first_daemon(&daemons, |daemon| {
-            let (wallet, daemons, payments, key) = (&wallet, &daemons, &payments, &key);
-            let pair = pair.clone();
+            let (wallet, daemons, pair, payments, key) =
+                (&wallet, &daemons, &pair, &payments, &key);
             async move {
                 monero_local::prepare(wallet, &daemon, daemons, pair, payments, priority, key).await
             }
@@ -650,7 +587,7 @@ impl WalletService {
             Ok(monero_local::fee_rate(&daemon, priority).await?)
         })
         .await?;
-        Ok(monero_local::prepare_cancel(&wallet, pair, replaced, rate, &key).await?)
+        Ok(monero_local::prepare_cancel(&wallet, &pair, replaced, rate, &key).await?)
     }
 
     /// Called under the sender lock by sign_send. Scan new blocks before

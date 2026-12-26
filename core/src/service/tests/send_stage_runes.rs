@@ -17,14 +17,29 @@ struct Chainstate {
     /// Outputs of coin alone: serial and value.
     plain: Vec<(u64, u64)>,
     rate: f64,
+    /// How much less than its transaction the Ordinals indexer says the
+    /// output holding the rune pays.
+    understated: u64,
 }
 
 /// The output holding 12 of the rune, divisible to 2 places, and the least
 /// coin.
 const CARRIER: (u64, u64, u64) = (0xaa, 546, 1_200);
 
-fn outpoint(serial: u64) -> String {
-    format!("{serial:064x}")
+/// The wallet's output of `value`, the first of transaction `serial`: that
+/// transaction's id and its bytes.
+fn funding(serial: u64, value: u64) -> (String, String) {
+    use bitcoin::hashes::Hash as _;
+    let key: [u8; 32] = hex::FromHex::from_hex(KEY).unwrap();
+    let key = bitcoin::secp256k1::SecretKey::from_slice(&key).unwrap();
+    let secp = bitcoin::secp256k1::Secp256k1::new();
+    let hash = bitcoin::hashes::hash160::Hash::hash(&key.public_key(&secp).serialize());
+    let script = [&[0x00, 0x14][..], hash.as_byte_array()].concat();
+    crate::service::send_stage_support::funding(serial as u8, 0, script, value)
+}
+
+fn outpoint(serial: u64, value: u64) -> String {
+    funding(serial, value).0
 }
 
 /// Esplora, and under `/ordinals` the Ordinals indexer.
@@ -63,14 +78,14 @@ fn answer(chain: Chain, state: &Chainstate, request: &Request) -> ResponseTempla
                     &state
                         .plain
                         .iter()
-                        .map(|(serial, value)| (outpoint(*serial), 0, *value))
+                        .map(|(serial, value)| (outpoint(*serial, *value), 0, *value))
                         .collect::<Vec<_>>(),
                 ))
             }
             ["address", address, "runes", RUNE, "utxo"] => {
                 let script = crate::send::account_utxo::source_script(chain, address).unwrap();
                 data(json!({"start": 0, "total": 1, "utxo": [{
-                    "txid": outpoint(carrier), "vout": 0, "satoshi": value,
+                    "txid": outpoint(carrier, value), "vout": 0, "satoshi": value - state.understated,
                     "scriptPk": hex::encode(script), "address": address, "height": 1,
                     "confirmations": 6, "isSpent": false, "inscriptions": [],
                     "runes": [rune(held)],
@@ -89,11 +104,16 @@ fn answer(chain: Chain, state: &Chainstate, request: &Request) -> ResponseTempla
             std::iter::once((carrier, value))
                 .chain(state.plain.iter().copied())
                 .map(
-                    |(serial, value)| json!({"txid": outpoint(serial), "vout": 0,
+                    |(serial, value)| json!({"txid": outpoint(serial, value), "vout": 0,
                     "value": value, "status": {"confirmed": true, "block_height": 1}})
                 )
                 .collect::<Vec<_>>()
         )),
+        ["tx", txid, "hex"] => std::iter::once((carrier, value))
+            .chain(state.plain.iter().copied())
+            .map(|(serial, value)| funding(serial, value))
+            .find(|(id, _)| id == txid)
+            .map_or(ResponseTemplate::new(404), |(_, raw)| text(raw)),
         // What the quote asks about the recipient: an unused address.
         ["address", _, "txs"] => body(json!([])),
         ["address", _] => {
@@ -121,6 +141,7 @@ fn one_coin() -> Chainstate {
     Chainstate {
         plain: vec![(1, 100_000)],
         rate: 3.0,
+        understated: 0,
     }
 }
 
@@ -167,6 +188,28 @@ async fn a_rune_send_dearer_than_its_quote_is_refused() {
             "{chain}"
         );
     }
+}
+
+/// The output holding a rune is the Ordinals indexer's to list, and one it
+/// lists for less than the output's transaction pays is not spent: the
+/// difference would go to the fee.
+#[tokio::test]
+async fn a_rune_output_the_ordinals_indexer_understates_is_refused() {
+    let state = Arc::new(Mutex::new(Chainstate {
+        understated: 100,
+        ..one_coin()
+    }));
+    let (wallet, _server) = wallet(Chain::Bitcoin, &state).await;
+    wallet.hold_token("Rune", RUNE, 2, "12").await;
+    let request = wallet.token_request(RECIPIENT, "7.5", RUNE, 2);
+    let refused = refusal(wallet.build(request.clone()).await);
+    assert!(
+        refused.contains("states another amount or address for coin"),
+        "{refused}"
+    );
+    assert!(wallet.built_nothing().await);
+    state.lock().unwrap().understated = 0;
+    wallet.build(request).await.unwrap();
 }
 
 /// A Bitcoin payment is held to its quote too: one the wallet's coins have

@@ -4,6 +4,7 @@
 //! approval that executes it caps; and, from a finalized block's events,
 //! what that approval came to.
 use super::*;
+use parity_scale_codec::Encode;
 
 /// The runtime's Multisig pallet: where its calls sit, and what an
 /// operation's first approval reserves.
@@ -12,6 +13,7 @@ pub struct MultisigPallet {
     pub index: u8,
     pub as_multi: u8,
     pub approve_as_multi: u8,
+    pub cancel_as_multi: u8,
     pub deposit_base: u128,
     pub deposit_factor: u128,
     pub max_signatories: u32,
@@ -38,8 +40,29 @@ pub struct PendingMultisig {
     pub approvals: Vec<[u8; 32]>,
 }
 
+impl PendingMultisig {
+    /// A `Multisigs` record, as its runtime's types read it.
+    pub(super) fn read(record: &Value) -> Result<Self, ApiError> {
+        let approvals = record["approvals"]
+            .as_array()
+            .filter(|approvals| !approvals.is_empty())
+            .or_decode("Invalid Multisig.Multisigs storage")?
+            .iter()
+            .map(account_id)
+            .collect::<Result<_, _>>()?;
+        Ok(Self {
+            height: u32_number(&record["when"]["height"])?,
+            index: u32_number(&record["when"]["index"])?,
+            deposit: number(&record["deposit"])?,
+            depositor: account_id(&record["depositor"])?,
+            approvals,
+        })
+    }
+}
+
+/// A multisig account's operation and balance at the block `pinned` is of.
 pub struct MultisigSnapshot {
-    pub context: PolkadotContext,
+    pub pinned: PinnedRuntime,
     pub pallet: MultisigPallet,
     pub pending: Option<PendingMultisig>,
     pub balance: SubstrateBalance,
@@ -60,43 +83,30 @@ pub enum ApprovalOutcome {
 
 impl SubstrateClient {
     /// `account`'s operation on `call_hash` and its balance, at the block
-    /// the runtime contract was read at.
+    /// `pinned` is of.
     pub async fn multisig_snapshot(
         &self,
+        pinned: PinnedRuntime,
         chain: Chain,
         account: &[u8; 32],
         call_hash: &[u8; 32],
     ) -> Result<MultisigSnapshot, ApiError> {
-        let (context, metadata) = self.pinned_runtime(chain).await?;
-        let pallet = metadata.multisig_pallet(chain)?;
-        let stored = self
-            .rpc_call(
-                "state_getStorage",
-                json!([
-                    metadata.multisigs_key(account, call_hash)?,
-                    context.block_hash
-                ]),
+        let pallet = pinned.metadata.multisig_pallet(chain)?;
+        let pending = self
+            .storage_value(
+                &pinned.metadata,
+                "Multisig",
+                "Multisigs",
+                &(account, call_hash).encode(),
+                &pinned.context.block_hash,
             )
-            .await?;
-        let pending = match stored {
-            Value::Null => None,
-            Value::String(hex) => Some(metadata::decode_pending(
-                &decode_hex(&hex)?,
-                chain
-                    .substrate_balance_bytes()
-                    .or_decode("Unsupported Substrate balance layout")?,
-            )?),
-            _ => {
-                return Err(ApiError::Decode(
-                    "Invalid Multisig.Multisigs storage".into(),
-                ));
-            }
-        };
-        let balance = self
-            .fetch_balance_at(chain, account, &context.block_hash)
-            .await?;
+            .await?
+            .as_ref()
+            .map(PendingMultisig::read)
+            .transpose()?;
+        let balance = self.pinned_balance(&pinned, account).await?;
         Ok(MultisigSnapshot {
-            context,
+            pinned,
             pallet,
             pending,
             balance,
@@ -139,10 +149,12 @@ impl SubstrateClient {
     /// blocks after `after`, at most `limit` of them, and read from its
     /// block's `System.Events` under the runtime that executed the block.
     /// `None` while no block scanned holds it; the second value is the last
-    /// block scanned, safe to resume after.
+    /// block scanned, safe to resume after. `held`'s metadata reads the
+    /// events where the block ran the runtime `held` pins, on this node.
     #[allow(clippy::too_many_arguments)]
     pub async fn approval_outcome(
         &self,
+        held: Option<&PinnedRuntime>,
         chain: Chain,
         extrinsic: &str,
         account: &[u8; 32],
@@ -151,53 +163,36 @@ impl SubstrateClient {
         after: u64,
         limit: u64,
     ) -> Result<(Option<ApprovalOutcome>, u64), ApiError> {
-        self.verify_substrate_genesis(chain).await?;
-        let expected = decode_hash(&Value::String(extrinsic.to_string()))?;
-        let (_, finalized) = self.finalized_head().await?;
-        let end = finalized.min(after.saturating_add(limit));
-        for number in after + 1..=end {
-            let hash = decode_hash(&self.rpc_call("chain_getBlockHash", json!([number])).await?)?;
-            let block = self.rpc_call("chain_getBlock", json!([hash])).await?;
-            if parse_block_number(&block["block"]["header"]["number"])? != number {
-                return Err(ApiError::Decode(
-                    "Finalized block number does not match request".into(),
-                ));
+        let (block, through) = self
+            .finalized_extrinsic(chain, extrinsic, after, limit)
+            .await?;
+        let Some(block) = block else {
+            return Ok((None, through));
+        };
+        let fetched;
+        let layout = match held {
+            Some(pinned) if self.runs_at(pinned, &block.parent).await? => &*pinned.metadata,
+            _ => {
+                fetched = self.layout_at(&block.parent).await?;
+                &fetched
             }
-            let mut found = None;
-            for (index, held) in block["block"]["extrinsics"]
-                .as_array()
-                .or_decode("Missing finalized extrinsics")?
-                .iter()
-                .enumerate()
-            {
-                let bytes = decode_hex(held.as_str().or_decode("Invalid finalized extrinsic")?)?;
-                if blake2_hash(&bytes) == expected {
-                    found = Some(u32::try_from(index).map_err(ApiError::decode)?);
-                    break;
-                }
-            }
-            let Some(index) = found else {
-                continue;
-            };
-            // The parent's runtime executed the block.
-            let parent = decode_hash(&block["block"]["header"]["parentHash"])?;
-            let metadata = self.layout_at(&parent).await?;
-            let events = self
-                .rpc_call("state_getStorage", json!([SYSTEM_EVENTS_KEY, hash]))
-                .await?;
-            let outcome = metadata.approval_outcome(
-                &decode_hex(
-                    events
-                        .as_str()
-                        .or_decode("Missing finalized dispatch events")?,
-                )?,
-                index,
-                account,
-                call_hash,
-                approving,
-            )?;
-            return Ok((Some(outcome), number));
-        }
-        Ok((None, end))
+        };
+        let outcome = layout.approval_outcome(
+            &self.events_in(&block).await?,
+            block.index,
+            account,
+            call_hash,
+            approving,
+        )?;
+        Ok((Some(outcome), through))
+    }
+
+    /// Whether the runtime `pinned` is of is the one of the state at block
+    /// `at`, whose metadata is then the same.
+    async fn runs_at(&self, pinned: &PinnedRuntime, at: &str) -> Result<bool, ApiError> {
+        let version = self
+            .rpc_call("state_getRuntimeVersion", json!([at]))
+            .await?;
+        Ok(decode_runtime_version(&version)? == pinned.metadata.runtime_version()?)
     }
 }

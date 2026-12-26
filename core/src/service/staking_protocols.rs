@@ -502,13 +502,13 @@ impl WalletService {
                         .map(|stake| StakingPosition {
                             id: stake.id,
                             owner: owner.clone(),
-                            status: match (&stake.validator, stake.active) {
-                                (None, _) => StakingPositionStatus::Inactive,
-                                (Some(_), true) => StakingPositionStatus::Active,
-                                (Some(_), false) => StakingPositionStatus::Activating,
+                            status: match (stake.elected, stake.active) {
+                                (false, _) => StakingPositionStatus::Inactive,
+                                (true, true) => StakingPositionStatus::Active,
+                                (true, false) => StakingPositionStatus::Activating,
                             },
-                            // A pool whose validator left the active set is
-                            // named by its own id.
+                            // The pool of a validator not yet in the active
+                            // set is named by its own id.
                             validator_identifier: stake.validator.unwrap_or(stake.object.pool_id),
                             vote_delegate_identifier: None,
                             staked_amount_smallest_unit: stake.object.principal.to_string(),
@@ -516,7 +516,7 @@ impl WalletService {
                             unbonding_amount_smallest_unit: "0".into(),
                             withdrawable_amount_smallest_unit: "0".into(),
                             claimable_rewards_smallest_unit: None,
-                            pending_rewards_smallest_unit: None,
+                            pending_rewards_smallest_unit: stake.reward.map(|v| v.to_string()),
                             rewards_unlock_time_unix: None,
                             unlock_epoch: None,
                             unlock_time_unix: None,

@@ -4,6 +4,7 @@ use super::send_identity::ResolvedSendIdentity;
 use super::*;
 use crate::api::endpoint::EndpointApi;
 use crate::api::icp_replica::*;
+use crate::send::icp_stages::{ingress_expiry, unix_ns};
 use crate::send::icp_staking::{
     self, IcpStakingCall, IcpStakingCallKind, PreparedIcpStaking, SignedIcpStakingCall,
 };
@@ -326,6 +327,9 @@ impl WalletService {
             Ok(false)
         }
     }
+    /// What the network certifies of `stored`'s staking calls. Each reply it
+    /// reads is kept with the send, unless the store is one moved to another
+    /// device, whose sends are read and never written.
     pub(super) async fn icp_staking_receipts(
         &self,
         stored: &StoredSend,
@@ -354,8 +358,12 @@ impl WalletService {
                 return Err(fail("Completed ICP step has no execution proof"));
             }
         }
+        let own = self
+            .load_send_artifact(stored.view.id.clone())
+            .await
+            .is_ok();
         for call in calls {
-            let current = self.load_send_artifact(stored.view.id.clone()).await?;
+            let current = self.load_stated_send(stored.view.id.clone()).await?;
             if Self::saved_icp_reply(&current, call)? {
                 continue;
             }
@@ -363,7 +371,7 @@ impl WalletService {
                 .try_into()
                 .map_err(|_| fail("Invalid ICP ingress ID"))?;
             let read = match key {
-                Some(key) => icp_staking::read_state(&id, icp_staking::expiry()?, key)?,
+                Some(key) => icp_staking::read_state(&id, ingress_expiry(unix_ns()?)?, key)?,
                 None => hex::decode(&call.read_state_hex)?,
             };
             let certified = client.status(&call.canister, &id, &read).await?;
@@ -375,8 +383,10 @@ impl WalletService {
                             block: None,
                         });
                     }
-                    self.save_icp_reply(&stored.view.id, call, &certified)
-                        .await?;
+                    if own {
+                        self.save_icp_reply(&stored.view.id, call, &certified)
+                            .await?;
+                    }
                 }
                 IngressStatus::Rejected(_) => {
                     return Ok(TransactionStatus::Confirmed {
@@ -695,7 +705,7 @@ impl WalletService {
         Ok(PreparedPayload::IcpStaking(PreparedIcpStaking {
             sender: owner.clone(),
             controller_hex: hex::encode(controller.as_slice()),
-            ingress_expiry_ns: icp_staking::expiry()?,
+            ingress_expiry_ns: ingress_expiry(unix_ns()?)?,
             amount: prepared_amount,
             fee,
             neuron_nonce: nonce,
@@ -896,7 +906,7 @@ impl WalletService {
             let request_id: [u8; 32] = hex::decode(&call.request_id)?
                 .try_into()
                 .map_err(|_| fail("Invalid original ICP request ID"))?;
-            let read = icp_staking::read_state(&request_id, icp_staking::expiry()?, &key)?;
+            let read = icp_staking::read_state(&request_id, ingress_expiry(unix_ns()?)?, &key)?;
             let certified = client.status(&call.canister, &request_id, &read).await?;
             match &certified.status {
                 IngressStatus::Replied(reply)
@@ -1028,7 +1038,7 @@ impl WalletService {
             ));
         }
         prepared.calls = remaining;
-        prepared.ingress_expiry_ns = icp_staking::expiry()?;
+        prepared.ingress_expiry_ns = ingress_expiry(unix_ns()?)?;
         prepared.fee = 0;
         prepared.retain_attempts_for_repair(
             &mut stored.view.attempts,
@@ -1124,16 +1134,6 @@ impl WalletService {
             .map(|call| call.request_id.clone())
             .ok_or_else(|| fail("Empty ICP staking submission"))
     }
-}
-
-fn unix_ns() -> Result<u64, SpectraBridgeError> {
-    u64::try_from(
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map_err(fail)?
-            .as_nanos(),
-    )
-    .map_err(fail)
 }
 
 fn add_manage(

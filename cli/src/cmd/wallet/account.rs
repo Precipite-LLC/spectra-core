@@ -7,7 +7,7 @@ use colored::Colorize as _;
 use serde::Serialize;
 use spectra_core::service::{
     ApprovalKind, EmptyTokenAccounts, MoneroPaymentProof, NearAccessKeys, NearStorageDeposits,
-    SuiCoinType, TokenApprovals, WalletHeldToken, WalletNetworkAccount, WalletNfts,
+    StakingRewards, SuiCoinType, TokenApprovals, WalletHeldToken, WalletNetworkAccount, WalletNfts,
     WalletTrustLines,
 };
 
@@ -383,6 +383,40 @@ pub fn token_storage(ctx: &Ctx, out: Out, args: WalletArg) -> CliResult<()> {
 }
 
 #[derive(Serialize)]
+struct RewardsReport {
+    #[serde(skip)]
+    symbol: &'static str,
+    #[serde(flatten)]
+    rewards: StakingRewards,
+}
+
+impl Report for RewardsReport {
+    fn render(&self) {
+        println!();
+        println!("  {}", self.rewards.account);
+        out::wide_field(
+            10,
+            "rewards",
+            &format!("{} {}", self.rewards.rewards, self.symbol),
+        );
+        if let Some(address) = &self.rewards.paid_elsewhere {
+            out::wide_field(10, "paid to", address);
+        }
+    }
+}
+
+pub fn staking_rewards(ctx: &Ctx, out: Out, args: WalletArg) -> CliResult<()> {
+    let wallet = args.find(ctx)?;
+    let rewards = ctx
+        .rt
+        .block_on(ctx.service()?.wallet_staking_rewards(wallet.id))?;
+    out.report(&RewardsReport {
+        symbol: wallet.chain_id.coin_symbol(),
+        rewards,
+    })
+}
+
+#[derive(Serialize)]
 struct ObjectsReport {
     types: Vec<SuiCoinType>,
 }
@@ -591,6 +625,14 @@ pub fn refund_storage(ctx: &Ctx, out: Out, args: RefundStorageArgs) -> CliResult
         ctx.service()?
             .build_token_storage_refund(wallet.id, args.contract),
     )?;
+    out.report(&ArtifactReport { artifact })
+}
+
+pub fn claim_rewards(ctx: &Ctx, out: Out, args: WalletArg) -> CliResult<()> {
+    let wallet = args.find(ctx)?;
+    let artifact = ctx
+        .rt
+        .block_on(ctx.service()?.build_staking_reward_claim(wallet.id))?;
     out.report(&ArtifactReport { artifact })
 }
 

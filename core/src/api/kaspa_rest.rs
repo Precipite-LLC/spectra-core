@@ -5,6 +5,7 @@ use crate::api::error::{ApiError, OrDecode};
 use serde::{Deserialize, Serialize};
 
 use crate::api::http::{HttpClient, RetryProfile, race, race_agreed};
+use crate::api::utxo::Txid;
 use crate::registry::Chain;
 
 #[derive(Debug, Deserialize)]
@@ -78,6 +79,161 @@ struct ApiTxOutput {
     amount: u64,
     #[serde(default)]
     script_public_key_address: Option<String>,
+}
+
+/// What a transaction's id commits to, but for its input's signatures, at a
+/// lock time of 0 and no gas: the fields kaspa-rest serves of one, which are
+/// all but each input's sequence.
+pub(crate) struct KaspaIdBody {
+    pub version: u16,
+    pub inputs: Vec<(Txid, u32)>,
+    pub outputs: Vec<KaspaIdOutput>,
+    pub subnetwork: [u8; 20],
+    pub payload: Vec<u8>,
+}
+
+pub(crate) struct KaspaIdOutput {
+    pub amount: u64,
+    pub script_version: u16,
+    pub script: Vec<u8>,
+    /// The covenant it continues and the input that lets it, from version 1.
+    pub covenant: Option<(u16, [u8; 32])>,
+}
+
+impl KaspaIdBody {
+    /// The id with the `n`th input's sequence `sequence(n)`: rusty-kaspa's
+    /// `id_v0`, keyed BLAKE2b-256 of the whole, and from version 1 `id_v1`,
+    /// keyed BLAKE3 of the payload's digest and the rest's
+    /// (`consensus/core/src/hashing/tx.rs`). Each signature script is written
+    /// empty, so signing does not change it.
+    pub(crate) fn id(&self, sequence: impl Fn(usize) -> u64) -> [u8; 32] {
+        let mut body = Vec::new();
+        let count = |body: &mut Vec<u8>, len: usize| body.extend((len as u64).to_le_bytes());
+        body.extend(self.version.to_le_bytes());
+        count(&mut body, self.inputs.len());
+        for (at, (txid, index)) in self.inputs.iter().enumerate() {
+            body.extend(txid.display_bytes());
+            body.extend(index.to_le_bytes());
+            count(&mut body, 0);
+            body.extend(sequence(at).to_le_bytes());
+        }
+        count(&mut body, self.outputs.len());
+        for output in &self.outputs {
+            body.extend(output.amount.to_le_bytes());
+            body.extend(output.script_version.to_le_bytes());
+            count(&mut body, output.script.len());
+            body.extend(&output.script);
+            if self.version > 0 {
+                body.push(u8::from(output.covenant.is_some()));
+                if let Some((input, covenant)) = &output.covenant {
+                    body.extend(input.to_le_bytes());
+                    body.extend(covenant);
+                }
+            }
+        }
+        body.extend(0u64.to_le_bytes()); // lock time
+        body.extend(self.subnetwork);
+        body.extend(0u64.to_le_bytes()); // gas
+        if self.version == 0 {
+            count(&mut body, self.payload.len());
+            body.extend(&self.payload);
+            let hash = blake2b_simd::Params::new()
+                .hash_length(32)
+                .key(b"TransactionID")
+                .hash(&body);
+            return hash.as_bytes().try_into().expect("32 bytes");
+        }
+        count(&mut body, 0);
+        let keyed = |name: &[u8], data: &[u8]| {
+            let mut key = [0u8; 32];
+            key[..name.len()].copy_from_slice(name);
+            *::blake3::keyed_hash(&key, data).as_bytes()
+        };
+        let digests = [
+            keyed(b"PayloadDigest", &self.payload),
+            keyed(b"TransactionRest", &body),
+        ];
+        keyed(b"TransactionV1Id", &digests.concat())
+    }
+
+    /// Whether these are transaction `txid`'s: that they hash to it with
+    /// the sequences wallets write, which are 0, 1 or the highest on every
+    /// input, or each input's place.
+    fn is_of(&self, txid: Txid) -> bool {
+        let id = txid.display_bytes();
+        self.id(|_| 0) == id
+            || self.id(|at| at as u64) == id
+            || self.id(|_| 1) == id
+            || self.id(|_| u64::MAX) == id
+    }
+}
+
+/// `GET /transactions/{txid}`, as what its id commits to.
+#[derive(Debug, Deserialize)]
+struct ApiIdTx {
+    version: Option<u16>,
+    subnetwork_id: String,
+    payload: Option<String>,
+    #[serde(default)]
+    inputs: Option<Vec<ApiIdInput>>,
+    #[serde(default)]
+    outputs: Option<Vec<ApiIdOutput>>,
+}
+
+#[derive(Debug, Deserialize)]
+struct ApiIdInput {
+    index: usize,
+    previous_outpoint_hash: Txid,
+    previous_outpoint_index: String,
+}
+
+#[derive(Debug, Deserialize)]
+struct ApiIdOutput {
+    index: usize,
+    amount: u64,
+    script_public_key: String,
+    covenant_authorizing_input: Option<u16>,
+    covenant_id: Option<String>,
+}
+
+impl ApiIdTx {
+    fn body(self) -> Result<KaspaIdBody, ApiError> {
+        let mut inputs = self.inputs.unwrap_or_default();
+        let mut outputs = self.outputs.unwrap_or_default();
+        inputs.sort_by_key(|input| input.index);
+        outputs.sort_by_key(|output| output.index);
+        let hash = |text: &str| <[u8; 32] as hex::FromHex>::from_hex(text);
+        Ok(KaspaIdBody {
+            version: self.version.unwrap_or(0),
+            inputs: inputs
+                .into_iter()
+                .map(|input| {
+                    let index = input.previous_outpoint_index.parse();
+                    Ok((
+                        input.previous_outpoint_hash,
+                        index.ok().or_decode("Kaspa input index")?,
+                    ))
+                })
+                .collect::<Result<_, ApiError>>()?,
+            outputs: outputs
+                .into_iter()
+                .map(|output| {
+                    let covenant = match (output.covenant_authorizing_input, output.covenant_id) {
+                        (Some(input), Some(id)) => Some((input, hash(&id)?)),
+                        _ => None,
+                    };
+                    Ok(KaspaIdOutput {
+                        amount: output.amount,
+                        script_version: 0,
+                        script: hex::decode(&output.script_public_key)?,
+                        covenant,
+                    })
+                })
+                .collect::<Result<_, ApiError>>()?,
+            subnetwork: hex::FromHex::from_hex(&self.subnetwork_id)?,
+            payload: hex::decode(self.payload.unwrap_or_default())?,
+        })
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -381,6 +537,38 @@ impl KaspaClient {
         crate::api::utxo::listing_by(&self.endpoints, |base| self.tx_status_at(base, txid)).await
     }
 
+    /// Every output of `txid`, its amount and script, read from fields that
+    /// hash to that id. `None` where what every server that knows it serves
+    /// does not: kaspa-rest leaves out a transaction's lock time and its
+    /// inputs' sequences, and few set others than [`KaspaIdBody::is_of`]
+    /// tries.
+    pub(crate) async fn fetch_proven_outputs(
+        &self,
+        txid: Txid,
+    ) -> Result<Option<Vec<(u64, Vec<u8>)>>, ApiError> {
+        let asked = self.endpoints.iter().map(|base| async move {
+            let url = format!("{base}/transactions/{txid}");
+            let tx: ApiIdTx = self.client.get_json(&url, RetryProfile::ChainRead).await?;
+            let body = tx.body()?;
+            Ok::<_, ApiError>(body.is_of(txid).then(|| {
+                let outputs = body.outputs.into_iter();
+                outputs
+                    .map(|output| (output.amount, output.script))
+                    .collect()
+            }))
+        });
+        let mut unproven = false;
+        let mut failed = ApiError::NoEndpoint;
+        for answer in futures::future::join_all(asked).await {
+            match answer {
+                Ok(Some(outputs)) => return Ok(Some(outputs)),
+                Ok(None) => unproven = true,
+                Err(error) => failed = error,
+            }
+        }
+        if unproven { Ok(None) } else { Err(failed) }
+    }
+
     async fn tx_status_at(
         &self,
         base: String,
@@ -567,5 +755,66 @@ mod submission_tests {
             let sent = client.broadcast_replacement(&transaction).await;
             assert_eq!(sent.is_ok(), taken, "{sent:?}");
         }
+    }
+}
+
+#[cfg(test)]
+mod proven_output_tests {
+    use super::*;
+    use serde_json::Value;
+    use std::sync::Arc;
+    use wiremock::{Mock, MockServer, ResponseTemplate, matchers::any};
+
+    async fn read(id: &str, served: &Value) -> Result<Option<Vec<(u64, Vec<u8>)>>, ApiError> {
+        let server = MockServer::start().await;
+        Mock::given(any())
+            .respond_with(ResponseTemplate::new(200).set_body_json(served))
+            .mount(&server)
+            .await;
+        KaspaClient::new(Arc::new(vec![server.uri()]))
+            .fetch_proven_outputs(id.parse().unwrap())
+            .await
+    }
+
+    /// Transactions of Kaspa's own network, of both versions, hash to their
+    /// ids from what kaspa-rest serves of them: with every sequence 1, with
+    /// a covenant and with a payload. Any other amount, script or covenant
+    /// does not, nor does one whose lock time or sequences are unusual.
+    #[tokio::test]
+    async fn outputs_are_proven_by_the_id_their_transaction_hashes_to() {
+        let transactions: Value =
+            serde_json::from_str(include_str!("../../tests/fixtures/kaspa-transactions.json"))
+                .unwrap();
+        for name in ["sequenceOne", "covenant", "payload"] {
+            let served = &transactions[name];
+            let id = served["transaction_id"].as_str().unwrap();
+            let expected: Vec<(u64, Vec<u8>)> = served["outputs"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|output| {
+                    (
+                        output["amount"].as_u64().unwrap(),
+                        hex::decode(output["script_public_key"].as_str().unwrap()).unwrap(),
+                    )
+                })
+                .collect();
+            assert_eq!(read(id, served).await.unwrap(), Some(expected), "{name}");
+            for (field, value) in [
+                ("amount", serde_json::json!(1)),
+                ("script_public_key", serde_json::json!("51")),
+            ] {
+                let mut altered = served.clone();
+                altered["outputs"][0][field] = value;
+                assert_eq!(read(id, &altered).await.unwrap(), None, "{name} {field}");
+            }
+        }
+        let mut uncovenanted = transactions["covenant"].clone();
+        uncovenanted["outputs"][0]["covenant_id"] = Value::Null;
+        let id = uncovenanted["transaction_id"].as_str().unwrap().to_string();
+        assert_eq!(read(&id, &uncovenanted).await.unwrap(), None);
+        let unproven = &transactions["unproven"];
+        let id = unproven["transaction_id"].as_str().unwrap();
+        assert_eq!(read(id, unproven).await.unwrap(), None);
     }
 }

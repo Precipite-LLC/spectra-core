@@ -26,6 +26,7 @@ use serde::{Deserialize, Serialize};
 use crate::api::cosmos_rest::{BabylonStakingParams, BtcDelegation, CosmosClient};
 use crate::api::error::ApiError;
 use crate::api::utxo::Txid;
+use crate::derivation::utxo_address::parse_utxo_address;
 use crate::registry::Chain;
 use crate::send::error::SendError;
 use crate::send::stages::{UtxoPreparedInput, UtxoSendSource};
@@ -107,13 +108,9 @@ pub(crate) fn key_pays(key: &[u8; 32], script: &[u8]) -> bool {
         })
 }
 
-/// Whether the Bitcoin address `address` stakes ([`stakes_from`]).
-pub(crate) fn address_stakes(address: &str) -> bool {
-    address
-        .parse::<bitcoin::Address<bitcoin::address::NetworkUnchecked>>()
-        .ok()
-        .and_then(|address| address.require_network(bitcoin::Network::Bitcoin).ok())
-        .is_some_and(|address| stakes_from(address.script_pubkey().as_bytes()))
+/// Whether `address` on `chain` stakes ([`stakes_from`]).
+pub(crate) fn address_stakes(chain: Chain, address: &str) -> bool {
+    parse_utxo_address(chain, address).is_ok_and(|output| stakes_from(&output.script_pubkey()))
 }
 
 /// A covenant member's signature over an unbonding transaction.

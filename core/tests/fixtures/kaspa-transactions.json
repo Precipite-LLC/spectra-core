@@ -1,0 +1,215 @@
+{
+  "source": "Transactions of Kaspa's main network as api.kaspa.org serves them (GET /transactions/{id}, 2026-12-26), without their signature scripts.",
+  "sequenceOne": {
+    "subnetwork_id": "0000000000000000000000000000000000000000",
+    "transaction_id": "2c0850646cd885ba0d36481384270f32bed2cc3b0af762702ef7dc4840fbc31e",
+    "hash": "0c75b3ca25f101a9959c04bd033be20addab6e1b2be1f51475400919a6735450",
+    "mass": "2036",
+    "payload": null,
+    "block_hash": [
+      "8cbed28700e2aa0936fc7d6bba77cd000dd56eecf403e9d2206d89de358002db"
+    ],
+    "block_time": 1798113646193,
+    "version": 0,
+    "is_accepted": true,
+    "accepting_block_hash": "bf6d4a18efd1672c5da7e181029df64ca1d25fffb9506deb98e3aec59e5cc051",
+    "accepting_block_blue_score": 624807226,
+    "accepting_block_time": 1798113647140,
+    "inputs": [
+      {
+        "transaction_id": "2c0850646cd885ba0d36481384270f32bed2cc3b0af762702ef7dc4840fbc31e",
+        "index": 0,
+        "previous_outpoint_hash": "4a36f35fe94cfb2d666c6ff37cc900a076ec86b85321664880103d4fd2dc40eb",
+        "previous_outpoint_index": "1",
+        "previous_outpoint_address": null,
+        "previous_outpoint_amount": null,
+        "sig_op_count": "1",
+        "compute_budget": null,
+        "covenant_id": null
+      }
+    ],
+    "outputs": [
+      {
+        "transaction_id": "2c0850646cd885ba0d36481384270f32bed2cc3b0af762702ef7dc4840fbc31e",
+        "index": 0,
+        "amount": 269043584508000,
+        "script_public_key": "20abd390172ecf16902f308386a91ac09ef80cfb36025559c566e0f6c898b63615ac",
+        "script_public_key_address": "kaspa:qz4a8yqh9m83dyp0xzpcd2g6cz00sr8mxcp92kw9vms0djyckcmp2aqt3xdgw",
+        "script_public_key_type": "pubkey",
+        "covenant_authorizing_input": null,
+        "covenant_id": null
+      },
+      {
+        "transaction_id": "2c0850646cd885ba0d36481384270f32bed2cc3b0af762702ef7dc4840fbc31e",
+        "index": 1,
+        "amount": 17836777447020,
+        "script_public_key": "206e9278897125ee01ca069855541a362105a6ed179f86efd974c40594e351b522ac",
+        "script_public_key_address": "kaspa:qphfy7yfwyj7uqw2q6v924q6xcsstfhdz70cdm7ewnzqt98r2x6jydujg6gle",
+        "script_public_key_type": "pubkey",
+        "covenant_authorizing_input": null,
+        "covenant_id": null
+      }
+    ]
+  },
+  "covenant": {
+    "subnetwork_id": "0000000000000000000000000000000000000000",
+    "transaction_id": "ba3f9dc5591d406eec9481f541344288a3514f78f943a87821ad87ad92144271",
+    "hash": "56019a6ea3be24173e4034147fdfdc410af261242214157e00719bd750899f45",
+    "mass": "16467",
+    "payload": null,
+    "block_hash": [
+      "b37af8d54a3434bfa4452c0378e1b3253e08368e233804157b7154a557c310a0"
+    ],
+    "block_time": 1797904085681,
+    "version": 1,
+    "is_accepted": true,
+    "accepting_block_hash": "782c4dc0ff320a1f3daa224ec314623f3ec2bc59c6b07032bad6d5a630be12bd",
+    "accepting_block_blue_score": 622711823,
+    "accepting_block_time": 1797904086232,
+    "inputs": [
+      {
+        "transaction_id": "ba3f9dc5591d406eec9481f541344288a3514f78f943a87821ad87ad92144271",
+        "index": 0,
+        "previous_outpoint_hash": "705617a06eb15d2c359d8ae34ece676d1772cbe2970be30174feb175fc3df848",
+        "previous_outpoint_index": "0",
+        "previous_outpoint_address": null,
+        "previous_outpoint_amount": null,
+        "sig_op_count": null,
+        "compute_budget": 100,
+        "covenant_id": "ee2128c03dfac7f6d74734bb3c879bd999434c47a55945b8a6daae2a1e4a21de"
+      },
+      {
+        "transaction_id": "ba3f9dc5591d406eec9481f541344288a3514f78f943a87821ad87ad92144271",
+        "index": 1,
+        "previous_outpoint_hash": "4a8aef4aa9fd1d2d42fd75c990bbdcbc198cea7dc4fac227ccbb792036cbb772",
+        "previous_outpoint_index": "2",
+        "previous_outpoint_address": null,
+        "previous_outpoint_amount": null,
+        "sig_op_count": null,
+        "compute_budget": 20,
+        "covenant_id": null
+      }
+    ],
+    "outputs": [
+      {
+        "transaction_id": "ba3f9dc5591d406eec9481f541344288a3514f78f943a87821ad87ad92144271",
+        "index": 0,
+        "amount": 100000000,
+        "script_public_key": "aa20cbe6e8e53f980257fc17761244706109b7208a8f786e81bd57202a320154750287",
+        "script_public_key_address": "kaspa:pr97d68987vqy4luzampy3rsvyymwgy23auxaqda2usz5vsp236sycc3nrgx3",
+        "script_public_key_type": "scripthash",
+        "covenant_authorizing_input": 0,
+        "covenant_id": "ee2128c03dfac7f6d74734bb3c879bd999434c47a55945b8a6daae2a1e4a21de"
+      },
+      {
+        "transaction_id": "ba3f9dc5591d406eec9481f541344288a3514f78f943a87821ad87ad92144271",
+        "index": 1,
+        "amount": 950141200,
+        "script_public_key": "206c39250c2add1e9f1b7b5544a21b454c3fd6aca3f7b9f904cdac06985698b828ac",
+        "script_public_key_address": "kaspa:qpkrjfgv9tw3a8cm0d25fgsmg4xrl44v50mmn7gyekkqdxzknzuzsxvf6k8wk",
+        "script_public_key_type": "pubkey",
+        "covenant_authorizing_input": null,
+        "covenant_id": null
+      }
+    ]
+  },
+  "payload": {
+    "subnetwork_id": "0000000000000000000000000000000000000000",
+    "transaction_id": "c1d656f06beec6585783ad1f354a48704ae52fc3d76fa3e962631328533d5bac",
+    "hash": "3a4b7527e83f0916ac98ea5bf4c947dca51b6f66a40de7fa9233582c07bc37c8",
+    "mass": "3092",
+    "payload": "4b53504101167b14f5dedab88b85707ce5f7f40c0377c458c9ef6dbe9d958d5b5de762c5d402046475736b",
+    "block_hash": [
+      "34edf4fe02b0dd317839c2f9536f71fa874f8fd2705423854409d65db889d003"
+    ],
+    "block_time": 1794807408518,
+    "version": 1,
+    "is_accepted": true,
+    "accepting_block_hash": "fc15f81e16cf99154f9b3f82be75e4d416d5ded7d20f085d6ff0b684814c596a",
+    "accepting_block_blue_score": 591763177,
+    "accepting_block_time": 1794807409375,
+    "inputs": [
+      {
+        "transaction_id": "c1d656f06beec6585783ad1f354a48704ae52fc3d76fa3e962631328533d5bac",
+        "index": 0,
+        "previous_outpoint_hash": "8dfa9b930fe16ad46f17ed2bebde745e10c59722a8526e857222fc1a89c5a7c5",
+        "previous_outpoint_index": "1",
+        "previous_outpoint_address": null,
+        "previous_outpoint_amount": null,
+        "sig_op_count": null,
+        "compute_budget": 20,
+        "covenant_id": null
+      }
+    ],
+    "outputs": [
+      {
+        "transaction_id": "c1d656f06beec6585783ad1f354a48704ae52fc3d76fa3e962631328533d5bac",
+        "index": 0,
+        "amount": 50000000,
+        "script_public_key": "aa20fc0e91eac3a8dc2ab06dc74c961a58b71c1a35fc7507133183b95b0af54d596787",
+        "script_public_key_address": "kaspa:pr7qay02cw5dc24sdhr5e9s6tzm3cx34l36swye3swu4kzh4f4vkwptdnqmdk",
+        "script_public_key_type": "scripthash",
+        "covenant_authorizing_input": null,
+        "covenant_id": null
+      },
+      {
+        "transaction_id": "c1d656f06beec6585783ad1f354a48704ae52fc3d76fa3e962631328533d5bac",
+        "index": 1,
+        "amount": 251224436,
+        "script_public_key": "206c39250c2add1e9f1b7b5544a21b454c3fd6aca3f7b9f904cdac06985698b828ac",
+        "script_public_key_address": "kaspa:qpkrjfgv9tw3a8cm0d25fgsmg4xrl44v50mmn7gyekkqdxzknzuzsxvf6k8wk",
+        "script_public_key_type": "pubkey",
+        "covenant_authorizing_input": null,
+        "covenant_id": null
+      }
+    ]
+  },
+  "unproven": {
+    "subnetwork_id": "0000000000000000000000000000000000000000",
+    "transaction_id": "7e76cfc4dfae54689a85b15aa3c6eba92d89ca318e57b2621b1c13bfb26d0032",
+    "hash": "4b5b049f90966c2066ccf8b2bdd2dfb5ff0c690525e73c66b6f20eb97de98580",
+    "mass": "2036",
+    "payload": null,
+    "block_hash": [
+      "bc79ccfa8c3ce5a5bdc11caa45edf048a31d9b527570523f36d1577fc044ede5"
+    ],
+    "block_time": 1649633516451,
+    "version": 0,
+    "is_accepted": true,
+    "inputs": [
+      {
+        "transaction_id": "7e76cfc4dfae54689a85b15aa3c6eba92d89ca318e57b2621b1c13bfb26d0032",
+        "index": 0,
+        "previous_outpoint_hash": "90c7352ada8749d21f213d4982c8e3da43679f0f8c4008762d1a269f91929886",
+        "previous_outpoint_index": "1",
+        "previous_outpoint_address": null,
+        "previous_outpoint_amount": null,
+        "sig_op_count": "1",
+        "compute_budget": null,
+        "covenant_id": null
+      }
+    ],
+    "outputs": [
+      {
+        "transaction_id": "7e76cfc4dfae54689a85b15aa3c6eba92d89ca318e57b2621b1c13bfb26d0032",
+        "index": 0,
+        "amount": 500000000,
+        "script_public_key": "20e5298ec5634b2c9dd3f800568bc9beefc1a252cb4f350662bd24e44b794d02c1ac",
+        "script_public_key_address": "kaspa:qrjjnrk9vd9je8wnlqq9dz7fhmhurgjjed8n2pnzh5jwgjmef5pvzd4vf0lu7",
+        "script_public_key_type": "pubkey",
+        "covenant_authorizing_input": null,
+        "covenant_id": null
+      },
+      {
+        "transaction_id": "7e76cfc4dfae54689a85b15aa3c6eba92d89ca318e57b2621b1c13bfb26d0032",
+        "index": 1,
+        "amount": 47499989655,
+        "script_public_key": "20bb88459f8d61077f7dfd9d61e291c3ed930d73918d1eeb766434f1bc0bf7fbc4ac",
+        "script_public_key_address": "kaspa:qzacs3vl34sswlmalkwkrc53c0kexrtnjxx3a6mkvs60r0qt7lauglmn08307",
+        "script_public_key_type": "pubkey",
+        "covenant_authorizing_input": null,
+        "covenant_id": null
+      }
+    ]
+  }
+}

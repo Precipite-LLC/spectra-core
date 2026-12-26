@@ -13,6 +13,7 @@
 
 use ciborium::value::Value;
 
+use crate::derivation::cardano::{CardanoAddress, address_text, decode_cardano_addr_bytes};
 use crate::derivation::cardano_script::NativeScript;
 use crate::registry::Chain;
 use crate::registry::cardano_asset::CardanoAssetId;
@@ -75,35 +76,21 @@ fn set(value: &Value) -> Result<&[Value], SendError> {
     }
 }
 
-/// An output's address as a person pastes it, taken only where the rule a
-/// recipient is held to (`validation::address`) takes it: a Shelley payment
-/// address (CIP-19 types 0 to 7) of `chain`'s network whose length fits its
-/// type, in bech32 under the network's prefix, or a Byron address (type 8,
-/// whose CBOR starts with the array header 0x82) of that network, in base58.
-/// A Shelley header naming the other network, or a Byron address naming
-/// another network's magic, is refused as another network's; anything else,
-/// a reward address included, as unread.
+/// An output's address as a person pastes it, one a recipient can be: a
+/// Shelley payment address or a Byron address of `chain`'s network. One of
+/// another network is refused as that; anything else, a reward address
+/// included, as unread.
 fn address(bytes: &[u8], chain: Chain) -> Result<String, SendError> {
-    let header = *bytes.first().ok_or_else(unread)?;
-    let mainnet = !chain.is_testnet();
-    let another_network = || SendError::invalid("This transaction is for another network.");
-    let text = if header >> 4 == 8 {
-        if !crate::derivation::cardano::byron_on(bytes, chain).map_err(|_| unread())? {
-            return Err(another_network());
-        }
-        bs58::encode(bytes).into_string()
-    } else {
-        if header >> 4 <= 7 && header & 0x0f == u8::from(!mainnet) {
-            return Err(another_network());
-        }
-        let hrp = bech32::Hrp::parse(if mainnet { "addr" } else { "addr_test" })
-            .map_err(SendError::invalid)?;
-        bech32::encode::<bech32::Bech32>(hrp, bytes).map_err(|_| unread())?
+    let address = match CardanoAddress::read(bytes) {
+        Ok(CardanoAddress::Reward { .. }) | Err(_) => return Err(unread()),
+        Ok(address) => address,
     };
-    if !crate::send::flow::is_valid_send_address(chain, text.clone()) {
-        return Err(unread());
+    if !address.is_on(chain) {
+        return Err(SendError::invalid(
+            "This transaction is for another network.",
+        ));
     }
-    Ok(text)
+    Ok(address_text(bytes)?)
 }
 
 /// Refused unless each output pays an address `address` takes, written as
@@ -113,11 +100,8 @@ pub(crate) fn payable(
     chain: Chain,
 ) -> Result<(), SendError> {
     for output in &prepared.outputs {
-        let bytes = crate::derivation::cardano::decode_cardano_addr_bytes(&output.address)
-            .map_err(|_| unread())?;
-        if address(&bytes, chain)? != output.address {
-            return Err(unread());
-        }
+        let bytes = decode_cardano_addr_bytes(&output.address).map_err(|_| unread())?;
+        address(&bytes, chain)?;
     }
     Ok(())
 }

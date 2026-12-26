@@ -15,6 +15,10 @@ async fn performs(service: &WalletService, wallet: &WalletState, action: WalletA
             matches!(service.receive_address(id, chain, false).await, Ok(Some(_)))
         }
         WalletAction::Stake => service.staking_owner(&id, chain).await.is_ok(),
+        WalletAction::StakingRewards => !service
+            .wallet_staking_rewards(id)
+            .await
+            .is_err_and(|error| error.to_string().contains("Only a Babylon Genesis account")),
         WalletAction::ScanBlocks => {
             matches!(service.monero_sync_status(id).await, Ok(Some(_)))
         }
@@ -211,31 +215,32 @@ fn position(action: WalletAction) -> usize {
         WalletAction::OpenInExplorer => 4,
         WalletAction::AddKeys => 5,
         WalletAction::Stake => 6,
-        WalletAction::ScanBlocks => 7,
-        WalletAction::ImportKeyImages => 8,
-        WalletAction::Proofs => 9,
-        WalletAction::Coins => 10,
-        WalletAction::HeldTokens => 11,
-        WalletAction::TokenApprovals => 12,
-        WalletAction::Nfts => 13,
-        WalletAction::Dapps => 14,
-        WalletAction::ShieldedFunds => 15,
-        WalletAction::MwebFunds => 16,
-        WalletAction::NetworkAccount => 17,
-        WalletAction::AccessKeys => 18,
-        WalletAction::TokenStorage => 19,
-        WalletAction::CoinObjects => 20,
-        WalletAction::TokenAccounts => 21,
-        WalletAction::TrustLines => 22,
-        WalletAction::GetTestCoins => 23,
-        WalletAction::SignMessage => 24,
-        WalletAction::VerifyMessage => 25,
-        WalletAction::AddToNetwork => 26,
-        WalletAction::Rename => 27,
-        WalletAction::RevealPhrase => 28,
-        WalletAction::RevealPassphrase => 29,
-        WalletAction::ExportKeys => 30,
-        WalletAction::Delete => 31,
+        WalletAction::StakingRewards => 7,
+        WalletAction::ScanBlocks => 8,
+        WalletAction::ImportKeyImages => 9,
+        WalletAction::Proofs => 10,
+        WalletAction::Coins => 11,
+        WalletAction::HeldTokens => 12,
+        WalletAction::TokenApprovals => 13,
+        WalletAction::Nfts => 14,
+        WalletAction::Dapps => 15,
+        WalletAction::ShieldedFunds => 16,
+        WalletAction::MwebFunds => 17,
+        WalletAction::NetworkAccount => 18,
+        WalletAction::AccessKeys => 19,
+        WalletAction::TokenStorage => 20,
+        WalletAction::CoinObjects => 21,
+        WalletAction::TokenAccounts => 22,
+        WalletAction::TrustLines => 23,
+        WalletAction::GetTestCoins => 24,
+        WalletAction::SignMessage => 25,
+        WalletAction::VerifyMessage => 26,
+        WalletAction::AddToNetwork => 27,
+        WalletAction::Rename => 28,
+        WalletAction::RevealPhrase => 29,
+        WalletAction::RevealPassphrase => 30,
+        WalletAction::ExportKeys => 31,
+        WalletAction::Delete => 32,
     }
 }
 

@@ -699,3 +699,46 @@ async fn a_refused_simulation_is_the_nodes_refusal() {
         other => panic!("{other:?}"),
     }
 }
+
+/// What a claim pays is what a Bitcoin staker's two gauges hold of the coin
+/// less what was withdrawn; the other kinds of staker's are not claimed with
+/// them. An account with no gauge is Babylon's "not found", and has earned
+/// nothing.
+#[tokio::test]
+async fn babylon_rewards_are_what_the_gauges_still_hold() {
+    use wiremock::{Mock, MockServer, ResponseTemplate, matchers::path};
+    let coins = |amount: &str| json!([{"denom": "ubbn", "amount": amount}]);
+    let read = |status: u16, body: Value| async move {
+        let server = MockServer::start().await;
+        Mock::given(path(format!(
+            "/babylon/incentive/address/{ADDRESS}/reward_gauge"
+        )))
+        .respond_with(ResponseTemplate::new(status).set_body_json(body))
+        .mount(&server)
+        .await;
+        CosmosClient::new(Arc::new(vec![server.uri()]))
+            .fetch_btc_staker_rewards(ADDRESS, "ubbn")
+            .await
+    };
+    let held = json!({"reward_gauges": {
+        "BTC_STAKER": {"coins": coins("5000000"), "withdrawn_coins": coins("1500000")},
+        "COSTAKER": {"coins": coins("250000"), "withdrawn_coins": []},
+        "FINALITY_PROVIDER": {"coins": coins("999"), "withdrawn_coins": []},
+    }});
+    assert_eq!(read(200, held).await.unwrap(), 3_750_000);
+    let other_coin = json!({"reward_gauges": {"BTC_STAKER": {
+        "coins": [{"denom": "ibc/27394FB0", "amount": "7"}], "withdrawn_coins": [],
+    }}});
+    assert_eq!(read(200, other_coin).await.unwrap(), 0);
+    let missing = json!({"code": 2, "message": "reward gauge not found", "details": []});
+    assert_eq!(read(500, missing).await.unwrap(), 0);
+    let down = json!({"code": 2, "message": "panic", "details": []});
+    assert!(read(500, down).await.is_err());
+    for broken in [
+        json!({"reward_gauges": {"BTC_STAKER": {"coins": coins("1"), "withdrawn_coins": coins("2")}}}),
+        json!({"reward_gauges": {"BTC_STAKER": {"coins": coins("-1"), "withdrawn_coins": []}}}),
+        json!({}),
+    ] {
+        assert!(read(200, broken.clone()).await.is_err(), "{broken}");
+    }
+}

@@ -592,7 +592,7 @@ impl WalletService {
         // pays both.
         let vsize = estimated_vsize(&prepared)?;
         let minimum = replacement_minimum_fee(&evicted, vsize);
-        if has_change && super::litecoin::fee_for_vsize(&rate, vsize)? < minimum {
+        if has_change && super::utxo::fee_for_vsize(&rate, vsize)? < minimum {
             return Err(SpectraBridgeError::refused(
                 "A replacement must pay at least %@ sat/vB.",
                 [minimum.div_ceil(vsize).to_string()],
@@ -1001,7 +1001,7 @@ impl WalletService {
         let FeePolicy::Rate(rate) = self.account_fee_policy(chain, Some(fee_rate)).await? else {
             return Err(SpectraBridgeError::invalid("Invalid fee rate"));
         };
-        if super::litecoin::fee_for_vsize(&rate, parent_vsize)? <= parent_fee {
+        if super::utxo::fee_for_vsize(&rate, parent_vsize)? <= parent_fee {
             return Err(SpectraBridgeError::invalid(
                 "The transaction already pays this fee rate",
             ));
@@ -1773,7 +1773,7 @@ impl WalletService {
         let db = self.bound_database().await?;
         let wallet = wallet_id.to_string();
         let sends = tokio::task::spawn_blocking(move || {
-            crate::wallet_db::readable_signed_sends_for_wallet(&db, chain, &wallet)
+            crate::wallet_db::stated_signed_sends_for_wallet(&db, chain, &wallet)
         })
         .await??;
         Ok(sends.iter().filter_map(OwnSend::of).collect())

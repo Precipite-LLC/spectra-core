@@ -19,9 +19,9 @@ use secp256k1::{Message, PublicKey, Secp256k1, SecretKey, ecdsa::Signature};
 
 use crate::api::xrpl_json_rpc::XrpSignerList;
 use crate::derivation::primitives::ByteReader;
-use crate::derivation::xrp::{account_id_of_key, address_of_account_id, decode_xrp_address};
+use crate::derivation::xrp::{account_id_of_key, address_of_account_id};
 use crate::send::error::SendError;
-use crate::send::xrp::{push_vl, sha512_half};
+use crate::send::xrp::{PaymentAmount, XrpFields, XrpTransaction, push_vl, sha512_half};
 
 /// A Payment of XRP, every field but the signatures.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -43,39 +43,22 @@ pub(crate) struct XrpSigner {
     pub signature: Vec<u8>,
 }
 
-fn drops(out: &mut Vec<u8>, header: u8, value: u64) -> Result<(), SendError> {
-    if value > 100_000_000_000_000_000 {
-        return Err(SendError::invalid(
-            "An XRP amount is past the ledger's limit.",
-        ));
-    }
-    out.push(header);
-    out.extend((0x4000_0000_0000_0000 | value).to_be_bytes());
-    Ok(())
-}
-
 impl XrpPayment {
-    /// The transaction's fields in canonical order; `signers` adds the
-    /// `Signers` array, which signing leaves out.
+    /// The transaction's fields in canonical order, its `SigningPubKey`
+    /// empty; `signers` adds the `Signers` array, which signing leaves out.
     fn fields(&self, signers: Option<&[XrpSigner]>) -> Result<Vec<u8>, SendError> {
-        let mut out = vec![0x12, 0x00, 0x00]; // TransactionType: Payment
-        out.push(0x22); // Flags
-        out.extend(0u32.to_be_bytes());
-        out.push(0x24); // Sequence
-        out.extend(self.sequence.to_be_bytes());
-        if let Some(tag) = self.destination_tag {
-            out.push(0x2e); // DestinationTag
-            out.extend(tag.to_be_bytes());
+        let mut out = XrpFields {
+            transaction: XrpTransaction::Payment {
+                amount: &PaymentAmount::Drops(self.amount_drops),
+                send_max: None,
+            },
+            account: self.account,
+            destination: Some((self.destination, self.destination_tag)),
+            fee_drops: self.fee_drops,
+            sequence: self.sequence,
+            last_ledger_sequence: self.last_ledger_sequence,
         }
-        out.extend([0x20, 0x1b]); // LastLedgerSequence
-        out.extend(self.last_ledger_sequence.to_be_bytes());
-        drops(&mut out, 0x61, self.amount_drops)?; // Amount
-        drops(&mut out, 0x68, self.fee_drops)?; // Fee
-        out.extend([0x73, 0x00]); // SigningPubKey: empty, as a multi-signed one has
-        out.push(0x81); // Account
-        push_vl(&mut out, &self.account);
-        out.push(0x83); // Destination
-        push_vl(&mut out, &self.destination);
+        .encode(&[], None)?;
         if let Some(signers) = signers.filter(|signers| !signers.is_empty()) {
             out.push(0xf3); // Signers
             for signer in signers {
@@ -290,13 +273,6 @@ pub(crate) fn signed_weight(
         .map(|address| list.weight_of(address))
         .sum();
     Ok((addresses, weight))
-}
-
-/// A classic address's account id.
-pub(crate) fn account_id(address: &str) -> Result<[u8; 20], SendError> {
-    decode_xrp_address(address)?
-        .try_into()
-        .map_err(|_| SendError::invalid("Not an XRP address."))
 }
 
 #[cfg(test)]

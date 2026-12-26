@@ -10,6 +10,7 @@ use zeroize::Zeroizing;
 use super::payload::SignedPayload;
 use super::stages::UtxoPreparedInput;
 use super::zcash::ZcashNetworkUpgrade;
+use crate::derivation::utxo_address::parse_utxo_address;
 use crate::registry::Chain;
 use crate::send::error::SendError;
 
@@ -313,9 +314,8 @@ impl PreparedAccountTransfer {
             .zip(keys)
             .map(|(input, key)| {
                 let secret = SecretKey::from_slice(key).map_err(SendError::invalid)?;
-                let script = &input.utxo.script_pubkey;
-                let taproot = script.len() == 34 && script[..2] == [0x51, 0x20];
-                Ok(if taproot {
+                let script = bitcoin::Script::from_bytes(&input.utxo.script_pubkey);
+                Ok(if script.is_p2tr() {
                     let tweaked = Keypair::from_secret_key(SECP256K1, &secret)
                         .tap_tweak(SECP256K1, None)
                         .to_keypair();
@@ -327,9 +327,8 @@ impl PreparedAccountTransfer {
             .collect::<Result<Vec<_>, SendError>>()?;
         let derived = super::silent_payment::output_keys(&outpoints, &secrets, &recipients)?;
         for (payment, key) in self.silent_payments.iter().zip(derived) {
-            let mut script = vec![0x51, 0x20];
-            script.extend(key.serialize());
-            outputs[payment.output].0 = script;
+            outputs[payment.output].0 =
+                bitcoin::ScriptBuf::new_p2tr_tweaked(key.dangerous_assume_tweaked()).into_bytes();
         }
         Ok(outputs)
     }
@@ -356,7 +355,7 @@ pub(crate) fn payment_script(
 /// and its Taproot key path where [`Chain::account_spends_witness`] says,
 /// and a Schnorr P2PK on Kaspa. Any other script is refused.
 pub(crate) fn source_script(chain: Chain, address: &str) -> Result<Vec<u8>, SendError> {
-    use crate::derivation::utxo_address::{ParsedUtxoAddress, parse_utxo_address};
+    use crate::derivation::types::BitcoinScriptType::{self, P2pkh, P2shP2wpkh, P2tr, P2wpkh};
     match chain.mainnet_counterpart() {
         Chain::Zcash => {
             let script = super::zcash_stages::address_script(address, chain)?;
@@ -368,26 +367,20 @@ pub(crate) fn source_script(chain: Chain, address: &str) -> Result<Vec<u8>, Send
         Chain::Decred => super::decred::sender_script(chain, address),
         Chain::Kaspa => super::kaspa::sender_script(chain, address),
         _ => {
-            let parsed = parse_utxo_address(chain, address)?;
-            let supported = match &parsed {
-                ParsedUtxoAddress::P2pkh(_) => true,
-                ParsedUtxoAddress::P2sh(_) => chain.account_spends_witness(0),
-                ParsedUtxoAddress::Witness {
-                    version: 0,
-                    program,
-                } => chain.account_spends_witness(0) && program.len() == 20,
-                ParsedUtxoAddress::Witness {
-                    version: 1,
-                    program,
-                } => chain.account_spends_witness(1) && program.len() == 32,
-                _ => false,
+            let script = parse_utxo_address(chain, address)?.script_pubkey();
+            let kind = BitcoinScriptType::from_script(bitcoin::Script::from_bytes(&script));
+            let supported = match kind {
+                Ok(P2pkh) => true,
+                Ok(P2shP2wpkh | P2wpkh) => chain.account_spends_witness(0),
+                Ok(P2tr) => chain.account_spends_witness(1),
+                Err(_) => false,
             };
             if !supported {
                 return Err(SendError::Invalid(
                     "UTXO source script is unsupported by its chain's account signer".into(),
                 ));
             }
-            Ok(parsed.script_pubkey())
+            Ok(script)
         }
     }
 }
@@ -404,9 +397,7 @@ pub(crate) fn recipient_script(chain: Chain, address: &str) -> Result<Vec<u8>, S
         Chain::Zcash => super::zcash_stages::address_script(address, chain),
         Chain::Decred => super::decred::recipient_script(chain, address),
         Chain::Kaspa => super::kaspa::recipient_script(chain, address),
-        _ => Ok(
-            crate::derivation::utxo_address::parse_utxo_address(chain, address)?.script_pubkey(),
-        ),
+        _ => Ok(parse_utxo_address(chain, address)?.script_pubkey()),
     }
 }
 

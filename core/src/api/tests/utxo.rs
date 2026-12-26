@@ -778,6 +778,40 @@ async fn an_understated_amount_is_refused_on_every_indexer_that_serves_transacti
     }
 }
 
+/// WhatsOnChain and Chronik serve a transaction's bytes too, and bytes that
+/// are another transaction's are refused.
+#[tokio::test]
+async fn whatsonchain_and_chronik_serve_the_transaction_named() {
+    let tx = paying(&p2pkh(3), 90_000);
+    let id = tx.compute_txid();
+    for (chain, api, path) in [
+        (Chain::BitcoinSV, Api::Whatsonchain, format!("/tx/{id}/hex")),
+        (Chain::Ecash, Api::Chronik, format!("/raw-tx/{id}")),
+    ] {
+        for served in [&tx, &paying(&p2pkh(3), 90_001)] {
+            let raw = bitcoin::consensus::serialize(served);
+            let answer = ResponseTemplate::new(200);
+            let answer = match api {
+                Api::Chronik => answer.set_body_bytes(crate::api::chronik::raw_tx_answer(raw)),
+                _ => answer.set_body_string(hex::encode(raw)),
+            };
+            let server = MockServer::start().await;
+            Mock::given(wiremock::matchers::path(path.clone()))
+                .respond_with(answer)
+                .mount(&server)
+                .await;
+            let client = UtxoClient::new(chain, vec![endpoint(api, &server)]);
+            let read = client.fetch_verified_transaction(txid(id)).await;
+            if served == &tx {
+                assert_eq!(read.unwrap().output, tx.output, "{chain}");
+            } else {
+                let refused = read.unwrap_err().to_string();
+                assert!(refused.contains("another txid"), "{chain}: {refused}");
+            }
+        }
+    }
+}
+
 /// A Dash special transaction's payload after its lock time and a
 /// Litecoin transaction in MWEB's extended format are in their ids as
 /// their networks hash them; anything after a plain transaction is

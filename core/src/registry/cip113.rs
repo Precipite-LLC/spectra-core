@@ -11,6 +11,7 @@
 //! at the registry script, marked by an NFT of the registry's policy named
 //! by the token's policy, whose inline datum is the node.
 
+use crate::derivation::cardano::{self, CardanoAddress, payment_address};
 use crate::derivation::error::DerivationError;
 
 /// One deployment: the `programmableLogicBase` script hash, every smart
@@ -52,40 +53,23 @@ impl Deployment {
         &self,
         address: &str,
     ) -> Result<Option<String>, DerivationError> {
-        let mainnet = address.starts_with("addr1");
-        if !mainnet && !address.starts_with("addr_test1") {
-            return Ok(None);
+        match CardanoAddress::parse(address)? {
+            CardanoAddress::Payment {
+                mainnet, payment, ..
+            } => payment_address(
+                cardano::Credential::Script(self.logic_base),
+                Some(payment),
+                mainnet,
+            )
+            .map(Some),
+            _ => Ok(None),
         }
-        let data = crate::derivation::cardano::decode_cardano_addr_bytes(address)?;
-        let header = *data
-            .first()
-            .ok_or_else(|| DerivationError::invalid("Empty Cardano address"))?;
-        let (kind, network) = (header >> 4, header & 0x0f);
-        let length_fits = match kind {
-            0..=3 => data.len() == 57,
-            4 | 5 => data.len() > 29,
-            6 | 7 => data.len() == 29,
-            _ => return Ok(None),
-        };
-        if !length_fits || (network == 1) != mainnet {
-            return Err(DerivationError::invalid("Invalid Cardano address"));
-        }
-        let owner_is_script = kind & 1 == 1;
-        let mut payload = Vec::with_capacity(57);
-        payload.push(if owner_is_script { 3 << 4 } else { 1 << 4 } | network);
-        payload.extend_from_slice(&self.logic_base);
-        payload.extend_from_slice(&data[1..29]);
-        let hrp = bech32::Hrp::parse(if mainnet { "addr" } else { "addr_test" })
-            .map_err(DerivationError::invalid)?;
-        bech32::encode::<bech32::Bech32>(hrp, &payload)
-            .map(Some)
-            .map_err(DerivationError::invalid)
     }
 
     /// The address every node of this deployment's registry sits at: the
     /// registry script's enterprise address.
     pub(crate) fn registry_address(&self, mainnet: bool) -> Result<String, DerivationError> {
-        crate::derivation::cardano::script_enterprise_address(&self.registry, mainnet)
+        payment_address(cardano::Credential::Script(self.registry), None, mainnet)
     }
 }
 

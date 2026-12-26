@@ -53,7 +53,7 @@ impl WalletService {
                 let decimals = if native {
                     Some(chain.native_decimals())
                 } else {
-                    client.fetch_coin_decimals(&coin_type).await
+                    client.coin_decimals(&coin_type).await.ok()
                 };
                 types.push(SuiCoinType {
                     symbol: if native {

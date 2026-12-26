@@ -25,6 +25,7 @@ use crate::api::horizon::StellarAccountSigners;
 use crate::api::horizon::StellarPaymentState;
 use crate::api::horizon::StellarSigners;
 use crate::send::payload::SignedPayload;
+use crate::send::stellar::StellarSignature;
 use crate::send::stellar_multisig::{self as stellar, OwnedMemo, StellarPayment};
 use crate::service::pending_status::UnlandedSend;
 use crate::store::state::WalletState;
@@ -123,7 +124,7 @@ fn signer_views(signers: &StellarSigners, signed: &[String]) -> Vec<MultisigSign
 
 fn decoded(
     session: &StellarSession,
-) -> Result<(StellarPayment, Vec<stellar::StellarSignature>), SpectraBridgeError> {
+) -> Result<(StellarPayment, Vec<StellarSignature>), SpectraBridgeError> {
     let bytes = STANDARD
         .decode(session.envelope.trim())
         .map_err(|_| SpectraBridgeError::invalid("Not a Stellar transaction envelope."))?;
@@ -337,7 +338,6 @@ impl WalletService {
                 .sequence
                 .checked_add(1)
                 .ok_or_else(|| SpectraBridgeError::failure("Sequence exhausted"))?,
-            min_time: 0,
             max_time: crate::store::now_unix() as u64 + lifetime,
             memo: OwnedMemo::of(crate::send::payment_memo::PaymentMemo::stellar(
                 spend.memo.as_ref(),

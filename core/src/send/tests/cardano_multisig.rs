@@ -330,6 +330,7 @@ fn a_spend_returns_every_native_asset_to_the_script() {
         coins_per_utxo_byte: number(&vector["coins_per_utxo_byte"]),
         max_tx_size: 16_384,
         max_value_size: 5_000,
+        stake_key_deposit: 2_000_000,
     };
     assert_eq!(
         crate::send::cardano::minimum_ada(&change.address, &change.assets, &params).unwrap(),

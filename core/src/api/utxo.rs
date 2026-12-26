@@ -815,9 +815,7 @@ impl Adapter {
         }
     }
 
-    /// A transaction's bytes, as the indexer serves them. WhatsOnChain
-    /// and Chronik index only networks whose signatures commit every amount
-    /// they spend and whose scripts carry no CashToken, and are not asked.
+    /// A transaction's bytes, as the indexer serves them.
     async fn fetch_raw_transaction(&self, txid: Txid) -> Result<Vec<u8>, ApiError> {
         match self {
             Adapter::Esplora(c) => c.fetch_raw_transaction(txid).await,
@@ -825,9 +823,8 @@ impl Adapter {
             Adapter::Blockcypher(c) => c.fetch_raw_transaction(txid).await,
             Adapter::Unisat(c) => c.fetch_raw_transaction(txid).await,
             Adapter::BchRest(c) => c.fetch_raw_transaction(txid).await,
-            Adapter::Whatsonchain(_) | Adapter::Chronik(_) => Err(ApiError::invalid(
-                "This indexer does not serve raw transactions",
-            )),
+            Adapter::Whatsonchain(c) => c.fetch_raw_transaction(txid).await,
+            Adapter::Chronik(c) => c.fetch_raw_transaction(txid).await,
         }
     }
 

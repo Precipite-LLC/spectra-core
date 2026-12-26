@@ -213,7 +213,10 @@ impl WalletService {
                 for id in &wallet_ids {
                     crate::secrets::wallet::delete(&*store, id)?;
                     if let Ok(shielded) = crate::wallet_db::zcash::zcash_db_path(&database, id) {
-                        crate::wallet_db::delete_sqlite_files(&shielded)?;
+                        tokio::task::spawn_blocking(move || {
+                            crate::wallet_db::zcash::delete_zcash_db(&shielded)
+                        })
+                        .await??;
                     }
                 }
                 tokio::task::spawn_blocking(move || {
@@ -700,7 +703,7 @@ impl WalletService {
                     // A Zcash wallet's shielded database holds its viewing
                     // keys and what they found, and goes with them.
                     if let Ok(path) = crate::wallet_db::zcash::zcash_db_path(&database, &id) {
-                        crate::wallet_db::delete_sqlite_files(&path).map_err(|error| {
+                        crate::wallet_db::zcash::delete_zcash_db(&path).map_err(|error| {
                             SpectraBridgeError::failure(format!(
                                 "wallet {id}: shielded data cleanup is pending and will be retried: {error}"
                             ))

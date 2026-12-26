@@ -226,8 +226,7 @@ impl AptosClient {
     }
 
     /// A token's own decimals, from its metadata object or its `CoinInfo<T>`.
-    /// `None` when it is unreadable.
-    pub async fn fetch_token_decimals(&self, identifier: &str) -> Option<u8> {
+    pub async fn fetch_token_decimals(&self, identifier: &str) -> Result<u8, ApiError> {
         let values = match AptosToken::parse(identifier) {
             AptosToken::Asset { metadata } => {
                 self.view(
@@ -241,7 +240,8 @@ impl AptosClient {
                 self.view("0x1::coin::decimals", &[coin_type], &[]).await
             }
         };
-        crate::api::checked_token_decimals(u128::from(returned_number(&values.ok()?)?)).ok()
+        let decimals = returned_number(&values?).or_decode("token decimals unavailable")?;
+        crate::api::checked_token_decimals(u128::from(decimals))
     }
 
     pub async fn fetch_account_info(&self, address: &str) -> Result<(u64, u64), ApiError> {

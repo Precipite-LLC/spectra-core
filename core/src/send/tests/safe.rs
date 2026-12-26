@@ -212,64 +212,360 @@ fn foreign_and_unverifiable_sessions_are_refused() {
     }
 }
 
+/// What `policy`'s review of `tx` comes to on Sepolia.
+fn reviewed(policy: &SafePolicy, safe: &EvmAddress, tx: &SafeTx) -> Result<SafeReview, SendError> {
+    let data = session_data(safe, 11_155_111, policy, tx, &[]);
+    review(policy, safe, 11_155_111, &data)
+}
+
 /// Whatever changes a Safe is the Safe calling itself (`authorized`), so a
-/// call to the Safe that carries data is refused whatever its selector. One
-/// with no data, which cancels a nonce, and a call to another contract are
-/// still reviewed.
+/// call to the Safe that carries data and is no change of its owners is
+/// refused whatever its selector, and one core knows is named for what it
+/// does. One with no data, which cancels a nonce, and a call to another
+/// contract are still reviewed, as no change.
 #[test]
-fn a_call_to_the_safe_itself_is_refused() {
+fn a_call_to_the_safe_itself_is_refused_unless_it_changes_the_owners() {
     use sha3::{Digest as _, Keccak256};
     let fixture = fixture();
     let safe = parse_address(fixture["safe"].as_str().unwrap()).unwrap();
-    let chain_id = fixture["transactions"][0]["chains"][0]["chain_id"]
-        .as_u64()
-        .unwrap();
     let policy = policy(&fixture, "1.4.1");
-    let reviewed = |tx: &SafeTx| {
-        review(
-            &policy,
-            &safe,
-            chain_id,
-            &session_data(&safe, chain_id, &policy, tx, &[]),
-        )
-    };
-    // The `authorized` functions of OwnerManager, ModuleManager,
-    // GuardManager and FallbackManager in safe-smart-account v1.3.0 and
-    // v1.4.1; v1.5.0's `setModuleGuard`; and `setSafeMethod`, which
-    // ExtensibleFallbackHandler allows when the Safe calls itself.
-    let signatures = [
-        "addOwnerWithThreshold(address,uint256)",
-        "removeOwner(address,address,uint256)",
-        "swapOwner(address,address,address)",
-        "changeThreshold(uint256)",
-        "enableModule(address)",
-        "disableModule(address,address)",
-        "setGuard(address)",
-        "setFallbackHandler(address)",
-        "setModuleGuard(address)",
-        "setSafeMethod(bytes4,bytes32)",
+    // The other `authorized` functions of safe-smart-account v1.3.0 and
+    // v1.4.1 (ModuleManager, GuardManager and FallbackManager); v1.5.0's
+    // `setModuleGuard`; and `setSafeMethod`, which ExtensibleFallbackHandler
+    // allows when the Safe calls itself.
+    let named = [
+        ("enableModule(address)", "enables a module"),
+        (
+            "disableModule(address,address)",
+            "disables one of the Safe's modules",
+        ),
+        ("setGuard(address)", "sets the Safe's guard"),
+        (
+            "setFallbackHandler(address)",
+            "sets the Safe's fallback handler",
+        ),
+        ("setModuleGuard(address)", "does not decode this call"),
+        ("setSafeMethod(bytes4,bytes32)", "does not decode this call"),
     ];
-    for signature in signatures {
+    for (signature, what) in named {
         let mut data = Keccak256::digest(signature.as_bytes())[..4].to_vec();
         for _ in 0..=signature.matches(',').count() {
             data.extend(address_word(&[0x66; 20]));
         }
-        let refusal = reviewed(&SafeTx::call(safe, 0, data, 7)).unwrap_err();
-        assert!(
-            refusal.to_string().contains("A call to the Safe itself"),
-            "{signature}: {refusal}"
+        let refusal = reviewed(&policy, &safe, &SafeTx::call(safe, 0, data, 7)).unwrap_err();
+        assert!(refusal.to_string().contains(what), "{signature}: {refusal}");
+    }
+    assert!(reviewed(&policy, &safe, &SafeTx::call(safe, 0, vec![0], 7)).is_err());
+    let cancelling = SafeTx::call(safe, 0, Vec::new(), 7);
+    // protocol-kit's ERC-20 transfer, to the token's contract.
+    for tx in [cancelling, tx(&fixture["transactions"][1])] {
+        assert_eq!(reviewed(&policy, &safe, &tx).unwrap().change, None);
+    }
+}
+
+/// Every change of owners or threshold is the calls protocol-kit makes, the
+/// owner before each read from the list the calls before it leave, and
+/// several of them are its batch: the same data and the same hash on both
+/// networks. Reviewed, each leaves the owners the contract would list.
+#[test]
+fn owner_changes_are_protocol_kits_and_read_back_as_what_they_leave() {
+    let fixture = fixture();
+    let safe = parse_address(fixture["safe"].as_str().unwrap()).unwrap();
+    let policy = policy(&fixture, "1.4.1");
+    let addresses = |value: &serde_json::Value| -> Vec<EvmAddress> {
+        value
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|owner| parse_address(owner.as_str().unwrap()).unwrap())
+            .collect()
+    };
+    let changes = fixture["owner_changes"].as_array().unwrap();
+    assert!(!changes.is_empty());
+    for vector in changes {
+        let name = &vector["name"];
+        let threshold = vector["threshold"].as_u64().unwrap();
+        let owners = addresses(&vector["owners"]);
+        let calls = owner_changes(&safe, &policy, &owners, threshold, 7).unwrap();
+        let expected: Vec<SafeTx> = vector["calls"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|call| SafeTx::call(safe, 0, bytes(&call["data"]), 7))
+            .collect();
+        assert_eq!(calls, expected, "{name}");
+        let tx = match calls.as_slice() {
+            [call] => call.clone(),
+            calls => {
+                let (contract, _) = batch_contracts("1.4.1")[0];
+                SafeTx::batch(contract, calls, 7)
+            }
+        };
+        assert_eq!(
+            (tx.to, tx.operation, &tx.data),
+            (
+                parse_address(vector["to"].as_str().unwrap()).unwrap(),
+                vector["operation"].as_u64().unwrap() as u8,
+                &bytes(&vector["data"])
+            ),
+            "{name}"
+        );
+        for network in vector["chains"].as_array().unwrap() {
+            assert_eq!(
+                tx.hash(network["chain_id"].as_u64().unwrap(), &safe)
+                    .to_vec(),
+                bytes(&network["safe_tx_hash"]),
+                "{name}"
+            );
+        }
+        let after = SafePolicy {
+            version: policy.version.clone(),
+            owners: addresses(&vector["owners_after"])
+                .iter()
+                .map(address_text)
+                .collect(),
+            threshold,
+        };
+        assert_eq!(
+            reviewed(&policy, &safe, &tx).unwrap().change,
+            Some(after),
+            "{name}"
         );
     }
-    assert!(reviewed(&SafeTx::call(safe, 0, vec![0], 7)).is_err());
-    assert!(reviewed(&SafeTx::call(safe, 0, Vec::new(), 7)).is_ok());
-    // protocol-kit's ERC-20 transfer, to the token's contract.
-    assert!(reviewed(&tx(&fixture["transactions"][1])).is_ok());
+    let kept = addresses(&serde_json::json!(policy.owners));
+    let refusal = owner_changes(&safe, &policy, &kept, 2, 7).unwrap_err();
+    assert_eq!(
+        refusal.to_string(),
+        "The account already has these signers and this threshold."
+    );
+}
+
+/// A change the contract would revert is refused, whichever its rule: the
+/// owner before is not the one the list has, the owner is there already or
+/// is one no Safe takes, or its owners could not meet the threshold; and so
+/// is one that carries a payment, or that is not written as the ABI has it.
+/// A batch is held to the list as its own earlier calls leave it.
+#[test]
+fn an_owner_change_the_safe_would_revert_is_refused() {
+    let fixture = fixture();
+    let safe = parse_address(fixture["safe"].as_str().unwrap()).unwrap();
+    let policy = policy(&fixture, "1.4.1");
+    let owners: Vec<EvmAddress> = policy
+        .owners
+        .iter()
+        .map(|owner| parse_address(owner).unwrap())
+        .collect();
+    let [p0, p1, p2] = owners[..] else { panic!() };
+    let new = [0x99; 20];
+    let count = |count: u32| BigUint::from(count);
+    let add = |owner, threshold| OwnerCall::Add {
+        owner,
+        threshold: count(threshold),
+    };
+    let remove = |previous, owner, threshold| OwnerCall::Remove {
+        previous,
+        owner,
+        threshold: count(threshold),
+    };
+    let swap = |previous, old, new| OwnerCall::Swap { previous, old, new };
+    let call = |call: OwnerCall| SafeTx::call(safe, 0, call.data(), 7);
+    let refusal = |tx: &SafeTx| reviewed(&policy, &safe, tx).unwrap_err().to_string();
+
+    let (unlisted, already, never, unmet) = (
+        "The Safe does not list",
+        "is already one of the Safe's owners",
+        "cannot be an owner of this Safe",
+        "is not one the Safe's",
+    );
+    let cases = [
+        // GS205, and an owner the list does not have at all.
+        (remove(p1, p1, 1), unlisted),
+        (remove(SENTINEL, p1, 1), unlisted),
+        (remove(p2, SENTINEL, 1), unlisted),
+        (remove(p0, new, 1), unlisted),
+        (swap(p0, p2, new), unlisted),
+        (swap(new, p0, [0x88; 20]), unlisted),
+        // GS204.
+        (add(p2, 2), already),
+        (swap(SENTINEL, p0, p1), already),
+        (swap(SENTINEL, p0, p0), already),
+        // GS203.
+        (add([0; 20], 2), never),
+        (add(SENTINEL, 2), never),
+        (add(safe, 2), never),
+        (swap(SENTINEL, p0, SENTINEL), never),
+        (swap(SENTINEL, p0, safe), never),
+        // GS201 and GS202.
+        (add(new, 0), unmet),
+        (add(new, 5), unmet),
+        (remove(SENTINEL, p0, 3), unmet),
+        (remove(SENTINEL, p0, 0), unmet),
+        (OwnerCall::Threshold(count(0)), unmet),
+        (OwnerCall::Threshold(count(4)), unmet),
+        (OwnerCall::Threshold(BigUint::from(1u8) << 64u8), unmet),
+    ];
+    for (change, why) in cases {
+        let refusal = refusal(&call(change.clone()));
+        assert!(refusal.contains(why), "{change:?}: {refusal}");
+    }
+
+    let threshold = call(OwnerCall::Threshold(count(3)));
+    let paying = SafeTx {
+        value: count(1),
+        ..threshold.clone()
+    };
+    assert!(refusal(&paying).contains("takes no payment"));
+    let with = |tx: &SafeTx, alter: &dyn Fn(&mut Vec<u8>)| {
+        let mut tx = tx.clone();
+        alter(&mut tx.data);
+        tx
+    };
+    let adding = call(add(new, 2));
+    for altered in [
+        with(&threshold, &|data: &mut Vec<u8>| data.push(0)),
+        with(&threshold, &|data: &mut Vec<u8>| data.truncate(4)),
+        with(&adding, &|data: &mut Vec<u8>| data[4] = 1),
+        with(&adding, &|data: &mut Vec<u8>| data.truncate(4 + 32)),
+    ] {
+        assert!(refusal(&altered).contains("cannot read this change"));
+    }
+
+    // Once `p0` is out, `p1` is first: the second call of each is right only
+    // for one list.
+    let (contract, _) = batch_contracts("1.4.1")[0];
+    let batch = |second: OwnerCall| {
+        SafeTx::batch(contract, &[call(remove(SENTINEL, p0, 1)), call(second)], 7)
+    };
+    assert!(refusal(&batch(remove(p0, p1, 1))).contains(unlisted));
+    let after = reviewed(&policy, &safe, &batch(remove(SENTINEL, p1, 1)))
+        .unwrap()
+        .change
+        .unwrap();
+    assert_eq!(
+        (after.owners, after.threshold),
+        (vec![address_text(&p2)], 1)
+    );
+}
+
+/// A new Safe is the one protocol-kit deploys, and ethers derives the
+/// address of: `Safe` on Ethereum and `SafeL2` elsewhere, the same setup
+/// call, factory call and `CREATE2` address. What `setup` would revert on is
+/// refused.
+#[test]
+fn a_deployment_is_protocol_kits() {
+    let fixture = fixture();
+    let deployments = fixture["deployments"].as_array().unwrap();
+    assert!(!deployments.is_empty());
+    for vector in deployments {
+        let owners: Vec<String> = serde_json::from_value(vector["owners"].clone()).unwrap();
+        let deployment = SafeDeployment::new(
+            vector["chain_id"].as_u64().unwrap(),
+            &owners,
+            vector["threshold"].as_u64().unwrap(),
+        )
+        .unwrap();
+        let address = |name: &str| parse_address(vector[name].as_str().unwrap()).unwrap();
+        assert_eq!(PROXY_FACTORY.address(), address("factory"));
+        assert_eq!(deployment.singleton().address(), address("singleton"));
+        assert_eq!(
+            deployment.salt_nonce().to_vec(),
+            bytes(&vector["salt_nonce"])
+        );
+        assert_eq!(deployment.initializer(), bytes(&vector["initializer"]));
+        assert_eq!(deployment.calldata(), bytes(&vector["data"]));
+        assert_eq!(deployment.address(), address("address"));
+        // The new Safe is one this wallet then accepts.
+        assert_eq!(
+            official_singleton(&deployment.singleton().address()),
+            Some(DEPLOYED_VERSION)
+        );
+    }
+    let owner = |byte: u8| address_text(&[byte; 20]);
+    let refused: [(&[String], u64); 6] = [
+        (&[], 1),
+        (&[owner(1)], 0),
+        (&[owner(1)], 2),
+        (&[owner(1), owner(1)], 1),
+        (&[owner(0)], 1),
+        (&[owner(1), address_text(&SENTINEL)], 1),
+    ];
+    for (owners, threshold) in refused {
+        assert!(
+            SafeDeployment::new(1, owners, threshold).is_err(),
+            "{threshold} of {owners:?}"
+        );
+    }
+}
+
+/// The contracts a deployment and a batch are checked against are the ones
+/// `safe-deployments` lists, each with its code's hash.
+#[test]
+fn the_official_contracts_are_safe_deployments_own() {
+    let contracts: serde_json::Value =
+        serde_json::from_str(include_str!("../../../tests/fixtures/safe-contracts.json")).unwrap();
+    for (name, contract) in [
+        ("safe_proxy_factory", PROXY_FACTORY),
+        ("safe_l2", SAFE_L2_SINGLETON),
+        ("compatibility_fallback_handler", FALLBACK_HANDLER),
+    ] {
+        let official = &contracts[name];
+        assert_eq!(
+            address_text(&contract.address()),
+            official["address"].as_str().unwrap().to_ascii_lowercase()
+        );
+        assert_eq!(
+            hex::encode(keccak256(&bytes(&official["code"]))),
+            contract.code_hash,
+            "{name}"
+        );
+    }
+    // What creates a proxy: the factory's code for one, then the singleton.
+    let creation = bytes(&contracts["proxy_creation_code"]);
+    for (singleton, hash) in [
+        (SAFE_SINGLETON, SAFE_INIT_CODE_HASH),
+        (SAFE_L2_SINGLETON, SAFE_L2_INIT_CODE_HASH),
+    ] {
+        let mut code = creation.clone();
+        code.extend(address_word(&singleton.address()));
+        assert_eq!(hex::encode(keccak256(&code)), hash);
+    }
+    let fixture = fixture();
+    let listed = fixture["batch_contracts"].as_object().unwrap();
+    assert_eq!(listed.len(), BATCH_CONTRACTS.len());
+    for (address, kind) in listed {
+        let contract = BATCH_CONTRACTS
+            .iter()
+            .find(|contract| {
+                address_text(&constant_address(contract.address)) == address.to_ascii_lowercase()
+            })
+            .unwrap_or_else(|| panic!("{address}"));
+        assert_eq!(kind["version"], contract.version);
+        assert_eq!(
+            kind["contract"] == "MultiSendCallOnly",
+            contract.call_only,
+            "{address}"
+        );
+        assert_eq!(kind["code_hash"], format!("0x{}", contract.code_hash));
+    }
+    // A Safe's own version comes first, and no batch goes through a contract
+    // that would delegate a call of it.
+    for version in ["1.3.0", "1.4.1"] {
+        let ordered = batch_contracts(version);
+        assert_eq!(ordered.len(), 5);
+        let first = address_text(&ordered[0].0);
+        let (_, kind) = listed
+            .iter()
+            .find(|(address, _)| address.to_ascii_lowercase() == first)
+            .unwrap();
+        assert_eq!(kind["version"], version);
+    }
 }
 
 /// A delegate call to any of Safe's own batch contracts is the plain calls
 /// protocol-kit packed into it. One to another contract, one that carries a
-/// value, one with a delegate call inside, one that calls the Safe itself and
-/// one not written as the ABI has it are refused.
+/// value, one with a delegate call inside, one with a call to the Safe itself
+/// that is no change of its owners and one not written as the ABI has it are
+/// refused.
 #[test]
 fn a_batch_is_the_plain_calls_it_makes_or_is_refused() {
     let fixture = fixture();
@@ -286,8 +582,9 @@ fn a_batch_is_the_plain_calls_it_makes_or_is_refused() {
             SafeTx::call(to, value, bytes(&call["data"]), batch.nonce)
         })
         .collect();
+    // The same calls, packed here.
+    assert_eq!(SafeTx::batch(batch.to, &expected, batch.nonce), batch);
     let contracts = fixture["batch_contracts"].as_object().unwrap();
-    assert_eq!(contracts.len(), BATCH_CONTRACTS.len());
     for contract in contracts.keys() {
         let to = parse_address(contract).unwrap();
         let batch = SafeTx {
@@ -332,7 +629,7 @@ fn a_batch_is_the_plain_calls_it_makes_or_is_refused() {
     assert!(refusal(&delegating).contains("A delegate call"));
     // The second call, which carries data, follows the first's 85 bytes.
     let inward = with(&|data: &mut Vec<u8>| data[FIRST + 86..FIRST + 106].copy_from_slice(&safe));
-    assert!(refusal(&inward).contains("A call to the Safe itself"));
+    assert!(refusal(&inward).contains("does not decode this call to the Safe itself"));
     let malformed: [(&str, &dyn Fn(&mut Vec<u8>)); 6] = [
         ("cut short", &|data: &mut Vec<u8>| {
             data.truncate(data.len() - 32)

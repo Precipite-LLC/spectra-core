@@ -94,6 +94,22 @@ async fn performs(service: &WalletService, wallet: &WalletState, action: WalletA
                         .contains("Only an EVM, Cardano or Bitcoin wallet")
                 })
         }
+        // The list is the indexer's; a test asks only for the refusal of a
+        // network without BRC-20.
+        WalletAction::Brc20Transfers => !service.brc20_transfers(id).await.is_err_and(|error| {
+            error
+                .to_string()
+                .contains("Only a Bitcoin or Fractal Bitcoin wallet")
+        }),
+        // What it deploys is read from a node; a test asks only for the
+        // refusal of the network and of a wallet without keys.
+        WalletAction::DeploySafe => !service
+            .build_safe_deployment(id, Vec::new(), 1)
+            .await
+            .is_err_and(|error| {
+                let error = error.to_string();
+                error.contains("does not deploy a Safe") || error.contains("watch-only")
+            }),
         // Whether the page is connected is core's own record: a refusal is
         // the wallet's, not the network's.
         WalletAction::Dapps => !matches!(
@@ -223,24 +239,26 @@ fn position(action: WalletAction) -> usize {
         WalletAction::HeldTokens => 12,
         WalletAction::TokenApprovals => 13,
         WalletAction::Nfts => 14,
-        WalletAction::Dapps => 15,
-        WalletAction::ShieldedFunds => 16,
-        WalletAction::MwebFunds => 17,
-        WalletAction::NetworkAccount => 18,
-        WalletAction::AccessKeys => 19,
-        WalletAction::TokenStorage => 20,
-        WalletAction::CoinObjects => 21,
-        WalletAction::TokenAccounts => 22,
-        WalletAction::TrustLines => 23,
-        WalletAction::GetTestCoins => 24,
-        WalletAction::SignMessage => 25,
-        WalletAction::VerifyMessage => 26,
-        WalletAction::AddToNetwork => 27,
-        WalletAction::Rename => 28,
-        WalletAction::RevealPhrase => 29,
-        WalletAction::RevealPassphrase => 30,
-        WalletAction::ExportKeys => 31,
-        WalletAction::Delete => 32,
+        WalletAction::Brc20Transfers => 15,
+        WalletAction::Dapps => 16,
+        WalletAction::DeploySafe => 17,
+        WalletAction::ShieldedFunds => 18,
+        WalletAction::MwebFunds => 19,
+        WalletAction::NetworkAccount => 20,
+        WalletAction::AccessKeys => 21,
+        WalletAction::TokenStorage => 22,
+        WalletAction::CoinObjects => 23,
+        WalletAction::TokenAccounts => 24,
+        WalletAction::TrustLines => 25,
+        WalletAction::GetTestCoins => 26,
+        WalletAction::SignMessage => 27,
+        WalletAction::VerifyMessage => 28,
+        WalletAction::AddToNetwork => 29,
+        WalletAction::Rename => 30,
+        WalletAction::RevealPhrase => 31,
+        WalletAction::RevealPassphrase => 32,
+        WalletAction::ExportKeys => 33,
+        WalletAction::Delete => 34,
     }
 }
 

@@ -1787,6 +1787,31 @@
    "checked": "2026-12-25"
   },
   {
+   "id": "BTC-18",
+   "area": "Bitcoin send path and Babylon staking",
+   "finding": "A wallet's BRC-20 balances were read as amounts in the token's smallest unit, though UniSat states whole tokens, so a holding showed a fraction of what the wallet held and one with decimal places failed the list; they are now read as the decimals they are. (`core/src/api/unisat_open_api.rs`)",
+   "where": [
+    "core/src/api/unisat_open_api.rs"
+   ],
+   "severity": "information",
+   "state": "fixed",
+   "open_item": null,
+   "checked": "2026-12-26"
+  },
+  {
+   "id": "BTC-19",
+   "area": "Bitcoin send path and Babylon staking",
+   "finding": "An inscription that is a live BRC-20 transfer could be sent as an NFT, by a review that did not say it moves tokens to whoever receives it. The NFT send now refuses one the indexer lists, and names the token and the amount (`listed_brc20_transfer`).",
+   "where": [
+    "core/src/service/wallet_nfts.rs",
+    "core/src/service/wallet_brc20.rs"
+   ],
+   "severity": "funds",
+   "state": "fixed",
+   "open_item": null,
+   "checked": "2026-12-26"
+  },
+  {
    "id": "UTXO-1",
    "area": "UTXO networks other than Bitcoin",
    "finding": "Kaspa's fee was counted over a size of 62 bytes of overhead and 119 per input where rusty-kaspa's transaction_estimated_serialized_size gives 94 and 118, so a spend with fewer than 32 inputs paid less than the node's minimum and was refused on submission; the sizes are now rusty-kaspa's, and its test still asserts numbers entered by hand, not an SDK's mass. The mass of a spend to each kind of address is now held to kaspa-wasm's.",
@@ -4399,6 +4424,30 @@
    "state": "not-a-defect",
    "open_item": null,
    "checked": "2026-12-23"
+  },
+  {
+   "id": "DEP-rpassword",
+   "area": "Dependency advisories",
+   "finding": "`rpassword` 7.4.0: GHSA-2p6r-x3vv-xqm2 (a password typed at the prompt stays in the terminal's input when the process is killed, and shows once echo is back). Compatible fix: 7.5.0, which does not build on macOS; now 7.5.5. Compiled, in the CLI alone.",
+   "where": [
+    "Cargo.lock"
+   ],
+   "severity": "privacy",
+   "state": "fixed",
+   "open_item": null,
+   "checked": "2026-12-26"
+  },
+  {
+   "id": "DEP-serde_with",
+   "area": "Dependency advisories",
+   "finding": "`serde_with` 3.19.0: GHSA-7gcf-g7xr-8hxj (`KeyValueMap` panics serializing an empty entry). Compatible fix: 3.21.0; now 3.21.0. Compiled, under the Zcash crates and Arti.",
+   "where": [
+    "Cargo.lock"
+   ],
+   "severity": "availability",
+   "state": "fixed",
+   "open_item": null,
+   "checked": "2026-12-26"
   },
   {
    "id": "DEP-spin",

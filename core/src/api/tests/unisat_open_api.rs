@@ -495,3 +495,161 @@ async fn a_broadcast_posts_the_hex_and_reads_the_txid() {
         Err(ApiError::Rejected(_))
     ));
 }
+
+/// A BRC-20 balance is stated in whole tokens with a point, and read in the
+/// token's smallest unit: what is held, and what of it transfer
+/// inscriptions set aside. One with more places than the token has is
+/// refused. The shape is `/address/{address}/brc20/summary`'s on 2026-12-26.
+#[tokio::test]
+async fn brc20_balances_are_whole_tokens_read_in_the_smallest_unit() {
+    let (server, client) = unisat().await;
+    let listed = |overall: &str, decimal: u8| {
+        serde_json::json!({"code": 0, "msg": "ok", "data": {"start": 0, "total": 1, "detail": [{
+            "ticker": "ordi", "overallBalance": overall, "transferableBalance": "1.5",
+            "availableBalance": "0", "decimal": decimal, "selfMint": false,
+        }]}})
+    };
+    serve(
+        &server,
+        &format!("/address/{HOLDER}/brc20/summary"),
+        listed("1784860.87027751", 18),
+    )
+    .await;
+    let held = client.fetch_address_brc20(HOLDER).await.unwrap();
+    assert_eq!(
+        held.items,
+        [Brc20Balance {
+            ticker: "ordi".into(),
+            decimals: 18,
+            overall: 1_784_860_870_277_510_000_000_000,
+            transferable: 1_500_000_000_000_000_000,
+        }]
+    );
+    let (server, client) = unisat().await;
+    serve(
+        &server,
+        &format!("/address/{HOLDER}/brc20/summary"),
+        listed("1.234", 2),
+    )
+    .await;
+    assert!(client.fetch_address_brc20(HOLDER).await.is_err());
+}
+
+/// A ticker is asked for in any case and answered as deployed, one with
+/// characters a path does not carry percent-encoded; one the indexer does
+/// not list is none, which is told from a refusal; another ticker's answer
+/// is refused. The shapes are the API's on 2026-12-26.
+#[tokio::test]
+async fn a_brc20_ticker_is_answered_as_deployed_or_not_at_all() {
+    let (server, client) = unisat().await;
+    let info = |ticker: &str, decimal: u8| {
+        serde_json::json!({"code": 0, "msg": "ok", "data": {
+            "ticker": ticker, "decimal": decimal, "selfMint": false,
+        }})
+    };
+    serve(&server, "/brc20/nope/info", info("NOPE", 18)).await;
+    serve(&server, "/brc20/%F0%9F%8D%8A/info", info("🍊", 3)).await;
+    serve(&server, "/brc20/pepe/info", info("ordi", 18)).await;
+    serve(&server, "/brc20/deep/info", info("deep", 19)).await;
+    serve(
+        &server,
+        "/brc20/zzzz/info",
+        serde_json::json!({"code": 10003, "msg": "ticker invalid", "data": null}),
+    )
+    .await;
+    serve(
+        &server,
+        "/brc20/busy/info",
+        serde_json::json!({"code": -2006, "msg": "Reached the limit", "data": null}),
+    )
+    .await;
+    let token = |ticker: &str, decimals| {
+        Some(Brc20Token {
+            ticker: ticker.into(),
+            decimals,
+        })
+    };
+    assert_eq!(
+        client.fetch_brc20_token("nope").await.unwrap(),
+        token("NOPE", 18)
+    );
+    assert_eq!(
+        client.fetch_brc20_token("🍊").await.unwrap(),
+        token("🍊", 3)
+    );
+    assert_eq!(client.fetch_brc20_token("zzzz").await.unwrap(), None);
+    assert!(client.fetch_brc20_decimals("zzzz").await.is_err());
+    for refused in ["pepe", "deep", "busy"] {
+        assert!(
+            client.fetch_brc20_token(refused).await.is_err(),
+            "{refused}"
+        );
+    }
+}
+
+/// What an address can still inscribe is the lower of what the indexer
+/// states with unconfirmed transactions and without, and its transfer
+/// inscriptions are read with their amounts; one of another token or of
+/// another kind is refused. The shapes are the API's on 2026-12-26.
+#[tokio::test]
+async fn an_address_states_what_it_can_inscribe_and_what_it_has() {
+    let (server, client) = unisat().await;
+    let token = Brc20Token {
+        ticker: "ordi".into(),
+        decimals: 18,
+    };
+    let whole = 1_000_000_000_000_000_000u128;
+    let id = |byte: &str| format!("{}i0", byte.repeat(32));
+    serve(
+        &server,
+        &format!("/address/{HOLDER}/brc20/ordi/info"),
+        serde_json::json!({"code": 0, "msg": "ok", "data": {
+            "ticker": "ORDI", "overallBalance": "12.5", "transferableBalance": "2.5",
+            "transferableCount": 2, "availableBalance": "10",
+            "availableBalanceSafe": "7", "availableBalanceUnSafe": "3",
+        }}),
+    )
+    .await;
+    assert_eq!(
+        client.fetch_brc20_available(HOLDER, &token).await.unwrap(),
+        7 * whole
+    );
+    let route = format!("/address/{HOLDER}/brc20/ordi/transferable-inscriptions");
+    let listed = |op: &str, tick: &str| {
+        serde_json::json!({"code": 0, "msg": "ok", "data": {
+            "height": 100, "total": 2, "start": 0, "detail": [
+                {"data": {"op": "transfer", "tick": "ordi", "amt": "2", "decimal": "18"},
+                 "inscriptionNumber": 5, "inscriptionId": id("aa"), "satoshi": 546,
+                 "confirmations": 3},
+                {"data": {"op": op, "tick": tick, "amt": "0.5", "decimal": "18"},
+                 "inscriptionNumber": 6, "inscriptionId": id("bb"), "satoshi": 546,
+                 "confirmations": 0},
+            ],
+        }})
+    };
+    serve(&server, &route, listed("transfer", "Ordi")).await;
+    let transfers = client.fetch_brc20_transfers(HOLDER, &token).await.unwrap();
+    assert!(transfers.complete);
+    assert_eq!(
+        transfers.items,
+        [
+            Brc20Transfer {
+                inscription: id("aa"),
+                number: 5,
+                amount: 2 * whole,
+                confirmed: true,
+            },
+            Brc20Transfer {
+                inscription: id("bb"),
+                number: 6,
+                amount: whole / 2,
+                confirmed: false,
+            },
+        ]
+    );
+    for (op, tick) in [("mint", "ordi"), ("transfer", "sats")] {
+        let (server, client) = unisat().await;
+        serve(&server, &route, listed(op, tick)).await;
+        assert!(client.fetch_brc20_transfers(HOLDER, &token).await.is_err());
+    }
+}

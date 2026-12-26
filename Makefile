@@ -1,6 +1,6 @@
 SHELL := /bin/bash
 
-.PHONY: fmt lint check-icons test test-cli apple android clean
+.PHONY: fmt lint check-icons check-advisories test test-cli apple android clean
 
 # ── Verification ────────────────────────────────────────────────────
 # Four targets, each run by name: lint, test, test-cli and check-icons.
@@ -22,6 +22,12 @@ fmt:
 
 check-icons:
 	scripts/normalize-icons.sh --check
+
+# Asks OSV whether a crate in Cargo.lock has a published advisory, so it needs
+# the network and its answer changes with no change here: run it when the lock
+# file changes and before a release.
+check-advisories:
+	python3 -B scripts/check-advisories.py
 
 test:
 	cargo test

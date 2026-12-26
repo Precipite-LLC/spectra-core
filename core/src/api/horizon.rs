@@ -411,10 +411,17 @@ impl StellarSigners {
             .sum()
     }
 
-    /// The weight a payment needs: the medium threshold, and at least one
-    /// signature's.
+    /// The weight a payment needs: the medium threshold, the low one that
+    /// every transaction is held to, and at least one signature's.
     pub(crate) fn payment_threshold(&self) -> u64 {
-        self.medium.max(1)
+        self.medium.max(self.low).max(1)
+    }
+
+    /// The weight a change of signers or a merge needs: the high threshold,
+    /// the low one that every transaction is held to, and at least one
+    /// signature's.
+    pub(crate) fn change_threshold(&self) -> u64 {
+        self.high.max(self.low).max(1)
     }
 }
 

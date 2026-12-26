@@ -7,6 +7,7 @@
     "A DecoratedSignature is hint (the last 4 bytes of the signer public key) and the 64-byte ed25519 signature of hash. envelope_p0_p1_xdr carries P0 then P1; envelope_p1_only_xdr carries P1 alone (weight 1, below the medium threshold 2).",
     "Thresholds and signer weights: https://developers.stellar.org/docs/learn/fundamentals/transactions/signatures-multisig",
     "Horizon account: https://developers.stellar.org/docs/data/apis/horizon/api-reference/resources/accounts/object and https://developers.stellar.org/docs/data/apis/horizon/api-reference/retrieve-an-account (example: stellar/stellar-docs openapi/horizon/components/examples/responses/Accounts/RetrieveAnAccount.yml). Field order, the string sequence and omitempty fields follow protocols/horizon Account in stellar/go-stellar-sdk; signers are ordered by key and include the master key while its weight is above zero (stellar-horizon internal/db2/history/account_signers.go, internal/resourceadapter/account_entry.go), and paging_token is the account ID there although the docs example shows \"\".",
+    "issued_payments and signer_changes: envelope_xdr carries the signatures of signers in that order. A SetOptions with several fields is one operation; the fee is builder_fee for each operation.",
     "Horizon ledger numbers, times and the balance are placeholders, not real ledger data. subentry_count 2 is the two added signers."
   ],
   "derivation_path": "m/44'/148'/0'",
@@ -136,6 +137,302 @@
       ],
       "envelope_p0_p1_xdr": "AAAAAgAAAAB2kdhQSKzE7QhdkGHOCUi7333mqSt5Cq8kHTG33KpCOAAAAMgAAAAcvpkaFQAAAAEAAAAAAAAAAAAAAABo54YQAAAAAQAAAARyZW50AAAAAQAAAAAAAAABAAAAADDlrXRGScHlgQ6yFRg0DlaHYp65V238wX6rkewBbcVuAAAAAAAAAAAF9eEAAAAAAAAAAALcqkI4AAAAQJ6F4P0Junp4Kp1c7UZcYkA19J/k8xfgV+iAcneKw2WrgrJvcO7grJrC5hmXd5cByX1+COjv4pWU66AQlJPjCwPsyMkWAAAAQD5yoz4LnFeEgJfWjMRqcxuUtatRQK5fe6RDq/1spg6pKKpU/HKRpXU83Mq0lVzdg6TK5la/WodOkkkzxcJswAM=",
       "envelope_p1_only_xdr": "AAAAAgAAAAB2kdhQSKzE7QhdkGHOCUi7333mqSt5Cq8kHTG33KpCOAAAAMgAAAAcvpkaFQAAAAEAAAAAAAAAAAAAAABo54YQAAAAAQAAAARyZW50AAAAAQAAAAAAAAABAAAAADDlrXRGScHlgQ6yFRg0DlaHYp65V238wX6rkewBbcVuAAAAAAAAAAAF9eEAAAAAAAAAAAHsyMkWAAAAQD5yoz4LnFeEgJfWjMRqcxuUtatRQK5fe6RDq/1spg6pKKpU/HKRpXU83Mq0lVzdg6TK5la/WodOkkkzxcJswAM="
+    }
+  ],
+  "issued_payments": [
+    {
+      "asset": "USDC:GBBWHEZC4L5ATI7RHDC7QEY5MMY7Z7BJUNA5VEI67GLGZQLBR3HJPKQI",
+      "destination": "GAYOLLLUIZE4DZMBB2ZBKGBUBZLIOYU6XFLW37GBP2VZD3ABNXCW4BVA",
+      "amount": "12.5",
+      "amount_stroops": "125000000",
+      "seq_num": "123456789013",
+      "xdr_fee": 200,
+      "time_bounds": {
+        "minTime": 0,
+        "maxTime": 1760003600
+      },
+      "unsigned_envelope_xdr": "AAAAAgAAAAB2kdhQSKzE7QhdkGHOCUi7333mqSt5Cq8kHTG33KpCOAAAAMgAAAAcvpkaFQAAAAEAAAAAAAAAAAAAAABo54YQAAAAAAAAAAEAAAAAAAAAAQAAAAAw5a10RknB5YEOshUYNA5Wh2KeuVdt/MF+q5HsAW3FbgAAAAFVU0RDAAAAAENjkyLi+gmj8TjF+BMdYzH8/CmjQdqRHvmWbMFhjs6XAAAAAAdzWUAAAAAAAAAAAA==",
+      "hash": "3634449535030b59493c61916818202478ff7d14ad18a116b5c0bec314a1c665",
+      "signers": [
+        "p0",
+        "p1"
+      ],
+      "envelope_xdr": "AAAAAgAAAAB2kdhQSKzE7QhdkGHOCUi7333mqSt5Cq8kHTG33KpCOAAAAMgAAAAcvpkaFQAAAAEAAAAAAAAAAAAAAABo54YQAAAAAAAAAAEAAAAAAAAAAQAAAAAw5a10RknB5YEOshUYNA5Wh2KeuVdt/MF+q5HsAW3FbgAAAAFVU0RDAAAAAENjkyLi+gmj8TjF+BMdYzH8/CmjQdqRHvmWbMFhjs6XAAAAAAdzWUAAAAAAAAAAAtyqQjgAAABAKZ/QWcuC+8ptkGC3dY/znwhZnMmmkPIn+DEjmZuO2FQJwrV5gZ3RuZKuLbuef7bti7FhCes5UC0luOBYlkd3AuzIyRYAAABAsXfR1QBFNRI3WxVceoJ0s6S9Ub0Uyxi6Viuo4JhSDHJ5Wk8cLdzBHbV2mEIZmeA03W5Z78Gb68MP8oCwnp9YDA=="
+    },
+    {
+      "asset": "Spectra12345:GBBWHEZC4L5ATI7RHDC7QEY5MMY7Z7BJUNA5VEI67GLGZQLBR3HJPKQI",
+      "destination": "GAYOLLLUIZE4DZMBB2ZBKGBUBZLIOYU6XFLW37GBP2VZD3ABNXCW4BVA",
+      "amount": "0.0000001",
+      "amount_stroops": "1",
+      "seq_num": "123456789013",
+      "xdr_fee": 200,
+      "time_bounds": {
+        "minTime": 0,
+        "maxTime": 1760003600
+      },
+      "unsigned_envelope_xdr": "AAAAAgAAAAB2kdhQSKzE7QhdkGHOCUi7333mqSt5Cq8kHTG33KpCOAAAAMgAAAAcvpkaFQAAAAEAAAAAAAAAAAAAAABo54YQAAAAAAAAAAEAAAAAAAAAAQAAAAAw5a10RknB5YEOshUYNA5Wh2KeuVdt/MF+q5HsAW3FbgAAAAJTcGVjdHJhMTIzNDUAAAAAQ2OTIuL6CaPxOMX4Ex1jMfz8KaNB2pEe+ZZswWGOzpcAAAAAAAAAAQAAAAAAAAAA",
+      "hash": "f66c6c863592fdc634503874cf74664793bdfd41943220bdfa68e29ecc08873e",
+      "signers": [
+        "p0",
+        "p1"
+      ],
+      "envelope_xdr": "AAAAAgAAAAB2kdhQSKzE7QhdkGHOCUi7333mqSt5Cq8kHTG33KpCOAAAAMgAAAAcvpkaFQAAAAEAAAAAAAAAAAAAAABo54YQAAAAAAAAAAEAAAAAAAAAAQAAAAAw5a10RknB5YEOshUYNA5Wh2KeuVdt/MF+q5HsAW3FbgAAAAJTcGVjdHJhMTIzNDUAAAAAQ2OTIuL6CaPxOMX4Ex1jMfz8KaNB2pEe+ZZswWGOzpcAAAAAAAAAAQAAAAAAAAAC3KpCOAAAAECwDIk/Dtz2KwiK6e8Yfenar+e/gUtdLNgrFbS1LTM+OUbzRgVTvkWreECxU0JT2o6hcO9K17cyJRTg15rVNpcF7MjJFgAAAEAHEhF8hFKxCsY+V2KqAX8i9U6rAA5p96yDJoHX53uzNLJypUqO/8Th9pYa9c2l2THyValQxj0hO0Y6v2U3vv0K"
+    }
+  ],
+  "signer_changes": [
+    {
+      "name": "an account with its master key alone takes two signers",
+      "before": {
+        "keys": [
+          {
+            "key": "GB3JDWCQJCWMJ3IILWIGDTQJJC5567PGVEVXSCVPEQOTDN64VJBDQBYX",
+            "weight": 1
+          }
+        ],
+        "low": 0,
+        "medium": 0,
+        "high": 0
+      },
+      "after": {
+        "keys": [
+          {
+            "key": "GB3JDWCQJCWMJ3IILWIGDTQJJC5567PGVEVXSCVPEQOTDN64VJBDQBYX",
+            "weight": 1
+          },
+          {
+            "key": "GAFOIIMIXWLSN66RYL32JHCI7AMKWZ3TYYSZTOXSTLPHJWPMZDERMXUO",
+            "weight": 1
+          },
+          {
+            "key": "GBBWHEZC4L5ATI7RHDC7QEY5MMY7Z7BJUNA5VEI67GLGZQLBR3HJPKQI",
+            "weight": 1
+          }
+        ],
+        "low": 0,
+        "medium": 2,
+        "high": 3
+      },
+      "operations": [
+        {
+          "medThreshold": 2,
+          "highThreshold": 3,
+          "signer": {
+            "ed25519PublicKey": "GAFOIIMIXWLSN66RYL32JHCI7AMKWZ3TYYSZTOXSTLPHJWPMZDERMXUO",
+            "weight": 1
+          }
+        },
+        {
+          "signer": {
+            "ed25519PublicKey": "GBBWHEZC4L5ATI7RHDC7QEY5MMY7Z7BJUNA5VEI67GLGZQLBR3HJPKQI",
+            "weight": 1
+          }
+        }
+      ],
+      "seq_num": "123456789013",
+      "xdr_fee": 400,
+      "time_bounds": {
+        "minTime": 0,
+        "maxTime": 1760003600
+      },
+      "unsigned_envelope_xdr": "AAAAAgAAAAB2kdhQSKzE7QhdkGHOCUi7333mqSt5Cq8kHTG33KpCOAAAAZAAAAAcvpkaFQAAAAEAAAAAAAAAAAAAAABo54YQAAAAAAAAAAIAAAAAAAAABQAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAQAAAAIAAAABAAAAAwAAAAAAAAABAAAAAArkIYi9lyb70cL3pJxI+BirZ3PGJZm68predNnsyMkWAAAAAQAAAAAAAAAFAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAABAAAAAENjkyLi+gmj8TjF+BMdYzH8/CmjQdqRHvmWbMFhjs6XAAAAAQAAAAAAAAAA",
+      "hash": "9c3735a3b6fc367b0e416e63a64f295ca2dc1090a5dc46dae433d1c5ae57a7be",
+      "signers": [
+        "p0"
+      ],
+      "envelope_xdr": "AAAAAgAAAAB2kdhQSKzE7QhdkGHOCUi7333mqSt5Cq8kHTG33KpCOAAAAZAAAAAcvpkaFQAAAAEAAAAAAAAAAAAAAABo54YQAAAAAAAAAAIAAAAAAAAABQAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAQAAAAIAAAABAAAAAwAAAAAAAAABAAAAAArkIYi9lyb70cL3pJxI+BirZ3PGJZm68predNnsyMkWAAAAAQAAAAAAAAAFAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAABAAAAAENjkyLi+gmj8TjF+BMdYzH8/CmjQdqRHvmWbMFhjs6XAAAAAQAAAAAAAAAB3KpCOAAAAEDx84ZP0Q+X1GiTpUjZ+wNGkhOw4gEfQuJEt2HrB5szelU44KgH1CK6DxbCgZUR+jxDNHXGbLJtTLBukaaYClIJ"
+    },
+    {
+      "name": "a signer removed, one given another weight, one added, the master key dropped",
+      "before": {
+        "keys": [
+          {
+            "key": "GB3JDWCQJCWMJ3IILWIGDTQJJC5567PGVEVXSCVPEQOTDN64VJBDQBYX",
+            "weight": 1
+          },
+          {
+            "key": "GAFOIIMIXWLSN66RYL32JHCI7AMKWZ3TYYSZTOXSTLPHJWPMZDERMXUO",
+            "weight": 1
+          },
+          {
+            "key": "GBBWHEZC4L5ATI7RHDC7QEY5MMY7Z7BJUNA5VEI67GLGZQLBR3HJPKQI",
+            "weight": 1
+          }
+        ],
+        "low": 1,
+        "medium": 2,
+        "high": 3
+      },
+      "after": {
+        "keys": [
+          {
+            "key": "GAFOIIMIXWLSN66RYL32JHCI7AMKWZ3TYYSZTOXSTLPHJWPMZDERMXUO",
+            "weight": 2
+          },
+          {
+            "key": "GAYOLLLUIZE4DZMBB2ZBKGBUBZLIOYU6XFLW37GBP2VZD3ABNXCW4BVA",
+            "weight": 1
+          }
+        ],
+        "low": 1,
+        "medium": 2,
+        "high": 3
+      },
+      "operations": [
+        {
+          "masterWeight": 0,
+          "signer": {
+            "ed25519PublicKey": "GBBWHEZC4L5ATI7RHDC7QEY5MMY7Z7BJUNA5VEI67GLGZQLBR3HJPKQI",
+            "weight": 0
+          }
+        },
+        {
+          "signer": {
+            "ed25519PublicKey": "GAFOIIMIXWLSN66RYL32JHCI7AMKWZ3TYYSZTOXSTLPHJWPMZDERMXUO",
+            "weight": 2
+          }
+        },
+        {
+          "signer": {
+            "ed25519PublicKey": "GAYOLLLUIZE4DZMBB2ZBKGBUBZLIOYU6XFLW37GBP2VZD3ABNXCW4BVA",
+            "weight": 1
+          }
+        }
+      ],
+      "seq_num": "123456789013",
+      "xdr_fee": 600,
+      "time_bounds": {
+        "minTime": 0,
+        "maxTime": 1760003600
+      },
+      "unsigned_envelope_xdr": "AAAAAgAAAAB2kdhQSKzE7QhdkGHOCUi7333mqSt5Cq8kHTG33KpCOAAAAlgAAAAcvpkaFQAAAAEAAAAAAAAAAAAAAABo54YQAAAAAAAAAAMAAAAAAAAABQAAAAAAAAAAAAAAAAAAAAEAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAEAAAAAQ2OTIuL6CaPxOMX4Ex1jMfz8KaNB2pEe+ZZswWGOzpcAAAAAAAAAAAAAAAUAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAEAAAAACuQhiL2XJvvRwveknEj4GKtnc8Ylmbrymt502ezIyRYAAAACAAAAAAAAAAUAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAEAAAAAMOWtdEZJweWBDrIVGDQOVodinrlXbfzBfquR7AFtxW4AAAABAAAAAAAAAAA=",
+      "hash": "eb49cc6a2d40ebd542e680bd5b03cdfbc8a6660a59c353d644897ae2c005256b",
+      "signers": [
+        "p0",
+        "p1",
+        "p2"
+      ],
+      "envelope_xdr": "AAAAAgAAAAB2kdhQSKzE7QhdkGHOCUi7333mqSt5Cq8kHTG33KpCOAAAAlgAAAAcvpkaFQAAAAEAAAAAAAAAAAAAAABo54YQAAAAAAAAAAMAAAAAAAAABQAAAAAAAAAAAAAAAAAAAAEAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAEAAAAAQ2OTIuL6CaPxOMX4Ex1jMfz8KaNB2pEe+ZZswWGOzpcAAAAAAAAAAAAAAAUAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAEAAAAACuQhiL2XJvvRwveknEj4GKtnc8Ylmbrymt502ezIyRYAAAACAAAAAAAAAAUAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAEAAAAAMOWtdEZJweWBDrIVGDQOVodinrlXbfzBfquR7AFtxW4AAAABAAAAAAAAAAPcqkI4AAAAQPKoKWYoNm8w4xuTHnpx/aAyDuth8GOdifIGQffh/ElJMrfJ/KilsuG+bMoryUc5A/jgUJT2KtamQU9OsK+KEgrsyMkWAAAAQMKSr1WgKwAqcWuCnE/AapDn26+i+oqmaRbU19wSjcJi4GUXpip8HJWZem34aDuVDfpJqwbj/CYcyZAVU/Qjuwdhjs6XAAAAQB+rcLPeJu/shq1W5dNldlT0UCfmEX1D5yGXhJ6MxZB0trVOSjqeovQ1HKcwixfUVO+n+H10vrMnNx/A6hLm1gE="
+    },
+    {
+      "name": "thresholds alone, the low one lowered to the medium one",
+      "before": {
+        "keys": [
+          {
+            "key": "GB3JDWCQJCWMJ3IILWIGDTQJJC5567PGVEVXSCVPEQOTDN64VJBDQBYX",
+            "weight": 1
+          },
+          {
+            "key": "GAFOIIMIXWLSN66RYL32JHCI7AMKWZ3TYYSZTOXSTLPHJWPMZDERMXUO",
+            "weight": 1
+          },
+          {
+            "key": "GBBWHEZC4L5ATI7RHDC7QEY5MMY7Z7BJUNA5VEI67GLGZQLBR3HJPKQI",
+            "weight": 1
+          }
+        ],
+        "low": 3,
+        "medium": 3,
+        "high": 3
+      },
+      "after": {
+        "keys": [
+          {
+            "key": "GB3JDWCQJCWMJ3IILWIGDTQJJC5567PGVEVXSCVPEQOTDN64VJBDQBYX",
+            "weight": 1
+          },
+          {
+            "key": "GAFOIIMIXWLSN66RYL32JHCI7AMKWZ3TYYSZTOXSTLPHJWPMZDERMXUO",
+            "weight": 1
+          },
+          {
+            "key": "GBBWHEZC4L5ATI7RHDC7QEY5MMY7Z7BJUNA5VEI67GLGZQLBR3HJPKQI",
+            "weight": 1
+          }
+        ],
+        "low": 2,
+        "medium": 2,
+        "high": 3
+      },
+      "operations": [
+        {
+          "lowThreshold": 2,
+          "medThreshold": 2
+        }
+      ],
+      "seq_num": "123456789013",
+      "xdr_fee": 200,
+      "time_bounds": {
+        "minTime": 0,
+        "maxTime": 1760003600
+      },
+      "unsigned_envelope_xdr": "AAAAAgAAAAB2kdhQSKzE7QhdkGHOCUi7333mqSt5Cq8kHTG33KpCOAAAAMgAAAAcvpkaFQAAAAEAAAAAAAAAAAAAAABo54YQAAAAAAAAAAEAAAAAAAAABQAAAAAAAAAAAAAAAAAAAAAAAAABAAAAAgAAAAEAAAACAAAAAAAAAAAAAAAAAAAAAAAAAAA=",
+      "hash": "93127d6ab9a05da67d6fbbef50093a4939bebbc7d3c278221dc21b27a91dcfb9",
+      "signers": [
+        "p0",
+        "p1",
+        "p2"
+      ],
+      "envelope_xdr": "AAAAAgAAAAB2kdhQSKzE7QhdkGHOCUi7333mqSt5Cq8kHTG33KpCOAAAAMgAAAAcvpkaFQAAAAEAAAAAAAAAAAAAAABo54YQAAAAAAAAAAEAAAAAAAAABQAAAAAAAAAAAAAAAAAAAAAAAAABAAAAAgAAAAEAAAACAAAAAAAAAAAAAAAAAAAAAAAAAAPcqkI4AAAAQH2xUZ/BNCxr4fn5xh/X2NOJkTC4BRfFGtk6Yo7hL2mlvGa7VBC8gG3XGhl0zSvzqmxR3pE8AJRIhTxXUBiyNw3syMkWAAAAQF1OcY1/Bxv7ZTFbOGIoU8iOTHm8Iy5aVtHZEZjoNOCfb5IS6PLcNOEH5x3gErZp2xDr2Ecv1M1P5/mnUjHFJA5hjs6XAAAAQCukiAP/FotX0cZmTOh2yaKgWJ3vRKEHxCzMW3kwqEVBIfsWYhlBUkxg3wXpszkHDwNnLsJdU1mKE3XJ7QYXFgI="
+    },
+    {
+      "name": "the master key alone given another weight",
+      "before": {
+        "keys": [
+          {
+            "key": "GB3JDWCQJCWMJ3IILWIGDTQJJC5567PGVEVXSCVPEQOTDN64VJBDQBYX",
+            "weight": 1
+          },
+          {
+            "key": "GAFOIIMIXWLSN66RYL32JHCI7AMKWZ3TYYSZTOXSTLPHJWPMZDERMXUO",
+            "weight": 1
+          },
+          {
+            "key": "GBBWHEZC4L5ATI7RHDC7QEY5MMY7Z7BJUNA5VEI67GLGZQLBR3HJPKQI",
+            "weight": 1
+          }
+        ],
+        "low": 1,
+        "medium": 2,
+        "high": 3
+      },
+      "after": {
+        "keys": [
+          {
+            "key": "GB3JDWCQJCWMJ3IILWIGDTQJJC5567PGVEVXSCVPEQOTDN64VJBDQBYX",
+            "weight": 255
+          },
+          {
+            "key": "GAFOIIMIXWLSN66RYL32JHCI7AMKWZ3TYYSZTOXSTLPHJWPMZDERMXUO",
+            "weight": 1
+          },
+          {
+            "key": "GBBWHEZC4L5ATI7RHDC7QEY5MMY7Z7BJUNA5VEI67GLGZQLBR3HJPKQI",
+            "weight": 1
+          }
+        ],
+        "low": 1,
+        "medium": 2,
+        "high": 3
+      },
+      "operations": [
+        {
+          "masterWeight": 255
+        }
+      ],
+      "seq_num": "123456789013",
+      "xdr_fee": 200,
+      "time_bounds": {
+        "minTime": 0,
+        "maxTime": 1760003600
+      },
+      "unsigned_envelope_xdr": "AAAAAgAAAAB2kdhQSKzE7QhdkGHOCUi7333mqSt5Cq8kHTG33KpCOAAAAMgAAAAcvpkaFQAAAAEAAAAAAAAAAAAAAABo54YQAAAAAAAAAAEAAAAAAAAABQAAAAAAAAAAAAAAAAAAAAEAAAD/AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA==",
+      "hash": "c53e6e40b62d2de158648d6e50c69f98a3a3458e82e31cd187973d5bbfe03f05",
+      "signers": [
+        "p0",
+        "p1",
+        "p2"
+      ],
+      "envelope_xdr": "AAAAAgAAAAB2kdhQSKzE7QhdkGHOCUi7333mqSt5Cq8kHTG33KpCOAAAAMgAAAAcvpkaFQAAAAEAAAAAAAAAAAAAAABo54YQAAAAAAAAAAEAAAAAAAAABQAAAAAAAAAAAAAAAAAAAAEAAAD/AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA9yqQjgAAABAvAFMm4+ScS5H7I1lhVPZJsOWBmf07PAl0cNH8+2G8zIGBdi03KQ1NiWPAItHGHTiRTPsYgqphMAdvOMY5EKZAuzIyRYAAABAemAyWlzlU4DrCp8DqH5+ym4cD2KSNhEgDHG4oenkZQdyAqIRxy5Jw+ps91RUc2vUMJSKiTBJTpkYUxd27cE0B2GOzpcAAABAu0rJKzby6zxMOOwxflOYEFQ1mTBy7Ystl+KtaCBmF5AVvp9PM3JifmXBjtxvmRnIqD+dfyaKeTIJskflZJTVCQ=="
     }
   ],
   "horizon": {

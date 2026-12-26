@@ -1,4 +1,5 @@
-// CIP-30's `window.cardano.spectra`, injected by a front end's browser at
+// CIP-30's `window.cardano.spectra`, with CIP-95's `api.cip95` for a page
+// that was given it, injected by a front end's browser at
 // document start; it defines nothing in a frame inside the page. Every call
 // is posted as JSON, `{id, method, params}`, to the front end, which hands
 // it to core and posts core's answer back: `{id, result}` or `{id, error}`. On Apple
@@ -43,8 +44,7 @@
   });
   const optional = (value) => (value === undefined ? null : value);
   const getCollateral = (params) => call('getCollateral', [optional(params)]);
-  const api = Object.freeze({
-    getExtensions: () => call('getExtensions', []),
+  const base = {
     getNetworkId: () => call('getNetworkId', []),
     getUtxos: (amount, paginate) => call('getUtxos', [optional(amount), optional(paginate)]),
     getCollateral,
@@ -57,13 +57,27 @@
     signData: (address, payload) => call('signData', [address, payload]),
     submitTx: (tx) => call('submitTx', [tx]),
     experimental: Object.freeze({ getCollateral }),
+  };
+  // Each read passes on what the page gave it, for core to refuse.
+  const cip95 = Object.freeze({
+    getPubDRepKey: (...params) => call('cip95.getPubDRepKey', params),
+    getRegisteredPubStakeKeys: (...params) => call('cip95.getRegisteredPubStakeKeys', params),
+    getUnregisteredPubStakeKeys: (...params) => call('cip95.getUnregisteredPubStakeKeys', params),
+    signData: (addressOrDRepId, payload) => call('cip95.signData', [addressOrDRepId, payload]),
+  });
+  // The API for a page given `extensions`, core's answer to `enable`: a
+  // namespace for each one and no other.
+  const enabled = (extensions) => Object.freeze({
+    ...base,
+    getExtensions: () => call('getExtensions', [{ extensions }]),
+    ...(extensions.some(({ cip }) => cip === 95) ? { cip95 } : {}),
   });
   const wallet = Object.freeze({
     name: 'Spectra',
     icon: '__SPECTRA_ICON__',
     apiVersion: '1',
-    supportedExtensions: [],
-    enable: (options) => call('enable', [optional(options)]).then(() => api),
+    supportedExtensions: Object.freeze([Object.freeze({ cip: 95 })]),
+    enable: (options) => call('enable', [optional(options)]).then(enabled),
     isEnabled: () => call('isEnabled', []),
   });
   if (!window.cardano) window.cardano = {};

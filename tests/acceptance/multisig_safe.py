@@ -8,10 +8,14 @@ builds a transaction and signs it; owner P1, in its own data directory,
 reads P0's copy and signs; P0 joins P1's copy, builds the transaction that
 executes it, whose review states the most its gas costs that owner, and
 signs and broadcasts it as any send. It is in the owner's history, the
-session shows its hash, and a second execution is refused.
+session shows its hash, and a second execution is refused. Then P0 changes
+the Safe's owners and P1 reads and signs the same change, and P1 deploys a
+new Safe, built, signed and broadcast in processes of their own, which a later
+one holds as a watched wallet.
 
 Core's tests own the rules: hashes and calldata as protocol-kit makes them,
-official proxies, owners, thresholds, nonces, modules and guards
+official proxies and contracts, owners and their changes, thresholds, nonces,
+modules, guards and deployments
 (core/src/send/tests/safe.rs, core/src/service/tests/multisig_safe.rs).
 """
 from harness import JsonRpc, Spectra, fixture, scratch, serve, signed_by
@@ -25,6 +29,10 @@ PROXY = ('0x608060405273ffffffffffffffffffffffffffffffffffffffff600054167fa61948
          '0000000000000000000000000000000000000060003514156050578060005260206000f35b3660008037600080'
          '366000845af43d6000803e60008114156070573d6000fd5b3d6000f3fea264697066735822122003d1488ee65e08'
          'fa41e58e888a9865554c535f2c77126a82cb4c0f917f31441364736f6c63430007060033')
+CONTRACTS = {contract['address'].lower(): contract['code'] for contract in fixture('safe-contracts.json').values()
+             if isinstance(contract, dict)}
+CHANGE = next(change for change in FIXTURE['owner_changes'] if change['name'] == 'swap_and_threshold')
+DEPLOYMENT = FIXTURE['deployments'][0]
 SINGLETON = '41675c099f32341bf84bfc5382af534df5c7461a'
 REJECTED = 3
 ROUNDS = [0x0000000000000001, 0x0000000000008082, 0x800000000000808A, 0x8000000080008000,
@@ -72,6 +80,9 @@ def transaction_hash(raw):
 
 class Node(JsonRpc):
     def call(self, method, params):
+        if method == 'eth_call' and params[0]['to'].lower() == DEPLOYMENT['factory'].lower():
+            assert params[0]['data'] == DEPLOYMENT['data'], params
+            return '0x' + word(int(DEPLOYMENT['address'], 16))
         if method == 'eth_call':
             assert params[0]['to'].lower() == SAFE, params
             return {
@@ -82,7 +93,7 @@ class Node(JsonRpc):
                 'cc2f8452': '0x' + word(64) + word(1) + word(0),
             }[params[0]['data'][2:10]]
         if method == 'eth_getCode':
-            return PROXY if params[0].lower() == SAFE else '0x'
+            return PROXY if params[0].lower() == SAFE else CONTRACTS.get(params[0].lower(), '0x')
         if method == 'eth_getStorageAt':
             singleton = params[0].lower() == SAFE and int(params[1], 16) == 0
             return '0x' + word(int(SINGLETON, 16) if singleton else 0)
@@ -133,5 +144,34 @@ if __name__ == '__main__':
         refusal = p0.fail(*execute, code=REJECTED)
         assert refusal['error'] == 'This session was already submitted.', refusal
         assert len(submitted) == 1, submitted
+
+        # P0 changes who owns the Safe; P1 reads the same change from the
+        # transaction alone, and signs it.
+        owners = [flag for owner in CHANGE['owners'] for flag in ('--signer', owner)]
+        changed = p0.run('multisig', 'change-signers', 'Safe', *owners, '--threshold',
+                         str(CHANGE['threshold']))['session']
+        assert changed['sequence'] == '8' and changed['outputs'] == [], changed
+        signed = p0.sign(changed, 'Owner')
+        at_p1 = p1.run('multisig', 'import', 'Safe', '--data', signed['data'])['session']
+        for session in changed, at_p1:
+            [permission] = session['change']['permissions']
+            assert (permission['thresholdBefore'], permission['threshold']) == (2, CHANGE['threshold']), session
+            after = sorted(signer['signer'] for signer in permission['signers'] if signer['weight'])
+            assert after == sorted(owner.lower() for owner in CHANGE['owners']), session
+        assert p1.sign(at_p1, 'Owner')['complete']
+
+        # P1 deploys another Safe, whose address the review names.
+        owners = [flag for owner in DEPLOYMENT['owners'] for flag in ('--owner', owner)]
+        built = p1.run('multisig', 'deploy-safe', '--deployer', 'Owner', *owners, '--threshold',
+                       str(DEPLOYMENT['threshold']))['artifact']
+        assert built['operation'] == {
+            'kind': 'deploy_safe', 'safe': DEPLOYMENT['address'].lower(), 'owners': OWNERS,
+            'threshold': DEPLOYMENT['threshold'], 'version': '1.4.1'}, built
+        assert len(submitted) == 1, submitted
+        p1.sign_and_broadcast(built, node.url)
+        assert len(submitted) == 2 and DEPLOYMENT['data'][2:] in submitted[1], submitted
+        watched = p1.run('wallet', 'show', 'Safe 2')['wallet']
+        assert watched['address'].lower() == DEPLOYMENT['address'].lower() and watched['isWatchOnly'], watched
     print('PASS safe: policy read from the node; two owners sign in their own data directories, the copies join '
-          'and an owner executes once in a send of its own; a second execution refused')
+          'and an owner executes once in a send of its own; a second execution refused; a change of owners read '
+          'alike in both; a new Safe deployed at the address its review names, and watched')

@@ -84,6 +84,41 @@ pub(crate) struct PreparedJettonTransfer {
 /// A comment is the forward payload, by reference; the one nanoton forwarded
 /// makes the recipient's wallet notify its owner with it.
 #[allow(clippy::too_many_arguments)]
+/// TEP-74's `transfer`, sent to the sender's own jetton wallet.
+pub(crate) const OP_JETTON_TRANSFER: u64 = 0x0f8a_7ea5;
+
+/// What a jetton transfer attaches for the jetton wallets it runs through,
+/// the recipient's deployment included. What they do not use comes back, so
+/// this is the most they cost.
+pub(crate) const JETTON_ATTACHED_NANOTONS: u64 = 100_000_000;
+
+/// The body of a TEP-74 `transfer` of `amount` to `recipient`, what is left
+/// of the attached TON going back to `response`.
+pub(crate) fn jetton_transfer_body(
+    query_id: u64,
+    amount: u128,
+    recipient: (i8, &[u8; 32]),
+    response: (i8, &[u8; 32]),
+    comment: Option<&str>,
+) -> Result<Cell, SendError> {
+    if amount == 0 {
+        return Err(SendError::invalid("Jetton amount must be positive"));
+    }
+    let mut body = Cell::default();
+    body.uint(OP_JETTON_TRANSFER, 32)?
+        .uint(query_id, 64)?
+        .coins_u128(amount)?
+        .address(recipient.0, recipient.1)?
+        .address(response.0, response.1)?
+        .uint(0, 1)?
+        .coins(1)?;
+    match comment.filter(|text| !text.is_empty()) {
+        Some(text) => body.uint(1, 1)?.reference(comment_cell(text)?)?,
+        None => body.uint(0, 1)?,
+    };
+    Ok(body)
+}
+
 pub(crate) fn build_jetton_transfer(
     signer: &TonSigner<'_>,
     plan: &PreparedJettonTransfer,
@@ -94,22 +129,13 @@ pub(crate) fn build_jetton_transfer(
     comment: Option<&str>,
     valid_until: u32,
 ) -> Result<Vec<u8>, SendError> {
-    if amount == 0 {
-        return Err(SendError::invalid("Jetton amount must be positive"));
-    }
-    let mut payload = Cell::default();
-    payload
-        .uint(0x0f8a7ea5, 32)?
-        .uint(u64::from(seqno), 64)?
-        .coins_u128(amount)?
-        .address(recipient.workchain, &recipient.account_id)?
-        .address(response.workchain, &response.account_id)?
-        .uint(0, 1)?
-        .coins(1)?;
-    match comment.filter(|text| !text.is_empty()) {
-        Some(text) => payload.uint(1, 1)?.reference(comment_cell(text)?)?,
-        None => payload.uint(0, 1)?,
-    };
+    let payload = jetton_transfer_body(
+        u64::from(seqno),
+        amount,
+        (recipient.workchain, &recipient.account_id),
+        (response.workchain, &response.account_id),
+        comment,
+    )?;
     let mut to = crate::derivation::ton::parse_ton_address(&plan.source_wallet)?
         .for_network(signer.chain.is_testnet())?;
     to.bounceable = true;

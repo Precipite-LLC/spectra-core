@@ -5,13 +5,25 @@
 //! threshold sends it back to the multisig, which executes it. Approvals
 //! are internal messages from each signer's own wallet.
 //!
-//! The orders Spectra writes and reads hold one action: a transfer from the
-//! multisig, sent in mode 3. An order read from the network is decoded and
+//! The orders Spectra writes and reads hold one action: a payment from the
+//! multisig, sent in mode 3, of TON or of a jetton out of the multisig's own
+//! jetton wallet; or the multisig's new threshold, signers and proposers
+//! (`update_multisig_params`). An order read from the network is decoded and
 //! written again; one that does not come out the same is refused.
+//!
+//! The multisig executes an order only while the signers it was proposed
+//! under are still its own, and only if the approvals gathered meet its
+//! threshold then (`op::execute` in `contracts/multisig.func`). The Order
+//! contract has marked itself executed by that time, so an order the
+//! multisig turns away is spent: changing the signers, or raising the
+//! threshold, ends every order already proposed.
 
-use crate::derivation::ton_cell::{Cell, dictionary, single_entry_dictionary};
+use crate::derivation::ton_cell::{Cell, CellReader, dictionary, single_entry_dictionary};
 use crate::send::error::SendError;
-use crate::send::ton::{comment_cell, internal_message};
+use crate::send::ton::{
+    JETTON_ATTACHED_NANOTONS, OP_JETTON_TRANSFER, comment_cell, internal_message,
+    jetton_transfer_body,
+};
 
 /// The multisig contract's code hash (v2, as deployed by its UI).
 pub(crate) const MULTISIG_CODE_HASH: &str =
@@ -22,25 +34,29 @@ const ORDER_CODE_HASH: &str = "6305a8061c856c2ccf05dcb0df5815c71475870567cab5f04
 const OP_NEW_ORDER: u64 = 0xf718_510f;
 const OP_APPROVE: u64 = 0xa762_230f;
 const ACTION_SEND_MESSAGE: u64 = 0xf138_1e5b;
+const ACTION_UPDATE_PARAMS: u64 = 0x1d0c_fbd3;
 /// The mode an order's transfer is sent in: pay fees apart, ignore errors.
 const SEND_MODE: u64 = 3;
+
+/// The query id of an order's jetton transfer. An order is written before it
+/// has a number, so it has none of its own to give.
+pub(crate) const JETTON_QUERY_ID: u64 = 0;
 
 /// A standard address: workchain and account.
 pub(crate) type TonAccount = (i8, [u8; 32]);
 
 fn unread() -> SendError {
-    SendError::invalid("The order is not a transfer as Spectra writes one.")
+    SendError::invalid("The order is not a payment or a change of signers as Spectra writes one.")
 }
 
 /// A multisig's data: the next order's number, the threshold, its signers
-/// by index, how many proposers it has, and whether orders may take any
-/// number.
+/// by index, its proposers by index, and whether orders may take any number.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct MultisigData {
     pub next_order_seqno: u64,
     pub threshold: u8,
     pub signers: Vec<TonAccount>,
-    pub proposers: usize,
+    pub proposers: Vec<TonAccount>,
     pub allow_arbitrary_seqno: bool,
 }
 
@@ -62,6 +78,55 @@ fn addresses(dict: &Cell) -> Result<Vec<TonAccount>, SendError> {
         .collect()
 }
 
+/// The dictionary [`addresses`] reads, of one address or more, each label in
+/// the shortest form as TON's serializer writes it.
+fn address_dictionary(accounts: &[TonAccount]) -> Result<Cell, SendError> {
+    /// The edge of `entries`, whose keys have `n` bits still untold.
+    fn edge(entries: &[(u8, &TonAccount)], n: usize) -> Result<Cell, SendError> {
+        let ([(first, account), ..], [.., (last, _)]) = (entries, entries) else {
+            return Err(unread());
+        };
+        let told = |key: u8| u16::from(key) & ((1 << n) - 1);
+        // Keys ascend, so what the first and last share, all share.
+        let differing = 16 - (told(*first) ^ told(*last)).leading_zeros() as usize;
+        let length = n - differing;
+        let label = u64::from(told(*first) >> differing);
+        let width = (usize::BITS - n.leading_zeros()) as usize;
+        let (short, long) = (2 + 2 * length, 2 + width + length);
+        let mut cell = Cell::default();
+        if (label == 0 || label == (1 << length) - 1) && 3 + width < short.min(long) {
+            cell.uint(0b11, 2)?
+                .uint(u64::from(label != 0), 1)?
+                .uint(length as u64, width)?;
+        } else if long < short {
+            cell.uint(0b10, 2)?
+                .uint(length as u64, width)?
+                .uint(label, length)?;
+        } else {
+            cell.uint(0, 1)?;
+            for _ in 0..length {
+                cell.uint(1, 1)?;
+            }
+            cell.uint(0, 1)?.uint(label, length)?;
+        }
+        if differing == 0 {
+            cell.address(account.0, &account.1)?;
+            return Ok(cell);
+        }
+        let ones = entries.partition_point(|(key, _)| key >> (differing - 1) & 1 == 0);
+        let (left, right) = entries.split_at(ones);
+        cell.reference(edge(left, differing - 1)?)?
+            .reference(edge(right, differing - 1)?)?;
+        Ok(cell)
+    }
+    let entries = accounts
+        .iter()
+        .enumerate()
+        .map(|(index, account)| Ok((u8::try_from(index).map_err(|_| unread())?, account)))
+        .collect::<Result<Vec<_>, SendError>>()?;
+    edge(&entries, 8)
+}
+
 impl MultisigData {
     pub(crate) fn parse(data: &Cell) -> Result<Self, SendError> {
         let mut reader = data.reader();
@@ -73,7 +138,7 @@ impl MultisigData {
             .maybe_reference()?
             .map(addresses)
             .transpose()?
-            .map_or(0, |proposers| proposers.len());
+            .unwrap_or_default();
         let allow_arbitrary_seqno = reader.bit()?;
         reader.end()?;
         if signers_num != signers.len() || threshold == 0 || usize::from(threshold) > signers.len()
@@ -153,7 +218,15 @@ impl OrderState {
     }
 }
 
-/// The one transfer an order makes from the multisig.
+/// The one action an order has the multisig take.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum TonOrder {
+    Transfer(TonTransferOrder),
+    Jetton(TonJettonOrder),
+    Parameters(TonParameters),
+}
+
+/// A transfer of TON from the multisig.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct TonTransferOrder {
     pub destination: TonAccount,
@@ -162,51 +235,178 @@ pub(crate) struct TonTransferOrder {
     pub comment: Option<String>,
 }
 
+/// A transfer of a jetton from the multisig, asked of the jetton wallet the
+/// order names. Which jetton that wallet holds, and for whom, the order does
+/// not say: the caller proves it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct TonJettonOrder {
+    /// The multisig's jetton wallet.
+    pub wallet: TonAccount,
+    pub recipient: TonAccount,
+    /// Where what is left of the TON attached goes back to.
+    pub response: TonAccount,
+    pub amount: u128,
+    pub comment: Option<String>,
+}
+
+/// The parameters an order gives the multisig, in place of all it has.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct TonParameters {
+    pub threshold: u8,
+    pub signers: Vec<TonAccount>,
+    pub proposers: Vec<TonAccount>,
+}
+
+/// An order of one action, under index 0.
+fn order_of(action: Cell) -> Result<Cell, SendError> {
+    let mut value = Cell::default();
+    value.reference(action)?;
+    Ok(single_entry_dictionary(8, 0, value)?)
+}
+
+/// The order that sends `message`: `send_message` in mode 3.
+fn sending(message: Cell) -> Result<Cell, SendError> {
+    let mut action = Cell::default();
+    action
+        .uint(ACTION_SEND_MESSAGE, 32)?
+        .uint(SEND_MODE, 8)?
+        .reference(message)?;
+    order_of(action)
+}
+
+fn comment_of(comment: Option<&str>) -> Result<Option<Cell>, SendError> {
+    comment
+        .filter(|text| !text.is_empty())
+        .map(comment_cell)
+        .transpose()
+}
+
+/// The text of a comment's cell and those it goes on in.
+fn read_comment(mut body: CellReader<'_>) -> Result<String, SendError> {
+    if body.uint(32)? != 0 {
+        return Err(unread());
+    }
+    let mut text = Vec::new();
+    loop {
+        if !body.remaining_bits().is_multiple_of(8) {
+            return Err(unread());
+        }
+        while body.remaining_bits() > 0 {
+            text.push(body.uint(8)? as u8);
+        }
+        match body.reference() {
+            Ok(next) => body = next.reader(),
+            Err(_) => break,
+        }
+    }
+    String::from_utf8(text).map_err(|_| unread())
+}
+
 impl TonTransferOrder {
-    /// The order: action 0, `send_message` in mode 3.
     pub(crate) fn order(&self) -> Result<Cell, SendError> {
-        let comment = self
-            .comment
-            .as_deref()
-            .filter(|text| !text.is_empty())
-            .map(comment_cell)
-            .transpose()?;
         let (workchain, account) = &self.destination;
-        let message = internal_message(*workchain, account, self.bounce, self.nanotons, comment)?;
+        sending(internal_message(
+            *workchain,
+            account,
+            self.bounce,
+            self.nanotons,
+            comment_of(self.comment.as_deref())?,
+        )?)
+    }
+}
+
+impl TonJettonOrder {
+    /// The order, its message the one a single-key send's wallet sends
+    /// ([`crate::send::ton::build_jetton_transfer`]) but for its query id.
+    pub(crate) fn order(&self) -> Result<Cell, SendError> {
+        let body = jetton_transfer_body(
+            JETTON_QUERY_ID,
+            self.amount,
+            (self.recipient.0, &self.recipient.1),
+            (self.response.0, &self.response.1),
+            self.comment.as_deref(),
+        )?;
+        sending(internal_message(
+            self.wallet.0,
+            &self.wallet.1,
+            true,
+            JETTON_ATTACHED_NANOTONS,
+            Some(body),
+        )?)
+    }
+}
+
+impl TonParameters {
+    pub(crate) fn order(&self) -> Result<Cell, SendError> {
         let mut action = Cell::default();
         action
-            .uint(ACTION_SEND_MESSAGE, 32)?
-            .uint(SEND_MODE, 8)?
-            .reference(message)?;
-        let mut value = Cell::default();
-        value.reference(action)?;
-        Ok(single_entry_dictionary(8, 0, value)?)
+            .uint(ACTION_UPDATE_PARAMS, 32)?
+            .uint(u64::from(self.threshold), 8)?
+            .reference(address_dictionary(&self.signers)?)?;
+        if self.proposers.is_empty() {
+            action.uint(0, 1)?;
+        } else {
+            action
+                .uint(1, 1)?
+                .reference(address_dictionary(&self.proposers)?)?;
+        }
+        order_of(action)
+    }
+}
+
+impl TonOrder {
+    pub(crate) fn order(&self) -> Result<Cell, SendError> {
+        match self {
+            Self::Transfer(transfer) => transfer.order(),
+            Self::Jetton(transfer) => transfer.order(),
+            Self::Parameters(parameters) => parameters.order(),
+        }
     }
 
-    /// `order` as the one transfer it makes; refused unless it encodes back
-    /// to the same cell.
+    /// `order` as the one action it takes; refused unless it encodes back to
+    /// the same cell.
     pub(crate) fn decode(order: &Cell) -> Result<Self, SendError> {
-        let entries = dictionary(order, 8).map_err(|_| unread())?;
+        let decoded = Self::read(order).map_err(|_| unread())?;
+        if decoded.order()?.hash_depth().0 != order.hash_depth().0 {
+            return Err(unread());
+        }
+        Ok(decoded)
+    }
+
+    /// `order`'s fields. What they leave out, encoding them again shows.
+    fn read(order: &Cell) -> Result<Self, SendError> {
+        let entries = dictionary(order, 8)?;
         let [(0, value)] = entries.as_slice() else {
             return Err(unread());
         };
-        let mut value = value.clone();
-        let mut action = value.reference()?.reader();
-        value.end()?;
-        if action.uint(32)? != ACTION_SEND_MESSAGE || action.uint(8)? != SEND_MODE {
-            return Err(unread());
+        let mut action = value.clone().reference()?.reader();
+        match action.uint(32)? {
+            ACTION_SEND_MESSAGE => {
+                action.uint(8)?;
+                Self::read_message(action.reference()?.reader())
+            }
+            ACTION_UPDATE_PARAMS => Ok(Self::Parameters(TonParameters {
+                threshold: action.uint(8)? as u8,
+                signers: addresses(action.reference()?)?,
+                proposers: action
+                    .maybe_reference()?
+                    .map(addresses)
+                    .transpose()?
+                    .unwrap_or_default(),
+            })),
+            _ => Err(unread()),
         }
-        let mut message = action.reference()?.reader();
-        action.end()?;
-        if message.bit()? || !message.bit()? {
-            return Err(unread());
-        }
+    }
+
+    fn read_message(mut message: CellReader<'_>) -> Result<Self, SendError> {
+        // int_msg_info, and ihr_disabled.
+        message.uint(2)?;
         let bounce = message.bit()?;
-        if message.bit()? || message.uint(2)? != 0 {
-            return Err(unread());
-        }
+        // Not bounced, and no source.
+        message.uint(3)?;
         let destination = message.address()?;
         let nanotons = u64::try_from(message.coins()?).map_err(|_| unread())?;
+        // No extra currencies, fees, creation time, nor state.
         message.bit()?;
         message.coins()?;
         message.coins()?;
@@ -214,43 +414,44 @@ impl TonTransferOrder {
         message.uint(32)?;
         message.bit()?;
         let mut body = if message.bit()? {
-            let body = message.reference()?.reader();
-            message.end()?;
-            body
+            message.reference()?.reader()
         } else {
             message
         };
-        let comment = if body.remaining_bits() == 0 {
-            None
-        } else {
-            if body.uint(32)? != 0 {
-                return Err(unread());
-            }
-            let mut text = Vec::new();
-            loop {
-                if body.remaining_bits() % 8 != 0 {
-                    return Err(unread());
-                }
-                while body.remaining_bits() > 0 {
-                    text.push(body.uint(8)? as u8);
-                }
-                match body.reference() {
-                    Ok(next) => body = next.reader(),
-                    Err(_) => break,
-                }
-            }
-            Some(String::from_utf8(text).map_err(|_| unread())?)
-        };
-        let decoded = Self {
-            destination,
-            bounce,
-            nanotons,
-            comment,
-        };
-        if decoded.order()?.hash_depth().0 != order.hash_depth().0 {
-            return Err(unread());
+        if body.remaining_bits() == 0 {
+            return Ok(Self::Transfer(TonTransferOrder {
+                destination,
+                bounce,
+                nanotons,
+                comment: None,
+            }));
         }
-        Ok(decoded)
+        let comment = body.clone();
+        if body.uint(32)? != OP_JETTON_TRANSFER {
+            return Ok(Self::Transfer(TonTransferOrder {
+                destination,
+                bounce,
+                nanotons,
+                comment: Some(read_comment(comment)?),
+            }));
+        }
+        body.uint(64)?;
+        let amount = body.coins()?;
+        let recipient = body.address()?;
+        let response = body.address()?;
+        // No custom payload, and what is forwarded.
+        body.bit()?;
+        body.coins()?;
+        Ok(Self::Jetton(TonJettonOrder {
+            wallet: destination,
+            recipient,
+            response,
+            amount,
+            comment: body
+                .maybe_reference()?
+                .map(|comment| read_comment(comment.reader()))
+                .transpose()?,
+        }))
     }
 }
 

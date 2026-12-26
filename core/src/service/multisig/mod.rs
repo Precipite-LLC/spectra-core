@@ -29,12 +29,18 @@ mod aptos;
 mod cardano;
 mod psbt;
 mod safe;
+mod signer_change;
 pub(super) mod stellar;
 mod substrate;
 mod sui;
 mod ton;
 mod tron;
 mod xrp;
+
+pub use self::signer_change::{
+    MultisigPermissionChange, MultisigPolicyChange, MultisigSignerChange, MultisigSignerRules,
+    MultisigSignerWeight, MultisigSignerWeightChange,
+};
 
 /// How an account's signatures combine.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, uniffi::Enum)]
@@ -243,6 +249,10 @@ pub struct MultisigSession {
     /// on an account network.
     pub inputs: Vec<MultisigInput>,
     pub outputs: Vec<MultisigOutput>,
+    /// What the transaction makes of the account's signers, where it changes
+    /// them; `None` for a payment. It is part of what `review_digest` names,
+    /// but for which of the signers' wallets are on this device.
+    pub change: Option<MultisigPolicyChange>,
     /// The fee the transaction pays, in the network's smallest unit; on a
     /// Substrate multisig, the next approval's, paid by its signatory; on a
     /// TON multisig, the most the multisig pays to send the order's
@@ -324,6 +334,17 @@ pub struct MultisigAccount {
     /// What can move or block the account's funds beside its signers.
     pub warnings: Vec<crate::error::LocalizableMessage>,
     pub submission: MultisigSubmission,
+    /// A session can pay a token of the wallet's list, and not the network's
+    /// coin alone.
+    pub pays_tokens: bool,
+    /// What a change of the account's signers is held to; `None` where they
+    /// are not changed here: where the policy derives the account, another
+    /// policy is another account.
+    pub signer_rules: Option<MultisigSignerRules>,
+    /// The signer sets a session can change, each as the change that leaves
+    /// it as it is: what a front end lets be edited. Empty where
+    /// `signer_rules` is `None`.
+    pub signer_sets: Vec<MultisigSignerChange>,
     /// The wallets on this device that may sign for it: the account wallet
     /// itself where it holds a cosigner's phrase, else wallets of the
     /// signers' own.
@@ -338,6 +359,50 @@ impl MultisigScheme {
             _ => MultisigSubmission::AsIs,
         }
     }
+
+    /// Whether its sessions pay tokens.
+    pub(crate) fn pays_tokens(self) -> bool {
+        matches!(
+            self,
+            Self::Safe
+                | Self::TronPermissions
+                | Self::XrplSignerList
+                | Self::StellarSigners
+                | Self::CardanoNativeScript
+                | Self::TonMultisig
+        )
+    }
+
+    /// What its network holds a signer set to, where a session changes one.
+    pub(crate) fn signer_rules(self) -> Option<MultisigSignerRules> {
+        let rules = |max_signers, max_weight| MultisigSignerRules {
+            max_signers,
+            max_weight,
+            has_high_threshold: false,
+            removable: false,
+        };
+        Some(match self {
+            Self::Safe => rules(self::safe::MAX_OWNERS, 1),
+            Self::TronPermissions => rules(self::tron::MAX_KEYS, u64::from(u32::MAX)),
+            Self::XrplSignerList => MultisigSignerRules {
+                removable: true,
+                ..rules(self::xrp::MAX_SIGNERS, u64::from(u16::MAX))
+            },
+            Self::StellarSigners => MultisigSignerRules {
+                has_high_threshold: true,
+                ..rules(self::stellar::MAX_SIGNERS, u64::from(u8::MAX))
+            },
+            Self::TonMultisig => rules(self::ton::MAX_SIGNERS, 1),
+            _ => return None,
+        })
+    }
+}
+
+/// What a network holds a new account of `scheme` to, for a front end that
+/// sets one up; `None` where core changes no signers of its accounts.
+#[uniffi::export]
+pub fn multisig_signer_rules(scheme: MultisigScheme) -> Option<MultisigSignerRules> {
+    scheme.signer_rules()
 }
 
 /// A payment a session spends from the account.
@@ -345,8 +410,11 @@ impl MultisigScheme {
 #[serde(rename_all = "camelCase")]
 pub struct MultisigSpend {
     pub to_address: String,
-    /// In the network's coin, as a decimal.
+    /// In the coin or token paid, as a decimal.
     pub amount: String,
+    /// The token paid, by its contract or id, one of the wallet's token list
+    /// ([`MultisigAccount::pays_tokens`]); `None` for the network's coin.
+    pub asset: Option<String>,
     /// A UTXO network's fee rate in its unit per virtual byte; `None` takes
     /// the network's.
     pub fee_rate: Option<String>,
@@ -551,6 +619,7 @@ fn shown_digest(
     digest: &str,
     inputs: &[MultisigInput],
     outputs: &[MultisigOutput],
+    change: Option<&MultisigPolicyChange>,
 ) -> Result<String, SpectraBridgeError> {
     use sha2::Digest as _;
     let spent: Vec<MultisigInput> = inputs
@@ -561,7 +630,7 @@ fn shown_digest(
         })
         .collect();
     Ok(hex::encode(sha2::Sha256::digest(serde_json::to_vec(&(
-        digest, spent, outputs,
+        digest, spent, outputs, change,
     ))?)))
 }
 
@@ -591,6 +660,7 @@ fn unreviewed(
         signed_weight: 0,
         inputs: Vec::new(),
         outputs: Vec::new(),
+        change: None,
         fee: String::new(),
         warnings: Vec::new(),
         deposit: None,
@@ -616,6 +686,10 @@ pub(crate) struct SessionReview {
     pub signers: Vec<MultisigSigner>,
     pub inputs: Vec<MultisigInput>,
     pub outputs: Vec<MultisigOutput>,
+    /// What it makes of the account's signers, without the wallets that hold
+    /// them and without the warnings every change has
+    /// ([`MultisigPolicyChange::warn_of_lockout`]).
+    pub change: Option<MultisigPolicyChange>,
     pub fee: String,
     pub sequence: Option<String>,
     pub expires_at: Option<u64>,
@@ -697,11 +771,17 @@ fn payment_request(
 /// What the history record of a session's submission says it pays: what
 /// [`payment_request`] reads, or the first output alone where that is
 /// nothing it can name, as of a transfer between the account's own
-/// addresses.
+/// addresses. A change of signers pays nothing, to the account itself.
 fn recorded_payment(
     wallet: &WalletState,
     outputs: &[MultisigOutput],
 ) -> Option<crate::send::SendExecutionRequest> {
+    if outputs.is_empty() {
+        let own = wallet.address_on(wallet.chain_id)?;
+        let mut request = coin_request(&wallet.id, wallet.chain_id, own.to_string());
+        request.amount_str = "0".into();
+        return Some(request);
+    }
     payment_request(wallet, outputs).or_else(|| {
         let output = paid(outputs).next().or_else(|| outputs.first())?;
         let mut request = coin_request(&wallet.id, wallet.chain_id, output.address.clone());
@@ -919,8 +999,13 @@ impl WalletService {
                 let source = wallet.address_on(wallet.chain_id).ok_or_else(|| {
                     SpectraBridgeError::failure("Wallet has no address on this network")
                 })?;
-                self.begin_send_record(wallet.chain_id, &request, source)
-                    .await?
+                let mut record = self
+                    .begin_send_record(wallet.chain_id, &request, source)
+                    .await?;
+                if reviewed.change.is_some() {
+                    record.kind = crate::store::wallet_domain::TransactionKind::ChangeSigners;
+                }
+                record
             }
         };
         record.id = reviewed.id.clone();
@@ -1213,8 +1298,29 @@ impl WalletService {
             );
             fee_warning(&state, wallet, &review.outputs, &review.fee)
         };
+        // Before this device's own wallets are named among the signers, which
+        // another signer's device names otherwise.
+        let review_digest = shown_digest(
+            &review.digest,
+            &review.inputs,
+            &review.outputs,
+            review.change.as_ref(),
+        )?;
         let mut signers = review.signers;
         self.name_signer_wallets(wallet, scheme, &mut signers).await;
+        let mut change = review.change;
+        if let Some(change) = &mut change {
+            for signer in change
+                .permissions
+                .iter_mut()
+                .flat_map(|permission| &mut permission.signers)
+            {
+                signer.wallet_id = self
+                    .signer_wallet(wallet.chain_id, scheme, &signer.signer)
+                    .await;
+            }
+            change.warn_of_lockout();
+        }
         let open = stored.submitted_txid.is_none();
         let (notice, takes_signatures) = match &stored.body {
             SessionBody::Substrate(session) if open => (
@@ -1247,12 +1353,13 @@ impl WalletService {
             notice,
             takes_signatures,
             transaction_id: review.transaction_id,
-            review_digest: shown_digest(&review.digest, &review.inputs, &review.outputs)?,
+            review_digest,
             threshold: review.threshold,
             signed_weight: signed_weight(&signers),
             signers,
             inputs: review.inputs,
             outputs: review.outputs,
+            change,
             fee: review.fee,
             warnings: self::psbt::replayable(stored)
                 .into_iter()
@@ -1287,25 +1394,60 @@ impl WalletService {
         scheme: MultisigScheme,
         signers: &mut [MultisigSigner],
     ) {
-        let chain = account.chain_id;
-        let state = self.wallet_state.read().await;
         for signer in signers.iter_mut() {
-            let Some(address) = signer_address(scheme, chain, &signer.signer) else {
-                continue;
-            };
-            let address = crate::send::flow::account_spelling(chain, &address);
-            signer.wallet_id = state
-                .wallets
-                .iter()
-                .filter(|wallet| wallet.id != account.id && !wallet.is_watch_only())
-                .find(|wallet| {
-                    wallet.chain_id == chain
-                        && wallet.address_on(chain).is_some_and(|own| {
-                            crate::send::flow::account_spelling(chain, own) == address
-                        })
-                })
-                .map(|wallet| wallet.id.clone());
+            signer.wallet_id = self
+                .signer_wallet(account.chain_id, scheme, &signer.signer)
+                .await;
         }
+    }
+
+    /// The wallet on this device that signs as `signer` on `chain`. The
+    /// account's own is one, where its key is among its signers.
+    async fn signer_wallet(
+        &self,
+        chain: Chain,
+        scheme: MultisigScheme,
+        signer: &str,
+    ) -> Option<String> {
+        let address = signer_address(scheme, chain, signer)?;
+        let address = crate::send::flow::account_spelling(chain, &address);
+        self.wallet_state
+            .read()
+            .await
+            .wallets
+            .iter()
+            .filter(|wallet| !wallet.is_watch_only())
+            .find(|wallet| {
+                wallet.chain_id == chain
+                    && wallet.address_on(chain).is_some_and(|own| {
+                        crate::send::flow::account_spelling(chain, own) == address
+                    })
+            })
+            .map(|wallet| wallet.id.clone())
+    }
+
+    /// The token `spend` pays, as the wallet's token list has it, `None` for
+    /// the network's coin; refused where the list lacks it, and where what
+    /// is paid would be lost with it.
+    async fn spend_token(
+        &self,
+        wallet: &WalletState,
+        spend: &MultisigSpend,
+    ) -> Result<Option<crate::catalog::tokens::TokenDeploymentEntry>, SpectraBridgeError> {
+        let Some(asset) = spend.asset.as_deref().map(str::trim) else {
+            return Ok(None);
+        };
+        let chain = wallet.chain_id;
+        crate::send::flow::refuse_lost_payment(chain, spend.to_address.trim(), Some(asset))?;
+        let state = self.wallet_state.read().await;
+        crate::store::token_preferences::tracked_token(&state, chain, asset)
+            .map(|entry| Some(entry.token.clone()))
+            .ok_or_else(|| {
+                SpectraBridgeError::refused(
+                    "%@ on %@ is not a token this wallet tracks",
+                    [asset, chain.chain_display_name()],
+                )
+            })
     }
 }
 
@@ -1349,6 +1491,7 @@ impl WalletService {
                 MultisigScheme::SubstrateMultisig => self::substrate::account(&wallet)?,
                 MultisigScheme::TonMultisig => this.ton_account(&wallet).await?,
             };
+            account.signer_sets = signer_change::editable(scheme, &account.permissions);
             for permission in &mut account.permissions {
                 this.name_signer_wallets(&wallet, scheme, &mut permission.signers)
                     .await;
@@ -1419,6 +1562,12 @@ impl WalletService {
                 .transpose()?;
             let (chain, to) = (wallet.chain_id, spend.to_address.trim());
             crate::send::flow::refuse_unspendable(chain, to)?;
+            if spend.asset.is_some() && !scheme.pays_tokens() {
+                return Err(SpectraBridgeError::refused(
+                    "A multisig account on %@ pays only the network's own coin.",
+                    [chain.chain_display_name()],
+                ));
+            }
             if scheme != MultisigScheme::SortedMulti
                 && wallet
                     .address_on(chain)
@@ -1452,6 +1601,49 @@ impl WalletService {
                 newest_input,
                 ..StoredSession::new(&wallet, body)
             };
+            let view = this.multisig_view(&wallet, &stored).await?;
+            this.multisig_save(&stored).await?;
+            Ok(view)
+        })
+        .await
+    }
+
+    /// A session changing who signs for the account, for its signers of now
+    /// to sign, or its own key where it has no others yet. Refused where no
+    /// one could sign for the account afterwards, and where nothing would
+    /// change.
+    pub async fn create_multisig_signer_change(
+        &self,
+        wallet_id: String,
+        change: MultisigSignerChange,
+    ) -> Result<MultisigSession, SpectraBridgeError> {
+        let this = self.clone();
+        crate::service::worker::run(async move {
+            let this = &this;
+            let (wallet, scheme) = this.multisig_wallet(&wallet_id).await?;
+            let rules = scheme.signer_rules().ok_or_else(|| {
+                SpectraBridgeError::invalid(
+                    "This account's address is derived from its signers: other signers make another account. Move the funds there instead.",
+                )
+            })?;
+            let set = self::signer_change::checked(wallet.chain_id, &rules, &change)?;
+            let body = match scheme {
+                MultisigScheme::Safe => this.create_safe_change(&wallet, &change, set).await?,
+                MultisigScheme::TronPermissions => {
+                    this.create_tron_change(&wallet, &change, set).await?
+                }
+                MultisigScheme::XrplSignerList => {
+                    this.create_xrp_change(&wallet, &change, set).await?
+                }
+                MultisigScheme::StellarSigners => {
+                    this.create_stellar_change(&wallet, &change, set).await?
+                }
+                MultisigScheme::TonMultisig => {
+                    this.create_ton_change(&wallet, &change, set).await?
+                }
+                _ => return Err(SpectraBridgeError::failure("no signer change here")),
+            };
+            let stored = StoredSession::new(&wallet, body);
             let view = this.multisig_view(&wallet, &stored).await?;
             this.multisig_save(&stored).await?;
             Ok(view)

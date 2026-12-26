@@ -166,7 +166,11 @@ impl WalletService {
             | PreparedPayload::NearDeleteKey(_) => self.validate_near_state(stored).await?,
             PreparedPayload::AccountTransfer(_)
             | PreparedPayload::Litecoin(_)
-            | PreparedPayload::Peercoin(_) => self.validate_replacement_state(stored).await?,
+            | PreparedPayload::Peercoin(_) => {
+                self.validate_replacement_state(stored).await?;
+                self.validate_brc20_state(chain, stored).await?
+            }
+            PreparedPayload::Inscription(_) => self.validate_brc20_state(chain, stored).await?,
             PreparedPayload::Monero(prepared) if stored.replaces_transaction() => {
                 self.refuse_held_monero(chain, &prepared.input_key_images)
                     .await?
@@ -405,6 +409,20 @@ impl WalletService {
                     )
                     .await?;
                 (SignedPayload::Hex(raw), Some(hash))
+            }
+            PreparedPayload::Inscription(prepared) => {
+                return self.sign_brc20_inscription(chain, prepared, signer).await;
+            }
+            PreparedPayload::CommitReturn(prepared) => {
+                return self.sign_brc20_commit_return(chain, prepared, signer).await;
+            }
+            PreparedPayload::AccountTransfer(prepared)
+                if matches!(
+                    stored.view.operation,
+                    Some(crate::send::stages::WalletOperation::TransferBrc20 { .. })
+                ) =>
+            {
+                return self.sign_brc20_transfer(chain, prepared, signer).await;
             }
             PreparedPayload::AccountTransfer(_) => {
                 return self.sign_account_transfer(chain, stored, signer).await;

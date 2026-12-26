@@ -2,6 +2,28 @@
 
 What each endpoint check found, newest first. The per-endpoint table is in [README.md](README.md).
 
+## ZKsync's and 0G's own explorers, 2026-12-26
+
+Checked: 2026-12-26, read-only and without credentials. Each explorer's lists
+were read for a busy address and compared with the network's own node: the
+newest transaction's block hash, its place in that block, and its fee from the
+receipt.
+
+| | ZKsync (`block-explorer-api.mainnet.zksync.io`, `block-explorer-api.zksync-era-testnet.zksync.dev`) | 0G (`chainscan.0g.ai/open/api`, `chainscan-galileo.0g.ai/open/api`) |
+|---|---|---|
+| Software | [matter-labs/block-explorer](https://github.com/matter-labs/block-explorer) | ConfluxScan's |
+| `txlist`, `tokentx`, `tokennfttx` | answer as Etherscan's; block hash and fee as the node's | answer; the time is `timestamp`, `gas` and `gasUsed` are hex; block hash, time and fee as the node's |
+| `token1155tx` | refused ("Missing Or invalid Action name") | answers |
+| Rows a page | 500 answered; page times size up to 10,000 | 100 at most ("Parameter <offset> exceeds 100") |
+| `tokenlist` | refused | refused |
+| `addresstokenbalance` | the whole list in one answer, whatever the page: the source pages nothing. ETH is in it, at `0x…800a` | up to 100 rows, contract, quantity and decimals |
+| `getLogs` | needs a contract and ignored the topic asked for (2026-12-25) | refused without a contract |
+| `POST /api/eth-rpc` | HTTP 404 | HTTP 404 |
+
+- **ZKsync's `0x…800a`** is the base token's system contract. It logs every
+  move of ETH as a `Transfer`, and its `balanceOf(address)` reverts, so it is no
+  ERC-20 a wallet can read: core counts it as the coin itself.
+
 ## Six UTXO test networks asked again, 2026-12-26
 
 Checked: 2026-12-26, read-only and without credentials: the candidates of

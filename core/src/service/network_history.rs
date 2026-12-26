@@ -222,12 +222,6 @@ impl WalletService {
                 "no explorer configured for this chain",
             ));
         }
-        let native_entries = crate::api::http::race(&sources, |base| {
-            let client = &client;
-            let address = &address;
-            async move { client.fetch_history(address, &base, page, page_size).await }
-        })
-        .await?;
         let token_sources = self
             .api_endpoints(
                 chain,
@@ -235,6 +229,22 @@ impl WalletService {
                 &[EndpointCapability::TokenHistory],
             )
             .await?;
+        // One size for every list of the page: the next page begins where
+        // each of them ended.
+        let page_size = crate::api::blockscout::page_rows(
+            &sources
+                .iter()
+                .chain(token_sources.iter())
+                .cloned()
+                .collect::<Vec<_>>(),
+            page_size,
+        );
+        let native_entries = crate::api::http::race(&sources, |base| {
+            let client = &client;
+            let address = &address;
+            async move { client.fetch_history(address, &base, page, page_size).await }
+        })
+        .await?;
         let (raw_tokens, tokens_full) = if tokens.is_empty() {
             (vec![], false)
         } else {
@@ -251,28 +261,33 @@ impl WalletService {
         };
         let mut raw_nfts = Vec::new();
         let mut nfts_full = false;
-        if !token_sources.is_empty() {
-            for standard in [
-                crate::registry::NftStandard::Erc721,
-                crate::registry::NftStandard::Erc1155,
-            ] {
-                let (entries, full) = crate::api::http::race(&token_sources, |base| {
-                    let client = &client;
-                    let address = &address;
-                    async move {
-                        client
-                            .fetch_nft_transfers(address, &base, standard, page, page_size)
-                            .await
-                    }
-                })
-                .await?;
-                raw_nfts.extend(entries);
-                nfts_full |= full;
+        for standard in [
+            crate::registry::NftStandard::Erc721,
+            crate::registry::NftStandard::Erc1155,
+        ] {
+            let listing: Vec<_> = token_sources
+                .iter()
+                .filter(|base| crate::api::blockscout::serves_nft_transfers(base, standard))
+                .cloned()
+                .collect();
+            if listing.is_empty() {
+                continue;
             }
+            let (entries, full) = crate::api::http::race(&listing, |base| {
+                let client = &client;
+                let address = &address;
+                async move {
+                    client
+                        .fetch_nft_transfers(address, &base, standard, page, page_size)
+                        .await
+                }
+            })
+            .await?;
+            raw_nfts.extend(entries);
+            nfts_full |= full;
         }
 
-        let page_size = page_size.clamp(1, 500) as usize;
-        let exhausted = native_entries.len() < page_size && !tokens_full && !nfts_full;
+        let exhausted = native_entries.len() < page_size as usize && !tokens_full && !nfts_full;
 
         // Build a lookup map from contract address (lowercased) → known token metadata.
         let addr_lower = address.to_lowercase();

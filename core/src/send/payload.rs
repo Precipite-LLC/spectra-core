@@ -105,6 +105,9 @@ pub(crate) enum SignedPayload {
     /// accepted: a TEX payment's hop to its ephemeral address, then the
     /// payment from there (ZIP-320).
     ZcashTransactions(Vec<String>),
+    /// An inscription's two Bitcoin transactions in hex: the commit, and the
+    /// reveal spending it, which is sent once a node has the commit.
+    Inscription { commit: String, reveal: String },
     /// A Bitcoin stake: its staking transaction's bytes in hex, which a
     /// Bitcoin node takes once Babylon Genesis has the stake, and the
     /// Babylon Genesis transaction registering it, its `TxRaw` in standard
@@ -157,6 +160,7 @@ impl std::fmt::Display for SignedPayload {
             Self::Starknet(transfer) => write!(f, "{}", transfer.request_bodies()),
             // One raw transaction a line, in the order they are sent.
             Self::ZcashTransactions(raws) => f.write_str(&raws.join("\n")),
+            Self::Inscription { commit, reveal } => write!(f, "{commit}\n{reveal}"),
             Self::BabylonStake {
                 staking_tx,
                 registration,

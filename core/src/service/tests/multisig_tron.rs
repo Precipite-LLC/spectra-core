@@ -13,32 +13,37 @@ fn fixture() -> serde_json::Value {
     serde_json::from_str(include_str!("../../../tests/fixtures/tron-multisig.json")).unwrap()
 }
 
-/// What the node says of the account, its resources and a token transfer's
-/// call, which accounts it does not hold, the multi-signature fee and
-/// bandwidth price it states, when its newest solidified block was made, 40
-/// above the one sessions are built on and as empty as those between, and
-/// what was broadcast to it.
+/// What the node says of the account, its resources, a token transfer's
+/// call and a token's decimals, which accounts it does not hold, the
+/// multi-signature fee and bandwidth price it states, when its newest
+/// solidified block was made, 40 above the one sessions are built on and as
+/// empty as those between, what was broadcast to it, and the signatures a
+/// broadcast is to carry.
 struct Node {
     account: serde_json::Value,
     resources: serde_json::Value,
     call: serde_json::Value,
+    decimals: u8,
     absent: Vec<String>,
     multi_sign_fee: u64,
     bandwidth_price: u64,
     solid_ms: u64,
     broadcasts: Vec<serde_json::Value>,
+    signatures: usize,
 }
 
 type Shared = Arc<std::sync::Mutex<Node>>;
 
 /// Mainnet's prices, but 210 sun an energy unit: 1,000 sun a bandwidth
 /// point, 0.1 TRX burned for creating an account's bandwidth, 1 TRX to
-/// activate it, and 1 TRX for a transaction several keys sign.
+/// activate it, 1 TRX for a transaction several keys sign, and 100 TRX to
+/// change an account's permissions.
 const MULTI_SIGN_FEE: u64 = 1_000_000;
 const BANDWIDTH_PRICE: u64 = 1_000;
 const ENERGY_PRICE: u64 = 210;
 const CREATE_ACCOUNT_FEE: u64 = 100_000;
 const ACTIVATION_FEE: u64 = 1_000_000;
+const UPDATE_FEE: u64 = 100_000_000;
 
 /// The account's free bandwidth: unspent, it pays for any of these
 /// transactions; spent, every point is burned.
@@ -58,11 +63,13 @@ async fn node() -> (MockServer, Shared) {
         account: fixture["getaccount"].clone(),
         resources: free_bandwidth(0),
         call: call_using(64_285),
+        decimals: 6,
         absent: Vec::new(),
         multi_sign_fee: MULTI_SIGN_FEE,
         bandwidth_price: BANDWIDTH_PRICE,
         solid_ms: 0,
         broadcasts: Vec::new(),
+        signatures: 2,
     }));
     let server = MockServer::start().await;
     let answering = node.clone();
@@ -105,10 +112,17 @@ async fn node() -> (MockServer, Shared) {
                 }
                 "/wallet/getaccount" => json!({"address": body["address"], "balance": 10_000_000}),
                 "/wallet/getaccountresource" => node.resources.clone(),
-                "/wallet/triggerconstantcontract" => node.call.clone(),
+                "/wallet/triggerconstantcontract" => match body["function_selector"].as_str() {
+                    Some("decimals()") => json!({"result": {"result": true},
+                        "constant_result": [format!("{:064x}", node.decimals)]}),
+                    Some("symbol()") => json!({"result": {"result": true},
+                        "constant_result": [format!("{:0<64}", hex::encode("TKN"))]}),
+                    _ => node.call.clone(),
+                },
                 "/wallet/getnextmaintenancetime" => json!({"num": u64::MAX}),
                 "/wallet/getassetissuebyid" => json!({"id": body["value"],
-                    "name": hex::encode("Token"), "abbr": hex::encode("TKN")}),
+                    "name": hex::encode("Token"), "abbr": hex::encode("TKN"),
+                    "precision": node.decimals}),
                 "/wallet/getchainparameters" => json!({"chainParameter": [
                     {"key": "getMultiSignFee", "value": node.multi_sign_fee},
                     {"key": "getTransactionFee", "value": node.bandwidth_price},
@@ -116,11 +130,12 @@ async fn node() -> (MockServer, Shared) {
                     {"key": "getCreateAccountFee", "value": CREATE_ACCOUNT_FEE},
                     {"key": "getCreateNewAccountBandwidthRate", "value": 1},
                     {"key": "getCreateNewAccountFeeInSystemContract", "value": ACTIVATION_FEE},
+                    {"key": "getUpdateAccountPermissionFee", "value": UPDATE_FEE},
                 ]}),
                 "/wallet/broadcasthex" => {
                     let signed = hex::decode(body["transaction"].as_str().unwrap()).unwrap();
                     let (raw, signatures) = crate::send::tron::split_signed(&signed);
-                    assert_eq!(signatures.len(), 2, "both signers' signatures");
+                    assert_eq!(signatures.len(), node.signatures, "each signer's signature");
                     let txid = hex::encode(crate::send::tron_multisig::transaction_id(&raw));
                     node.broadcasts.push(body);
                     json!({"result": true, "txid": txid})
@@ -202,6 +217,7 @@ impl Wallets {
             .create_multisig(
                 self.account.clone(),
                 MultisigSpend {
+                    asset: None,
                     to_address: fixture()["recipient"].as_str().unwrap().into(),
                     amount: "1".into(),
                     fee_rate: None,
@@ -218,11 +234,19 @@ impl Wallets {
         session: &MultisigSession,
         signer: usize,
     ) -> Result<MultisigSession, String> {
+        self.sign_as(session, &self.signers[signer]).await
+    }
+
+    async fn sign_as(
+        &self,
+        session: &MultisigSession,
+        wallet_id: &str,
+    ) -> Result<MultisigSession, String> {
         self.service
             .sign_multisig(
                 session.id.clone(),
                 session.review_digest.clone(),
-                Some(self.signers[signer].clone()),
+                Some(wallet_id.to_string()),
                 None,
             )
             .await
@@ -429,6 +453,7 @@ async fn a_held_session_above_the_fee_limit_is_neither_signed_nor_broadcast() {
         &account,
         SessionBody::Tron(TronSession {
             permission: permissions.by_id(2).unwrap().clone(),
+            held: None,
             fee_sun: 5_001_000_000,
             raw: hex::encode(&raw),
             signatures: Vec::new(),
@@ -823,7 +848,7 @@ async fn a_transaction_read_in_is_one_ordinary_transfer_of_a_tracked_token() {
     let wallets = wallets(&server).await;
     let fixture = fixture();
     let read = server.received_requests().await.unwrap().len();
-    let unread = "The transaction is not a TRX, TRC-10 or TRC-20 transfer as Spectra writes one.";
+    let unread = "The transaction is not a TRX, TRC-10 or TRC-20 transfer or a permission change as Spectra writes one.";
     let lifetime = "A Tron transaction expires within a day of being built.";
     let vector = |name: &str| {
         fixture["malformed"]
@@ -1018,4 +1043,546 @@ async fn a_submission_closes_as_expired_only_on_its_sessions_proof() {
     assert!(poll(service, Chain::Tron).await.is_empty());
     node.lock().unwrap().solid_ms = expiration + 60_000;
     closes_as_expired(service, &session).await;
+}
+
+const USDT: &str = "TR7NHqjeKQxGTCi8q8ZY4pL8otSzgjLj6t";
+const TRC10: &str = "1002000";
+
+impl Wallets {
+    async fn create_token(&self, asset: &str, amount: &str) -> Result<MultisigSession, String> {
+        self.service
+            .create_multisig(
+                self.account.clone(),
+                MultisigSpend {
+                    asset: Some(asset.into()),
+                    to_address: fixture()["recipient"].as_str().unwrap().into(),
+                    amount: amount.into(),
+                    fee_rate: None,
+                    expires_in_secs: None,
+                    memo: None,
+                },
+            )
+            .await
+            .map_err(|error| error.to_string())
+    }
+
+    async fn change(
+        &self,
+        permission: Option<&str>,
+        signers: &[(&str, u64)],
+        threshold: u64,
+    ) -> Result<MultisigSession, String> {
+        self.service
+            .create_multisig_signer_change(
+                self.account.clone(),
+                MultisigSignerChange {
+                    permission: permission.map(str::to_string),
+                    signers: signers
+                        .iter()
+                        .map(|(signer, weight)| MultisigSignerWeight {
+                            signer: signer.to_string(),
+                            weight: *weight,
+                        })
+                        .collect(),
+                    threshold,
+                    high_threshold: None,
+                    expires_in_secs: None,
+                },
+            )
+            .await
+            .map_err(|error| error.to_string())
+    }
+}
+
+fn payment(session: &MultisigSession) -> crate::send::tron_multisig::DecodedTronTransaction {
+    let data: serde_json::Value = serde_json::from_str(&session.data).unwrap();
+    let raw = hex::decode(data["raw_data_hex"].as_str().unwrap()).unwrap();
+    crate::send::tron_multisig::decode(&raw).unwrap()
+}
+
+/// A token payment is an ordinary send's transfer under the permission that
+/// covers its contract: a TRC-20's call may burn what a single key's may,
+/// the amount is in the token's unit, and both signatures broadcast it. An
+/// active permission that does not cover contract calls leaves a TRC-20
+/// payment to the owner's.
+#[tokio::test]
+async fn a_token_is_paid_under_the_permission_that_covers_its_contract() {
+    let (server, node) = node().await;
+    let wallets = wallets(&server).await;
+    node.lock().unwrap().account["assetV2"] = json!([{"key": TRC10, "value": 2_500_000}]);
+    for (asset, symbol, limit) in [
+        (USDT, "USDT", crate::send::tron::TRC20_FEE_LIMIT_SUN),
+        (TRC10, "BTTOLD", 0),
+    ] {
+        let session = wallets.create_token(asset, "2.5").await.unwrap();
+        let [output] = session.outputs.as_slice() else {
+            panic!("{session:?}");
+        };
+        assert_eq!(output.asset.as_deref(), Some(asset));
+        assert_eq!(output.value, "2500000");
+        assert_eq!(output.amount.as_deref(), Some("2.5"));
+        assert_eq!(output.symbol.as_deref(), Some(symbol));
+        assert_eq!(output.address, fixture()["recipient"].as_str().unwrap());
+        assert_eq!(
+            session.fee,
+            (MULTI_SIGN_FEE + bandwidth(&session, 2) * BANDWIDTH_PRICE + limit).to_string()
+        );
+        assert_eq!(payment(&session).reference.permission_id, 2);
+        wallets.sign(&session, 0).await.unwrap();
+        assert!(wallets.sign(&session, 1).await.unwrap().complete);
+        let sent = wallets.submit(&session).await.unwrap();
+        assert_eq!(sent.submitted_txid, Some(session.transaction_id));
+    }
+    assert_eq!(node.lock().unwrap().broadcasts.len(), 2);
+
+    // TransferContract and TransferAssetContract alone.
+    node.lock().unwrap().account["active_permission"][0]["operations"] =
+        json!(format!("06{}", "00".repeat(31)));
+    let session = wallets.create_token(USDT, "2.5").await.unwrap();
+    assert_eq!(payment(&session).reference.permission_id, 0);
+    assert_eq!(session.signers.len(), 3);
+}
+
+/// A token payment the network would fail, or whose amount is scaled by
+/// decimals the token does not state, is refused when built, and nothing of
+/// it is kept.
+#[tokio::test]
+async fn a_token_payment_the_network_would_fail_is_refused_when_built() {
+    let (server, node) = node().await;
+    let wallets = wallets(&server).await;
+    let refused = |asset: &'static str, amount: &'static str| {
+        let wallets = &wallets;
+        async move { wallets.create_token(asset, amount).await.unwrap_err() }
+    };
+    node.lock().unwrap().account["assetV2"] = json!([{"key": TRC10, "value": 2_499_999}]);
+    assert_eq!(
+        refused(TRC10, "2.5").await,
+        "Insufficient TRC-10 token balance"
+    );
+    node.lock().unwrap().call = json!({"constant_result": [""], "energy_used": 8_624,
+        "result": {"result": true, "message": "REVERT opcode executed"},
+        "transaction": {"ret": [{"ret": "FAILED"}]}});
+    assert_eq!(
+        refused(USDT, "2.5").await,
+        "The token contract refuses this transfer: sent, it would fail and still burn its fee."
+    );
+    node.lock().unwrap().call = call_using(64_285);
+    set_balance(&node, MULTI_SIGN_FEE);
+    for asset in [USDT, TRC10] {
+        node.lock().unwrap().account["assetV2"] = json!([{"key": TRC10, "value": 2_500_000}]);
+        let refusal = refused(asset, "2.5").await;
+        assert!(refusal.starts_with("Insufficient TRX"), "{refusal}");
+    }
+    set_balance(&node, 50_000_000);
+    for amount in ["0", "0.0000001", "all"] {
+        assert_eq!(refused(USDT, amount).await, "Invalid amount");
+    }
+    node.lock().unwrap().decimals = 5;
+    for asset in [USDT, TRC10] {
+        assert_eq!(
+            refused(asset, "2.5").await,
+            "Token decimals do not match the selected network"
+        );
+    }
+    let untracked = fixture()["untracked_contract"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    assert_eq!(
+        wallets.create_token(&untracked, "1").await.unwrap_err(),
+        format!(
+            "{untracked} on {} is not a token this wallet tracks",
+            Chain::Tron.chain_display_name()
+        )
+    );
+    let sessions = wallets.service.multisig_sessions(wallets.account.clone());
+    assert!(sessions.await.unwrap().is_empty());
+}
+
+fn address(index: usize) -> String {
+    fixture()["keys"][index]["address"]
+        .as_str()
+        .unwrap()
+        .to_string()
+}
+
+fn warnings(session: &MultisigSession) -> Vec<String> {
+    let change = session.change.as_ref().expect("a change of signers");
+    change.warnings.iter().map(ToString::to_string).collect()
+}
+
+/// `name`'s threshold and each signer's weight before and after, in the
+/// order the review lists them.
+type Reviewed = (Option<u64>, Option<u64>, Vec<(String, u64, u64)>);
+
+fn reviewed(session: &MultisigSession, name: &str) -> Reviewed {
+    let permission = session
+        .change
+        .as_ref()
+        .unwrap()
+        .permissions
+        .iter()
+        .find(|permission| permission.name == name)
+        .unwrap_or_else(|| panic!("{name}"));
+    (
+        permission.threshold_before,
+        permission.threshold,
+        permission
+            .signers
+            .iter()
+            .map(|signer| (signer.signer.clone(), signer.weight_before, signer.weight))
+            .collect(),
+    )
+}
+
+fn written(session: &MultisigSession) -> TronPermissions {
+    let data: serde_json::Value = serde_json::from_str(&session.data).unwrap();
+    let raw = hex::decode(data["raw_data_hex"].as_str().unwrap()).unwrap();
+    let TronTransaction::Permissions(update) =
+        crate::send::tron_multisig::decode_transaction(&raw).unwrap()
+    else {
+        panic!("a change of permissions");
+    };
+    update.permissions()
+}
+
+fn held(node: &Shared) -> TronPermissions {
+    crate::api::tron_http::account_permissions(&node.lock().unwrap().account, &address(0)).unwrap()
+}
+
+/// A change of one permission writes every other back as the account holds
+/// it, is signed under the owner's and costs the network's own fee beside
+/// the multi-signature fee and bandwidth. Its review shows every permission
+/// before and after, and it is recorded as a change of signers.
+#[tokio::test]
+async fn one_permission_is_changed_and_the_others_are_written_back() {
+    let (server, node) = node().await;
+    let wallets = wallets(&server).await;
+    set_balance(&node, 200_000_000);
+    let third = fixture()["third_party"].as_str().unwrap().to_string();
+    let (k0, k1, k2) = (address(0), address(1), address(2));
+    let session = wallets
+        .change(Some("active (2)"), &[(&k1, 2), (&k2, 1), (&third, 1)], 3)
+        .await
+        .unwrap();
+    assert!(session.outputs.is_empty());
+    assert_eq!((session.threshold, session.signers.len()), (2, 3));
+    assert_eq!(
+        session.fee,
+        (UPDATE_FEE + MULTI_SIGN_FEE + bandwidth(&session, 3) * BANDWIDTH_PRICE).to_string()
+    );
+    assert_eq!(
+        reviewed(&session, "owner (0)"),
+        (
+            Some(2),
+            Some(2),
+            [&k0, &k1, &k2]
+                .map(|signer| (signer.clone(), 1, 1))
+                .to_vec()
+        )
+    );
+    assert_eq!(
+        reviewed(&session, "active (2)"),
+        (
+            Some(2),
+            Some(3),
+            vec![
+                (k1.clone(), 1, 2),
+                (k2.clone(), 1, 1),
+                (third.clone(), 0, 1)
+            ]
+        )
+    );
+    let mut expected = held(&node);
+    expected.actives[0].threshold = 3;
+    expected.actives[0].keys = [(&k1, 2), (&k2, 1), (&third, 1)]
+        .map(|(signer, weight)| TronKey {
+            address: signer.clone(),
+            weight,
+        })
+        .to_vec();
+    assert_eq!(written(&session), expected);
+
+    wallets.sign(&session, 0).await.unwrap();
+    assert!(wallets.sign(&session, 1).await.unwrap().complete);
+    let sent = wallets.submit(&session).await.unwrap();
+    assert_eq!(sent.submitted_txid, Some(session.transaction_id));
+    let record = wallets.service.history_record(&session.id).await;
+    assert_eq!(
+        record.unwrap().unwrap().kind,
+        crate::store::wallet_domain::TransactionKind::ChangeSigners
+    );
+}
+
+/// The account's permissions where it has only its own key: java-tron's
+/// defaults as a node reports them, and as an account made before
+/// permissions came reports none.
+fn own_key_alone(reported: bool) -> serde_json::Value {
+    let mut account = json!({"address": address(0), "balance": 200_000_000});
+    if reported {
+        let keys = json!([{"address": address(0), "weight": 1}]);
+        account["owner_permission"] =
+            json!({"permission_name": "owner", "threshold": 1, "keys": keys});
+        account["active_permission"] = json!([{"type": "Active", "id": 2,
+            "permission_name": "active", "threshold": 1,
+            "operations": fixture()["default_operations"], "keys": keys}]);
+    }
+    account
+}
+
+/// An account with only its own key takes several signers in a session that
+/// key signs alone, for no multi-signature fee. Giving the owner permission
+/// alone new signers leaves the account's key spending under the active one,
+/// which the review warns of; an account that reports no active permission
+/// is written java-tron's default one, shown as new.
+#[tokio::test]
+async fn an_accounts_own_key_alone_gives_it_several_signers() {
+    let (k0, k1, k2) = (address(0), address(1), address(2));
+    for reported in [true, false] {
+        let (server, node) = node().await;
+        let wallets = wallets(&server).await;
+        {
+            let mut node = node.lock().unwrap();
+            node.account = own_key_alone(reported);
+            node.signatures = 1;
+        }
+        let session = wallets
+            .change(None, &[(&k0, 1), (&k1, 1), (&k2, 1)], 2)
+            .await
+            .unwrap();
+        assert_eq!((session.threshold, session.signers.len()), (1, 1));
+        assert_eq!(
+            session.signers[0].wallet_id.as_ref(),
+            Some(&wallets.account)
+        );
+        assert_eq!(
+            session.fee,
+            (UPDATE_FEE + bandwidth(&session, 1) * BANDWIDTH_PRICE).to_string()
+        );
+        assert_eq!(
+            reviewed(&session, "owner (0)"),
+            (
+                Some(1),
+                Some(2),
+                vec![(k0.clone(), 1, 1), (k1.clone(), 0, 1), (k2.clone(), 0, 1)]
+            )
+        );
+        let before = reported.then_some(1);
+        assert_eq!(
+            reviewed(&session, "active (2)"),
+            (before, Some(1), vec![(k0.clone(), before.unwrap_or(0), 1)])
+        );
+        assert_eq!(
+            warnings(&session)[..2],
+            [
+                "owner (0): the account's own key no longer meets this permission alone.",
+                "active (2): 1 of its signers can still move the account's funds, fewer than the 2 that owner (0) needs.",
+            ]
+        );
+        assert_eq!(
+            wallets.sign(&session, 0).await.unwrap_err(),
+            "Key1 holds no weight in the permission this transaction names."
+        );
+        let signed = wallets.sign_as(&session, &wallets.account).await.unwrap();
+        assert!(signed.complete);
+        wallets.submit(&session).await.unwrap();
+        assert_eq!(node.lock().unwrap().broadcasts.len(), 1);
+    }
+}
+
+/// A change is refused where it changes nothing, names a permission the
+/// account lacks, or the account's TRX, or the account itself, is not there
+/// to pay for it.
+#[tokio::test]
+async fn a_change_of_permissions_that_cannot_be_made_is_refused() {
+    let (server, node) = node().await;
+    let wallets = wallets(&server).await;
+    set_balance(&node, 200_000_000);
+    let (k1, k2) = (address(1), address(2));
+    let active = Some("active (2)");
+    assert_eq!(
+        // The keys it has, in another order.
+        wallets
+            .change(active, &[(&k2, 1), (&k1, 1)], 2)
+            .await
+            .unwrap_err(),
+        "The account already has these signers and this threshold."
+    );
+    assert_eq!(
+        wallets
+            .change(Some("active (3)"), &[(&k1, 1)], 1)
+            .await
+            .unwrap_err(),
+        "The account has no permission named active (3) to change."
+    );
+    assert_eq!(
+        wallets.change(active, &[], 0).await.unwrap_err(),
+        "The account needs at least one signer."
+    );
+    node.lock().unwrap().resources = free_bandwidth(600);
+    let probe = wallets.change(active, &[(&k1, 1)], 1).await.unwrap();
+    let fee = UPDATE_FEE + MULTI_SIGN_FEE + bandwidth(&probe, 3) * BANDWIDTH_PRICE;
+    assert_eq!(probe.fee, fee.to_string());
+    set_balance(&node, fee - 1);
+    let short = format!(
+        "Insufficient TRX for the {} network fee ({} TRX).",
+        Chain::Tron.chain_display_name(),
+        trx(fee)
+    );
+    assert_eq!(
+        wallets.change(active, &[(&k1, 1)], 1).await.unwrap_err(),
+        short
+    );
+    assert_eq!(wallets.sign(&probe, 0).await.unwrap_err(), short);
+    set_balance(&node, fee);
+    wallets.sign(&probe, 0).await.unwrap();
+    node.lock().unwrap().account = json!({});
+    assert_eq!(
+        wallets.change(None, &[(&k1, 1)], 1).await.unwrap_err(),
+        "This wallet's account does not exist on the network yet"
+    );
+}
+
+/// A change was reviewed against every permission of the account: another
+/// than the one that signs it changing under it stops its signatures and its
+/// broadcast.
+#[tokio::test]
+async fn a_change_built_under_other_permissions_is_neither_signed_nor_broadcast() {
+    let (server, node) = node().await;
+    let wallets = wallets(&server).await;
+    set_balance(&node, 200_000_000);
+    let owner = [(address(1), 1), (address(2), 1)];
+    let owner = owner
+        .each_ref()
+        .map(|(key, weight)| (key.as_str(), *weight));
+    let session = wallets.change(None, &owner, 2).await.unwrap();
+    wallets.sign(&session, 0).await.unwrap();
+    node.lock().unwrap().account["active_permission"][0]["threshold"] = json!(1);
+    let changed = "The account's permission changed since this session was built; build it again.";
+    assert_eq!(wallets.sign(&session, 1).await.unwrap_err(), changed);
+    assert_eq!(wallets.submit(&session).await.unwrap_err(), changed);
+    assert!(node.lock().unwrap().broadcasts.is_empty());
+}
+
+/// A super representative's witness permission goes back as it is with a
+/// change of another, which the network would fail without it.
+#[tokio::test]
+async fn a_super_representatives_witness_permission_is_written_back() {
+    let (server, node) = node().await;
+    let wallets = wallets(&server).await;
+    set_balance(&node, 200_000_000);
+    {
+        let mut node = node.lock().unwrap();
+        node.account["is_witness"] = json!(true);
+        node.account["witness_permission"] = json!({"type": "Witness", "id": 1,
+            "permission_name": "witness", "threshold": 1,
+            "keys": [{"address": address(1), "weight": 1}]});
+    }
+    let session = wallets
+        .change(Some("active (2)"), &[(&address(1), 1)], 1)
+        .await
+        .unwrap();
+    assert_eq!(
+        reviewed(&session, "witness (1)"),
+        (Some(1), Some(1), vec![(address(1), 1, 1)])
+    );
+    assert_eq!(written(&session).witness, held(&node).witness);
+    // It signs no transaction, so the account view leaves it out.
+    let account = wallets.service.multisig_account(wallets.account.clone());
+    let names: Vec<String> = account
+        .await
+        .unwrap()
+        .permissions
+        .into_iter()
+        .map(|permission| permission.name)
+        .collect();
+    assert_eq!(names, ["owner (0)", "active (2)"]);
+}
+
+/// An update another signer wrote is read from its bytes and set beside the
+/// account's permissions: refused where it gives a witness permission to an
+/// account that is no super representative, or adds a permission, takes one
+/// away or changes what one covers, none of which a review shows. One that
+/// changes signers alone joins the session it was exported from, and one
+/// under an active permission that may change permissions says so.
+#[tokio::test]
+async fn an_update_read_in_changes_signers_alone() {
+    let (server, node) = node().await;
+    let wallets = wallets(&server).await;
+    set_balance(&node, 200_000_000);
+    let block = BlockReference {
+        number: fixture()["block"]["number"].as_u64().unwrap(),
+        id: hex::decode(fixture()["block"]["id"].as_str().unwrap())
+            .unwrap()
+            .try_into()
+            .unwrap(),
+        timestamp_ms: now_ms(),
+    };
+    let update = |permission_id: u8, edit: &dyn Fn(&mut TronPermissions)| {
+        let mut permissions = held(&node);
+        permissions.owner.threshold = 3;
+        edit(&mut permissions);
+        let update =
+            PermissionUpdate::new(&address(0), permissions, &block, permission_id, 3_600_000);
+        hex::encode(update.unwrap().prepared().unwrap().0)
+    };
+    let witness = "The update gives a witness permission to an account that is no super representative, or takes one's away.";
+    let shape = "The update adds or removes a permission, or changes one's name or what it covers, which no review here shows.";
+    let with_update = format!("060000800040{}", "00".repeat(26));
+    let cases: [(&dyn Fn(&mut TronPermissions), &str); 4] = [
+        (
+            &|permissions| {
+                permissions.witness = Some(TronPermission {
+                    id: 1,
+                    name: "witness".into(),
+                    threshold: 1,
+                    operations: None,
+                    keys: permissions.owner.keys[..1].to_vec(),
+                })
+            },
+            witness,
+        ),
+        (
+            &|permissions| {
+                let mut second = permissions.actives[0].clone();
+                second.id = 3;
+                permissions.actives.push(second);
+            },
+            shape,
+        ),
+        (
+            &|permissions| permissions.actives[0].operations = Some(with_update.clone()),
+            shape,
+        ),
+        (
+            &|permissions| permissions.actives[0].name = "spending".into(),
+            shape,
+        ),
+    ];
+    for (edit, expected) in cases {
+        assert_eq!(
+            wallets.import(&update(0, edit)).await.unwrap_err(),
+            expected
+        );
+    }
+    assert_eq!(
+        wallets.import(&update(2, &|_| {})).await.unwrap_err(),
+        "The transaction names a permission that does not cover it."
+    );
+    let sessions = wallets.service.multisig_sessions(wallets.account.clone());
+    assert!(sessions.await.unwrap().is_empty());
+
+    let raw = update(0, &|_| {});
+    let session = wallets.import(&raw).await.unwrap();
+    wallets.sign(&session, 0).await.unwrap();
+    let joined = wallets.import(&raw).await.unwrap();
+    assert_eq!((&joined.id, joined.signed_weight), (&session.id, 1));
+
+    node.lock().unwrap().account["active_permission"][0]["operations"] = json!(with_update);
+    let session = wallets.import(&update(2, &|_| {})).await.unwrap();
+    assert_eq!(session.signers.len(), 2);
+    assert!(
+        warnings(&session)
+            .contains(&"active (2): its signers can also change the account's permissions.".into())
+    );
 }

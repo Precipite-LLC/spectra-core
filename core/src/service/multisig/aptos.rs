@@ -137,6 +137,7 @@ pub(super) fn review(
         format!("0x{}", hex::encode(sha3_256(&transfer.message()?)))
     };
     Ok(SessionReview {
+        change: None,
         transaction_id,
         digest: hex::encode(sha3_256(&transfer.message()?)),
         threshold: u64::from(policy.required),
@@ -180,6 +181,9 @@ pub(super) fn account(wallet: &WalletState) -> Result<MultisigAccount, SpectraBr
         }],
         warnings: Vec::new(),
         submission: MultisigScheme::AptosMultiKey.submission(),
+        pays_tokens: MultisigScheme::AptosMultiKey.pays_tokens(),
+        signer_rules: MultisigScheme::AptosMultiKey.signer_rules(),
+        signer_sets: Vec::new(),
         signer_wallet_ids: Vec::new(),
     })
 }

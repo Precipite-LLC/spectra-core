@@ -314,6 +314,7 @@ async fn account_of(threshold: u16) -> Account {
 impl Account {
     fn spend(&self, amount: &str) -> MultisigSpend {
         MultisigSpend {
+            asset: None,
             to_address: self.policy.address_of(&[0xdd; 32]),
             amount: amount.into(),
             fee_rate: None,

@@ -184,6 +184,7 @@ async fn create_for(service: &WalletService, expires_in_secs: Option<u64>) -> Mu
         .create_multisig(
             "vault".into(),
             MultisigSpend {
+                asset: None,
                 to_address: fixture()["transaction"]["recipient"]
                     .as_str()
                     .unwrap()
@@ -209,6 +210,7 @@ async fn an_account_without_coin_objects_opens_no_session() {
         .create_multisig(
             "vault".into(),
             MultisigSpend {
+                asset: None,
                 to_address: fixture()["transaction"]["recipient"]
                     .as_str()
                     .unwrap()

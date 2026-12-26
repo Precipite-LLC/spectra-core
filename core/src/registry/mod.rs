@@ -476,6 +476,13 @@ impl Chain {
         matches!(self.mainnet_counterpart(), Chain::Cardano | Chain::Bitcoin)
     }
 
+    /// Whether Spectra deploys a Safe multisig account on this network: any
+    /// EVM one but zkSync's, which derives a contract's address another way,
+    /// from other code.
+    pub fn deploys_safes(self) -> bool {
+        self.is_evm() && self.mainnet_counterpart() != Chain::ZkSyncEra
+    }
+
     /// `true` for every EVM-compatible chain (mainnet or testnet): the ones
     /// with an EIP-155 chain id. Independent of the catalog, which calls this
     /// to project the same fact to the CLI and the app.

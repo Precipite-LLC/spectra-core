@@ -89,7 +89,8 @@ marks one the second pass could not settle from the code alone.
   version (their dependents checked on 2026-12-25): `libsqlite3-sys` 0.35
   needs `rusqlite` 0.41, which `zcash_client_sqlite` and Arti have to take
   with core; `crypto-bigint` 0.5 is under the Monero crates; `rsa` 0.9 is
-  under Arti. No target checks the lock file against new advisories.
+  under Arti. `make check-advisories` accepts these three by name; take one
+  off its list with the fix.
 - [ ] **Move `libc` past 0.2.185.** Arti's `sysinfo` 0.38 does not build for
   iOS with `libc` 0.2.192, which `rustix` 1.1.7 requires and `cargo update`
   takes (`make apple` fails), so `Cargo.lock` holds `libc` 0.2.185, `rustix`
@@ -125,14 +126,6 @@ in it. An absent feature is not a supported capability.
   refuse a policy the registry does not list and a transfer its logic rejects,
   prove the transaction bytes against the reference implementation and the
   transfer and refusal paths through the CLI.
-- [ ] **Send BRC-20 tokens on Bitcoin.** Spectra lists a wallet's BRC-20
-  balances ([CHAIN-SUPPORT.md](CHAIN-SUPPORT.md#bitcoin)) and refuses to send
-  one: a transfer first inscribes a `transfer` JSON inscription to the
-  wallet (a commit transaction to a Taproot script, then its reveal), and only
-  then sends that inscription as an NFT is sent. Build the commit and reveal
-  with their script path spend, prove the bytes against an independent
-  inscriber's, check the inscribed transfer is valid in the indexer before
-  sending it, and drive both steps through the CLI.
 - [ ] **Sign a Monero view-only wallet's send on a cold device.** A view-only
   wallet imports key images, so its balance is complete, but it cannot send.
   In wallet2's offline flow the view-only wallet exports its outputs
@@ -159,48 +152,37 @@ before they count, and sessions that survive a restart. None depends on a
 coordination service that needs an API key; signatures travel between
 cosigners as data, as PSBTs do. What remains:
 
-- [ ] **Set up and change multisig signer sets.** Every multisig account is
-  spent from, never created or changed: deploying a Safe and changing its
-  owners or threshold, Tron's `AccountPermissionUpdate` (which replaces the
-  whole permission set for a fee), XRP's `SignerListSet`, Stellar's
-  `SetOptions` signers and thresholds, and TON's `update_multisig_params`
-  order. Each needs a review as strict as a send's — on most of these
-  networks a wrong signer set locks the account — and should state what
-  the account can no longer do afterwards. Policies that derive the account
-  (UTXO descriptors, Sui, Aptos MultiKey, Cardano scripts, Substrate
-  signatories) change only by moving the funds to a new account, which is a
-  spend.
-- [ ] **Spend tokens from multisig accounts.** Sessions pay the network's own
-  coin only. ERC-20 from a Safe, TRC-10/TRC-20 from a Tron account, issued
-  currencies and Stellar assets, Cardano native assets and TON jettons each
-  need their transfer encoded in the session, decoded back on review and
-  checked against the token's identity, as single-key sends already do.
+- [ ] **Spend tokens from the other multisig accounts.** A multisig account on
+  Sui, Aptos or a Substrate network pays the network's own coin alone
+  (`MultisigAccount.pays_tokens`), as does a UTXO account, whose coins hold
+  CashTokens, SLP tokens, inscriptions and runes back. A Sui `Coin<T>`, an
+  Aptos fungible asset and an `Assets` pallet transfer each need encoding in
+  the session, decoding back on review and a check against the token's
+  identity, as the other networks' sessions do.
 
 ### History and provider coverage
 
 - [ ] **Add built-in EVM history and token-discovery providers.** Arbitrum,
   Base, Polygon, Arbitrum Sepolia, Plasma, BNB, HyperEVM, Linea, Sei, Cronos,
   opBNB, Sonic, Berachain, X Layer, Monad, Kaia, XDC Network, Robinhood Chain,
-  Kava EVM, Stable, Arc, Katana, peaq, 0G and ZKsync Era currently require a
-  custom Blockscout-compatible address indexer. Manta Pacific's explorer serves
+  Kava EVM, Stable, Arc, Katana and peaq currently require a custom
+  Blockscout-compatible address indexer. Manta Pacific's explorer serves
   history alone: no token list, no NFT inventory, and no log query over more
   than 100,000 blocks, so token discovery and NFT listing there need a
-  configured indexer and the approvals list fails. Add only independently verified
-  keyless sources for the concrete network, including the corresponding test
-  networks where coverage is absent. Verify network identity, paginated
+  configured indexer and the approvals list fails. Add only independently
+  verified keyless sources for the concrete network, including the
+  corresponding test networks where coverage is absent. Verify network identity, paginated
   native/token history, discovery and failure reporting; an ordinary RPC does
   not supply complete address history. Robinhood Chain's and Arc's Blockscout
-  instances answer non-browser clients with a Cloudflare challenge, and 0G's
-  `chainscan.0g.ai/open/api` speaks a variant of the Etherscan API
-  (`timestamp`, hex `gas` and `gasUsed`, `addresstokenbalance`) that the
-  Blockscout adapter does not read ([audit](../audits/networks/notes.md#sixteen-evm-mainnets-2026-11-24)).
+  instances answer non-browser clients with a Cloudflare challenge
+  ([audit](../audits/networks/notes.md#sixteen-evm-mainnets-2026-11-24)).
   Arbitrum's, Base's, Polygon's and Arbitrum Sepolia's Blockscout instances
   began answering every client with a Cloudflare challenge, and Routescan
   stopped serving Plasma ([audit](../audits/endpoints/notes.md#every-built-in-endpoint-2026-11-26)).
-  ZKsync's own explorer API lists transactions, ERC-20 and ERC-721
-  transfers, but refuses `token1155tx` and `tokenlist`, and its `getLogs`
-  ignores the topic asked for; the history read asks for both NFT lists and
-  fails whole when one is refused (`core/src/service/network_history.rs`).
+  0G and ZKsync read history and token lists from their own explorers, which
+  serve no NFT inventory and no logs by topic, so NFT listing and the
+  approvals list there still need a configured one
+  ([audit](../audits/endpoints/notes.md#zksyncs-and-0gs-own-explorers-2026-12-26)).
 - [ ] **Implement Substrate address-history adapters** for Polkadot/Westend,
   Kusama Asset Hub, Astar and Bittensor. Their current Substrate RPC path
   supports balances, transfers and submitted finality, but no complete
@@ -251,30 +233,6 @@ cosigners as data, as PSBTs do. What remains:
   preparation/signing, explicit broadcast, final execution proof and durable
   recovery. Prove the whole action lifecycle and wrong-owner/network refusal
   through the CLI before enabling a network in the registry.
-- [ ] **Stake bitcoin through Babylon's dApp.** A Bitcoin wallet stakes
-  through Babylon natively ([CHAIN-SUPPORT.md](CHAIN-SUPPORT.md#bitcoin-staking)),
-  but not through Babylon's own dApp: `window.btcwallet` signs no Taproot
-  script path, so the dApp's slashing and unbonding PSBTs are refused, and
-  the Genesis account it registers from needs Babylon's `window.bbnwallet`.
-  Sign those script paths only against the transactions rebuilt from the
-  page's parameters, as the native stake builds them, and answer `bbnwallet`
-  from a Babylon Genesis wallet the user picks.
-- [ ] **Sign Bitcoin dApps' marketplace PSBTs.** A Bitcoin dApp's PSBT is
-  signed only with a hash of every output and only over the wallet's plain
-  coins, so a listing that signs an inscribed or rune-holding coin with
-  `SINGLE|ANYONECANPAY` is refused. Review such a listing by what the coin
-  carries and the payment its signed output fixes, read from the Ordinals
-  indexer, and prove the signature against bitcoinjs-lib before allowing it.
-- [ ] **Sign Cardano governance for dApps (CIP-95).** A dApp connects to a
-  Cardano wallet through CIP-30 alone
-  ([CHAIN-SUPPORT.md](CHAIN-SUPPORT.md#cardano-dapps)): a transaction with
-  governance votes or proposals, or with DRep or committee certificates, is
-  refused, and `signData` signs with no DRep key. CIP-95 adds the wallet's
-  DRep key (CIP-105, `m/1852'/1815'/0'/3/0`), its public key and registered
-  stake keys as reads, and those fields to `signTx`. Derive and show the DRep
-  key, review each vote and proposal as the user casts it, prove the
-  witnesses against cardano-serialization-lib and the flow through the CLI
-  before advertising the extension.
 - [ ] **Implement Peercoin minting if it is brought into product scope.**
   Minting is explicitly excluded today. It needs an online node and its own
   authority, key-access, process-lifetime and recovery model; a staking catalog

@@ -2,6 +2,77 @@
 
 What each read of the code for fund safety covered, found correct and found wrong, newest first. The per-area table is in [README.md](README.md); the rows as data are in [findings.json](findings.json).
 
+## Tokens, signer changes and new Safes on multisig accounts, dApps' listings, stakes and votes, and BRC-20 sends, 2026-12-26
+
+Checked: 2026-12-26: what each new transaction can do beyond what its review
+names was read against Safe's contracts at v1.3.0 and v1.4.1
+(`OwnerManager.sol`, `SafeProxyFactory.sol`, `Safe.sol`,
+`MultiSendCallOnly.sol`) with safe-deployments 1.37.63 and protocol-kit 6.1.2;
+java-tron's `AccountPermissionUpdateActuator`, `AccountCapsule` and `Manager`;
+rippled's `SignerListSet`, `Transactor` and `SignerEntries`; stellar-core's
+`TransactionFrame`, `SetOptionsOpFrame` and `SignatureChecker`; TON's
+multisig-contract-v2 at `9a4b13df`; the Conway CDDL of cardano-ledger with
+CIP-30, CIP-95, CIP-105 and CIP-129; Magic Eden's msigner and UniSat's
+`signPsbt`; btc-staking-ts 2.8.6 and babylon-toolkit; and ord's inscription
+documentation with the Layer 1 Foundation's BRC-20 indexing rules.
+
+**Found correct.**
+
+- A Safe's address follows from the factory, the singleton, the setup call and
+  the salt alone, so core derives it and refuses a factory that would deploy
+  elsewhere. `swapOwner` and `removeOwner` name the owner before the one they
+  change, and the Safe refuses them where that is no longer so.
+- A Tron `AccountPermissionUpdate` replaces every permission of the account at
+  once, so a review that names one of them would hide the others: core shows
+  them all, and refuses an update that adds, drops or renames one. The network
+  takes 100 TRX for it.
+- An XRP Ledger `SignerListSet` with a quorum of zero deletes the list, and the
+  ledger refuses that where the master key is disabled and no regular key is
+  set, as core does.
+- Since Stellar's protocol 10 every operation is checked against the signers
+  from before the first, so an envelope cannot sign with a key it adds. A
+  signature nothing needed fails the transaction (`txBAD_AUTH_EXTRA`), so one
+  past the threshold is left out.
+- A TON order runs only where its signers' hash is still the multisig's, so a
+  change of signers ends every order proposed before it, which its review says.
+- A listing signs one input and the output beside it
+  (`SIGHASH_SINGLE | ANYONECANPAY`): that output's price is all it binds, for as
+  long as the coin is unspent. The coin's inscriptions and runes are read before
+  it is signed, and an unlisted coin is refused.
+- The Babylon transactions a page may have signed are the five a stake has, each
+  rebuilt from the parameters Babylon registered the stake under and compared
+  whole. The stake itself is signed only once Babylon holds it and the
+  covenant's quorum has signed its unbonding and slashing, and a withdrawal only
+  once its lock has passed.
+- A site's Babylon Genesis wallet is kept by the site and the Bitcoin wallet
+  together, so no other Bitcoin wallet's page is given it. What is kept is the
+  choice alone: each of its signatures is approved and takes the wallet's
+  password.
+- A governance certificate, vote, proposal, donation and treasury value each
+  has a field of its own in a Conway body. A page without CIP-95 has none of
+  them signed.
+- A BRC-20 transfer inscription moves its amount to whoever first receives it,
+  and one paid back to its own address uses it up and moves nothing.
+- A commit's output opens by its script or, by BIP-341's key path, with the
+  holder's key tweaked by the script tree's root. Taking a commit back spends
+  only outputs whose script core derives from the ticker, the amount and the
+  wallet's own key, and pays the wallet's own address. It is refused while a
+  stored send still spends them, so it cannot orphan a reveal this device can
+  submit.
+
+**Findings.** Two are new: BTC-18 and BTC-19. CIP-95's certificate table
+disagrees with the ledger's CDDL, which core follows.
+
+**Measured.** Read-only. The 11 changes of a Safe's owners in the vectors,
+simulated on Ethereum, leave the owners and threshold the vectors name, and
+Safe's factory answers the three addresses core derives there and on Sepolia.
+
+**Not covered.** Nothing was broadcast to a real network, and no live
+marketplace, Babylon or governance page was driven. The proof of possession
+that carries a signing context is checked against btc-staking-ts's source
+alone, as its vectors carry the plain form. The 0.2 TON attached to an order is
+calculated for the largest one, not measured.
+
 ## Signatures over every coin spent, Solana Pay marks, Sui address balances and Dash asset unlocks, 2026-12-26
 
 Checked: 2026-12-26: what is signed for the four was read against CHIP-2022-02
@@ -1443,6 +1514,8 @@ and Babylon staking (`core/src/staking/babylon/`,
 | BTC-15 | UniSat gives an output no block holds the height 4,194,303, which was read as a block's, so an unconfirmed output's detail, and an inscribed output's, read as confirmed. A height counts as a block's now only below it (`in_a_block` in `core/src/api/unisat_open_api.rs`). | Fixed |
 | BTC-16 | Accepting a Bitcoin replacement marked only the send it was built from as replaced: a payment sped up without success and then cancelled stayed pending, and the same payment was refused after it. An accepted replacement now marks every send it replaced, through ones no node took. (`core/src/service/send_stage/fee_bump.rs`) | Fixed |
 | BTC-17 | A Babylon stake whose registration landed could be reported as one that can never register, since a sequence other than the signed one was taken as another transaction's. The delegation is now read again on two servers once the sequence is past, and the refusal says that no bitcoin was sent and how to stake again. An overtaken stake's coins are now released once two Bitcoin servers have not seen its transaction either. (`core/src/service/staking_babylon.rs`) | Fixed |
+| BTC-18 | A wallet's BRC-20 balances were read as amounts in the token's smallest unit, though UniSat states whole tokens, so a holding showed a fraction of what the wallet held and one with decimal places failed the list; they are now read as the decimals they are. (`core/src/api/unisat_open_api.rs`) | Fixed |
+| BTC-19 | An inscription that is a live BRC-20 transfer could be sent as an NFT, by a review that did not say it moves tokens to whoever receives it. The NFT send now refuses one the indexer lists, and names the token and the amount (`listed_brc20_transfer`). | Fixed |
 
 **Not covered.**
 
@@ -2777,6 +2850,10 @@ Checked again on 2026-12-23 against the OSV database's RustSec entries, after
 the updates the rows name: of 815 packages, nine have an advisory, five of
 them a notice of no maintenance.
 
+Checked again on 2026-12-26 with `make check-advisories`, which reads GitHub's
+advisories beside RustSec's: two more crates had one, `rpassword` and
+`serde_with`, and none is left that the script does not accept with a reason.
+
 **Scope.** `Cargo.lock` as a whole: 815 packages under 724 names, 810 of
 them from the registry. The workspace's five own packages are not in the
 registry and were not looked up. Whether a crate is compiled is read from
@@ -2829,6 +2906,8 @@ cargo's resolved tree, not from the lock file.
 | DEP-paste | `paste` 1.0.15: RUSTSEC-2024-0436 (unmaintained). No patched version; the notice names no flaw. Compiled. | Not a defect |
 | DEP-humantime | `humantime` 2.3.0: RUSTSEC-2026-0542 (unmaintained). No patched version; the notice names no flaw. Compiled, under Arti. | Not a defect |
 | DEP-basic-toml | `basic-toml` 0.1.10: RUSTSEC-2026-0374 (unmaintained). No patched version; the notice names no flaw. Not in core's resolved tree: the lock file reaches it through `askama_derive` alone, under the binding generator (`tools/uniffi-bindgen`). | Not a defect |
+| DEP-rpassword | `rpassword` 7.4.0: GHSA-2p6r-x3vv-xqm2 (a password typed at the prompt stays in the terminal's input when the process is killed, and shows once echo is back). Compatible fix: 7.5.0, which does not build on macOS; now 7.5.5. Compiled, in the CLI alone. | Fixed |
+| DEP-serde_with | `serde_with` 3.19.0: GHSA-7gcf-g7xr-8hxj (`KeyValueMap` panics serializing an empty entry). Compatible fix: 3.21.0; now 3.21.0. Compiled, under the Zcash crates and Arti. | Fixed |
 | DEP-spin | `spin` 0.9.8: yanked on crates.io; no advisory applies to it. Now 0.9.9, which is not. Compiled. | Fixed |
 | DEP-sha2 | `sha2` 0.11.2: yanked on crates.io; no advisory applies to it (`sha2` 0.10.9, also locked, is not yanked). Now 0.11.3, which is not. Compiled, under `bip32`. | Fixed |
 | DEP-pin-project-lite | `pin-project-lite` 0.2.17: yanked on crates.io, with no message; no advisory. Now 0.2.19, which is not. Compiled. | Fixed |

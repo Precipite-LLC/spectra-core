@@ -1,5 +1,155 @@
 # Changelog
 
+## Beta 305: Change multisig signers and pay their tokens; deploy Safes; send BRC-20 tokens; sign more for dApps
+
+- **A multisig account's signers and thresholds can be changed** on a Safe, a
+  Tron, XRP or Stellar account and a TON multisig (`multisig/signer_change.rs`,
+  `create_multisig_signer_change`, `spectra multisig change-signers`; before:
+  every account was spent from, never changed)
+  - The change names the whole set the account is to have, and its present
+    signers sign it in a session. Tron's, the XRP Ledger's and Stellar's give an
+    account of a single key its first signers too.
+  - It is refused before anything is signed where the network would not take it,
+    where the new signers could not meet the threshold, and where it changes
+    nothing.
+  - The review, decoded from the transaction, shows each threshold and signer
+    before and after, how many keys can be lost before the account locks, and
+    what the network adds (`MultisigSession.change`).
+  - A Safe's `addOwnerWithThreshold`, `removeOwner`, `swapOwner` and
+    `changeThreshold` from another owner are read and reviewed (before: every
+    call to the Safe itself was refused). Modules, guards and fallback handlers
+    are refused by name.
+  - It is a `changeSigners` row in history.
+  - An XRP Ledger session stored before this does not load.
+- **A Safe can be deployed** (`build_safe_deployment`,
+  `spectra multisig deploy-safe`, `WalletAction::DeploySafe`)
+  - Any wallet with a key on an EVM network other than ZKsync's deploys a Safe
+    1.4.1 through Safe's own factory, at an address core derives from the owners
+    and the threshold and the factory confirms.
+  - The contracts' code is checked against Safe's own when it is built, signed
+    and broadcast.
+  - The review warns where no owner is a wallet on this device that can sign
+    (`ReviewWarning::NoOwnerHere`).
+  - The Safe joins the wallets as a watched one once a node first takes the
+    transaction, unless one there already has its address.
+  - It is a `deploySafe` row in history.
+- **A multisig account pays tokens** (`MultisigSpend.asset`,
+  `MultisigAccount.pays_tokens`, `spectra multisig create --asset`; before: the
+  network's coin alone)
+  - ERC-20 from a Safe, TRC-10 and TRC-20 from a Tron account, issued currencies
+    and assets from XRP and Stellar accounts, native assets from a Cardano
+    script and jettons from a TON multisig, each one the wallet's list names.
+  - Each is held to what a single-key send of the token is.
+  - A Cardano transaction from another cosigner may pay native assets, and is
+    refused unless its outputs and fee are exactly what its inputs hold.
+- **A Stellar session needs and carries the signatures the network takes**
+  (`api/horizon.rs`, `send/stellar_multisig.rs`)
+  - A payment has to meet the account's low threshold too, where that is the
+    higher one (before: the medium one alone).
+  - What is submitted carries no signature beyond those that meet the threshold
+    (before: every one gathered, and the network refuses one it did not need).
+- **A BRC-20 token can be sent on Bitcoin and Fractal Bitcoin, in two steps**
+  (`send/inscription.rs`, `service/wallet_brc20.rs`, `spectra send brc20`,
+  `WalletAction::Brc20Transfers`; before: held only)
+  - The first inscribes the transfer to the wallet's own Taproot address: the
+    commit and the reveal are signed and stored together before either is
+    broadcast. It is an `inscribeTransfer` row in history.
+  - The second sends that inscription, only while UniSat lists it as a valid
+    transfer of the reviewed amount. A cancel uses it up at its own address.
+  - The NFT send refuses an inscription that is such a transfer (before: it went
+    as an NFT, and its tokens with it, unsaid).
+  - A commit whose reveal is lost with its store is taken back to the wallet's
+    own address from the ticker and the amount (`build_brc20_commit_return`,
+    `spectra send brc20 take-back`), but not while a stored send still spends it.
+- **BRC-20 balances are the amounts the wallet holds** (`api/unisat_open_api.rs`;
+  before: read as the token's smallest unit, so a holding showed a fraction of
+  itself, and one with decimal places failed the list).
+- **Bitcoin dApps can have a listing signed** (`service/dapp/listing.rs`,
+  `DappApprovalRequest::SignListing`; before: `SINGLE|ANYONECANPAY` was refused)
+  - Each coin is signed for the output beside it alone, where that pays this
+    wallet more than the coin holds, never beside an input signed for every
+    output.
+  - The approval names the inscriptions and runes on the coin, read from the
+    Ordinals indexer, and one the indexer cannot answer for is refused.
+- **Babylon's own dApp can stake** (`service/dapp/babylon.rs`,
+  `staking/babylon/{dapp,genesis}.rs`; before: its script paths were refused, and
+  it had no Genesis wallet)
+  - Its stake, unbonding, slashing and withdrawal PSBTs are signed only where
+    core makes the same transaction from the parameters Babylon holds, and a
+    withdrawal only once its lock has passed.
+  - `window.bbnwallet` is a Babylon Genesis wallet the user picks, which signs
+    `SIGN_MODE_DIRECT` for the five messages the dApp sends and no other. It is
+    kept for that site and Bitcoin wallet (`dapp_genesis_wallets`), and
+    `DappConnection.genesis_wallet` names it.
+- **Cardano dApps can have governance signed (CIP-95)**
+  (`send/cardano_dapp/governance.rs`, `service/dapp/governance.rs`; before: a
+  transaction with votes, proposals or DRep certificates was refused)
+  - A page is given the extension only with the user's approval, kept with its
+    connection (`dapp_extensions`).
+  - Each vote, proposal, DRep certificate, donation and treasury value is a row
+    of the review. The DRep key signs only for its own DRep.
+  - Every dApp transaction is refused where its value does not balance.
+  - `signData` signs with the DRep key for its id. `spectra dapp drep` and
+    `cardano_drep_key` give the key and the ids others name it by.
+  - A vote can be delegated to a DRep by its `drep_vkh1…` id (before:
+    `drep1…` and `drep_script1…` alone).
+- **ZKsync Era, 0G and their test networks have built-in history and token
+  discovery** (four rows of `core/data/endpoints.toml`; before: each needed an
+  indexer the user added)
+  - `api/blockscout.rs` reads ZKsync's own explorer and 0G's beside Blockscout
+    and Routescan (`Dialect`): a `timestamp`, gas in hex, a token list the
+    explorer does not page, and one of 100 rows at most.
+  - A page of history asks for no more rows than each of the network's
+    explorers answers, and for ERC-1155 transfers only where one lists them
+    (before: 500 at most, and a refused list failed the page).
+  - The approvals list asks only an explorer that finds logs by their topics;
+    neither of these does, so it is refused there as it was.
+  - ETH, which ZKsync's explorer lists as a token at `0x…800a`, is the coin and
+    never a token (`Chain::evm_native_coin_contract`).
+- **`make check-advisories` names the crates in `Cargo.lock` with a published
+  advisory** (`scripts/check-advisories.py`)
+  - It sends OSV names and versions alone, and fails on an advisory its list
+    does not accept with a reason, and on a reason that no longer applies.
+- **Two dependencies move past their advisories** (`Cargo.lock`): `rpassword`
+  7.4.0 → 7.5.5 and `serde_with` 3.19.0 → 3.21.0.
+- **The string tables gain 267 sentences and lose 14** (`strings/`).
+
+- Measured:
+  - 2026-12-26, read-only simulations on Ethereum: the 11 changes of a Safe's
+    owners in the vectors leave the owners and threshold the vectors name.
+  - 2026-12-26, read-only calls on Ethereum and Sepolia: Safe's factory answers
+    the addresses core derives ([record](../audits/security/notes.md)).
+  - 2026-12-26, read-only requests to ZKsync's and 0G's own explorers: they serve
+    history and token lists, and neither an NFT inventory nor logs by topic
+    ([record](../audits/endpoints/notes.md#zksyncs-and-0gs-own-explorers-2026-12-26)).
+  - 2026-12-26, `make check-advisories`: 2 → 0 findings, with 4 accepted by name.
+- Tests: 132 new, and the acceptance suite `send_brc20.py`
+  - Multisig signer changes, tokens and new Safes 69: bytes other than each
+    network's own SDK's, a change that locks the account or is shown otherwise
+    than it is signed, a token other than the one reviewed, and a Safe nobody
+    here can sign for deployed unsaid.
+  - BRC-20 27: an inscription other than an independent inscriber's, a reveal
+    lost after its commit is paid, a commit taken back from under a reveal that
+    is stored, a transfer sent twice, and a holding misread.
+  - dApps 33: a listing, a vote or a stake signed for more than its review
+    names, and governance or a Genesis wallet given to a page the user did not
+    allow.
+  - Explorers 3: a list cut short, or a field read in another explorer's form.
+- Docs: `ARCHITECTURE.md`, `CHAIN-SUPPORT.md` (multisig accounts, Bitcoin, Bitcoin
+  staking, Fractal Bitcoin, EVM networks, Safe multisig, Tron, XRP Ledger,
+  Stellar, Cardano multisig and dApps, TON), `OPEN-ITEMS.md` (signer changes,
+  BRC-20 sends, marketplace listings, Babylon's dApp and Cardano governance
+  removed; multisig tokens and the EVM indexers narrowed), `tests/README.md`,
+  `scripts/README.md`, `audits/security/` and `audits/endpoints/`.
+- Total: 103 .rs files changed (15 new), +22,146 −1,922 lines; two dApp provider
+  scripts (`.js`), 10 .py acceptance files and nine vector generators changed,
+  and one new of each of the last two; `scripts/check-advisories.py` new; data
+  files: `core/data/endpoints.toml`, `strings/` (3 changed),
+  `audits/security/findings.json`, nine test fixtures changed and two new
+  (`brc20-inscriptions.json`, `safe-contracts.json`); two crates updated, none
+  added, and `tests/vectors` gains `micro-ordinals` 0.4.0, which no app links;
+  `cargo test` passing 2,632 → 2,764, and 103 → 104 in `make test-cli`.
+
 ## Beta 304: Bind Bitcoin Cash sends to their network; pay Solana Pay codes in full; spend Sui address balances
 
 - **A Bitcoin Cash send is valid on Bitcoin Cash alone** (`LegacyHash` in

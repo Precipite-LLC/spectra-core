@@ -10,6 +10,11 @@
 // input's script and witness is compared byte for byte. A Schnorr signature
 // carries auxiliary randomness, so a Taproot input gives its sighash and
 // output key, which a signature must verify against.
+//
+// The listings are PSBTs a marketplace has its seller sign: each coin sold is
+// signed SINGLE|ANYONECANPAY over the output at its index, which pays the
+// seller, alone or at the indexes of the sale beside stand-ins for the
+// buyer's inputs, which spend nothing that exists.
 const crypto = require('node:crypto');
 const fs = require('node:fs');
 const bitcoin = require('bitcoinjs-lib');
@@ -46,13 +51,30 @@ function previous(serial, script, value, vout) {
   return tx;
 }
 
-// `inputs`: [kind, owner, value, sighash or undefined]. The wallet signs
-// every input of keys 0 and 1.
-function build(name, inputs) {
+// A buyer's payment and change, and the wallet's.
+const payments = [
+  [scripts.p2wpkh(keys[2]).output, 150_000],
+  [scripts.p2wpkh(keys[0]).output, 120_000],
+];
+
+// `inputs`: [kind, owner, value, sighash or undefined], a `standIn` spending
+// no transaction there is; `outputs`: [script, value]. The wallet signs every
+// input of keys 0 and 1.
+function build(name, inputs, outputs = payments) {
   const psbt = new bitcoin.Psbt({ network });
   psbt.setVersion(2);
   const prevouts = [];
   inputs.forEach(([kind, owner, value, sighash], index) => {
+    if (kind === 'standIn') {
+      const { output } = scripts.p2wpkh(keys[owner]);
+      psbt.addInput({
+        hash: crypto.createHash('sha256').update(`spectra psbt stand-in ${name} ${index}`).digest(),
+        index: 0,
+        witnessUtxo: { script: output, value: BigInt(value) },
+      });
+      prevouts.push(null);
+      return;
+    }
     const payment = scripts[kind](keys[owner]);
     const tx = previous(`${name} ${index}`, payment.output, value, index % 2);
     prevouts.push({ txid: tx.getId(), vout: index % 2, hex: tx.toHex() });
@@ -64,8 +86,7 @@ function build(name, inputs) {
     if (sighash !== undefined) input.sighashType = sighash;
     psbt.addInput(input);
   });
-  psbt.addOutput({ script: scripts.p2wpkh(keys[2]).output, value: 150_000n });
-  psbt.addOutput({ script: scripts.p2wpkh(keys[0]).output, value: 120_000n });
+  for (const [script, value] of outputs) psbt.addOutput({ script, value: BigInt(value) });
   const unsigned = psbt.toBase64();
   const signed = [];
   inputs.forEach(([kind, owner, , sighash], index) => {
@@ -116,6 +137,7 @@ function build(name, inputs) {
 }
 
 const ALL_ANYONECANPAY = bitcoin.Transaction.SIGHASH_ALL | bitcoin.Transaction.SIGHASH_ANYONECANPAY;
+const LISTING = bitcoin.Transaction.SIGHASH_SINGLE | bitcoin.Transaction.SIGHASH_ANYONECANPAY;
 const vectors = {
   generator: `bitcoinjs-lib ${JSON.parse(fs.readFileSync(require.resolve('bitcoinjs-lib').replace(/src.*$/, 'package.json'))).version}`,
   network: 'testnet',
@@ -131,6 +153,21 @@ const vectors = {
       ['p2tr', 0, 200_000],
       ['p2wpkh', 2, 60_000],
       ['p2tr', 1, 50_000, ALL_ANYONECANPAY],
+    ]),
+  ],
+  listings: [
+    build('segwit', [['p2wpkh', 0, 546, LISTING]], [[scripts.p2wpkh(keys[1]).output, 90_546]]),
+    build('taproot', [['p2tr', 1, 10_000, LISTING]], [[scripts.p2tr(keys[1]).output, 60_000]]),
+    build('at the indexes of the sale', [
+      ['standIn', 2, 600],
+      ['standIn', 2, 600],
+      ['p2tr', 0, 546, LISTING],
+      ['p2wpkh', 1, 10_000, LISTING],
+    ], [
+      [scripts.p2wpkh(keys[2]).output, 1_200],
+      [scripts.p2tr(keys[2]).output, 546],
+      [scripts.p2wpkh(keys[0]).output, 200_546],
+      [scripts.p2wpkh(keys[0]).output, 30_000],
     ]),
   ],
 };

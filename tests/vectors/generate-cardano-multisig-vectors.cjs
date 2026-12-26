@@ -37,8 +37,10 @@
 // protocol magic.
 //
 // `asset_spend` is a spend from the 2-of-3 address whose input holds native
-// assets of two policies, the change returning every one to the script,
-// with CSL's minimum ADA for that change.
+// assets of two policies, the change returning every one to the script, and
+// `asset_payment` one that pays part of one asset out with the least ADA its
+// output holds, the change returning the rest; each with CSL's minimum ADA
+// for the outputs that hold assets.
 const fs = require('node:fs');
 const bip39 = require('bip39');
 const { blake2b } = require('@noble/hashes/blake2b');
@@ -367,13 +369,15 @@ const addresses = NETWORKS.flatMap(([chain, network]) => {
   }];
 });
 
-// ── A spend returning native assets in change
+// ── Spends of an input holding native assets
 
 const POLICIES = ['ab'.repeat(28), '0c'.repeat(28)];
 // Names of differing lengths, so that their canonical order (shorter
 // first) is not their bytes' order; an empty name too.
 const HELD = [[POLICIES[0], '746f6b656e', '5'], [POLICIES[0], '', '7'], [POLICIES[0], '61', '1000000'],
   [POLICIES[1], '6e667431', '1']];
+// Part of the first asset held.
+const PAID = [[POLICIES[0], '746f6b656e', '3']];
 const multiasset = (held) => {
   const value = C.MultiAsset.new();
   for (const [policy, name, quantity] of held) {
@@ -384,17 +388,30 @@ const multiasset = (held) => {
   }
   return value;
 };
-function assetSpend() {
+const minimumAda = (address, held) => {
+  const value = C.Value.new(C.BigNum.from_str('0'));
+  value.set_multiasset(multiasset(held));
+  return C.min_ada_for_output(
+    C.TransactionOutput.new(C.Address.from_bech32(address), value),
+    C.DataCost.new_coins_per_byte(C.BigNum.from_str('4310')),
+  ).to_str();
+};
+// A spend of the input holding HELD paying `lovelace` and `paid` to the
+// recipient, the change returning `returned`.
+function assetSpend(lovelace, paid, returned) {
   const s1 = scripts.s1;
   const own = s1.addresses.cardano.address;
   const input = { tx_hash: 'cc'.repeat(32), tx_index: 2, lovelace: '10000000' };
   const inputs = C.TransactionInputs.new();
   inputs.add(C.TransactionInput.new(C.TransactionHash.from_hex(input.tx_hash), input.tx_index));
   const fee = '200000';
+  const rest = String(BigInt(input.lovelace) - BigInt(fee) - BigInt(lovelace));
   const outputs = C.TransactionOutputs.new();
-  outputs.add(C.TransactionOutput.new(C.Address.from_bech32(RECIPIENT), C.Value.new(C.BigNum.from_str('2000000'))));
-  const changeValue = C.Value.new(C.BigNum.from_str('7800000'));
-  changeValue.set_multiasset(multiasset(HELD));
+  const paidValue = C.Value.new(C.BigNum.from_str(lovelace));
+  if (paid.length) paidValue.set_multiasset(multiasset(paid));
+  outputs.add(C.TransactionOutput.new(C.Address.from_bech32(RECIPIENT), paidValue));
+  const changeValue = C.Value.new(C.BigNum.from_str(rest));
+  changeValue.set_multiasset(multiasset(returned));
   const change = C.TransactionOutput.new(C.Address.from_bech32(own), changeValue);
   outputs.add(change);
   const body = C.TransactionBody.new_tx_body(inputs, outputs, C.BigNum.from_str(fee));
@@ -410,25 +427,19 @@ function assetSpend() {
   witnessSet.set_vkeys(vkeys);
   witnessSet.set_native_scripts(nativeScripts);
   const transaction = C.Transaction.new(body, witnessSet, undefined);
-  const minimum = C.min_ada_for_output(
-    C.TransactionOutput.new(C.Address.from_bech32(own), (() => {
-      const value = C.Value.new(C.BigNum.from_str('0'));
-      value.set_multiasset(multiasset(HELD));
-      return value;
-    })()),
-    C.DataCost.new_coins_per_byte(C.BigNum.from_str('4310')),
-  ).to_str();
+  const rows = (held) => held.map(([policy, name, quantity]) => ({ policy, name, quantity }));
   return {
     script: 's1',
-    inputs: [{ ...input, assets: HELD.map(([policy, name, quantity]) => ({ policy, name, quantity })) }],
+    inputs: [{ ...input, assets: rows(HELD) }],
     outputs: [
-      { address: RECIPIENT, lovelace: '2000000', assets: [] },
-      { address: own, lovelace: '7800000', assets: HELD.map(([policy, name, quantity]) => ({ policy, name, quantity })) },
+      { address: RECIPIENT, lovelace, assets: rows(paid) },
+      { address: own, lovelace: rest, assets: rows(returned) },
     ],
     fee,
     ttl: 50000000,
     coins_per_utxo_byte: '4310',
-    change_minimum_ada: minimum,
+    ...(paid.length ? { payment_minimum_ada: minimumAda(RECIPIENT, paid) } : {}),
+    change_minimum_ada: minimumAda(own, returned),
     body: hex(bodyBytes),
     hash: txHash.to_hex(),
     signers: ['k0', 'k2'],
@@ -446,5 +457,7 @@ fs.writeFileSync('core/tests/fixtures/cardano-multisig.json', JSON.stringify({
   transactions,
   evaluation: { keys: Object.fromEntries(K.map((key, i) => [`k${i}`, key])), scripts: evaluation },
   addresses,
-  asset_spend: assetSpend(),
+  asset_spend: assetSpend('2000000', [], HELD),
+  asset_payment: assetSpend(minimumAda(RECIPIENT, PAID), PAID, HELD.map(([policy, name, quantity]) => (
+    [policy, name, name === PAID[0][1] ? String(BigInt(quantity) - BigInt(PAID[0][2])) : quantity]))),
 }, null, 2) + '\n');

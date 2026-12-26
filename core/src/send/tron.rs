@@ -455,7 +455,8 @@ pub(crate) struct PoolBurn {
     pub covered: bool,
 }
 
-fn address(value: &str) -> Result<[u8; 21], SendError> {
+/// `value`'s 21 bytes, 0x41 first.
+pub(super) fn address(value: &str) -> Result<[u8; 21], SendError> {
     let hex = tron_base58_to_evm_hex(value)?;
     let mut out = [0x41; 21];
     let bytes = hex::decode(hex).map_err(|_| SendError::Invalid("invalid Tron address".into()))?;
@@ -465,12 +466,13 @@ fn address(value: &str) -> Result<[u8; 21], SendError> {
     out[1..].copy_from_slice(&bytes);
     Ok(out)
 }
-fn bytes(field: u64, value: &[u8], out: &mut Vec<u8>) {
+pub(super) fn bytes(field: u64, value: &[u8], out: &mut Vec<u8>) {
     leb128::write(field * 8 + 2, out);
     leb128::write(value.len() as u64, out);
     out.extend_from_slice(value);
 }
-fn integer(field: u64, value: u64, out: &mut Vec<u8>) {
+/// A number, left out where it is zero, as proto3 leaves out every default.
+pub(super) fn integer(field: u64, value: u64, out: &mut Vec<u8>) {
     if value != 0 {
         leb128::write(field * 8, out);
         leb128::write(value, out);
@@ -506,27 +508,11 @@ pub(crate) fn prepare_transfer_under(
     permission_id: u8,
     lifetime_ms: u64,
 ) -> Result<PreparedTronTransfer, SendError> {
-    positive_i64(block.timestamp_ms)?;
-    if block.id[..8] != block.number.to_be_bytes() {
-        return Err(SendError::Invalid(
-            "Tron block id disagrees with block number".into(),
-        ));
-    }
-    let expiration = block
-        .timestamp_ms
-        .checked_add(lifetime_ms)
-        .filter(|n| *n <= i64::MAX as u64)
-        .ok_or_else(|| SendError::Invalid("Tron expiration overflow".into()))?;
-    let reference = RawReference {
-        ref_bytes: block.number.to_be_bytes()[6..]
-            .try_into()
-            .expect("two bytes"),
-        ref_hash: block.id[8..16].try_into().expect("eight bytes"),
-        expiration,
-        timestamp: block.timestamp_ms,
-        permission_id,
-    };
-    encode(from, transfer, &reference)
+    encode(
+        from,
+        transfer,
+        &RawReference::to(&block, permission_id, lifetime_ms)?,
+    )
 }
 
 /// What places a transaction in time and under a permission, beside its
@@ -538,6 +524,37 @@ pub(crate) struct RawReference {
     pub expiration: u64,
     pub timestamp: u64,
     pub permission_id: u8,
+}
+
+impl RawReference {
+    /// The reference to `block`, under permission `permission_id`, expiring
+    /// `lifetime_ms` after the block's time.
+    pub(super) fn to(
+        block: &BlockReference,
+        permission_id: u8,
+        lifetime_ms: u64,
+    ) -> Result<Self, SendError> {
+        positive_i64(block.timestamp_ms)?;
+        if block.id[..8] != block.number.to_be_bytes() {
+            return Err(SendError::Invalid(
+                "Tron block id disagrees with block number".into(),
+            ));
+        }
+        let expiration = block
+            .timestamp_ms
+            .checked_add(lifetime_ms)
+            .filter(|n| *n <= i64::MAX as u64)
+            .ok_or_else(|| SendError::Invalid("Tron expiration overflow".into()))?;
+        Ok(Self {
+            ref_bytes: block.number.to_be_bytes()[6..]
+                .try_into()
+                .expect("two bytes"),
+            ref_hash: block.id[8..16].try_into().expect("eight bytes"),
+            expiration,
+            timestamp: block.timestamp_ms,
+            permission_id,
+        })
+    }
 }
 
 /// The transaction's `raw_data` bytes.

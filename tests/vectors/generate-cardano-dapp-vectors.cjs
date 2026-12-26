@@ -9,8 +9,12 @@
 // key, puts one up as collateral, withdraws the stake key's rewards,
 // deregisters it and pays everything to another key, once with the
 // refund named and once without; the wallet's unspent output and balance
-// as `getUtxos` and `getBalance` return them; and `signData` of bytes by
-// the wallet's address and by its reward address.
+// as `getUtxos` and `getBalance` return them; `signData` of bytes by the
+// wallet's address and by its reward address; and CIP-95: the wallet's DRep
+// key and its ids, a transaction that votes, one that proposes every kind of
+// governance action, ones that register, update and retire the DRep, one
+// that states and gives to the treasury, ones the wallet does not sign, and
+// `signData` by the DRep key.
 // NODE_PATH=tests/vectors/node_modules node tests/vectors/generate-cardano-dapp-vectors.cjs
 const fs = require('node:fs');
 const bip39 = require('bip39');
@@ -24,6 +28,7 @@ const account = root.derive(harden(1852)).derive(harden(1815)).derive(harden(0))
 const payment = account.derive(0).derive(0);
 const change = account.derive(1).derive(0);
 const stake = account.derive(2).derive(0);
+const drep = account.derive(3).derive(0);
 const other = root.derive(harden(1852)).derive(harden(1815)).derive(harden(1)).derive(0).derive(0);
 const otherStake = root.derive(harden(1852)).derive(harden(1815)).derive(harden(1)).derive(2).derive(0);
 const keyHash = (key) => key.to_public().to_raw_key().hash();
@@ -77,6 +82,8 @@ const outputs = [
   utxo(0x16, 0, ownEnterprise, 6000000, 25),
   utxo(0x17, 3, ownElsewhere, 3000000),
   utxo(0x18, 0, ownEnterprise, 5000000),
+  // What the governance transactions spend.
+  utxo(0x19, 0, ownEnterprise, 1000000000000),
 ];
 
 function transaction(spendsStranger) {
@@ -86,7 +93,13 @@ function transaction(spendsStranger) {
   const toScript = CSL.TransactionOutput.new(script, value(3000000, 40));
   toScript.set_plutus_data(CSL.PlutusData.new_integer(CSL.BigInt.from_str('42')));
   outs.add(toScript);
-  outs.add(CSL.TransactionOutput.new(own, value(12800000, 60)));
+  const kept = value(15300000, 60);
+  const received = kept.multiasset();
+  const mintedAsset = CSL.Assets.new();
+  mintedAsset.insert(CSL.AssetName.new(Buffer.from(MINT_NAME, 'hex')), big(1));
+  received.insert(CSL.ScriptHash.from_hex(MINT_POLICY), mintedAsset);
+  kept.set_multiasset(received);
+  outs.add(CSL.TransactionOutput.new(own, kept));
   if (spendsStranger) outs.add(CSL.TransactionOutput.new(stranger, value(4000000)));
   const body = CSL.TransactionBody.new_tx_body(inputs(...list), outs, big(200000));
   body.set_ttl(big(5000));
@@ -155,6 +168,149 @@ function drain(namesRefund) {
   return { transaction: tx.to_hex(), id: id.to_hex() };
 }
 
+// ── CIP-95
+
+const drepCredential = CSL.Credential.from_keyhash(keyHash(drep));
+const drepAddress = CSL.EnterpriseAddress.new(1, drepCredential).to_address();
+const unit = (n, d) => CSL.UnitInterval.new(big(n), big(d));
+const anchor = (name, byte) => CSL.Anchor.new(CSL.URL.new(`https://${name}.example/a.json`), CSL.AnchorDataHash.from_bytes(Buffer.alloc(32, byte)));
+const action = (byte, index) => CSL.GovernanceActionId.new(CSL.TransactionHash.from_bytes(Buffer.alloc(32, byte)), index);
+const guardrails = CSL.ScriptHash.from_hex('dd'.repeat(28));
+
+// A transaction that spends the governance input, returns `lovelace` to the
+// wallet and does what `build` adds, with the witnesses of `keys`.
+function governance(lovelace, keys, build) {
+  const outs = CSL.TransactionOutputs.new();
+  outs.add(CSL.TransactionOutput.new(own, value(lovelace)));
+  const body = CSL.TransactionBody.new_tx_body(inputs(input(0x19, 0)), outs, big(200000));
+  build(body);
+  const tx = CSL.Transaction.new(body, CSL.TransactionWitnessSet.new());
+  const id = CSL.FixedTransaction.from_hex(tx.to_hex()).transaction_hash();
+  const vkeys = CSL.Vkeywitnesses.new();
+  for (const key of keys) vkeys.add(CSL.make_vkey_witness(id, key.to_raw_key()));
+  const set = CSL.TransactionWitnessSet.new();
+  set.set_vkeys(vkeys);
+  return { transaction: tx.to_hex(), id: id.to_hex(), witness_set: set.to_hex() };
+}
+const votes = (list) => (body) => {
+  const procedures = CSL.VotingProcedures.new();
+  for (const [voter, id, kind, about] of list) {
+    procedures.insert(voter, id, about ? CSL.VotingProcedure.new_with_anchor(kind, about) : CSL.VotingProcedure.new(kind));
+  }
+  body.set_voting_procedures(procedures);
+};
+const certificates = (...list) => (body) => {
+  const certs = CSL.Certificates.new();
+  for (const certificate of list) certs.add(certificate);
+  body.set_certs(certs);
+};
+const CHANGE = 999999800000;
+const DREP_DEPOSIT = 500000000;
+const PROPOSAL_DEPOSIT = 100000000000;
+const ownVoter = CSL.Voter.new_drep_credential(drepCredential);
+const otherVoter = CSL.Voter.new_drep_credential(CSL.Credential.from_keyhash(keyHash(other)));
+
+function parameterUpdate() {
+  const update = CSL.ProtocolParamUpdate.new();
+  update.set_minfee_a(big(44));
+  update.set_minfee_b(big(155381));
+  update.set_max_block_body_size(90112);
+  update.set_max_tx_size(16384);
+  update.set_max_block_header_size(1100);
+  update.set_key_deposit(big(2000000));
+  update.set_pool_deposit(big(500000000));
+  update.set_max_epoch(18);
+  update.set_n_opt(500);
+  update.set_pool_pledge_influence(unit(3, 10));
+  update.set_expansion_rate(unit(3, 1000));
+  update.set_treasury_growth_rate(unit(1, 5));
+  update.set_min_pool_cost(big(170000000));
+  update.set_ada_per_utxo_byte(big(4310));
+  const models = CSL.Costmdls.new();
+  const model = CSL.CostModel.new();
+  model.set(0, CSL.Int.new_i32(100788));
+  model.set(1, CSL.Int.new_i32(-420));
+  models.insert(CSL.Language.new_plutus_v3(), model);
+  update.set_cost_models(models);
+  update.set_execution_costs(CSL.ExUnitPrices.new(unit(577, 10000), unit(721, 10000000)));
+  update.set_max_tx_ex_units(CSL.ExUnits.new(big(14000000), big(10000000000)));
+  update.set_max_block_ex_units(CSL.ExUnits.new(big(62000000), big(20000000000)));
+  update.set_max_value_size(5000);
+  update.set_collateral_percentage(150);
+  update.set_max_collateral_inputs(3);
+  const half = unit(51, 100);
+  update.set_pool_voting_thresholds(CSL.PoolVotingThresholds.new(half, half, half, half, half));
+  update.set_drep_voting_thresholds(CSL.DRepVotingThresholds.new(...Array.from({ length: 10 }, (_, i) => unit(60 + i, 100))));
+  update.set_min_committee_size(7);
+  update.set_committee_term_limit(146);
+  update.set_governance_action_validity_period(6);
+  update.set_governance_action_deposit(big(PROPOSAL_DEPOSIT));
+  update.set_drep_deposit(big(DREP_DEPOSIT));
+  update.set_drep_inactivity_period(20);
+  update.set_ref_script_coins_per_byte(unit(15, 1));
+  return update;
+}
+
+function proposals(body) {
+  const list = CSL.VotingProposals.new();
+  const withdrawals = CSL.TreasuryWithdrawals.new();
+  withdrawals.insert(CSL.RewardAddress.new(1, CSL.Credential.from_keyhash(keyHash(otherStake))), big(7000000));
+  const committee = CSL.Committee.new(unit(2, 3));
+  committee.add_member(CSL.Credential.from_keyhash(CSL.Ed25519KeyHash.from_hex('ab'.repeat(28))), 600);
+  const removed = CSL.Credentials.new();
+  removed.add(CSL.Credential.from_scripthash(CSL.ScriptHash.from_hex('ac'.repeat(28))));
+  const ownReward = CSL.RewardAddress.new(1, stakeCredential);
+  const otherReward = CSL.RewardAddress.new(1, CSL.Credential.from_keyhash(keyHash(otherStake)));
+  const kinds = [
+    CSL.GovernanceAction.new_parameter_change_action(CSL.ParameterChangeAction.new_with_policy_hash_and_action_id(action(0x21, 1), parameterUpdate(), guardrails)),
+    CSL.GovernanceAction.new_hard_fork_initiation_action(CSL.HardForkInitiationAction.new_with_action_id(action(0x22, 0), CSL.ProtocolVersion.new(11, 0))),
+    CSL.GovernanceAction.new_treasury_withdrawals_action(CSL.TreasuryWithdrawalsAction.new_with_policy_hash(withdrawals, guardrails)),
+    CSL.GovernanceAction.new_no_confidence_action(CSL.NoConfidenceAction.new()),
+    CSL.GovernanceAction.new_new_committee_action(CSL.UpdateCommitteeAction.new_with_action_id(action(0x23, 300), committee, removed)),
+    CSL.GovernanceAction.new_new_constitution_action(CSL.NewConstitutionAction.new(CSL.Constitution.new_with_script_hash(anchor('constitution', 0x34), guardrails))),
+    CSL.GovernanceAction.new_info_action(CSL.InfoAction.new()),
+  ];
+  // The last returns its deposit to another account.
+  kinds.forEach((kind, i) => list.add(CSL.VotingProposal.new(kind, anchor('proposal', 0x40 + i), i === 6 ? otherReward : ownReward, big(PROPOSAL_DEPOSIT))));
+  body.set_voting_proposals(list);
+}
+
+const drepRegistration = CSL.Certificate.new_drep_registration(CSL.DRepRegistration.new_with_anchor(drepCredential, big(DREP_DEPOSIT), anchor('drep', 0x31)));
+const cip95 = {
+  public_key: Buffer.from(drep.to_public().to_raw_key().as_bytes()).toString('hex'),
+  stake_public_key: Buffer.from(stake.to_public().to_raw_key().as_bytes()).toString('hex'),
+  key_hash: keyHash(drep).to_hex(),
+  drep_id: CSL.DRep.new_key_hash(keyHash(drep)).to_bech32(true),
+  cip105_id: CSL.DRep.new_key_hash(keyHash(drep)).to_bech32(false),
+  other_drep_id: CSL.DRep.new_key_hash(keyHash(other)).to_bech32(true),
+  other_reward: CSL.RewardAddress.new(1, CSL.Credential.from_keyhash(keyHash(otherStake))).to_address().to_bech32(),
+  vote: governance(CHANGE, [payment, drep], votes([
+    [ownVoter, action(0x11, 0), CSL.VoteKind.Yes, anchor('vote', 0x33)],
+    [ownVoter, action(0x00, 17), CSL.VoteKind.No],
+    [ownVoter, action(0x12, 256), CSL.VoteKind.Abstain],
+  ])),
+  others_vote: governance(CHANGE, [payment], votes([[otherVoter, action(0x11, 0), CSL.VoteKind.Yes]])),
+  committee_vote: governance(CHANGE, [payment], votes([
+    [CSL.Voter.new_constitutional_committee_hot_credential(CSL.Credential.from_keyhash(keyHash(other))), action(0x11, 0), CSL.VoteKind.Yes],
+  ])),
+  pool_vote: governance(CHANGE, [payment], votes([[CSL.Voter.new_stake_pool_key_hash(keyHash(other)), action(0x11, 0), CSL.VoteKind.Yes]])),
+  proposals: governance(CHANGE - 7 * PROPOSAL_DEPOSIT, [payment], proposals),
+  registration: governance(CHANGE - DREP_DEPOSIT, [payment, drep], certificates(drepRegistration)),
+  update: governance(CHANGE, [payment, drep], certificates(
+    CSL.Certificate.new_drep_update(CSL.DRepUpdate.new(drepCredential)),
+  )),
+  deregistration: governance(CHANGE + DREP_DEPOSIT, [payment, drep], certificates(
+    CSL.Certificate.new_drep_deregistration(CSL.DRepDeregistration.new(drepCredential, big(DREP_DEPOSIT))),
+  )),
+  committee_certificate: governance(CHANGE, [payment], certificates(
+    CSL.Certificate.new_committee_hot_auth(CSL.CommitteeHotAuth.new(CSL.Credential.from_keyhash(keyHash(other)), CSL.Credential.from_keyhash(keyHash(payment)))),
+  )),
+  treasury: governance(CHANGE - 5000000, [payment], (body) => {
+    body.set_current_treasury_value(big(1500000000000000));
+    body.set_donation(big(5000000));
+  }),
+};
+
 function signData(key, address, payload) {
   const headers = MSG.HeaderMap.new();
   headers.set_algorithm_id(MSG.Label.from_algorithm_id(MSG.AlgorithmId.EdDSA));
@@ -203,4 +359,5 @@ fs.writeFileSync('core/tests/fixtures/cardano-dapp.json', JSON.stringify({
     signData(payment, own, 'ff00fe'),
     signData(stake, reward, 'deadbeef'),
   ],
+  cip95: { ...cip95, sign_data: signData(drep, drepAddress, 'deadbeef') },
 }, null, 2) + '\n');

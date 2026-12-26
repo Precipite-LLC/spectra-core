@@ -7,12 +7,23 @@ use serde_json::Value;
 
 struct Case {
     psbt: Psbt,
-    prevouts: Vec<TxOut>,
+    /// The output each input spends; `None` for a stand-in's.
+    prevouts: Vec<Option<TxOut>>,
     signed: Vec<Value>,
     keys: Vec<Vec<u8>>,
 }
 
+/// The PSBTs a wallet signs for every output.
 fn cases() -> Vec<Case> {
+    read("cases")
+}
+
+/// The PSBTs that list its coins for sale.
+fn listings() -> Vec<Case> {
+    read("listings")
+}
+
+fn read(kind: &str) -> Vec<Case> {
     let vectors: Value =
         serde_json::from_str(include_str!("../../../tests/fixtures/bitcoin-psbts.json")).unwrap();
     let keys: Vec<Vec<u8>> = vectors["keys"]
@@ -21,7 +32,7 @@ fn cases() -> Vec<Case> {
         .iter()
         .map(|key| hex::decode(key.as_str().unwrap()).unwrap())
         .collect();
-    vectors["cases"]
+    vectors[kind]
         .as_array()
         .unwrap()
         .iter()
@@ -32,11 +43,10 @@ fn cases() -> Vec<Case> {
                 .unwrap()
                 .iter()
                 .map(|prevout| {
-                    let tx: Transaction =
-                        deserialize(&hex::decode(prevout["hex"].as_str().unwrap()).unwrap())
-                            .unwrap();
+                    let raw = hex::decode(prevout["hex"].as_str()?).unwrap();
+                    let tx: Transaction = deserialize(&raw).unwrap();
                     assert_eq!(tx.compute_txid().to_string(), prevout["txid"]);
-                    tx.output[prevout["vout"].as_u64().unwrap() as usize].clone()
+                    Some(tx.output[prevout["vout"].as_u64().unwrap() as usize].clone())
                 })
                 .collect(),
             signed: case["signed"].as_array().unwrap().clone(),
@@ -71,7 +81,10 @@ fn sign_all(case: &Case, finalize: bool) -> (Psbt, Vec<WalletInput>) {
     .unwrap();
     let keys: Vec<Vec<u8>> = inputs
         .iter()
-        .map(|input| wallet_key(case, case.prevouts[input.index].script_pubkey.as_bytes()).unwrap())
+        .map(|input| {
+            let prevout = case.prevouts[input.index].as_ref().unwrap();
+            wallet_key(case, prevout.script_pubkey.as_bytes()).unwrap()
+        })
         .collect();
     let mut psbt = case.psbt.clone();
     sign(
@@ -87,7 +100,8 @@ fn sign_all(case: &Case, finalize: bool) -> (Psbt, Vec<WalletInput>) {
 
 #[test]
 fn a_wallet_signs_and_finalizes_its_own_inputs_as_bitcoinjs_does() {
-    for case in cases() {
+    let listed = listings().into_iter().map(|case| (case, true));
+    for (case, listing) in cases().into_iter().map(|case| (case, false)).chain(listed) {
         let (psbt, inputs) = sign_all(&case, true);
         let indices: Vec<u64> = case
             .signed
@@ -102,6 +116,10 @@ fn a_wallet_signs_and_finalizes_its_own_inputs_as_bitcoinjs_does() {
             indices
         );
         for (signed, input) in case.signed.iter().zip(&inputs) {
+            assert_eq!(
+                input.hash_type == SignatureHash::SingleAnyoneCanPay,
+                listing
+            );
             let finalized = &psbt.inputs[input.index];
             assert!(finalized.partial_sigs.is_empty() && finalized.sighash_type.is_none());
             if let Some(sighash) = signed["sighash"].as_str() {
@@ -137,7 +155,7 @@ fn a_wallet_signs_and_finalizes_its_own_inputs_as_bitcoinjs_does() {
             );
         }
         // Another wallet's input is left as it was, so nothing is broadcast.
-        assert!(extract(&psbt).is_err());
+        assert_eq!(extract(&psbt).is_ok(), inputs.len() == psbt.inputs.len());
     }
 }
 
@@ -170,7 +188,8 @@ fn an_input_the_wallet_cannot_review_is_never_signed() {
     // A hash that leaves outputs open.
     for asked in [
         EcdsaSighashType::None,
-        EcdsaSighashType::SinglePlusAnyoneCanPay,
+        EcdsaSighashType::NonePlusAnyoneCanPay,
+        EcdsaSighashType::Single,
     ] {
         let mut open = case.psbt.clone();
         open.inputs[0].sighash_type = Some(asked.into());
@@ -198,6 +217,71 @@ fn an_input_the_wallet_cannot_review_is_never_signed() {
         .to_string()
         .contains("key path")
     );
+}
+
+/// A listing's signature sells its coin to anyone for the output at its
+/// index, so that output is the wallet's and nets it something, and nothing
+/// else is signed beside it.
+#[test]
+fn a_listing_pays_the_wallet_more_than_the_coin_holds() {
+    let refused = |case: &Case, psbt: &Psbt, requested: Option<&[usize]>| {
+        let owns = |script: &[u8]| wallet_key(case, script).is_some();
+        wallet_inputs(psbt, &case.prevouts, owns, requested)
+            .unwrap_err()
+            .to_string()
+    };
+    for case in listings() {
+        let owns = |script: &[u8]| wallet_key(&case, script).is_some();
+        let listed = listing_inputs(&case.psbt);
+        let first = listed[0];
+        let coin = case.prevouts[first].as_ref().unwrap().value;
+        let paid = case.psbt.unsigned_tx.output[first].value;
+        assert_eq!(
+            listing_price(&case.psbt, &case.prevouts, first, owns).unwrap(),
+            (paid - coin).to_sat()
+        );
+        // The coin's own value back, and no more.
+        let mut free = case.psbt.clone();
+        free.unsigned_tx.output[first].value = coin;
+        assert!(refused(&case, &free, None).contains("no more than the coin itself holds"));
+        // Paid to another wallet, or to nobody.
+        let mut theirs = case.psbt.clone();
+        theirs.unsigned_tx.output[first].script_pubkey =
+            BitcoinScriptType::P2wpkh.script(&public_key(&case.keys[2]).unwrap().1);
+        assert!(refused(&case, &theirs, None).contains("is not this wallet's"));
+        let mut unpaid = case.psbt.clone();
+        unpaid.unsigned_tx.output.truncate(first);
+        assert!(refused(&case, &unpaid, None).contains("no output at its index"));
+        // SINGLE without ANYONECANPAY commits to inputs no buyer has added.
+        let mut single = case.psbt.clone();
+        single.inputs[first].sighash_type = Some(EcdsaSighashType::Single.into());
+        assert!(refused(&case, &single, Some(&[first])).contains("SIGHASH_ALL"));
+    }
+
+    let sale = listings().remove(2);
+    // One coin listed, and another signed for every output beside it.
+    let mut mixed = sale.psbt.clone();
+    mixed.inputs[3].sighash_type = None;
+    assert!(refused(&sale, &mixed, None).contains("A listing is signed alone"));
+    // A stand-in stated as the wallet's own coin, where every one is asked for.
+    let mut stated = sale.psbt.clone();
+    stated.inputs[0].witness_utxo = stated.inputs[3].witness_utxo.clone();
+    assert!(refused(&sale, &stated, None).contains("A listing is signed alone"));
+    // A stand-in is not the wallet's to sign, and is read for anything else.
+    assert!(refused(&sale, &sale.psbt, Some(&[0, 2])).contains("not this wallet's"));
+    let mut every = sale.psbt.clone();
+    for input in &mut every.inputs {
+        input.sighash_type = None;
+    }
+    assert!(refused(&sale, &every, None).contains("Every input's output is read"));
+
+    // A coin at a nested or a legacy address is not listed.
+    let case = cases().remove(0);
+    for legacy in [2, 3] {
+        let mut listed = case.psbt.clone();
+        listed.inputs[legacy].sighash_type = Some(EcdsaSighashType::SinglePlusAnyoneCanPay.into());
+        assert!(refused(&case, &listed, Some(&[legacy])).contains("native SegWit and Taproot"));
+    }
 }
 
 #[test]

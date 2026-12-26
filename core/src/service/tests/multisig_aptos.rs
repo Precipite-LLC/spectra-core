@@ -183,6 +183,7 @@ async fn wallets(endpoint: String) -> (Arc<WalletService>, crate::test_support::
 
 fn spend() -> MultisigSpend {
     MultisigSpend {
+        asset: None,
         to_address: fixture()["transaction"]["recipient"]
             .as_str()
             .unwrap()

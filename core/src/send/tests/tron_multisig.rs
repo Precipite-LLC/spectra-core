@@ -285,7 +285,7 @@ fn transactions_decode_as_tronweb_reads_them() {
 #[test]
 fn what_tronweb_writes_beyond_one_transfer_is_refused() {
     let fixture = fixture();
-    let unread = "The transaction is not a TRX, TRC-10 or TRC-20 transfer as Spectra writes one.";
+    let unread = "The transaction is not a TRX, TRC-10 or TRC-20 transfer or a permission change as Spectra writes one.";
     let lifetime = "A Tron transaction expires within a day of being built.";
     let mut refused = 0;
     for vector in fixture["malformed"].as_array().unwrap() {
@@ -317,4 +317,159 @@ fn what_tronweb_writes_beyond_one_transfer_is_refused() {
         }
     }
     assert_eq!(refused, 24);
+}
+
+/// `value`, a permission as the fixture's protobuf reader gives one.
+fn read_permission(value: &serde_json::Value) -> TronPermission {
+    let operations = value["operations"].as_str().unwrap();
+    TronPermission {
+        id: value["id"].as_u64().unwrap() as u8,
+        name: value["name"].as_str().unwrap().into(),
+        threshold: value["threshold"].as_u64().unwrap(),
+        operations: (!operations.is_empty()).then(|| operations.to_string()),
+        keys: value["keys"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|key| TronKey {
+                address: key["address"].as_str().unwrap().into(),
+                weight: key["weight"].as_u64().unwrap(),
+            })
+            .collect(),
+    }
+}
+
+/// An update of an account's permissions encodes as TronWeb's, with the
+/// JSON TronWeb serializes back to it, and TronWeb's decodes to what
+/// TronWeb's own reader finds, numbered as the network numbers it even
+/// where no id is stated; each key's signature is TronWeb's.
+#[test]
+fn permission_updates_are_tronwebs() {
+    let fixture = fixture();
+    let account = fixture["account"].as_str().unwrap();
+    let updates = fixture["permission_updates"].as_array().unwrap();
+    assert_eq!(updates.len(), 4);
+    for vector in updates {
+        let name = vector["name"].as_str().unwrap();
+        let raw = hex::decode(vector["raw_data_hex"].as_str().unwrap()).unwrap();
+        let read = &vector["decoded"];
+        let written = TronPermissions {
+            owner: read_permission(&read["owner"]),
+            witness: (!read["witness"].is_null()).then(|| read_permission(&read["witness"])),
+            actives: read["actives"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(read_permission)
+                .collect(),
+        };
+        let update = PermissionUpdate::new(
+            account,
+            written.clone(),
+            &block(&fixture),
+            read["permission_id"].as_u64().unwrap() as u8,
+            60 * 60 * 1000,
+        )
+        .unwrap();
+        let (encoded, body) = update.prepared().unwrap();
+        assert_eq!(hex::encode(encoded), hex::encode(&raw), "{name}");
+        assert_eq!(body["txID"], vector["txID"], "{name}");
+        // TronWeb's JSON of it, but the defaults this one leaves out: the
+        // owner permission's type and id.
+        let mut expected = vector["raw_data"].clone();
+        let owner = &mut expected["contract"][0]["parameter"]["value"]["owner"];
+        owner.as_object_mut().unwrap().remove("type");
+        owner.as_object_mut().unwrap().remove("id");
+        assert_eq!(body["raw_data"], expected, "{name}");
+
+        let TronTransaction::Permissions(decoded) = decode_transaction(&raw).unwrap() else {
+            panic!("{name}: a change of permissions");
+        };
+        assert_eq!(decoded, update, "{name}");
+        assert_eq!(decoded.owner_address(), read["owner_address"]);
+        let ids: Vec<u8> = decoded
+            .permissions()
+            .actives
+            .iter()
+            .map(|active| active.id)
+            .collect();
+        assert_eq!(ids, (2..2 + ids.len() as u8).collect::<Vec<_>>(), "{name}");
+        // A transfer's reader takes none.
+        assert!(decode(&raw).is_err());
+
+        for (signed, key) in vector["signatures"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .zip(fixture["keys"].as_array().unwrap())
+        {
+            let key = hex::decode(key["private_key"].as_str().unwrap()).unwrap();
+            assert_eq!(
+                hex::encode(sign(&raw, &key).unwrap()),
+                signed["signature"].as_str().unwrap()
+            );
+        }
+    }
+}
+
+/// An update the network would fail, or that says what no review reads, is
+/// refused from its bytes.
+#[test]
+fn a_permission_update_the_network_would_fail_is_refused() {
+    let fixture = fixture();
+    let unread = "The transaction is not a TRX, TRC-10 or TRC-20 transfer or a permission change as Spectra writes one.";
+    let limits = "The network takes no such permissions: an account has an owner permission and 1 to 8 active ones, each with 1 to 5 keys named once whose weights meet its threshold.";
+    let vectors = fixture["malformed_updates"].as_array().unwrap();
+    assert_eq!(vectors.len(), 21);
+    for vector in vectors {
+        let name = vector["name"].as_str().unwrap();
+        let raw = hex::decode(vector["raw_data_hex"].as_str().unwrap()).unwrap();
+        let expected = match name {
+            "no_owner"
+            | "owner_typed_active"
+            | "active_typed_witness"
+            | "parent_id"
+            | "memo"
+            | "fee_limit"
+            | "two_contracts" => unread,
+            _ => limits,
+        };
+        assert_eq!(
+            decode_transaction(&raw).expect_err(name).to_string(),
+            expected,
+            "{name}"
+        );
+    }
+}
+
+/// What an account that never set its permissions is given back with an
+/// update: java-tron's default active permission, its own key alone, and a
+/// super representative's own witness key where it reports none.
+#[test]
+fn an_account_without_permissions_is_written_back_with_the_defaults() {
+    let fixture = fixture();
+    let account = fixture["account"].as_str().unwrap();
+    let read = |answer: serde_json::Value| {
+        crate::api::tron_http::account_permissions(&answer, account).unwrap()
+    };
+    let plain = read(serde_json::json!({ "address": account }));
+    assert_eq!(plain, TronPermissions::single(account));
+    let first = fixture["permission_updates"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|vector| vector["name"] == "first_owner_list")
+        .unwrap();
+    assert_eq!(
+        plain.written_back(account).actives,
+        [read_permission(&first["decoded"]["actives"][0])]
+    );
+    let mut answer = fixture["getaccount"].clone();
+    let held = read(answer.clone());
+    assert_eq!(held.clone().written_back(account), held);
+    answer["is_witness"] = serde_json::json!(true);
+    let witness = read(answer.clone()).witness.unwrap();
+    assert_eq!((witness.id, witness.weight_of(account)), (1, 1));
+    // It signs no transaction, whatever it seems to cover.
+    assert!(read(answer).all().all(|permission| permission.id != 1));
 }

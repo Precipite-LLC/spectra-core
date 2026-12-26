@@ -1,5 +1,6 @@
 //! The Blockscout adapter: the Etherscan-compatible `module=account` API that
-//! Blockscout and Routescan serve. EVM nodes cannot index by address, so EVM
+//! Blockscout serves, and Routescan, ConfluxScan and ZKsync's own explorer
+//! with departures of their own ([`Dialect`]). EVM nodes cannot index by address, so EVM
 //! history and the list of tokens an address holds come from here.
 
 use crate::api::error::{ApiError, OrDecode};
@@ -92,23 +93,87 @@ pub struct EvmNftHolding {
     pub name: Option<String>,
 }
 
-/// Routescan serves the Etherscan wire contract under `/etherscan`.
-fn is_routescan(base: &str) -> bool {
-    base.trim_end_matches('/').ends_with("/etherscan")
+/// Whose version of the Etherscan API an explorer speaks, told by its URL.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Dialect {
+    Blockscout,
+    /// Routescan, under `/etherscan`.
+    Routescan,
+    /// ConfluxScan's software, which 0G's explorer runs, under `/open/api`:
+    /// rows name their time `timestamp` and count gas in hex.
+    ConfluxScan,
+    /// ZKsync's own block explorer API, which has no ERC-1155 list.
+    ZkSync,
+}
+
+impl Dialect {
+    fn of(base: &str) -> Self {
+        let base = base.trim_end_matches('/');
+        if base.ends_with("/etherscan") {
+            Self::Routescan
+        } else if base.ends_with("/open/api") {
+            Self::ConfluxScan
+        } else if base.contains("//block-explorer-api.") {
+            Self::ZkSync
+        } else {
+            Self::Blockscout
+        }
+    }
+
+    /// The most rows one answer holds, by what the explorer refuses to pass.
+    fn max_rows(self) -> u32 {
+        match self {
+            Self::ConfluxScan => 100,
+            _ => 500,
+        }
+    }
+}
+
+/// The rows a page of history asks each of `bases` for: `asked`, or the most
+/// that every one of them answers, since a page is as long at whichever of
+/// them serves it.
+pub(crate) fn page_rows(bases: &[String], asked: u32) -> u32 {
+    let most = bases
+        .iter()
+        .map(|base| Dialect::of(base).max_rows())
+        .min()
+        .unwrap_or(500);
+    asked.clamp(1, most)
 }
 
 /// Whether the explorer at `base` lists the NFTs an address holds: a
-/// Blockscout instance does, through its REST v2 API; Routescan's Etherscan
-/// interface has transfer lists but no inventory.
+/// Blockscout instance does, through its REST v2 API; the others have
+/// transfer lists but no inventory.
 pub fn serves_nft_inventory(base: &str) -> bool {
-    !is_routescan(base)
+    Dialect::of(base) == Dialect::Blockscout
+}
+
+/// Whether the explorer at `base` lists an address's transfers of
+/// `standard`.
+pub(crate) fn serves_nft_transfers(base: &str, standard: crate::registry::NftStandard) -> bool {
+    Dialect::of(base) != Dialect::ZkSync || standard == crate::registry::NftStandard::Erc721
+}
+
+/// Whether the explorer at `base` finds logs by their topics alone, which an
+/// owner's approvals are found by: ConfluxScan wants a contract named, and
+/// ZKsync's explorer answers whatever topic was asked for.
+pub(crate) fn serves_approval_logs(base: &str) -> bool {
+    matches!(Dialect::of(base), Dialect::Blockscout | Dialect::Routescan)
+}
+
+/// A count an explorer writes in decimal, or in hex as ConfluxScan does.
+fn parse_count(text: &str) -> Option<u128> {
+    match text.strip_prefix("0x") {
+        Some(digits) => u128::from_str_radix(digits, 16).ok(),
+        None => text.parse().ok(),
+    }
 }
 
 /// A query to the keyless explorer at `base`, which already names its
 /// network: no `chainid` and no key go on it.
 pub fn explorer_query_url(base: &str, params: &str) -> String {
     let base = base.trim_end_matches('/');
-    let suffix = if is_routescan(base) || base.ends_with("/api") {
+    let suffix = if Dialect::of(base) == Dialect::Routescan || base.ends_with("/api") {
         ""
     } else {
         "/api"
@@ -439,6 +504,7 @@ impl BlockscoutClient {
             receipt_status: Option<String>,
             hash: String,
             block_number: String,
+            #[serde(alias = "timestamp")]
             time_stamp: String,
             from: String,
             to: String,
@@ -462,8 +528,8 @@ impl BlockscoutClient {
                     (Some("0"), _) | (_, Some("1")) => "confirmed",
                     _ => return Err(ApiError::Decode("history missing execution status".into())),
                 };
-                let gas_price: u128 = tx.gas_price.parse().ok().or_decode("history gas price")?;
-                let gas_used: u128 = tx.gas_used.parse().ok().or_decode("history gas used")?;
+                let gas_price = parse_count(&tx.gas_price).or_decode("history gas price")?;
+                let gas_used = parse_count(&tx.gas_used).or_decode("history gas used")?;
                 let fee_wei = gas_price.saturating_mul(gas_used).to_string();
                 // The explorer lists only mined transactions.
                 let timestamp =
@@ -490,38 +556,40 @@ impl BlockscoutClient {
     /// Every ERC-20 token `address` holds, with the explorer's balance and the
     /// contract's decimals.
     ///
-    /// The two explorers spell this differently. Blockscout answers
-    /// `tokenlist` with the whole list; Routescan does not serve that action
-    /// and answers `addresstokenbalance` with as many rows as `offset` asks,
-    /// up to its window of 10,000. That is asked for in one answer: its order
-    /// follows what the holdings are worth, so between two pages a token that
-    /// moved up or dropped out would hide another. A list cut short would read
-    /// every token past the cut as a zero balance, so one that fills the
-    /// window, counting every row sent rather than the balances left once
-    /// some are dropped, is refused rather than truncated.
+    /// Explorers spell this differently. Blockscout answers `tokenlist` with
+    /// the whole list, and ZKsync's explorer `addresstokenbalance`, which it
+    /// does not page; Routescan and ConfluxScan answer the latter with as many
+    /// rows as `offset` asks, up to a window of 10,000 and of 100. That is
+    /// asked for in one answer: its
+    /// order follows what the holdings are worth, so between two pages a
+    /// token that moved up or dropped out would hide another. A list cut
+    /// short would read every token past the cut as a zero balance, so one
+    /// that fills the window, counting every row sent rather than the
+    /// balances left once some are dropped, is refused rather than truncated.
     pub async fn fetch_token_holdings(
         &self,
         address: &str,
         base: &str,
     ) -> Result<TokenList, ApiError> {
-        const WINDOW: usize = 10_000;
         let address = address.to_lowercase();
-        let routescan = is_routescan(base);
-        let query = if routescan {
-            format!(
-                "module=account&action=addresstokenbalance&address={address}&page=1&offset={WINDOW}"
-            )
-        } else {
-            format!("module=account&action=tokenlist&address={address}")
+        let (action, window) = match Dialect::of(base) {
+            Dialect::Blockscout => ("tokenlist", None),
+            Dialect::ZkSync => ("addresstokenbalance", None),
+            Dialect::Routescan => ("addresstokenbalance", Some(10_000)),
+            Dialect::ConfluxScan => ("addresstokenbalance", Some(100)),
         };
+        let mut query = format!("module=account&action={action}&address={address}");
+        if let Some(window) = window {
+            query.push_str(&format!("&page=1&offset={window}"));
+        }
         let response: Value = self
             .client
             .get_json(&explorer_query_url(base, &query), RetryProfile::ChainRead)
             .await?;
         let sent = response["result"].as_array().map_or(0, Vec::len);
-        if routescan && sent >= WINDOW {
+        if let Some(window) = window.filter(|window| sent >= *window) {
             return Err(ApiError::Rejected(format!(
-                "holds {WINDOW} tokens or more; the list cannot be read whole"
+                "holds {window} tokens or more; the list cannot be read whole"
             )));
         }
         parse_token_list(response)
@@ -557,6 +625,7 @@ impl BlockscoutClient {
         #[serde(rename_all = "camelCase")]
         struct TxItem {
             block_number: String,
+            #[serde(alias = "timestamp")]
             time_stamp: String,
             hash: String,
             from: String,
@@ -632,6 +701,7 @@ impl BlockscoutClient {
         #[serde(rename_all = "camelCase")]
         struct TxItem {
             block_number: String,
+            #[serde(alias = "timestamp")]
             time_stamp: String,
             hash: String,
             from: String,
@@ -1475,6 +1545,89 @@ mod approval_logs {
             .unwrap();
         assert_eq!(logs.approvals.len(), 150);
         assert!(logs.complete);
+    }
+}
+
+#[cfg(test)]
+mod explorer_dialects {
+    use super::*;
+    use crate::registry::NftStandard;
+    use serde_json::json;
+    use wiremock::{Mock, MockServer, ResponseTemplate, matchers::any};
+
+    const ZKSYNC: &str = "https://block-explorer-api.mainnet.zksync.io/api";
+    const CONFLUXSCAN: &str = "https://chainscan.0g.ai/open/api";
+
+    #[test]
+    fn each_explorer_is_asked_only_what_it_serves() {
+        assert!(serves_nft_transfers(ZKSYNC, NftStandard::Erc721));
+        assert!(!serves_nft_transfers(ZKSYNC, NftStandard::Erc1155));
+        assert!(serves_nft_transfers(CONFLUXSCAN, NftStandard::Erc1155));
+        assert!(serves_nft_transfers(
+            "https://eth.blockscout.com",
+            NftStandard::Erc1155
+        ));
+        for base in [ZKSYNC, CONFLUXSCAN, "https://x.test/evm/1/etherscan"] {
+            assert!(!serves_nft_inventory(base), "{base}");
+        }
+        assert!(!serves_approval_logs(ZKSYNC));
+        assert!(!serves_approval_logs(CONFLUXSCAN));
+        assert!(serves_approval_logs("https://x.test/evm/1/etherscan"));
+        assert!(serves_nft_inventory("https://eth.blockscout.com/"));
+        // A page is what the shortest of the explorers answers.
+        let both = [ZKSYNC, CONFLUXSCAN].map(str::to_string);
+        assert_eq!(page_rows(&both, 500), 100);
+        assert_eq!(page_rows(&both[..1], 501), 500);
+        assert_eq!(page_rows(&both, 20), 20);
+    }
+
+    /// Rows as `chainscan.0g.ai` writes them.
+    #[tokio::test]
+    async fn hex_gas_and_a_plain_timestamp_are_read() {
+        let server = MockServer::start().await;
+        Mock::given(any())
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "status": "1", "message": "OK", "result": [{
+                    "blockNumber": "53923481", "timestamp": "1798257553", "hash": "0xee",
+                    "from": "0xaa", "to": "0xbb", "value": "5", "gas": "0xc077",
+                    "gasPrice": "3880000007", "gasUsed": "0xb47a", "isError": "0",
+                    "txreceipt_status": "1"
+                }]
+            })))
+            .mount(&server)
+            .await;
+        let rows = BlockscoutClient::new()
+            .fetch_history("0xBB", &format!("{}/open/api", server.uri()), 1, 20)
+            .await
+            .unwrap();
+        assert_eq!(rows[0].timestamp, 1_798_257_553);
+        assert_eq!(rows[0].fee_wei, (3_880_000_007u128 * 0xb47a).to_string());
+        assert!(rows[0].is_incoming);
+    }
+
+    /// ConfluxScan answers 100 rows at most, so a hundred may not be all.
+    #[tokio::test]
+    async fn a_list_that_may_go_on_is_refused() {
+        for (tokens, whole) in [(99, true), (100, false)] {
+            let server = MockServer::start().await;
+            let rows: Vec<_> = (0..tokens)
+                .map(|index| {
+                    json!({"TokenAddress": format!("0x{index:040x}"),
+                        "TokenQuantity": "1", "TokenDivisor": "18"})
+                })
+                .collect();
+            Mock::given(any())
+                .respond_with(
+                    ResponseTemplate::new(200)
+                        .set_body_json(json!({"status": "1", "message": "OK", "result": rows})),
+                )
+                .mount(&server)
+                .await;
+            let list = BlockscoutClient::new()
+                .fetch_token_holdings("0xabc", &format!("{}/open/api", server.uri()))
+                .await;
+            assert_eq!(list.is_ok(), whole, "{tokens}");
+        }
     }
 }
 

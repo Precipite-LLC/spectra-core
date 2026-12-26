@@ -9,9 +9,11 @@
 // payment (medium) needs two of the three. stellar-base's TransactionBuilder
 // builds each payment on the test network with fixed time bounds, and each
 // signer's DecoratedSignature is taken from it; ed25519 is deterministic, so
-// every signature and envelope is reproducible. The Horizon response is a
-// sample shaped as Horizon writes it; its ledger numbers and times are
-// placeholders.
+// every signature and envelope is reproducible. issued_payments pays a credit
+// asset the same way, and signer_changes is one SetOptions transaction for
+// each kind of change of signers, with the signers before and after it. The
+// Horizon response is a sample shaped as Horizon writes it; its ledger
+// numbers and times are placeholders.
 const fs = require('node:fs');
 const bip39 = require('bip39');
 const { derivePath } = require('ed25519-hd-key');
@@ -55,6 +57,92 @@ const policy = {
   ],
   thresholds: { low: 1, medium: 2, high: 3 },
 };
+
+// What the signers sign together, built with `operations` and signed by
+// `signers` in order.
+function signedTogether(operations, signers, memo) {
+  const builder = new stellar.TransactionBuilder(new stellar.Account(keys.p0.address, ACCOUNT_SEQUENCE), {
+    fee: BUILDER_FEE,
+    networkPassphrase: PASSPHRASE,
+    timebounds: TIME_BOUNDS,
+  });
+  for (const operation of operations) builder.addOperation(operation);
+  if (memo) builder.addMemo(memo);
+  const tx = builder.build();
+  const unsigned = tx.toEnvelope().toXDR('base64');
+  tx.sign(...signers.map(keypair));
+  tx.signatures.forEach((signature, i) => assert(
+    keypair(signers[i]).verify(tx.hash(), signature.signature()), `${signers[i]}: signature does not verify`));
+  return {
+    seq_num: tx.tx.seqNum().toString(),
+    xdr_fee: tx.tx.fee(),
+    time_bounds: TIME_BOUNDS,
+    unsigned_envelope_xdr: unsigned,
+    hash: tx.hash().toString('hex'),
+    signers,
+    envelope_xdr: tx.toEnvelope().toXDR('base64'),
+  };
+}
+
+const issuedPayments = [['USDC', '12.5', '125000000'], ['Spectra12345', '0.0000001', '1']].map(([code, amount, stroops]) => ({
+  asset: `${code}:${keys.p2.address}`,
+  destination: DESTINATION,
+  amount,
+  amount_stroops: stroops,
+  ...signedTogether([stellar.Operation.payment({
+    destination: DESTINATION, asset: new stellar.Asset(code, keys.p2.address), amount,
+  })], ['p0', 'p1']),
+}));
+
+// One change of each kind. `operations` are the options of each SetOptions in
+// order: signers removed, then given other weights, then added, the first
+// operation with the master key's weight and the thresholds that change.
+const signer = (key, weight) => ({ ed25519PublicKey: key, weight });
+const signersOf = (weights, low, medium, high) => ({
+  keys: Object.entries(weights).map(([key, weight]) => ({ key: keys[key]?.address ?? key, weight })),
+  low, medium, high,
+});
+const signerChanges = [
+  {
+    name: 'an account with its master key alone takes two signers',
+    before: signersOf({ p0: 1 }, 0, 0, 0),
+    after: signersOf({ p0: 1, p1: 1, p2: 1 }, 0, 2, 3),
+    operations: [
+      { medThreshold: 2, highThreshold: 3, signer: signer(keys.p1.address, 1) },
+      { signer: signer(keys.p2.address, 1) },
+    ],
+    signers: ['p0'],
+  },
+  {
+    name: 'a signer removed, one given another weight, one added, the master key dropped',
+    before: signersOf({ p0: 1, p1: 1, p2: 1 }, 1, 2, 3),
+    after: signersOf({ p1: 2, [DESTINATION]: 1 }, 1, 2, 3),
+    operations: [
+      { masterWeight: 0, signer: signer(keys.p2.address, 0) },
+      { signer: signer(keys.p1.address, 2) },
+      { signer: signer(DESTINATION, 1) },
+    ],
+    signers: ['p0', 'p1', 'p2'],
+  },
+  {
+    name: 'thresholds alone, the low one lowered to the medium one',
+    before: signersOf({ p0: 1, p1: 1, p2: 1 }, 3, 3, 3),
+    after: signersOf({ p0: 1, p1: 1, p2: 1 }, 2, 2, 3),
+    operations: [{ lowThreshold: 2, medThreshold: 2 }],
+    signers: ['p0', 'p1', 'p2'],
+  },
+  {
+    name: 'the master key alone given another weight',
+    before: signersOf({ p0: 1, p1: 1, p2: 1 }, 1, 2, 3),
+    after: signersOf({ p0: 255, p1: 1, p2: 1 }, 1, 2, 3),
+    operations: [{ masterWeight: 255 }],
+    signers: ['p0', 'p1', 'p2'],
+  },
+].map(({ operations, signers, ...change }) => ({
+  ...change,
+  operations,
+  ...signedTogether(operations.map(options => stellar.Operation.setOptions(options)), signers),
+}));
 
 function payment(name, memo) {
   const builder = new stellar.TransactionBuilder(new stellar.Account(keys.p0.address, ACCOUNT_SEQUENCE), {
@@ -156,6 +244,7 @@ const fixture = {
     'A DecoratedSignature is hint (the last 4 bytes of the signer public key) and the 64-byte ed25519 signature of hash. envelope_p0_p1_xdr carries P0 then P1; envelope_p1_only_xdr carries P1 alone (weight 1, below the medium threshold 2).',
     'Thresholds and signer weights: https://developers.stellar.org/docs/learn/fundamentals/transactions/signatures-multisig',
     'Horizon account: https://developers.stellar.org/docs/data/apis/horizon/api-reference/resources/accounts/object and https://developers.stellar.org/docs/data/apis/horizon/api-reference/retrieve-an-account (example: stellar/stellar-docs openapi/horizon/components/examples/responses/Accounts/RetrieveAnAccount.yml). Field order, the string sequence and omitempty fields follow protocols/horizon Account in stellar/go-stellar-sdk; signers are ordered by key and include the master key while its weight is above zero (stellar-horizon internal/db2/history/account_signers.go, internal/resourceadapter/account_entry.go), and paging_token is the account ID there although the docs example shows "".',
+    'issued_payments and signer_changes: envelope_xdr carries the signatures of signers in that order. A SetOptions with several fields is one operation; the fee is builder_fee for each operation.',
     'Horizon ledger numbers, times and the balance are placeholders, not real ledger data. subentry_count 2 is the two added signers.',
   ],
   derivation_path: PATH,
@@ -164,6 +253,8 @@ const fixture = {
   source_account: keys.p0.address,
   policy,
   transactions,
+  issued_payments: issuedPayments,
+  signer_changes: signerChanges,
   horizon: {
     account_request: `GET ${HORIZON}/accounts/${account}`,
     account_response: horizonAccount,

@@ -37,6 +37,7 @@ SUITES = {
     'send_cardano': 'a Cardano account spent across its addresses with a CIP-20 memo, broadcast once as signed',
     'cip113': 'Cardano CIP-113 tokens listed, in history, terms read, send refused and restored',
     'send_bitcoin': 'a Bitcoin send choosing its coin, paying two recipients and a memo, then replaced at a higher rate',
+    'send_brc20': 'a BRC-20 transfer inscribed, its refused reveal submitted again by a later process, then sent',
     'multisig_psbt': 'a 2-of-3 Bitcoin PSBT across three data directories',
     'multisig_safe': 'Safe owners sign, join and execute a Safe transaction',
     'multisig_tron': 'Tron active-permission spends signed in two data directories',

@@ -10,6 +10,8 @@
 //! broadcast. The scripts and transactions are in [`script`] and [`tx`];
 //! what a reviewed artifact holds is [`PreparedBabylon`].
 
+pub(crate) mod dapp;
+pub(crate) mod genesis;
 pub(crate) mod pop;
 pub(crate) mod registration;
 pub(crate) mod script;

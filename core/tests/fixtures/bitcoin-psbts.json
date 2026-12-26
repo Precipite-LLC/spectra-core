@@ -89,5 +89,80 @@
       ],
       "unsignedTxid": "46a1552ed2a3da4406a2211a17070f44044a791bf4e509d6d12f12dc90314ae1"
     }
+  ],
+  "listings": [
+    {
+      "name": "segwit",
+      "psbt": "cHNidP8BAFICAAAAAS11TknhzkVVbtL3fTXRjeuoh5XJhSNdt2kDWTWV3kmjAAAAAAD9////AbJhAQAAAAAAFgAUujrH2QmqbtIg2TISoptoN+LHiPcAAAAAAAEBHyICAAAAAAAAFgAU4M3hAZxOoKelkdMHAj2F9Uam3PkBAwSDAAAAAAA=",
+      "prevouts": [
+        {
+          "txid": "a349de9535590369b75d2385c99587a8eb8dd1357df7d26e5545cee1494e752d",
+          "vout": 0,
+          "hex": "02000000014119978386b7b3651674cea0fa27f9b258e68a227da7865c001c91dae9d9a54f0000000000ffffffff012202000000000000160014e0cde1019c4ea0a7a591d307023d85f546a6dcf900000000"
+        }
+      ],
+      "signed": [
+        {
+          "index": 0,
+          "finalScriptSig": "",
+          "finalScriptWitness": "0247304402206566d448e809a2ac1635bb01bc48bea0b148515b9616d1fd1574d187e69e362402205a0cba4a7879751f16e3f7db03df1564b1bd435d213a63f6f312c771d32d4f968321034d14298946d726943774cb05f987d4d5b00965fefd26c8cd5d1a8f3829e82528"
+        }
+      ],
+      "unsignedTxid": "c995e65edf37b2171320a5cb75837cc34c788eb9467a7de4d6289adb1cf9ab58"
+    },
+    {
+      "name": "taproot",
+      "psbt": "cHNidP8BAF4CAAAAAVrwQFI1WtbXAve39cCqJQbKd/uaVrlUyeKKMQ4WH29eAAAAAAD9////AWDqAAAAAAAAIlEgWuizhl8nolsyiCiJbEZgwwxWHJJHukUG+2hxQlj0wLwAAAAAAAEBKxAnAAAAAAAAIlEgWuizhl8nolsyiCiJbEZgwwxWHJJHukUG+2hxQlj0wLwBAwSDAAAAARcgEaKzEDbkM0uyjvzpO2LNqJswme4L7E+0duMyZwUBTbQAAA==",
+      "prevouts": [
+        {
+          "txid": "5e6f1f160e318ae2c954b9569afb77ca0625aac0f5b7f702d7d65a355240f05a",
+          "vout": 0,
+          "hex": "020000000172175d34a0b2bba86476c8be721e4b85ad2e391668cd52a64bd36ce61bc1d8c80000000000ffffffff0110270000000000002251205ae8b3865f27a25b328828896c4660c30c561c9247ba4506fb68714258f4c0bc00000000"
+        }
+      ],
+      "signed": [
+        {
+          "index": 0,
+          "finalScriptSig": "",
+          "finalScriptWitness": "",
+          "sighash": "a6aa566c03456832ee3f5c01587a2639ef983321346579991c44e9f03122af1f",
+          "outputKey": "5ae8b3865f27a25b328828896c4660c30c561c9247ba4506fb68714258f4c0bc"
+        }
+      ],
+      "unsignedTxid": "88f0aa691cb6c60c33568682a014876ddd1a917ab5d2c71bf08636fbc13b96d9"
+    },
+    {
+      "name": "at the indexes of the sale",
+      "psbt": "cHNidP8BAP02AQIAAAAE7Af7PNfnEKAoEgoKh8pwLCN72NnCV39rv8Vy/G/cVjYAAAAAAP////8gfaeiCnETbcwRQGFcKyCfTsfcn6Ew3Fn2tM8XWqcwnQAAAAAA/////y6Wwv9AeFCE7E0Aa/kbql/UHth1mVxhfVlwT3JtzRnjAAAAAAD9////QNYuVX4o3PYm0zWu/U3kP59Jin13XCK/Cy727IiTaDMBAAAAAP3///8EsAQAAAAAAAAWABRerr09Jy5frkpJse1VTxnCTGIVdSICAAAAAAAAIlEgN4sDX5Aptz5MyY+UleZumuHQEWtVTgQ/60TNHgN0pN5iDwMAAAAAABYAFODN4QGcTqCnpZHTBwI9hfVGptz5MHUAAAAAAAAWABTgzeEBnE6gp6WR0wcCPYX1Rqbc+QAAAAAAAQEfWAIAAAAAAAAWABRerr09Jy5frkpJse1VTxnCTGIVdQABAR9YAgAAAAAAABYAFF6uvT0nLl+uSkmx7VVPGcJMYhV1AAEBKyICAAAAAAAAIlEgGLNew02931nJOXQuDqUbICeqVkluet8MfMaAWLkw9ccBAwSDAAAAARcgTRQpiUbXJpQ3dMsF+YfU1bAJZf79JsjNXRqPOCnoJSgAAQEfECcAAAAAAAAWABS6OsfZCapu0iDZMhKim2g34seI9wEDBIMAAAAAAAAAAA==",
+      "prevouts": [
+        null,
+        null,
+        {
+          "txid": "e319cd6d724f70597d615c9975d81ed45faa1bf96b004dec84507840ffc2962e",
+          "vout": 0,
+          "hex": "02000000018bcffa28a0e637fafa369d95e6192e44ffb06ef5028419b632946258007cbf7d0000000000ffffffff01220200000000000022512018b35ec34dbddf59c939742e0ea51b2027aa56496e7adf0c7cc68058b930f5c700000000"
+        },
+        {
+          "txid": "33689388ecf62e0bbf225c777d8a499f3fe44dfdae35d326f6dc287e552ed640",
+          "vout": 1,
+          "hex": "02000000015a2f6b9941d59ed26d05a1dbee851fc13290514d4e719c9a9bd44c12bcb9b6f10000000000ffffffff02e8030000000000001600145eaebd3d272e5fae4a49b1ed554f19c24c6215751027000000000000160014ba3ac7d909aa6ed220d93212a29b6837e2c788f700000000"
+        }
+      ],
+      "signed": [
+        {
+          "index": 2,
+          "finalScriptSig": "",
+          "finalScriptWitness": "",
+          "sighash": "2d2f600484623350830e1b1f96a2a8cce4404800f1265332da89d1b20127970c",
+          "outputKey": "18b35ec34dbddf59c939742e0ea51b2027aa56496e7adf0c7cc68058b930f5c7"
+        },
+        {
+          "index": 3,
+          "finalScriptSig": "",
+          "finalScriptWitness": "02483045022100b9d6bb5ba4916d9ffe7f924da1a30479511917805730d7d2ca695e65e983258d0220522c82f32760277138703dccab7d60d9621b378b1d037d27ee342197baf0741483210311a2b31036e4334bb28efce93b62cda89b3099ee0bec4fb476e3326705014db4"
+        }
+      ],
+      "unsignedTxid": "e77cceb1c91f0447c42fbb6edde849f677922e5736eaa5c78d43edd48d9b2ec2"
+    }
   ]
 }

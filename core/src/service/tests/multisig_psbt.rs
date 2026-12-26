@@ -326,6 +326,7 @@ impl Account {
 
 fn spend(to: &str, amount: &str, fee_rate: Option<&str>) -> MultisigSpend {
     MultisigSpend {
+        asset: None,
         to_address: to.into(),
         amount: amount.into(),
         fee_rate: fee_rate.map(Into::into),

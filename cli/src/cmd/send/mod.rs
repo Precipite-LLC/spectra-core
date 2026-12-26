@@ -1,10 +1,12 @@
 //! Putting a transaction on a chain, and everything a send asks first.
 //!
 //! `stages` is the staged flow every wallet operation shares: build, review,
-//! sign, broadcast. `owned` sends a stored holding through core's own
-//! routing; `recipient` checks where a send would go; `offline` is the
-//! composer's arithmetic and parsing, with no key or network.
+//! sign, broadcast. `brc20` builds a BRC-20 token's two steps for it. `owned`
+//! sends a stored holding through core's own routing; `recipient` checks
+//! where a send would go; `offline` is the composer's arithmetic and parsing,
+//! with no key or network.
 
+mod brc20;
 mod offline;
 mod owned;
 mod recipient;
@@ -133,6 +135,10 @@ pub enum SendCommand {
     /// Speed up a pending Bitcoin transaction paying the wallet by spending
     /// its output back to the wallet (child pays for parent).
     Cpfp(stages::CpfpArgs),
+    /// Send a BRC-20 token in its two steps: inscribe a transfer, then send
+    /// the inscription.
+    #[command(subcommand)]
+    Brc20(brc20::Brc20Command),
     /// The servers `broadcast-signed` takes for a staged transaction,
     /// whatever it does.
     ConfiguredEndpoints { transaction_id: String },
@@ -199,6 +205,7 @@ pub fn run(ctx: &Ctx, out: Out, command: SendCommand) -> CliResult<()> {
         } => stages::outbid(ctx, out, transaction_id, cancel),
         SendCommand::Cancel { transaction_id } => stages::cancel(ctx, out, transaction_id),
         SendCommand::Cpfp(args) => stages::cpfp(ctx, out, args),
+        SendCommand::Brc20(command) => brc20::run(ctx, out, command),
         SendCommand::ConfiguredEndpoints { transaction_id } => {
             stages::configured_endpoints(ctx, out, transaction_id)
         }
@@ -396,6 +403,7 @@ fn review_warning_text(artifact: &SendArtifact, warning: &ReviewWarning) -> Stri
         ReviewWarning::CancelledMayLand { blocks } => format!(
             "the send this cancels can still be mined in its place until this one is {blocks} blocks deep; paying the same again before then can pay twice"
         ),
+        ReviewWarning::NoOwnerHere => "no owner is a wallet here that signs: a Safe whose owners cannot sign locks what it holds for good".into(),
         ReviewWarning::HighFee {
             amount,
             symbol,
@@ -541,6 +549,21 @@ fn render_operation(artifact: &SendArtifact, operation: &WalletOperation) {
             field("safe", safe);
             field("nonce", &nonce.to_string());
         }
+        WalletOperation::DeploySafe {
+            safe,
+            owners,
+            threshold,
+            version,
+        } => {
+            field("deploys", &format!("Safe {version} at {safe}"));
+            for owner in owners {
+                field("owner", owner);
+            }
+            field(
+                "threshold",
+                &format!("{threshold} of {} owners sign", owners.len()),
+            );
+        }
         WalletOperation::CancelMultisig {
             account,
             transaction,
@@ -598,6 +621,48 @@ fn render_operation(artifact: &SendArtifact, operation: &WalletOperation) {
             field("standard", standard.label());
             field("contract", contract);
             field("quantity", quantity);
+        }
+        WalletOperation::InscribeBrc20Transfer {
+            content,
+            inscription,
+            commit_txid,
+            postage,
+            commit_fee,
+            reveal_fee,
+            ..
+        } => {
+            field("inscribes", content);
+            field("inscription", inscription);
+            field("first tx", commit_txid);
+            field("holds", &format!("{postage} {symbol}"));
+            field(
+                "fees",
+                &format!("{commit_fee} {symbol} and {reveal_fee} {symbol}"),
+            );
+        }
+        WalletOperation::TransferBrc20 {
+            ticker,
+            amount,
+            inscription,
+            number,
+            cancel,
+        } => {
+            field(
+                if *cancel { "takes back" } else { "sends" },
+                &format!("{amount} {ticker}"),
+            );
+            field("inscription", &format!("{inscription} (#{number})"));
+        }
+        WalletOperation::ReturnBrc20Commit {
+            ticker,
+            amount,
+            address,
+        } => {
+            field(
+                "takes back",
+                &format!("the first payment of inscribing {amount} {ticker}"),
+            );
+            field("from", address);
         }
         WalletOperation::ShieldTransparent { amount } => {
             field("shields", &format!("{amount} {symbol}"));

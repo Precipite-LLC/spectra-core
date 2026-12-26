@@ -4,11 +4,12 @@
 //! A transaction's id is the hash of its body as the dApp encoded it, so
 //! the body is hashed where it lies in the bytes and only read, never
 //! re-encoded. The body is read field by field; one Spectra does not know,
-//! a certificate other than a stake credential's, a vote or a proposal is
-//! refused rather than signed unread. What the review needs beyond the
-//! body is the value of each output it spends, which only the chain holds:
-//! the caller resolves them, and [`DappTransaction::plan`] weighs them
-//! against the keys the wallet signs with and the addresses it lists.
+//! a certificate other than a stake credential's or a DRep's, or a vote no
+//! DRep casts is refused rather than signed unread. What the review needs
+//! beyond the body is the value of each output it spends, which only the
+//! chain holds: the caller resolves them, and [`DappTransaction::plan`]
+//! weighs them against the keys the wallet signs with and the addresses it
+//! lists.
 
 pub(crate) use crate::derivation::cardano::Credential;
 use crate::derivation::cardano::{CardanoAddress, CardanoKeyPath};
@@ -17,6 +18,12 @@ use crate::send::cardano::CardanoDrep;
 use crate::send::error::SendError;
 use ciborium::Value;
 use std::collections::BTreeMap;
+
+mod governance;
+pub(crate) use governance::{
+    Anchor, DappProposal, DappVote, DrepAction, DrepCertificate, GovernanceAction,
+    GovernanceActionId, VoteChoice, committee_member_id,
+};
 
 fn invalid(message: &'static str) -> SendError {
     SendError::Invalid(message.into())
@@ -82,6 +89,19 @@ pub(crate) struct DappTransaction {
     pub total_collateral: Option<u64>,
     pub fee: u64,
     pub certificates: Vec<DappCertificate>,
+    /// Its DReps' certificates.
+    pub drep_certificates: Vec<DrepCertificate>,
+    /// Whether it holds a certificate Conway took out: a genesis key's
+    /// delegation or a transfer of instantaneous rewards. CIP-95 answers
+    /// one with an error of its own.
+    pub holds_deprecated_certificate: bool,
+    pub votes: Vec<DappVote>,
+    pub proposals: Vec<DappProposal>,
+    /// What it says the treasury holds, which the ledger checks and scripts
+    /// read.
+    pub treasury: Option<u64>,
+    /// What it gives the treasury.
+    pub donation: Option<u64>,
     /// Each reward account, as raw bytes, and what it withdraws.
     pub withdrawals: Vec<(Vec<u8>, u64)>,
     /// Each asset minted, positive, or burned, negative.
@@ -195,6 +215,17 @@ fn hash<const N: usize>(value: &Value) -> Result<[u8; N], SendError> {
         .map_err(|_| invalid("A transaction hash has the wrong length"))
 }
 
+/// A field that can be null, read by `read` where it is not.
+fn optional<T>(
+    value: &Value,
+    read: impl Fn(&Value) -> Result<T, SendError>,
+) -> Result<Option<T>, SendError> {
+    match value {
+        Value::Null => Ok(None),
+        value => read(value).map(Some),
+    }
+}
+
 fn references(value: &Value) -> Result<Vec<OutputReference>, SendError> {
     array(value)?
         .iter()
@@ -306,10 +337,18 @@ fn drep(value: &Value) -> Result<CardanoDrep, SendError> {
     }
 }
 
-/// A Conway certificate of a stake credential. Pool, committee and DRep
-/// certificates need keys a wallet's account does not hold, and are
-/// refused.
-fn certificate(value: &Value) -> Result<DappCertificate, SendError> {
+/// A certificate as a body lists it.
+enum Certificate {
+    Stake(DappCertificate),
+    Drep(DrepCertificate),
+    /// One Conway took out.
+    Deprecated,
+}
+
+/// A Conway certificate of a stake credential or of a DRep. Pool and
+/// committee certificates need keys a wallet's account does not hold, and
+/// are refused.
+fn certificate(value: &Value) -> Result<Certificate, SendError> {
     let parts = array(value)?;
     let field = |index: usize| {
         parts
@@ -322,9 +361,11 @@ fn certificate(value: &Value) -> Result<DappCertificate, SendError> {
         2 | 7 | 8 | 9 => 3,
         10..=12 => 4,
         13 => 5,
+        5 | 6 => return Ok(Certificate::Deprecated),
+        16..=18 => return governance::drep_certificate(parts).map(Certificate::Drep),
         _ => {
             return Err(invalid(
-                "Spectra does not sign pool, committee or DRep certificates",
+                "Spectra does not sign pool or committee certificates",
             ));
         }
     };
@@ -360,11 +401,11 @@ fn certificate(value: &Value) -> Result<DappCertificate, SendError> {
         12 => vec![register(3)?, vote(2)?],
         _ => vec![register(4)?, pool(2)?, vote(3)?],
     };
-    Ok(DappCertificate {
+    Ok(Certificate::Stake(DappCertificate {
         credential: credential(field(1)?)?,
         changes,
         witnessed: kind != 0,
-    })
+    }))
 }
 
 /// The CIP-20 message in auxiliary data of any era's form: label 674's
@@ -437,6 +478,12 @@ impl DappTransaction {
             total_collateral: None,
             fee: 0,
             certificates: vec![],
+            drep_certificates: vec![],
+            holds_deprecated_certificate: false,
+            votes: vec![],
+            proposals: vec![],
+            treasury: None,
+            donation: None,
             withdrawals: vec![],
             mint: BTreeMap::new(),
             required_signers: vec![],
@@ -463,10 +510,17 @@ impl DappTransaction {
                 // moves and no key signs for them.
                 3 | 8 | 18 => {}
                 4 => {
-                    transaction.certificates = array(field)?
-                        .iter()
-                        .map(certificate)
-                        .collect::<Result<_, _>>()?
+                    for item in array(field)? {
+                        match certificate(item)? {
+                            Certificate::Stake(change) => transaction.certificates.push(change),
+                            Certificate::Drep(change) => {
+                                transaction.drep_certificates.push(change);
+                            }
+                            Certificate::Deprecated => {
+                                transaction.holds_deprecated_certificate = true;
+                            }
+                        }
+                    }
                 }
                 5 => {
                     transaction.withdrawals = map(field)?
@@ -492,11 +546,13 @@ impl DappTransaction {
                 15 => transaction.network_id = Some(unsigned(field)?),
                 16 => transaction.collateral_return = Some(output(field)?),
                 17 => transaction.total_collateral = Some(unsigned(field)?),
-                19 | 20 => {
-                    return Err(invalid(
-                        "Spectra does not sign governance votes or proposals",
-                    ));
-                }
+                19 => transaction.votes = governance::votes(field)?,
+                20 => transaction.proposals = governance::proposals(field)?,
+                21 => transaction.treasury = Some(unsigned(field)?),
+                22 => match unsigned(field)? {
+                    0 => return Err(invalid("A transaction donates nothing to the treasury")),
+                    donation => transaction.donation = Some(donation),
+                },
                 _ => return Err(invalid("A transaction field Spectra does not read")),
             }
         }
@@ -525,6 +581,97 @@ impl DappTransaction {
         }
         Ok(transaction)
     }
+
+    /// Each DRep that votes or whose certificate it holds.
+    fn dreps(&self) -> impl Iterator<Item = &Credential> {
+        (self.votes.iter().map(|vote| &vote.voter))
+            .chain(self.drep_certificates.iter().map(|change| &change.drep))
+    }
+
+    /// Whether it does anything only CIP-95 lets a page ask for: a vote, a
+    /// proposal, a DRep's certificate, or a word on the treasury.
+    pub(crate) fn governs(&self) -> bool {
+        !self.votes.is_empty()
+            || !self.proposals.is_empty()
+            || !self.drep_certificates.is_empty()
+            || self.treasury.is_some()
+            || self.donation.is_some()
+    }
+
+    /// Refused unless what the transaction takes in is what it gives out, as
+    /// the ledger holds it: its inputs, withdrawals and refunds are its
+    /// outputs, fee, deposits and donation in ADA, and its inputs and mint
+    /// its outputs in every asset. What an input holds is a server's word,
+    /// and one that misstates it misstates the review. Shelley's stake
+    /// certificates leave their deposit to the ledger, so the ADA of a
+    /// transaction with one cannot be weighed.
+    fn balances(&self, resolved: &BTreeMap<OutputReference, DappOutput>) -> Result<(), SendError> {
+        let mut ada: i128 = 0;
+        let mut assets: BTreeMap<&CardanoAssetId, i128> = BTreeMap::new();
+        for reference in &self.inputs {
+            let input = resolve(resolved, reference)?;
+            ada += i128::from(input.lovelace);
+            for (asset, quantity) in &input.assets {
+                *assets.entry(asset).or_default() += i128::from(*quantity);
+            }
+        }
+        for (asset, quantity) in &self.mint {
+            let held = assets.entry(asset).or_default();
+            *held = held
+                .checked_add(*quantity)
+                .ok_or_else(|| invalid("A transaction amount is out of range"))?;
+        }
+        for output in &self.outputs {
+            ada -= i128::from(output.lovelace);
+            for (asset, quantity) in &output.assets {
+                *assets.entry(asset).or_default() -= i128::from(*quantity);
+            }
+        }
+        ada += (self.withdrawals.iter())
+            .map(|(_, amount)| i128::from(*amount))
+            .sum::<i128>();
+        ada -= i128::from(self.fee) + i128::from(self.donation.unwrap_or(0));
+        ada -= (self.proposals.iter())
+            .map(|proposal| i128::from(proposal.deposit))
+            .sum::<i128>();
+        for certificate in &self.drep_certificates {
+            match certificate.action {
+                DrepAction::Register { deposit, .. } => ada -= i128::from(deposit),
+                DrepAction::Deregister { refund } => ada += i128::from(refund),
+                DrepAction::Update { .. } => {}
+            }
+        }
+        let mut stated = true;
+        for change in self.certificates.iter().flat_map(|c| &c.changes) {
+            match change {
+                StakeChange::Register {
+                    deposit: Some(deposit),
+                } => ada -= i128::from(*deposit),
+                StakeChange::Deregister {
+                    refund: Some(refund),
+                } => ada += i128::from(*refund),
+                StakeChange::Register { deposit: None }
+                | StakeChange::Deregister { refund: None } => stated = false,
+                StakeChange::DelegateStake { .. } | StakeChange::DelegateVote { .. } => {}
+            }
+        }
+        if (stated && ada != 0) || assets.values().any(|left| *left != 0) {
+            return Err(invalid(
+                "The transaction does not pay out what its inputs hold; Spectra does not sign it.",
+            ));
+        }
+        Ok(())
+    }
+}
+
+/// The output `reference` names, refused where the chain does not know it.
+fn resolve<'a>(
+    resolved: &'a BTreeMap<OutputReference, DappOutput>,
+    reference: &OutputReference,
+) -> Result<&'a DappOutput, SendError> {
+    resolved
+        .get(reference)
+        .ok_or_else(|| invalid("An input of the transaction is not on the chain"))
 }
 
 // ── Weighing it against the wallet
@@ -546,15 +693,19 @@ pub(crate) enum DappSigner {
     },
     /// Its account's stake key.
     Stake,
+    /// Its account's DRep key.
+    Drep,
 }
 
 /// What the wallet holds: each of its addresses, as raw bytes, with its
-/// key's path; its stake key's hash; and whether it holds that key's
-/// secret, which only a phrase wallet's account does.
+/// key's path; its stake key's hash; whether it holds that key's secret,
+/// which only a phrase wallet's account does; and the hash of the DRep key
+/// that account holds.
 pub(crate) struct DappWallet {
     pub addresses: Vec<(Vec<u8>, Option<CardanoKeyPath>)>,
     pub stake_key_hash: Option<[u8; 28]>,
     pub signs_stake: bool,
+    pub drep_key_hash: Option<[u8; 28]>,
     pub is_mainnet: bool,
 }
 
@@ -566,8 +717,13 @@ impl DappWallet {
         self.addresses.iter().any(|(owned, _)| owned == address)
     }
 
-    /// The signer for a key hash: one of its addresses' payment keys, or its
-    /// stake key.
+    /// Whether `drep` is its own DRep key.
+    pub(crate) fn is_drep(&self, drep: &Credential) -> bool {
+        matches!((drep, &self.drep_key_hash), (Credential::Key(key), Some(own)) if key == own)
+    }
+
+    /// The signer for a key hash that is no DRep's: one of its addresses'
+    /// payment keys, or its stake key.
     fn signer_for(&self, key: &[u8; 28]) -> Option<DappSigner> {
         if self.stake_key_hash.as_ref() == Some(key) {
             return self.signs_stake.then_some(DappSigner::Stake);
@@ -585,7 +741,8 @@ impl DappWallet {
 /// What a transaction does to the wallet, and the keys it signs with.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct DappPlan {
-    /// Each key the wallet signs with, in a stable order.
+    /// Each key the wallet signs with, in a stable order. The DRep key is
+    /// one only where a vote or a DRep's certificate names it.
     pub signers: Vec<DappSigner>,
     /// Whether keys other than the wallet's must sign too.
     pub others_sign: bool,
@@ -616,7 +773,42 @@ pub(crate) struct DappPlan {
     pub withdrawal: u64,
 }
 
+/// The refusal of a certificate Conway took out.
+pub(crate) const DEPRECATED_CERTIFICATE: &str = "The transaction holds a certificate Conway took out: a genesis key's delegation or a transfer of instantaneous rewards.";
+
 impl DappTransaction {
+    /// Refused where one of the wallet's keys stands for something it is not
+    /// for: its DRep key for an output, collateral, reward or stake
+    /// certificate, or one of its other keys as a DRep. A witness signs the
+    /// whole transaction, so the DRep key's, given for a vote, would unlock
+    /// an output locked to that key too, and the review would not say so.
+    fn keeps_keys_apart(
+        &self,
+        wallet: &DappWallet,
+        resolved: &BTreeMap<OutputReference, DappOutput>,
+    ) -> Result<(), SendError> {
+        let spent = (self.inputs.iter().chain(&self.collateral))
+            .filter_map(|reference| resolved.get(reference))
+            .map(|output| &output.address);
+        let accounts = self.withdrawals.iter().map(|(account, _)| account);
+        let drep_elsewhere = (spent.chain(accounts))
+            .filter_map(|address| payment_credential(address))
+            .chain(self.certificates.iter().map(|change| change.credential))
+            .any(|credential| wallet.is_drep(&credential));
+        let other_as_drep = self.dreps().any(|drep| match drep {
+            Credential::Key(key) => {
+                wallet.stake_key_hash.as_ref() == Some(key) || wallet.signer_for(key).is_some()
+            }
+            Credential::Script(_) => false,
+        });
+        if drep_elsewhere || other_as_drep {
+            return Err(invalid(
+                "The transaction uses one of this wallet's keys for something the key is not for; Spectra does not sign it.",
+            ));
+        }
+        Ok(())
+    }
+
     /// What the transaction does to `wallet`, with `resolved` the address
     /// and value of each output it spends or puts up as collateral.
     pub(crate) fn plan(
@@ -649,6 +841,26 @@ impl DappTransaction {
                 _ => return Err(invalid("A withdrawal names a reward account")),
             }
         }
+        for proposal in &self.proposals {
+            let paid: &[(Vec<u8>, u64)] = match &proposal.action {
+                GovernanceAction::TreasuryWithdrawals { withdrawals, .. } => withdrawals,
+                _ => &[],
+            };
+            for account in
+                std::iter::once(&proposal.return_account).chain(paid.iter().map(|(a, _)| a))
+            {
+                if CardanoAddress::read(account)
+                    .is_ok_and(|account| account.is_mainnet() != wallet.is_mainnet)
+                {
+                    return Err(other_network());
+                }
+            }
+        }
+        if self.holds_deprecated_certificate {
+            return Err(invalid(DEPRECATED_CERTIFICATE));
+        }
+        self.balances(resolved)?;
+        self.keeps_keys_apart(wallet, resolved)?;
 
         let mut signers = std::collections::BTreeSet::new();
         let mut others_sign = false;
@@ -673,16 +885,11 @@ impl DappTransaction {
                 false
             }
         };
-        let resolve = |reference: &OutputReference| {
-            resolved
-                .get(reference)
-                .ok_or_else(|| invalid("An input of the transaction is not on the chain"))
-        };
         let mut ada_change: i128 = 0;
         let mut asset_changes: BTreeMap<CardanoAssetId, i128> = BTreeMap::new();
         let mut script_spends = vec![];
         for reference in &self.inputs {
-            let input = resolve(reference)?;
+            let input = resolve(resolved, reference)?;
             let credential = payment_credential(&input.address);
             if matches!(credential, Some(Credential::Script(_))) {
                 script_spends.push(input.clone());
@@ -698,7 +905,7 @@ impl DappTransaction {
         let mut collateral_assets: BTreeMap<CardanoAssetId, u64> = BTreeMap::new();
         let mut collateral_balance: i128 = 0;
         for reference in &self.collateral {
-            let input = resolve(reference)?;
+            let input = resolve(resolved, reference)?;
             collateral_balance += i128::from(input.lovelace);
             if signs(payment_credential(&input.address)) {
                 collateral = Some(collateral.unwrap_or(0).saturating_add(input.lovelace));
@@ -746,8 +953,15 @@ impl DappTransaction {
                 "The transaction's collateral would take tokens from this wallet; Spectra does not sign it.",
             ));
         }
+        // The wallet's DRep key signs for a vote or a DRep's certificate and
+        // for nothing else: a body that also requires its signature has it
+        // already, and one that only requires it does not get it.
+        let governs_as_drep = self.dreps().any(|drep| wallet.is_drep(drep));
         for signer in &self.required_signers {
-            signs(Some(Credential::Key(*signer)));
+            let signer = Credential::Key(*signer);
+            if !(governs_as_drep && wallet.is_drep(&signer)) {
+                signs(Some(signer));
+            }
         }
         let mut stake_changes = vec![];
         for certificate in &self.certificates {
@@ -792,6 +1006,24 @@ impl DappTransaction {
                 withdrawal = withdrawal
                     .checked_add(*amount)
                     .ok_or_else(|| invalid("A transaction amount is out of range"))?;
+            }
+        }
+
+        for drep in self.dreps() {
+            if matches!(drep, Credential::Key(_)) && !wallet.is_drep(drep) {
+                others_sign = true;
+            }
+        }
+        if governs_as_drep {
+            signers.insert(DappSigner::Drep);
+        }
+        for change in &self.drep_certificates {
+            // Retiring the wallet's DRep pays its deposit into the
+            // transaction, as deregistering its stake key does.
+            if let DrepAction::Deregister { refund } = change.action
+                && wallet.is_drep(&change.drep)
+            {
+                ada_change -= i128::from(refund);
             }
         }
 

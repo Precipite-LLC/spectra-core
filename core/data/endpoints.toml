@@ -363,6 +363,13 @@ chain_id = "0g"
 endpoint = "https://0g-rpc.publicnode.com"
 capabilities = ["balance", "fee", "broadcast", "token-balance", "verification"]
 
+[[endpoints]]
+id = "0g.history.chainscan"
+api = "blockscout"
+chain_id = "0g"
+endpoint = "https://chainscan.0g.ai/open/api"
+capabilities = ["history", "token-history", "token-discovery"]
+
 # Tezos nodes from three operators, probed 2026-11-24 (audits/networks/notes.md#tezos-support-evidence--2026-11-24):
 # chain id, protocols, a branch header, an account's balance, counter and
 # revealed key, and a simulation of a transfer. Injection was not exercised.
@@ -1680,6 +1687,13 @@ endpoint = "https://zksync-sepolia.drpc.org"
 capabilities = ["balance", "fee", "broadcast", "verification"]
 
 [[endpoints]]
+id = "zksync-era.testnet.history.official"
+api = "blockscout"
+chain_id = "zksync-era-testnet"
+endpoint = "https://block-explorer-api.zksync-era-testnet.zksync.dev/api"
+capabilities = ["history", "token-history", "token-discovery"]
+
+[[endpoints]]
 id = "sonic.testnet.rpc.primary"
 api = "evm-json-rpc"
 chain_id = "sonic-testnet"
@@ -1745,6 +1759,13 @@ api = "evm-json-rpc"
 chain_id = "0g-galileo"
 endpoint = "https://16602.rpc.thirdweb.com"
 capabilities = ["balance", "broadcast", "token-balance", "verification"]
+
+[[endpoints]]
+id = "0g-galileo.history.chainscan"
+api = "blockscout"
+chain_id = "0g-galileo"
+endpoint = "https://chainscan-galileo.0g.ai/open/api"
+capabilities = ["history", "token-history", "token-discovery"]
 
 [[endpoints]]
 id = "decred.mainnet.dcrdata"
@@ -1897,6 +1918,13 @@ api = "evm-json-rpc"
 chain_id = "zksync-era"
 endpoint = "https://1rpc.io/zksync2-era"
 capabilities = ["balance", "fee", "broadcast", "token-balance", "verification"]
+
+[[endpoints]]
+id = "zksync-era.history.official"
+api = "blockscout"
+chain_id = "zksync-era"
+endpoint = "https://block-explorer-api.mainnet.zksync.io/api"
+capabilities = ["history", "token-history", "token-discovery"]
 
 [[endpoints]]
 id = "sonic.mainnet.evm"

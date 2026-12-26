@@ -171,8 +171,8 @@ impl Chain {
 
     /// Whether core has a transfer builder for this actual protocol. A
     /// CIP-113 token moves only through its issuer's transfer logic, which
-    /// core does not build; a BRC-20 token only by inscribing a transfer
-    /// first, which core does not do.
+    /// core does not build; a BRC-20 token in two steps of its own
+    /// (`service::wallet_brc20`), not by a plain send.
     pub fn sends_token_standard(self, standard: TokenStandard) -> bool {
         self.allows_token_standard(standard)
             && self.sends_tokens()

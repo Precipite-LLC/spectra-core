@@ -748,10 +748,12 @@ fn per_network_evm_transaction_rules() {
             .collect::<Vec<_>>(),
         [
             Chain::Celo,
+            Chain::ZkSyncEra,
             Chain::Stable,
             Chain::Arc,
             Chain::Metis,
-            Chain::Peaq
+            Chain::Peaq,
+            Chain::ZkSyncEraTestnet
         ]
     );
 }

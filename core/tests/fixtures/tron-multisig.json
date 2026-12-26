@@ -8,7 +8,11 @@
     "https://developers.tron.network/docs/multi-signature",
     "https://github.com/tronprotocol/java-tron/blob/develop/protocol/src/main/protos/core/contract/smart_contract.proto",
     "https://github.com/tronprotocol/java-tron/blob/develop/framework/src/main/java/org/tron/core/db/Manager.java",
-    "https://github.com/tronprotocol/java-tron/blob/develop/common/src/main/java/org/tron/core/Constant.java"
+    "https://github.com/tronprotocol/java-tron/blob/develop/common/src/main/java/org/tron/core/Constant.java",
+    "https://github.com/tronprotocol/java-tron/blob/develop/protocol/src/main/protos/core/contract/account_contract.proto",
+    "https://github.com/tronprotocol/java-tron/blob/develop/actuator/src/main/java/org/tron/core/actuator/AccountPermissionUpdateActuator.java",
+    "https://github.com/tronprotocol/java-tron/blob/develop/chainbase/src/main/java/org/tron/core/capsule/AccountCapsule.java",
+    "https://github.com/tronprotocol/java-tron/blob/develop/chainbase/src/main/java/org/tron/core/store/DynamicPropertiesStore.java"
   ],
   "phrases": [
     "abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon about",
@@ -460,6 +464,683 @@
       "refused_by": "review",
       "why": "transfer(address,uint256) on a contract no token list names",
       "raw_data_hex": "0a02148022087c7c7c7c7c7c7c7c4080dd8ec39c335ab001081f12a9010a31747970652e676f6f676c65617069732e636f6d2f70726f746f636f6c2e54726967676572536d617274436f6e747261637412740a1541c8599111f29c1e1e061265b4af93ea1f274ad78a1215413e561e3d5d5b9caa7bc4fcb4a7cb579ca989bf492244a9059cbb000000000000000000000000eca9bc828a3005b9a3b909f2cc5c2a54794de05f000000000000000000000000000000000000000000000000000000000012d6872802708080b3c19c33900180c2d72f"
+    }
+  ],
+  "default_operations": "7fff1fc0033e0000000000000000000000000000000000000000000000000000",
+  "third_party": "TFep4YYPWFNNnfMsfjbKuzAgkgodtgXNBc",
+  "permission_updates": [
+    {
+      "name": "change_active",
+      "raw_data": {
+        "ref_block_bytes": "1480",
+        "ref_block_hash": "7c7c7c7c7c7c7c7c",
+        "expiration": 1760003600000,
+        "contract": [
+          {
+            "type": "AccountPermissionUpdateContract",
+            "parameter": {
+              "value": {
+                "owner_address": "41c8599111f29c1e1e061265b4af93ea1f274ad78a",
+                "owner": {
+                  "type": "Owner",
+                  "id": 0,
+                  "permission_name": "owner",
+                  "threshold": 2,
+                  "keys": [
+                    {
+                      "address": "41c8599111f29c1e1e061265b4af93ea1f274ad78a",
+                      "weight": 1
+                    },
+                    {
+                      "address": "41c901705cc4cbfdecf051f779d0de8b22759dd260",
+                      "weight": 1
+                    },
+                    {
+                      "address": "41138fd537273aa89e01653f01ccc6eec6389e0bd1",
+                      "weight": 1
+                    }
+                  ]
+                },
+                "actives": [
+                  {
+                    "type": "Active",
+                    "id": 2,
+                    "permission_name": "active",
+                    "threshold": 3,
+                    "operations": "0600008000000000000000000000000000000000000000000000000000000000",
+                    "keys": [
+                      {
+                        "address": "41c901705cc4cbfdecf051f779d0de8b22759dd260",
+                        "weight": 2
+                      },
+                      {
+                        "address": "41138fd537273aa89e01653f01ccc6eec6389e0bd1",
+                        "weight": 1
+                      },
+                      {
+                        "address": "413e561e3d5d5b9caa7bc4fcb4a7cb579ca989bf49",
+                        "weight": 1
+                      }
+                    ]
+                  }
+                ]
+              },
+              "type_url": "type.googleapis.com/protocol.AccountPermissionUpdateContract"
+            }
+          }
+        ],
+        "timestamp": 1760000000000
+      },
+      "raw_data_hex": "0a02148022087c7c7c7c7c7c7c7c4080dd8ec39c335abd02082e12b8020a3c747970652e676f6f676c65617069732e636f6d2f70726f746f636f6c2e4163636f756e745065726d697373696f6e557064617465436f6e747261637412f7010a1541c8599111f29c1e1e061265b4af93ea1f274ad78a125a1a056f776e657220023a190a1541c8599111f29c1e1e061265b4af93ea1f274ad78a10013a190a1541c901705cc4cbfdecf051f779d0de8b22759dd26010013a190a1541138fd537273aa89e01653f01ccc6eec6389e0bd11001228101080210021a066163746976652003322006000080000000000000000000000000000000000000000000000000000000003a190a1541c901705cc4cbfdecf051f779d0de8b22759dd26010023a190a1541138fd537273aa89e01653f01ccc6eec6389e0bd110013a190a15413e561e3d5d5b9caa7bc4fcb4a7cb579ca989bf491001708080b3c19c33",
+      "txID": "189963ac88915cac2cbb6a21e20b33f48dae087612d3c5a6d2f0c706e6d12ae8",
+      "signatures": [
+        {
+          "address": "TUEZSdKsoDHQMeZwihtdoBiN46zxhGWYdH",
+          "signature": "e7f81da87bf74cd44553b2d970559d712061d3d48754ba4d4847873d6485ea2c591f642c9208d0e0edcf828dfe1eb2a0b4d77b30a86375631a2310a0e35e82e51b"
+        },
+        {
+          "address": "TUJ2YbSDGtCqzRz7quPQidRCMC98jDAPXc",
+          "signature": "894591127a7a98c3718a7d04fbef6e6a0b3699c1b5c8ca871200d26582fc2eb521aa6e7df2d77166849f1db2a7d2cee54ef10144039d8bc7487fffc1401596e71c"
+        },
+        {
+          "address": "TBke9PQ4W98MV6SN6Xs8mMedDTwfXge3jh",
+          "signature": "a2b43358991c76c008a82a238cd6ebe17b86ee5c476f383346042a300310fe772aec8186a0c445a7e0ee82b13df390d80cdded56537697f8cb63570ab697242d1c"
+        }
+      ],
+      "decoded": {
+        "expiration": 1760003600000,
+        "timestamp": 1760000000000,
+        "fee_limit": 0,
+        "permission_id": 0,
+        "owner_address": "TUEZSdKsoDHQMeZwihtdoBiN46zxhGWYdH",
+        "owner": {
+          "type": 0,
+          "id": 0,
+          "name": "owner",
+          "threshold": 2,
+          "parent_id": 0,
+          "operations": "",
+          "keys": [
+            {
+              "address": "TUEZSdKsoDHQMeZwihtdoBiN46zxhGWYdH",
+              "weight": 1
+            },
+            {
+              "address": "TUJ2YbSDGtCqzRz7quPQidRCMC98jDAPXc",
+              "weight": 1
+            },
+            {
+              "address": "TBke9PQ4W98MV6SN6Xs8mMedDTwfXge3jh",
+              "weight": 1
+            }
+          ]
+        },
+        "witness": null,
+        "actives": [
+          {
+            "type": 2,
+            "id": 2,
+            "name": "active",
+            "threshold": 3,
+            "parent_id": 0,
+            "operations": "0600008000000000000000000000000000000000000000000000000000000000",
+            "keys": [
+              {
+                "address": "TUJ2YbSDGtCqzRz7quPQidRCMC98jDAPXc",
+                "weight": 2
+              },
+              {
+                "address": "TBke9PQ4W98MV6SN6Xs8mMedDTwfXge3jh",
+                "weight": 1
+              },
+              {
+                "address": "TFep4YYPWFNNnfMsfjbKuzAgkgodtgXNBc",
+                "weight": 1
+              }
+            ]
+          }
+        ]
+      }
+    },
+    {
+      "name": "first_owner_list",
+      "raw_data": {
+        "ref_block_bytes": "1480",
+        "ref_block_hash": "7c7c7c7c7c7c7c7c",
+        "expiration": 1760003600000,
+        "contract": [
+          {
+            "type": "AccountPermissionUpdateContract",
+            "parameter": {
+              "value": {
+                "owner_address": "41c8599111f29c1e1e061265b4af93ea1f274ad78a",
+                "owner": {
+                  "type": "Owner",
+                  "id": 0,
+                  "permission_name": "owner",
+                  "threshold": 2,
+                  "keys": [
+                    {
+                      "address": "41c8599111f29c1e1e061265b4af93ea1f274ad78a",
+                      "weight": 1
+                    },
+                    {
+                      "address": "41c901705cc4cbfdecf051f779d0de8b22759dd260",
+                      "weight": 1
+                    },
+                    {
+                      "address": "41138fd537273aa89e01653f01ccc6eec6389e0bd1",
+                      "weight": 1
+                    }
+                  ]
+                },
+                "actives": [
+                  {
+                    "type": "Active",
+                    "id": 2,
+                    "permission_name": "active",
+                    "threshold": 1,
+                    "operations": "7fff1fc0033e0000000000000000000000000000000000000000000000000000",
+                    "keys": [
+                      {
+                        "address": "41c8599111f29c1e1e061265b4af93ea1f274ad78a",
+                        "weight": 1
+                      }
+                    ]
+                  }
+                ]
+              },
+              "type_url": "type.googleapis.com/protocol.AccountPermissionUpdateContract"
+            }
+          }
+        ],
+        "timestamp": 1760000000000
+      },
+      "raw_data_hex": "0a02148022087c7c7c7c7c7c7c7c4080dd8ec39c335a8602082e1281020a3c747970652e676f6f676c65617069732e636f6d2f70726f746f636f6c2e4163636f756e745065726d697373696f6e557064617465436f6e747261637412c0010a1541c8599111f29c1e1e061265b4af93ea1f274ad78a125a1a056f776e657220023a190a1541c8599111f29c1e1e061265b4af93ea1f274ad78a10013a190a1541c901705cc4cbfdecf051f779d0de8b22759dd26010013a190a1541138fd537273aa89e01653f01ccc6eec6389e0bd11001224b080210021a06616374697665200132207fff1fc0033e00000000000000000000000000000000000000000000000000003a190a1541c8599111f29c1e1e061265b4af93ea1f274ad78a1001708080b3c19c33",
+      "txID": "48573bae038ae1dab05bc8e4cfa1e3808923524287e358e1516c236901b77323",
+      "signatures": [
+        {
+          "address": "TUEZSdKsoDHQMeZwihtdoBiN46zxhGWYdH",
+          "signature": "18c124606946115919ae2e3508f9c56853dbbf1f75f25ebf67628ed1b31209034cb71c752d61872aeb5f0d24c67fd8c2f20a89469638259584c4a86f97c175661c"
+        },
+        {
+          "address": "TUJ2YbSDGtCqzRz7quPQidRCMC98jDAPXc",
+          "signature": "0dec388b6cd7d6055efd7681446ee114093b7246a60f6872e2685711962be5147c95102420b462e72c9e61933146d51358712fbccef3f4e8c8fbad2928a6d6f41c"
+        },
+        {
+          "address": "TBke9PQ4W98MV6SN6Xs8mMedDTwfXge3jh",
+          "signature": "8b57dd49143af36590e0f671eee4f14fe2e8afc35bb94915960baf67558937734a9ef2d3ab8e14c38d4f60648156411372ce23ffac018679f802a6482daeed481c"
+        }
+      ],
+      "decoded": {
+        "expiration": 1760003600000,
+        "timestamp": 1760000000000,
+        "fee_limit": 0,
+        "permission_id": 0,
+        "owner_address": "TUEZSdKsoDHQMeZwihtdoBiN46zxhGWYdH",
+        "owner": {
+          "type": 0,
+          "id": 0,
+          "name": "owner",
+          "threshold": 2,
+          "parent_id": 0,
+          "operations": "",
+          "keys": [
+            {
+              "address": "TUEZSdKsoDHQMeZwihtdoBiN46zxhGWYdH",
+              "weight": 1
+            },
+            {
+              "address": "TUJ2YbSDGtCqzRz7quPQidRCMC98jDAPXc",
+              "weight": 1
+            },
+            {
+              "address": "TBke9PQ4W98MV6SN6Xs8mMedDTwfXge3jh",
+              "weight": 1
+            }
+          ]
+        },
+        "witness": null,
+        "actives": [
+          {
+            "type": 2,
+            "id": 2,
+            "name": "active",
+            "threshold": 1,
+            "parent_id": 0,
+            "operations": "7fff1fc0033e0000000000000000000000000000000000000000000000000000",
+            "keys": [
+              {
+                "address": "TUEZSdKsoDHQMeZwihtdoBiN46zxhGWYdH",
+                "weight": 1
+              }
+            ]
+          }
+        ]
+      }
+    },
+    {
+      "name": "witness_account",
+      "raw_data": {
+        "ref_block_bytes": "1480",
+        "ref_block_hash": "7c7c7c7c7c7c7c7c",
+        "expiration": 1760003600000,
+        "contract": [
+          {
+            "type": "AccountPermissionUpdateContract",
+            "parameter": {
+              "value": {
+                "owner_address": "41c8599111f29c1e1e061265b4af93ea1f274ad78a",
+                "owner": {
+                  "type": "Owner",
+                  "id": 0,
+                  "permission_name": "owner",
+                  "threshold": 2,
+                  "keys": [
+                    {
+                      "address": "41c8599111f29c1e1e061265b4af93ea1f274ad78a",
+                      "weight": 1
+                    },
+                    {
+                      "address": "41c901705cc4cbfdecf051f779d0de8b22759dd260",
+                      "weight": 1
+                    },
+                    {
+                      "address": "41138fd537273aa89e01653f01ccc6eec6389e0bd1",
+                      "weight": 1
+                    }
+                  ]
+                },
+                "witness": {
+                  "type": "Witness",
+                  "id": 1,
+                  "permission_name": "witness",
+                  "threshold": 1,
+                  "keys": [
+                    {
+                      "address": "41c901705cc4cbfdecf051f779d0de8b22759dd260",
+                      "weight": 1
+                    }
+                  ]
+                },
+                "actives": [
+                  {
+                    "type": "Active",
+                    "id": 2,
+                    "permission_name": "active",
+                    "threshold": 3,
+                    "operations": "0600008000000000000000000000000000000000000000000000000000000000",
+                    "keys": [
+                      {
+                        "address": "41c901705cc4cbfdecf051f779d0de8b22759dd260",
+                        "weight": 2
+                      },
+                      {
+                        "address": "41138fd537273aa89e01653f01ccc6eec6389e0bd1",
+                        "weight": 1
+                      },
+                      {
+                        "address": "413e561e3d5d5b9caa7bc4fcb4a7cb579ca989bf49",
+                        "weight": 1
+                      }
+                    ]
+                  },
+                  {
+                    "type": "Active",
+                    "id": 3,
+                    "permission_name": "votes",
+                    "threshold": 1,
+                    "operations": "1000000000000000000000000000000000000000000000000000000000000000",
+                    "keys": [
+                      {
+                        "address": "41138fd537273aa89e01653f01ccc6eec6389e0bd1",
+                        "weight": 1
+                      }
+                    ]
+                  }
+                ]
+              },
+              "type_url": "type.googleapis.com/protocol.AccountPermissionUpdateContract"
+            }
+          }
+        ],
+        "timestamp": 1760000000000
+      },
+      "raw_data_hex": "0a02148022087c7c7c7c7c7c7c7c4080dd8ec39c335ab503082e12b0030a3c747970652e676f6f676c65617069732e636f6d2f70726f746f636f6c2e4163636f756e745065726d697373696f6e557064617465436f6e747261637412ef020a1541c8599111f29c1e1e061265b4af93ea1f274ad78a125a1a056f776e657220023a190a1541c8599111f29c1e1e061265b4af93ea1f274ad78a10013a190a1541c901705cc4cbfdecf051f779d0de8b22759dd26010013a190a1541138fd537273aa89e01653f01ccc6eec6389e0bd110011a2a080110011a077769746e65737320013a190a1541c901705cc4cbfdecf051f779d0de8b22759dd2601001228101080210021a066163746976652003322006000080000000000000000000000000000000000000000000000000000000003a190a1541c901705cc4cbfdecf051f779d0de8b22759dd26010023a190a1541138fd537273aa89e01653f01ccc6eec6389e0bd110013a190a15413e561e3d5d5b9caa7bc4fcb4a7cb579ca989bf491001224a080210031a05766f7465732001322010000000000000000000000000000000000000000000000000000000000000003a190a1541138fd537273aa89e01653f01ccc6eec6389e0bd11001708080b3c19c33",
+      "txID": "e65701664e3ddab07360731cbe735c9b4ace1db67adc0ca415c0c1bd64012702",
+      "signatures": [
+        {
+          "address": "TUEZSdKsoDHQMeZwihtdoBiN46zxhGWYdH",
+          "signature": "d30ecf8b15aef3dab752afa6b8f448bb37fcc3a4e75a36c8a448168bf69ed7144967c563fcf00c3ae6a4acdb51559542cf0f6aba1657d749e7114bc5a7b3c7751b"
+        },
+        {
+          "address": "TUJ2YbSDGtCqzRz7quPQidRCMC98jDAPXc",
+          "signature": "d49c17039f87ff1e88a3564c1fc79b92050f31286bf6544ebd36f097d5acde846f6e9f66a0fa7426793425fa4756d11d11905a3208107f6f138579409abfb2361c"
+        },
+        {
+          "address": "TBke9PQ4W98MV6SN6Xs8mMedDTwfXge3jh",
+          "signature": "4125c11c320f43f610df093684a585e73e3f3dbe2322880d6217c7b6c72b61fb61d8f6d34775ea5cd4e6fd49c97312d4f53c4607df14bf4fd59b93d38da669721b"
+        }
+      ],
+      "decoded": {
+        "expiration": 1760003600000,
+        "timestamp": 1760000000000,
+        "fee_limit": 0,
+        "permission_id": 0,
+        "owner_address": "TUEZSdKsoDHQMeZwihtdoBiN46zxhGWYdH",
+        "owner": {
+          "type": 0,
+          "id": 0,
+          "name": "owner",
+          "threshold": 2,
+          "parent_id": 0,
+          "operations": "",
+          "keys": [
+            {
+              "address": "TUEZSdKsoDHQMeZwihtdoBiN46zxhGWYdH",
+              "weight": 1
+            },
+            {
+              "address": "TUJ2YbSDGtCqzRz7quPQidRCMC98jDAPXc",
+              "weight": 1
+            },
+            {
+              "address": "TBke9PQ4W98MV6SN6Xs8mMedDTwfXge3jh",
+              "weight": 1
+            }
+          ]
+        },
+        "witness": {
+          "type": 1,
+          "id": 1,
+          "name": "witness",
+          "threshold": 1,
+          "parent_id": 0,
+          "operations": "",
+          "keys": [
+            {
+              "address": "TUJ2YbSDGtCqzRz7quPQidRCMC98jDAPXc",
+              "weight": 1
+            }
+          ]
+        },
+        "actives": [
+          {
+            "type": 2,
+            "id": 2,
+            "name": "active",
+            "threshold": 3,
+            "parent_id": 0,
+            "operations": "0600008000000000000000000000000000000000000000000000000000000000",
+            "keys": [
+              {
+                "address": "TUJ2YbSDGtCqzRz7quPQidRCMC98jDAPXc",
+                "weight": 2
+              },
+              {
+                "address": "TBke9PQ4W98MV6SN6Xs8mMedDTwfXge3jh",
+                "weight": 1
+              },
+              {
+                "address": "TFep4YYPWFNNnfMsfjbKuzAgkgodtgXNBc",
+                "weight": 1
+              }
+            ]
+          },
+          {
+            "type": 2,
+            "id": 3,
+            "name": "votes",
+            "threshold": 1,
+            "parent_id": 0,
+            "operations": "1000000000000000000000000000000000000000000000000000000000000000",
+            "keys": [
+              {
+                "address": "TBke9PQ4W98MV6SN6Xs8mMedDTwfXge3jh",
+                "weight": 1
+              }
+            ]
+          }
+        ]
+      }
+    },
+    {
+      "name": "tronweb_builder",
+      "raw_data": {
+        "ref_block_bytes": "1480",
+        "ref_block_hash": "7c7c7c7c7c7c7c7c",
+        "expiration": 1760003600000,
+        "contract": [
+          {
+            "type": "AccountPermissionUpdateContract",
+            "parameter": {
+              "value": {
+                "owner_address": "41c8599111f29c1e1e061265b4af93ea1f274ad78a",
+                "owner": {
+                  "type": "Owner",
+                  "permission_name": "owner",
+                  "threshold": 2,
+                  "keys": [
+                    {
+                      "address": "41c8599111f29c1e1e061265b4af93ea1f274ad78a",
+                      "weight": 1
+                    },
+                    {
+                      "address": "41c901705cc4cbfdecf051f779d0de8b22759dd260",
+                      "weight": 1
+                    },
+                    {
+                      "address": "41138fd537273aa89e01653f01ccc6eec6389e0bd1",
+                      "weight": 1
+                    }
+                  ]
+                },
+                "actives": [
+                  {
+                    "type": "Active",
+                    "permission_name": "active",
+                    "threshold": 3,
+                    "operations": "0600008000000000000000000000000000000000000000000000000000000000",
+                    "keys": [
+                      {
+                        "address": "41c901705cc4cbfdecf051f779d0de8b22759dd260",
+                        "weight": 2
+                      },
+                      {
+                        "address": "41138fd537273aa89e01653f01ccc6eec6389e0bd1",
+                        "weight": 1
+                      },
+                      {
+                        "address": "413e561e3d5d5b9caa7bc4fcb4a7cb579ca989bf49",
+                        "weight": 1
+                      }
+                    ]
+                  }
+                ]
+              },
+              "type_url": "type.googleapis.com/protocol.AccountPermissionUpdateContract"
+            }
+          }
+        ],
+        "timestamp": 1760000000000
+      },
+      "raw_data_hex": "0a02148022087c7c7c7c7c7c7c7c4080dd8ec39c335aba02082e12b5020a3c747970652e676f6f676c65617069732e636f6d2f70726f746f636f6c2e4163636f756e745065726d697373696f6e557064617465436f6e747261637412f4010a1541c8599111f29c1e1e061265b4af93ea1f274ad78a125a1a056f776e657220023a190a1541c8599111f29c1e1e061265b4af93ea1f274ad78a10013a190a1541c901705cc4cbfdecf051f779d0de8b22759dd26010013a190a1541138fd537273aa89e01653f01ccc6eec6389e0bd11001227f08021a066163746976652003322006000080000000000000000000000000000000000000000000000000000000003a190a1541c901705cc4cbfdecf051f779d0de8b22759dd26010023a190a1541138fd537273aa89e01653f01ccc6eec6389e0bd110013a190a15413e561e3d5d5b9caa7bc4fcb4a7cb579ca989bf491001708080b3c19c33",
+      "txID": "8dfac60c7a97601c01abe35f1dd0b1628c606a160e4b787aaa8e8720b872d6f3",
+      "signatures": [
+        {
+          "address": "TUEZSdKsoDHQMeZwihtdoBiN46zxhGWYdH",
+          "signature": "3d6d81deffc9eb43cc1cf444725b06fa7a49e02742f4b435fbfb7537e2839e3c3e1c8b35a4e9924cd7c42cc8a0685b739bf2946418949ac6a14742a9c7ef1af81c"
+        },
+        {
+          "address": "TUJ2YbSDGtCqzRz7quPQidRCMC98jDAPXc",
+          "signature": "c8595ed8d5250e7e9a83368df33a3f33836ab79e663602f7800b3842b27a84fd4d967dedf601e9fe7a5c3fd4f4f3de6b36c067cecc707f2004a041e39c0bf1681b"
+        },
+        {
+          "address": "TBke9PQ4W98MV6SN6Xs8mMedDTwfXge3jh",
+          "signature": "a109c8359ed3bc984a9f43d738df3033d61f3922db494394aa77ee1b91a31e344b02f0ace685d3ccd113ca911b733cf9cb5199461323024e643fe1df87f741471c"
+        }
+      ],
+      "decoded": {
+        "expiration": 1760003600000,
+        "timestamp": 1760000000000,
+        "fee_limit": 0,
+        "permission_id": 0,
+        "owner_address": "TUEZSdKsoDHQMeZwihtdoBiN46zxhGWYdH",
+        "owner": {
+          "type": 0,
+          "id": 0,
+          "name": "owner",
+          "threshold": 2,
+          "parent_id": 0,
+          "operations": "",
+          "keys": [
+            {
+              "address": "TUEZSdKsoDHQMeZwihtdoBiN46zxhGWYdH",
+              "weight": 1
+            },
+            {
+              "address": "TUJ2YbSDGtCqzRz7quPQidRCMC98jDAPXc",
+              "weight": 1
+            },
+            {
+              "address": "TBke9PQ4W98MV6SN6Xs8mMedDTwfXge3jh",
+              "weight": 1
+            }
+          ]
+        },
+        "witness": null,
+        "actives": [
+          {
+            "type": 2,
+            "id": 0,
+            "name": "active",
+            "threshold": 3,
+            "parent_id": 0,
+            "operations": "0600008000000000000000000000000000000000000000000000000000000000",
+            "keys": [
+              {
+                "address": "TUJ2YbSDGtCqzRz7quPQidRCMC98jDAPXc",
+                "weight": 2
+              },
+              {
+                "address": "TBke9PQ4W98MV6SN6Xs8mMedDTwfXge3jh",
+                "weight": 1
+              },
+              {
+                "address": "TFep4YYPWFNNnfMsfjbKuzAgkgodtgXNBc",
+                "weight": 1
+              }
+            ]
+          }
+        ]
+      }
+    }
+  ],
+  "malformed_updates": [
+    {
+      "name": "no_owner",
+      "why": "the owner permission left out",
+      "raw_data_hex": "0a02148022087c7c7c7c7c7c7c7c4080dd8ec39c335ae101082e12dc010a3c747970652e676f6f676c65617069732e636f6d2f70726f746f636f6c2e4163636f756e745065726d697373696f6e557064617465436f6e7472616374129b010a1541c8599111f29c1e1e061265b4af93ea1f274ad78a228101080210021a066163746976652003322006000080000000000000000000000000000000000000000000000000000000003a190a1541c901705cc4cbfdecf051f779d0de8b22759dd26010023a190a1541138fd537273aa89e01653f01ccc6eec6389e0bd110013a190a15413e561e3d5d5b9caa7bc4fcb4a7cb579ca989bf491001708080b3c19c33"
+    },
+    {
+      "name": "owner_typed_active",
+      "why": "an owner permission of type Active",
+      "raw_data_hex": "0a02148022087c7c7c7c7c7c7c7c4080dd8ec39c335abf02082e12ba020a3c747970652e676f6f676c65617069732e636f6d2f70726f746f636f6c2e4163636f756e745065726d697373696f6e557064617465436f6e747261637412f9010a1541c8599111f29c1e1e061265b4af93ea1f274ad78a125c08021a056f776e657220023a190a1541c8599111f29c1e1e061265b4af93ea1f274ad78a10013a190a1541c901705cc4cbfdecf051f779d0de8b22759dd26010013a190a1541138fd537273aa89e01653f01ccc6eec6389e0bd11001228101080210021a066163746976652003322006000080000000000000000000000000000000000000000000000000000000003a190a1541c901705cc4cbfdecf051f779d0de8b22759dd26010023a190a1541138fd537273aa89e01653f01ccc6eec6389e0bd110013a190a15413e561e3d5d5b9caa7bc4fcb4a7cb579ca989bf491001708080b3c19c33"
+    },
+    {
+      "name": "owner_operations",
+      "why": "an owner permission naming operations",
+      "raw_data_hex": "0a02148022087c7c7c7c7c7c7c7c4080dd8ec39c335adf02082e12da020a3c747970652e676f6f676c65617069732e636f6d2f70726f746f636f6c2e4163636f756e745065726d697373696f6e557064617465436f6e74726163741299020a1541c8599111f29c1e1e061265b4af93ea1f274ad78a127c1a056f776e65722002322006000080000000000000000000000000000000000000000000000000000000003a190a1541c8599111f29c1e1e061265b4af93ea1f274ad78a10013a190a1541c901705cc4cbfdecf051f779d0de8b22759dd26010013a190a1541138fd537273aa89e01653f01ccc6eec6389e0bd11001228101080210021a066163746976652003322006000080000000000000000000000000000000000000000000000000000000003a190a1541c901705cc4cbfdecf051f779d0de8b22759dd26010023a190a1541138fd537273aa89e01653f01ccc6eec6389e0bd110013a190a15413e561e3d5d5b9caa7bc4fcb4a7cb579ca989bf491001708080b3c19c33"
+    },
+    {
+      "name": "no_actives",
+      "why": "no active permission",
+      "raw_data_hex": "0a02148022087c7c7c7c7c7c7c7c4080dd8ec39c335ab801082e12b3010a3c747970652e676f6f676c65617069732e636f6d2f70726f746f636f6c2e4163636f756e745065726d697373696f6e557064617465436f6e747261637412730a1541c8599111f29c1e1e061265b4af93ea1f274ad78a125a1a056f776e657220023a190a1541c8599111f29c1e1e061265b4af93ea1f274ad78a10013a190a1541c901705cc4cbfdecf051f779d0de8b22759dd26010013a190a1541138fd537273aa89e01653f01ccc6eec6389e0bd11001708080b3c19c33"
+    },
+    {
+      "name": "nine_actives",
+      "why": "nine active permissions",
+      "raw_data_hex": "0a02148022087c7c7c7c7c7c7c7c4080dd8ec39c335add0a082e12d80a0a3c747970652e676f6f676c65617069732e636f6d2f70726f746f636f6c2e4163636f756e745065726d697373696f6e557064617465436f6e747261637412970a0a1541c8599111f29c1e1e061265b4af93ea1f274ad78a125a1a056f776e657220023a190a1541c8599111f29c1e1e061265b4af93ea1f274ad78a10013a190a1541c901705cc4cbfdecf051f779d0de8b22759dd26010013a190a1541138fd537273aa89e01653f01ccc6eec6389e0bd11001228101080210021a066163746976652003322006000080000000000000000000000000000000000000000000000000000000003a190a1541c901705cc4cbfdecf051f779d0de8b22759dd26010023a190a1541138fd537273aa89e01653f01ccc6eec6389e0bd110013a190a15413e561e3d5d5b9caa7bc4fcb4a7cb579ca989bf491001228101080210031a066163746976652003322006000080000000000000000000000000000000000000000000000000000000003a190a1541c901705cc4cbfdecf051f779d0de8b22759dd26010023a190a1541138fd537273aa89e01653f01ccc6eec6389e0bd110013a190a15413e561e3d5d5b9caa7bc4fcb4a7cb579ca989bf491001228101080210041a066163746976652003322006000080000000000000000000000000000000000000000000000000000000003a190a1541c901705cc4cbfdecf051f779d0de8b22759dd26010023a190a1541138fd537273aa89e01653f01ccc6eec6389e0bd110013a190a15413e561e3d5d5b9caa7bc4fcb4a7cb579ca989bf491001228101080210051a066163746976652003322006000080000000000000000000000000000000000000000000000000000000003a190a1541c901705cc4cbfdecf051f779d0de8b22759dd26010023a190a1541138fd537273aa89e01653f01ccc6eec6389e0bd110013a190a15413e561e3d5d5b9caa7bc4fcb4a7cb579ca989bf491001228101080210061a066163746976652003322006000080000000000000000000000000000000000000000000000000000000003a190a1541c901705cc4cbfdecf051f779d0de8b22759dd26010023a190a1541138fd537273aa89e01653f01ccc6eec6389e0bd110013a190a15413e561e3d5d5b9caa7bc4fcb4a7cb579ca989bf491001228101080210071a066163746976652003322006000080000000000000000000000000000000000000000000000000000000003a190a1541c901705cc4cbfdecf051f779d0de8b22759dd26010023a190a1541138fd537273aa89e01653f01ccc6eec6389e0bd110013a190a15413e561e3d5d5b9caa7bc4fcb4a7cb579ca989bf491001228101080210081a066163746976652003322006000080000000000000000000000000000000000000000000000000000000003a190a1541c901705cc4cbfdecf051f779d0de8b22759dd26010023a190a1541138fd537273aa89e01653f01ccc6eec6389e0bd110013a190a15413e561e3d5d5b9caa7bc4fcb4a7cb579ca989bf491001228101080210091a066163746976652003322006000080000000000000000000000000000000000000000000000000000000003a190a1541c901705cc4cbfdecf051f779d0de8b22759dd26010023a190a1541138fd537273aa89e01653f01ccc6eec6389e0bd110013a190a15413e561e3d5d5b9caa7bc4fcb4a7cb579ca989bf4910012281010802100a1a066163746976652003322006000080000000000000000000000000000000000000000000000000000000003a190a1541c901705cc4cbfdecf051f779d0de8b22759dd26010023a190a1541138fd537273aa89e01653f01ccc6eec6389e0bd110013a190a15413e561e3d5d5b9caa7bc4fcb4a7cb579ca989bf491001708080b3c19c33"
+    },
+    {
+      "name": "active_typed_witness",
+      "why": "an active permission of type Witness",
+      "raw_data_hex": "0a02148022087c7c7c7c7c7c7c7c4080dd8ec39c335abd02082e12b8020a3c747970652e676f6f676c65617069732e636f6d2f70726f746f636f6c2e4163636f756e745065726d697373696f6e557064617465436f6e747261637412f7010a1541c8599111f29c1e1e061265b4af93ea1f274ad78a125a1a056f776e657220023a190a1541c8599111f29c1e1e061265b4af93ea1f274ad78a10013a190a1541c901705cc4cbfdecf051f779d0de8b22759dd26010013a190a1541138fd537273aa89e01653f01ccc6eec6389e0bd11001228101080110021a066163746976652003322006000080000000000000000000000000000000000000000000000000000000003a190a1541c901705cc4cbfdecf051f779d0de8b22759dd26010023a190a1541138fd537273aa89e01653f01ccc6eec6389e0bd110013a190a15413e561e3d5d5b9caa7bc4fcb4a7cb579ca989bf491001708080b3c19c33"
+    },
+    {
+      "name": "active_id",
+      "why": "an active permission stating an id its place does not give it",
+      "raw_data_hex": "0a02148022087c7c7c7c7c7c7c7c4080dd8ec39c335abd02082e12b8020a3c747970652e676f6f676c65617069732e636f6d2f70726f746f636f6c2e4163636f756e745065726d697373696f6e557064617465436f6e747261637412f7010a1541c8599111f29c1e1e061265b4af93ea1f274ad78a125a1a056f776e657220023a190a1541c8599111f29c1e1e061265b4af93ea1f274ad78a10013a190a1541c901705cc4cbfdecf051f779d0de8b22759dd26010013a190a1541138fd537273aa89e01653f01ccc6eec6389e0bd11001228101080210031a066163746976652003322006000080000000000000000000000000000000000000000000000000000000003a190a1541c901705cc4cbfdecf051f779d0de8b22759dd26010023a190a1541138fd537273aa89e01653f01ccc6eec6389e0bd110013a190a15413e561e3d5d5b9caa7bc4fcb4a7cb579ca989bf491001708080b3c19c33"
+    },
+    {
+      "name": "active_no_operations",
+      "why": "an active permission naming no operations",
+      "raw_data_hex": "0a02148022087c7c7c7c7c7c7c7c4080dd8ec39c335a9a02082e1295020a3c747970652e676f6f676c65617069732e636f6d2f70726f746f636f6c2e4163636f756e745065726d697373696f6e557064617465436f6e747261637412d4010a1541c8599111f29c1e1e061265b4af93ea1f274ad78a125a1a056f776e657220023a190a1541c8599111f29c1e1e061265b4af93ea1f274ad78a10013a190a1541c901705cc4cbfdecf051f779d0de8b22759dd26010013a190a1541138fd537273aa89e01653f01ccc6eec6389e0bd11001225f080210021a0661637469766520033a190a1541c901705cc4cbfdecf051f779d0de8b22759dd26010023a190a1541138fd537273aa89e01653f01ccc6eec6389e0bd110013a190a15413e561e3d5d5b9caa7bc4fcb4a7cb579ca989bf491001708080b3c19c33"
+    },
+    {
+      "name": "active_short_operations",
+      "why": "operations of 31 bytes",
+      "raw_data_hex": "0a02148022087c7c7c7c7c7c7c7c4080dd8ec39c335abc02082e12b7020a3c747970652e676f6f676c65617069732e636f6d2f70726f746f636f6c2e4163636f756e745065726d697373696f6e557064617465436f6e747261637412f6010a1541c8599111f29c1e1e061265b4af93ea1f274ad78a125a1a056f776e657220023a190a1541c8599111f29c1e1e061265b4af93ea1f274ad78a10013a190a1541c901705cc4cbfdecf051f779d0de8b22759dd26010013a190a1541138fd537273aa89e01653f01ccc6eec6389e0bd11001228001080210021a066163746976652003321f000080000000000000000000000000000000000000000000000000000000003a190a1541c901705cc4cbfdecf051f779d0de8b22759dd26010023a190a1541138fd537273aa89e01653f01ccc6eec6389e0bd110013a190a15413e561e3d5d5b9caa7bc4fcb4a7cb579ca989bf491001708080b3c19c33"
+    },
+    {
+      "name": "parent_id",
+      "why": "a permission under a parent",
+      "raw_data_hex": "0a02148022087c7c7c7c7c7c7c7c4080dd8ec39c335abf02082e12ba020a3c747970652e676f6f676c65617069732e636f6d2f70726f746f636f6c2e4163636f756e745065726d697373696f6e557064617465436f6e747261637412f9010a1541c8599111f29c1e1e061265b4af93ea1f274ad78a125a1a056f776e657220023a190a1541c8599111f29c1e1e061265b4af93ea1f274ad78a10013a190a1541c901705cc4cbfdecf051f779d0de8b22759dd26010013a190a1541138fd537273aa89e01653f01ccc6eec6389e0bd11001228301080210021a0661637469766520032801322006000080000000000000000000000000000000000000000000000000000000003a190a1541c901705cc4cbfdecf051f779d0de8b22759dd26010023a190a1541138fd537273aa89e01653f01ccc6eec6389e0bd110013a190a15413e561e3d5d5b9caa7bc4fcb4a7cb579ca989bf491001708080b3c19c33"
+    },
+    {
+      "name": "six_keys",
+      "why": "six keys in one permission",
+      "raw_data_hex": "0a02148022087c7c7c7c7c7c7c7c4080dd8ec39c335a8f03082e128a030a3c747970652e676f6f676c65617069732e636f6d2f70726f746f636f6c2e4163636f756e745065726d697373696f6e557064617465436f6e747261637412c9020a1541c8599111f29c1e1e061265b4af93ea1f274ad78a12ab011a056f776e657220013a190a154149ac5de219edae62f9fdeea0fc3f3af48fd832f210013a190a1541227ba5f2c6c9109fe5c44a0696f393379607493a10013a190a154108f225fe08e94a5b1da2da4079fcd1a7647d375c10013a190a15413d3ee11c2fbf7f6a6b1e6aa16c382631ec5f1fbf10013a190a1541a1788ce1d89fe8b456e26d4c37fd635633c259ad10013a190a15414fec9c05b7f6db9c1b5fdd75bc5107f257d3e28f1001228101080210021a066163746976652003322006000080000000000000000000000000000000000000000000000000000000003a190a1541c901705cc4cbfdecf051f779d0de8b22759dd26010023a190a1541138fd537273aa89e01653f01ccc6eec6389e0bd110013a190a15413e561e3d5d5b9caa7bc4fcb4a7cb579ca989bf491001708080b3c19c33"
+    },
+    {
+      "name": "no_keys",
+      "why": "a permission with no key",
+      "raw_data_hex": "0a02148022087c7c7c7c7c7c7c7c4080dd8ec39c335aec01082e12e7010a3c747970652e676f6f676c65617069732e636f6d2f70726f746f636f6c2e4163636f756e745065726d697373696f6e557064617465436f6e747261637412a6010a1541c8599111f29c1e1e061265b4af93ea1f274ad78a12091a056f776e65722001228101080210021a066163746976652003322006000080000000000000000000000000000000000000000000000000000000003a190a1541c901705cc4cbfdecf051f779d0de8b22759dd26010023a190a1541138fd537273aa89e01653f01ccc6eec6389e0bd110013a190a15413e561e3d5d5b9caa7bc4fcb4a7cb579ca989bf491001708080b3c19c33"
+    },
+    {
+      "name": "key_twice",
+      "why": "a key named twice",
+      "raw_data_hex": "0a02148022087c7c7c7c7c7c7c7c4080dd8ec39c335aa202082e129d020a3c747970652e676f6f676c65617069732e636f6d2f70726f746f636f6c2e4163636f756e745065726d697373696f6e557064617465436f6e747261637412dc010a1541c8599111f29c1e1e061265b4af93ea1f274ad78a123f1a056f776e657220023a190a1541c901705cc4cbfdecf051f779d0de8b22759dd26010013a190a1541c901705cc4cbfdecf051f779d0de8b22759dd2601001228101080210021a066163746976652003322006000080000000000000000000000000000000000000000000000000000000003a190a1541c901705cc4cbfdecf051f779d0de8b22759dd26010023a190a1541138fd537273aa89e01653f01ccc6eec6389e0bd110013a190a15413e561e3d5d5b9caa7bc4fcb4a7cb579ca989bf491001708080b3c19c33"
+    },
+    {
+      "name": "zero_weight",
+      "why": "a key weighing nothing",
+      "raw_data_hex": "0a02148022087c7c7c7c7c7c7c7c4080dd8ec39c335aa002082e129b020a3c747970652e676f6f676c65617069732e636f6d2f70726f746f636f6c2e4163636f756e745065726d697373696f6e557064617465436f6e747261637412da010a1541c8599111f29c1e1e061265b4af93ea1f274ad78a123d1a056f776e657220013a190a1541c901705cc4cbfdecf051f779d0de8b22759dd26010013a170a1541138fd537273aa89e01653f01ccc6eec6389e0bd1228101080210021a066163746976652003322006000080000000000000000000000000000000000000000000000000000000003a190a1541c901705cc4cbfdecf051f779d0de8b22759dd26010023a190a1541138fd537273aa89e01653f01ccc6eec6389e0bd110013a190a15413e561e3d5d5b9caa7bc4fcb4a7cb579ca989bf491001708080b3c19c33"
+    },
+    {
+      "name": "zero_threshold",
+      "why": "a threshold of zero",
+      "raw_data_hex": "0a02148022087c7c7c7c7c7c7c7c4080dd8ec39c335a8502082e1280020a3c747970652e676f6f676c65617069732e636f6d2f70726f746f636f6c2e4163636f756e745065726d697373696f6e557064617465436f6e747261637412bf010a1541c8599111f29c1e1e061265b4af93ea1f274ad78a12221a056f776e65723a190a1541c901705cc4cbfdecf051f779d0de8b22759dd2601001228101080210021a066163746976652003322006000080000000000000000000000000000000000000000000000000000000003a190a1541c901705cc4cbfdecf051f779d0de8b22759dd26010023a190a1541138fd537273aa89e01653f01ccc6eec6389e0bd110013a190a15413e561e3d5d5b9caa7bc4fcb4a7cb579ca989bf491001708080b3c19c33"
+    },
+    {
+      "name": "threshold_past_weights",
+      "why": "a threshold its keys cannot meet",
+      "raw_data_hex": "0a02148022087c7c7c7c7c7c7c7c4080dd8ec39c335aa202082e129d020a3c747970652e676f6f676c65617069732e636f6d2f70726f746f636f6c2e4163636f756e745065726d697373696f6e557064617465436f6e747261637412dc010a1541c8599111f29c1e1e061265b4af93ea1f274ad78a123f1a056f776e657220033a190a1541c901705cc4cbfdecf051f779d0de8b22759dd26010013a190a1541138fd537273aa89e01653f01ccc6eec6389e0bd11001228101080210021a066163746976652003322006000080000000000000000000000000000000000000000000000000000000003a190a1541c901705cc4cbfdecf051f779d0de8b22759dd26010023a190a1541138fd537273aa89e01653f01ccc6eec6389e0bd110013a190a15413e561e3d5d5b9caa7bc4fcb4a7cb579ca989bf491001708080b3c19c33"
+    },
+    {
+      "name": "long_name",
+      "why": "a name of 33 characters",
+      "raw_data_hex": "0a02148022087c7c7c7c7c7c7c7c4080dd8ec39c335ad802082e12d3020a3c747970652e676f6f676c65617069732e636f6d2f70726f746f636f6c2e4163636f756e745065726d697373696f6e557064617465436f6e74726163741292020a1541c8599111f29c1e1e061265b4af93ea1f274ad78a125a1a056f776e657220023a190a1541c8599111f29c1e1e061265b4af93ea1f274ad78a10013a190a1541c901705cc4cbfdecf051f779d0de8b22759dd26010013a190a1541138fd537273aa89e01653f01ccc6eec6389e0bd11001229c01080210021a216161616161616161616161616161616161616161616161616161616161616161612003322006000080000000000000000000000000000000000000000000000000000000003a190a1541c901705cc4cbfdecf051f779d0de8b22759dd26010023a190a1541138fd537273aa89e01653f01ccc6eec6389e0bd110013a190a15413e561e3d5d5b9caa7bc4fcb4a7cb579ca989bf491001708080b3c19c33"
+    },
+    {
+      "name": "witness_two_keys",
+      "why": "a witness permission of two keys",
+      "raw_data_hex": "0a02148022087c7c7c7c7c7c7c7c4080dd8ec39c335a8403082e12ff020a3c747970652e676f6f676c65617069732e636f6d2f70726f746f636f6c2e4163636f756e745065726d697373696f6e557064617465436f6e747261637412be020a1541c8599111f29c1e1e061265b4af93ea1f274ad78a125a1a056f776e657220023a190a1541c8599111f29c1e1e061265b4af93ea1f274ad78a10013a190a1541c901705cc4cbfdecf051f779d0de8b22759dd26010013a190a1541138fd537273aa89e01653f01ccc6eec6389e0bd110011a45080110011a077769746e65737320013a190a1541c901705cc4cbfdecf051f779d0de8b22759dd26010013a190a1541138fd537273aa89e01653f01ccc6eec6389e0bd11001228101080210021a066163746976652003322006000080000000000000000000000000000000000000000000000000000000003a190a1541c901705cc4cbfdecf051f779d0de8b22759dd26010023a190a1541138fd537273aa89e01653f01ccc6eec6389e0bd110013a190a15413e561e3d5d5b9caa7bc4fcb4a7cb579ca989bf491001708080b3c19c33"
+    },
+    {
+      "name": "memo",
+      "why": "raw_data.data, a memo",
+      "raw_data_hex": "0a02148022087c7c7c7c7c7c7c7c4080dd8ec39c33520268695abd02082e12b8020a3c747970652e676f6f676c65617069732e636f6d2f70726f746f636f6c2e4163636f756e745065726d697373696f6e557064617465436f6e747261637412f7010a1541c8599111f29c1e1e061265b4af93ea1f274ad78a125a1a056f776e657220023a190a1541c8599111f29c1e1e061265b4af93ea1f274ad78a10013a190a1541c901705cc4cbfdecf051f779d0de8b22759dd26010013a190a1541138fd537273aa89e01653f01ccc6eec6389e0bd11001228101080210021a066163746976652003322006000080000000000000000000000000000000000000000000000000000000003a190a1541c901705cc4cbfdecf051f779d0de8b22759dd26010023a190a1541138fd537273aa89e01653f01ccc6eec6389e0bd110013a190a15413e561e3d5d5b9caa7bc4fcb4a7cb579ca989bf491001708080b3c19c33"
+    },
+    {
+      "name": "fee_limit",
+      "why": "a fee_limit",
+      "raw_data_hex": "0a02148022087c7c7c7c7c7c7c7c4080dd8ec39c335abd02082e12b8020a3c747970652e676f6f676c65617069732e636f6d2f70726f746f636f6c2e4163636f756e745065726d697373696f6e557064617465436f6e747261637412f7010a1541c8599111f29c1e1e061265b4af93ea1f274ad78a125a1a056f776e657220023a190a1541c8599111f29c1e1e061265b4af93ea1f274ad78a10013a190a1541c901705cc4cbfdecf051f779d0de8b22759dd26010013a190a1541138fd537273aa89e01653f01ccc6eec6389e0bd11001228101080210021a066163746976652003322006000080000000000000000000000000000000000000000000000000000000003a190a1541c901705cc4cbfdecf051f779d0de8b22759dd26010023a190a1541138fd537273aa89e01653f01ccc6eec6389e0bd110013a190a15413e561e3d5d5b9caa7bc4fcb4a7cb579ca989bf491001708080b3c19c33900101"
+    },
+    {
+      "name": "two_contracts",
+      "why": "two contracts in one transaction",
+      "raw_data_hex": "0a02148022087c7c7c7c7c7c7c7c4080dd8ec39c335abd02082e12b8020a3c747970652e676f6f676c65617069732e636f6d2f70726f746f636f6c2e4163636f756e745065726d697373696f6e557064617465436f6e747261637412f7010a1541c8599111f29c1e1e061265b4af93ea1f274ad78a125a1a056f776e657220023a190a1541c8599111f29c1e1e061265b4af93ea1f274ad78a10013a190a1541c901705cc4cbfdecf051f779d0de8b22759dd26010013a190a1541138fd537273aa89e01653f01ccc6eec6389e0bd11001228101080210021a066163746976652003322006000080000000000000000000000000000000000000000000000000000000003a190a1541c901705cc4cbfdecf051f779d0de8b22759dd26010023a190a1541138fd537273aa89e01653f01ccc6eec6389e0bd110013a190a15413e561e3d5d5b9caa7bc4fcb4a7cb579ca989bf4910015abd02082e12b8020a3c747970652e676f6f676c65617069732e636f6d2f70726f746f636f6c2e4163636f756e745065726d697373696f6e557064617465436f6e747261637412f7010a1541c8599111f29c1e1e061265b4af93ea1f274ad78a125a1a056f776e657220023a190a1541c8599111f29c1e1e061265b4af93ea1f274ad78a10013a190a1541c901705cc4cbfdecf051f779d0de8b22759dd26010013a190a1541138fd537273aa89e01653f01ccc6eec6389e0bd11001228101080210021a066163746976652003322006000080000000000000000000000000000000000000000000000000000000003a190a1541c901705cc4cbfdecf051f779d0de8b22759dd26010023a190a1541138fd537273aa89e01653f01ccc6eec6389e0bd110013a190a15413e561e3d5d5b9caa7bc4fcb4a7cb579ca989bf491001708080b3c19c33"
     }
   ]
 }

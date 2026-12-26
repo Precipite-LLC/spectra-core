@@ -99,10 +99,14 @@ mod network_prices;
 pub use network_prices::QuoteRefreshState;
 mod dapp;
 pub use dapp::{
-    DappApproval, DappApprovalRequest, DappAssetAmount, DappConnection, DappDataReview,
-    DappMessageReview, DappOutputReview, DappPaymentReview, DappPsbtReview, DappReply,
-    DappStakeAction, DappTransactionReview, dapp_browser_opens, dapp_provider_script,
-    decline_dapp_request,
+    CardanoDrepKey, DappAnchor, DappApproval, DappApprovalRequest, DappAssetAmount,
+    DappBabylonAction, DappBabylonReview, DappCommitteeMember, DappConnection, DappDataReview,
+    DappDataSigner, DappDrepAction, DappDrepChange, DappGenesisMessage, DappGenesisReview,
+    DappGenesisWallet, DappGovernanceItem, DappListedCoin, DappListedInscription, DappListedRune,
+    DappListingReview, DappMessageReview, DappOutputReview, DappParameterChange, DappPaymentReview,
+    DappProposalKind, DappProposalReview, DappPsbtReview, DappReply, DappStakeAction,
+    DappTransactionReview, DappTreasuryWithdrawal, DappVoteChoice, DappVoteReview,
+    dapp_browser_opens, dapp_provider_script, decline_dapp_request,
 };
 mod endpoint_directory;
 mod network_tokens;
@@ -142,6 +146,8 @@ mod wallet_actions;
 pub use wallet_actions::WalletActions;
 mod wallet_approvals;
 pub use wallet_approvals::{ApprovalKind, TokenApprovals};
+mod wallet_brc20;
+pub use wallet_brc20::{Brc20TransferState, Brc20Transfers};
 mod wallet_coins;
 pub use wallet_coins::{AddressBranch, CoinHold, WalletCoins};
 mod wallet_copy;
@@ -351,4 +357,8 @@ pub use monero_proofs::{
 };
 pub use monero_wallet::{MoneroPaymentProof, MoneroProvenPayment, MoneroSyncStatus};
 mod multisig;
-pub use multisig::{MultisigAccount, MultisigSession, MultisigSigner, MultisigSpend};
+pub use multisig::{
+    MultisigAccount, MultisigPermissionChange, MultisigPolicyChange, MultisigSession,
+    MultisigSigner, MultisigSignerChange, MultisigSignerRules, MultisigSignerWeight,
+    MultisigSignerWeightChange, MultisigSpend,
+};

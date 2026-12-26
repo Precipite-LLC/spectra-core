@@ -830,8 +830,16 @@ fn ordinals_answer(
                 .is_some_and(|(_, confirmations)| *confirmations == 0);
             let listed = inscriptions_of(&outpoint);
             let count = listed.len() + usize::from(ledger.inscribed.contains(&outpoint));
+            // One no address holds is spent.
+            let held = held_by(&outpoint);
+            let (value, script) = held
+                .as_ref()
+                .map_or((1, String::new()), |(address, value)| {
+                    let script = crate::send::account_utxo::source_script(chain, address);
+                    (*value, script.map(hex::encode).unwrap_or_default())
+                });
             answer(json!({
-                "txid": txid, "vout": outpoint.1, "satoshi": 1, "scriptPk": "",
+                "txid": txid, "vout": outpoint.1, "satoshi": value, "scriptPk": script,
                 // UniSat's height of an unconfirmed output.
                 "height": if unconfirmed {
                     4_194_303
@@ -840,7 +848,7 @@ fn ordinals_answer(
                 } else {
                     1
                 },
-                "isSpent": true, "inscriptionsCount": count, "inscriptions": listed,
+                "isSpent": held.is_none(), "inscriptionsCount": count, "inscriptions": listed,
             }))
         }
         ["runes", "utxo", txid, vout, "balance"] => answer(json!(
@@ -882,9 +890,11 @@ fn ordinals_answer(
                 .iter()
                 .filter(|(holder, ..)| holder == address)
                 .map(|(_, ticker, overall)| {
+                    // UniSat states an amount in whole tokens.
+                    let held = crate::amount::decimal::from_units(*overall, 18);
                     json!({
-                        "ticker": ticker, "overallBalance": overall.to_string(),
-                        "transferableBalance": "0", "availableBalance": overall.to_string(),
+                        "ticker": ticker, "overallBalance": held,
+                        "transferableBalance": "0", "availableBalance": held,
                         "decimal": 18,
                     })
                 })
@@ -6124,6 +6134,143 @@ async fn a_bitcoin_dapp_has_the_wallet_sign_only_its_own_plain_coins() {
         refusal(dapp_call(&account, "signMessage", json!([payee, "x", null])).await)
             .contains("not this wallet's")
     );
+}
+
+/// A marketplace's listing sells a coin to whoever holds its signature, so
+/// the approval names everything the Ordinals indexer lists on the coin, and
+/// one whose content is not known, or that carries nothing, is not listed.
+#[tokio::test]
+async fn a_bitcoin_dapp_lists_a_coin_only_with_what_it_carries() {
+    use bitcoin::sighash::EcdsaSighashType;
+    let account = Account::new(Chain::Bitcoin).await;
+    let script = crate::send::account_utxo::source_script(Chain::Bitcoin, &account.root).unwrap();
+    let plain = account.transaction(1, (P2PKH.to_vec(), 1), (script.clone(), 80_000), 6);
+    let carrying = account.transaction(2, (P2PKH.to_vec(), 1), (script.clone(), 546), 6);
+    let outpoint = (carrying.0.clone(), 1);
+    let rune = "840000:1";
+    {
+        let mut ledger = account.ledger.lock().unwrap();
+        ledger
+            .outputs
+            .insert(account.root.clone(), vec![plain.clone(), carrying.clone()]);
+        ledger
+            .inscriptions
+            .push((format!("{}i0", carrying.0), 7, outpoint.clone()));
+        ledger
+            .runes
+            .insert(outpoint.clone(), vec![(rune.into(), 1_234)]);
+    }
+    // The coin at index 1, beside a stand-in for the buyer's input, which no
+    // indexer knows.
+    let listing = |coin: &(String, u32, u64), pays: u64| {
+        let spent = |txid: &str, vout| bitcoin::TxIn {
+            previous_output: bitcoin::OutPoint {
+                txid: txid.parse().unwrap(),
+                vout,
+            },
+            ..Default::default()
+        };
+        let output = |script: &[u8], value| bitcoin::TxOut {
+            value: bitcoin::Amount::from_sat(value),
+            script_pubkey: bitcoin::ScriptBuf::from_bytes(script.to_vec()),
+        };
+        let mut psbt = bitcoin::Psbt::from_unsigned_tx(bitcoin::Transaction {
+            version: bitcoin::transaction::Version::TWO,
+            lock_time: bitcoin::absolute::LockTime::ZERO,
+            input: vec![spent(&"ee".repeat(32), 0), spent(&coin.0, coin.1)],
+            output: vec![output(&P2PKH, 1_200), output(&script, pays)],
+        })
+        .unwrap();
+        psbt.inputs[1].sighash_type = Some(EcdsaSighashType::SinglePlusAnyoneCanPay.into());
+        crate::send::psbt::encode(&psbt)
+    };
+    dapp_approve(&account, "connect", json!([])).await.unwrap();
+
+    let sale = listing(&carrying, 100_546);
+    for asked in [json!(null), json!([1])] {
+        let (request, signed) =
+            dapp_approve(&account, "signPsbt", json!([sale, asked, false, false]))
+                .await
+                .unwrap();
+        let crate::service::DappApprovalRequest::SignListing { review } = request else {
+            panic!("not a listing's review");
+        };
+        assert_eq!(
+            review,
+            crate::service::DappListingReview {
+                coins: vec![crate::service::DappListedCoin {
+                    outpoint: format!("{}:1", carrying.0),
+                    value: "0.00000546".into(),
+                    inscriptions: vec![crate::service::DappListedInscription {
+                        id: format!("{}i0", carrying.0),
+                        number: 7,
+                        content_type: String::new(),
+                    }],
+                    unnamed_inscriptions: 0,
+                    runes: vec![crate::service::DappListedRune {
+                        id: rune.into(),
+                        name: format!("RUNE•{rune}"),
+                        symbol: "R".into(),
+                        amount: "12.34".into(),
+                    }],
+                    pays_address: account.root.clone(),
+                    pays: "0.00100546".into(),
+                    price: "0.001".into(),
+                }],
+                price: "0.001".into(),
+                unsigned_inputs: 1,
+                finalizes: false,
+            }
+        );
+        let signed = crate::send::psbt::decode(signed["psbt"].as_str().unwrap()).unwrap();
+        assert_eq!(
+            signed.inputs[1]
+                .partial_sigs
+                .values()
+                .map(|signature| signature.sighash_type)
+                .collect::<Vec<_>>(),
+            [EcdsaSighashType::SinglePlusAnyoneCanPay]
+        );
+        assert_eq!(signed.inputs[0], Default::default());
+    }
+
+    let refused = async |psbt: &str, broadcast: bool| {
+        let answer = dapp_answer(
+            dapp_call(&account, "signPsbt", json!([psbt, null, true, broadcast])).await,
+        );
+        answer["error"]["info"].as_str().unwrap().to_string()
+    };
+    let info = refused(&sale, true).await;
+    assert!(info.contains("broadcast by its buyer"), "{info}");
+    let info = refused(&listing(&carrying, 546), false).await;
+    assert!(
+        info.contains("no more than the coin itself holds"),
+        "{info}"
+    );
+    let info = refused(&listing(&plain, 100_000), false).await;
+    assert!(info.contains("no inscription and no rune"), "{info}");
+    // The indexer behind the coin's block, stating another amount, and
+    // answering that the coin is spent.
+    account.ledger.lock().unwrap().unindexed = Some(outpoint.clone());
+    let info = refused(&sale, false).await;
+    assert!(info.contains("has not indexed"), "{info}");
+    {
+        let mut ledger = account.ledger.lock().unwrap();
+        ledger.unindexed = None;
+        ledger.outputs.get_mut(&account.root).unwrap()[1].2 = 547;
+    }
+    let info = refused(&sale, false).await;
+    assert!(info.contains("another amount or script"), "{info}");
+    account
+        .ledger
+        .lock()
+        .unwrap()
+        .outputs
+        .get_mut(&account.root)
+        .unwrap()
+        .truncate(1);
+    let info = refused(&sale, false).await;
+    assert!(info.contains("already spends"), "{info}");
 }
 
 /// An inscription's output goes whole to the recipient, so one that holds

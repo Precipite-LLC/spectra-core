@@ -8,6 +8,13 @@
 //! or ALL|ANYONECANPAY, which lets others add inputs. SIGHASH_NONE and
 //! SIGHASH_SINGLE, which leave outputs open, are refused, as is a Taproot
 //! script path: the wallet spends its key path alone.
+//!
+//! The one exception is a marketplace listing, SINGLE|ANYONECANPAY: a
+//! signature over one coin and the output at its index, which must pay the
+//! wallet itself more than the coin holds. A buyer adds the rest, so a
+//! listing's PSBT may hold stand-ins for the buyer's inputs, which exist
+//! nowhere and are never read. Listings are signed alone, never beside an
+//! input that commits to every output.
 
 use bitcoin::hashes::Hash as _;
 use bitcoin::key::TapTweak;
@@ -62,6 +69,24 @@ pub(crate) enum SignatureHash {
     All,
     /// Every output and this input alone: others may add inputs.
     AllAnyoneCanPay,
+    /// This input and the output at its index alone: a listing.
+    SingleAnyoneCanPay,
+}
+
+impl SignatureHash {
+    /// Whether it commits to its own input alone, so that it is computed
+    /// without the outputs the others spend.
+    fn is_anyone_can_pay(self) -> bool {
+        self != Self::All
+    }
+}
+
+/// The inputs of `psbt` that ask for a listing's hash type.
+pub(crate) fn listing_inputs(psbt: &Psbt) -> Vec<usize> {
+    let listing = PsbtSighashType::from(EcdsaSighashType::SinglePlusAnyoneCanPay);
+    (0..psbt.inputs.len())
+        .filter(|index| psbt.inputs[*index].sighash_type == Some(listing))
+        .collect()
 }
 
 /// The inputs of `psbt` the wallet signs: those `requested`, each of which
@@ -69,9 +94,12 @@ pub(crate) enum SignatureHash {
 /// input that does. `prevouts` are the outputs the inputs spend, as the
 /// network gives them, in order; `owns` says whether a script is the
 /// wallet's. A PSBT that states an input's output otherwise is refused.
+///
+/// Only a listing leaves a prevout unread (`None`): that input is not
+/// signed, and may exist nowhere.
 pub(crate) fn wallet_inputs(
     psbt: &Psbt,
-    prevouts: &[TxOut],
+    prevouts: &[Option<TxOut>],
     owns: impl Fn(&[u8]) -> bool,
     requested: Option<&[usize]>,
 ) -> Result<Vec<WalletInput>, SendError> {
@@ -84,6 +112,9 @@ pub(crate) fn wallet_inputs(
         if !seen.insert(txin.previous_output) {
             return Err(SendError::invalid("The PSBT spends an output twice."));
         }
+        let Some(prevout) = &prevouts[index] else {
+            continue;
+        };
         let stated = match (&input.witness_utxo, &input.non_witness_utxo) {
             (Some(utxo), _) => Some(utxo.clone()),
             (None, Some(previous)) => {
@@ -99,13 +130,19 @@ pub(crate) fn wallet_inputs(
             }
             (None, None) => None,
         };
-        if stated.is_some_and(|stated| stated != prevouts[index]) {
+        if stated.is_some_and(|stated| stated != *prevout) {
             return Err(SendError::refused(
                 "Input %@ of the PSBT states an amount or a script its output does not have.",
                 [index.to_string()],
             ));
         }
     }
+    let owned = |index: usize| {
+        prevouts
+            .get(index)
+            .and_then(Option::as_ref)
+            .is_some_and(|prevout| owns(prevout.script_pubkey.as_bytes()))
+    };
     let signed: Vec<usize> = match requested {
         Some(requested) => {
             let mut chosen = requested.to_vec();
@@ -115,10 +152,7 @@ pub(crate) fn wallet_inputs(
                 return Err(SendError::invalid("An input is named twice."));
             }
             for index in &chosen {
-                if prevouts
-                    .get(*index)
-                    .is_none_or(|prevout| !owns(prevout.script_pubkey.as_bytes()))
-                {
+                if !owned(*index) {
                     return Err(SendError::refused(
                         "Input %@ of the PSBT is not this wallet's to sign.",
                         [index.to_string()],
@@ -127,26 +161,25 @@ pub(crate) fn wallet_inputs(
             }
             chosen
         }
-        None => (0..prevouts.len())
-            .filter(|index| owns(prevouts[*index].script_pubkey.as_bytes()))
-            .collect(),
+        None => (0..prevouts.len()).filter(|index| owned(*index)).collect(),
     };
     if signed.is_empty() {
         return Err(SendError::invalid(
             "The PSBT has no input of this wallet's to sign.",
         ));
     }
-    signed
+    let inputs = signed
         .into_iter()
         .map(|index| {
             let input = &psbt.inputs[index];
+            let prevout = known(prevouts, index)?;
             if input.final_script_sig.is_some() || input.final_script_witness.is_some() {
                 return Err(SendError::refused(
                     "Input %@ of the PSBT is already finalized.",
                     [index.to_string()],
                 ));
             }
-            let kind = BitcoinScriptType::from_script(&prevouts[index].script_pubkey)?;
+            let kind = BitcoinScriptType::from_script(&prevout.script_pubkey)?;
             if kind == BitcoinScriptType::P2tr
                 && (input.tap_merkle_root.is_some() || !input.tap_scripts.is_empty())
             {
@@ -160,7 +193,79 @@ pub(crate) fn wallet_inputs(
                 hash_type: hash_type(kind, input.sighash_type)?,
             })
         })
-        .collect()
+        .collect::<Result<Vec<_>, SendError>>()?;
+    let listings = inputs
+        .iter()
+        .filter(|input| input.hash_type == SignatureHash::SingleAnyoneCanPay)
+        .count();
+    if listings == 0 {
+        if prevouts.iter().any(Option::is_none) {
+            return Err(SendError::invalid("Every input's output is read"));
+        }
+        return Ok(inputs);
+    }
+    // Asked for every input of the wallet's, one stated as such and not
+    // read is not a listing.
+    let left_out = requested.is_none()
+        && psbt.inputs.iter().zip(prevouts).any(|(input, prevout)| {
+            prevout.is_none()
+                && input
+                    .witness_utxo
+                    .as_ref()
+                    .is_some_and(|stated| owns(stated.script_pubkey.as_bytes()))
+        });
+    if listings != inputs.len() || left_out {
+        return Err(SendError::invalid(
+            "A listing is signed alone, not beside an input that commits to every output of the PSBT.",
+        ));
+    }
+    for input in &inputs {
+        listing_price(psbt, prevouts, input.index, &owns)?;
+    }
+    Ok(inputs)
+}
+
+/// The output input `index` spends, where it was read.
+fn known(prevouts: &[Option<TxOut>], index: usize) -> Result<&TxOut, SendError> {
+    prevouts
+        .get(index)
+        .and_then(Option::as_ref)
+        .ok_or_else(|| SendError::invalid("Every input's output is read"))
+}
+
+/// What the listing of input `index` nets, in satoshis: the output at its
+/// index less the coin's own value. That output must pay the wallet, and
+/// more than the coin holds, as nothing else in the finished transaction is
+/// the wallet's by its signature.
+pub(crate) fn listing_price(
+    psbt: &Psbt,
+    prevouts: &[Option<TxOut>],
+    index: usize,
+    owns: impl Fn(&[u8]) -> bool,
+) -> Result<u64, SendError> {
+    let coin = known(prevouts, index)?;
+    let paid = psbt.unsigned_tx.output.get(index).ok_or_else(|| {
+        SendError::refused(
+            "Input %@ of the PSBT is listed for sale with no output at its index to pay for it.",
+            [index.to_string()],
+        )
+    })?;
+    if !owns(paid.script_pubkey.as_bytes()) {
+        return Err(SendError::refused(
+            "The output that pays for input %@ of the PSBT is not this wallet's.",
+            [index.to_string()],
+        ));
+    }
+    paid.value
+        .to_sat()
+        .checked_sub(coin.value.to_sat())
+        .filter(|price| *price > 0)
+        .ok_or_else(|| {
+            SendError::refused(
+                "The output that pays for input %@ of the PSBT pays no more than the coin itself holds.",
+                [index.to_string()],
+            )
+        })
 }
 
 /// The hash type an input asks for, where the wallet signs with it.
@@ -180,12 +285,19 @@ fn hash_type(
         return match asked.taproot_hash_ty().map_err(|_| refused())? {
             TapSighashType::Default | TapSighashType::All => Ok(SignatureHash::All),
             TapSighashType::AllPlusAnyoneCanPay => Ok(SignatureHash::AllAnyoneCanPay),
+            TapSighashType::SinglePlusAnyoneCanPay => Ok(SignatureHash::SingleAnyoneCanPay),
             _ => Err(refused()),
         };
     }
     match asked.ecdsa_hash_ty().map_err(|_| refused())? {
         EcdsaSighashType::All => Ok(SignatureHash::All),
         EcdsaSighashType::AllPlusAnyoneCanPay => Ok(SignatureHash::AllAnyoneCanPay),
+        EcdsaSighashType::SinglePlusAnyoneCanPay if kind == BitcoinScriptType::P2wpkh => {
+            Ok(SignatureHash::SingleAnyoneCanPay)
+        }
+        EcdsaSighashType::SinglePlusAnyoneCanPay => Err(SendError::invalid(
+            "The wallet lists only coins at native SegWit and Taproot addresses for sale.",
+        )),
         _ => Err(refused()),
     }
 }
@@ -196,7 +308,7 @@ fn hash_type(
 /// finalizer leaves it; without, its signature is added beside any others.
 pub(crate) fn sign(
     psbt: &mut Psbt,
-    prevouts: &[TxOut],
+    prevouts: &[Option<TxOut>],
     inputs: &[WalletInput],
     keys: &[&[u8]],
     finalize: bool,
@@ -207,9 +319,11 @@ pub(crate) fn sign(
     let secp = Secp256k1::new();
     let tx = psbt.unsigned_tx.clone();
     let mut cache = SighashCache::new(&tx);
+    // Every output spent, where the caller read them all.
+    let spent: Option<Vec<&TxOut>> = prevouts.iter().map(Option::as_ref).collect();
     for (input, private_key) in inputs.iter().zip(keys) {
         let index = input.index;
-        let prevout = &prevouts[index];
+        let prevout = known(prevouts, index)?;
         let (secret, key) = public_key(private_key)?;
         validate_key(input.kind, &prevout.script_pubkey, &key)?;
         let target = &mut psbt.inputs[index];
@@ -220,11 +334,17 @@ pub(crate) fn sign(
                 .and_then(|asked| asked.taproot_hash_ty().ok());
             let hash_type = match (input.hash_type, asked) {
                 (SignatureHash::AllAnyoneCanPay, _) => TapSighashType::AllPlusAnyoneCanPay,
+                (SignatureHash::SingleAnyoneCanPay, _) => TapSighashType::SinglePlusAnyoneCanPay,
                 (SignatureHash::All, Some(TapSighashType::All)) => TapSighashType::All,
                 (SignatureHash::All, _) => TapSighashType::Default,
             };
+            let committed = match &spent {
+                _ if input.hash_type.is_anyone_can_pay() => Prevouts::One(index, prevout),
+                Some(spent) => Prevouts::All(spent.as_slice()),
+                None => return Err(SendError::invalid("Every input's output is read")),
+            };
             let digest = cache
-                .taproot_key_spend_signature_hash(index, &Prevouts::All(prevouts), hash_type)
+                .taproot_key_spend_signature_hash(index, &committed, hash_type)
                 .map_err(SendError::invalid)?;
             let keypair = bitcoin::key::Keypair::from_secret_key(&secp, &secret)
                 .tap_tweak(&secp, None)
@@ -248,6 +368,7 @@ pub(crate) fn sign(
         let hash_type = match input.hash_type {
             SignatureHash::All => EcdsaSighashType::All,
             SignatureHash::AllAnyoneCanPay => EcdsaSighashType::AllPlusAnyoneCanPay,
+            SignatureHash::SingleAnyoneCanPay => EcdsaSighashType::SinglePlusAnyoneCanPay,
         };
         let digest = match input.kind {
             BitcoinScriptType::P2pkh => cache

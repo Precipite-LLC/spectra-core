@@ -380,7 +380,7 @@ fn chain_parameter(parameters: &Value, name: &str) -> Result<u64, ApiError> {
 }
 
 /// The keys one permission may name.
-const MAX_KEYS: usize = 5;
+pub(crate) const MAX_KEYS: usize = 5;
 
 /// One key of a permission.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -447,13 +447,37 @@ impl TronPermission {
     }
 }
 
-/// An account's owner and active permissions, as `wallet/getaccount`
-/// reports them.
+/// The contract types java-tron's default active permission covers, which
+/// an account made after permissions came has until it changes them
+/// (`ACTIVE_DEFAULT_OPERATIONS` as `DynamicPropertiesStore` starts it):
+/// every type of that time but changing permissions. The network takes each
+/// of them in any active permission.
+const DEFAULT_OPERATIONS: &str = "7fff1fc0033e0000000000000000000000000000000000000000000000000000";
+
+/// An account's permissions, as `wallet/getaccount` reports them.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct TronPermissions {
     pub owner: TronPermission,
+    /// What a super representative signs blocks under (id 1), and no
+    /// transaction: [`Self::all`] leaves it out. `None` for any other
+    /// account.
+    pub witness: Option<TronPermission>,
     pub actives: Vec<TronPermission>,
+}
+
+/// `address`'s own key alone, as java-tron's default permissions have it.
+fn own_key(id: u8, name: &str, address: &str, operations: Option<&str>) -> TronPermission {
+    TronPermission {
+        id,
+        name: name.into(),
+        threshold: 1,
+        operations: operations.map(str::to_string),
+        keys: vec![TronKey {
+            address: address.to_string(),
+            weight: 1,
+        }],
+    }
 }
 
 impl TronPermissions {
@@ -461,24 +485,31 @@ impl TronPermissions {
     /// under the owner's and the default active permission alike. What an
     /// account not yet on the network has.
     pub(crate) fn single(address: &str) -> Self {
-        let key = vec![TronKey {
-            address: address.to_string(),
-            weight: 1,
-        }];
         Self {
-            owner: TronPermission {
-                id: 0,
-                name: "owner".into(),
-                threshold: 1,
-                operations: None,
-                keys: key.clone(),
-            },
+            owner: own_key(0, "owner", address, None),
+            witness: None,
             actives: Vec::new(),
         }
     }
 
+    /// These permissions as an update writes them back: the network takes
+    /// none without an active permission, and an account of before
+    /// permissions came reports none, so it is given java-tron's default
+    /// one, `address`'s own key alone
+    /// (`AccountCapsule.createDefaultActivePermission`).
+    pub(crate) fn written_back(mut self, address: &str) -> Self {
+        if self.actives.is_empty() {
+            self.actives
+                .push(own_key(2, "active", address, Some(DEFAULT_OPERATIONS)));
+        }
+        self
+    }
+
     pub(crate) fn checked(self) -> Result<Self, ApiError> {
         self.owner.check()?;
+        if let Some(witness) = &self.witness {
+            witness.check()?;
+        }
         for active in &self.actives {
             active.check()?;
             if active.id < 2 {
@@ -490,6 +521,7 @@ impl TronPermissions {
         Ok(self)
     }
 
+    /// Every permission a transaction can be signed under.
     pub(crate) fn all(&self) -> impl Iterator<Item = &TronPermission> {
         std::iter::once(&self.owner).chain(&self.actives)
     }
@@ -533,7 +565,9 @@ pub(crate) struct TronAccountPolicy {
 /// `wallet/getaccount`'s permissions (`visible: true`), as java-tron
 /// writes them: a default value left out, so the owner's has no `type` or
 /// `id`. An empty answer is an account not yet on the network, and one
-/// without permissions an account that never set any.
+/// without permissions an account that never set any. A super
+/// representative's witness permission is its own key's until it sets one
+/// (`AccountCapsule.getWitnessPermissionAddress`).
 pub(crate) fn account_permissions(
     account: &Value,
     address: &str,
@@ -549,12 +583,17 @@ pub(crate) fn account_permissions(
             "Tron account answer names another account",
         ));
     }
+    let is_witness = account.get("is_witness").and_then(Value::as_bool) == Some(true);
+    let own_witness = || own_key(1, "witness", address, None);
     // An account that never set its permissions holds java-tron's defaults:
     // its own key alone.
     if account.get("owner_permission").is_none() {
-        return Ok(TronPermissions::single(address));
+        return Ok(TronPermissions {
+            witness: is_witness.then(own_witness),
+            ..TronPermissions::single(address)
+        });
     }
-    let permission = |value: &Value, owner: bool| -> Result<TronPermission, ApiError> {
+    let permission = |value: &Value, active: bool| -> Result<TronPermission, ApiError> {
         let number = |name: &str| match value.get(name) {
             None => Ok(0),
             Some(value) => value.as_u64().or_decode("Tron permission number"),
@@ -578,7 +617,7 @@ pub(crate) fn account_permissions(
             })
             .collect::<Result<Vec<_>, ApiError>>()?;
         let operations = match value.get("operations").and_then(Value::as_str) {
-            _ if owner => None,
+            _ if !active => None,
             Some(hex) if hex.len() == 64 && hex::decode(hex).is_ok() => {
                 Some(hex.to_ascii_lowercase())
             }
@@ -600,10 +639,18 @@ pub(crate) fn account_permissions(
         account
             .get("owner_permission")
             .or_decode("Tron owner permission missing")?,
-        true,
+        false,
     )?;
     if owner.id != 0 {
         return Err(ApiError::decode("Tron owner permission id"));
+    }
+    let witness = match account.get("witness_permission") {
+        _ if !is_witness => None,
+        None => Some(own_witness()),
+        Some(witness) => Some(permission(witness, false)?),
+    };
+    if witness.as_ref().is_some_and(|witness| witness.id != 1) {
+        return Err(ApiError::decode("Tron witness permission id"));
     }
     let actives = account
         .get("active_permission")
@@ -611,12 +658,17 @@ pub(crate) fn account_permissions(
         .map(|actives| {
             actives
                 .iter()
-                .map(|active| permission(active, false))
+                .map(|active| permission(active, true))
                 .collect::<Result<Vec<_>, _>>()
         })
         .transpose()?
         .unwrap_or_default();
-    TronPermissions { owner, actives }.checked()
+    TronPermissions {
+        owner,
+        witness,
+        actives,
+    }
+    .checked()
 }
 
 impl TronHttpClient {
@@ -966,7 +1018,15 @@ impl TronHttpClient {
             .or_decode("Tron names no next maintenance")
     }
 
-    /// An account's owner and active permissions and its balance, read
+    /// What the network charges an update of an account's permissions
+    /// (`getUpdateAccountPermissionFee`), beside its bandwidth and the fee
+    /// of several signatures.
+    pub(crate) async fn fetch_permission_update_fee(&self) -> Result<u64, ApiError> {
+        let parameters = self.post("/wallet/getchainparameters", &json!({})).await?;
+        chain_parameter(&parameters, "getUpdateAccountPermissionFee")
+    }
+
+    /// An account's permissions and its balance, read
     /// from one verified node; `multi_sign` also reads the fee the network
     /// charges a transaction signed by several keys. An account not yet on
     /// the network is its own key alone.

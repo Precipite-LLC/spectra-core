@@ -111,7 +111,7 @@ fn address_of(chain: Chain, script: &bitcoin::Script) -> Result<String, SpectraB
 /// The terms a delegation Babylon holds was registered under, and its
 /// staking transaction, refused unless that transaction is `txid` and
 /// locks the delegation's bitcoin as its terms say.
-fn delegation_terms(
+pub(super) fn delegation_terms(
     delegation: &BtcDelegation,
     params: &BabylonStakingParams,
     txid: Txid,
@@ -156,7 +156,7 @@ impl WalletService {
 
     /// A client of every Babylon Genesis server that answers `needs`, for
     /// what two of them must say alike ([`CosmosClient::agreed`]).
-    async fn agreeing_babylon_client(
+    pub(super) async fn agreeing_babylon_client(
         &self,
         needs: &[EndpointCapability],
     ) -> Result<CosmosClient, SpectraBridgeError> {
@@ -222,7 +222,7 @@ impl WalletService {
     /// A finality provider a stake may name: registered, in the active set
     /// with voting power, and neither jailed, slashed nor removed, as two
     /// servers say.
-    async fn check_finality_provider(
+    pub(super) async fn check_finality_provider(
         &self,
         client: &CosmosClient,
         key: &[u8; 32],
@@ -262,7 +262,7 @@ impl WalletService {
     /// servers give them, while Babylon takes stakes from anyone. Refused
     /// outside what Babylon has published
     /// ([`hold_to_published`](crate::staking::babylon::hold_to_published)).
-    async fn current_babylon_params(
+    pub(super) async fn current_babylon_params(
         &self,
         client: &CosmosClient,
     ) -> Result<BabylonStakingParams, SpectraBridgeError> {
@@ -542,7 +542,12 @@ impl WalletService {
         let (delegation, params, terms, staking) =
             self.owned_delegation(&client, request, &staker).await?;
         let holding = self
-            .babylon_holding(request.chain_id, &terms, &delegation, &staking)
+            .babylon_holding(
+                request.chain_id,
+                &terms,
+                &delegation,
+                staking.compute_txid(),
+            )
             .await?;
         if delegation.status != DelegationStatus::Active
             || !matches!(
@@ -589,6 +594,43 @@ impl WalletService {
         let client = self.babylon_client(&[EndpointCapability::Staking]).await?;
         let (delegation, params, terms, staking) =
             self.owned_delegation(&client, request, &staker).await?;
+        let (path, spent, value) = self
+            .babylon_withdrawable(chain, &terms, &delegation, staking.compute_txid())
+            .await?;
+        let FeePolicy::Rate(fee_rate) = self.account_fee_policy(chain, None).await? else {
+            return Err(SpectraBridgeError::failure("Bitcoin pays by fee rate"));
+        };
+        let destination = bitcoin::ScriptBuf::from_bytes(staker.source.script_pubkey.clone());
+        let fee = super::send_stage::utxo::fee_for_vsize(
+            &fee_rate,
+            terms.withdrawal_vsize(path, &destination)?,
+        )?;
+        let withdraw = PreparedBabylonWithdraw {
+            params,
+            staker,
+            finality_providers: delegation.finality_providers.clone(),
+            staking_time: delegation.staking_time,
+            path,
+            txid: spent.txid.into(),
+            index: spent.vout,
+            value,
+            fee,
+            fee_rate,
+        };
+        withdraw.spend()?;
+        Ok(withdraw)
+    }
+
+    /// The output a withdrawal of a delegation spends now, how, and what it
+    /// holds: refused until it has confirmed and its lock has passed, as
+    /// Bitcoin refuses its spend.
+    pub(super) async fn babylon_withdrawable(
+        &self,
+        chain: Chain,
+        terms: &tx::DelegationTerms,
+        delegation: &BtcDelegation,
+        staking: bitcoin::Txid,
+    ) -> Result<(WithdrawalPath, bitcoin::OutPoint, u64), SpectraBridgeError> {
         let Holding::Locked {
             path,
             txid,
@@ -596,7 +638,7 @@ impl WalletService {
             value,
             unlocks_at: Some(unlocks_at),
         } = self
-            .babylon_holding(chain, &terms, &delegation, &staking)
+            .babylon_holding(chain, terms, delegation, staking)
             .await?
         else {
             return Err(SpectraBridgeError::invalid(
@@ -614,28 +656,14 @@ impl WalletService {
                 [unlocks_at.to_string().as_str()],
             ));
         }
-        let FeePolicy::Rate(fee_rate) = self.account_fee_policy(chain, None).await? else {
-            return Err(SpectraBridgeError::failure("Bitcoin pays by fee rate"));
-        };
-        let destination = bitcoin::ScriptBuf::from_bytes(staker.source.script_pubkey.clone());
-        let fee = super::send_stage::utxo::fee_for_vsize(
-            &fee_rate,
-            terms.withdrawal_vsize(path, &destination)?,
-        )?;
-        let withdraw = PreparedBabylonWithdraw {
-            params,
-            staker,
-            finality_providers: delegation.finality_providers.clone(),
-            staking_time: delegation.staking_time,
+        Ok((
             path,
-            txid,
-            index,
+            bitcoin::OutPoint {
+                txid: txid.into(),
+                vout: index,
+            },
             value,
-            fee,
-            fee_rate,
-        };
-        withdraw.spend()?;
-        Ok(withdraw)
+        ))
     }
 
     /// Where a delegation's bitcoin stands: the staking output, then the
@@ -646,12 +674,12 @@ impl WalletService {
         chain: Chain,
         terms: &tx::DelegationTerms,
         delegation: &BtcDelegation,
-        staking: &bitcoin::Transaction,
+        staking: bitcoin::Txid,
     ) -> Result<Holding, SpectraBridgeError> {
         let client = self.utxo_client(chain, &[EndpointCapability::Utxo]).await?;
         let scripts = terms.scripts()?;
         let staking_outpoint = bitcoin::OutPoint {
-            txid: staking.compute_txid(),
+            txid: staking,
             vout: delegation.staking_output_index,
         };
         let unbonding = terms.unbonding_transaction(staking_outpoint, delegation.total)?;
@@ -832,7 +860,7 @@ impl WalletService {
             };
             let (terms, staking) = delegation_terms(&delegation, version, txid)?;
             let holding = self
-                .babylon_holding(chain, &terms, &delegation, &staking)
+                .babylon_holding(chain, &terms, &delegation, staking.compute_txid())
                 .await?;
             let (status, value, actions) = match holding {
                 Holding::Gone => continue,
@@ -1052,7 +1080,7 @@ impl WalletService {
                     })?;
                 let (terms, staking) = delegation_terms(&delegation, &unbond.params, txid)?;
                 let holding = self
-                    .babylon_holding(chain, &terms, &delegation, &staking)
+                    .babylon_holding(chain, &terms, &delegation, staking.compute_txid())
                     .await?;
                 if delegation.status != DelegationStatus::Active
                     || !matches!(

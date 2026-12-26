@@ -144,15 +144,15 @@ pub(crate) mod proto {
 }
 
 /// `SIGN_MODE_DIRECT`: the signature is over the sign document's bytes.
-const SIGN_MODE_DIRECT: i32 = 1;
+pub(crate) const SIGN_MODE_DIRECT: i32 = 1;
 
 const MSG_SEND: &str = "/cosmos.bank.v1beta1.MsgSend";
-const MSG_WITHDRAW_REWARD: &str = "/babylon.incentive.MsgWithdrawReward";
+pub(crate) const MSG_WITHDRAW_REWARD: &str = "/babylon.incentive.MsgWithdrawReward";
 
 /// The stakeholder a claim names: Babylon's `incentive` module withdraws
 /// what the address's Bitcoin stakes earned, and with it what it earned by
 /// staking BABY beside them.
-const BTC_STAKER: &str = "btc_staker";
+pub(crate) const BTC_STAKER: &str = "btc_staker";
 
 /// What a transaction does.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -434,21 +434,16 @@ impl CosmosTransaction<'_> {
             }
             .encode_to_vec(),
         }));
-        let sign_doc = proto::SignDoc {
-            body_bytes: body_bytes.clone(),
-            auth_info_bytes: auth_info_bytes.clone(),
-            chain_id: self.chain_id.to_string(),
-            account_number: self.account_number,
-        }
-        .encode_to_vec();
-        let digest: [u8; 32] = match network.key {
-            CosmosKey::Secp256k1 => sha2::Sha256::digest(&sign_doc).into(),
-            CosmosKey::EthSecp256k1 { .. } => sha3::Keccak256::digest(&sign_doc).into(),
-        };
-        // libsecp256k1 signs with a low S, which both key types require.
-        let signature = Secp256k1::signing_only()
-            .sign_ecdsa(&Message::from_digest(digest), key)
-            .serialize_compact();
+        let signature = sign_document(
+            chain,
+            &proto::SignDoc {
+                body_bytes: body_bytes.clone(),
+                auth_info_bytes: auth_info_bytes.clone(),
+                chain_id: self.chain_id.to_string(),
+                account_number: self.account_number,
+            },
+            key,
+        )?;
         let raw = proto::TxRaw {
             body_bytes,
             auth_info_bytes,
@@ -458,6 +453,23 @@ impl CosmosTransaction<'_> {
         let hash = signed_hash(&raw);
         Ok((raw, hash))
     }
+}
+
+/// `key`'s `SIGN_MODE_DIRECT` signature over `document` on `chain`.
+pub(crate) fn sign_document(
+    chain: Chain,
+    document: &proto::SignDoc,
+    key: &SecretKey,
+) -> Result<[u8; 64], SendError> {
+    let document = document.encode_to_vec();
+    let digest: [u8; 32] = match chain.cosmos_network()?.key {
+        CosmosKey::Secp256k1 => sha2::Sha256::digest(&document).into(),
+        CosmosKey::EthSecp256k1 { .. } => sha3::Keccak256::digest(&document).into(),
+    };
+    // libsecp256k1 signs with a low S, which both key types require.
+    Ok(Secp256k1::signing_only()
+        .sign_ecdsa(&Message::from_digest(digest), key)
+        .serialize_compact())
 }
 
 #[cfg(test)]

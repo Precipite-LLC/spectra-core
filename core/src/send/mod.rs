@@ -36,6 +36,7 @@ pub(crate) mod filecoin;
 pub(crate) mod hedera;
 pub(crate) mod icp_stages;
 pub(crate) mod icp_staking;
+pub(crate) mod inscription;
 pub mod kaspa;
 pub(crate) mod leb128;
 pub(crate) mod legacy_p2pkh;

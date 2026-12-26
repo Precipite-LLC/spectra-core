@@ -14,6 +14,12 @@
 //! ([`BATCH_CONTRACTS`]), read into the plain calls it makes, each held to
 //! what a single one is; every other delegate call is refused.
 //!
+//! A Safe changes its owners and threshold by calling itself: such calls are
+//! read, and held to what the contract would accept, by running each on the
+//! list it keeps ([`OwnerCall`]). Any other call to the Safe itself is
+//! refused. A new Safe is deployed through Safe's own factory
+//! ([`SafeDeployment`]).
+//!
 //! Signed transactions travel as data, in the shape Safe's own SDK holds
 //! one: the Safe, its network, its version, the `SafeTransactionData` and
 //! the signatures by signer. Safe's hosted Transaction Service, which needs
@@ -22,7 +28,7 @@
 use num_bigint::BigUint;
 use serde::{Deserialize, Serialize};
 
-use crate::api::evm_safe::{EvmAddress, SafeState, is_official_proxy};
+use crate::api::evm_safe::{EvmAddress, SENTINEL, SafeState, is_official_proxy};
 use crate::derivation::evm::keccak256;
 use crate::send::error::SendError;
 
@@ -44,20 +50,94 @@ const SINGLETONS: [(&str, &str); 10] = [
     ("1.4.1", "610fca2e0279fa1f8c00c8c2f71df522ad469380"),
 ];
 
+/// One of Safe's own batch contracts.
+struct BatchContract {
+    version: &'static str,
+    /// `MultiSendCallOnly`, which delegates no call of a batch further.
+    call_only: bool,
+    address: &'static str,
+    /// Keccak-256 of its code.
+    code_hash: &'static str,
+}
+
+const fn batch_contract(
+    version: &'static str,
+    call_only: bool,
+    address: &'static str,
+    code_hash: &'static str,
+) -> BatchContract {
+    BatchContract {
+        version,
+        call_only,
+        address,
+        code_hash,
+    }
+}
+
 /// Safe's batch contracts, `MultiSend` and `MultiSendCallOnly` of the same
 /// versions, at every address `safe-deployments` lists for them (canonical,
 /// eip155 and zkSync deployments).
-const BATCH_CONTRACTS: [&str; 10] = [
-    "a238cbeb142c10ef7ad8442c6d1f9e89e07e7761",
-    "998739bfdaadde7c933b942a68053933098f9eda",
-    "0dfcccb95225ffb03c6fbb2559b530c2b7c8a912",
-    "40a2accbd92bca938b02010e17a5b8929b49130d",
-    "a1dabef33b3b82c7814b6d82a79e50f4ac44102b",
-    "f220d3b4dfb23c4ade8c88e526c1353abacbc38f",
-    "38869bf66a61cf6bdb996a6ae40d5853fd43b526",
-    "309d0b190fecca8e1d5d8309a16f7e3cb133e885",
-    "9641d764fc13c8b624c04430c7356c1c7c8102e2",
-    "0408ef011960d02349d50286d20531229bcef773",
+const BATCH_CONTRACTS: [BatchContract; 10] = [
+    batch_contract(
+        "1.3.0",
+        false,
+        "a238cbeb142c10ef7ad8442c6d1f9e89e07e7761",
+        "0208282bd262360d0320862c5ac70f375f5ed3b9d89a83a615b4d398415bdc83",
+    ),
+    batch_contract(
+        "1.3.0",
+        false,
+        "998739bfdaadde7c933b942a68053933098f9eda",
+        "81db0e4afdf5178583537b58c5ad403bd47a4ac7f9bde2442ef3e341d433126a",
+    ),
+    batch_contract(
+        "1.3.0",
+        false,
+        "0dfcccb95225ffb03c6fbb2559b530c2b7c8a912",
+        "d9aa004a59b3738a108e747e578ae409b84e9f3ffd689d81b10f4d96000c5f5c",
+    ),
+    batch_contract(
+        "1.3.0",
+        true,
+        "40a2accbd92bca938b02010e17a5b8929b49130d",
+        "a9865ac2d9c7a1591619b188c4d88167b50df6cc0c5327fcbd1c8c75f7c066ad",
+    ),
+    batch_contract(
+        "1.3.0",
+        true,
+        "a1dabef33b3b82c7814b6d82a79e50f4ac44102b",
+        "a9865ac2d9c7a1591619b188c4d88167b50df6cc0c5327fcbd1c8c75f7c066ad",
+    ),
+    batch_contract(
+        "1.3.0",
+        true,
+        "f220d3b4dfb23c4ade8c88e526c1353abacbc38f",
+        "064ddbf252714bcd4cb79f679e8c12df96d998ce07bbb13b3118c1dbf4a31942",
+    ),
+    batch_contract(
+        "1.4.1",
+        false,
+        "38869bf66a61cf6bdb996a6ae40d5853fd43b526",
+        "0e4f7fc66550a322d1e7688e181b75e217e662a4f3f4d6a29b22bc61217c4b77",
+    ),
+    batch_contract(
+        "1.4.1",
+        false,
+        "309d0b190fecca8e1d5d8309a16f7e3cb133e885",
+        "cb372f27aba6983e7b54997ebb4a75c35876b2a279238ab914c5415de1e95137",
+    ),
+    batch_contract(
+        "1.4.1",
+        true,
+        "9641d764fc13c8b624c04430c7356c1c7c8102e2",
+        "ecd5bd14a08c5d2122379900b2f272bdf107a7e92423c10dd5fe3254386c9939",
+    ),
+    batch_contract(
+        "1.4.1",
+        true,
+        "0408ef011960d02349d50286d20531229bcef773",
+        "44c70b30fed5c3a07358a52c2fb028f651031010ef99e4d8c3b45c208e88a264",
+    ),
 ];
 
 /// `keccak256("EIP712Domain(uint256 chainId,address verifyingContract)")`,
@@ -72,6 +152,27 @@ const SAFE_TX_TYPEHASH: &str = "bb8310d486368db6bd6f849402fdd73ad53d316b5a4b2644
 const SEL_EXEC_TRANSACTION: [u8; 4] = [0x6a, 0x76, 0x12, 0x02];
 /// `multiSend(bytes)`.
 const SEL_MULTI_SEND: [u8; 4] = [0x8d, 0x80, 0xff, 0x0a];
+
+/// `addOwnerWithThreshold(address,uint256)`.
+const SEL_ADD_OWNER: [u8; 4] = [0x0d, 0x58, 0x2f, 0x13];
+/// `removeOwner(address,address,uint256)`.
+const SEL_REMOVE_OWNER: [u8; 4] = [0xf8, 0xdc, 0x5d, 0xd9];
+/// `swapOwner(address,address,address)`.
+const SEL_SWAP_OWNER: [u8; 4] = [0xe3, 0x18, 0xb5, 0x2b];
+/// `changeThreshold(uint256)`.
+const SEL_CHANGE_THRESHOLD: [u8; 4] = [0x69, 0x4e, 0x80, 0xc3];
+/// `enableModule(address)`.
+const SEL_ENABLE_MODULE: [u8; 4] = [0x61, 0x0b, 0x59, 0x25];
+/// `disableModule(address,address)`.
+const SEL_DISABLE_MODULE: [u8; 4] = [0xe0, 0x09, 0xcf, 0xde];
+/// `setGuard(address)`.
+const SEL_SET_GUARD: [u8; 4] = [0xe1, 0x9a, 0x9d, 0xd9];
+/// `setFallbackHandler(address)`.
+const SEL_SET_FALLBACK_HANDLER: [u8; 4] = [0xf0, 0x8a, 0x03, 0x23];
+/// `setup(address[],uint256,address,bytes,address,address,uint256,address)`.
+const SEL_SETUP: [u8; 4] = [0xb6, 0x3e, 0x80, 0x0d];
+/// `createProxyWithNonce(address,bytes,uint256)`.
+const SEL_CREATE_PROXY: [u8; 4] = [0x16, 0x88, 0xf0, 0xb9];
 
 /// The version an official singleton runs, or `None` for any other address.
 pub(crate) fn official_singleton(singleton: &EvmAddress) -> Option<&'static str> {
@@ -293,6 +394,26 @@ impl SafeTx {
         }
     }
 
+    /// A batch of `calls`, plain ones, which the Safe runs whole or not at
+    /// all by delegating to `contract` ([`batch_contracts`]), at `nonce`.
+    pub(crate) fn batch(contract: EvmAddress, calls: &[SafeTx], nonce: u64) -> Self {
+        let mut packed = Vec::new();
+        for call in calls {
+            packed.push(call.operation);
+            packed.extend(call.to);
+            packed.extend(uint_word(&call.value));
+            packed.extend(uint_word(&BigUint::from(call.data.len())));
+            packed.extend(&call.data);
+        }
+        let mut data = SEL_MULTI_SEND.to_vec();
+        data.extend(uint_word(&BigUint::from(32u8)));
+        data.extend(bytes_argument(&packed));
+        Self {
+            operation: 1,
+            ..Self::call(contract, 0, data, nonce)
+        }
+    }
+
     /// Whether any of the refund fields is set. With `gasPrice` zero the
     /// Safe pays nothing, but `safeTxGas` and `baseGas` still change how a
     /// failed inner call ends, and core builds every one of them zero.
@@ -302,6 +423,15 @@ impl SafeTx {
             || self.gas_price != BigUint::ZERO
             || self.gas_token != [0; 20]
             || self.refund_receiver != [0; 20]
+    }
+
+    /// Whether this changes who controls the Safe `safe`: one of its calls,
+    /// all of them read ([`Self::calls`]), goes to the Safe itself with data.
+    pub(crate) fn changes_control(&self, safe: &EvmAddress) -> Result<bool, SendError> {
+        Ok(self
+            .calls()?
+            .iter()
+            .any(|call| call.to == *safe && !call.data.is_empty()))
     }
 
     /// The calls the Safe makes when it runs this, in order, each a plain
@@ -322,7 +452,11 @@ impl SafeTx {
             SendError::invalid("Spectra cannot read this batch of calls, so it signs none of it.")
         };
         // The Safe drops a delegate call's value.
-        if !BATCH_CONTRACTS.contains(&hex::encode(self.to).as_str()) || self.value != BigUint::ZERO
+        let to = hex::encode(self.to);
+        if BATCH_CONTRACTS
+            .iter()
+            .all(|contract| contract.address != to)
+            || self.value != BigUint::ZERO
         {
             return Err(delegate());
         }
@@ -398,13 +532,7 @@ impl SafeTx {
     /// `execTransaction` with `signatures`, the owners' signatures in
     /// ascending owner order.
     pub(crate) fn exec_calldata(&self, signatures: &[u8]) -> Vec<u8> {
-        let padded = |bytes: &[u8]| {
-            let mut out = uint_word(&BigUint::from(bytes.len())).to_vec();
-            out.extend(bytes);
-            out.resize(32 + bytes.len().div_ceil(32) * 32, 0);
-            out
-        };
-        let data = padded(&self.data);
+        let data = bytes_argument(&self.data);
         let mut out = SEL_EXEC_TRANSACTION.to_vec();
         out.extend(address_word(&self.to));
         out.extend(uint_word(&self.value));
@@ -417,9 +545,58 @@ impl SafeTx {
         out.extend(address_word(&self.refund_receiver));
         out.extend(uint_word(&BigUint::from(10 * 32 + data.len())));
         out.extend(data);
-        out.extend(padded(signatures));
+        out.extend(bytes_argument(signatures));
         out
     }
+}
+
+/// The `MultiSendCallOnly` contracts, those of `version` first, each with
+/// Keccak-256 of its code: which of them a network has is its own to say.
+pub(crate) fn batch_contracts(version: &str) -> Vec<(EvmAddress, &'static str)> {
+    let mut contracts: Vec<&BatchContract> = BATCH_CONTRACTS
+        .iter()
+        .filter(|contract| contract.call_only)
+        .collect();
+    contracts.sort_by_key(|contract| contract.version != version);
+    contracts
+        .into_iter()
+        .map(|contract| (constant_address(contract.address), contract.code_hash))
+        .collect()
+}
+
+/// A listed contract's address.
+fn constant_address(digits: &str) -> EvmAddress {
+    let mut address = [0; 20];
+    hex::decode_to_slice(digits, &mut address).expect("constant");
+    address
+}
+
+/// `bytes` as the ABI writes a `bytes` argument: its length in a word, then
+/// itself, padded with zeros to a whole one.
+fn bytes_argument(bytes: &[u8]) -> Vec<u8> {
+    let mut out = uint_word(&BigUint::from(bytes.len())).to_vec();
+    out.extend(bytes);
+    out.resize(32 + bytes.len().div_ceil(32) * 32, 0);
+    out
+}
+
+/// `data`'s selector and its `N` argument words, or `None` where it is any
+/// other length: what a contract makes of bytes missing or left over is its
+/// own to say.
+pub(crate) fn arguments<const N: usize>(data: &[u8]) -> Option<([u8; 4], [&[u8]; N])> {
+    let (selector, words) = data.split_first_chunk::<4>()?;
+    let words: Vec<&[u8]> = words.chunks(32).collect();
+    (data.len() == 4 + N * 32).then_some((*selector, words.try_into().ok()?))
+}
+
+/// The address an argument word holds, or `None` where its upper bytes are
+/// not zero.
+pub(crate) fn address_argument(word: &[u8]) -> Option<EvmAddress> {
+    let (padding, address) = word.split_at_checked(12)?;
+    if padding.iter().any(|byte| *byte != 0) {
+        return None;
+    }
+    address.try_into().ok()
 }
 
 /// A word that counts bytes, or `None` past what memory holds.
@@ -472,6 +649,500 @@ fn address_word(address: &EvmAddress) -> [u8; 32] {
     let mut word = [0; 32];
     word[12..].copy_from_slice(address);
     word
+}
+
+/// A call a Safe makes to itself to change its owners or threshold
+/// (`OwnerManager.sol`, the same in 1.3.0 and 1.4.1). The contract keeps its
+/// owners as a list in which each names the next, so a call that takes one
+/// out names the owner before it, [`SENTINEL`] before the first.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum OwnerCall {
+    /// Puts `owner` first in the list.
+    Add {
+        owner: EvmAddress,
+        threshold: BigUint,
+    },
+    Remove {
+        previous: EvmAddress,
+        owner: EvmAddress,
+        threshold: BigUint,
+    },
+    /// Puts `new` where `old` was.
+    Swap {
+        previous: EvmAddress,
+        old: EvmAddress,
+        new: EvmAddress,
+    },
+    Threshold(BigUint),
+}
+
+impl OwnerCall {
+    /// The change `data` asks of the Safe, `None` where it is another
+    /// function's call. One whose arguments are not all there, or not
+    /// written as the ABI has them, is refused.
+    fn read(data: &[u8]) -> Result<Option<Self>, SendError> {
+        let read = match data.first_chunk::<4>() {
+            Some(&SEL_ADD_OWNER) => arguments::<2>(data).and_then(|(_, [owner, threshold])| {
+                Some(Self::Add {
+                    owner: address_argument(owner)?,
+                    threshold: BigUint::from_bytes_be(threshold),
+                })
+            }),
+            Some(&SEL_REMOVE_OWNER) => {
+                arguments::<3>(data).and_then(|(_, [previous, owner, threshold])| {
+                    Some(Self::Remove {
+                        previous: address_argument(previous)?,
+                        owner: address_argument(owner)?,
+                        threshold: BigUint::from_bytes_be(threshold),
+                    })
+                })
+            }
+            Some(&SEL_SWAP_OWNER) => arguments::<3>(data).and_then(|(_, [previous, old, new])| {
+                Some(Self::Swap {
+                    previous: address_argument(previous)?,
+                    old: address_argument(old)?,
+                    new: address_argument(new)?,
+                })
+            }),
+            Some(&SEL_CHANGE_THRESHOLD) => arguments::<1>(data)
+                .map(|(_, [threshold])| Self::Threshold(BigUint::from_bytes_be(threshold))),
+            _ => return Ok(None),
+        };
+        read.map(Some).ok_or_else(|| {
+            SendError::invalid(
+                "Spectra cannot read this change of the Safe's owners, so it does not sign it.",
+            )
+        })
+    }
+
+    fn data(&self) -> Vec<u8> {
+        let (selector, words) = match self {
+            Self::Add { owner, threshold } => (
+                SEL_ADD_OWNER,
+                vec![address_word(owner), uint_word(threshold)],
+            ),
+            Self::Remove {
+                previous,
+                owner,
+                threshold,
+            } => (
+                SEL_REMOVE_OWNER,
+                vec![
+                    address_word(previous),
+                    address_word(owner),
+                    uint_word(threshold),
+                ],
+            ),
+            Self::Swap { previous, old, new } => (
+                SEL_SWAP_OWNER,
+                vec![address_word(previous), address_word(old), address_word(new)],
+            ),
+            Self::Threshold(threshold) => (SEL_CHANGE_THRESHOLD, vec![uint_word(threshold)]),
+        };
+        let mut data = selector.to_vec();
+        data.extend(words.concat());
+        data
+    }
+}
+
+/// Refuse an owner no Safe takes (`GS203`): the zero address, the list's
+/// sentinel, and the Safe itself.
+fn refuse_owner(safe: &EvmAddress, owner: &EvmAddress) -> Result<(), SendError> {
+    if *owner == [0; 20] || *owner == SENTINEL || owner == safe {
+        return Err(SendError::refused(
+            "%@ cannot be an owner of this Safe.",
+            [address_text(owner)],
+        ));
+    }
+    Ok(())
+}
+
+/// A Safe's owners, in its list's order, and threshold, as the contract
+/// changes them.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct OwnerList {
+    safe: EvmAddress,
+    owners: Vec<EvmAddress>,
+    threshold: u64,
+}
+
+impl OwnerList {
+    fn of(safe: &EvmAddress, policy: &SafePolicy) -> Result<Self, SendError> {
+        Ok(Self {
+            safe: *safe,
+            owners: policy
+                .owners
+                .iter()
+                .map(|owner| parse_address(owner))
+                .collect::<Result<_, _>>()?,
+            threshold: policy.threshold,
+        })
+    }
+
+    /// The owner the list names before the one at `index`.
+    fn before(&self, index: usize) -> EvmAddress {
+        index
+            .checked_sub(1)
+            .and_then(|before| self.owners.get(before))
+            .copied()
+            .unwrap_or(SENTINEL)
+    }
+
+    /// Where the list has `owner` right after `previous`; anything else the
+    /// contract refuses (`GS205`).
+    fn position(&self, previous: &EvmAddress, owner: &EvmAddress) -> Result<usize, SendError> {
+        self.owners
+            .iter()
+            .position(|known| known == owner)
+            .filter(|index| self.before(*index) == *previous)
+            .ok_or_else(|| {
+                SendError::refused(
+                    "The Safe does not list %@ right after %@, so it would refuse this change of its owners.",
+                    [address_text(owner), address_text(previous)],
+                )
+            })
+    }
+
+    fn refuse_new(&self, owner: &EvmAddress) -> Result<(), SendError> {
+        refuse_owner(&self.safe, owner)?;
+        if self.owners.contains(owner) {
+            return Err(SendError::refused(
+                "%@ is already one of the Safe's owners, so the Safe would refuse this change.",
+                [address_text(owner)],
+            ));
+        }
+        Ok(())
+    }
+
+    fn set_threshold(&mut self, threshold: &BigUint) -> Result<(), SendError> {
+        self.threshold = u64::try_from(threshold)
+            .ok()
+            .filter(|threshold| (1..=self.owners.len() as u64).contains(threshold))
+            .ok_or_else(|| {
+                SendError::refused(
+                    "A threshold of %@ is not one the Safe's %@ owners can meet, so the Safe would refuse this change.",
+                    [threshold.to_string(), self.owners.len().to_string()],
+                )
+            })?;
+        Ok(())
+    }
+
+    /// Run `call` as the contract does, refused where it would revert.
+    fn run(&mut self, call: &OwnerCall) -> Result<(), SendError> {
+        match call {
+            OwnerCall::Add { owner, threshold } => {
+                self.refuse_new(owner)?;
+                self.owners.insert(0, *owner);
+                self.set_threshold(threshold)
+            }
+            OwnerCall::Remove {
+                previous,
+                owner,
+                threshold,
+            } => {
+                let index = self.position(previous, owner)?;
+                self.owners.remove(index);
+                self.set_threshold(threshold)
+            }
+            OwnerCall::Swap { previous, old, new } => {
+                self.refuse_new(new)?;
+                let index = self.position(previous, old)?;
+                self.owners[index] = *new;
+                Ok(())
+            }
+            OwnerCall::Threshold(threshold) => self.set_threshold(threshold),
+        }
+    }
+}
+
+/// The calls the Safe `safe` makes to itself to go from `policy` to `owners`
+/// and `threshold`, the fewest there are: an owner that leaves makes place
+/// for one that joins, the rest are added or removed, and the threshold goes
+/// with the last of those or, where there is none, in a call of its own. No
+/// owner that stays moves, and after every call the owners there are can
+/// meet the threshold.
+pub(crate) fn owner_changes(
+    safe: &EvmAddress,
+    policy: &SafePolicy,
+    owners: &[EvmAddress],
+    threshold: u64,
+    nonce: u64,
+) -> Result<Vec<SafeTx>, SendError> {
+    let mut list = OwnerList::of(safe, policy)?;
+    let leaving: Vec<EvmAddress> = list
+        .owners
+        .iter()
+        .filter(|owner| !owners.contains(owner))
+        .copied()
+        .collect();
+    let joining: Vec<EvmAddress> = owners
+        .iter()
+        .filter(|owner| !list.owners.contains(owner))
+        .copied()
+        .collect();
+    let swaps = leaving.len().min(joining.len());
+    let mut calls = Vec::new();
+    let mut run = |list: &mut OwnerList, call: OwnerCall| {
+        list.run(&call)?;
+        calls.push(SafeTx::call(*safe, 0, call.data(), nonce));
+        Ok::<_, SendError>(())
+    };
+    let previous = |list: &OwnerList, owner: &EvmAddress| {
+        list.owners
+            .iter()
+            .position(|known| known == owner)
+            .map_or(SENTINEL, |index| list.before(index))
+    };
+    for (old, new) in leaving.iter().zip(&joining) {
+        let call = OwnerCall::Swap {
+            previous: previous(&list, old),
+            old: *old,
+            new: *new,
+        };
+        run(&mut list, call)?;
+    }
+    let added = &joining[swaps..];
+    for (index, owner) in added.iter().enumerate() {
+        // Until the last has joined, there may be too few owners for the
+        // threshold asked for.
+        let threshold = if index + 1 == added.len() {
+            threshold
+        } else {
+            list.threshold
+        };
+        let call = OwnerCall::Add {
+            owner: *owner,
+            threshold: BigUint::from(threshold),
+        };
+        run(&mut list, call)?;
+    }
+    for owner in &leaving[swaps..] {
+        let call = OwnerCall::Remove {
+            previous: previous(&list, owner),
+            owner: *owner,
+            threshold: BigUint::from(threshold),
+        };
+        run(&mut list, call)?;
+    }
+    if list.threshold != threshold {
+        run(&mut list, OwnerCall::Threshold(BigUint::from(threshold)))?;
+    }
+    if calls.is_empty() {
+        return Err(SendError::invalid(
+            "The account already has these signers and this threshold.",
+        ));
+    }
+    Ok(calls)
+}
+
+/// The policy the Safe `safe` has once it ran `calls` under `policy`, `None`
+/// where none of them changes it. Refused: a change the contract would
+/// revert, and any other call that carries data to the Safe itself.
+fn policy_after(
+    safe: &EvmAddress,
+    policy: &SafePolicy,
+    calls: &[SafeTx],
+) -> Result<Option<SafePolicy>, SendError> {
+    let mut list = OwnerList::of(safe, policy)?;
+    let mut changes = false;
+    for tx in calls
+        .iter()
+        .filter(|call| call.to == *safe && !call.data.is_empty())
+    {
+        let call = OwnerCall::read(&tx.data)?.ok_or_else(|| undecoded_change(&tx.data))?;
+        if tx.value != BigUint::ZERO {
+            return Err(SendError::invalid(
+                "A change of the Safe's owners takes no payment, so the Safe would refuse this one.",
+            ));
+        }
+        list.run(&call)?;
+        changes = true;
+    }
+    Ok(changes.then(|| SafePolicy {
+        version: policy.version.clone(),
+        owners: list.owners.iter().map(address_text).collect(),
+        threshold: list.threshold,
+    }))
+}
+
+/// Why a call to the Safe itself that is no change of its owners is not
+/// signed: what it would do, where its function is known. Any data the Safe
+/// has no function for reaches its fallback handler as the Safe.
+fn undecoded_change(data: &[u8]) -> SendError {
+    SendError::invalid(match data.first_chunk::<4>() {
+        Some(&SEL_ENABLE_MODULE) => {
+            "This enables a module, which could then move the Safe's funds without its owners' signatures; Spectra does not sign one."
+        }
+        Some(&SEL_DISABLE_MODULE) => {
+            "This disables one of the Safe's modules; Spectra does not sign one."
+        }
+        Some(&SEL_SET_GUARD) => {
+            "This sets the Safe's guard, a contract that could block every later transaction; Spectra does not sign one."
+        }
+        Some(&SEL_SET_FALLBACK_HANDLER) => {
+            "This sets the Safe's fallback handler, a contract that answers for the Safe, signature checks included; Spectra does not sign one."
+        }
+        _ => {
+            "Spectra does not decode this call to the Safe itself, which could change who controls it, so it does not sign it."
+        }
+    })
+}
+
+/// One of the official contracts a Safe is deployed with.
+pub(crate) struct OfficialContract {
+    address: &'static str,
+    /// Keccak-256 of its code.
+    pub code_hash: &'static str,
+}
+
+impl OfficialContract {
+    pub(crate) fn address(&self) -> EvmAddress {
+        constant_address(self.address)
+    }
+}
+
+/// The version a Safe is deployed at, with its canonical contracts as
+/// `safe-deployments` 1.37.63 lists them.
+pub(crate) const DEPLOYED_VERSION: &str = "1.4.1";
+/// `SafeProxyFactory`.
+pub(crate) const PROXY_FACTORY: OfficialContract = OfficialContract {
+    address: "4e1dcf7ad4e460cfd30791ccc4f9c8a4f820ec67",
+    code_hash: "50c3cdc4074750a7a974204a716c999edd37482f907608d960b2b025ee0b3317",
+};
+/// `CompatibilityFallbackHandler`.
+const FALLBACK_HANDLER: OfficialContract = OfficialContract {
+    address: "fd0732dc9e303f09fcef3a7388ad10a83459ec99",
+    code_hash: "7c6007a5d711cea8dfd5d91f5940ec29c7f200fe511eb1fc1397b367af3c42f9",
+};
+/// `Safe`.
+const SAFE_SINGLETON: OfficialContract = OfficialContract {
+    address: "41675c099f32341bf84bfc5382af534df5c7461a",
+    code_hash: "1fe2df852ba3299d6534ef416eefa406e56ced995bca886ab7a553e6d0c5e1c4",
+};
+/// `SafeL2`, which logs each transaction whole.
+const SAFE_L2_SINGLETON: OfficialContract = OfficialContract {
+    address: "29fcb43b46531bca003ddc8fcb67ffe91900c762",
+    code_hash: "b1f926978a0f44a2c0ec8fe822418ae969bd8c3f18d61e5103100339894f81ff",
+};
+/// Keccak-256 of the code that creates a proxy: the factory's
+/// `proxyCreationCode()`, then the singleton's address in a word.
+const SAFE_INIT_CODE_HASH: &str =
+    "76733d705f71b79841c0ee960a0ca880f779cde7ef446c989e6d23efc0a4adfb";
+const SAFE_L2_INIT_CODE_HASH: &str =
+    "e298282cefe913ab5d282047161268a8222e4bd4ed106300c547894bbefd31ee";
+/// What protocol-kit hashes with the chain id's digits for a salt nonce.
+const SALT_NONCE_SEED: &str = "0xb1073742015cbcf5a3a4d9d1ae33ecf619439710b89475f92e2abd2117e90f90";
+
+/// A new Safe of the network `chain_id`, as protocol-kit 6.1.2 deploys one
+/// where it is told the owners and threshold alone: `Safe` on Ethereum and
+/// `SafeL2` elsewhere, the official fallback handler, no module, no payment
+/// to whoever deploys it, and the network's own salt nonce. Its address
+/// commits to all of it, so the same owners, in the same order, and
+/// threshold are always the same Safe.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct SafeDeployment {
+    chain_id: u64,
+    owners: Vec<EvmAddress>,
+    threshold: u64,
+}
+
+impl SafeDeployment {
+    /// Refused where the contract's `setup` would revert.
+    pub(crate) fn new(chain_id: u64, owners: &[String], threshold: u64) -> Result<Self, SendError> {
+        let owners: Vec<EvmAddress> = owners
+            .iter()
+            .map(|owner| parse_address(owner))
+            .collect::<Result<_, _>>()?;
+        let deployment = Self {
+            chain_id,
+            owners,
+            threshold,
+        };
+        let mut list = OwnerList {
+            safe: deployment.address(),
+            owners: Vec::new(),
+            threshold: 0,
+        };
+        for owner in &deployment.owners {
+            list.refuse_new(owner)?;
+            list.owners.push(*owner);
+        }
+        list.set_threshold(&BigUint::from(threshold))?;
+        Ok(deployment)
+    }
+
+    pub(crate) fn owners(&self) -> Vec<String> {
+        self.owners.iter().map(address_text).collect()
+    }
+
+    fn on_ethereum(&self) -> bool {
+        self.chain_id == 1
+    }
+
+    fn singleton(&self) -> OfficialContract {
+        if self.on_ethereum() {
+            SAFE_SINGLETON
+        } else {
+            SAFE_L2_SINGLETON
+        }
+    }
+
+    /// The contracts it relies on: the factory, the singleton its proxy
+    /// delegates to and the fallback handler.
+    pub(crate) fn contracts(&self) -> [OfficialContract; 3] {
+        [PROXY_FACTORY, self.singleton(), FALLBACK_HANDLER]
+    }
+
+    /// `setup`'s call, which the factory makes on the new proxy.
+    fn initializer(&self) -> Vec<u8> {
+        let word = |number: usize| uint_word(&BigUint::from(number));
+        let owners = self.owners.len();
+        let mut data = SEL_SETUP.to_vec();
+        data.extend(word(8 * 32));
+        data.extend(uint_word(&BigUint::from(self.threshold)));
+        // Nothing is delegated to while it is set up: `to`, with empty data.
+        data.extend(address_word(&[0; 20]));
+        data.extend(word((8 + 1 + owners) * 32));
+        data.extend(address_word(&FALLBACK_HANDLER.address()));
+        // `paymentToken`, `payment` and `paymentReceiver`.
+        data.extend([0u8; 3 * 32]);
+        data.extend(word(owners));
+        data.extend(self.owners.iter().flat_map(address_word));
+        data.extend(bytes_argument(&[]));
+        data
+    }
+
+    fn salt_nonce(&self) -> [u8; 32] {
+        keccak256(format!("{SALT_NONCE_SEED}{}", self.chain_id).as_bytes())
+    }
+
+    /// `createProxyWithNonce`'s call to [`PROXY_FACTORY`].
+    pub(crate) fn calldata(&self) -> Vec<u8> {
+        let mut data = SEL_CREATE_PROXY.to_vec();
+        data.extend(address_word(&self.singleton().address()));
+        data.extend(uint_word(&BigUint::from(3u32 * 32)));
+        data.extend(self.salt_nonce());
+        data.extend(bytes_argument(&self.initializer()));
+        data
+    }
+
+    /// The address the factory creates the proxy at (`CREATE2`), its salt
+    /// `keccak256(keccak256(initializer) ‖ saltNonce)`.
+    pub(crate) fn address(&self) -> EvmAddress {
+        let init_code_hash = if self.on_ethereum() {
+            SAFE_INIT_CODE_HASH
+        } else {
+            SAFE_L2_INIT_CODE_HASH
+        };
+        let salt = keccak256(&[keccak256(&self.initializer()), self.salt_nonce()].concat());
+        let mut created = vec![0xff];
+        created.extend(PROXY_FACTORY.address());
+        created.extend(salt);
+        created.extend(hex::decode(init_code_hash).expect("constant"));
+        let mut address = [0; 20];
+        address.copy_from_slice(&keccak256(&created)[12..]);
+        address
+    }
 }
 
 /// The owner a 65-byte signature of `hash` recovers to: plain ECDSA over
@@ -529,6 +1200,8 @@ pub(crate) struct SafeReview {
     /// The owners whose valid signature the session carries, ascending,
     /// each with its signature.
     pub signatures: Vec<(EvmAddress, Vec<u8>)>,
+    /// The policy the Safe has once it ran this, where it changes it.
+    pub change: Option<SafePolicy>,
 }
 
 impl SafeReview {
@@ -550,8 +1223,9 @@ impl SafeReview {
 /// `data` as the Safe `safe` on `chain_id` under `policy`: refused for
 /// another Safe, network or version, a delegate call but one that runs a
 /// batch of plain calls ([`SafeTx::calls`]), a call carrying data to the Safe
-/// itself, a gas refund, a signature that is not a valid one by an owner, or
-/// an owner twice.
+/// itself but a change of its owners the contract would take
+/// ([`policy_after`]), a gas refund, a signature that is not a valid one by
+/// an owner, or an owner twice.
 pub(crate) fn review(
     policy: &SafePolicy,
     safe: &EvmAddress,
@@ -569,18 +1243,7 @@ pub(crate) fn review(
         ));
     }
     let tx = data.transaction.parse()?;
-    // What changes a Safe's owners, threshold, modules, guard or fallback
-    // handler is the Safe calling itself, and any other data sent to it
-    // reaches its fallback handler as the Safe. Core builds no such call.
-    if tx
-        .calls()?
-        .iter()
-        .any(|call| call.to == *safe && !call.data.is_empty())
-    {
-        return Err(SendError::invalid(
-            "A call to the Safe itself can change its owners, threshold, modules, guard or fallback handler; Spectra does not sign one.",
-        ));
-    }
+    let change = policy_after(safe, policy, &tx.calls()?)?;
     // A gas refund is a second payment the Safe makes on execution:
     // `(gasUsed + baseGas) * gasPrice` of `gasToken` to `refundReceiver`,
     // which a review of `to`, `value` and `data` alone does not show.
@@ -624,6 +1287,7 @@ pub(crate) fn review(
         tx,
         hash,
         signatures,
+        change,
     })
 }
 

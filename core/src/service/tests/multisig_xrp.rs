@@ -14,6 +14,11 @@ use std::sync::Mutex;
 use wiremock::{Mock, MockServer, Request, ResponseTemplate, matchers::any};
 
 const DISABLE_MASTER: u64 = 0x0010_0000;
+/// The third account of the fixture's list, which no wallet here holds.
+const THIRD: &str = "rN7n7otQDd6FczFgLdSqtcsAUxDkw6fzRH";
+/// Ripple USD, which the token list names, and its issuer.
+const RLUSD_ISSUER: &str = "rMxCKbEDwqr76QuheSUMdEGf4B9xJ8m5De";
+const RLUSD: &str = "524C555344000000000000000000000000000000.rMxCKbEDwqr76QuheSUMdEGf4B9xJ8m5De";
 
 fn fixture() -> Value {
     serde_json::from_str(include_str!("../../../tests/fixtures/xrp-multisig.json")).unwrap()
@@ -30,11 +35,12 @@ fn recipient() -> String {
         .to_string()
 }
 
-/// What the loopback node holds: the account's flags, sequence and list
-/// quorum, its balance in the validated ledger (the open ledger's stays the
+/// What the loopback node holds: the account's flags, regular key, sequence
+/// and list, its balance in the validated ledger (the open ledger's stays the
 /// fixture's), the open ledger and its fee, each signer's own flags, every
 /// method asked, the blobs submitted, the id a submission is accepted as,
-/// unanswered without one, and what `tx` finds.
+/// unanswered without one, and what `tx` finds. `issuer` is Ripple USD's
+/// issuer's account root and `lines` each holder's trust line to it.
 struct Ledger {
     v2: bool,
     flags: u64,
@@ -43,8 +49,12 @@ struct Ledger {
     ledger: u64,
     fee: u64,
     quorum: u64,
+    listed: bool,
+    regular_key: Option<String>,
     signer_flags: HashMap<String, u64>,
     recipient_absent: bool,
+    issuer: Value,
+    lines: HashMap<String, Value>,
     methods: Vec<String>,
     submitted: Vec<String>,
     accepted: Option<String>,
@@ -72,7 +82,26 @@ fn account_info(live: &Ledger, validated: bool) -> Value {
         &mut result["account_data"]["signer_lists"][0]
     };
     list["SignerQuorum"] = json!(live.quorum);
+    if !live.listed {
+        result["account_data"]["OwnerCount"] = json!(0);
+        let lists = if live.v2 {
+            &mut result["signer_lists"]
+        } else {
+            &mut result["account_data"]["signer_lists"]
+        };
+        *lists = json!([]);
+    }
+    if let Some(regular) = &live.regular_key {
+        result["account_data"]["RegularKey"] = json!(regular);
+    }
     result
+}
+
+/// A holder's trust line to Ripple USD's issuer, as `account_lines` lists
+/// it.
+fn line(balance: &str) -> Value {
+    json!({"account": RLUSD_ISSUER, "currency": &RLUSD[..40], "balance": balance,
+        "limit": "1000", "limit_peer": "0"})
 }
 
 async fn node(v2: bool) -> (MockServer, Arc<Mutex<Ledger>>) {
@@ -85,8 +114,13 @@ async fn node(v2: bool) -> (MockServer, Arc<Mutex<Ledger>>) {
         ledger: 94_999_990,
         fee: 10,
         quorum: 2,
+        listed: true,
+        regular_key: None,
         signer_flags: HashMap::new(),
         recipient_absent: false,
+        issuer: json!({"Account": RLUSD_ISSUER, "Balance": "100000000", "Flags": 0,
+            "OwnerCount": 0, "Sequence": 1}),
+        lines: HashMap::from([(account.clone(), line("100")), (recipient(), line("10"))]),
         methods: Vec::new(),
         submitted: Vec::new(),
         accepted: None,
@@ -108,6 +142,13 @@ async fn node(v2: bool) -> (MockServer, Arc<Mutex<Ledger>>) {
                     "seq": live.ledger - 1, "reserve_base": 1_000_000, "reserve_inc": 200_000}}}),
                 "account_info" if params["account"] == account.as_str() => {
                     account_info(&live, params["ledger_index"] == "validated")
+                }
+                "account_info" if params["account"] == RLUSD_ISSUER => {
+                    json!({"account_data": live.issuer, "ledger_current_index": live.ledger})
+                }
+                "account_lines" => {
+                    let lines = live.lines.get(params["account"].as_str().unwrap());
+                    json!({"lines": lines.into_iter().collect::<Vec<_>>()})
                 }
                 "account_info"
                     if live.recipient_absent && params["account"] == recipient().as_str() =>
@@ -228,6 +269,7 @@ async fn wallets_at(
 
 fn spend() -> MultisigSpend {
     MultisigSpend {
+        asset: None,
         to_address: recipient(),
         amount: "1".into(),
         fee_rate: None,
@@ -366,6 +408,7 @@ async fn a_session_that_cannot_create_its_destination_is_refused() {
     let (service, _server, live, _database) = wallets(false).await;
     live.lock().unwrap().recipient_absent = true;
     let below = MultisigSpend {
+        asset: None,
         amount: "0.999999".into(),
         ..spend()
     };
@@ -554,6 +597,7 @@ async fn funds_and_the_destination_are_read_again_before_each_signature_and_the_
         .create_multisig(
             "p0".into(),
             MultisigSpend {
+                asset: None,
                 amount: "0.5".into(),
                 ..spend()
             },
@@ -574,9 +618,9 @@ async fn funds_and_the_destination_are_read_again_before_each_signature_and_the_
 async fn an_imported_payment_is_held_to_the_fee_ceiling_and_the_funds() {
     let (service, _server, live, _database) = wallets(false).await;
     let created = service.create_multisig("p0".into(), spend()).await.unwrap();
-    let (mut payment, _) = xrp::decode(&hex::decode(&created.data).unwrap()).unwrap();
+    let (mut payment, unsigned) = xrp::decode(&hex::decode(&created.data).unwrap()).unwrap();
     payment.fee_drops = MAX_FEE_DROPS + 1;
-    let inflated = hex::encode_upper(payment.blob(&[]).unwrap());
+    let inflated = hex::encode_upper(payment.blob(&unsigned).unwrap());
     let refusal = service
         .import_multisig("p0".into(), inflated.clone())
         .await
@@ -805,6 +849,7 @@ async fn a_session_paying_no_one_or_itself_is_not_built() {
             .create_multisig(
                 "p0".into(),
                 MultisigSpend {
+                    asset: None,
                     to_address: to,
                     ..spend()
                 },
@@ -829,6 +874,7 @@ async fn a_session_whose_fee_is_a_tenth_of_its_payment_says_so() {
             .create_multisig(
                 "p0".into(),
                 MultisigSpend {
+                    asset: None,
                     amount: amount.into(),
                     ..spend()
                 },
@@ -851,4 +897,471 @@ async fn a_session_whose_fee_is_a_tenth_of_its_payment_says_so() {
         assert_eq!(stated, [("0.00004", amount, "XRP")][..usize::from(warns)]);
         service.discard_multisig(session.id).await.unwrap();
     }
+}
+
+fn token_spend(amount: &str) -> MultisigSpend {
+    MultisigSpend {
+        asset: Some(RLUSD.into()),
+        amount: amount.into(),
+        ..spend()
+    }
+}
+
+/// A payment of an issued currency carries the amount and, where the issuer
+/// takes a fee on each transfer, the most that leaves the account; both are
+/// read back from the transaction, in the token's unit, and its two
+/// signatures submit it.
+#[tokio::test]
+async fn an_issued_currency_is_paid_with_its_issuers_fee_on_top() {
+    let (service, _server, live, _database) = wallets(false).await;
+    let plain = service
+        .create_multisig("p0".into(), token_spend("2.5"))
+        .await
+        .unwrap();
+    let [output] = plain.outputs.as_slice() else {
+        panic!("{plain:?}");
+    };
+    assert_eq!(output.address, recipient());
+    assert_eq!(output.asset.as_deref(), Some(RLUSD));
+    assert_eq!(output.value, "2500000000000000");
+    assert_eq!(output.amount.as_deref(), Some("2.5"));
+    assert_eq!(output.symbol.as_deref(), Some("RLUSD"));
+    assert_eq!(output.memo.as_deref(), Some("7"));
+    assert!(output.warnings.is_empty());
+    assert_eq!(plain.fee, "40");
+    assert_eq!(plain.change, None);
+
+    live.lock().unwrap().issuer["TransferRate"] = json!(1_002_000_000);
+    let session = service
+        .create_multisig("p0".into(), token_spend("2.5"))
+        .await
+        .unwrap();
+    let [output] = session.outputs.as_slice() else {
+        panic!("{session:?}");
+    };
+    assert_eq!(output.amount.as_deref(), Some("2.5"));
+    assert_eq!(
+        output.warnings[0].to_string(),
+        "Up to 2.505 of the token leaves the account: its issuer takes a fee on each transfer."
+    );
+    // The first was planned under another fee: it is signed no more.
+    let refusal = sign(&service, &plain, "p1").await.unwrap_err().to_string();
+    assert!(refusal.contains("issuer fee changed"), "{refusal}");
+    let by_p1 = sign(&service, &session, "p1").await.unwrap();
+    let complete = sign(&service, &by_p1, "p2").await.unwrap();
+    live.lock().unwrap().accepted = Some(complete.transaction_id.clone());
+    let sent = service.submit_multisig(session.id).await.unwrap();
+    assert_eq!(sent.submitted_txid, Some(complete.transaction_id));
+    assert_eq!(live.lock().unwrap().submitted, [complete.data]);
+}
+
+/// What an ordinary send of a token is refused for, a session is: no trust
+/// line on either side, a freeze, a missing authorization, a recipient's
+/// limit, too small a balance with the issuer's fee, an amount the ledger
+/// or its fifteen places cannot hold, and a token the wallet does not
+/// track. Each is read again before a signature and the submission.
+#[tokio::test]
+async fn a_token_payment_the_ledger_would_fail_is_refused() {
+    let (service, _server, live, _database) = wallets(false).await;
+    let build = |amount: &str| service.create_multisig("p0".into(), token_spend(amount));
+    let session = build("2.5").await.unwrap();
+    let account = key("p0", "address");
+    type Change = Box<dyn Fn(&mut Ledger)>;
+    let set = |holder: &str, field: &'static str, value: Value| -> Change {
+        let holder = holder.to_string();
+        Box::new(move |ledger| ledger.lines.get_mut(&holder).unwrap()[field] = value.clone())
+    };
+    let drop_line = |holder: &str| -> Change {
+        let holder = holder.to_string();
+        Box::new(move |ledger| {
+            ledger.lines.remove(&holder);
+        })
+    };
+    let authorizes: Change = Box::new(|ledger| ledger.issuer["Flags"] = json!(0x0004_0000));
+    let cases: Vec<(Change, &str)> = vec![
+        (
+            drop_line(&account),
+            "This wallet has no trust line for the token",
+        ),
+        (
+            drop_line(&recipient()),
+            "The recipient has no trust line for the token",
+        ),
+        (
+            set(&account, "freeze_peer", json!(true)),
+            "The token's issuer has frozen it for this wallet",
+        ),
+        (
+            set(&recipient(), "limit", json!("12.4")),
+            "The recipient's trust line limit leaves no room for this amount",
+        ),
+        (
+            set(&account, "balance", json!("2.4")),
+            "Insufficient token balance",
+        ),
+        (
+            authorizes,
+            "The token's issuer has not authorized this wallet to hold it",
+        ),
+    ];
+    for (change, expected) in cases {
+        let (lines, issuer) = {
+            let ledger = live.lock().unwrap();
+            (ledger.lines.clone(), ledger.issuer.clone())
+        };
+        change(&mut live.lock().unwrap());
+        let refusals = [
+            build("2.5").await.unwrap_err(),
+            sign(&service, &session, "p1").await.unwrap_err(),
+            service
+                .import_multisig("p0".into(), session.data.clone())
+                .await
+                .unwrap_err(),
+        ];
+        assert_eq!(refusals.map(|refusal| refusal.to_string()), [expected; 3]);
+        let mut ledger = live.lock().unwrap();
+        (ledger.lines, ledger.issuer) = (lines, issuer);
+    }
+    for (amount, expected) in [
+        ("0", "at most 16 significant digits"),
+        ("1.23456789012345678", "at most 16 significant digits"),
+        ("0.0000000000000001", "more than the 15 decimal places"),
+    ] {
+        let refusal = build(amount).await.unwrap_err().to_string();
+        assert!(refusal.contains(expected), "{amount}: {refusal}");
+    }
+    let other = format!("USD.{RLUSD_ISSUER}");
+    let untracked = MultisigSpend {
+        asset: Some(other.clone()),
+        ..token_spend("1")
+    };
+    let expected = format!(
+        "{other} on {} is not a token this wallet tracks",
+        Chain::Xrp.chain_display_name()
+    );
+    let refusal = service.create_multisig("p0".into(), untracked).await;
+    assert_eq!(refusal.unwrap_err().to_string(), expected);
+    // So is a payment of one another signer wrote.
+    let (mut payment, unsigned) = xrp::decode(&hex::decode(&session.data).unwrap()).unwrap();
+    let XrpAction::Payment { amount, .. } = &mut payment.action else {
+        panic!("a payment");
+    };
+    let PaymentAmount::Issued(amount) = amount else {
+        panic!("an issued currency");
+    };
+    amount.issue = crate::registry::xrpl_amount::XrplIssue::parse(&other).unwrap();
+    let data = hex::encode_upper(payment.blob(&unsigned).unwrap());
+    let refusal = service.import_multisig("p0".into(), data).await;
+    assert_eq!(refusal.unwrap_err().to_string(), expected);
+}
+
+fn signer_change(signers: &[(&str, u64)], threshold: u64) -> MultisigSignerChange {
+    MultisigSignerChange {
+        permission: None,
+        signers: signers
+            .iter()
+            .map(|(signer, weight)| MultisigSignerWeight {
+                signer: signer.to_string(),
+                weight: *weight,
+            })
+            .collect(),
+        threshold,
+        high_threshold: None,
+        expires_in_secs: None,
+    }
+}
+
+fn warnings(session: &MultisigSession) -> Vec<String> {
+    let change = session.change.as_ref().expect("a signer change");
+    change.warnings.iter().map(ToString::to_string).collect()
+}
+
+/// The account's list signs its own replacement: the review reads the list
+/// before and after from the transaction, and the submission is recorded as
+/// a change of signers.
+#[tokio::test]
+async fn a_signer_list_is_replaced_by_its_own_signers() {
+    let (service, _server, live, _database) = wallets(false).await;
+    live.lock().unwrap().regular_key = Some(RLUSD_ISSUER.into());
+    let (p1, p2, new) = (key("p1", "address"), key("p2", "address"), recipient());
+    let session = service
+        .create_multisig_signer_change("p0".into(), signer_change(&[(&p2, 2), (&new, 1)], 2))
+        .await
+        .unwrap();
+    assert!(session.outputs.is_empty());
+    assert_eq!((session.threshold, session.fee.as_str()), (2, "40"));
+    let change = session.change.as_ref().unwrap();
+    let [list] = change.permissions.as_slice() else {
+        panic!("{change:?}");
+    };
+    assert_eq!(list.name, SIGNER_LIST);
+    assert_eq!((list.threshold_before, list.threshold), (Some(2), Some(2)));
+    let mut weights: Vec<_> = list
+        .signers
+        .iter()
+        .map(|signer| (signer.signer.as_str(), signer.weight_before, signer.weight))
+        .collect();
+    weights.sort_unstable();
+    let mut expected = [
+        (p1.as_str(), 1, 0),
+        (THIRD, 2, 0),
+        (p2.as_str(), 1, 2),
+        (new.as_str(), 0, 1),
+    ];
+    expected.sort_unstable();
+    assert_eq!(weights, expected);
+    // The master key is disabled, so only the regular key signs beside it.
+    let warned = warnings(&session);
+    assert_eq!(
+        warned[0],
+        format!("The account's regular key, {RLUSD_ISSUER}, still signs for it alone.")
+    );
+    assert!(!warned.iter().any(|warning| warning.contains("master key")));
+
+    let by_p1 = sign(&service, &session, "p1").await.unwrap();
+    let complete = sign(&service, &by_p1, "p2").await.unwrap();
+    assert!(complete.complete);
+    let (transaction, _) = xrp::decode(&hex::decode(&complete.data).unwrap()).unwrap();
+    assert_eq!(
+        transaction.action,
+        XrpAction::SignerList {
+            quorum: 2,
+            entries: vec![
+                (crate::send::xrp::account_id(&p2).unwrap(), 2),
+                (crate::send::xrp::account_id(&new).unwrap(), 1),
+            ],
+        }
+    );
+    live.lock().unwrap().accepted = Some(complete.transaction_id.clone());
+    service.submit_multisig(session.id.clone()).await.unwrap();
+    assert_eq!(live.lock().unwrap().submitted, [complete.data]);
+    let record = service.history_record(&session.id).await.unwrap().unwrap();
+    assert_eq!(
+        record.kind,
+        crate::store::wallet_domain::TransactionKind::ChangeSigners
+    );
+}
+
+/// An account with no list yet gets its first one signed by its own key
+/// alone, for one signature's fee: another wallet, on the new list or not,
+/// cannot sign it, and no payment is built there. The master key goes on
+/// signing alone, which the review says.
+#[tokio::test]
+async fn a_first_signer_list_is_signed_by_the_accounts_own_key() {
+    for v2 in [false, true] {
+        let (service, _server, live, _database) = wallets(v2).await;
+        {
+            let mut ledger = live.lock().unwrap();
+            ledger.listed = false;
+            ledger.flags = 0;
+        }
+        let refusal = service.create_multisig("p0".into(), spend()).await;
+        assert_eq!(
+            refusal.unwrap_err().to_string(),
+            "This account has no signer list: its own key signs for it alone."
+        );
+        let (p1, p2) = (key("p1", "address"), key("p2", "address"));
+        let asked = signer_change(&[(&p1, 1), (&p2, 1)], 2);
+        let session = service
+            .create_multisig_signer_change("p0".into(), asked)
+            .await
+            .unwrap();
+        assert_eq!((session.threshold, session.fee.as_str()), (1, "10"));
+        let own: Vec<_> = session
+            .signers
+            .iter()
+            .map(|signer| (signer.signer.clone(), signer.wallet_id.as_deref()))
+            .collect();
+        assert_eq!(own, [(key("p0", "address"), Some("p0"))]);
+        let list = &session.change.as_ref().unwrap().permissions[0];
+        assert_eq!((list.threshold_before, list.threshold), (None, Some(2)));
+        assert_eq!(
+            warnings(&session)[0],
+            "The account's master key still signs for it alone."
+        );
+        let refusal = sign(&service, &session, "p1").await.unwrap_err();
+        assert_eq!(
+            refusal.to_string(),
+            "p1 cannot sign this: the account has no signer list yet, so only its own key does."
+        );
+        let refusal = service.submit_multisig(session.id.clone()).await;
+        assert_eq!(
+            refusal.unwrap_err().to_string(),
+            "The account's own key has not signed the session yet."
+        );
+        let complete = sign(&service, &session, "p0").await.unwrap();
+        assert!(complete.complete);
+        assert_eq!(complete.review_digest, session.review_digest);
+        let refusal = sign(&service, &complete, "p0").await.unwrap_err();
+        assert_eq!(
+            refusal.to_string(),
+            "This signer already signed the session."
+        );
+        // The signed copy reads back as the same session.
+        service.discard_multisig(session.id).await.unwrap();
+        let unsigned = service
+            .import_multisig("p0".into(), session.data.clone())
+            .await
+            .unwrap();
+        assert!(!unsigned.complete);
+        let joined = service
+            .import_multisig("p0".into(), complete.data.clone())
+            .await
+            .unwrap();
+        assert_eq!(joined.id, unsigned.id);
+        assert_eq!(
+            (joined.data, joined.complete),
+            (complete.data.clone(), true)
+        );
+        live.lock().unwrap().accepted = Some(complete.transaction_id.clone());
+        let sent = service.submit_multisig(joined.id).await.unwrap();
+        assert_eq!(sent.submitted_txid, Some(complete.transaction_id));
+    }
+}
+
+/// Removing the list is refused where nobody could sign for the account
+/// afterwards, and says who does where someone can.
+#[tokio::test]
+async fn a_signer_list_is_removed_only_where_another_key_signs() {
+    let (service, _server, live, _database) = wallets(false).await;
+    let remove = || service.create_multisig_signer_change("p0".into(), signer_change(&[], 0));
+    let refusal = remove().await.unwrap_err().to_string();
+    assert_eq!(
+        refusal,
+        "The account's master key is disabled and it has no regular key: without its signer list no one could sign for it."
+    );
+    live.lock().unwrap().flags = 0;
+    let session = remove().await.unwrap();
+    let list = &session.change.as_ref().unwrap().permissions[0];
+    assert_eq!((list.threshold_before, list.threshold), (Some(2), None));
+    assert_eq!(
+        warnings(&session),
+        [
+            "With its signer list removed, only the account's own keys sign for it.",
+            "The account's master key still signs for it alone.",
+        ]
+    );
+    // The key it leaves was disabled since: no one signs the removal.
+    live.lock().unwrap().flags = DISABLE_MASTER;
+    let refusal = sign(&service, &session, "p1")
+        .await
+        .unwrap_err()
+        .to_string();
+    assert_eq!(
+        refusal,
+        "The account's master or regular key changed since this session was built; build it again."
+    );
+    let refusal = service
+        .import_multisig("p0".into(), session.data.clone())
+        .await;
+    assert!(
+        refusal
+            .unwrap_err()
+            .to_string()
+            .contains("without its signer list no one")
+    );
+    live.lock().unwrap().flags = 0;
+    // Removing it needs no more than the fee, which frees a reserve.
+    live.lock().unwrap().balance = 39;
+    let refusal = sign(&service, &session, "p1")
+        .await
+        .unwrap_err()
+        .to_string();
+    assert_eq!(refusal, "Insufficient XRP for the network fee");
+    live.lock().unwrap().balance = 40;
+    let by_p1 = sign(&service, &session, "p1").await.unwrap();
+    assert!(sign(&service, &by_p1, "p2").await.unwrap().complete);
+}
+
+/// A change the ledger refuses, one that changes nothing, and one no key
+/// here signs are not built: the account on its own list, the list as it
+/// is, a list removed where there is none, a permission a list is not, an
+/// account whose master key is disabled without one, and a balance short of
+/// the reserve a list locks.
+#[tokio::test]
+async fn a_signer_change_that_cannot_be_made_is_refused() {
+    let (service, _server, live, _database) = wallets(false).await;
+    let (p0, p1, p2) = (
+        key("p0", "address"),
+        key("p1", "address"),
+        key("p2", "address"),
+    );
+    let ask = |change: MultisigSignerChange| {
+        let service = service.clone();
+        async move {
+            service
+                .create_multisig_signer_change("p0".into(), change)
+                .await
+                .map_err(|refusal| refusal.to_string())
+        }
+    };
+    assert_eq!(
+        ask(signer_change(&[(&p0, 1), (&p1, 1)], 2))
+            .await
+            .unwrap_err(),
+        "An account cannot be a signer on its own signer list."
+    );
+    // In whatever order it is named.
+    assert_eq!(
+        ask(signer_change(&[(THIRD, 2), (&p2, 1), (&p1, 1)], 2))
+            .await
+            .unwrap_err(),
+        "The account already has these signers and this threshold."
+    );
+    let named = MultisigSignerChange {
+        permission: Some("master key".into()),
+        ..signer_change(&[(&p1, 1)], 1)
+    };
+    assert_eq!(
+        ask(named).await.unwrap_err(),
+        "The account has no permission named master key to change."
+    );
+    let new = || signer_change(&[(&p1, 1), (&p2, 1)], 2);
+    // A list in place of one already held needs no further reserve: 1 XRP,
+    // one object's 0.2, and the 40-drop fee.
+    let short = |needed: &str| {
+        format!(
+            "The account needs {needed} XRP to keep a signer list: its reserve with the list, and the network fee."
+        )
+    };
+    live.lock().unwrap().balance = 1_200_039;
+    assert_eq!(ask(new()).await.unwrap_err(), short("1.20004"));
+    live.lock().unwrap().balance = 1_200_040;
+    ask(new()).await.unwrap();
+
+    live.lock().unwrap().listed = false;
+    assert_eq!(
+        ask(new()).await.unwrap_err(),
+        "The account's master key is disabled and it has no signer list: only its regular key signs for it, which Spectra does not sign with."
+    );
+    live.lock().unwrap().flags = 0;
+    assert_eq!(
+        ask(signer_change(&[], 0)).await.unwrap_err(),
+        "The account has no signer list to remove."
+    );
+    // A first list locks an owner reserve of its own.
+    live.lock().unwrap().balance = 1_200_009;
+    assert_eq!(ask(new()).await.unwrap_err(), short("1.20001"));
+    live.lock().unwrap().balance = 1_200_010;
+    ask(new()).await.unwrap();
+}
+
+/// A signer change is held to the list it was built under: signed by p1
+/// before the account's quorum moved, it is neither signed further nor
+/// submitted.
+#[tokio::test]
+async fn a_signer_change_is_refused_once_the_list_changed_under_it() {
+    let (service, _server, live, _database) = wallets(false).await;
+    let asked = signer_change(&[(&key("p1", "address"), 1)], 1);
+    let session = service
+        .create_multisig_signer_change("p0".into(), asked)
+        .await
+        .unwrap();
+    let by_p1 = sign(&service, &session, "p1").await.unwrap();
+    live.lock().unwrap().quorum = 1;
+    let refusal = sign(&service, &by_p1, "p2").await.unwrap_err().to_string();
+    assert!(refusal.contains("signer list changed"), "{refusal}");
+    let refusal = service.submit_multisig(session.id).await.unwrap_err();
+    assert!(refusal.to_string().contains("signer list changed"));
+    assert!(live.lock().unwrap().submitted.is_empty());
 }

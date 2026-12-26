@@ -21,6 +21,8 @@ pub(crate) struct TonTransferExpectation {
     /// last sends. Empty for the owner's own payment.
     pub via: Vec<String>,
     pub recipient: String,
+    /// Zero where nothing is paid: an order that has the last of `via` change
+    /// its own parameters, which that contract's run settles.
     pub amount: u128,
     pub jetton: Option<TonJettonExpectation>,
 }
@@ -615,6 +617,9 @@ fn trace_status(
         }
         payer = receiver;
     }
+    if expected.jetton.is_none() && expected.amount == 0 {
+        return Ok(outcome(vm_succeeded(payer, false)?));
+    }
     let Some(jetton) = &expected.jetton else {
         let Some(message) = find_message(payer, &recipient, None)? else {
             return Ok(outcome(false));
@@ -646,8 +651,13 @@ fn trace_status(
             vm_succeeded(receiver, false)? || (no_bounce && credited),
         ));
     };
+    // The last contract passed holds the jetton, or the owner itself.
+    let sender = match expected.via.last() {
+        Some(contract) => raw_address(contract)?,
+        None => owner,
+    };
     let source_wallet = raw_address(&jetton.source_wallet)?;
-    let Some(message) = find_message(root, &source_wallet, Some(0x0f8a7ea5))? else {
+    let Some(message) = find_message(payer, &source_wallet, Some(0x0f8a7ea5))? else {
         return Ok(outcome(false));
     };
     let Some(source) = message_receiver(transactions, message)? else {
@@ -699,7 +709,7 @@ fn trace_status(
                 .as_str()
                 .and_then(|value| raw_address(value).ok())
                 .as_deref()
-                == Some(owner.as_str())
+                == Some(sender.as_str())
             && details["receiver"]
                 .as_str()
                 .and_then(|value| raw_address(value).ok())
@@ -750,7 +760,7 @@ fn trace_status(
     let action_transactions = action["transactions"]
         .as_array()
         .or_decode("TON jetton action: missing transaction proof")?;
-    for transaction in [root, source, destination] {
+    for transaction in [payer, source, destination] {
         let hash = transaction["hash"]
             .as_str()
             .or_decode("TON transaction: missing hash")?;
@@ -953,6 +963,7 @@ mod jetton_wallets {
 mod transaction_status_tests {
     use super::*;
     use crate::api::transaction_status::TransactionStatus;
+    use base64::{Engine, engine::general_purpose::STANDARD};
     use serde_json::{Value, json};
 
     fn fixture() -> (Value, [u8; 32], TonTransferExpectation) {
@@ -1161,6 +1172,99 @@ mod transaction_status_tests {
                 ..
             }
         ));
+    }
+
+    /// The fixture's trace with its sender a contract, reached by the message
+    /// of a wallet's: `(response, hash, expected)` of that message.
+    fn through_a_contract() -> (Value, [u8; 32], TonTransferExpectation) {
+        let (mut response, hash, mut expected) = fixture();
+        let wallet = format!("0:{}", "a1".repeat(32));
+        let contract = std::mem::replace(&mut expected.owner, wallet.clone());
+        let trace = &mut response["traces"][0];
+        let root = trace["trace"]["tx_hash"].as_str().unwrap().to_string();
+        let name = |byte: u8| STANDARD.encode([byte; 32]);
+        let message = json!({"hash": name(0xb1), "source": wallet, "destination": contract,
+            "value": "200000000", "bounce": true, "bounced": false, "opcode": "0x75097f5d"});
+        let mut sent = trace["transactions"][&root].clone();
+        sent["account"] = json!(wallet);
+        sent["hash"] = json!(name(0xc1));
+        sent["in_msg"]["destination"] = json!(wallet);
+        sent["out_msgs"] = json!([message]);
+        trace["transactions"][&root]["in_msg"] = message;
+        trace["transactions"][name(0xc1)] = sent;
+        trace["trace"]["tx_hash"] = json!(name(0xc1));
+        expected.via = vec![contract];
+        (response, hash, expected)
+    }
+
+    /// A jetton a contract pays on a wallet's message is that contract's
+    /// transfer, not the wallet's: its message to its own jetton wallet, and
+    /// the indexed action naming it as the sender.
+    #[test]
+    fn a_jetton_a_contract_pays_settles_on_that_contracts_transfer() {
+        let outcome = |succeeded| TransactionStatus::Confirmed {
+            succeeded,
+            block: Some(96918998),
+        };
+        let (response, hash, expected) = through_a_contract();
+        assert_eq!(
+            trace_status(&response, hash, &expected).unwrap(),
+            outcome(true)
+        );
+        // The wallet itself paid no one.
+        let mut own = expected.clone();
+        own.via.clear();
+        assert_eq!(trace_status(&response, hash, &own).unwrap(), outcome(false));
+        // Another sender's transfer in the same trace proves nothing.
+        let mut other = response.clone();
+        other["traces"][0]["actions"][0]["details"]["sender"] = json!(expected.owner);
+        assert_eq!(
+            trace_status(&other, hash, &expected).unwrap(),
+            TransactionStatus::Pending
+        );
+        // The contract turned the message away.
+        let mut refused = response;
+        let contract = refused["traces"][0]["transactions"]
+            .as_object_mut()
+            .unwrap()
+            .values_mut()
+            .find(|transaction| {
+                raw_address(transaction["account"].as_str().unwrap()).unwrap() == expected.via[0]
+            })
+            .unwrap();
+        contract["out_msgs"] = json!([]);
+        assert_eq!(
+            trace_status(&refused, hash, &expected).unwrap(),
+            outcome(false)
+        );
+    }
+
+    /// What pays no one settles on the last contract's own run.
+    #[test]
+    fn a_change_a_contract_makes_of_itself_settles_on_its_run() {
+        let (mut response, hash, mut expected) = through_a_contract();
+        expected.recipient = expected.via[0].clone();
+        expected.amount = 0;
+        expected.jetton = None;
+        for (aborted, succeeded) in [(false, true), (true, false)] {
+            let contract = response["traces"][0]["transactions"]
+                .as_object_mut()
+                .unwrap()
+                .values_mut()
+                .find(|transaction| {
+                    raw_address(transaction["account"].as_str().unwrap()).unwrap()
+                        == expected.via[0]
+                })
+                .unwrap();
+            contract["description"]["aborted"] = json!(aborted);
+            assert_eq!(
+                trace_status(&response, hash, &expected).unwrap(),
+                TransactionStatus::Confirmed {
+                    succeeded,
+                    block: Some(96918998)
+                }
+            );
+        }
     }
 
     #[test]

@@ -35,6 +35,10 @@ pub(crate) enum PreparedPayload {
     /// A transparent transfer from a wallet account's addresses, on every
     /// account UTXO network without a protocol stage of its own.
     AccountTransfer(super::account_utxo::PreparedAccountTransfer),
+    /// A BRC-20 transfer inscription's commit and reveal on Bitcoin.
+    Inscription(Box<super::inscription::PreparedInscription>),
+    /// Takes back what such a commit paid, whose reveal is lost.
+    CommitReturn(super::inscription::PreparedCommitReturn),
     Icp(super::icp_stages::PreparedIcpTransaction),
     IcpStaking(super::icp_staking::PreparedIcpStaking),
     Monero(super::monero_local::PreparedMoneroTransaction),
@@ -269,6 +273,9 @@ pub enum ReviewWarning {
     /// other is `blocks` deep, and the same payment made again before that
     /// can be paid twice.
     CancelledMayLand { blocks: u64 },
+    /// No owner of the Safe this deploys is a wallet on this device that
+    /// signs, so nothing here shows that anyone can move what it will hold.
+    NoOwnerHere,
     /// The network fee is out of proportion to what is sent: a tenth of it or
     /// more ([`ReviewWarning::high_fee`]). A quote and the build it leads to
     /// can be two reads of one server, so where that server is wrong in both,
@@ -518,6 +525,23 @@ pub enum WalletOperation {
         transaction: String,
         /// The Safe's nonce the transaction takes.
         nonce: u64,
+        /// Whether it changes the Safe's owners or threshold.
+        changes_signers: bool,
+    },
+    /// Deploys a new Safe multisig account through Safe's own factory:
+    /// `recipient` is the factory, nothing is sent to it, and the prepared
+    /// call is `createProxyWithNonce` with exactly these owners and this
+    /// threshold. The sender pays the gas and need not be an owner.
+    DeploySafe {
+        /// The new Safe's address, `0x…`, which follows from the network,
+        /// the owners in their order and the threshold.
+        safe: String,
+        /// `0x…`, in the order the Safe lists them.
+        owners: Vec<String>,
+        /// How many of the owners sign each of the Safe's transactions.
+        threshold: u64,
+        /// The Safe contracts' version.
+        version: String,
     },
     /// Ends a transfer a Substrate multisig's signatories have not finished
     /// approving (`multisig.cancel_as_multi`): the sender is the signatory
@@ -607,6 +631,59 @@ pub enum WalletOperation {
         /// The collection's name as its contract gives it, or a Cardano
         /// NFT's own name as its metadata does; or empty.
         collection: String,
+    },
+    /// Inscribes a transfer of a BRC-20 token on Bitcoin, the first of the
+    /// two steps that send one. The prepared payload is a commit paying a
+    /// Taproot output that holds the inscribed text, and the reveal spending
+    /// it, which leaves the inscription at the recipient: the wallet's own
+    /// address that holds the token. The artifact's `amount` moves from what
+    /// that address can inscribe to what the inscription sends, and nothing
+    /// leaves the wallet but the two fees. Both transactions are signed and
+    /// sent together; the artifact's transaction is the reveal.
+    InscribeBrc20Transfer {
+        /// The token's ticker, as it was deployed.
+        ticker: String,
+        /// How much of it the inscription will send, an exact decimal.
+        amount: String,
+        /// The inscribed text, exactly.
+        content: String,
+        /// The id the inscription will have, `<reveal's id>i0`.
+        inscription: String,
+        /// The commit's transaction id.
+        commit_txid: String,
+        /// What the inscription's output holds, in the network's coin: it
+        /// stays the wallet's, and goes to the recipient with the token.
+        postage: String,
+        commit_fee: String,
+        reveal_fee: String,
+    },
+    /// Sends the BRC-20 tokens a transfer inscription holds, the second
+    /// step: an account transfer spending the inscription's output first and
+    /// paying all of it to the recipient first. A `cancel` pays it back to
+    /// the address holding it, which uses the inscription up and gives the
+    /// amount back to what that address can inscribe.
+    TransferBrc20 {
+        /// The token's ticker, as it was deployed.
+        ticker: String,
+        amount: String,
+        /// The inscription's id, `<txid>i<index>`.
+        inscription: String,
+        /// The inscription's number.
+        number: String,
+        cancel: bool,
+    },
+    /// Takes back the coins the first transaction of a BRC-20 transfer
+    /// inscription paid, whose second is lost: they go to the wallet's own
+    /// address, the recipient, and `amount` is what arrives. Nothing is
+    /// inscribed and no token moves.
+    ReturnBrc20Commit {
+        /// The token's ticker, as it was deployed.
+        ticker: String,
+        /// How much of it the inscription would have sent, an exact decimal.
+        amount: String,
+        /// The address the first transaction paid, which the ticker, the
+        /// amount and the wallet's address holding the token make.
+        address: String,
     },
     /// Moves a Zcash wallet's transparent funds into its own shielded pool:
     /// the recipient is the wallet's unified address and `amount` what
@@ -739,15 +816,24 @@ impl SendArtifact {
             Some(WalletOperation::ShieldTransparent { .. }) => Kind::Shield,
             Some(
                 WalletOperation::ReplaceTransaction { cancel: true, .. }
+                | WalletOperation::TransferBrc20 { cancel: true, .. }
+                | WalletOperation::ReturnBrc20Commit { .. }
                 | WalletOperation::CancelMultisig { .. },
             ) => Kind::CancelSend,
+            Some(WalletOperation::InscribeBrc20Transfer { .. }) => Kind::InscribeTransfer,
             Some(WalletOperation::ClaimStakingRewards { .. }) => Kind::ClaimRewards,
+            Some(WalletOperation::DeploySafe { .. }) => Kind::DeploySafe,
+            Some(WalletOperation::ExecuteSafe {
+                changes_signers: true,
+                ..
+            }) => Kind::ChangeSigners,
             Some(WalletOperation::ChildPaysForParent { .. }) => Kind::SpeedUp,
             Some(
                 WalletOperation::CloseAccount { .. }
                 | WalletOperation::ExecuteSafe { .. }
                 | WalletOperation::ShieldedPayment { .. }
                 | WalletOperation::TransferNft { .. }
+                | WalletOperation::TransferBrc20 { .. }
                 | WalletOperation::ReplaceTransaction { .. },
             )
             | None => Kind::Send,
@@ -1019,11 +1105,14 @@ impl StoredSend {
                 WalletOperation::ShieldTransparent { .. }
                 | WalletOperation::ShieldedPayment { .. }
                 | WalletOperation::ReplaceTransaction { .. }
+                | WalletOperation::TransferBrc20 { cancel: false, .. }
+                | WalletOperation::ReturnBrc20Commit { .. }
                 | WalletOperation::ChildPaysForParent { .. },
             ) => true,
             Some(
                 WalletOperation::RevokeApproval { .. }
                 | WalletOperation::ExecuteSafe { .. }
+                | WalletOperation::DeploySafe { .. }
                 | WalletOperation::CancelMultisig { .. }
                 | WalletOperation::ClaimStakingRewards { .. }
                 | WalletOperation::CloseAccount { .. }
@@ -1032,6 +1121,8 @@ impl StoredSend {
                 | WalletOperation::TrustAsset { .. }
                 | WalletOperation::RemoveTrustLine { .. }
                 | WalletOperation::TransferNft { .. }
+                | WalletOperation::InscribeBrc20Transfer { .. }
+                | WalletOperation::TransferBrc20 { cancel: true, .. }
                 | WalletOperation::DeleteAccessKey { .. }
                 | WalletOperation::RefundTokenStorage { .. },
             ) => false,
@@ -1719,6 +1810,8 @@ impl StoredSend {
             return match self.prepared {
                 PreparedPayload::ZcashShielded(_)
                 | PreparedPayload::LitecoinMweb(_)
+                | PreparedPayload::Inscription(_)
+                | PreparedPayload::CommitReturn(_)
                 | PreparedPayload::XrpAccountDelete { .. }
                 | PreparedPayload::StellarAccountMerge { .. }
                 | PreparedPayload::NearDeleteKey(_)
@@ -1871,6 +1964,27 @@ impl StoredSend {
                 == crate::amount::decimal::from_units(returned, u32::from(chain.native_decimals())))
     }
 
+    /// Whether the artifact and its request name `amount` of the BRC-20
+    /// token `ticker`, written as its indexers read one, and nothing beside
+    /// it.
+    fn names_brc20(&self, ticker: &str, amount: &str) -> bool {
+        use crate::registry::TokenStandard::Brc20;
+        crate::catalog::tokens::validate_protocol_identifier(self.view.chain_id, Brc20, ticker)
+            .is_ok_and(|identifier| {
+                self.view.asset == identifier
+                    && self.request.contract_address.as_ref() == Some(&identifier)
+            })
+            && self.request.token_standard == Some(Brc20)
+            && self.view.symbol == ticker
+            && self.view.amount == amount
+            && crate::amount::decimal::canonical(amount).as_deref() == Some(amount)
+            && self.request.token_decimals.is_some_and(|places| {
+                crate::amount::decimal::to_units(amount, places).is_some_and(|units| units > 0)
+            })
+            && self.view.memo.is_none()
+            && self.view.additional_payments.is_empty()
+    }
+
     /// Whether the prepared message or transfer, which takes a pending one's
     /// nonce, is what was reviewed: a payment, or as a `cancel` nothing of
     /// the network's coin to the sender's own address.
@@ -1921,6 +2035,7 @@ impl StoredSend {
                     safe,
                     transaction,
                     nonce,
+                    changes_signers,
                     ..
                 },
                 PreparedPayload::Evm(prepared),
@@ -1935,6 +2050,7 @@ impl StoredSend {
                             ..SafeTx::call(call.to, 0, call.data, *nonce)
                         };
                         tx.exec_calldata(&call.signatures) == prepared.data
+                            && tx.changes_control(&address).ok() == Some(*changes_signers)
                             && format!("0x{}", hex::encode(tx.hash(prepared.chain_id, &address)))
                                 == *transaction
                     });
@@ -1942,6 +2058,33 @@ impl StoredSend {
                     named
                         && prepared.to.eq_ignore_ascii_case(safe)
                         && self.view.recipient.eq_ignore_ascii_case(safe)
+                        && self.view.amount == "0"
+                        && prepared.value_wei == 0,
+                    prepared.maximum_fee_wei()?,
+                    AtMost,
+                )
+            }
+            // The factory's call for a Safe of exactly these owners and this
+            // threshold on the network the payload is for, with no value:
+            // built again from them, address included, and compared whole.
+            (
+                WalletOperation::DeploySafe {
+                    safe,
+                    owners,
+                    threshold,
+                    version,
+                },
+                PreparedPayload::Evm(prepared),
+            ) => {
+                use super::safe::{DEPLOYED_VERSION, PROXY_FACTORY, SafeDeployment, address_text};
+                let deployment = SafeDeployment::new(prepared.chain_id, owners, *threshold)?;
+                let factory = address_text(&PROXY_FACTORY.address());
+                fee(
+                    prepared.data == deployment.calldata()
+                        && *safe == address_text(&deployment.address())
+                        && *version == DEPLOYED_VERSION
+                        && prepared.to.eq_ignore_ascii_case(&factory)
+                        && self.view.recipient.eq_ignore_ascii_case(&factory)
                         && self.view.amount == "0"
                         && prepared.value_wei == 0,
                     prepared.maximum_fee_wei()?,
@@ -2174,6 +2317,125 @@ impl StoredSend {
                             }
                             _ => false,
                         },
+                    u128::from(prepared.fee),
+                    Exact,
+                )
+            }
+            // The commit and the reveal of exactly this text, at the
+            // reviewed fees, the inscription left at the recipient and any
+            // change at the sender.
+            (
+                WalletOperation::InscribeBrc20Transfer {
+                    ticker,
+                    amount,
+                    content,
+                    inscription,
+                    commit_txid,
+                    postage,
+                    commit_fee,
+                    reveal_fee,
+                },
+                PreparedPayload::Inscription(prepared),
+            ) => {
+                let chain = self.view.chain_id;
+                let coins = |sats: u64| {
+                    crate::amount::decimal::from_units(
+                        u128::from(sats),
+                        u32::from(chain.native_decimals()),
+                    )
+                };
+                prepared.validate(chain)?;
+                let change = super::account_utxo::source_script(chain, &self.view.sender)?;
+                fee(
+                    self.names_brc20(ticker, amount)
+                        && self.view.recipient == prepared.holder.address
+                        && *content == prepared.content
+                        && *content == super::inscription::transfer_content(ticker, amount)
+                        && *inscription == prepared.inscription_id()?
+                        && *commit_txid == prepared.commit_txid().to_string()
+                        && *postage == coins(super::inscription::POSTAGE)
+                        && *commit_fee == coins(prepared.commit.fee)
+                        && *reveal_fee == coins(prepared.reveal_fee)
+                        && prepared.commit.outputs[1..]
+                            .iter()
+                            .all(|(script, _)| *script == change),
+                    u128::from(prepared.commit.fee) + u128::from(prepared.reveal_fee),
+                    Exact,
+                )
+            }
+            // The output holding the inscription spent first and paid whole
+            // to the recipient first, as an inscription's send does: back to
+            // the address it is at to cancel, and to another to send. Then
+            // at most change to the sender.
+            (
+                WalletOperation::TransferBrc20 {
+                    ticker,
+                    amount,
+                    inscription,
+                    number,
+                    cancel,
+                },
+                PreparedPayload::AccountTransfer(prepared),
+            ) => {
+                let chain = self.view.chain_id;
+                let recipient = super::account_utxo::recipient_script(chain, &self.view.recipient)?;
+                let change = super::account_utxo::source_script(chain, &self.view.sender)?;
+                fee(
+                    self.names_brc20(ticker, amount)
+                        && chain.carries_ordinals()
+                        && prepared.protocol == super::account_utxo::AccountProtocol::Bitcoin
+                        && prepared.silent_payments.is_empty()
+                        && crate::api::unisat_open_api::inscription_id(inscription).as_ref()
+                            == Some(inscription)
+                        && number.parse::<i64>().is_ok()
+                        && match (prepared.inputs.first(), prepared.outputs.as_slice()) {
+                            (Some(first), [(paid, value), rest @ ..]) => {
+                                *paid == recipient
+                                    && *cancel == (recipient == first.utxo.script_pubkey)
+                                    && *value == first.utxo.value
+                                    && rest.len() < 2
+                                    && rest.iter().all(|(script, _)| *script == change)
+                            }
+                            _ => false,
+                        },
+                    u128::from(prepared.fee),
+                    Exact,
+                )
+            }
+            // Outputs only this text's commits pay, all of them back to the
+            // sender's own address in the network's coin.
+            (
+                WalletOperation::ReturnBrc20Commit {
+                    ticker,
+                    amount,
+                    address,
+                },
+                PreparedPayload::CommitReturn(prepared),
+            ) => {
+                let chain = self.view.chain_id;
+                prepared.validate(chain)?;
+                fee(
+                    prepared.content == super::inscription::transfer_content(ticker, amount)
+                        && prepared.coins.first().is_some_and(|coin| {
+                            crate::derivation::utxo_address::script_address(
+                                chain,
+                                &coin.script_pubkey,
+                            )
+                            .as_ref()
+                                == Some(address)
+                        })
+                        && self.view.recipient == self.view.sender
+                        && prepared.recipient_script
+                            == super::account_utxo::source_script(chain, &self.view.sender)?
+                        && self.view.asset == chain.coin_symbol()
+                        && self.request.contract_address.is_none()
+                        && self.view.memo.is_none()
+                        && self.view.additional_payments.is_empty()
+                        && self.view.amount
+                            == crate::amount::decimal::from_units(
+                                u128::from(prepared.amount),
+                                u32::from(chain.native_decimals()),
+                            ),
                     u128::from(prepared.fee),
                     Exact,
                 )

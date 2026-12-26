@@ -157,6 +157,20 @@ fn open_new(database_path: &str) -> Result<Connection, DbError> {
              connected_at INTEGER NOT NULL,
              PRIMARY KEY (wallet_id, origin)
          );
+         CREATE TABLE IF NOT EXISTS dapp_extensions (
+             wallet_id TEXT    NOT NULL,
+             origin    TEXT    NOT NULL,
+             cip       INTEGER NOT NULL,
+             PRIMARY KEY (wallet_id, origin, cip)
+         );
+         CREATE TABLE IF NOT EXISTS dapp_genesis_wallets (
+             wallet_id         TEXT    NOT NULL,
+             origin            TEXT    NOT NULL,
+             genesis_wallet_id TEXT    NOT NULL,
+             public_key        BLOB    NOT NULL,      -- compressed secp256k1
+             connected_at      INTEGER NOT NULL,
+             PRIMARY KEY (wallet_id, origin)
+         );
          CREATE TABLE IF NOT EXISTS frozen_coins (
              wallet_id TEXT    NOT NULL,
              chain_id  TEXT    NOT NULL,

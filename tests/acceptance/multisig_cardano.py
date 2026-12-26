@@ -8,7 +8,8 @@ output, which holds a token, its change returning the token to the script;
 the wallet holding cosigner 0's phrase witnesses it there with its
 CIP-1854 key, the one holding cosigner 2's witnesses the copy the other
 directory imports, the copies join, and the transaction is submitted once,
-under the session's transaction id. The rules each step is held to are
+under the session's transaction id. A payment of the token itself, tracked
+in both, reads the same in the other directory. The rules each step is held to are
 core's tests (service::multisig_cardano, send::cardano_multisig).
 """
 import hashlib
@@ -101,5 +102,18 @@ if __name__ == '__main__':
         sent = a.run('multisig', 'submit', created['id'], '--yes')['session']
         [transaction] = node.state['submitted']
         assert sent['submittedTxid'] == transaction_id(transaction) == created['transactionId'], sent
+
+        token = f"{TOKEN['policy_id']}.{TOKEN['asset_name']}"
+        for signer in (a, b):
+            signer.run('token', 'add', '--chain', 'cardano', '--standard', 'Cardano Native Token', '--symbol', 'TEST',
+                       '--name', 'Test', '--contract', token, '--decimals', '0')
+        a.fail('multisig', 'create', 'Vault', '--to', RECIPIENT, '--amount', '6', '--asset', token)
+        paid = a.run('multisig', 'create', 'Vault', '--to', RECIPIENT, '--amount', '3', '--asset', token)['session']
+        assert [(o['address'], o['isChange'], o['asset']) for o in paid['outputs']] == [
+            (RECIPIENT, False, token), (RECIPIENT, False, None), (ADDRESS, True, None), (ADDRESS, True, token)], paid
+        by_c0 = a.sign(paid, 'Cosigner0')
+        read = b.run('multisig', 'import', 'Vault', '--data', by_c0['data'])['session']
+        assert read['reviewDigest'] == paid['reviewDigest'], read
     print('PASS cardano multisig: a native-script spend returning a token to the script, witnessed by two '
-          'CIP-1854 keys in two data directories, joined and submitted once under its session\'s transaction id')
+          'CIP-1854 keys in two data directories, joined and submitted once under its session\'s transaction id, '
+          'and a payment of the token reviewed alike in both')

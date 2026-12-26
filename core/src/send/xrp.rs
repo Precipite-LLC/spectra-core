@@ -1,5 +1,6 @@
 //! XRP send: build + sign Payment (XRP or an issued currency), TrustSet
-//! and AccountDelete transactions (binary codec).
+//! and AccountDelete transactions, and the fields of a SignerListSet, which
+//! `send::xrp_multisig` signs (binary codec).
 
 use crate::send::error::SendError;
 
@@ -23,7 +24,7 @@ pub(crate) fn account_id(address: &str) -> Result<[u8; 20], SendError> {
         .map_err(|_| SendError::invalid("Not an XRP address."))
 }
 
-// ── XRP binary codec (Payment, TrustSet and AccountDelete)
+// ── XRP binary codec (Payment, TrustSet, AccountDelete and SignerListSet)
 
 /// An issued-currency amount: a value of one issuer's currency.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -65,6 +66,11 @@ pub(super) enum XrpTransaction<'a> {
     /// rippling through the account switched off. A limit of zero on an
     /// empty line removes it.
     TrustSet { limit: &'a IssuedAmount },
+    /// Replaces the account's signer list with one that needs `quorum`, or
+    /// removes it with a quorum of zero. Its `SignerEntries` go after a
+    /// multi-signed transaction's `Signers`, so whoever encodes one appends
+    /// them.
+    SignerListSet { quorum: u32 },
 }
 
 /// `tfSetNoRipple`: an account that is not an issuer does not let others'
@@ -252,10 +258,11 @@ impl XrpFields<'_> {
     ) -> Result<Vec<u8>, SendError> {
         validate_drops(u128::from(self.fee_drops))?;
         let mut out = Vec::new();
-        // TransactionType, field 2, type 1 (UInt16): Payment 0, TrustSet 20,
-        // AccountDelete 21.
+        // TransactionType, field 2, type 1 (UInt16): Payment 0,
+        // SignerListSet 12, TrustSet 20, AccountDelete 21.
         let (code, flags): (u16, u32) = match &self.transaction {
             XrpTransaction::Payment { .. } => (0, 0),
+            XrpTransaction::SignerListSet { .. } => (12, 0),
             XrpTransaction::TrustSet { .. } => (20, TF_SET_NO_RIPPLE),
             XrpTransaction::AccountDelete => (21, 0),
         };
@@ -299,6 +306,11 @@ impl XrpFields<'_> {
                 // LimitAmount, field 3, type 6
                 out.push(0x63);
                 limit.encode(&mut out)?;
+            }
+            XrpTransaction::SignerListSet { quorum } => {
+                // SignerQuorum, field 35, type 2
+                out.extend_from_slice(&[0x20, 0x23]);
+                out.extend_from_slice(&quorum.to_be_bytes());
             }
             XrpTransaction::AccountDelete => {}
         }

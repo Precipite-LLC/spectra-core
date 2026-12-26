@@ -14,9 +14,9 @@ fn text(value: &Value) -> String {
 }
 
 /// The ABANDON wallet on a mock Koios: its own address and its change
-/// address at 1/0 hold four outputs between them, and `utxo_info` knows
-/// every output the vectors' transactions spend; `spent` marks the
-/// wallet's first output spent.
+/// address at 1/0 hold four outputs between them, its stake key is
+/// registered, and `utxo_info` knows every output the vectors' transactions
+/// spend; `spent` marks the wallet's first output spent.
 async fn connected_wallet(spent: Arc<Mutex<bool>>) -> (Wallet, wiremock::MockServer) {
     let vectors = vectors();
     let phrase = text(&vectors["phrase"]);
@@ -34,6 +34,9 @@ async fn connected_wallet(spent: Arc<Mutex<bool>>) -> (Wallet, wiremock::MockSer
             "/account_addresses" => {
                 json!([{"stake_address": reward, "addresses": [own, second]}])
             }
+            "/account_info" => json!([{"stake_address": reward, "status": "registered",
+                "rewards_available": "0", "total_balance": "0", "deposit": "2000000",
+                "delegated_pool": null, "delegated_drep": null}]),
             "/address_utxos" => crate::api::koios::listed(
                 url,
                 json!(
@@ -124,8 +127,38 @@ impl Wallet {
         assert!(!approval.signs);
         assert_eq!(
             self.approve(&enable, &approval.digest).await.unwrap(),
-            json!({"id": 1, "result": true})
+            json!({"id": 1, "result": []})
         );
+    }
+
+    /// Connect the page with CIP-95.
+    async fn connect_governance(&self) {
+        let enable = request(1, "enable", json!([{"extensions": [{"cip": 95}]}]));
+        let approval = self.approval(&enable).await;
+        assert_eq!(approval.request, DappApprovalRequest::ConnectGovernance);
+        assert!(!approval.signs);
+        assert_eq!(
+            self.approve(&enable, &approval.digest).await.unwrap(),
+            json!({"id": 1, "result": [{"cip": 95}]})
+        );
+    }
+
+    /// The page's answer to `method` with `params`: its error's code.
+    async fn error(&self, method: &str, params: Value) -> Value {
+        self.answered(&request(1, method, params)).await["error"]["code"].clone()
+    }
+
+    /// The review of the CIP-95 vector `name`'s transaction.
+    async fn governance(&self, name: &str) -> Vec<DappGovernanceItem> {
+        let transaction = &vectors()["cip95"][name]["transaction"];
+        match self
+            .approval(&request(1, "signTx", json!([transaction, true])))
+            .await
+            .request
+        {
+            DappApprovalRequest::SignTransaction { review } => review.governance,
+            other => panic!("{other:?}"),
+        }
     }
 }
 
@@ -160,7 +193,7 @@ async fn a_page_reads_the_wallet_only_once_connected() {
     );
     assert_eq!(
         wallet.answered(&request(10, "enable", json!([]))).await,
-        json!({"id": 10, "result": true})
+        json!({"id": 10, "result": []})
     );
     assert!(wallet.answered(&balance).await["result"].is_string());
     // The origin is the platform's, in one spelling; only https connects.
@@ -337,8 +370,10 @@ async fn a_dapps_transaction_is_reviewed_then_signed() {
     };
     assert_eq!(review.transaction_id, text(&vectors["dapp"]["id"]));
     // The stake key's 1.5 ADA of rewards count with the inputs.
-    assert_eq!(review.ada_change, "-3.7");
-    assert_eq!(review.asset_changes.len(), 1);
+    assert_eq!(review.ada_change, "-1.2");
+    assert_eq!(review.asset_changes.len(), 2);
+    assert_eq!(review.asset_changes[1].amount, "1");
+    assert!(review.governance.is_empty());
     assert_eq!(review.asset_changes[0].amount, "-40");
     assert_eq!(review.asset_changes[0].name.as_deref(), Some("MIN"));
     assert_eq!(review.fee, "0.2");
@@ -423,20 +458,28 @@ async fn a_page_has_data_signed_by_an_address_it_names() {
     let vectors = vectors();
     let (wallet, _server) = connected_wallet(Default::default()).await;
     wallet.connect().await;
-    for (case, address, stake_key) in [
-        (&vectors["sign_data"][0], vectors["own_hex"].clone(), false),
-        (&vectors["sign_data"][2], vectors["reward"].clone(), true),
+    for (case, address, key) in [
+        (
+            &vectors["sign_data"][0],
+            vectors["own_hex"].clone(),
+            DappDataSigner::Payment,
+        ),
+        (
+            &vectors["sign_data"][2],
+            vectors["reward"].clone(),
+            DappDataSigner::Stake,
+        ),
     ] {
         let sign = request(5, "signData", json!([address, case["payload"]]));
         let approval = wallet.approval(&sign).await;
         let DappApprovalRequest::SignData { review } = &approval.request else {
             panic!("{approval:?}");
         };
-        assert_eq!(review.stake_key, stake_key);
+        assert_eq!(review.key, key);
         assert_eq!(review.hex, text(&case["payload"]));
         assert_eq!(
             review.text.as_deref(),
-            (!stake_key).then_some("Sign in to the dApp")
+            (key == DappDataSigner::Payment).then_some("Sign in to the dApp")
         );
         let signed = wallet.approve(&sign, &approval.digest).await.unwrap();
         assert_eq!(
@@ -508,4 +551,393 @@ async fn only_cardano_and_bitcoin_wallets_connect() {
     assert_eq!(dapp_provider_script(Chain::Ethereum), None);
     // No test turns Tor on, which is process-wide: with it off, the browser opens.
     assert!(dapp_browser_opens());
+}
+
+/// CIP-95 is given only to a page that asks for it and only by the user:
+/// one connected without it is refused every method of it and is asked again
+/// when it asks, an extension core does not have is left out, and a page
+/// that reconnects without asking no longer has it.
+#[tokio::test]
+async fn a_page_governs_only_where_the_user_let_it() {
+    let (wallet, _server) = connected_wallet(Default::default()).await;
+    let vectors = vectors();
+    let vote = json!([vectors["cip95"]["vote"]["transaction"]]);
+    let drep = json!([vectors["cip95"]["key_hash"], "deadbeef"]);
+    let extensions = async || {
+        wallet
+            .service
+            .dapp_connections(wallet.id.clone())
+            .await
+            .unwrap()[0]
+            .extensions
+            .clone()
+    };
+    let refused_all = async || {
+        for (method, params) in [
+            ("cip95.getPubDRepKey", json!([])),
+            ("cip95.getRegisteredPubStakeKeys", json!([])),
+            ("cip95.getUnregisteredPubStakeKeys", json!([])),
+            ("cip95.signData", drep.clone()),
+            ("signTx", vote.clone()),
+        ] {
+            assert_eq!(wallet.error(method, params).await, json!(-3), "{method}");
+        }
+    };
+    refused_all().await;
+    // Extensions core does not have, or that name none, ask for nothing.
+    for unknown in [
+        json!([{"cip": 103}]),
+        json!([{"cip": "95"}]),
+        json!([95]),
+        json!("95"),
+    ] {
+        let enable = request(1, "enable", json!([{"extensions": unknown}]));
+        assert_eq!(
+            wallet.approval(&enable).await.request,
+            DappApprovalRequest::Connect
+        );
+    }
+    wallet.connect().await;
+    assert_eq!(extensions().await, Vec::<u32>::new());
+    refused_all().await;
+
+    wallet.connect_governance().await;
+    assert_eq!(extensions().await, [95]);
+    let asking = json!([{"extensions": [{"cip": 95}, {"cip": 103}]}]);
+    let answer = async |method: &str, params: Value| {
+        wallet.answered(&request(1, method, params)).await["result"].clone()
+    };
+    for method in ["enable", "getExtensions"] {
+        assert_eq!(answer(method, asking.clone()).await, json!([{"cip": 95}]));
+        assert_eq!(answer(method, json!([])).await, json!([]), "{method}");
+    }
+    assert_eq!(
+        answer("cip95.getPubDRepKey", json!([])).await,
+        vectors["cip95"]["public_key"]
+    );
+
+    // A signature approved while the page had it is not given after.
+    let sign = request(1, "signTx", vote.clone());
+    let approval = wallet.approval(&sign).await;
+    let data = request(1, "cip95.signData", drep.clone());
+    let signs_data = wallet.approval(&data).await;
+    wallet
+        .service
+        .disconnect_dapp(wallet.id.clone(), ORIGIN.into())
+        .await
+        .unwrap();
+    wallet.connect().await;
+    assert_eq!(extensions().await, Vec::<u32>::new());
+    refused_all().await;
+    assert_eq!(answer("getExtensions", asking).await, json!([]));
+    for (request, approval) in [(&sign, approval), (&data, signs_data)] {
+        let refused = refusal(wallet.approve(request, &approval.digest).await);
+        assert!(refused.contains("CIP-95"), "{refused}");
+    }
+}
+
+/// The extension's reads: the DRep key's public key, and the stake key's
+/// under the list its registration puts it in, or the unregistered one where
+/// the node does not say. Each takes no parameter.
+#[tokio::test]
+async fn a_governing_page_reads_the_drep_key_and_the_stake_keys() {
+    let vectors = vectors();
+    let (wallet, server) = connected_wallet(Default::default()).await;
+    wallet.connect_governance().await;
+    let read = async |method: &str| {
+        wallet.answered(&request(1, method, json!([]))).await["result"].clone()
+    };
+    let stake = json!([vectors["cip95"]["stake_public_key"]]);
+    assert_eq!(read("cip95.getRegisteredPubStakeKeys").await, stake);
+    assert_eq!(read("cip95.getUnregisteredPubStakeKeys").await, json!([]));
+    for method in [
+        "cip95.getPubDRepKey",
+        "cip95.getRegisteredPubStakeKeys",
+        "cip95.getUnregisteredPubStakeKeys",
+    ] {
+        assert_eq!(
+            wallet.error(method, json!([0])).await,
+            json!(-1),
+            "{method}"
+        );
+    }
+    assert_eq!(wallet.error("cip95.getNothing", json!([])).await, json!(-1));
+
+    // A key the chain has never seen, then a node that does not answer.
+    Mock::given(path("/account_info"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!([])))
+        .up_to_n_times(2)
+        .with_priority(1)
+        .mount(&server)
+        .await;
+    assert_eq!(read("cip95.getRegisteredPubStakeKeys").await, json!([]));
+    assert_eq!(read("cip95.getUnregisteredPubStakeKeys").await, stake);
+    Mock::given(path("/account_info"))
+        .respond_with(ResponseTemplate::new(400))
+        .with_priority(2)
+        .mount(&server)
+        .await;
+    assert_eq!(read("cip95.getUnregisteredPubStakeKeys").await, stake);
+}
+
+/// The wallet's DRep key and both its ids are the SDK's; a wallet of another
+/// network has none.
+#[tokio::test]
+async fn a_phrase_wallet_shows_its_drep_id() {
+    let vectors = vectors();
+    let (wallet, _server) = connected_wallet(Default::default()).await;
+    let expected = &vectors["cip95"];
+    assert_eq!(
+        wallet
+            .service
+            .cardano_drep_key(wallet.id.clone())
+            .await
+            .unwrap(),
+        CardanoDrepKey {
+            path: "m/1852'/1815'/0'/3/0".into(),
+            public_key: text(&expected["public_key"]),
+            drep_id: text(&expected["drep_id"]),
+            cip105_id: text(&expected["cip105_id"]),
+        }
+    );
+    let phrase = text(&vectors["phrase"]);
+    let other = Wallet::import(
+        Chain::Ethereum,
+        "http://127.0.0.1:1",
+        Secret::Phrase(&phrase),
+    )
+    .await;
+    let refused = refusal(other.service.cardano_drep_key(other.id.clone()).await);
+    assert!(refused.contains("has a DRep key"), "{refused}");
+}
+
+/// A wallet of a raw key has no account and so no DRep key: a page that asks
+/// for the extension is connected without it, and there is no id to show.
+#[tokio::test]
+async fn a_raw_key_wallet_is_not_given_governance() {
+    let phrase = text(&vectors()["phrase"]);
+    let account =
+        crate::derivation::cardano::account_signing_key(&phrase, "", "m/1852'/1815'/0'/0/0")
+            .unwrap();
+    let (key, _) = crate::derivation::cardano::payment_signing_key(&account, (0, 0)).unwrap();
+    let key = hex::encode(key.as_slice());
+    let wallet = Wallet::import(Chain::Cardano, "http://127.0.0.1:1", Secret::Key(&key)).await;
+    let enable = request(1, "enable", json!([{"extensions": [{"cip": 95}]}]));
+    let approval = wallet.approval(&enable).await;
+    assert_eq!(approval.request, DappApprovalRequest::Connect);
+    assert_eq!(
+        wallet.approve(&enable, &approval.digest).await.unwrap(),
+        json!({"id": 1, "result": []})
+    );
+    assert_eq!(
+        wallet.error("cip95.getPubDRepKey", json!([])).await,
+        json!(-3)
+    );
+    let refused = refusal(wallet.service.cardano_drep_key(wallet.id.clone()).await);
+    assert!(refused.contains("has a DRep key"), "{refused}");
+}
+
+/// Every vote, proposal and DRep certificate is shown before it is signed,
+/// each amount in ADA and each id in CIP-129's form, and the wallet's
+/// witnesses of a vote are the SDK's.
+#[tokio::test]
+async fn governance_is_reviewed_then_signed() {
+    let vectors = vectors();
+    let cip95 = &vectors["cip95"];
+    let (wallet, _server) = connected_wallet(Default::default()).await;
+    wallet.connect_governance().await;
+    let drep = text(&cip95["drep_id"]);
+    let about = |name: &str, byte: &str| DappAnchor {
+        url: format!("https://{name}.example/a.json"),
+        hash: byte.repeat(32),
+    };
+
+    let sign = request(1, "signTx", json!([cip95["vote"]["transaction"]]));
+    let approval = wallet.approval(&sign).await;
+    let DappApprovalRequest::SignTransaction { review } = &approval.request else {
+        panic!("{approval:?}");
+    };
+    assert_eq!(review.governance.len(), 3);
+    assert!(review.governance.contains(&DappGovernanceItem::Vote {
+        vote: DappVoteReview {
+            drep: drep.clone(),
+            own: true,
+            action: "gov_action1zyg3zyg3zyg3zyg3zyg3zyg3zyg3zyg3zyg3zyg3zyg3zyg3zygsq6dmejn".into(),
+            choice: DappVoteChoice::Yes,
+            anchor: Some(about("vote", "33")),
+        }
+    }));
+    assert!(review.signs_with.contains(&drep));
+    let signed = wallet.approve(&sign, &approval.digest).await.unwrap();
+    assert_eq!(signed["result"], cip95["vote"]["witness_set"]);
+
+    // Another DRep's vote is shown as another's, and is not this wallet's to
+    // sign whole.
+    assert!(matches!(
+        wallet.governance("others_vote").await.as_slice(),
+        [DappGovernanceItem::Vote { vote }]
+            if !vote.own && vote.drep == text(&cip95["other_drep_id"])
+    ));
+    let whole = json!([cip95["others_vote"]["transaction"]]);
+    assert_eq!(wallet.error("signTx", whole).await, json!(1));
+
+    let proposals = wallet.governance("proposals").await;
+    let [
+        DappGovernanceItem::Proposal { proposal: change },
+        _,
+        DappGovernanceItem::Proposal { proposal: treasury },
+        _,
+        DappGovernanceItem::Proposal {
+            proposal: committee,
+        },
+        _,
+        DappGovernanceItem::Proposal { proposal: info },
+    ] = proposals.as_slice()
+    else {
+        panic!("{proposals:?}");
+    };
+    assert_eq!(change.deposit, "100000");
+    assert_eq!(change.return_address, text(&vectors["reward"]));
+    assert!(change.returns_here);
+    assert_eq!(change.anchor, about("proposal", "40"));
+    let DappProposalKind::ParameterChange { parameters, .. } = &change.action else {
+        panic!("{change:?}");
+    };
+    assert!(parameters.contains(&DappParameterChange {
+        name: "govActionDeposit".into(),
+        value: "100000000000".into(),
+    }));
+    assert_eq!(
+        treasury.action,
+        DappProposalKind::TreasuryWithdrawals {
+            withdrawals: vec![DappTreasuryWithdrawal {
+                address: text(&cip95["other_reward"]),
+                amount: "7".into(),
+            }],
+            guardrails: Some("dd".repeat(28)),
+        }
+    );
+    let DappProposalKind::UpdateCommittee {
+        removed,
+        added,
+        threshold,
+        ..
+    } = &committee.action
+    else {
+        panic!("{committee:?}");
+    };
+    assert_eq!(threshold, "2/3");
+    assert_eq!(added[0].until_epoch, 600);
+    // CIP-129: a cold key's credential is headed 0x12, a script's 0x13.
+    for (id, header, hash) in [(&added[0].id, 0x12, 0xab), (&removed[0], 0x13, 0xac)] {
+        let (hrp, data) = bech32::decode(id).unwrap();
+        assert_eq!(hrp.as_str(), "cc_cold");
+        assert_eq!(data, [&[header][..], &[hash; 28]].concat());
+    }
+    assert_eq!(info.action, DappProposalKind::Info);
+    // Its deposit goes back to an account that is not the wallet's.
+    assert!(!info.returns_here);
+
+    for (name, action) in [
+        (
+            "registration",
+            DappDrepAction::Register {
+                deposit: "500".into(),
+                anchor: Some(about("drep", "31")),
+            },
+        ),
+        ("update", DappDrepAction::Update { anchor: None }),
+        (
+            "deregistration",
+            DappDrepAction::Deregister {
+                refund: "500".into(),
+            },
+        ),
+    ] {
+        assert_eq!(
+            wallet.governance(name).await,
+            [DappGovernanceItem::Drep {
+                change: DappDrepChange {
+                    drep: drep.clone(),
+                    own: true,
+                    action,
+                }
+            }]
+        );
+    }
+    assert_eq!(
+        wallet.governance("treasury").await,
+        [
+            DappGovernanceItem::Donation { amount: "5".into() },
+            DappGovernanceItem::TreasuryValue {
+                amount: "1500000000".into()
+            },
+        ]
+    );
+    for name in ["committee_vote", "pool_vote", "committee_certificate"] {
+        let refused = json!([cip95[name]["transaction"], true]);
+        assert_eq!(wallet.error("signTx", refused).await, json!(-1), "{name}");
+    }
+    // A certificate Conway took out has CIP-95's own error: an input, no
+    // output, no fee, and one genesis key's delegation.
+    let deprecated = format!("84a40081825820{}000180020004818105a0f5f6", "11".repeat(32));
+    assert_eq!(wallet.error("signTx", json!([deprecated])).await, json!(3));
+}
+
+/// CIP-95's `signData` signs with the DRep key where the page names its id,
+/// the SDK's COSE structures, and still takes an address; another DRep's id,
+/// and a DRep id in CIP-30's `signData`, are refused.
+#[tokio::test]
+async fn a_page_has_data_signed_by_the_drep_key() {
+    let vectors = vectors();
+    let cip95 = &vectors["cip95"];
+    let (wallet, _server) = connected_wallet(Default::default()).await;
+    wallet.connect_governance().await;
+    let case = &cip95["sign_data"];
+    for named in [&cip95["key_hash"], &case["address"]] {
+        let sign = request(5, "cip95.signData", json!([named, case["payload"]]));
+        let approval = wallet.approval(&sign).await;
+        assert!(approval.signs);
+        assert_eq!(
+            approval.request,
+            DappApprovalRequest::SignData {
+                review: DappDataReview {
+                    address: text(&cip95["drep_id"]),
+                    key: DappDataSigner::Drep,
+                    text: None,
+                    hex: "deadbeef".into(),
+                }
+            }
+        );
+        let signed = wallet.approve(&sign, &approval.digest).await.unwrap();
+        assert_eq!(
+            signed["result"],
+            json!({"signature": case["signature"], "key": case["key"]})
+        );
+        let declined = decline_dapp_request(sign);
+        assert_eq!(
+            serde_json::from_str::<Value>(&declined).unwrap()["error"]["code"],
+            json!(3)
+        );
+    }
+    let address = request(
+        5,
+        "cip95.signData",
+        json!([vectors["own_hex"], vectors["sign_data"][0]["payload"]]),
+    );
+    assert!(matches!(
+        wallet.approval(&address).await.request,
+        DappApprovalRequest::SignData { review } if review.key == DappDataSigner::Payment
+    ));
+    for (method, named) in [
+        ("cip95.signData", json!("ab".repeat(28))),
+        ("signData", cip95["key_hash"].clone()),
+        ("signData", case["address"].clone()),
+    ] {
+        assert_eq!(
+            wallet.error(method, json!([named, "00"])).await,
+            json!(1),
+            "{method}"
+        );
+    }
 }

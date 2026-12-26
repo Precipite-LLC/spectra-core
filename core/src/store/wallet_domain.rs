@@ -39,6 +39,13 @@ pub enum TransactionKind {
     /// Speeding up a pending Bitcoin transaction that pays the wallet by
     /// spending its output back to the wallet (child pays for parent).
     SpeedUp,
+    /// Changing who signs for a multisig account, or with what threshold.
+    ChangeSigners,
+    /// Deploying a Safe, which moves nothing but its fee.
+    DeploySafe,
+    /// Inscribing a BRC-20 transfer to the wallet itself, which a later
+    /// send hands over.
+    InscribeTransfer,
 }
 impl TransactionKind {
     pub fn as_raw(self) -> &'static str {
@@ -60,6 +67,9 @@ impl TransactionKind {
             Self::DelegateVote => "delegateVote",
             Self::CancelSend => "cancelSend",
             Self::SpeedUp => "speedUp",
+            Self::ChangeSigners => "changeSigners",
+            Self::DeploySafe => "deploySafe",
+            Self::InscribeTransfer => "inscribeTransfer",
         }
     }
     pub fn is_submitted(self) -> bool {
@@ -109,6 +119,9 @@ pub fn transaction_amount_direction(kind: TransactionKind, amount: &str) -> Tran
         | TransactionKind::Shield
         | TransactionKind::CancelSend
         | TransactionKind::SpeedUp
+        | TransactionKind::ChangeSigners
+        | TransactionKind::DeploySafe
+        | TransactionKind::InscribeTransfer
         | TransactionKind::DelegateVote => TransactionDirection::Neutral,
     }
 }

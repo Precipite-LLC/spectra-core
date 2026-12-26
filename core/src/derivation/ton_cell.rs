@@ -125,6 +125,16 @@ impl Cell {
         let depth = children.iter().map(|(_, d)| d + 1).max().unwrap_or(0);
         (Sha256::digest(representation).into(), depth)
     }
+    /// How many cells this one and all below it are, and their bits: what the
+    /// network charges a message's forwarding by.
+    pub fn size(&self) -> (u64, u64) {
+        self.refs
+            .iter()
+            .map(Cell::size)
+            .fold((1, self.bits as u64), |(cells, bits), below| {
+                (cells + below.0, bits + below.1)
+            })
+    }
     /// Single-root, no index/CRC. Two-byte references and four-byte offsets;
     /// ordering is parent before child, so every reference points forward.
     pub fn to_boc(&self) -> Result<Vec<u8>, DerivationError> {

@@ -167,6 +167,13 @@ impl Ledger {
         }))
     }
 
+    /// Whether the delegation `held` was staked by the transaction `txid`.
+    fn staked_by(&self, held: &Value, txid: &str) -> bool {
+        let raw = hex::decode(held["staking_tx_hex"].as_str().unwrap()).unwrap();
+        let staking: bitcoin::Transaction = deserialize(&raw).unwrap();
+        staking.compute_txid().to_string() == txid
+    }
+
     /// Bitcoin takes `raw`: its inputs are spent, its outputs held
     /// unconfirmed.
     fn take(&mut self, raw: &str) -> String {
@@ -378,7 +385,10 @@ impl Ledger {
                 "finality_providers": [{"btc_pk_hex": hex::encode(provider()),
                     "voting_power": "1000", "jailed": self.provider_jailed}]
             })),
-            ["babylon", "btcstaking", "v1", "btc_delegation", _] => match self.delegation() {
+            ["babylon", "btcstaking", "v1", "btc_delegation", txid] => match self
+                .delegation()
+                .filter(|held| self.staked_by(held, txid))
+            {
                 Some(delegation) if self.unseen == 0 => json(json!({"btc_delegation": delegation})),
                 held => {
                     self.unseen -= usize::from(held.is_some());
@@ -1214,4 +1224,608 @@ async fn a_restored_wallet_finds_its_stake_in_its_bitcoin_history() {
         .0
         .btc_pk = x_only(&key(11)).to_vec();
     assert!(fresh.positions().await.is_empty());
+}
+
+const PAGE: &str = "https://btcstaking.example";
+
+/// Babylon's dapp in the Bitcoin wallet's browser.
+struct Page {
+    staking: Staking,
+    genesis: String,
+    key: [u8; 32],
+}
+
+impl Page {
+    /// Connected to the Bitcoin wallet and to the Babylon Genesis one.
+    async fn connected() -> Self {
+        let staking = Staking::new().await;
+        let mut page = Self {
+            staking,
+            genesis: String::new(),
+            key: [0; 32],
+        };
+        let accounts = page.approved("connect", json!([])).await.unwrap();
+        let public = accounts[0]["publicKey"].as_str().unwrap().to_string();
+        page.key = hex::decode(&public[2..]).unwrap().try_into().unwrap();
+        let account = page.approved("connectGenesis", json!([])).await.unwrap();
+        page.genesis = account["address"].as_str().unwrap().into();
+        page
+    }
+
+    fn call(method: &str, params: Value) -> String {
+        json!({"id": 1, "method": method, "params": params}).to_string()
+    }
+
+    /// What core asks the user about a call, or the refusal the page gets.
+    async fn asks(&self, method: &str, params: Value) -> Result<DappApproval, String> {
+        let reply = self
+            .staking
+            .service
+            .dapp_request(
+                self.staking.bitcoin.clone(),
+                PAGE.into(),
+                Self::call(method, params),
+            )
+            .await;
+        match reply {
+            DappReply::Approval { approval } => Ok(approval),
+            DappReply::Answer { json } => {
+                let answer: Value = serde_json::from_str(&json).unwrap();
+                Err(answer["error"]["info"].as_str().unwrap().to_string())
+            }
+        }
+    }
+
+    /// The answer to a call the user approves.
+    async fn approved(&self, method: &str, params: Value) -> Result<Value, String> {
+        let approval = self.asks(method, params.clone()).await?;
+        let digest = match &approval.request {
+            DappApprovalRequest::ConnectGenesis { wallets } => wallets[0].digest.clone(),
+            _ => approval.digest,
+        };
+        let answer = self
+            .staking
+            .service
+            .approve_dapp_request(
+                self.staking.bitcoin.clone(),
+                PAGE.into(),
+                Self::call(method, params),
+                digest,
+                None,
+            )
+            .await
+            .map_err(|error| error.to_string())?;
+        let answer: Value = serde_json::from_str(&answer).unwrap();
+        Ok(answer["result"].clone())
+    }
+
+    /// The review of a stake's transaction, or its refusal.
+    async fn reviews(&self, params: Value) -> Result<DappBabylonReview, String> {
+        match self.asks("signPsbt", params).await?.request {
+            DappApprovalRequest::SignBabylon { review } => Ok(review),
+            other => panic!("not a stake's transaction: {other:?}"),
+        }
+    }
+
+    fn terms(&self) -> crate::staking::babylon::tx::DelegationTerms {
+        crate::staking::babylon::terms(
+            &staking_params(&params(), 1).unwrap(),
+            self.key,
+            vec![provider()],
+            STAKING_BLOCKS as u32,
+        )
+        .unwrap()
+    }
+
+    /// A staking transaction of the wallet's one coin.
+    fn staking_transaction(&self) -> bitcoin::Transaction {
+        let output = |script: Vec<u8>, value| bitcoin::TxOut {
+            value: bitcoin::Amount::from_sat(value),
+            script_pubkey: script.into(),
+        };
+        let coin = self.staking.ledger.lock().unwrap().coins[0].clone();
+        crate::staking::babylon::tx::staking_transaction(
+            &[bitcoin::OutPoint {
+                txid: coin.txid.parse().unwrap(),
+                vout: coin.vout,
+            }],
+            output(
+                self.terms()
+                    .staking_output()
+                    .unwrap()
+                    .script_pubkey()
+                    .to_bytes(),
+                STAKE,
+            ),
+            Some(output(script_of(&self.staking.owner), HELD - STAKE - 1_000)),
+        )
+        .unwrap()
+    }
+
+    /// The staker's signature of `spend`, through an approval.
+    async fn signature(
+        &self,
+        spend: &crate::staking::babylon::tx::ScriptSpend,
+        contracts: Value,
+    ) -> Vec<u8> {
+        let signed = self
+            .approved("signPsbt", script_psbt(spend, contracts))
+            .await
+            .unwrap();
+        let psbt = hex::decode(signed["hex"].as_str().unwrap()).unwrap();
+        let psbt = bitcoin::psbt::Psbt::deserialize(&psbt).unwrap();
+        assert_eq!(signed["txid"], Value::Null);
+        psbt.inputs[0].final_script_witness.as_ref().unwrap()[0].to_vec()
+    }
+
+    /// The registration btc-staking-ts builds of what the wallet signs for
+    /// it: both slashings, then the proof of possession.
+    async fn registration(&self, staking: &bitcoin::Transaction) -> MsgCreateBtcDelegation {
+        use crate::staking::babylon::registration::proto;
+        use base64::Engine as _;
+        use prost::Message as _;
+        let terms = self.terms();
+        let staked = bitcoin::OutPoint {
+            txid: staking.compute_txid(),
+            vout: 0,
+        };
+        let unbonding = terms.unbonding_transaction(staked, STAKE).unwrap();
+        let slashing = terms.staking_slashing(staked, STAKE).unwrap();
+        let unbonding_slashing = terms.unbonding_slashing(&unbonding).unwrap();
+        let proof = self
+            .approved(
+                "signMessage",
+                json!([self.staking.owner, self.genesis, "BIP322"]),
+            )
+            .await
+            .unwrap();
+        let bytes = bitcoin::consensus::encode::serialize::<bitcoin::Transaction>;
+        MsgCreateBtcDelegation {
+            staker_addr: self.genesis.clone(),
+            pop: Some(proto::ProofOfPossessionBtc {
+                btc_sig_type: 1,
+                btc_sig: proto::Bip322Sig {
+                    address: self.staking.owner.clone(),
+                    sig: base64::engine::general_purpose::STANDARD
+                        .decode(proof["signature"].as_str().unwrap())
+                        .unwrap(),
+                }
+                .encode_to_vec(),
+            }),
+            btc_pk: self.key.to_vec(),
+            fp_btc_pk_list: vec![provider().to_vec()],
+            staking_time: STAKING_BLOCKS as u32,
+            staking_value: STAKE as i64,
+            staking_tx: bytes(staking),
+            slashing_tx: bytes(&slashing.transaction),
+            delegator_slashing_sig: self
+                .signature(&slashing, slashing_contracts(&provider()))
+                .await,
+            unbonding_time: UNBONDING_BLOCKS as u32,
+            unbonding_tx: bytes(&unbonding),
+            unbonding_value: (STAKE - UNBONDING_FEE) as i64,
+            unbonding_slashing_tx: bytes(&unbonding_slashing.transaction),
+            delegator_unbonding_slashing_sig: self
+                .signature(
+                    &unbonding_slashing,
+                    json!([
+                        {"id": "babylon:unbonding",
+                            "params": {"finalityProviders": [hex::encode(provider())]}},
+                        {"id": "babylon:slashing", "params": {}},
+                    ]),
+                )
+                .await,
+        }
+    }
+
+    /// `signGenesis`'s parameters for a document of one message.
+    fn document(&self, type_url: &str, value: Vec<u8>) -> Value {
+        use crate::send::cosmos::proto;
+        use prost::Message as _;
+        let key = crate::derivation::bip32::phrase_key(PHRASE, None, "m/44'/118'/0'/0/0").unwrap();
+        let public = bitcoin::secp256k1::PublicKey::from_secret_key(
+            &bitcoin::secp256k1::Secp256k1::signing_only(),
+            &key,
+        );
+        let body = proto::TxBody {
+            messages: vec![proto::Any {
+                type_url: type_url.into(),
+                value,
+            }],
+            memo: String::new(),
+            timeout_height: 0,
+        };
+        let info = proto::AuthInfo {
+            signer_infos: vec![proto::SignerInfo {
+                public_key: Some(proto::Any {
+                    type_url: "/cosmos.crypto.secp256k1.PubKey".into(),
+                    value: proto::PubKey {
+                        key: public.serialize().to_vec(),
+                    }
+                    .encode_to_vec(),
+                }),
+                mode_info: Some(proto::ModeInfo {
+                    single: Some(proto::Single { mode: 1 }),
+                }),
+                sequence: 3,
+            }],
+            fee: Some(proto::Fee {
+                amount: vec![proto::Coin {
+                    denom: "ubbn".into(),
+                    amount: "2500".into(),
+                }],
+                gas_limit: 1_250_000,
+            }),
+        };
+        json!([{
+            "bodyBytes": hex::encode(body.encode_to_vec()),
+            "authInfoBytes": hex::encode(info.encode_to_vec()),
+            "chainId": "bbn-1",
+            "accountNumber": "42",
+        }, self.genesis])
+    }
+}
+
+fn slashing_contracts(provider: &[u8; 32]) -> Value {
+    json!([
+        {"id": "babylon:staking", "params": {"finalityProviders": [hex::encode(provider)],
+            "stakingDuration": STAKING_BLOCKS}},
+        {"id": "babylon:slashing", "params": {}},
+        {"id": "babylon:slashing-burn", "params": {}},
+    ])
+}
+
+/// `signPsbt`'s parameters for `spend`, as btc-staking-ts asks for it.
+fn script_psbt(spend: &crate::staking::babylon::tx::ScriptSpend, contracts: Value) -> Value {
+    let mut psbt = bitcoin::psbt::Psbt::from_unsigned_tx(spend.transaction.clone()).unwrap();
+    psbt.inputs[0].witness_utxo = Some(spend.prevout.clone());
+    psbt.inputs[0].tap_scripts.insert(
+        bitcoin::taproot::ControlBlock::decode(&spend.control_block).unwrap(),
+        (
+            spend.script.clone(),
+            bitcoin::taproot::LeafVersion::TapScript,
+        ),
+    );
+    json!([hex::encode(psbt.serialize()), null, true, false, contracts])
+}
+
+/// Babylon's dapp registers a stake with what the wallet signs for it, then
+/// has its staking transaction signed once the committee has, unbonds it and
+/// withdraws it: each approved as what it does, and nothing sent.
+#[tokio::test]
+async fn babylons_dapp_stakes_through_the_wallets_it_is_connected_to() {
+    use prost::Message as _;
+    let page = Page::connected().await;
+    let staking = page.staking_transaction();
+    let staked = bitcoin::OutPoint {
+        txid: staking.compute_txid(),
+        vout: 0,
+    };
+    let terms = page.terms();
+
+    let slashing = terms.staking_slashing(staked, STAKE).unwrap();
+    let review = page
+        .reviews(script_psbt(&slashing, slashing_contracts(&provider())))
+        .await
+        .unwrap();
+    assert_eq!(review.action, DappBabylonAction::AllowSlashing);
+    assert_eq!(
+        (review.amount.as_str(), review.fee.as_str()),
+        (STAKED, "0.00001")
+    );
+    assert_eq!(review.burned.as_deref(), Some("0.000005"));
+    assert_eq!(review.finality_providers, [hex::encode(provider())]);
+    // Another provider's keys make another transaction.
+    let other = script_psbt(&slashing, slashing_contracts(&x_only(&key(11))));
+    let why = page.reviews(other).await.unwrap_err();
+    assert!(why.contains("Babylon's own parameters"), "{why}");
+
+    let message = page.registration(&staking).await;
+    const REGISTER: &str = "/babylon.btcstaking.v1.MsgCreateBTCDelegation";
+    let asked = page.document(REGISTER, message.encode_to_vec());
+    let DappApprovalRequest::SignGenesis { review } = page
+        .asks("signGenesis", asked.clone())
+        .await
+        .unwrap()
+        .request
+    else {
+        panic!("a Babylon Genesis transaction");
+    };
+    assert_eq!(
+        (review.wallet_id, review.fee),
+        (page.staking.babylon.clone(), "0.0025".into())
+    );
+    assert_eq!(
+        review.messages,
+        [DappGenesisMessage::RegisterStake {
+            transaction_id: staked.txid.to_string(),
+            amount: STAKED.into(),
+            finality_providers: vec![hex::encode(provider())],
+            staking_blocks: STAKING_BLOCKS as u32,
+            unbonding_blocks: UNBONDING_BLOCKS as u32,
+        }]
+    );
+    let signed = page.approved("signGenesis", asked.clone()).await.unwrap();
+    assert_eq!(signed["pub_key"]["type"], "tendermint/PubKeySecp256k1");
+    // A jailed provider's stake is not registered.
+    page.staking.ledger.lock().unwrap().provider_jailed = true;
+    let why = page.asks("signGenesis", asked).await.unwrap_err();
+    assert!(why.contains("not active"), "{why}");
+    page.staking.ledger.lock().unwrap().provider_jailed = false;
+
+    // The staking transaction, only once the committee has signed.
+    let psbt = bitcoin::psbt::Psbt::from_unsigned_tx(staking.clone()).unwrap();
+    let stake = json!([hex::encode(psbt.serialize()), null, true, false,
+        [{"id": "babylon:staking", "params": {}}]]);
+    let why = page.reviews(stake.clone()).await.unwrap_err();
+    assert!(why.contains("no such stake"), "{why}");
+    let stands = |status, signed| {
+        page.staking.ledger.lock().unwrap().delegation = Some((message.clone(), status, signed));
+    };
+    stands("VERIFIED", false);
+    let why = page.reviews(stake.clone()).await.unwrap_err();
+    assert!(why.contains("has not signed"), "{why}");
+    stands("VERIFIED", true);
+    let review = page.reviews(stake.clone()).await.unwrap();
+    assert_eq!(review.action, DappBabylonAction::Stake);
+    assert_eq!(review.amount, STAKED);
+    let signed = page.approved("signPsbt", stake).await.unwrap();
+    assert_eq!(signed["txid"], Value::Null);
+
+    // Bitcoin takes it; it unbonds while it is active.
+    let unbonding = terms.unbonding(staked, STAKE).unwrap();
+    let unbond = script_psbt(
+        &unbonding,
+        json!([{"id": "babylon:staking"}, {"id": "babylon:unbonding"}]),
+    );
+    let why = page.reviews(unbond.clone()).await.unwrap_err();
+    assert!(why.contains("Only an active stake"), "{why}");
+    stands("ACTIVE", true);
+    let review = page.reviews(unbond).await.unwrap();
+    assert_eq!(review.action, DappBabylonAction::Unbond);
+    assert_eq!(review.fee, "0.00002");
+    {
+        let mut ledger = page.staking.ledger.lock().unwrap();
+        for sent in [&staking, &unbonding.transaction] {
+            ledger.take(&bitcoin::consensus::encode::serialize_hex(sent));
+        }
+    }
+    stands("UNBONDED", true);
+
+    // A withdrawal pays the wallet alone.
+    let unbonded = bitcoin::OutPoint {
+        txid: unbonding.transaction.compute_txid(),
+        vout: 0,
+    };
+    let withdraws = |script: Vec<u8>| {
+        let spend = terms
+            .withdrawal(
+                crate::staking::babylon::WithdrawalPath::Unbonded,
+                unbonded,
+                STAKE - UNBONDING_FEE,
+                script.into(),
+                500,
+            )
+            .unwrap();
+        script_psbt(&spend, json!([{"id": "babylon:withdraw"}]))
+    };
+    // Bitcoin takes it once the unbonding has confirmed and its lock passed.
+    let own = withdraws(script_of(&page.staking.owner));
+    let why = page.reviews(own.clone()).await.unwrap_err();
+    assert!(why.contains("nothing to withdraw"), "{why}");
+    page.staking.mine(1);
+    let unlocks = page.staking.ledger.lock().unwrap().tip + UNBONDING_BLOCKS;
+    page.staking.mine(UNBONDING_BLOCKS - 2);
+    let why = page.reviews(own.clone()).await.unwrap_err();
+    assert!(
+        why.contains(&format!("unlocks at block {unlocks}")),
+        "{why}"
+    );
+    page.staking.mine(1);
+    let review = page.reviews(own).await.unwrap();
+    assert_eq!(review.action, DappBabylonAction::Withdraw);
+    assert_eq!(review.receives.as_deref(), Some("0.004975"));
+    assert_eq!(review.pays_address.as_ref(), Some(&page.staking.owner));
+    let elsewhere = script_of("bc1qw508d6qejxtdg4y5r3zarvary0c5xw7kv8f3t4");
+    let why = page.reviews(withdraws(elsewhere)).await.unwrap_err();
+    assert!(why.contains("own address alone"), "{why}");
+    assert_eq!(page.staking.ledger.lock().unwrap().registrations, 0);
+}
+
+/// What a page asks of a Babylon Genesis wallet needs the one the user picked
+/// beside the Bitcoin wallet, whose connection it ends with.
+#[tokio::test]
+async fn a_pages_genesis_wallet_is_the_one_the_user_picked() {
+    use prost::Message as _;
+    let page = Page::connected().await;
+    let claim = |address: &str| {
+        crate::send::cosmos::proto::MsgWithdrawReward {
+            r#type: "btc_staker".into(),
+            address: address.into(),
+        }
+        .encode_to_vec()
+    };
+    const CLAIM: &str = "/babylon.incentive.MsgWithdrawReward";
+    let asked = page.document(CLAIM, claim(&page.genesis));
+    page.approved("signGenesis", asked.clone()).await.unwrap();
+    let why = page
+        .asks(
+            "signGenesis",
+            page.document("/cosmos.bank.v1beta1.MsgSend", vec![]),
+        )
+        .await
+        .unwrap_err();
+    assert!(why.contains("/cosmos.bank.v1beta1.MsgSend"), "{why}");
+
+    // A proof of possession for an address other than the connected one.
+    let other = "bbn1tehv5km5e9y706rc2gzk9yyun9dljjjnm66qrk";
+    let proof = |address: &str| json!([page.staking.owner, address, "BIP322"]);
+    let why = page.asks("signMessage", proof(other)).await.unwrap_err();
+    assert!(why.contains("another Babylon Genesis address"), "{why}");
+    let DappApprovalRequest::SignMessage { review } = page
+        .asks("signMessage", proof(&page.genesis))
+        .await
+        .unwrap()
+        .request
+    else {
+        panic!("a message");
+    };
+    assert_eq!(review.genesis_address.as_ref(), Some(&page.genesis));
+
+    page.staking
+        .service
+        .disconnect_dapp(page.staking.bitcoin.clone(), PAGE.into())
+        .await
+        .unwrap();
+    assert!(
+        page.staking
+            .connections(&page.staking.bitcoin)
+            .await
+            .is_empty()
+    );
+    page.approved("connect", json!([])).await.unwrap();
+    let why = page.asks("signGenesis", asked).await.unwrap_err();
+    assert!(why.contains("not connected to a Babylon Genesis"), "{why}");
+}
+
+impl Staking {
+    /// The sites `wallet` is connected to, each with its Genesis wallet.
+    async fn connections(&self, wallet: &str) -> Vec<(String, Option<String>)> {
+        self.service
+            .dapp_connections(wallet.to_string())
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|connection| (connection.origin, connection.genesis_wallet))
+            .collect()
+    }
+}
+
+/// A page loaded again reads the Genesis wallet it has without asking or the
+/// wallet's password, until the user disconnects it or removes that wallet.
+#[tokio::test]
+async fn a_page_loaded_again_keeps_its_genesis_wallet() {
+    let page = Page::connected().await;
+    let staking = &page.staking;
+    let read = async || {
+        let reply = staking
+            .service
+            .dapp_request(
+                staking.bitcoin.clone(),
+                PAGE.into(),
+                Page::call("connectGenesis", json!([])),
+            )
+            .await;
+        match reply {
+            DappReply::Answer { json } => Some(serde_json::from_str::<Value>(&json).unwrap()),
+            DappReply::Approval { .. } => None,
+        }
+    };
+    let answered = read().await.unwrap();
+    assert_eq!(answered["result"]["address"], page.genesis.as_str());
+    let key = crate::derivation::bip32::phrase_key(PHRASE, None, "m/44'/118'/0'/0/0").unwrap();
+    let public = bitcoin::secp256k1::PublicKey::from_secret_key(
+        &bitcoin::secp256k1::Secp256k1::signing_only(),
+        &key,
+    );
+    assert_eq!(answered["result"]["publicKey"], public.to_string());
+    let name = staking
+        .service
+        .stored_wallet(&staking.babylon)
+        .await
+        .unwrap()
+        .name;
+    assert_eq!(
+        staking.connections(&staking.bitcoin).await,
+        [(PAGE.to_string(), Some(name))]
+    );
+    // The connection is the Bitcoin wallet's alone.
+    assert!(staking.connections(&staking.babylon).await.is_empty());
+
+    staking
+        .service
+        .disconnect_dapp(staking.bitcoin.clone(), PAGE.into())
+        .await
+        .unwrap();
+    assert!(read().await.is_none());
+    page.approved("connect", json!([])).await.unwrap();
+    page.approved("connectGenesis", json!([])).await.unwrap();
+    assert!(read().await.is_some());
+
+    staking
+        .service
+        .apply_state_command(crate::store::state::StateCommand::RemoveWallet {
+            wallet_id: staking.babylon.clone(),
+        })
+        .await
+        .unwrap();
+    assert_eq!(
+        staking.connections(&staking.bitcoin).await,
+        [(PAGE.to_string(), None)]
+    );
+    let why = page.asks("connectGenesis", json!([])).await.unwrap_err();
+    assert!(why.contains("needs a Babylon Genesis wallet"), "{why}");
+}
+
+/// Two Bitcoin wallets on one site each have the Genesis wallet picked for
+/// them, and disconnecting the site from one leaves the other's.
+#[tokio::test]
+async fn each_bitcoin_wallet_has_its_own_genesis_wallet_on_a_site() {
+    const OTHER: &str =
+        "legal winner thank year wave sausage worth useful legal winner thank yellow";
+    let page = Page::connected().await;
+    let service = &page.staking.service;
+    let (bitcoin, _) = import_sealed(service, Chain::Bitcoin, OTHER, None).await;
+    let (babylon, address) = import_sealed(service, Chain::Babylon, OTHER, None).await;
+    let request = Page::call("connectGenesis", json!([]));
+    let ask = async || {
+        service
+            .dapp_request(bitcoin.clone(), PAGE.into(), request.clone())
+            .await
+    };
+    // A page may ask for it before the Bitcoin wallet.
+    let DappReply::Approval { approval } = ask().await else {
+        panic!("the other wallet's Genesis wallet is not this one's");
+    };
+    let DappApprovalRequest::ConnectGenesis { wallets } = approval.request else {
+        panic!("which Genesis wallet");
+    };
+    let picked = wallets.iter().find(|one| one.wallet_id == babylon).unwrap();
+    service
+        .approve_dapp_request(
+            bitcoin.clone(),
+            PAGE.into(),
+            request.clone(),
+            picked.digest.clone(),
+            None,
+        )
+        .await
+        .unwrap();
+    let read = |reply| match reply {
+        DappReply::Answer { json } => {
+            serde_json::from_str::<Value>(&json).unwrap()["result"]["address"].clone()
+        }
+        DappReply::Approval { approval } => panic!("asked again: {approval:?}"),
+    };
+    assert_eq!(read(ask().await), address.as_str());
+    assert_eq!(
+        page.staking.connections(&bitcoin).await,
+        [(PAGE.to_string(), Some(picked.name.clone()))]
+    );
+    let first = service
+        .dapp_request(page.staking.bitcoin.clone(), PAGE.into(), request.clone())
+        .await;
+    assert_eq!(read(first), page.genesis.as_str());
+
+    service
+        .disconnect_dapp(page.staking.bitcoin.clone(), PAGE.into())
+        .await
+        .unwrap();
+    assert!(
+        page.staking
+            .connections(&page.staking.bitcoin)
+            .await
+            .is_empty()
+    );
+    assert_eq!(read(ask().await), address.as_str());
 }

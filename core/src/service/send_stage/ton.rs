@@ -6,6 +6,7 @@ use crate::api::error::ApiError;
 use crate::send::payload::SignedPayload;
 use crate::send::payment_memo::PaymentMemo;
 use crate::send::preview_types::SendPreview;
+use crate::send::ton::JETTON_ATTACHED_NANOTONS;
 use base64::{Engine, engine::general_purpose::STANDARD};
 
 /// How many seconds past a message's `valid_until` both this device's clock
@@ -13,10 +14,6 @@ use base64::{Engine, engine::general_purpose::STANDARD};
 /// taken as never applied: time for the indexer, asked next, to list one
 /// that ran in the last blocks that could take it.
 const UNLANDED_MARGIN_SECS: u64 = 60;
-
-/// The nanotons a jetton transfer attaches for the jetton wallets it runs
-/// through. What they do not use comes back, so this is the most they cost.
-const JETTON_ATTACHED_NANOTONS: u64 = 100_000_000;
 
 /// The masterchain's message prices, config param 24, in nanotons: for a
 /// message, and for each cell and bit of it past its root cell. A message to

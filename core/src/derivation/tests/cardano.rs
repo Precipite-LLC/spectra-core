@@ -151,3 +151,33 @@ fn an_address_spelled_another_way_is_refused() {
     assert!(CardanoAddress::parse("").is_err());
     assert!(CardanoAddress::parse("addr1").is_err());
 }
+
+/// CIP-105's DRep key at role 3, public from the account's public key and
+/// private from its secret, and its stake key beside it, are the SDK's.
+#[test]
+fn the_drep_key_is_the_sdks() {
+    let vectors: serde_json::Value =
+        serde_json::from_str(include_str!("../../../tests/fixtures/cardano-dapp.json")).unwrap();
+    let expected = &vectors["cip95"];
+    let phrase = vectors["phrase"].as_str().unwrap();
+    let account = account_signing_key(phrase, "", "m/1852'/1815'/0'/0/0").unwrap();
+    let public = CardanoAccountKey::from_phrase(phrase, "", "m/1852'/1815'/0'/0/0").unwrap();
+    assert_eq!(
+        hex::encode(public.drep_public_key().unwrap()),
+        expected["public_key"]
+    );
+    assert_eq!(
+        hex::encode(public.stake_public_key().unwrap()),
+        expected["stake_public_key"]
+    );
+    let (key, signing) = drep_signing_key(&account).unwrap();
+    assert_eq!(signing, public.drep_public_key().unwrap());
+    assert_eq!(
+        crate::derivation::ed25519_extended::public_key(&key).unwrap(),
+        signing
+    );
+    assert_eq!(
+        hex::encode(verification_key_hash(&signing)),
+        expected["key_hash"]
+    );
+}

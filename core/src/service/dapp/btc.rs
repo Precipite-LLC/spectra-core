@@ -9,17 +9,21 @@
 //! as the network gives them; the wallet signs only inputs paying its own
 //! addresses, and only a coin the Ordinals indexer lists as plain, so a
 //! dapp's transaction never hands away an inscription or a rune the review
-//! does not show.
+//! does not show. A coin that carries one is signed for only to list it for
+//! sale, as [`super::listing`] reviews it. A script path is signed only for
+//! a Babylon stake's own transactions, as [`super::babylon`] reviews them.
 
 use super::*;
 use crate::send::bitcoin_dapp::{self, SignatureHash, WalletInput};
 use crate::send::message::MessageScheme;
+use crate::staking::babylon::dapp::AskedTransaction;
 use bitcoin::psbt::Psbt;
 use bitcoin::{Transaction, TxOut, Txid};
+use std::collections::BTreeSet;
 
 /// Sats Connect's JSON-RPC codes.
 const METHOD_NOT_FOUND: i64 = -32601;
-const INVALID_PARAMS: i64 = -32602;
+pub(super) const INVALID_PARAMS: i64 = -32602;
 const INTERNAL: i64 = -32603;
 const USER_REJECTION: i64 = -32000;
 const ACCESS_DENIED: i64 = -32002;
@@ -85,25 +89,34 @@ pub struct DappMessageReview {
     pub address: String,
     pub message: String,
     pub scheme: MessageScheme,
+    /// The Babylon Genesis address, the connected wallet's, the message
+    /// proves the wallet's Bitcoin key for; `None` for any other message.
+    pub genesis_address: Option<String>,
 }
 
 /// A PSBT, reviewed and ready to sign.
-struct PsbtPlan {
-    psbt: Psbt,
-    prevouts: Vec<TxOut>,
-    inputs: Vec<WalletInput>,
-    /// The address each signed input's output pays.
-    sources: Vec<String>,
-    finalize: bool,
-    broadcast: bool,
-    review: DappPsbtReview,
+pub(super) struct PsbtPlan {
+    pub(super) psbt: Psbt,
+    /// The output each input spends; a listing reads its own alone.
+    pub(super) prevouts: Vec<Option<TxOut>>,
+    pub(super) inputs: Vec<WalletInput>,
+    /// The address each signed input's output pays, or whose key signs a
+    /// script.
+    pub(super) sources: Vec<String>,
+    pub(super) finalize: bool,
+    pub(super) broadcast: bool,
+    pub(super) approval: DappApprovalRequest,
+    /// The spend of a Babylon stake's script it is, signed in place of
+    /// `inputs`.
+    pub(super) script: Option<crate::staking::babylon::tx::ScriptSpend>,
 }
 
-fn btc(sats: u128) -> String {
+/// An amount of satoshis in BTC.
+pub(super) fn btc(sats: u128) -> String {
     crate::amount::decimal::from_units(sats, 8)
 }
 
-fn flag(request: &PageRequest, index: usize, what: &str) -> Result<bool, PageError> {
+pub(super) fn flag(request: &PageRequest, index: usize, what: &str) -> Result<bool, PageError> {
     match request.param(index) {
         None => Ok(false),
         Some(value) => value
@@ -136,6 +149,41 @@ fn address_type(script: &[u8]) -> &'static str {
     }
 }
 
+/// Read into `prevouts` the output each input of `psbt` at `indices`
+/// spends, from the transaction it is in.
+async fn read_prevouts(
+    client: &crate::api::utxo::UtxoClient,
+    psbt: &Psbt,
+    indices: &[usize],
+    prevouts: &mut [Option<TxOut>],
+) -> Result<(), PageError> {
+    let mut previous: BTreeMap<Txid, Transaction> = BTreeMap::new();
+    for index in indices {
+        let (Some(txin), Some(prevout)) =
+            (psbt.unsigned_tx.input.get(*index), prevouts.get_mut(*index))
+        else {
+            continue;
+        };
+        if prevout.is_some() {
+            continue;
+        }
+        let outpoint = txin.previous_output;
+        if let std::collections::btree_map::Entry::Vacant(entry) = previous.entry(outpoint.txid) {
+            entry.insert(
+                client
+                    .fetch_verified_transaction(outpoint.txid.into())
+                    .await?,
+            );
+        }
+        let output = previous[&outpoint.txid]
+            .output
+            .get(outpoint.vout as usize)
+            .ok_or_else(|| PageError::Api(INVALID_PARAMS, "An input spends no output".into()))?;
+        *prevout = Some(output.clone());
+    }
+    Ok(())
+}
+
 impl WalletService {
     /// Everything a Bitcoin page reads or asks; an approval for what
     /// needs one.
@@ -159,6 +207,15 @@ impl WalletService {
                     request,
                     DappApprovalRequest::Connect,
                 )));
+            }
+            "connectGenesis" => {
+                if let Some(genesis) = self.genesis_connection(wallet_id, origin).await? {
+                    return Ok(Ok(genesis.account()));
+                }
+                let approval = self
+                    .genesis_connect_approval(wallet_id, origin, request)
+                    .await?;
+                return Ok(Err(self.dapp_approval(wallet_id, origin, request, approval)));
             }
             _ if !connected => {
                 return Err(PageError::Api(
@@ -223,7 +280,7 @@ impl WalletService {
             }
             "signMessage" => {
                 let review = self
-                    .bitcoin_dapp_message(wallet_id, context, request)
+                    .bitcoin_dapp_message(wallet_id, origin, context, request)
                     .await?;
                 return Ok(Err(self.dapp_approval(
                     wallet_id,
@@ -233,14 +290,25 @@ impl WalletService {
                 )));
             }
             "signPsbt" => {
-                let plan = self.bitcoin_dapp_psbt(wallet_id, context, request).await?;
+                let plan = self
+                    .planned_psbt(wallet_id, origin, context, request)
+                    .await?;
                 return Ok(Err(self.dapp_approval(
                     wallet_id,
                     origin,
                     request,
-                    DappApprovalRequest::SignPsbt {
-                        review: plan.review,
-                    },
+                    plan.approval,
+                )));
+            }
+            "signGenesis" => {
+                let (_, _, review) = self
+                    .genesis_dapp_document(wallet_id, origin, context, request)
+                    .await?;
+                return Ok(Err(self.dapp_approval(
+                    wallet_id,
+                    origin,
+                    request,
+                    DappApprovalRequest::SignGenesis { review },
                 )));
             }
             _ => {
@@ -284,9 +352,25 @@ impl WalletService {
                     .await
                     .map_err(PageError::refusal)
             }
+            "connectGenesis" => {
+                self.connect_genesis(wallet_id, origin, request, digest, password)
+                    .await
+            }
+            "signGenesis" => {
+                let (document, wallet, review) = self
+                    .genesis_dapp_document(wallet_id, origin, context, request)
+                    .await
+                    .map_err(PageError::refusal)?;
+                let address = review.address.clone();
+                if !approved(DappApprovalRequest::SignGenesis { review }) {
+                    return Err(changed());
+                }
+                self.sign_genesis_document(&document, &wallet, &address, password)
+                    .await
+            }
             "signMessage" => {
                 let review = self
-                    .bitcoin_dapp_message(wallet_id, context, request)
+                    .bitcoin_dapp_message(wallet_id, origin, context, request)
                     .await
                     .map_err(PageError::refusal)?;
                 if !approved(DappApprovalRequest::SignMessage {
@@ -325,12 +409,10 @@ impl WalletService {
             }
             "signPsbt" => {
                 let mut plan = self
-                    .bitcoin_dapp_psbt(wallet_id, context, request)
+                    .planned_psbt(wallet_id, origin, context, request)
                     .await
                     .map_err(PageError::refusal)?;
-                if !approved(DappApprovalRequest::SignPsbt {
-                    review: plan.review.clone(),
-                }) {
+                if !approved(plan.approval.clone()) {
                     return Err(changed());
                 }
                 let keys = self
@@ -340,13 +422,24 @@ impl WalletService {
                     .iter()
                     .map(|key| hex::decode(key.as_str()).map(zeroize::Zeroizing::new))
                     .collect::<Result<Vec<_>, _>>()?;
-                bitcoin_dapp::sign(
-                    &mut plan.psbt,
-                    &plan.prevouts,
-                    &plan.inputs,
-                    &keys.iter().map(|key| key.as_slice()).collect::<Vec<_>>(),
-                    plan.finalize,
-                )?;
+                if let Some(spend) = &plan.script {
+                    let secret = bitcoin::secp256k1::SecretKey::from_slice(&keys[0])
+                        .map_err(SpectraBridgeError::invalid)?;
+                    crate::staking::babylon::dapp::sign_psbt(
+                        &mut plan.psbt,
+                        spend,
+                        &secret,
+                        plan.finalize,
+                    )?;
+                } else {
+                    bitcoin_dapp::sign(
+                        &mut plan.psbt,
+                        &plan.prevouts,
+                        &plan.inputs,
+                        &keys.iter().map(|key| key.as_slice()).collect::<Vec<_>>(),
+                        plan.finalize,
+                    )?;
+                }
                 let txid = if plan.broadcast {
                     let tx = bitcoin_dapp::extract(&plan.psbt)?;
                     Some(
@@ -370,10 +463,34 @@ impl WalletService {
         }
     }
 
-    /// The one account a page sees: the wallet's address and its key.
-    async fn bitcoin_dapp_accounts(&self, context: &DappContext) -> Result<Value, PageError> {
-        let public_key = self
-            .utxo_derivation_context(&context.wallet.id, context.chain)
+    /// The review of a `signPsbt`: of a Babylon stake's transaction where the
+    /// contracts beside the PSBT name one, else of a PSBT like any other.
+    async fn planned_psbt(
+        &self,
+        wallet_id: &str,
+        origin: &str,
+        context: &DappContext,
+        request: &PageRequest,
+    ) -> Result<PsbtPlan, PageError> {
+        match super::babylon::asked(request)? {
+            None => self.bitcoin_dapp_psbt(wallet_id, context, request).await,
+            Some(AskedTransaction::Stake) => {
+                let mut plan = self.bitcoin_dapp_psbt(wallet_id, context, request).await?;
+                plan.approval = self
+                    .babylon_dapp_stake(wallet_id, origin, context, &plan)
+                    .await?;
+                Ok(plan)
+            }
+            Some(asked) => self.babylon_dapp_spend(context, request, asked).await,
+        }
+    }
+
+    /// The public key of the wallet's own address.
+    pub(super) async fn bitcoin_dapp_public_key(
+        &self,
+        context: &DappContext,
+    ) -> Result<bitcoin::secp256k1::PublicKey, PageError> {
+        self.utxo_derivation_context(&context.wallet.id, context.chain)
             .await?
             .map(|derivation| derivation.root_public_key())
             .transpose()?
@@ -383,7 +500,12 @@ impl WalletService {
                     INTERNAL,
                     "The wallet's address has no public key it can share".into(),
                 )
-            })?;
+            })
+    }
+
+    /// The one account a page sees: the wallet's address and its key.
+    async fn bitcoin_dapp_accounts(&self, context: &DappContext) -> Result<Value, PageError> {
+        let public_key = self.bitcoin_dapp_public_key(context).await?;
         let script = crate::send::account_utxo::source_script(context.chain, &context.address)
             .map_err(|error| PageError::Api(INTERNAL, error.to_string()))?;
         Ok(json!([{
@@ -400,6 +522,7 @@ impl WalletService {
     async fn bitcoin_dapp_message(
         &self,
         wallet_id: &str,
+        origin: &str,
         context: &DappContext,
         request: &PageRequest,
     ) -> Result<DappMessageReview, PageError> {
@@ -446,6 +569,9 @@ impl WalletService {
             ));
         }
         Ok(DappMessageReview {
+            genesis_address: self
+                .proven_genesis_address(wallet_id, origin, &message)
+                .await?,
             address,
             message,
             scheme,
@@ -486,30 +612,7 @@ impl WalletService {
         };
         let broadcast = flag(request, 3, "Broadcast")?;
         let finalize = flag(request, 2, "Finalize")? || broadcast;
-        // Every input's output, from the transaction it is in.
         let client = self.utxo_client(chain, &[EndpointCapability::Utxo]).await?;
-        let mut previous: BTreeMap<Txid, Transaction> = BTreeMap::new();
-        let mut prevouts = Vec::with_capacity(psbt.unsigned_tx.input.len());
-        for txin in &psbt.unsigned_tx.input {
-            let outpoint = txin.previous_output;
-            if let std::collections::btree_map::Entry::Vacant(entry) = previous.entry(outpoint.txid)
-            {
-                entry.insert(
-                    client
-                        .fetch_verified_transaction(outpoint.txid.into())
-                        .await?,
-                );
-            }
-            prevouts.push(
-                previous[&outpoint.txid]
-                    .output
-                    .get(outpoint.vout as usize)
-                    .cloned()
-                    .ok_or_else(|| {
-                        PageError::Api(INVALID_PARAMS, "An input spends no output".into())
-                    })?,
-            );
-        }
         let sources = self.account_utxo_send_sources(wallet_id, chain).await?;
         let owner = |script: &[u8]| {
             sources
@@ -517,6 +620,28 @@ impl WalletService {
                 .find(|source| source.script_pubkey == script)
                 .map(|source| source.address.clone())
         };
+        let owned = |prevout: &Option<TxOut>| {
+            prevout
+                .as_ref()
+                .is_some_and(|prevout| owner(prevout.script_pubkey.as_bytes()).is_some())
+        };
+        // A listing is read by the inputs it signs alone: the others may be
+        // stand-ins for its buyer's, which exist nowhere. Asked for by no
+        // index, an input is one the wallet lists where the coin is its own;
+        // a buyer's PSBT holds its seller's.
+        let count = psbt.unsigned_tx.input.len();
+        let mut prevouts = vec![None; count];
+        let listed: Vec<usize> = bitcoin_dapp::listing_inputs(&psbt)
+            .into_iter()
+            .filter(|index| requested.as_ref().is_none_or(|asked| asked.contains(index)))
+            .collect();
+        read_prevouts(&client, &psbt, &listed, &mut prevouts).await?;
+        let rest: Vec<usize> = match &requested {
+            Some(asked) if !listed.is_empty() => asked.clone(),
+            None if prevouts.iter().any(owned) => Vec::new(),
+            _ => (0..count).collect(),
+        };
+        read_prevouts(&client, &psbt, &rest, &mut prevouts).await?;
         let inputs = bitcoin_dapp::wallet_inputs(
             &psbt,
             &prevouts,
@@ -524,6 +649,15 @@ impl WalletService {
             requested.as_deref(),
         )
         .map_err(invalid)?;
+        let listing = inputs
+            .iter()
+            .any(|input| input.hash_type == SignatureHash::SingleAnyoneCanPay);
+        if listing && broadcast {
+            return Err(PageError::Api(
+                INVALID_PARAMS,
+                "A listing is completed and broadcast by its buyer, not by the wallet".into(),
+            ));
+        }
         if broadcast
             && psbt.inputs.iter().enumerate().any(|(index, input)| {
                 input.final_script_sig.is_none()
@@ -536,15 +670,36 @@ impl WalletService {
                 "The PSBT has inputs the wallet does not sign, so it is not broadcast".into(),
             ));
         }
+        let prevout_script = |index: usize| {
+            prevouts[index]
+                .as_ref()
+                .map(|prevout| prevout.script_pubkey.as_bytes())
+                .unwrap_or_default()
+        };
         let signed_sources: Vec<String> = inputs
             .iter()
-            .map(|input| owner(prevouts[input.index].script_pubkey.as_bytes()).unwrap_or_default())
+            .map(|input| owner(prevout_script(input.index)).unwrap_or_default())
             .collect();
+        if listing {
+            let review = self
+                .bitcoin_dapp_listing(chain, &psbt, &prevouts, &inputs, finalize, owner)
+                .await?;
+            return Ok(PsbtPlan {
+                psbt,
+                prevouts,
+                inputs,
+                sources: signed_sources,
+                finalize,
+                broadcast,
+                approval: DappApprovalRequest::SignListing { review },
+                script: None,
+            });
+        }
         // A signed coin of the wallet's carries nothing but bitcoin.
         let ordinals = self.ordinals_client(chain).await?;
         // Read before the lists, which are then at least as new.
         let indexed = ordinals.fetch_indexed_height().await?;
-        let mut plain: BTreeMap<String, std::collections::BTreeSet<(Txid, u32)>> = BTreeMap::new();
+        let mut plain: BTreeMap<String, BTreeSet<(Txid, u32)>> = BTreeMap::new();
         for (input, address) in inputs.iter().zip(&signed_sources) {
             if !plain.contains_key(address) {
                 let listed = ordinals
@@ -572,6 +727,7 @@ impl WalletService {
         }
         let spent: u128 = prevouts
             .iter()
+            .flatten()
             .map(|out| u128::from(out.value.to_sat()))
             .sum();
         let paid: u128 = psbt
@@ -589,6 +745,7 @@ impl WalletService {
         let own = |script: &bitcoin::ScriptBuf| owner(script.as_bytes()).is_some();
         let wallet_in: i128 = prevouts
             .iter()
+            .flatten()
             .filter(|out| own(&out.script_pubkey))
             .map(|out| i128::from(out.value.to_sat()))
             .sum();
@@ -654,7 +811,8 @@ impl WalletService {
             sources: signed_sources,
             finalize,
             broadcast,
-            review,
+            approval: DappApprovalRequest::SignPsbt { review },
+            script: None,
         })
     }
 

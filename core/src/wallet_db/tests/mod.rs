@@ -479,6 +479,103 @@ fn app_state_save_prunes_removed_wallets() {
     assert!(!wallet_load_all(&db).unwrap().iter().any(|w| w.id == "w1"));
 }
 
+/// A page's extensions live as long as its connection: connecting again
+/// replaces them, and disconnecting it or removing the wallet leaves none of
+/// its rows, and another page's and another wallet's untouched.
+#[test]
+fn a_dapps_extensions_go_with_its_connection() {
+    const PAGE: &str = "https://dapp.example";
+    const OTHER: &str = "https://other.example";
+    let (_database, db) = tmp_db();
+    let wallets = |ids: &[&str]| ResidentState {
+        wallets: ids
+            .iter()
+            .map(|id| wallet(id, crate::registry::Chain::Cardano))
+            .collect(),
+        ..ResidentState::default()
+    };
+    app_state_save(&db, &wallets(&["w1", "w2"])).unwrap();
+    let extensions = |wallet_id: &str, origin: &str| {
+        dapp_connections_for_wallet(&db, wallet_id)
+            .unwrap()
+            .into_iter()
+            .find(|row| row.origin == origin)
+            .map(|row| row.extensions)
+    };
+    let rows = || {
+        with_conn(&db, |conn| {
+            conn.query_row("SELECT count(*) FROM dapp_extensions", [], |row| {
+                row.get::<_, i64>(0)
+            })
+            .map_err(DbError::from)
+        })
+        .unwrap()
+    };
+    for (wallet_id, origin) in [("w1", PAGE), ("w1", OTHER), ("w2", PAGE)] {
+        dapp_connection_save(&db, wallet_id, origin, &[95, 30]).unwrap();
+    }
+    assert_eq!(extensions("w1", PAGE), Some(vec![30, 95]));
+    assert_eq!(rows(), 6);
+    dapp_connection_save(&db, "w1", PAGE, &[95]).unwrap();
+    assert_eq!(extensions("w1", PAGE), Some(vec![95]));
+
+    dapp_connection_delete(&db, "w1", PAGE).unwrap();
+    assert_eq!(extensions("w1", PAGE), None);
+    assert_eq!(rows(), 4);
+    dapp_connection_save(&db, "w1", PAGE, &[]).unwrap();
+    assert_eq!(extensions("w1", PAGE), Some(vec![]));
+    assert_eq!(extensions("w1", OTHER), Some(vec![30, 95]));
+
+    AppStateChanges::between(Some(&wallets(&["w1", "w2"])), &wallets(&["w2"]))
+        .unwrap()
+        .save(&db)
+        .unwrap();
+    assert_eq!(extensions("w1", OTHER), None);
+    assert_eq!(extensions("w2", PAGE), Some(vec![30, 95]));
+    assert_eq!(rows(), 2);
+}
+
+/// The Genesis wallet a page has beside a Bitcoin wallet is that wallet's
+/// own: picking another replaces it, and disconnecting the page or removing
+/// either wallet leaves none of it.
+#[test]
+fn a_pages_genesis_wallet_goes_with_either_wallet() {
+    const PAGE: &str = "https://btcstaking.example";
+    let (_database, db) = tmp_db();
+    let wallets = |ids: &[&str]| ResidentState {
+        wallets: ids
+            .iter()
+            .map(|id| wallet(id, crate::registry::Chain::Bitcoin))
+            .collect(),
+        ..ResidentState::default()
+    };
+    let picked = |wallet_id: &str| {
+        dapp_genesis_for_wallet(&db, wallet_id)
+            .unwrap()
+            .into_iter()
+            .map(|row| (row.genesis_wallet_id, row.public_key))
+            .collect::<Vec<_>>()
+    };
+    let all = ["b1", "b2", "b3", "g1", "g2"];
+    app_state_save(&db, &wallets(&all)).unwrap();
+    for (wallet_id, genesis) in [("b1", "g1"), ("b2", "g1"), ("b3", "g2")] {
+        dapp_genesis_save(&db, wallet_id, PAGE, genesis, &[2; 33]).unwrap();
+    }
+    dapp_genesis_save(&db, "b1", PAGE, "g2", &[3; 33]).unwrap();
+    assert_eq!(picked("b1"), [("g2".to_string(), vec![3; 33])]);
+    assert_eq!(picked("b2"), [("g1".to_string(), vec![2; 33])]);
+
+    dapp_connection_delete(&db, "b1", PAGE).unwrap();
+    assert!(picked("b1").is_empty());
+    assert_eq!(picked("b3").len(), 1);
+
+    AppStateChanges::between(Some(&wallets(&all)), &wallets(&["b1", "b2", "g2"]))
+        .unwrap()
+        .save(&db)
+        .unwrap();
+    assert!(picked("b2").is_empty() && picked("b3").is_empty());
+}
+
 #[test]
 fn incremental_state_reorders_deletes_and_rolls_back_as_one_transaction() {
     let (_database, db) = tmp_db();

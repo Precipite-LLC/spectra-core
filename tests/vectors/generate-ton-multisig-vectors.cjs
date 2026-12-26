@@ -8,6 +8,11 @@
 // (exotic type 2 || order code hash). Cells follow wrappers/Multisig.ts and
 // wrappers/Order.ts; the multisig address needs only its code's hash and depth.
 //
+// jetton_orders are TEP-74 transfers out of a jetton wallet, in the layout of
+// the contract's own wrappers; parameter_orders write update_multisig_params as
+// packUpdateRequest in wrappers/Multisig.ts does, over sets of every shape a
+// dictionary of indices takes.
+//
 // Signers are the mainnet W5 wallets of the three plain mnemonics in
 // ton-mnemonics.json, the wallets ton-w5.json describes.
 //
@@ -26,7 +31,8 @@ const SOURCE_COMMIT = '9a4b13df6345c9c4068ca725e434b40f9ea5ca28';
 const MULTISIG_CODE_HASH = 'd3d14da9a627f0ec3533341829762af92b9540b21bf03665fac09c2b46eabbac';
 const MULTISIG_CODE_DEPTH = 6;
 const ORDER_CODE_HASH = '6305a8061c856c2ccf05dcb0df5815c71475870567cab5f049e340bcf59251f3';
-const OP = { new_order: 0xf718510f, approve: 0xa762230f, send_message: 0xf1381e5b };
+const OP = { new_order: 0xf718510f, approve: 0xa762230f, send_message: 0xf1381e5b,
+  update_multisig_params: 0x1d0cfbd3, jetton_transfer: 0x0f8a7ea5 };
 const MAINNET = -239;
 
 const hex = (buffer) => Buffer.from(buffer).toString('hex');
@@ -123,6 +129,56 @@ async function main() {
   const order = ton.beginCell().storeDictDirect(actions).endCell();
   const expiration = 1762592000;
 
+  const orderOf = (oneAction) => {
+    const one = ton.Dictionary.empty(ton.Dictionary.Keys.Uint(8), ton.Dictionary.Values.Cell());
+    one.set(0, oneAction);
+    return ton.beginCell().storeDictDirect(one).endCell();
+  };
+
+  // Jetton transfers from the multisig's jetton wallet, 0.1 TON attached.
+  const jettonWallet = new ton.Address(0, Buffer.alloc(32, 0x66));
+  const jettonOrders = [['1500000', 'rent'], ['1', null], [String(2n ** 120n - 1n), 'x'.repeat(300)]].map(([amount, text]) => {
+    const body = ton.beginCell().storeUint(OP.jetton_transfer, 32).storeUint(0, 64).storeCoins(BigInt(amount))
+      .storeAddress(destination).storeAddress(multisig).storeMaybeRef(null).storeCoins(1n)
+      .storeMaybeRef(text === null ? null : comment(text)).endCell();
+    const message = ton.beginCell().store(ton.storeMessageRelaxed(ton.internal({
+      to: jettonWallet, value: 100000000n, bounce: true, body,
+    }))).endCell();
+    return {
+      jetton_wallet: jettonWallet.toRawString(),
+      recipient: destination.toRawString(),
+      response_destination: multisig.toRawString(),
+      amount, comment: text, query_id: 0, forward_amount: '1', attached: '100000000',
+      body: cell(body),
+      cell: cell(orderOf(ton.beginCell().storeUint(OP.send_message, 32).storeUint(3, 8).storeRef(message).endCell())),
+    };
+  });
+
+  // The multisig's new parameters. A numbered set is 0:0101.., 0:0202.., up to
+  // `signer_count`; the last keeps the fixture's signers but one.
+  const update = (newThreshold, newSigners, newProposers) => orderOf(ton.beginCell()
+    .storeUint(OP.update_multisig_params, 32).storeUint(newThreshold, 8)
+    .storeRef(ton.beginCell().storeDictDirect(addressDict(newSigners)))
+    .storeDict(addressDict(newProposers)).endCell());
+  const numbered = (count) => Array.from({ length: count }, (_, i) => new ton.Address(0, Buffer.alloc(32, i + 1)));
+  const parameterOrders = [1, 2, 3, 4, 5, 8, 9, 16, 17, 100, 128, 129, 254, 255].map((count) => ({
+    signer_count: count, threshold: Math.ceil(count / 2), proposer_count: count % 3,
+    order_hash: hex(update(Math.ceil(count / 2), numbered(count), numbered(count % 3)).hash()),
+  }));
+  const changedSigners = [signers[0], signers[2], destination];
+  const changeOrder = update(3, changedSigners, proposers);
+  const parameterOrder = {
+    threshold: 3,
+    signers: changedSigners.map((address) => address.toRawString()),
+    proposers: proposers.map((address) => address.toRawString()),
+    cell: cell(changeOrder),
+    new_order: { query_id: 5, order_seqno: 5, is_signer: true, index: 1,
+      ...cell(newOrder(5, 5, true, 1, expiration, changeOrder)) },
+    data_after: cell(ton.beginCell().storeUint(6, 256).storeUint(3, 8)
+      .storeRef(ton.beginCell().storeDictDirect(addressDict(changedSigners)))
+      .storeUint(changedSigners.length, 8).storeDict(addressDict(proposers)).storeBit(false).endCell()),
+  };
+
   const orderAddresses = [0, 5, 123].map((seqno) => orderInit(multisig, seqno));
   const orderAddress = ton.Address.parse(orderAddresses[1].raw);
 
@@ -168,6 +224,9 @@ async function main() {
       action: cell(action),
       cell: cell(order),
     },
+    jetton_orders: jettonOrders,
+    parameter_order: parameterOrder,
+    parameter_orders: parameterOrders,
     order_addresses: orderAddresses,
     new_order: {
       signer: { query_id: 5, order_seqno: 5, is_signer: true, index: 1, ...cell(signerNewOrder) },

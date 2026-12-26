@@ -10,6 +10,8 @@ Babylon holds. A data directory restored from the phrase finds the stake in
 the wallet's history. The stake unbonds with the committee's quorum, is
 refused a withdrawal until the unbonding has passed, and is then withdrawn to
 the wallet. What it earned is claimed from the Babylon Genesis wallet, once.
+Babylon's own dapp connects both wallets and has the same registration signed,
+and nothing else, with nothing sent.
 
 The committee here signs with keys this suite holds, over the BIP-341
 script-path sighash it computes itself, and the unbonding transaction's
@@ -19,6 +21,7 @@ transactions and refusals are tested in core against btc-staking-ts's vectors
 """
 import base64
 import hashlib
+import json
 from urllib.parse import unquote, urlsplit
 
 from harness import (ABANDON, Handler, Spectra, coin, protobuf, scratch, segwit_script, serve, txid, unisat_available,
@@ -26,6 +29,7 @@ from harness import (ABANDON, Handler, Spectra, coin, protobuf, scratch, segwit_
 from multisig_psbt import BLOCK_ONE
 
 REJECTED = 3
+DAPP = 'https://btcstaking.example'
 CLAIM = '/babylon.incentive.MsgWithdrawReward'
 HELD, STAKE, UNBONDING, UNBONDING_FEE, STAKING_BLOCKS = 1_000_000, 500_000, 20, 2_000, 1_000
 
@@ -361,6 +365,20 @@ def connect(spectra, url):
         spectra.run('endpoints', 'custom-only', '--chain', chain, 'true')
 
 
+def dapp(spectra, method, *params):
+    """What core answers Babylon's dapp, or asks the user first."""
+    call = json.dumps({'id': 1, 'method': method, 'params': list(params)})
+    return spectra.run('dapp', 'request', 'Bitcoin', '--origin', DAPP, '--request', call)
+
+
+def approved(spectra, digest, *asked, genesis=None):
+    """The answer to a call approved with `digest`, in another process."""
+    call = json.dumps({'id': 1, 'method': asked[0], 'params': list(asked[1:])})
+    named = ('--genesis-wallet', genesis) if genesis else ()
+    return spectra.run('dapp', 'approve', 'Bitcoin', '--origin', DAPP, '--request', call,
+                       '--digest', digest, *named)['answer']['result']
+
+
 def staged(spectra, *build):
     """Built, then signed in another process: the signed artifact."""
     built = spectra.run('staking', 'build', 'Bitcoin', *build)['artifact']
@@ -419,6 +437,31 @@ if __name__ == '__main__':
         pending = spectra.fail(*broadcast, code=REJECTED)
         assert 'has not signed the stake yet' in pending['error'], pending
         assert len(s['registered']) == 1 and not s['sent']
+
+        # Babylon's dapp, connected to both wallets, has the same document
+        # signed to the same signature, and one that is not its own refused.
+        signed_document = dict(protobuf(s['registered'][0]))
+        document = {'bodyBytes': signed_document[1].hex(), 'authInfoBytes': signed_document[2].hex(),
+                    'chainId': 'bbn-1', 'accountNumber': '42'}
+        approved(spectra, dapp(spectra, 'connect')['approval']['digest'], 'connect')
+        unconnected = dapp(spectra, 'signGenesis', document, babylon)['answer']['error']
+        assert 'not connected to a Babylon Genesis wallet' in unconnected['info'], unconnected
+        [choice] = dapp(spectra, 'connectGenesis')['approval']['request']['wallets']
+        assert (choice['name'], choice['address']) == ('Babylon', babylon), choice
+        account = approved(spectra, choice['digest'], 'connectGenesis', genesis='Babylon')
+        assert account['address'] == babylon, account
+        asked = ('signGenesis', document, babylon)
+        approval = dapp(spectra, *asked)['approval']
+        [registers] = approval['request']['review']['messages']
+        assert (registers['kind'], registers['amount'], registers['transactionId']) == (
+            'registerStake', '0.005', transaction(msg[7])['txid']), registers
+        signature = approved(spectra, approval['digest'], *asked, genesis='Babylon')
+        assert base64.b64decode(signature['signature']) == signed_document[3], signature
+        assert base64.b64decode(signature['pub_key']['value']).hex() == account['publicKey'], signature
+        elsewhere = dapp(spectra, 'signGenesis', document | {'chainId': 'bbn-test-6'}, babylon)['answer']['error']
+        assert 'another network' in elsewhere['info'], elsewhere
+        assert len(s['registered']) == 1 and not s['sent'], 'a page sends its own transactions'
+
         digest = unbonding_digest(msg)
         s['signatures'] = [(x_only(member), sign(member, digest)) for member in COMMITTEE[:QUORUM]]
         s['status'] = 'VERIFIED'

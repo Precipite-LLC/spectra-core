@@ -13,14 +13,21 @@ const CHAIN: Chain = Chain::EthereumSepolia;
 /// The 1.4.1 factory's proxy, its singleton in slot 0.
 const PROXY: &str = "0x608060405273ffffffffffffffffffffffffffffffffffffffff600054167fa619486e0000000000000000000000000000000000000000000000000000000060003514156050578060005260206000f35b3660008037600080366000845af43d6000803e60008114156070573d6000fd5b3d6000f3fea264697066735822122003d1488ee65e08fa41e58e888a9865554c535f2c77126a82cb4c0f917f31441364736f6c63430007060033";
 const SINGLETON: &str = "41675c099f32341bf84bfc5382af534df5c7461a";
+/// Safe's 1.4.1 factory.
+const FACTORY: &str = "0x4e1dcf7ad4e460cfd30791ccc4f9c8a4f820ec67";
 const GUARD_SLOT: &str = "0x4a204f620c8c5ccdca3fd54d003badd85ba500436a431f0cbda4f558c93c34c8";
 
 fn fixture() -> serde_json::Value {
     serde_json::from_str(include_str!("../../../tests/fixtures/safe-multisig.json")).unwrap()
 }
 
-/// What the node says of the Safe, the transactions sent to it, and which
-/// were mined and whether they succeeded, by hash.
+fn contracts() -> serde_json::Value {
+    serde_json::from_str(include_str!("../../../tests/fixtures/safe-contracts.json")).unwrap()
+}
+
+/// What the node says of the Safe, of the contracts beside it and of what
+/// they answer, the transactions sent to it, and which were mined and
+/// whether they succeeded, by hash.
 #[derive(Clone)]
 struct Safe {
     chain: Chain,
@@ -30,6 +37,15 @@ struct Safe {
     nonce: u64,
     module: Option<String>,
     guard: Option<String>,
+    /// Other contracts' code, by lowercase address.
+    codes: HashMap<String, String>,
+    /// The Safe's balance of [`TOKEN`], and that token's decimals.
+    tokens: u64,
+    places: u64,
+    /// What the token answers the Safe's transfer, `None` to revert.
+    takes: Option<String>,
+    /// The address Safe's factory answers, `None` to revert.
+    deploys: Option<String>,
     sent: Vec<String>,
 }
 
@@ -44,6 +60,36 @@ fn address_word(address: &str) -> String {
         "{:0>64}",
         address.trim_start_matches("0x").to_ascii_lowercase()
     )
+}
+
+/// What a contract other than the Safe answers `call`, `None` where it
+/// reverts: the token, and Safe's factory.
+fn answered(safe: &Safe, address: &str, call: &serde_json::Value) -> Option<String> {
+    let data = call["data"].as_str()?;
+    let to = call["to"].as_str()?.to_ascii_lowercase();
+    if to == FACTORY && data.starts_with("0x1688f0b9") {
+        return Some(format!("0x{}", address_word(safe.deploys.as_ref()?)));
+    }
+    if to != TOKEN {
+        return None;
+    }
+    let from_safe = call["from"]
+        .as_str()
+        .is_some_and(|from| from.eq_ignore_ascii_case(address));
+    match &data[2..10] {
+        "313ce567" => Some(format!("0x{}", word(safe.places))),
+        "95d89b41" => Some(format!(
+            "0x{}{}{:0<64}",
+            word(32),
+            word(4),
+            hex::encode("USDC")
+        )),
+        "70a08231" if data.ends_with(&address_word(address)) => {
+            Some(format!("0x{}", word(safe.tokens)))
+        }
+        "a9059cbb" if from_safe => safe.takes.clone(),
+        _ => None,
+    }
 }
 
 /// One JSON-RPC call answered from `safe`.
@@ -67,7 +113,11 @@ fn answer(safe: &mut Safe, address: &str, call: &serde_json::Value) -> serde_jso
             None => serde_json::Value::Null,
         },
         "eth_getBalance" => json!(format!("0x{:x}", 10u128 * 10u128.pow(18))),
-        "eth_getCode" => json!(if to_safe(&params[0]) { PROXY } else { "0x" }),
+        "eth_getCode" if to_safe(&params[0]) => json!(PROXY),
+        "eth_getCode" => {
+            let address = params[0].as_str().unwrap().to_ascii_lowercase();
+            json!(safe.codes.get(&address).map_or("0x", String::as_str))
+        }
         "eth_getStorageAt" if to_safe(&params[0]) => {
             let slot = params[1].as_str().unwrap_or_default();
             json!(match (slot, &safe.guard) {
@@ -104,6 +154,13 @@ fn answer(safe: &mut Safe, address: &str, call: &serde_json::Value) -> serde_jso
                 other => panic!("unexpected Safe call {other}"),
             })
         }
+        "eth_call" => match answered(safe, address, &params[0]) {
+            Some(answer) => json!(answer),
+            None => {
+                return json!({"jsonrpc": "2.0", "id": call["id"],
+                    "error": {"code": 3, "message": "execution reverted"}});
+            }
+        },
         "eth_sendRawTransaction" => {
             let raw = params[0].as_str().unwrap();
             safe.sent.push(raw.to_string());
@@ -145,6 +202,21 @@ async fn node(safe: Safe) -> (MockServer, Node) {
     (server, node)
 }
 
+/// The canonical Safe 1.4.1 contracts a network has, by address.
+fn official_codes() -> HashMap<String, String> {
+    contracts()
+        .as_object()
+        .unwrap()
+        .values()
+        .filter_map(|contract| {
+            Some((
+                contract["address"].as_str()?.to_ascii_lowercase(),
+                contract["code"].as_str()?.to_string(),
+            ))
+        })
+        .collect()
+}
+
 /// The fixture's Safe as the network holds it: three owners, two of whom
 /// sign, at nonce 7.
 fn safe() -> Safe {
@@ -161,6 +233,13 @@ fn safe() -> Safe {
         nonce: 7,
         module: None,
         guard: None,
+        codes: official_codes(),
+        tokens: 0,
+        places: 6,
+        takes: Some(format!("0x{}", word(1))),
+        deploys: fixture()["deployments"][0]["address"]
+            .as_str()
+            .map(str::to_string),
         sent: Vec::new(),
     }
 }
@@ -263,10 +342,16 @@ impl Wallets {
     }
 
     async fn create_paying(&self, amount: &str) -> MultisigSession {
+        self.pay(None, amount).await.unwrap()
+    }
+
+    /// A session paying the fixture's recipient `amount` of `asset`.
+    async fn pay(&self, asset: Option<&str>, amount: &str) -> Result<MultisigSession, String> {
         self.service
             .create_multisig(
                 self.safe.clone(),
                 MultisigSpend {
+                    asset: asset.map(str::to_string),
                     to_address: fixture()["transactions"][0]["to"].as_str().unwrap().into(),
                     amount: amount.into(),
                     fee_rate: None,
@@ -275,7 +360,51 @@ impl Wallets {
                 },
             )
             .await
-            .unwrap()
+            .map_err(|error| error.to_string())
+    }
+
+    /// A session making `owners` and `threshold` the Safe's.
+    async fn change(&self, owners: &[String], threshold: u64) -> Result<MultisigSession, String> {
+        self.change_named(None, owners, threshold).await
+    }
+
+    async fn change_named(
+        &self,
+        permission: Option<&str>,
+        owners: &[String],
+        threshold: u64,
+    ) -> Result<MultisigSession, String> {
+        self.service
+            .create_multisig_signer_change(
+                self.safe.clone(),
+                MultisigSignerChange {
+                    permission: permission.map(str::to_string),
+                    signers: owners
+                        .iter()
+                        .map(|owner| MultisigSignerWeight {
+                            signer: owner.clone(),
+                            weight: 1,
+                        })
+                        .collect(),
+                    threshold,
+                    high_threshold: None,
+                    expires_in_secs: None,
+                },
+            )
+            .await
+            .map_err(|error| error.to_string())
+    }
+
+    async fn deploy(
+        &self,
+        deployer: &str,
+        owners: &[String],
+        threshold: u64,
+    ) -> Result<SendArtifact, String> {
+        self.service
+            .build_safe_deployment(deployer.into(), owners.to_vec(), threshold)
+            .await
+            .map_err(|error| error.to_string())
     }
 
     async fn sign(
@@ -573,6 +702,7 @@ async fn an_execution_is_reviewed_and_followed_as_its_owners_send() {
             safe: address,
             transaction: chain["safe_tx_hash"].as_str().unwrap().into(),
             nonce: 7,
+            changes_signers: false,
         })
     );
 
@@ -590,21 +720,7 @@ async fn an_execution_is_reviewed_and_followed_as_its_owners_send() {
     assert_eq!(wallets.build(&session, owner).await.unwrap_err(), already);
     // The next session is not built at its nonce, or on its coins.
     assert_eq!(wallets.create().await.sequence.as_deref(), Some("8"));
-    let short = wallets
-        .service
-        .create_multisig(
-            wallets.safe.clone(),
-            MultisigSpend {
-                to_address: transaction["to"].as_str().unwrap().into(),
-                amount: "9.99".into(),
-                fee_rate: None,
-                expires_in_secs: None,
-                memo: None,
-            },
-        )
-        .await
-        .unwrap_err()
-        .to_string();
+    let short = wallets.pay(None, "9.99").await.unwrap_err();
     assert!(short.contains("Insufficient funds"), "{short}");
 
     // The Safe reverts where the call it makes fails: a failed transaction,
@@ -945,6 +1061,7 @@ async fn an_imported_payment_that_would_be_lost_is_refused() {
     assert_eq!(sessions.await.unwrap().len(), 1);
     // A payment to the Safe itself is no call to it, and is not built.
     let itself = MultisigSpend {
+        asset: None,
         to_address: fixture()["safe"].as_str().unwrap().into(),
         amount: "0.01".into(),
         fee_rate: None,
@@ -960,47 +1077,640 @@ async fn an_imported_payment_that_would_be_lost_is_refused() {
     assert_eq!(refused, "The recipient is this wallet's own address.");
 }
 
-/// A Safe transaction another owner hands over that calls the Safe itself,
-/// here `addOwnerWithThreshold` naming a stranger, is refused on import and
-/// leaves no session.
+/// A Safe transaction another owner hands over that calls the Safe itself
+/// for anything but its owners and threshold, here `enableModule` naming a
+/// stranger, is refused on import for what it does, and so is a change the
+/// Safe would revert; neither leaves a session.
 #[tokio::test]
-async fn an_imported_call_to_the_safe_itself_is_refused() {
-    use sha3::{Digest as _, Keccak256};
+async fn an_imported_call_to_the_safe_itself_it_should_not_make_is_refused() {
+    let (server, _) = node(safe()).await;
+    let wallets = wallets(&server).await;
+    let address = fixture()["safe"].as_str().unwrap().to_string();
+    let stranger = address_word(&"66".repeat(20));
+    for (data, refusal) in [
+        (
+            call("enableModule(address)", std::slice::from_ref(&stranger)),
+            "This enables a module, which could then move the Safe's funds without its owners' signatures; Spectra does not sign one.".to_string(),
+        ),
+        (
+            call("addOwnerWithThreshold(address,uint256)", &[stranger, word(5)]),
+            "A threshold of 5 is not one the Safe's 4 owners can meet, so the Safe would refuse this change.".to_string(),
+        ),
+    ] {
+        let session = wallets.proposed(&address, 0, data).await;
+        assert_eq!(wallets.import(&session).await.unwrap_err(), refusal);
+    }
+    let sessions = wallets.service.multisig_sessions(wallets.safe.clone());
+    assert!(sessions.await.unwrap().is_empty());
+}
+
+/// A token payment is protocol-kit's `transfer` from the Safe, scaled by the
+/// token's own decimals, and takes no more of the token than the Safe holds
+/// beside what its other sessions still pay of it.
+#[tokio::test]
+async fn a_token_payment_is_a_transfer_the_safe_can_cover() {
+    let (server, node) = node(Safe {
+        nonce: 8,
+        tokens: 2 * 1_234_567,
+        ..safe()
+    })
+    .await;
+    let wallets = wallets(&server).await;
+    let first = wallets.pay(Some(TOKEN), "1.234567").await.unwrap();
+    let vector = &fixture()["transactions"][1];
+    assert_eq!(
+        first.transaction_id,
+        vector["chains"][0]["safe_tx_hash"].as_str().unwrap()
+    );
+    let [paid] = first.outputs.as_slice() else {
+        panic!("{first:?}");
+    };
+    assert_eq!(
+        (
+            paid.address.as_str(),
+            paid.asset.as_deref(),
+            paid.amount.as_deref()
+        ),
+        (
+            "0x000000000000000000000000000000000000dead",
+            Some(TOKEN),
+            Some("1.234567")
+        )
+    );
+    assert!(first.change.is_none());
+
+    // The first session still pays its half; the coin has nothing to do
+    // with it.
+    let short = wallets.pay(Some(TOKEN), "1.234568").await.unwrap_err();
+    assert!(short.contains("Insufficient funds"), "{short}");
+    wallets.create().await;
+    let second = wallets.pay(Some(TOKEN), "1.234567").await.unwrap();
+    assert_eq!(second.sequence.as_deref(), Some("10"));
+    // Once the Safe ran it, what it paid has left the balance.
+    {
+        let mut safe = node.lock().unwrap();
+        (safe.nonce, safe.tokens) = (9, 1_234_567);
+    }
+    let short = wallets.pay(Some(TOKEN), "0.000001").await.unwrap_err();
+    assert!(short.contains("Insufficient funds"), "{short}");
+}
+
+/// A token the contract would not move is not paid: one that reverts the
+/// Safe's transfer or answers it failed, one whose decimals are not those
+/// the amount was scaled by, one the wallet does not track, one paid to its
+/// own contract, and an amount finer than its unit. One that answers a
+/// transfer with nothing is paid.
+#[tokio::test]
+async fn a_token_payment_the_token_would_refuse_is_not_built() {
+    let (server, node) = node(Safe {
+        tokens: 10_000_000,
+        ..safe()
+    })
+    .await;
+    let wallets = wallets(&server).await;
+    let refuses =
+        "The token contract refuses this transfer: sent, it would fail and still burn its fee.";
+    for takes in [None, Some(format!("0x{}", word(0)))] {
+        node.lock().unwrap().takes = takes;
+        assert_eq!(wallets.pay(Some(TOKEN), "1").await.unwrap_err(), refuses);
+    }
+    {
+        let mut safe = node.lock().unwrap();
+        (safe.takes, safe.places) = (Some("0x".into()), 18);
+    }
+    let decimals = wallets.pay(Some(TOKEN), "1").await.unwrap_err();
+    assert!(decimals.contains("decimals do not match"), "{decimals}");
+    node.lock().unwrap().places = 6;
+    let untracked = wallets.pay(Some(UNLISTED), "1").await.unwrap_err();
+    assert!(untracked.contains("is not a token this wallet tracks"));
+    assert_eq!(
+        wallets.pay(Some(TOKEN), "0.0000001").await.unwrap_err(),
+        "Invalid amount"
+    );
+    let to_token = MultisigSpend {
+        asset: Some(TOKEN.into()),
+        to_address: TOKEN.into(),
+        amount: "1".into(),
+        fee_rate: None,
+        expires_in_secs: None,
+        memo: None,
+    };
+    let lost = wallets
+        .service
+        .create_multisig(wallets.safe.clone(), to_token)
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(lost.contains("the token's own address"), "{lost}");
+    let sessions = wallets.service.multisig_sessions(wallets.safe.clone());
+    assert!(sessions.await.unwrap().is_empty());
+    wallets.pay(Some(TOKEN), "1").await.unwrap();
+}
+
+/// The fixture's change `name`: the owners and threshold asked for, and the
+/// vector.
+fn owner_change(name: &str) -> (Vec<String>, u64, serde_json::Value) {
+    let changes = fixture()["owner_changes"].clone();
+    let vector = changes
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|vector| vector["name"] == name)
+        .unwrap()
+        .clone();
+    (
+        serde_json::from_value(vector["owners"].clone()).unwrap(),
+        vector["threshold"].as_u64().unwrap(),
+        vector,
+    )
+}
+
+/// A change of owners is protocol-kit's transaction, reviewed as what it
+/// leaves of the Safe's policy and paying nothing. The Safe's present owners
+/// sign and execute it, in the history as a change of signers, and then a
+/// session built beside it is refused, as the change warned.
+#[tokio::test]
+async fn a_change_of_owners_is_reviewed_and_ends_the_sessions_beside_it() {
+    let (server, node) = node(safe()).await;
+    let wallets = wallets(&server).await;
+    let (owners, threshold, vector) = owner_change("add");
+    let session = wallets
+        .change_named(Some("Safe 1.4.1"), &owners, threshold)
+        .await
+        .unwrap();
+    assert_eq!(
+        session.transaction_id,
+        vector["chains"][0]["safe_tx_hash"].as_str().unwrap()
+    );
+    assert!(session.outputs.is_empty());
+    let change = session.change.as_ref().unwrap();
+    let [permission] = change.permissions.as_slice() else {
+        panic!("{change:?}");
+    };
+    assert_eq!(
+        (
+            permission.name.as_str(),
+            permission.threshold_before,
+            permission.threshold
+        ),
+        ("Safe 1.4.1", Some(2), Some(2))
+    );
+    let mut expected: Vec<(String, u64, u64, Option<String>)> = safe()
+        .owners
+        .into_iter()
+        .map(|owner| (owner, 1, 1, None))
+        .collect();
+    expected[0].3 = Some(wallets.owners[0].clone());
+    expected[1].3 = Some(wallets.owners[1].clone());
+    let added = owners[3].to_ascii_lowercase();
+    expected.push((added.clone(), 0, 1, None));
+    let shown: Vec<_> = permission
+        .signers
+        .iter()
+        .map(|signer| {
+            (
+                signer.signer.clone(),
+                signer.weight_before,
+                signer.weight,
+                signer.wallet_id.clone(),
+            )
+        })
+        .collect();
+    assert_eq!(shown, expected);
+    assert!(
+        change
+            .warnings
+            .iter()
+            .any(|warning| warning.to_string().contains("any other open session"))
+    );
+
+    let beside = wallets.create().await;
+    assert_eq!(beside.sequence.as_deref(), Some("8"));
+    wallets.sign(&session, &wallets.owners[0]).await.unwrap();
+    let signed = wallets.sign(&session, &wallets.owners[1]).await.unwrap();
+    let executed = wallets.execute(&signed, &wallets.owners[0]).await;
+    assert_eq!(
+        executed.kind(),
+        crate::store::wallet_domain::TransactionKind::ChangeSigners
+    );
+    {
+        let mut safe = node.lock().unwrap();
+        assert_eq!(safe.sent.len(), 1);
+        safe.nonce = 8;
+        safe.owners.insert(0, added);
+    }
+    assert_eq!(
+        wallets.sign(&beside, &wallets.owners[0]).await.unwrap_err(),
+        "The Safe's owners changed since this session was built; build it again."
+    );
+}
+
+/// A change of several calls goes through Safe's own batch contract, where
+/// the network has one whose code is the official one, and is otherwise
+/// refused. Another owner's device reads the same change from its data.
+#[tokio::test]
+async fn a_change_of_several_calls_is_one_batch_through_an_official_contract() {
+    let (server, node) = node(safe()).await;
+    let wallets = wallets(&server).await;
+    let (owners, threshold, vector) = owner_change("swap_and_threshold");
+    let session = wallets.change(&owners, threshold).await.unwrap();
+    assert_eq!(
+        session.transaction_id,
+        vector["chains"][0]["safe_tx_hash"].as_str().unwrap()
+    );
+    let change = session.change.as_ref().unwrap();
+    assert_eq!(change.permissions[0].threshold, Some(1));
+    let left: Vec<&str> = change.permissions[0]
+        .signers
+        .iter()
+        .filter(|signer| signer.weight > 0)
+        .map(|signer| signer.signer.as_str())
+        .collect();
+    let lists: Vec<String> = owners
+        .iter()
+        .map(|owner| owner.to_ascii_lowercase())
+        .collect();
+    assert_eq!(left, lists);
+
+    let other = self::wallets(&server).await;
+    let data = serde_json::from_str(&session.data).unwrap();
+    let read = other.import(&data).await.unwrap();
+    assert_eq!(read.transaction_id, session.transaction_id);
+    assert_eq!(
+        read.change.unwrap().permissions[0].threshold,
+        change.permissions[0].threshold
+    );
+
+    let batch = contracts()["multi_send_call_only"]["address"]
+        .as_str()
+        .unwrap()
+        .to_ascii_lowercase();
+    for code in [None, Some("0x6001".to_string())] {
+        {
+            let mut safe = node.lock().unwrap();
+            safe.codes.remove(&batch);
+            safe.codes.extend(code.map(|code| (batch.clone(), code)));
+        }
+        let refusal = wallets.change(&owners, threshold).await.unwrap_err();
+        assert!(refusal.contains("change one owner at a time"), "{refusal}");
+    }
+    // One call needs no such contract.
+    let (owners, threshold, _) = owner_change("threshold");
+    wallets.change(&owners, threshold).await.unwrap();
+}
+
+/// A change the Safe has nothing to do for, or would not take, is refused
+/// before a session is made of it.
+#[tokio::test]
+async fn a_change_the_safe_would_not_take_is_not_built() {
+    let (server, _) = node(safe()).await;
+    let wallets = wallets(&server).await;
+    let kept = safe().owners;
+    let itself = fixture()["safe"].as_str().unwrap().to_ascii_lowercase();
+    let sentinel = format!("0x{}1", "0".repeat(39));
+    let with = |owner: &str| [kept.clone(), vec![owner.to_string()]].concat();
+    let many: Vec<String> = (0..51).map(|index| format!("0x99{index:038x}")).collect();
+    for (owners, threshold, why) in [
+        (kept.clone(), 2, "already has these signers"),
+        (with(&itself), 2, "cannot be an owner of this Safe"),
+        (with(&sentinel), 2, "cannot be an owner of this Safe"),
+        (with(&kept[0]), 2, "named twice"),
+        (kept.clone(), 4, "no one could sign"),
+        (many, 2, "at most 50 signers"),
+        (Vec::new(), 0, "at least one signer"),
+    ] {
+        let refusal = wallets.change(&owners, threshold).await.unwrap_err();
+        assert!(refusal.contains(why), "{why}: {refusal}");
+    }
+    let refusal = wallets
+        .change_named(Some("Safe 1.3.0"), &kept, 1)
+        .await
+        .unwrap_err();
+    assert_eq!(
+        refusal,
+        "The account has no permission named Safe 1.3.0 to change."
+    );
+    let sessions = wallets.service.multisig_sessions(wallets.safe.clone());
+    assert!(sessions.await.unwrap().is_empty());
+}
+
+/// A batch another owner wrote that both pays and changes the owners shows
+/// each: the payment among what it pays, the change as one.
+#[tokio::test]
+async fn an_imported_batch_shows_its_payment_beside_its_change() {
     let (server, _) = node(safe()).await;
     let wallets = wallets(&server).await;
     let address = safe::parse_address(fixture()["safe"].as_str().unwrap()).unwrap();
-    let chain_id = CHAIN.evm_chain_id().unwrap();
     let policy = SafePolicy {
         version: "1.4.1".into(),
         owners: safe().owners,
         threshold: 2,
     };
-    let mut data = Keccak256::digest(b"addOwnerWithThreshold(address,uint256)")[..4].to_vec();
-    data.extend(hex::decode(address_word(&"66".repeat(20))).unwrap());
-    data.extend(hex::decode(word(1)).unwrap());
-    let tx = SafeTx::call(address, 0, data, 7);
-    let session = safe::session_data(&address, chain_id, &policy, &tx, &[]);
-    let refusal = wallets
-        .service
-        .import_multisig(
-            wallets.safe.clone(),
-            serde_json::to_string(&session).unwrap(),
-        )
-        .await
-        .unwrap_err()
-        .to_string();
+    let spender = safe::parse_address(SPENDER).unwrap();
+    let threshold = call("changeThreshold(uint256)", &[word(3)]);
+    let (contract, _) = safe::batch_contracts("1.4.1")[0];
+    let tx = SafeTx::batch(
+        contract,
+        &[
+            SafeTx::call(address, 0, threshold, 7),
+            SafeTx::call(spender, 5, Vec::new(), 7),
+        ],
+        7,
+    );
+    let chain_id = CHAIN.evm_chain_id().unwrap();
+    let data = safe::session_data(&address, chain_id, &policy, &tx, &[]);
+    let session = wallets.import(&data).await.unwrap();
+    let paid: Vec<_> = session
+        .outputs
+        .iter()
+        .map(|output| (output.address.as_str(), output.value.as_str()))
+        .collect();
+    assert_eq!(paid, [(SPENDER, "5")]);
+    let change = session.change.unwrap();
     assert_eq!(
-        refusal,
-        "A call to the Safe itself can change its owners, threshold, modules, guard or fallback handler; Spectra does not sign one."
+        (
+            change.permissions[0].threshold_before,
+            change.permissions[0].threshold
+        ),
+        (Some(2), Some(3))
     );
-    assert!(
-        wallets
-            .service
-            .multisig_sessions(wallets.safe.clone())
-            .await
+}
+
+/// A new Safe is protocol-kit's deployment of it, reviewed, signed and sent
+/// as the deployer's own transaction and recorded as one: the deployer need
+/// not be an owner.
+#[tokio::test]
+async fn a_deployment_is_reviewed_and_sent_as_its_deployers_transaction() {
+    use crate::store::wallet_domain::TransactionKind;
+    let (server, node) = node(safe()).await;
+    let wallets = wallets(&server).await;
+    let vector = &fixture()["deployments"][0];
+    let owners: Vec<String> = serde_json::from_value(vector["owners"].clone()).unwrap();
+    let built = wallets.deploy(&wallets.outsider, &owners, 2).await.unwrap();
+    assert_eq!(
+        (built.recipient.as_str(), built.amount.as_str()),
+        (FACTORY, "0")
+    );
+    assert_eq!(
+        built.operation,
+        Some(WalletOperation::DeploySafe {
+            safe: vector["address"].as_str().unwrap().to_ascii_lowercase(),
+            owners: safe().owners,
+            threshold: 2,
+            version: "1.4.1".into(),
+        })
+    );
+    let fee = built.review.network_fee.as_ref().unwrap();
+    assert_eq!(fee.bound, FeeBound::AtMost);
+    let stored = wallets
+        .service
+        .load_send_artifact(built.id.clone())
+        .await
+        .unwrap();
+    let PreparedPayload::Evm(prepared) = &stored.prepared else {
+        panic!("{built:?}");
+    };
+    assert_eq!(
+        format!("0x{}", hex::encode(&prepared.data)),
+        vector["data"].as_str().unwrap()
+    );
+    let signed = wallets.sign_execution(&built).await.unwrap();
+    wallets.broadcast(&signed).await.unwrap();
+    let sent = node.lock().unwrap().sent.clone();
+    assert!(sent[0].contains(&vector["data"].as_str().unwrap()[2..]));
+    let record = wallets.service.history_record(&built.id).await.unwrap();
+    assert_eq!(record.unwrap().kind, TransactionKind::DeploySafe);
+}
+
+/// A deployment warns when no owner is a wallet here that signs, whoever
+/// pays for it.
+#[tokio::test]
+async fn a_deployment_warns_when_no_owner_is_here() {
+    use crate::send::stages::ReviewWarning;
+    let (server, node) = node(safe()).await;
+    let wallets = wallets(&server).await;
+    for (vector, warned) in [(0, false), (2, true)] {
+        let vector = &fixture()["deployments"][vector];
+        let owners: Vec<String> = serde_json::from_value(vector["owners"].clone()).unwrap();
+        node.lock().unwrap().deploys = vector["address"].as_str().map(str::to_string);
+        let threshold = vector["threshold"].as_u64().unwrap();
+        for deployer in [&wallets.outsider, &wallets.owners[0]] {
+            let built = wallets.deploy(deployer, &owners, threshold).await.unwrap();
+            assert_eq!(
+                built.review.warnings.contains(&ReviewWarning::NoOwnerHere),
+                warned
+            );
+        }
+    }
+}
+
+/// The Safe a deployment makes is watched once a node takes the
+/// transaction, at the address it names and under a name no wallet has, and
+/// is not watched again after the user removes it.
+#[tokio::test]
+async fn a_deployed_safe_is_watched_without_typing_its_address() {
+    let (server, _) = node(safe()).await;
+    let wallets = wallets(&server).await;
+    let vector = &fixture()["deployments"][0];
+    let owners: Vec<String> = serde_json::from_value(vector["owners"].clone()).unwrap();
+    let watched = async || {
+        let state = wallets.service.app_state().await;
+        state.wallets.into_iter().find(|wallet| {
+            wallet
+                .address
+                .as_deref()
+                .is_some_and(|held| held.eq_ignore_ascii_case(vector["address"].as_str().unwrap()))
+        })
+    };
+    let built = wallets.deploy(&wallets.outsider, &owners, 2).await.unwrap();
+    let signed = wallets.sign_execution(&built).await.unwrap();
+    assert!(watched().await.is_none());
+    wallets.broadcast(&signed).await.unwrap();
+    let wallet = watched().await.unwrap();
+    assert!(wallet.is_watch_only());
+    assert_eq!((wallet.chain_id, wallet.name.as_str()), (CHAIN, "Safe 2"));
+
+    wallets
+        .service
+        .apply_state_command(crate::store::state::StateCommand::RemoveWallet {
+            wallet_id: wallet.id,
+        })
+        .await
+        .unwrap();
+    wallets.broadcast(&signed).await.unwrap();
+    assert!(watched().await.is_none());
+}
+
+/// What refuses a deployment refuses it built, signed and broadcast alike:
+/// a contract of Safe's own that is missing or is other code, the Safe there
+/// already, and a factory that reverts or answers another address.
+#[tokio::test]
+async fn a_deployment_the_network_would_not_make_is_neither_built_signed_nor_sent() {
+    let (server, node) = node(safe()).await;
+    let wallets = wallets(&server).await;
+    let vector = fixture()["deployments"][0].clone();
+    let owners: Vec<String> = serde_json::from_value(vector["owners"].clone()).unwrap();
+    type Change = Box<dyn Fn(&mut Safe)>;
+    let absent = |name: &str| -> Change {
+        let address = contracts()[name]["address"]
+            .as_str()
             .unwrap()
-            .is_empty()
-    );
+            .to_ascii_lowercase();
+        Box::new(move |safe| {
+            safe.codes.remove(&address);
+        })
+    };
+    let other = |address: &str, code: &str| -> Change {
+        let (address, code) = (address.to_ascii_lowercase(), code.to_string());
+        Box::new(move |safe| {
+            safe.codes.insert(address.clone(), code.clone());
+        })
+    };
+    let unofficial = "does not have the official Safe 1.4.1 contracts";
+    let elsewhere = "Safe's factory would not deploy this Safe at";
+    let changes: [(Change, &str); 7] = [
+        (absent("safe_proxy_factory"), unofficial),
+        (absent("safe_l2"), unofficial),
+        (absent("compatibility_fallback_handler"), unofficial),
+        (other(FACTORY, "0x6001"), unofficial),
+        (
+            other(vector["address"].as_str().unwrap(), PROXY),
+            "is already deployed, at",
+        ),
+        (Box::new(|safe| safe.deploys = None), elsewhere),
+        (
+            Box::new(|safe| safe.deploys = Some(SPENDER.into())),
+            elsewhere,
+        ),
+    ];
+    let now = |change: Option<&Change>| {
+        let mut held = node.lock().unwrap();
+        *held = safe();
+        if let Some(change) = change {
+            change(&mut held);
+        }
+    };
+    let deployer = &wallets.owners[0];
+    for (change, why) in &changes {
+        now(Some(change));
+        let refusal = wallets.deploy(deployer, &owners, 2).await.unwrap_err();
+        assert!(refusal.contains(why), "{why}: {refusal}");
+    }
+    assert!(wallets.service.list_sends().await.unwrap().is_empty());
+    now(None);
+    let built = wallets.deploy(deployer, &owners, 2).await.unwrap();
+    for (change, why) in &changes {
+        now(Some(change));
+        let refusal = wallets.sign_execution(&built).await.unwrap_err();
+        assert!(refusal.contains(why), "{why}: {refusal}");
+    }
+    now(None);
+    let signed = wallets.sign_execution(&built).await.unwrap();
+    for (change, why) in &changes {
+        now(Some(change));
+        let refusal = wallets.broadcast(&signed).await.unwrap_err();
+        assert!(refusal.contains(why), "{why}: {refusal}");
+        assert!(node.lock().unwrap().sent.is_empty());
+    }
+}
+
+/// A deployment is refused for owners no Safe could be set up with, from a
+/// wallet that holds no key, and on zkSync, whose addresses are derived
+/// another way.
+#[tokio::test]
+async fn a_deployment_no_safe_could_come_of_is_not_built() {
+    let (server, _) = node(safe()).await;
+    let wallets = wallets(&server).await;
+    let kept = safe().owners;
+    let deployer = &wallets.owners[0];
+    let zero = format!("0x{}", "00".repeat(20));
+    for (owners, threshold, why) in [
+        (Vec::new(), 1, "less than the threshold"),
+        (Vec::new(), 0, "at least one signer"),
+        (kept.clone(), 0, "at least 1"),
+        (kept.clone(), 4, "no one could sign"),
+        (vec![kept[0].clone(), kept[0].clone()], 1, "named twice"),
+        (vec!["0x12".to_string()], 1, "Not an address"),
+        (vec![zero], 1, "belongs to no one"),
+        (
+            vec![format!("0x{}1", "0".repeat(39))],
+            1,
+            "cannot be an owner of this Safe",
+        ),
+    ] {
+        let refusal = wallets
+            .deploy(deployer, &owners, threshold)
+            .await
+            .unwrap_err();
+        assert!(refusal.contains(why), "{why}: {refusal}");
+    }
+    let watched = wallets.deploy(&wallets.safe, &kept, 2).await.unwrap_err();
+    assert!(watched.contains("watch-only"), "{watched}");
+
+    let chain = Chain::ZkSyncEra;
+    let (server, _) = self::node(Safe { chain, ..safe() }).await;
+    let wallets = wallets_on(&server, chain).await;
+    let refusal = wallets
+        .deploy(&wallets.owners[0], &kept, 2)
+        .await
+        .unwrap_err();
+    assert!(refusal.contains("does not deploy a Safe"), "{refusal}");
+}
+
+/// A deployment is held to the Safe it names: other owners, another
+/// threshold or address, another contract called or a value of its own is
+/// not it, however the artifact is digested.
+#[tokio::test]
+async fn a_deployment_altered_from_the_safe_it_names_is_refused() {
+    let (server, _) = node(safe()).await;
+    let wallets = wallets(&server).await;
+    let built = wallets
+        .deploy(&wallets.owners[0], &safe().owners, 2)
+        .await
+        .unwrap();
+    let stored = wallets
+        .service
+        .load_send_artifact(built.id.clone())
+        .await
+        .unwrap();
+    stored.validate().unwrap();
+    type Alter = fn(&mut crate::send::evm::PreparedEvmTransaction, &mut WalletOperation);
+    let alterations: [Alter; 7] = [
+        // The last byte of the first owner, in the setup call the factory
+        // is given.
+        |prepared, _| prepared.data[4 + 4 * 32 + 4 + 9 * 32 + 31] ^= 1,
+        |prepared, _| prepared.value_wei = 1,
+        |prepared, _| prepared.to = SPENDER.into(),
+        |_, operation| {
+            if let WalletOperation::DeploySafe { owners, .. } = operation {
+                owners.reverse();
+            }
+        },
+        |_, operation| {
+            if let WalletOperation::DeploySafe { threshold, .. } = operation {
+                *threshold = 1;
+            }
+        },
+        |_, operation| {
+            if let WalletOperation::DeploySafe { safe, .. } = operation {
+                *safe = SPENDER.into();
+            }
+        },
+        |_, operation| {
+            if let WalletOperation::DeploySafe { version, .. } = operation {
+                *version = "1.3.0".into();
+            }
+        },
+    ];
+    for (index, alteration) in alterations.iter().enumerate() {
+        let mut altered = stored.clone();
+        let PreparedPayload::Evm(prepared) = &mut altered.prepared else {
+            panic!("{built:?}");
+        };
+        alteration(prepared, altered.view.operation.as_mut().unwrap());
+        altered.view.review_digest = altered.digest().unwrap();
+        assert!(altered.validate().is_err(), "{index}");
+    }
 }
 
 /// A session takes the Safe's next nonce that no open session holds; once

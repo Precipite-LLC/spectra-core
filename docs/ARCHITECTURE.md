@@ -473,7 +473,7 @@ when broken, since a broken embedded file is a build defect.
 - `service/wallet_actions.rs::offers` decides what a wallet's page lists. The
   account operations behind that page (staking, NEAR keys and token storage,
   Sui coins, Solana token accounts, EVM approvals, EVM and Cardano NFTs,
-  trust lines) fetch their wallet through `action_wallet`, which asks it
+  BRC-20 transfers, trust lines) fetch their wallet through `action_wallet`, which asks it
   again.
 - Staking: `registry::StakingModel` says how a network stakes — delegation
   (Solana, Sui, Aptos, NEAR), nomination pools (Polkadot), neurons (ICP) or
@@ -508,7 +508,9 @@ when broken, since a broken embedded file is a build defect.
   `service/multisig/mod.rs` owns the records, the `multisig_sessions` table
   and the dispatch; each scheme's rules are in its
   `service/multisig/<scheme>.rs` child, which reads the network again before
-  a signature or a submission. `submit_recorded` there is the one way a
+  a signature or a submission. `signer_change.rs` there holds what every
+  change of a signer set is checked by, and how two sets are compared for its
+  review. `submit_recorded` there is the one way a
   session's transaction, or the approval that executes it, is sent: under a
   history record whose id is the session's, stored first, which
   `service/pending_status.rs` polls and `multisig_unlanded` closes on the

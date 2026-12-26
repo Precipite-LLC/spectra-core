@@ -1,5 +1,5 @@
-//! Stellar send: XDR Payment (native XLM or a credit asset), ChangeTrust
-//! and AccountMerge builders and Ed25519 signer.
+//! Stellar send: XDR Payment (native XLM or a credit asset), ChangeTrust,
+//! AccountMerge and SetOptions builders and Ed25519 signer.
 
 use ed25519_dalek::{Signer, SigningKey};
 
@@ -11,7 +11,8 @@ use crate::derivation::stellar::decode_stellar_address;
 
 // ── XDR transaction builder
 
-/// The one operation a Spectra transaction carries.
+/// An operation a Spectra transaction carries: its only one, but for a
+/// change of signers, which takes one for each signer.
 pub(super) enum StellarOperation<'a> {
     /// PAYMENT of native XLM, or of `asset` when there is one.
     Payment {
@@ -25,6 +26,23 @@ pub(super) enum StellarOperation<'a> {
     /// CHANGE_TRUST: hold up to `limit` of `asset`; a limit of zero on an
     /// empty trustline removes it.
     ChangeTrust { asset: &'a StellarAsset, limit: i64 },
+    /// SET_OPTIONS of the account's signers and thresholds.
+    SetOptions(StellarSetOptions),
+}
+
+/// What one SET_OPTIONS operation writes of who signs for the source
+/// account; `None` leaves a field as it is. The operation's other fields
+/// (the inflation destination, flags and home domain) are never written.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) struct StellarSetOptions {
+    pub master_weight: Option<u8>,
+    pub low: Option<u8>,
+    pub medium: Option<u8>,
+    pub high: Option<u8>,
+    /// An ed25519 key and the weight it is to have, 0 to remove it. The
+    /// network refuses the account's own key here (`BAD_SIGNER`): its weight
+    /// is `master_weight`.
+    pub signer: Option<([u8; 32], u8)>,
 }
 
 /// The largest trustline limit, which the SDK sets when none is given.
@@ -183,7 +201,7 @@ fn build_signed(
         sequence: sequence as i64,
         max_time,
         memo,
-        operation,
+        operations: &[operation],
     }
     .xdr()?;
     let hash = transaction_hash(network_passphrase, &tx_xdr);
@@ -249,6 +267,73 @@ fn encode_asset(tx: &mut Vec<u8>, asset: Option<&StellarAsset>) -> Result<(), Se
     Ok(())
 }
 
+impl StellarOperation<'_> {
+    /// The `Operation` XDR, appended to `tx`.
+    fn write(&self, tx: &mut Vec<u8>) -> Result<(), SendError> {
+        // Operation: sourceAccount optional=0 (no override)
+        tx.extend_from_slice(&0u32.to_be_bytes());
+        match self {
+            Self::Payment { to, asset, stroops } => {
+                if *stroops <= 0 {
+                    return Err(SendError::invalid("A payment's amount is above zero."));
+                }
+                tx.extend_from_slice(&1u32.to_be_bytes()); // PAYMENT op type
+                // PaymentOp: destination (PUBLIC_KEY_TYPE_ED25519 + key)
+                tx.extend_from_slice(&0u32.to_be_bytes());
+                tx.extend_from_slice(*to);
+                encode_asset(tx, *asset)?;
+                // amount: Int64
+                tx.extend_from_slice(&stroops.to_be_bytes());
+            }
+            Self::ChangeTrust { asset, limit } => {
+                tx.extend_from_slice(&6u32.to_be_bytes()); // CHANGE_TRUST op type
+                // ChangeTrustAsset: a credit asset, as an Asset.
+                encode_asset(tx, Some(asset))?;
+                tx.extend_from_slice(&limit.to_be_bytes());
+            }
+            Self::AccountMerge { to } => {
+                tx.extend_from_slice(&8u32.to_be_bytes()); // ACCOUNT_MERGE op type
+                // destination: MuxedAccount KEY_TYPE_ED25519 + key
+                tx.extend_from_slice(&0u32.to_be_bytes());
+                tx.extend_from_slice(*to);
+            }
+            Self::SetOptions(options) => {
+                tx.extend_from_slice(&5u32.to_be_bytes()); // SET_OPTIONS op type
+                // inflationDest, clearFlags and setFlags: none
+                for _ in 0..3 {
+                    tx.extend_from_slice(&0u32.to_be_bytes());
+                }
+                for field in [
+                    options.master_weight,
+                    options.low,
+                    options.medium,
+                    options.high,
+                ] {
+                    match field {
+                        None => tx.extend_from_slice(&0u32.to_be_bytes()),
+                        Some(value) => {
+                            tx.extend_from_slice(&1u32.to_be_bytes());
+                            tx.extend_from_slice(&u32::from(value).to_be_bytes());
+                        }
+                    }
+                }
+                // homeDomain: none
+                tx.extend_from_slice(&0u32.to_be_bytes());
+                match &options.signer {
+                    None => tx.extend_from_slice(&0u32.to_be_bytes()),
+                    Some((key, weight)) => {
+                        tx.extend_from_slice(&1u32.to_be_bytes());
+                        tx.extend_from_slice(&0u32.to_be_bytes()); // SIGNER_KEY_TYPE_ED25519
+                        tx.extend_from_slice(key);
+                        tx.extend_from_slice(&u32::from(*weight).to_be_bytes());
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
 /// A transaction, every field but the signatures.
 pub(super) struct StellarTransaction<'a> {
     pub source: &'a [u8; 32],
@@ -257,7 +342,7 @@ pub(super) struct StellarTransaction<'a> {
     /// The last ledger close time it is valid at.
     pub max_time: u64,
     pub memo: Option<StellarMemo<'a>>,
-    pub operation: StellarOperation<'a>,
+    pub operations: &'a [StellarOperation<'a>],
 }
 
 impl StellarTransaction<'_> {
@@ -297,35 +382,10 @@ impl StellarTransaction<'_> {
                 tx.extend_from_slice(&id.to_be_bytes());
             }
         }
-        // operations: array of 1
-        tx.extend_from_slice(&1u32.to_be_bytes());
-        // Operation: sourceAccount optional=0 (no override)
-        tx.extend_from_slice(&0u32.to_be_bytes());
-        match &self.operation {
-            StellarOperation::Payment { to, asset, stroops } => {
-                if *stroops <= 0 {
-                    return Err(SendError::invalid("A payment's amount is above zero."));
-                }
-                tx.extend_from_slice(&1u32.to_be_bytes()); // PAYMENT op type
-                // PaymentOp: destination (PUBLIC_KEY_TYPE_ED25519 + key)
-                tx.extend_from_slice(&0u32.to_be_bytes());
-                tx.extend_from_slice(*to);
-                encode_asset(&mut tx, *asset)?;
-                // amount: Int64
-                tx.extend_from_slice(&stroops.to_be_bytes());
-            }
-            StellarOperation::ChangeTrust { asset, limit } => {
-                tx.extend_from_slice(&6u32.to_be_bytes()); // CHANGE_TRUST op type
-                // ChangeTrustAsset: a credit asset, as an Asset.
-                encode_asset(&mut tx, Some(asset))?;
-                tx.extend_from_slice(&limit.to_be_bytes());
-            }
-            StellarOperation::AccountMerge { to } => {
-                tx.extend_from_slice(&8u32.to_be_bytes()); // ACCOUNT_MERGE op type
-                // destination: MuxedAccount KEY_TYPE_ED25519 + key
-                tx.extend_from_slice(&0u32.to_be_bytes());
-                tx.extend_from_slice(*to);
-            }
+        // operations: Operation<100>
+        tx.extend_from_slice(&(self.operations.len() as u32).to_be_bytes());
+        for operation in self.operations {
+            operation.write(&mut tx)?;
         }
         // ext: 0
         tx.extend_from_slice(&0u32.to_be_bytes());

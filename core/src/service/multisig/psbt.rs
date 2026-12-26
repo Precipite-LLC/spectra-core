@@ -61,6 +61,9 @@ pub(super) fn account(wallet: &WalletState) -> Result<MultisigAccount, SpectraBr
         }],
         warnings: Vec::new(),
         submission: MultisigScheme::SortedMulti.submission(),
+        pays_tokens: MultisigScheme::SortedMulti.pays_tokens(),
+        signer_rules: MultisigScheme::SortedMulti.signer_rules(),
+        signer_sets: Vec::new(),
         signer_wallet_ids: Vec::new(),
     })
 }
@@ -122,6 +125,7 @@ fn change_within(review: &mut psbt::Review, tracked: [u32; 2]) {
 
 fn session_review(policy: &MultisigPolicy, review: psbt::Review, data: String) -> SessionReview {
     SessionReview {
+        change: None,
         transaction_id: review.txid.clone(),
         digest: review.digest.clone(),
         threshold: policy.threshold as u64,

@@ -1491,5 +1491,89 @@
     ],
     "witness_set": "a200d9010282825820b06934aae5f7b50aa50a77df8fbc9e4260de18bfa993c4a990679cbda9e27e6e58405baf3717d1635c6676135a24688d311b65e0ec8b2c40e0ccde1bb39dc7a015ab79e364c49d78cac15c7708f79f0148ba9c96f9f85c6b3285eb979dd98b463709825820a38d593479a517caae1b7eb2b0886bca90bc55445d92c5eb77d907054bd7814f584045b5761421e53a2f4c0ca5d536f46e34171d89f583ad59c127810446ac190587743759b2fd7e759818f7b8b60af130b21a2fca522a74620d25bf3c7a2eb4340001d9010281830302838200581c32000809732f4d5b9a53e2eec996e7c79a24963068ffbf3565318e9a8200581c234571f745cd06331beeac0b68204f01eecbb63de7fc9fa5c612170f8200581c24dc754a68e0dbb7b05810da1fa2350a7fe8b82f9900e65b3cd925cc",
     "transaction": "84a400d9010281825820cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc020182825839019493315cd92eb5d8c4304e67b7e16ae36d61d34502694657811a2c8e337b62cfff6403a06a3acbc34f8c46003c69fe79a3628cefa9c472511a001e848082581d710e908fe868b0b76c3f5addcfa69c584429ab9afc72be602a81bd2aa3821a007704c0a2581c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0ca1446e66743101581cababababababababababababababababababababababababababababa3400741611a000f424045746f6b656e05021a00030d40031a02faf080a200d9010282825820b06934aae5f7b50aa50a77df8fbc9e4260de18bfa993c4a990679cbda9e27e6e58405baf3717d1635c6676135a24688d311b65e0ec8b2c40e0ccde1bb39dc7a015ab79e364c49d78cac15c7708f79f0148ba9c96f9f85c6b3285eb979dd98b463709825820a38d593479a517caae1b7eb2b0886bca90bc55445d92c5eb77d907054bd7814f584045b5761421e53a2f4c0ca5d536f46e34171d89f583ad59c127810446ac190587743759b2fd7e759818f7b8b60af130b21a2fca522a74620d25bf3c7a2eb4340001d9010281830302838200581c32000809732f4d5b9a53e2eec996e7c79a24963068ffbf3565318e9a8200581c234571f745cd06331beeac0b68204f01eecbb63de7fc9fa5c612170f8200581c24dc754a68e0dbb7b05810da1fa2350a7fe8b82f9900e65b3cd925ccf5f6"
+  },
+  "asset_payment": {
+    "script": "s1",
+    "inputs": [
+      {
+        "tx_hash": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+        "tx_index": 2,
+        "lovelace": "10000000",
+        "assets": [
+          {
+            "policy": "abababababababababababababababababababababababababababab",
+            "name": "746f6b656e",
+            "quantity": "5"
+          },
+          {
+            "policy": "abababababababababababababababababababababababababababab",
+            "name": "",
+            "quantity": "7"
+          },
+          {
+            "policy": "abababababababababababababababababababababababababababab",
+            "name": "61",
+            "quantity": "1000000"
+          },
+          {
+            "policy": "0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c",
+            "name": "6e667431",
+            "quantity": "1"
+          }
+        ]
+      }
+    ],
+    "outputs": [
+      {
+        "address": "addr1qx2fxv2umyhttkxyxp8x0dlpdt3k6cwng5pxj3jhsydzer3n0d3vllmyqwsx5wktcd8cc3sq835lu7drv2xwl2wywfgse35a3x",
+        "lovelace": "1142150",
+        "assets": [
+          {
+            "policy": "abababababababababababababababababababababababababababab",
+            "name": "746f6b656e",
+            "quantity": "3"
+          }
+        ]
+      },
+      {
+        "address": "addr1wy8fprlgdzctwmplttwulf5utpzzn2u6l3etucp2sx7j4gca4f2d4",
+        "lovelace": "8657850",
+        "assets": [
+          {
+            "policy": "abababababababababababababababababababababababababababab",
+            "name": "746f6b656e",
+            "quantity": "2"
+          },
+          {
+            "policy": "abababababababababababababababababababababababababababab",
+            "name": "",
+            "quantity": "7"
+          },
+          {
+            "policy": "abababababababababababababababababababababababababababab",
+            "name": "61",
+            "quantity": "1000000"
+          },
+          {
+            "policy": "0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c",
+            "name": "6e667431",
+            "quantity": "1"
+          }
+        ]
+      }
+    ],
+    "fee": "200000",
+    "ttl": 50000000,
+    "coins_per_utxo_byte": "4310",
+    "payment_minimum_ada": "1142150",
+    "change_minimum_ada": "1219730",
+    "body": "a400d9010281825820cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc020182825839019493315cd92eb5d8c4304e67b7e16ae36d61d34502694657811a2c8e337b62cfff6403a06a3acbc34f8c46003c69fe79a3628cefa9c47251821a00116d86a1581cababababababababababababababababababababababababababababa145746f6b656e0382581d710e908fe868b0b76c3f5addcfa69c584429ab9afc72be602a81bd2aa3821a00841bbaa2581c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0ca1446e66743101581cababababababababababababababababababababababababababababa3400741611a000f424045746f6b656e02021a00030d40031a02faf080",
+    "hash": "05754dbe5822c96cdf3a4f408524f5de69079ab9d6a52dc2bcabb4e67bbbc812",
+    "signers": [
+      "k0",
+      "k2"
+    ],
+    "witness_set": "a200d9010282825820b06934aae5f7b50aa50a77df8fbc9e4260de18bfa993c4a990679cbda9e27e6e5840b18a526f94bcf855a0eb3a50041b2c74d3db564bf34a974ed229aa46477160817c22ec7c6497178ee27f5b2215bda6dd493392fd3850ce0f33e9b61f865e2506825820a38d593479a517caae1b7eb2b0886bca90bc55445d92c5eb77d907054bd7814f58402380604d3456204837b9fb6c1ee46b74c2488b44e195d29a2e43112a3e056dee184d37dea13e25e2e3a54da3df3cca775bd5de99ec250bb10e3ba06d7f32d80401d9010281830302838200581c32000809732f4d5b9a53e2eec996e7c79a24963068ffbf3565318e9a8200581c234571f745cd06331beeac0b68204f01eecbb63de7fc9fa5c612170f8200581c24dc754a68e0dbb7b05810da1fa2350a7fe8b82f9900e65b3cd925cc",
+    "transaction": "84a400d9010281825820cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc020182825839019493315cd92eb5d8c4304e67b7e16ae36d61d34502694657811a2c8e337b62cfff6403a06a3acbc34f8c46003c69fe79a3628cefa9c47251821a00116d86a1581cababababababababababababababababababababababababababababa145746f6b656e0382581d710e908fe868b0b76c3f5addcfa69c584429ab9afc72be602a81bd2aa3821a00841bbaa2581c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0ca1446e66743101581cababababababababababababababababababababababababababababa3400741611a000f424045746f6b656e02021a00030d40031a02faf080a200d9010282825820b06934aae5f7b50aa50a77df8fbc9e4260de18bfa993c4a990679cbda9e27e6e5840b18a526f94bcf855a0eb3a50041b2c74d3db564bf34a974ed229aa46477160817c22ec7c6497178ee27f5b2215bda6dd493392fd3850ce0f33e9b61f865e2506825820a38d593479a517caae1b7eb2b0886bca90bc55445d92c5eb77d907054bd7814f58402380604d3456204837b9fb6c1ee46b74c2488b44e195d29a2e43112a3e056dee184d37dea13e25e2e3a54da3df3cca775bd5de99ec250bb10e3ba06d7f32d80401d9010281830302838200581c32000809732f4d5b9a53e2eec996e7c79a24963068ffbf3565318e9a8200581c234571f745cd06331beeac0b68204f01eecbb63de7fc9fa5c612170f8200581c24dc754a68e0dbb7b05810da1fa2350a7fe8b82f9900e65b3cd925ccf5f6"
   }
 }

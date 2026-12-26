@@ -115,6 +115,8 @@ impl StoredSend {
             PreparedPayload::Litecoin(p) | PreparedPayload::Peercoin(p) => &p.inputs,
             PreparedPayload::LitecoinPegIn(p) => &p.inputs,
             PreparedPayload::Babylon(PreparedBabylon::Stake(stake)) => &stake.inputs,
+            PreparedPayload::Inscription(p) => &p.commit.inputs,
+            PreparedPayload::CommitReturn(p) => return p.coins.clone(),
             _ => return Vec::new(),
         };
         inputs.iter().map(|input| input.utxo.clone()).collect()
@@ -148,7 +150,18 @@ impl StoredSend {
             PreparedPayload::AccountTransfer(_)
             | PreparedPayload::Litecoin(_)
             | PreparedPayload::Peercoin(_)
-            | PreparedPayload::LitecoinPegIn(_) => outpoints(),
+            | PreparedPayload::LitecoinPegIn(_)
+            | PreparedPayload::CommitReturn(_) => outpoints(),
+            // The commit's coins, and the output it pays, which only the
+            // reveal signed with it may spend.
+            PreparedPayload::Inscription(p) => {
+                let mut held: Vec<_> = outpoints();
+                held.push(Reservation::Outpoint {
+                    txid: p.commit_txid().into(),
+                    index: 0,
+                });
+                held
+            }
             // A stake spends its coins; its registration's Babylon sequence
             // is Babylon's own to refuse twice. An unbonding or withdrawal
             // spends the one output it names.

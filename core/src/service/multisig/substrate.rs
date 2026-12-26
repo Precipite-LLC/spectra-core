@@ -323,6 +323,7 @@ pub(super) fn review(
     let signers = members(&policy, &session.approvals);
     let approved = signers.iter().filter(|signer| signer.signed).count() as u64;
     Ok(SessionReview {
+        change: None,
         transaction_id: format!("0x{}", hex::encode(hash)),
         digest: digest(&hash, &session.cost),
         threshold: u64::from(policy.threshold),
@@ -414,6 +415,9 @@ pub(super) fn account(wallet: &WalletState) -> Result<MultisigAccount, SpectraBr
         }],
         warnings: Vec::new(),
         submission: MultisigScheme::SubstrateMultisig.submission(),
+        pays_tokens: MultisigScheme::SubstrateMultisig.pays_tokens(),
+        signer_rules: MultisigScheme::SubstrateMultisig.signer_rules(),
+        signer_sets: Vec::new(),
         signer_wallet_ids: Vec::new(),
     })
 }

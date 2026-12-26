@@ -114,12 +114,94 @@ impl WalletService {
         let input = self
             .holding_input(wallet_id, chain, &sources, &location)
             .await?;
+        // Its new holder gets the tokens with it, which this send's review,
+        // of an NFT, would not say.
+        if let Some((token, amount)) = self
+            .listed_brc20_transfer(chain, &location, &input.source.address)
+            .await?
+        {
+            return Err(SpectraBridgeError::refused(
+                "Inscription %@ transfers %@ %@ to whoever receives it. Send it as the token it moves, not as an NFT.",
+                [id, amount.as_str(), token.ticker.as_str()],
+            ));
+        }
         let recipient = recipient.trim();
         let (script, silent) = crate::send::account_utxo::payment_script(chain, recipient)?;
-        let silent_payments = silent
+        let postage = input.utxo.value;
+        let mut prepared = self
+            .paying_whole(wallet_id, chain, owner, input, script)
+            .await?;
+        prepared.silent_payments = silent
             .map(|address| crate::send::account_utxo::SilentPaymentOutput { output: 0, address })
             .into_iter()
             .collect();
+        prepared.validate()?;
+        let review = SendArtifactReview {
+            transfer_terms: Some(AssetTransferTerms {
+                debited: "1".into(),
+                received: "1".into(),
+                fee: "0".into(),
+                hook_program: None,
+                carried_native: Some(crate::amount::decimal::from_units(
+                    u128::from(postage),
+                    u32::from(chain.native_decimals()),
+                )),
+                recipient_registration: None,
+            }),
+            ..SendArtifactReview::default()
+        };
+        let request = crate::send::SendExecutionRequest {
+            chain_id: chain,
+            wallet_id: wallet_id.to_string(),
+            to_address: recipient.to_string(),
+            amount_str: "1".into(),
+            contract_address: None,
+            token_standard: None,
+            token_decimals: Some(0),
+            fee_rate_svb: None,
+            fee_sat: None,
+            gas_budget: None,
+            fee_amount: None,
+            evm_overrides: None,
+            memo: None,
+            coins: Vec::new(),
+            additional_payments: Vec::new(),
+            fee_priority: None,
+            expires_at: None,
+            references: Vec::new(),
+        };
+        self.save_prepared_send(NewArtifact {
+            sender: owner.to_string(),
+            asset: location.id.clone(),
+            symbol: crate::catalog::tokens::nft_symbol(""),
+            staking: None,
+            operation: Some(WalletOperation::TransferNft {
+                contract: location.id,
+                standard: NftStandard::Ordinals,
+                token_id: location.number.to_string(),
+                quantity: "1".into(),
+                collection: String::new(),
+            }),
+            review,
+            signing_payload_hex: String::new(),
+            request,
+            prepared: PreparedPayload::AccountTransfer(prepared),
+        })
+        .await
+    }
+
+    /// The transfer spending `input`, the output holding an inscription,
+    /// first and paying all it holds to `script` first: the fee from the
+    /// wallet's plain coins at the network's rate, any change back to
+    /// `owner`.
+    pub(in crate::service) async fn paying_whole(
+        &self,
+        wallet_id: &str,
+        chain: Chain,
+        owner: &str,
+        input: UtxoPreparedInput,
+        script: Vec<u8>,
+    ) -> Result<PreparedAccountTransfer, SpectraBridgeError> {
         let postage = input.utxo.value;
         // The recipient's output is the inscription's whole output and
         // nothing more, so one below the dust threshold of the recipient's
@@ -164,66 +246,13 @@ impl WalletService {
         if selection.change > 0 {
             outputs.push((change_script, selection.change));
         }
-        let prepared = PreparedAccountTransfer {
+        Ok(PreparedAccountTransfer {
             inputs: selection.inputs,
             outputs,
             fee: selection.fee,
             protocol: self.account_protocol(chain).await?,
-            silent_payments,
-        };
-        prepared.validate()?;
-        let units = |sats: u64| {
-            crate::amount::decimal::from_units(u128::from(sats), u32::from(chain.native_decimals()))
-        };
-        let review = SendArtifactReview {
-            transfer_terms: Some(AssetTransferTerms {
-                debited: "1".into(),
-                received: "1".into(),
-                fee: "0".into(),
-                hook_program: None,
-                carried_native: Some(units(postage)),
-                recipient_registration: None,
-            }),
-            ..SendArtifactReview::default()
-        };
-        let request = crate::send::SendExecutionRequest {
-            chain_id: chain,
-            wallet_id: wallet_id.to_string(),
-            to_address: recipient.to_string(),
-            amount_str: "1".into(),
-            contract_address: None,
-            token_standard: None,
-            token_decimals: Some(0),
-            fee_rate_svb: None,
-            fee_sat: None,
-            gas_budget: None,
-            fee_amount: None,
-            evm_overrides: None,
-            memo: None,
-            coins: Vec::new(),
-            additional_payments: Vec::new(),
-            fee_priority: None,
-            expires_at: None,
-            references: Vec::new(),
-        };
-        self.save_prepared_send(NewArtifact {
-            sender: owner.to_string(),
-            asset: location.id.clone(),
-            symbol: crate::catalog::tokens::nft_symbol(""),
-            staking: None,
-            operation: Some(WalletOperation::TransferNft {
-                contract: location.id,
-                standard: NftStandard::Ordinals,
-                token_id: location.number.to_string(),
-                quantity: "1".into(),
-                collection: String::new(),
-            }),
-            review,
-            signing_payload_hex: String::new(),
-            request,
-            prepared: PreparedPayload::AccountTransfer(prepared),
+            silent_payments: Vec::new(),
         })
-        .await
     }
 
     /// Before signing an inscription's send: the output it spends first
@@ -275,7 +304,7 @@ impl WalletService {
     /// `location`: refused unless the output is confirmed, unspent, paid to
     /// one of `sources`, not frozen, and holds that inscription alone and no
     /// rune.
-    async fn holding_input(
+    pub(in crate::service) async fn holding_input(
         &self,
         wallet_id: &str,
         chain: Chain,

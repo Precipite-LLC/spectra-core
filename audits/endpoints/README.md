@@ -15,7 +15,8 @@ the networks with more than one server, and Koios's and TON Center's request
 limits on 2026-12-23. The endpoints added or replaced on 2026-12-25, so
 that networks have two servers of two operators, were asked everything core
 reads from them; no broadcast route was, so none of them is known to relay. Nor was
-Dash testnet's, added on 2026-12-26 after the same reads.
+Dash testnet's, added on 2026-12-26 after the same reads. ZKsync's and 0G's
+explorers, which broadcast nothing, were added that day too.
 
 | File | What it holds |
 |---|---|
@@ -75,6 +76,7 @@ Dash testnet's, added on 2026-12-26 after the same reads.
 | Somnia | `explorer.somnia.network` | blockscout | all claims pass; network https://explorer.somnia.network/api?modu (2026-11-26); NFT inventory answers (notes.md 2026-12-03) | 2026-12-10 |
 | 0G | `evmrpc.0g.ai` | evm-json-rpc | all claims pass; network verified (2026-11-26) | 2026-12-10 |
 | 0G | `0g-rpc.publicnode.com` | evm-json-rpc | all claims pass; network verified (2026-11-26) | 2026-12-10 |
+| 0G | `chainscan.0g.ai/open/api` | blockscout | history, token history and the token list answer, 100 rows at most; no NFT inventory, and `getLogs` wants a contract; its API cannot name its network, and its rows match the blocks of the network's own node (notes.md 2026-12-26) | 2026-12-26 |
 | Tezos | `rpc.tzkt.io/mainnet` | tezos-rpc | all claims pass; network verified (2026-11-26) | 2026-12-10 |
 | Tezos | `rpc.tzbeta.net` | tezos-rpc | all claims pass; network verified (2026-11-26) | 2026-12-10 |
 | Tezos | `mainnet.smartpy.io` | tezos-rpc | balance, fee, verification pass; broadcast, which timed out again and answered nothing in 60 s after, is no longer claimed; network verified (2026-11-26) | 2026-12-10 |
@@ -256,6 +258,7 @@ Dash testnet's, added on 2026-12-26 after the same reads.
 | Cronos EVM Testnet | `cronos-testnet.drpc.org` | evm-json-rpc | dRPC; balance, fee and verification pass; broadcast not exercised; network verified by its chain id and a block another operator serves; four spaced rounds of the expired-send proof's reads answered but for one timeout in 24; claims no token-balance (a batch of ten calls is refused: dRPC takes three) | 2026-12-25 |
 | ZKsync Era Testnet | `rpc.zksync-era-testnet.zksync.dev` | evm-json-rpc | ZKsync's own, for chain 312; balance, fee, token-balance and verification pass; broadcast not exercised; network verified by its chain id and a block another operator serves; four spaced rounds of the expired-send proof's reads all answered | 2026-12-25 |
 | ZKsync Era Testnet | `zksync-sepolia.drpc.org` | evm-json-rpc | dRPC; serves chain 312 under its old name; balance, fee and verification pass; broadcast not exercised; network verified by its chain id and a block another operator serves; four spaced rounds of the expired-send proof's reads all answered; claims no token-balance (a batch of ten calls is refused: dRPC takes three) | 2026-12-25 |
+| ZKsync Era Testnet | `block-explorer-api.zksync-era-testnet.zksync.dev/api` | blockscout | history, token history and the token list answer; no ERC-1155 list, no NFT inventory, and `getLogs` ignores its topic; its API cannot name its network, and its rows match the blocks of the network's own node (notes.md 2026-12-26) | 2026-12-26 |
 | Sonic Testnet | `rpc.testnet.soniclabs.com` | evm-json-rpc | all claims pass; network verified (2026-11-26) | 2026-12-10 |
 | Sonic Testnet | `sonic-testnet-v2.drpc.org` | evm-json-rpc | dRPC; balance, fee and verification pass; broadcast not exercised; network verified by its chain id and a block another operator serves; four spaced rounds of the expired-send proof's reads all answered; claims no token-balance (a batch of ten calls is refused: dRPC takes three) | 2026-12-25 |
 | Ink Sepolia | `rpc-gel-sepolia.inkonchain.com` | evm-json-rpc | all claims pass; network verified (2026-11-26) | 2026-12-10 |
@@ -265,6 +268,7 @@ Dash testnet's, added on 2026-12-26 after the same reads.
 | 0G Galileo | `evmrpc-testnet.0g.ai` | evm-json-rpc | failed: balance, fee, token-balance, verification (no sample: no funded sender in recent blocks); network check and reads with its network (../networks/notes.md, 2026-11-30) | 2026-12-10 |
 | 0G Galileo | `0g-galileo-testnet.drpc.org` | evm-json-rpc | dRPC; balance, fee and verification pass; broadcast failed for want of a sample (2026-12-10); no longer claims token-balance (a batch of ten calls is refused: dRPC takes three); network check and reads with its network (../networks/notes.md, 2026-11-30) | 2026-12-25 |
 | 0G Galileo | `16602.rpc.thirdweb.com` | evm-json-rpc | failed: balance, token-balance, verification (no sample: no funded sender in recent blocks); network check and reads with its network (../networks/notes.md, 2026-11-30) | 2026-12-10 |
+| 0G Galileo | `chainscan-galileo.0g.ai/open/api` | blockscout | history, token history and the token list answer, 100 rows at most; no NFT inventory, and `getLogs` wants a contract; its API cannot name its network, and its rows match the blocks of the network's own node (notes.md 2026-12-26) | 2026-12-26 |
 | Decred | `dcrdata.decred.org/insight/api` | insight | failed: broadcast (timed out, then a TLS error); balance, history, utxo, verification unchecked (no sample: TLS handshakes refused with a decode error, and timeouts); core and curl reach it, so the refusals are the probe's own TLS; network answered; its API cannot name its network (2026-11-26) | 2026-12-10 |
 | Kaspa | `api.kaspa.org` | kaspa-rest | balance, history, utxo, verification unchecked (no sample: no address with a short history and an unspent output); the other claims pass; network answered; its API cannot name its network (2026-11-26) | 2026-12-10 |
 | Kaspa Testnet 10 | `api-tn10.kaspa.org` | kaspa-rest | all claims pass; network answered; its API cannot name its network (2026-11-26) | 2026-12-10 |
@@ -286,6 +290,7 @@ Dash testnet's, added on 2026-12-26 after the same reads.
 | opBNB | `1rpc.io/opbnb` | evm-json-rpc | failed: balance, fee, broadcast, token-balance, verification (1rpc: "usage limit for your current plan"); network: evm-json-rpc rpc error (2026-11-26) | 2026-12-10 |
 | ZKsync Era | `mainnet.era.zksync.io` | evm-json-rpc | all claims pass; network verified (2026-11-26) | 2026-12-10 |
 | ZKsync Era | `1rpc.io/zksync2-era` | evm-json-rpc | failed: balance, fee, broadcast, token-balance, verification (1rpc: "usage limit for your current plan"); network: evm-json-rpc rpc error (2026-11-26) | 2026-12-10 |
+| ZKsync Era | `block-explorer-api.mainnet.zksync.io/api` | blockscout | history, token history and the token list answer; no ERC-1155 list, no NFT inventory, and `getLogs` ignores its topic; its API cannot name its network, and its rows match the blocks of the network's own node (notes.md 2026-12-26) | 2026-12-26 |
 | Sonic | `rpc.soniclabs.com` | evm-json-rpc | all claims pass; network verified (2026-11-26) | 2026-12-10 |
 | Sonic | `sonic-rpc.publicnode.com` | evm-json-rpc | all claims pass; network verified (2026-11-26) | 2026-12-10 |
 | Sonic | `1rpc.io/sonic` | evm-json-rpc | failed: balance, fee, broadcast, token-balance, verification (1rpc: "usage limit for your current plan"); network: evm-json-rpc rpc error (2026-11-26) | 2026-12-10 |

@@ -186,9 +186,10 @@ impl Chain {
     /// `eth_getBalance` reads, so an indexer that lists it as a token, or
     /// its transfers as token transfers, would count the coin twice. Celo's
     /// GoldToken, Stable's USDT0 and Arc's USDC (both the gas coin at 18
-    /// places behind a 6-place ERC-20), Metis's `0xdead…0000` and peaq's
-    /// balances precompile. An address is a fact of one concrete network, so
-    /// a test network names its own or none.
+    /// places behind a 6-place ERC-20), Metis's `0xdead…0000`, peaq's
+    /// balances precompile and ZKsync's base token contract, which logs every
+    /// move of ETH as a `Transfer`. An address is a fact of one concrete
+    /// network, so a test network names its own or none.
     pub(crate) fn evm_native_coin_contract(self) -> Option<&'static str> {
         match self {
             Self::Celo => Some("0x471ece3750da237f93b8e339c536989b8978a438"),
@@ -196,6 +197,9 @@ impl Chain {
             Self::Arc => Some("0x3600000000000000000000000000000000000000"),
             Self::Metis => Some("0xdeaddeaddeaddeaddeaddeaddeaddeaddead0000"),
             Self::Peaq => Some("0x0000000000000000000000000000000000000809"),
+            Self::ZkSyncEra | Self::ZkSyncEraTestnet => {
+                Some("0x000000000000000000000000000000000000800a")
+            }
             _ => None,
         }
     }

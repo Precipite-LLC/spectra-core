@@ -18,17 +18,29 @@
 // signature is RFC 6979 and is recovered the way checkNSignatures recovers it.
 // The singleton addresses are safe-deployments' Safe and SafeL2 for 1.3.0 and
 // 1.4.1, every deployment type, per chain id, and the batch contracts its
-// MultiSend and MultiSendCallOnly for the same.
+// MultiSend and MultiSendCallOnly for the same, with the hash of the code
+// each has.
+//
+// Changes of owners and threshold are protocol-kit's own: a Safe it reads
+// from the stub gives each call's data, `prevOwner` included, and the stub
+// runs each call on a model of OwnerManager.sol's linked list before the
+// next, so a batch's later calls name the list its earlier ones leave.
+// Deployments are protocol-kit's createSafeDeploymentTransaction and
+// predicted address, both computed again with ethers. The stub answers with
+// the code of core/tests/fixtures/safe-contracts.json, checked here to be
+// what safe-deployments gives the hash of.
 const fs = require('node:fs');
 const protocolKit = require('@safe-global/protocol-kit');
 const deployments = require('@safe-global/safe-deployments');
 const viem = require('viem');
+const ethers = require('ethers');
 const { mnemonicToAccount } = require('viem/accounts');
 
 const {
   EthSafeSignature, SafeProvider, buildSignatureBytes, encodeMultiSendData, generateEIP712Signature, generateSignature,
   generateTypedData, preimageSafeTransactionHash,
 } = protocolKit;
+const SafeKit = protocolKit.default;
 const {
   concat, encodeAbiParameters, encodeFunctionData, erc20Abi, getAddress, hashMessage, hashTypedData, keccak256,
   parseAbi, recoverAddress, toHex,
@@ -137,13 +149,199 @@ const owners = PHRASES.map((phrase) => {
 });
 const ascending = (list) => [...list].sort((a, b) => (BigInt(a.address) < BigInt(b.address) ? -1 : 1));
 
-function stub(chainId) {
+function stub(chainId, answers = {}) {
   return {
-    request: async ({ method }) => {
+    request: async ({ method, params }) => {
       if (method === 'eth_chainId') return toHex(chainId);
+      if (answers[method]) return answers[method](params);
       throw new Error(`offline stub: unexpected RPC ${method}`);
     },
   };
+}
+
+const CONTRACTS = JSON.parse(fs.readFileSync('core/tests/fixtures/safe-contracts.json', 'utf8'));
+const DEPLOYED = {
+  safe_proxy_factory: deployments.getProxyFactoryDeployment,
+  safe_l2: deployments.getSafeL2SingletonDeployment,
+  compatibility_fallback_handler: deployments.getCompatibilityFallbackHandlerDeployment,
+  multi_send_call_only: deployments.getMultiSendCallOnlyDeployment,
+};
+const canonical = (accessor) => accessor({ version: '1.4.1', released: true }).deployments.canonical;
+for (const [name, accessor] of Object.entries(DEPLOYED)) {
+  const { address, code_hash: codeHash, code } = CONTRACTS[name];
+  const official = canonical(accessor);
+  check(address === official.address && codeHash === official.codeHash && keccak256(code) === codeHash, `${name}: code`);
+}
+check(CONTRACTS.safe_proxy_factory.code.includes(CONTRACTS.proxy_creation_code.slice(2)), 'proxy creation code');
+const singletonAbi = deployments.getSafeSingletonDeployment({ version: '1.4.1', released: true }).abi;
+const factoryAbi = deployments.getProxyFactoryDeployment({ version: '1.4.1', released: true }).abi;
+
+// OwnerManager.sol's storage: each owner points at the next, from the
+// sentinel round to it.
+const SENTINEL = '0x0000000000000000000000000000000000000001';
+class OwnerManager {
+  constructor(list, threshold) {
+    this.next = {};
+    [SENTINEL, ...list].forEach((owner, index, all) => { this.next[owner] = all[index + 1] ?? SENTINEL; });
+    this.count = list.length;
+    this.threshold = threshold;
+  }
+
+  list() {
+    const list = [];
+    for (let at = this.next[SENTINEL]; at !== SENTINEL; at = this.next[at]) list.push(at);
+    return list;
+  }
+
+  setThreshold(threshold) {
+    check(threshold >= 1 && threshold <= this.count, `threshold ${threshold} of ${this.count}`);
+    this.threshold = threshold;
+  }
+
+  newOwner(owner) {
+    check(![ZERO, SENTINEL, SAFE].includes(owner) && this.next[owner] === undefined, `new owner ${owner}`);
+  }
+
+  run(data) {
+    const { functionName, args } = viem.decodeFunctionData({ abi: singletonAbi, data });
+    const [first, second, third] = args;
+    if (functionName === 'changeThreshold') {
+      this.setThreshold(Number(first));
+    } else if (functionName === 'addOwnerWithThreshold') {
+      this.newOwner(first);
+      this.next[first] = this.next[SENTINEL];
+      this.next[SENTINEL] = first;
+      this.count += 1;
+      this.setThreshold(Number(second));
+    } else if (functionName === 'removeOwner') {
+      check(this.next[first] === second && second !== SENTINEL, 'prevOwner');
+      this.next[first] = this.next[second];
+      delete this.next[second];
+      this.count -= 1;
+      this.setThreshold(Number(third));
+    } else if (functionName === 'swapOwner') {
+      this.newOwner(third);
+      check(this.next[first] === second && second !== SENTINEL, 'prevOwner');
+      this.next[third] = this.next[second];
+      this.next[first] = third;
+      delete this.next[second];
+    } else {
+      throw new Error(functionName);
+    }
+    return { function: functionName, data };
+  }
+}
+
+// Of the two contracts the fixture holds no code of, protocol-kit asks only
+// that there is some.
+const CODES = Object.fromEntries([
+  ...[deployments.getSafeSingletonDeployment, deployments.getMultiSendDeployment]
+    .map((accessor) => [canonical(accessor).address, '0x01']),
+  ...Object.keys(DEPLOYED).map((name) => [CONTRACTS[name].address, CONTRACTS[name].code]),
+]);
+const codeOf = (address) => CODES[getAddress(address)] ?? '0x';
+
+// protocol-kit's Safe, read from a stub that answers as `manager` stands.
+function safeOver(chainId, manager) {
+  const reads = {
+    VERSION: () => '1.4.1',
+    getOwners: () => manager.list(),
+    getThreshold: () => BigInt(manager.threshold),
+    isOwner: ([owner]) => manager.next[owner] !== undefined && owner !== SENTINEL,
+    nonce: () => 7n,
+  };
+  return SafeKit.init({ safeAddress: SAFE, provider: stub(chainId, {
+    eth_getCode: ([address]) => (getAddress(address) === SAFE ? '0x01' : codeOf(address)),
+    eth_call: ([{ to, data }]) => {
+      check(getAddress(to) === SAFE, `eth_call ${to}`);
+      const { functionName, args } = viem.decodeFunctionData({ abi: singletonAbi, data });
+      return viem.encodeFunctionResult({ abi: singletonAbi, functionName, result: reads[functionName](args ?? []) });
+    },
+  }) });
+}
+
+// From P0, P1 and P2 with two of them needed: what is asked for, and the
+// calls that make it so, in the order they run.
+const [N0, N1] = ['0x9999999999999999999999999999999999999999', '0x8888888888888888888888888888888888888888'].map(getAddress);
+const add = (ownerAddress, threshold) => (kit) => kit.createAddOwnerTx({ ownerAddress, threshold });
+const remove = (ownerAddress, threshold) => (kit) => kit.createRemoveOwnerTx({ ownerAddress, threshold });
+const swap = (oldOwnerAddress, newOwnerAddress) => (kit) => kit.createSwapOwnerTx({ oldOwnerAddress, newOwnerAddress });
+const changeThreshold = (threshold) => (kit) => kit.createChangeThresholdTx(threshold);
+const CHANGES = ([p0, p1, p2]) => [
+  { name: 'threshold', owners: [p0, p1, p2], threshold: 3, steps: [changeThreshold(3)] },
+  { name: 'add', owners: [p0, p1, p2, N0], threshold: 2, steps: [add(N0, 2)] },
+  { name: 'add_with_threshold', owners: [N0, p0, p1, p2], threshold: 4, steps: [add(N0, 4)] },
+  { name: 'remove_first', owners: [p1, p2], threshold: 1, steps: [remove(p0, 1)] },
+  { name: 'remove_last', owners: [p0, p1], threshold: 2, steps: [remove(p2, 2)] },
+  { name: 'swap_first', owners: [N0, p1, p2], threshold: 2, steps: [swap(p0, N0)] },
+  { name: 'swap_middle', owners: [p0, N0, p2], threshold: 2, steps: [swap(p1, N0)] },
+  { name: 'swap_and_threshold', owners: [p0, N0, N1], threshold: 1,
+    steps: [swap(p1, N0), swap(p2, N1), changeThreshold(1)] },
+  { name: 'swap_and_add', owners: [N0, N1, p1, p2], threshold: 4, steps: [swap(p0, N0), add(N1, 4)] },
+  { name: 'add_two', owners: [p0, p1, p2, N0, N1], threshold: 5, steps: [add(N0, 2), add(N1, 5)] },
+  { name: 'keep_one', owners: [N0], threshold: 1, steps: [swap(p0, N0), remove(p1, 1), remove(p2, 1)] },
+];
+
+async function ownerChanges(list) {
+  const changes = [];
+  for (const { name, owners: wanted, threshold, steps } of CHANGES(list)) {
+    const vector = { name, owners: wanted, threshold, chains: [] };
+    for (const chainId of CHAIN_IDS) {
+      const manager = new OwnerManager(list, 2);
+      const kit = await safeOver(chainId, manager);
+      const calls = [];
+      for (const step of steps) {
+        const { data } = await step(kit);
+        check(data.to === SAFE && data.value === '0' && data.operation === 0, `${name}: call`);
+        calls.push(manager.run(data.data));
+      }
+      check([...wanted].sort().join() === manager.list().sort().join() && manager.threshold === threshold, `${name}: end`);
+      const { data: tx } = await kit.createTransaction({
+        transactions: calls.map(({ data }) => ({ to: SAFE, value: '0', data, operation: 0 })), onlyCalls: true,
+        options: { nonce: 7 },
+      });
+      const { safeTxHash } = solidityHash(chainId, tx);
+      check(safeTxHash === keccak256(preimageSafeTransactionHash(SAFE, tx, '1.4.1', BigInt(chainId))), `${name}: hash`);
+      check(tx.nonce === 7 && [tx.safeTxGas, tx.baseGas, tx.gasPrice].every((gas) => gas === '0'), `${name}: gas`);
+      Object.assign(vector, { calls, owners_after: manager.list(), to: tx.to, operation: tx.operation, data: tx.data });
+      vector.chains.push({ chain_id: chainId, safe_tx_hash: safeTxHash });
+    }
+    changes.push(vector);
+  }
+  return changes;
+}
+
+// protocol-kit's deployment of a new Safe of `list`, and ethers' of the same.
+async function deployment(chainId, list, threshold) {
+  const factory = canonical(DEPLOYED.safe_proxy_factory).address;
+  const kit = await SafeKit.init({
+    predictedSafe: { safeAccountConfig: { owners: list, threshold }, safeDeploymentConfig: { safeVersion: '1.4.1' } },
+    provider: stub(chainId, {
+      eth_getCode: ([address]) => codeOf(address),
+      eth_call: ([{ to, data }]) => {
+        check(getAddress(to) === factory, `eth_call ${to}`);
+        const { functionName } = viem.decodeFunctionData({ abi: factoryAbi, data });
+        check(functionName === 'proxyCreationCode', functionName);
+        return viem.encodeFunctionResult({ abi: factoryAbi, functionName, result: CONTRACTS.proxy_creation_code });
+      },
+    }),
+  });
+  const tx = await kit.createSafeDeploymentTransaction();
+  const address = await kit.getAddress();
+  check(tx.to === factory && tx.value === '0', 'deployment');
+
+  const factoryInterface = new ethers.Interface(factoryAbi);
+  const [singleton, initializer, saltNonce] = factoryInterface.decodeFunctionData('createProxyWithNonce', tx.data);
+  check(factoryInterface.encodeFunctionData('createProxyWithNonce', [singleton, initializer, saltNonce]) === tx.data, 'factory call');
+  const setup = new ethers.Interface(singletonAbi).encodeFunctionData('setup', [list, threshold, ZERO, '0x',
+    canonical(DEPLOYED.compatibility_fallback_handler).address, ZERO, 0, ZERO]);
+  check(setup === initializer, 'setup');
+  const coder = ethers.AbiCoder.defaultAbiCoder();
+  const initCodeHash = ethers.keccak256(ethers.concat([CONTRACTS.proxy_creation_code, coder.encode(['address'], [singleton])]));
+  const salt = ethers.solidityPackedKeccak256(['bytes32', 'uint256'], [ethers.keccak256(setup), saltNonce]);
+  check(ethers.getCreate2Address(factory, salt, initCodeHash) === address, 'address');
+  return { chain_id: chainId, owners: list, threshold, factory, singleton, salt_nonce: toHex(saltNonce, { size: 32 }),
+    init_code_hash: initCodeHash, initializer, data: tx.data, address };
 }
 
 function singletons() {
@@ -178,9 +376,9 @@ function batchContracts() {
   for (const version of VERSIONS) {
     for (const [contract, accessor] of [['MultiSend', deployments.getMultiSendDeployment],
       ['MultiSendCallOnly', deployments.getMultiSendCallOnlyDeployment]]) {
-      for (const [type, { address }] of Object.entries(accessor({ version, released: true }).deployments)) {
+      for (const [type, { address, codeHash }] of Object.entries(accessor({ version, released: true }).deployments)) {
         check(getAddress(address) === address, `${address} is not checksummed`);
-        kinds[address] = { version, contract, type };
+        kinds[address] = { version, contract, type, code_hash: codeHash };
       }
     }
   }
@@ -257,8 +455,9 @@ async function main() {
     transactions.push(entry);
   }
   const { byChain, kinds } = singletons();
+  const list = owners.map((o) => o.address);
   fs.writeFileSync('core/tests/fixtures/safe-multisig.json', JSON.stringify({
-    provenance: '@safe-global/protocol-kit 6.1.2, @safe-global/safe-deployments 1.37.63, @safe-global/types-kit 3.1.0, viem 2.56.9 (tests/vectors/generate-safe-multisig-vectors.cjs)',
+    provenance: '@safe-global/protocol-kit 6.1.2, @safe-global/safe-deployments 1.37.63, @safe-global/types-kit 3.1.0, viem 2.56.9, ethers 6.17.0 (tests/vectors/generate-safe-multisig-vectors.cjs)',
     phrases: PHRASES,
     path: PATH,
     owners: owners.map((o) => ({ address: o.address, private_key: o.privateKey })),
@@ -272,6 +471,12 @@ async function main() {
     singletons: byChain,
     singleton_kinds: kinds,
     batch_contracts: batchContracts(),
+    owner_changes: await ownerChanges(list),
+    deployments: [
+      await deployment(11155111, list, 2),
+      await deployment(1, list, 2),
+      await deployment(11155111, [list[2], N0], 1),
+    ],
   }, null, 2) + '\n');
 }
 

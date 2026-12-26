@@ -1143,6 +1143,24 @@ impl WalletService {
             self.save_send_record(history).await?;
             // A send a node accepted outbids the wallet's others at its nonce.
             self.settle_nonce_sends(chain, None).await?;
+            // The first time alone, so one the user removed stays removed.
+            // The transaction is out either way.
+            if let Some(crate::send::stages::WalletOperation::DeploySafe { safe, .. }) =
+                &stored.view.operation
+                && !stored.view.attempts[..first]
+                    .iter()
+                    .any(|attempt| attempt.outcome == SubmissionOutcome::Accepted)
+                && let Err(error) = self.watch_deployed_safe(chain, safe).await
+            {
+                self.record_event(
+                    crate::service::DiagnosticLogLevel::Warning,
+                    "Broadcast",
+                    format!("The new Safe {safe} is not watched: {error}"),
+                    Some(chain),
+                    None,
+                )
+                .await;
+            }
             if let (
                 Some(crate::send::stages::WalletOperation::ReplaceTransaction { replaced, .. }),
                 Some(replacement),

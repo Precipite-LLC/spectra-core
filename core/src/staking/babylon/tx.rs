@@ -243,17 +243,26 @@ impl DelegationTerms {
         &self,
         unbonding: &Transaction,
     ) -> Result<ScriptSpend, SendError> {
+        self.unbonding_output_slashing(
+            OutPoint {
+                txid: unbonding.compute_txid(),
+                vout: 0,
+            },
+            unbonding.output[0].value.to_sat(),
+        )
+    }
+
+    /// The slashing transaction spending the unbonding output `spent` of
+    /// `value`.
+    pub(crate) fn unbonding_output_slashing(
+        &self,
+        spent: OutPoint,
+        value: u64,
+    ) -> Result<ScriptSpend, SendError> {
         let scripts = self.scripts()?;
         let tree = scripts.unbonding_output()?;
-        let value = unbonding.output[0].value.to_sat();
         Ok(ScriptSpend {
-            transaction: self.slashing_transaction(
-                OutPoint {
-                    txid: unbonding.compute_txid(),
-                    vout: 0,
-                },
-                value,
-            )?,
+            transaction: self.slashing_transaction(spent, value)?,
             prevout: output(tree.script_pubkey(), value),
             control_block: tree.control_block(&scripts.slashing)?.serialize(),
             script: scripts.slashing,

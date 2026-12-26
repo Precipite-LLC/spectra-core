@@ -1,6 +1,8 @@
 //! A wallet connected to dApps in a front end's browser: a Cardano wallet
-//! through CIP-30, here, and a Bitcoin wallet through the providers Bitcoin
-//! dapps call, in [`btc`].
+//! through CIP-30, here, with CIP-95's governance in [`governance`], and a
+//! Bitcoin wallet through the providers Bitcoin dapps call, in [`btc`], and
+//! with a Babylon Genesis wallet beside it through Babylon's, in
+//! [`babylon`].
 //!
 //! The front end injects [`dapp_provider_script`] for the wallet's network
 //! into each https page's main frame, posts every call the page makes to
@@ -15,22 +17,35 @@
 //! inputs or outputs changed since is refused.
 //!
 //! The connected origins are core's, per wallet. A page that is not
-//! connected reads nothing; connecting asks the user once.
+//! connected reads nothing; connecting asks the user once, and again when
+//! the page asks for an extension it was not given.
 
 use super::*;
 use crate::registry::cardano_asset::CardanoAssetId;
 use crate::send::cardano::CardanoInput;
 use crate::send::cardano_dapp::{
-    Credential, DappOutput, DappPlan, DappSigner, DappTransaction, DappWallet, OutputReference,
-    StakeChange, payment_credential,
+    Credential, DEPRECATED_CERTIFICATE, DappOutput, DappPlan, DappSigner, DappTransaction,
+    DappWallet, OutputReference, StakeChange, payment_credential,
 };
 use crate::service::wallet_actions::{WalletAction, offers};
 use crate::store::state::{WalletSigning, WalletState};
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
 
+mod babylon;
 mod btc;
+mod governance;
+mod listing;
+pub use babylon::{
+    DappBabylonAction, DappBabylonReview, DappGenesisMessage, DappGenesisReview, DappGenesisWallet,
+};
 pub use btc::{DappMessageReview, DappPaymentReview, DappPsbtReview};
+pub use governance::{
+    CardanoDrepKey, DappAnchor, DappCommitteeMember, DappDataSigner, DappDrepAction,
+    DappDrepChange, DappGovernanceItem, DappParameterChange, DappProposalKind, DappProposalReview,
+    DappTreasuryWithdrawal, DappVoteChoice, DappVoteReview,
+};
+pub use listing::{DappListedCoin, DappListedInscription, DappListedRune, DappListingReview};
 
 /// A page origin a wallet is connected to, and when it connected, as Unix
 /// seconds.
@@ -39,6 +54,12 @@ pub use btc::{DappMessageReview, DappPaymentReview, DappPsbtReview};
 pub struct DappConnection {
     pub origin: String,
     pub connected_at: i64,
+    /// The CIP-30 extensions it was given, by the CIP each one is: 95 for
+    /// governance.
+    pub extensions: Vec<u32>,
+    /// The name of the Babylon Genesis wallet the page has beside a Bitcoin
+    /// wallet, whose address and public key it reads.
+    pub genesis_wallet: Option<String>,
 }
 
 /// What a front end does with a page's request.
@@ -64,7 +85,8 @@ pub struct DappApproval {
     /// of this review.
     pub digest: String,
     /// Whether approving it signs, with the wallet's password where it has
-    /// one.
+    /// one: for [`DappApprovalRequest::ConnectGenesis`] and
+    /// [`DappApprovalRequest::SignGenesis`] the Babylon Genesis wallet's.
     pub signs: bool,
 }
 
@@ -74,6 +96,11 @@ pub enum DappApprovalRequest {
     /// Connect the page: let it read the wallet's addresses and balance,
     /// and ask it to sign.
     Connect,
+    /// Connect the page with CIP-95: what [`Self::Connect`] lets it do, and
+    /// read the wallet's DRep key and stake key, and ask it to sign votes,
+    /// proposals and DRep certificates. Asked of a page already connected
+    /// when it asks for this too.
+    ConnectGovernance,
     SignTransaction {
         review: DappTransactionReview,
     },
@@ -83,6 +110,29 @@ pub enum DappApprovalRequest {
     /// Sign a Bitcoin dapp's PSBT.
     SignPsbt {
         review: DappPsbtReview,
+    },
+    /// Sign a Bitcoin marketplace's listing: whoever holds the signature can
+    /// buy the coins it names at their prices, at any later time until they
+    /// are spent.
+    SignListing {
+        review: DappListingReview,
+    },
+    /// Connect Babylon's dapp to one of the user's Babylon Genesis wallets
+    /// too, in place of any other: let it read that wallet's address and
+    /// public key, and ask it to sign. The user picks one of `wallets` and
+    /// approves with its digest, not the approval's, and that wallet's
+    /// password.
+    ConnectGenesis {
+        wallets: Vec<DappGenesisWallet>,
+    },
+    /// Sign one of a Babylon stake's Bitcoin transactions. The page sends it.
+    SignBabylon {
+        review: DappBabylonReview,
+    },
+    /// Sign a transaction of the connected Babylon Genesis wallet's, with
+    /// that wallet's password. The page sends it.
+    SignGenesis {
+        review: DappGenesisReview,
     },
     /// Sign a message from one of a Bitcoin wallet's addresses.
     SignMessage {
@@ -115,13 +165,16 @@ pub struct DappTransactionReview {
     /// The assets it mints, positive, or burns, negative.
     pub mint: Vec<DappAssetAmount>,
     pub stake_actions: Vec<DappStakeAction>,
+    /// What it does in Cardano's governance: each vote, proposal and DRep
+    /// certificate, and what it says or gives the treasury.
+    pub governance: Vec<DappGovernanceItem>,
     /// Its CIP-20 message.
     pub message: Option<String>,
     pub runs_scripts: bool,
     /// Whether keys other than the wallet's sign it too.
     pub others_sign: bool,
-    /// The address each key the wallet signs with is for: a payment key's
-    /// address, or the stake key's reward address.
+    /// What each key the wallet signs with is for: a payment key's address,
+    /// the stake key's reward address, or the DRep key's CIP-129 id.
     pub signs_with: Vec<String>,
 }
 
@@ -171,10 +224,10 @@ pub enum DappStakeAction {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, uniffi::Record)]
 #[serde(rename_all = "camelCase")]
 pub struct DappDataReview {
-    /// The address that signs it.
+    /// The address that signs it, or the DRep key's CIP-129 id where that
+    /// key does.
     pub address: String,
-    /// Whether the stake key signs it: the address is the reward address.
-    pub stake_key: bool,
+    pub key: DappDataSigner,
     /// The data as text, where it reads as text.
     pub text: Option<String>,
     pub hex: String,
@@ -187,6 +240,8 @@ const INTERNAL_ERROR: i64 = -2;
 const REFUSED: i64 = -3;
 const PROOF_GENERATION: i64 = 1;
 const TX_USER_DECLINED: i64 = 2;
+/// CIP-95's.
+const TX_DEPRECATED_CERTIFICATE: i64 = 3;
 const ADDRESS_NOT_PK: i64 = 2;
 const DATA_USER_DECLINED: i64 = 3;
 const SEND_FAILURE: i64 = 2;
@@ -328,12 +383,14 @@ pub fn decline_dapp_request(request: String) -> String {
     match PageRequest::parse(&request) {
         Err((id, error)) => answer(&id, Err(error)),
         Ok(request) => request.answer(Err(match request.method.as_str() {
-            "connect" | "signPsbt" | "signMessage" => btc::declined(),
+            "connect" | "signPsbt" | "signMessage" | "connectGenesis" | "signGenesis" => {
+                btc::declined()
+            }
             "signTx" => PageError::TxSign(
                 TX_USER_DECLINED,
                 "The user declined to sign the transaction".into(),
             ),
-            "signData" => PageError::DataSign(
+            "signData" | governance::SIGN_DATA => PageError::DataSign(
                 DATA_USER_DECLINED,
                 "The user declined to sign the data".into(),
             ),
@@ -345,9 +402,9 @@ pub fn decline_dapp_request(request: String) -> String {
 /// The script a front end's browser injects at document start into each
 /// https page's main frame for a wallet on `chain`: CIP-30's
 /// `window.cardano.spectra` on Cardano, and on Bitcoin Sats Connect's
-/// `request` and Babylon's `window.btcwallet`. Each posts every call to the
-/// `spectraDapp` message handler or web message listener. `None` for a
-/// network whose wallets connect to no dapps.
+/// `request` and Babylon's `window.btcwallet` and `window.bbnwallet`. Each
+/// posts every call to the `spectraDapp` message handler or web message
+/// listener. `None` for a network whose wallets connect to no dapps.
 #[uniffi::export]
 pub fn dapp_provider_script(chain: Chain) -> Option<String> {
     use base64::Engine;
@@ -589,11 +646,38 @@ impl WalletService {
         wallet_id: &str,
         origin: &str,
     ) -> Result<bool, SpectraBridgeError> {
-        Ok(self
-            .dapp_connections(wallet_id.to_string())
-            .await?
-            .iter()
-            .any(|connection| connection.origin == origin))
+        Ok(self.dapp_connection(wallet_id, origin).await?.is_some())
+    }
+
+    async fn dapp_connection(
+        &self,
+        wallet_id: &str,
+        origin: &str,
+    ) -> Result<Option<crate::wallet_db::DappConnectionRow>, SpectraBridgeError> {
+        let db = self.bound_database().await?;
+        let id = wallet_id.to_string();
+        Ok(tokio::task::spawn_blocking(move || {
+            crate::wallet_db::dapp_connections_for_wallet(&db, &id)
+        })
+        .await
+        .map_err(SpectraBridgeError::failure)??
+        .into_iter()
+        .find(|connection| connection.origin == origin))
+    }
+
+    /// What connecting asks for `request`, an `enable`: CIP-95 too where the
+    /// page asks for it and the wallet holds the keys it is for.
+    fn dapp_connect_approval(
+        context: &DappContext,
+        request: &PageRequest,
+    ) -> Result<DappApprovalRequest, SpectraBridgeError> {
+        Ok(
+            if governance::asked(request.param(0)) && context.account_key()?.is_some() {
+                DappApprovalRequest::ConnectGovernance
+            } else {
+                DappApprovalRequest::Connect
+            },
+        )
     }
 
     async fn dapp_client(&self, chain: Chain) -> Result<KoiosClient, SpectraBridgeError> {
@@ -625,6 +709,7 @@ impl WalletService {
             stake_key_hash: crate::derivation::cardano::cardano_stake_key_hash(&context.address)?,
             signs_stake: context.wallet.xpub.is_some()
                 && matches!(context.wallet.signing, WalletSigning::SeedPhrase { .. }),
+            drep_key_hash: context.drep_key_hash()?,
             is_mainnet: context.is_mainnet(),
         })
     }
@@ -637,24 +722,32 @@ impl WalletService {
         context: &DappContext,
         request: &PageRequest,
     ) -> Result<Result<Value, DappApproval>, PageError> {
-        let connected = self.dapp_connected(wallet_id, origin).await?;
+        let connection = self.dapp_connection(wallet_id, origin).await?;
+        let connected = connection.is_some();
+        let governs = connection.is_some_and(|c| c.extensions.contains(&governance::CIP95));
         let method = request.method.as_str();
         match method {
             "isEnabled" => return Ok(Ok(Value::Bool(connected))),
-            "enable" if connected => return Ok(Ok(Value::Bool(true))),
             "enable" => {
-                return Ok(Err(self.dapp_approval(
-                    wallet_id,
-                    origin,
-                    request,
-                    DappApprovalRequest::Connect,
-                )));
+                let approval = Self::dapp_connect_approval(context, request)?;
+                let asks = approval == DappApprovalRequest::ConnectGovernance;
+                return Ok(if connected && (governs || !asks) {
+                    Ok(governance::extensions(asks))
+                } else {
+                    Err(self.dapp_approval(wallet_id, origin, request, approval))
+                });
             }
             _ if !connected => {
                 return Err(PageError::Api(
                     REFUSED,
                     "This page is not connected to the wallet".into(),
                 ));
+            }
+            _ if method.starts_with(governance::NAMESPACE) && !governs => {
+                return Err(governance::not_given());
+            }
+            _ if method.starts_with(governance::NAMESPACE) && method != governance::SIGN_DATA => {
+                return self.governance_answer(context, request).await.map(Ok);
             }
             _ => {}
         }
@@ -674,7 +767,11 @@ impl WalletService {
                 .map(Value::Array)
         };
         Ok(Ok(match method {
-            "getExtensions" => json!([]),
+            // The provider passes what it was given, so a page that did not
+            // ask for an extension its site has is told so.
+            "getExtensions" => {
+                governance::extensions(governs && governance::asked(request.param(0)))
+            }
             "getNetworkId" => json!(u8::from(context.is_mainnet())),
             "getUtxos" => {
                 let utxos = utxos().await?;
@@ -731,7 +828,9 @@ impl WalletService {
                     .collect::<Vec<_>>()
             ),
             "signTx" => {
-                let (review, ..) = self.dapp_transaction(context, &client, request).await?;
+                let (review, ..) = self
+                    .dapp_transaction(context, &client, request, governs)
+                    .await?;
                 return Ok(Err(self.dapp_approval(
                     wallet_id,
                     origin,
@@ -739,7 +838,7 @@ impl WalletService {
                     DappApprovalRequest::SignTransaction { review },
                 )));
             }
-            "signData" => {
+            "signData" | governance::SIGN_DATA => {
                 let (review, ..) = self.dapp_data(context, &client, request).await?;
                 return Ok(Err(self.dapp_approval(
                     wallet_id,
@@ -766,16 +865,26 @@ impl WalletService {
         }))
     }
 
-    /// Keep `origin` connected to `wallet_id`.
+    /// Keep `origin` connected to `wallet_id`, with no extension.
     async fn save_dapp_connection(
         &self,
         wallet_id: &str,
         origin: &str,
     ) -> Result<(), SpectraBridgeError> {
+        self.save_dapp_extensions(wallet_id, origin, &[]).await
+    }
+
+    /// Keep `origin` connected to `wallet_id` with `extensions`.
+    async fn save_dapp_extensions(
+        &self,
+        wallet_id: &str,
+        origin: &str,
+        extensions: &'static [u32],
+    ) -> Result<(), SpectraBridgeError> {
         let db = self.bound_database().await?;
         let (id, page) = (wallet_id.to_string(), origin.to_string());
         tokio::task::spawn_blocking(move || {
-            crate::wallet_db::dapp_connection_save(&db, &id, &page)
+            crate::wallet_db::dapp_connection_save(&db, &id, &page, extensions)
         })
         .await
         .map_err(SpectraBridgeError::failure)??;
@@ -791,21 +900,35 @@ impl WalletService {
     ) -> DappApproval {
         DappApproval {
             digest: digest(wallet_id, origin, request, &approval),
-            signs: !matches!(approval, DappApprovalRequest::Connect),
+            signs: !matches!(
+                approval,
+                DappApprovalRequest::Connect | DappApprovalRequest::ConnectGovernance
+            ),
             request: approval,
         }
     }
 
     /// A `signTx` request's transaction, what it does to the wallet and its
-    /// review. Refuses one the wallet cannot sign as asked.
+    /// review. Refuses one the wallet cannot sign as asked, and one that
+    /// governs from a page that was not given CIP-95, which `governs` says.
     async fn dapp_transaction(
         &self,
         context: &DappContext,
         client: &KoiosClient,
         request: &PageRequest,
-    ) -> Result<(DappTransactionReview, DappTransaction, DappPlan, DappWallet), PageError> {
+        governs: bool,
+    ) -> Result<(DappTransactionReview, DappTransaction, DappPlan), PageError> {
         let transaction = DappTransaction::parse(request.text(0, "A transaction")?)
             .map_err(PageError::invalid)?;
+        if transaction.holds_deprecated_certificate {
+            return Err(PageError::TxSign(
+                TX_DEPRECATED_CERTIFICATE,
+                DEPRECATED_CERTIFICATE.into(),
+            ));
+        }
+        if transaction.governs() && !governs {
+            return Err(governance::not_given());
+        }
         let partial = match request.param(1) {
             None => false,
             Some(partial) => partial
@@ -949,6 +1072,11 @@ impl WalletService {
                 .map(|(asset, quantity)| asset_amount(asset, *quantity, &decimals))
                 .collect(),
             stake_actions,
+            governance: governance::items(
+                &transaction,
+                &wallet,
+                context.reward_account().as_deref(),
+            )?,
             message: transaction.message.clone(),
             runs_scripts: transaction.runs_scripts,
             others_sign: plan.others_sign,
@@ -960,21 +1088,32 @@ impl WalletService {
                     DappSigner::Stake => {
                         address_text(&context.reward_account().unwrap_or_default())
                     }
+                    DappSigner::Drep => governance::own_drep_id(wallet.drep_key_hash),
                 })
                 .collect::<Result<_, _>>()?,
         };
-        Ok((review, transaction, plan, wallet))
+        Ok((review, transaction, plan))
     }
 
     /// A `signData` request's address, the key that signs for it, and its
-    /// review.
+    /// review. CIP-95's `signData` also takes a DRep id, the hex of its key's
+    /// hash.
     async fn dapp_data(
         &self,
         context: &DappContext,
         client: &KoiosClient,
         request: &PageRequest,
     ) -> Result<(DappDataReview, Vec<u8>, DappSigner, Vec<u8>), PageError> {
-        let address = page_address(request.text(0, "An address")?)?;
+        let drep = if request.method == governance::SIGN_DATA {
+            context.drep_key_hash()?
+        } else {
+            None
+        };
+        let named = page_address(request.text(0, "An address")?)?;
+        let address = match <[u8; 28]>::try_from(named.as_slice()) {
+            Ok(id) if drep.is_some() => governance::drep_address(id, context.is_mainnet()),
+            _ => named,
+        };
         let payload = hex::decode(request.text(1, "A payload")?)
             .map_err(|_| PageError::invalid("A payload is hex"))?;
         if matches!(payment_credential(&address), Some(Credential::Script(_))) {
@@ -991,6 +1130,10 @@ impl WalletService {
             }
         } else if Some(&address) == context.reward_account().as_ref() && wallet.signs_stake {
             DappSigner::Stake
+        } else if drep
+            .is_some_and(|key| address == governance::drep_address(key, context.is_mainnet()))
+        {
+            DappSigner::Drep
         } else {
             return Err(PageError::DataSign(
                 PROOF_GENERATION,
@@ -1003,8 +1146,15 @@ impl WalletService {
                 .any(|c| c.is_control() && !"\n\r\t".contains(c))
         });
         let review = DappDataReview {
-            address: address_text(&address)?,
-            stake_key: signer == DappSigner::Stake,
+            address: match signer {
+                DappSigner::Drep => governance::own_drep_id(drep)?,
+                _ => address_text(&address)?,
+            },
+            key: match signer {
+                DappSigner::Payment { .. } => DappDataSigner::Payment,
+                DappSigner::Stake => DappDataSigner::Stake,
+                DappSigner::Drep => DappDataSigner::Drep,
+            },
             text,
             hex: hex::encode(&payload),
         };
@@ -1015,9 +1165,9 @@ impl WalletService {
     /// against the key hash it signs for.
     fn dapp_key(
         &self,
+        context: &DappContext,
         identity: &crate::service::send_identity::ResolvedSendIdentity,
         signer: &DappSigner,
-        stake_key_hash: Option<[u8; 28]>,
     ) -> Result<(zeroize::Zeroizing<[u8; 64]>, [u8; 32]), SpectraBridgeError> {
         let account = || {
             identity.cardano_account.as_ref().ok_or_else(|| {
@@ -1040,7 +1190,13 @@ impl WalletService {
             }
             DappSigner::Stake => {
                 let (key, public) = crate::derivation::cardano::stake_signing_key(account()?)?;
-                (key, public, stake_key_hash.map(Credential::Key))
+                let expected =
+                    crate::derivation::cardano::cardano_stake_key_hash(&context.address)?;
+                (key, public, expected.map(Credential::Key))
+            }
+            DappSigner::Drep => {
+                let (key, public) = crate::derivation::cardano::drep_signing_key(account()?)?;
+                (key, public, context.drep_key_hash()?.map(Credential::Key))
             }
         };
         if expected
@@ -1133,11 +1289,14 @@ impl WalletService {
         } else {
             "enable"
         };
-        if request.method != connects && !self.dapp_connected(&wallet_id, &origin).await? {
+        let connection = self.dapp_connection(&wallet_id, &origin).await?;
+        let connecting = request.method == connects || request.method == "connectGenesis";
+        if !connecting && connection.is_none() {
             return Err(SpectraBridgeError::invalid(
                 "This page is not connected to the wallet",
             ));
         }
+        let governs = connection.is_some_and(|c| c.extensions.contains(&governance::CIP95));
         let password = password.map(zeroize::Zeroizing::new);
         if connects == "connect" {
             let result = self
@@ -1161,20 +1320,24 @@ impl WalletService {
         };
         let result = match request.method.as_str() {
             "enable" => {
+                let approval = Self::dapp_connect_approval(&context, &request)?;
+                let governs = approval == DappApprovalRequest::ConnectGovernance;
                 if self
-                    .dapp_approval(&wallet_id, &origin, &request, DappApprovalRequest::Connect)
+                    .dapp_approval(&wallet_id, &origin, &request, approval)
                     .digest
                     != digest
                 {
                     return Err(changed());
                 }
-                self.save_dapp_connection(&wallet_id, &origin).await?;
-                Value::Bool(true)
+                let extensions: &[u32] = if governs { &[governance::CIP95] } else { &[] };
+                self.save_dapp_extensions(&wallet_id, &origin, extensions)
+                    .await?;
+                governance::extensions(governs)
             }
             "signTx" => {
                 let client = self.dapp_client(context.chain).await?;
-                let (review, transaction, plan, wallet) = self
-                    .dapp_transaction(&context, &client, &request)
+                let (review, transaction, plan) = self
+                    .dapp_transaction(&context, &client, &request, governs)
                     .await
                     .map_err(PageError::refusal)?;
                 let approval = DappApprovalRequest::SignTransaction { review };
@@ -1188,7 +1351,7 @@ impl WalletService {
                 let identity = identity().await?;
                 let mut witnesses = Vec::with_capacity(plan.signers.len());
                 for signer in &plan.signers {
-                    let (key, public) = self.dapp_key(&identity, signer, wallet.stake_key_hash)?;
+                    let (key, public) = self.dapp_key(&context, &identity, signer)?;
                     let signature =
                         crate::derivation::ed25519_extended::sign(&key, &public, &transaction.id)?;
                     witnesses.push((public, signature));
@@ -1197,7 +1360,10 @@ impl WalletService {
                     &witnesses,
                 )))
             }
-            "signData" => {
+            "signData" | governance::SIGN_DATA => {
+                if request.method == governance::SIGN_DATA && !governs {
+                    return Err(governance::not_given().refusal());
+                }
                 let client = self.dapp_client(context.chain).await?;
                 let (review, address, signer, payload) = self
                     .dapp_data(&context, &client, &request)
@@ -1212,9 +1378,7 @@ impl WalletService {
                     return Err(changed());
                 }
                 let identity = identity().await?;
-                let stake_key_hash =
-                    crate::derivation::cardano::cardano_stake_key_hash(&context.address)?;
-                let (key, _) = self.dapp_key(&identity, &signer, stake_key_hash)?;
+                let (key, _) = self.dapp_key(&context, &identity, &signer)?;
                 let (signature, key) =
                     crate::send::message::cardano::sign_data(&key, &address, &payload)?;
                 json!({"signature": signature, "key": key})
@@ -1228,27 +1392,53 @@ impl WalletService {
         Ok(request.answer(Ok(result)))
     }
 
-    /// The page origins `wallet_id` is connected to, the latest first.
+    /// The page origins `wallet_id` is connected to, the latest first: with
+    /// them any that has a Babylon Genesis wallet beside it alone, which a
+    /// page may ask for before the wallet.
     pub async fn dapp_connections(
         &self,
         wallet_id: String,
     ) -> Result<Vec<DappConnection>, SpectraBridgeError> {
         let db = self.bound_database().await?;
-        Ok(tokio::task::spawn_blocking(move || {
-            crate::wallet_db::dapp_connections_for_wallet(&db, &wallet_id)
+        let (rows, picked) = tokio::task::spawn_blocking(move || {
+            Ok::<_, SpectraBridgeError>((
+                crate::wallet_db::dapp_connections_for_wallet(&db, &wallet_id)?,
+                crate::wallet_db::dapp_genesis_for_wallet(&db, &wallet_id)?,
+            ))
         })
         .await
-        .map_err(SpectraBridgeError::failure)??
-        .into_iter()
-        .map(|(origin, connected_at)| DappConnection {
-            origin,
-            connected_at,
-        })
-        .collect())
+        .map_err(SpectraBridgeError::failure)??;
+        let mut connections: Vec<_> = rows
+            .into_iter()
+            .map(|row| DappConnection {
+                origin: row.origin,
+                connected_at: row.connected_at,
+                extensions: row.extensions,
+                genesis_wallet: None,
+            })
+            .collect();
+        for row in picked {
+            let Ok(wallet) = self.stored_wallet(&row.genesis_wallet_id).await else {
+                continue;
+            };
+            let name = wallet.name;
+            match connections.iter_mut().find(|c| c.origin == row.origin) {
+                Some(connection) => connection.genesis_wallet = Some(name),
+                None => connections.push(DappConnection {
+                    origin: row.origin,
+                    connected_at: row.connected_at,
+                    extensions: Vec::new(),
+                    genesis_wallet: Some(name),
+                }),
+            }
+        }
+        connections.sort_by_key(|connection| std::cmp::Reverse(connection.connected_at));
+        Ok(connections)
     }
 
-    /// Disconnect `origin` from `wallet_id`: it reads nothing more until the
-    /// user connects it again.
+    /// Disconnect `origin` from `wallet_id`, and from the Babylon Genesis
+    /// wallet it has beside it: it reads nothing more until the user connects
+    /// it again.
     pub async fn disconnect_dapp(
         &self,
         wallet_id: String,

@@ -23,7 +23,7 @@ elsewhere a receiving wallet's code is the address alone.
 
 | Network | Test networks | Tokens | Multisig | Staking | Memo | Signs messages | Payment code |
 |---|---|---|---|---|---|---|---|
-| [Bitcoin](#bitcoin) | Testnet 3, Testnet 4, Signet | Runes, BRC-20 (held only), Ordinals inscriptions | P2WSH | [Babylon](#bitcoin-staking) | OP_RETURN text | P2PKH; BIP-322 | `bitcoin:` |
+| [Bitcoin](#bitcoin) | Testnet 3, Testnet 4, Signet | Runes, BRC-20, Ordinals inscriptions | P2WSH | [Babylon](#bitcoin-staking) | OP_RETURN text | P2PKH; BIP-322 | `bitcoin:` |
 | [Litecoin](#litecoin) | Testnet | — | P2WSH | — | — | P2PKH | `litecoin:` |
 | [Bitcoin Cash](#bitcoin-cash) | Testnet 3 | — | P2SH | — | — | P2PKH | `bitcoincash:` |
 | [BSV](#bsv) | Testnet | — | — | — | — | P2PKH | — |
@@ -32,7 +32,7 @@ elsewhere a receiving wallet's code is the address alone.
 | [Dash](#dash) | Testnet | — | — | — | — | P2PKH | `dash:` |
 | [Peercoin](#peercoin) | Testnet | — | — | — | — | P2PKH | `peercoin:` |
 | [Qtum](#qtum) | — | — | — | — | — | — | `qtum:` |
-| [Fractal Bitcoin](#fractal-bitcoin) | — | Runes, BRC-20 (held only), Ordinals inscriptions | — | — | — | — | — |
+| [Fractal Bitcoin](#fractal-bitcoin) | — | Runes, BRC-20, Ordinals inscriptions | — | — | — | — | — |
 | [eCash](#ecash) | — | — | — | — | — | — | `ecash:` |
 | [DigiByte](#digibyte) | — | — | — | — | — | — | `digibyte:` |
 | [Zcash](#zcash) | Testnet | — | — | — | shielded memo | — | ZIP-321 |
@@ -275,9 +275,24 @@ no expiration, has no such proof and stays pending until it is found. A session 
 and a TON order or Substrate transfer whose approval came to nothing takes
 another.
 
-The overview names each network's scheme, and its section the details. No
-network sets up or changes a signer set. No session built here spends tokens;
-a Tron or Safe session read from another signer may.
+Safe, Tron, XRP, Stellar, TON and Cardano accounts pay tokens the wallet
+tracks as well as the coin. The others pay the coin alone.
+
+A Safe's, a Tron, XRP or Stellar account's and a TON multisig's signers and
+thresholds are changed in a session of their own (`MultisigSignerChange`),
+which the present signers sign first. The change names the whole set the
+account is to have, and is refused before anything is signed where the network
+would not take it, where a signer is named twice, where the new signers could
+not meet the threshold together, and where it changes nothing. Its review is
+decoded from the transaction and compared with the set the network holds: each
+threshold before and after, each signer as added, removed or staying with its
+weights, how many of the signers' keys can be lost before the account locks
+for good, whether a wallet on this device is among them, and what the network
+adds, such as a key that goes on signing alone. A network where the account's
+address derives from its signers has no such change: other signers make another
+account.
+
+The overview names each network's scheme, and its section the details.
 
 ### Staking
 
@@ -639,6 +654,8 @@ the Ordinals indexer in a block it has indexed. Its bytes, witnesses included,
 are those two of the network's servers serve alike, since its txid does not
 commit to a witness. Signing checks this again. A
 child, and an inscription's or a rune's send, is cancelled and not sped up.
+Neither step of a BRC-20 send is either: a replaced commit would leave its
+reveal nothing to spend.
 An inscription's cancel spends its coin first and pays that coin's whole value
 back to the script it was at. A rune's has no runestone, so every rune its
 inputs hold goes to its first output (`ord`), which pays the wallet its
@@ -656,8 +673,9 @@ output's whole value to the recipient first, so the inscribed satoshi lands
 there; the fee comes from plain coins. An output holding a second inscription
 or a rune, or not yet confirmed, is refused, and signing checks again that the
 inscription is where it was. So is an output holding less than the network
-relays to the recipient's kind of address. Creating inscriptions is not
-offered.
+relays to the recipient's kind of address, and an inscription the indexer lists
+as a valid BRC-20 transfer, which is sent as its token instead. The only
+inscription Spectra creates is a BRC-20 transfer.
 
 **Runes and BRC-20.** A wallet's runes (identified `<block>:<tx>`) and BRC-20
 tokens (by ticker, matched without case) are read from UniSat's Open API, each
@@ -674,8 +692,39 @@ each the dust threshold of its address, then an `OP_RETURN OP_13` runestone
 whose edict moves the amount to the recipient and whose pointer returns every
 other rune those outputs hold to the wallet's output. It carries no memo, coin
 choice or further recipient, pays no silent payment address and is not sped up.
-A BRC-20 token moves only by inscribing a transfer first, which Spectra does
-not, so its send is refused.
+
+**Sending BRC-20.** A BRC-20 token moves in two sends. The first inscribes a
+transfer: a commit paying a Taproot output whose one script holds the
+inscription, then the reveal that spends it and leaves the inscription, on 546
+sats, at the wallet's address holding the token. The review states the exact
+text, both fees and the postage; both transactions are signed and stored
+together before the commit is broadcast, and the reveal follows it. If the
+reveal is refused, sending the transaction again submits the stored pair again.
+The output key of the wallet's own address is the script's key and the output's
+internal key, so that wallet's key alone can spend the commit either way. The
+commit spends only native SegWit and Taproot coins, which fixes both
+transaction ids at review. An inscription must be made at one Taproot address
+that can inscribe the whole amount: what UniSat calls available there (the
+lower of its two figures), less what the wallet's own signed inscriptions will
+take that UniSat has not counted. It is refused above that, for a ticker UniSat
+does not list, for more places than the token has, while the address holds an
+inscription from a block UniSat has not counted, and from a wallet with no
+Taproot address. The second send spends that inscription's output whole to the
+recipient, as an NFT's is, and its review states the amount and ticker. UniSat
+must list the inscription as a valid transfer of that amount, at the build and
+again before signing and the first broadcast. It is not sent to the wallet's own
+addresses, except as a cancel, which pays it back to the address it is at and
+makes the amount available again. Neither send is sped up or cancelled once
+broadcast.
+
+A commit whose reveal is lost with the data that held it, as when the wallet
+was restored on another device in between, is taken back
+(`build_brc20_commit_return`, `spectra send brc20 take-back`). Core derives the
+output it paid from the ticker, the amount and each of the wallet's Taproot
+addresses, spends the confirmed coins there by the key alone, and pays them,
+less the fee, to the wallet's own address; nothing is inscribed. While a signed
+send stored on the device spends that output it is refused and names the send,
+which is submitted again instead.
 
 **dApps.** A phrase wallet that is not a multisig account connects to
 Bitcoin dApps, on Bitcoin and its test networks, through the providers they
@@ -683,7 +732,8 @@ call. The front ends inject core's provider for the wallet's network
 (`dapp_provider_script`) into each https page's main frame: Sats Connect's
 `BitcoinProvider.request` as `window.SpectraProviders.BitcoinProvider`,
 listed in `window.btc_providers` and set as `window.BitcoinProvider` where no
-other wallet set it, and Babylon's `window.btcwallet`. Each call goes to core
+other wallet set it, and Babylon's `window.btcwallet` and `window.bbnwallet`.
+Each call goes to core
 with the page's origin, as on [Cardano](#cardano-dapps): a page reads nothing
 until the user connects its origin, the connection is core's per wallet and
 origin, and the browser does not open while Tor is on. Errors are JSON-RPC's:
@@ -699,16 +749,19 @@ for a method not offered.
 | `signMessage`; `btcwallet.signMessage` | A signature from one of the wallet's addresses, in the scheme it signs ([Messages](#bitcoin)), after the user approves it; a protocol the address does not sign is refused |
 | `signPsbt`; `btcwallet.signPsbt`, `signPsbts` | The PSBT, its wallet inputs signed, after the user approves its review: finalized where asked (Babylon's default) and broadcast where asked (Sats Connect's `broadcast`) |
 | `wallet_disconnect`, `wallet_renouncePermissions` | The origin disconnected |
+| `bbnwallet.connectWallet`, `getAddress`, `getPublicKeyHex`, `getOfflineSigner`, `getOfflineSignerAuto` | A Babylon Genesis wallet the user picks; its signer has `signDirect` and no amino ([Bitcoin staking](#bitcoin-staking)) |
 
 A PSBT, hex or base64, of up to 100 inputs is judged by the outputs its inputs
 spend as the network gives them, each read from its transaction; a PSBT that
 states another amount or script for one is refused. The wallet signs the
 inputs the page names, each of which must pay one of its addresses, or, named
 none, every input that does; each must be a coin the Ordinals indexer lists as
-plain, so no inscription or rune leaves unreviewed. A signature hashes every
-output: `SIGHASH_ALL`, Taproot's default or `ALL|ANYONECANPAY`;
-`SIGHASH_NONE`, `SIGHASH_SINGLE`, a Taproot script path and an input already
-finalized are refused. Its review is the wallet's BTC change, the fee, each
+plain, so no inscription or rune leaves unreviewed, except in a listing. A
+signature hashes every output (`SIGHASH_ALL`, Taproot's default or
+`ALL|ANYONECANPAY`), except in a listing; `SIGHASH_NONE`, `SIGHASH_SINGLE`
+alone, a Taproot script path other than a Babylon stake's
+([Bitcoin staking](#bitcoin-staking)) and an input already finalized are
+refused. Its review is the wallet's BTC change, the fee, each
 output to a script that is not the wallet's (an `OP_RETURN` output's data,
 and whether it is a runestone), how many inputs the wallet signs and leaves,
 whether others may add inputs, and whether it is finalized and broadcast. A
@@ -716,6 +769,19 @@ broadcast is refused while an input the wallet does not sign is unsigned. The
 user approves a digest of the request and its review, and core reviews the
 request again before signing. Signing matches bitcoinjs-lib for P2WPKH,
 nested P2WPKH, P2PKH and Taproot key-path inputs.
+
+An input whose hash type is `SINGLE|ANYONECANPAY` is a marketplace's listing:
+it sells the coin for the output at the same index. It is signed only from a
+native SegWit or Taproot address, where that output pays this wallet more than
+the coin itself holds, and never beside an input signed with a hash of every
+output. Core reads what the coin carries from the Ordinals indexer, under the
+same height rule as the wallet's own views, and refuses a coin the indexer does
+not answer for or has not reached, and one with no inscription and no rune on
+it. Inputs at other indexes, such as a marketplace's stand-ins for its buyer's,
+are left unsigned and counted in the review. The approval names each
+inscription and rune, the price and what the wallet nets, and says that whoever
+holds the signature can complete the sale at that price until the coin is
+spent, which is also how to end it. The wallet does not broadcast a listing.
 
 **Test networks.** Testnet 3, Testnet 4 and Signet, each with its own Esplora
 and UniSat Open API.
@@ -820,9 +886,31 @@ with two fifths more at the network's gas price (a simulation of more than
 1,000,000 gas is refused). A claim that would pay less than was reviewed is not
 signed. Its encoding is checked against `@babylonlabs-io/babylon-proto-ts`.
 
-**Not offered.** Staking to more than one finality
-provider or for a shorter time, and staking through Babylon's dApp, whose
-`window.btcwallet` signs no script path ([dApps](#bitcoin)).
+**Babylon's dApp.** Babylon's own dashboard stakes through
+`window.btcwallet` and `window.bbnwallet` ([dApps](#bitcoin)) on Bitcoin's
+mainnet. The second is one of the user's Babylon Genesis wallets, picked when
+the page first asks for one and kept with the site and the Bitcoin wallet it is
+open in: a page loaded again is given it without asking, and each Bitcoin wallet
+has its own there. Disconnecting the site from the Bitcoin wallet, or removing
+either wallet, forgets it. The Genesis wallet's password is asked for with each
+of its signatures. A PSBT that names
+Babylon's contracts is signed by its script only when it is, byte for byte, the
+transaction core makes itself: the slashing of the staking or unbonding output
+under the parameters in force, or the unbonding or withdrawal of a stake
+Babylon holds for this wallet's key, a withdrawal to the wallet's own address
+alone and only once its lock has passed. The staking transaction is signed once two servers hold it as verified
+for the connected Genesis address, with a quorum of the covenant committee's
+signatures. A message that proves possession of the Bitcoin key is signed only
+for the connected Genesis address. The Genesis wallet signs, in
+`SIGN_MODE_DIRECT`, only `MsgCreateBTCDelegation` for the same rebuilt
+transactions and active finality providers, `MsgWithdrawReward`,
+`MsgWrappedDelegate`, `MsgWrappedUndelegate` and `MsgWithdrawDelegatorReward`,
+each for its own address with a BABY fee; any other message is refused by its
+type. Core broadcasts none of these: the page sends them.
+
+**Not offered.** Staking from the wallet itself to more than one finality
+provider or for a shorter time, and through Babylon's dApp extending a stake or
+registering one already on Bitcoin.
 
 ### Litecoin
 
@@ -1048,7 +1136,7 @@ Fractal hands a Fractal send no inputs.
 indexed, are spent, so none carrying an inscription or a rune is.
 
 **Inscriptions, runes and BRC-20.** Inscriptions are listed and sent as NFTs,
-runes listed and sent and BRC-20 tokens listed, as on [Bitcoin](#bitcoin).
+runes and BRC-20 tokens listed and sent, as on [Bitcoin](#bitcoin).
 
 **Not offered.** Multisig, and Bitcoin's coin choice, memo, fee bumps and
 silent payments.
@@ -1528,12 +1616,13 @@ Tracked token balances, NFT transfers and approval reads need a node that
 claims token balances; every built-in node does but Ethereum Classic's and
 Mordor's, where a custom node is needed. On Celo, Stable, Arc, Metis and peaq
 the gas coin is also an ERC-20 over the same balance (Stable's USDT0 and Arc's
-USDC, 18 places as the coin, are 6 as the token). That face is the network's
-coin row and never a token: discovery leaves it out of an indexer's listing,
-and adding it as a custom token is refused as a duplicate. Discovery reads a
-Blockscout-compatible indexer, whose whole list is one answer: Routescan's
-holds up to 10,000 tokens, and a holder of more is refused rather than cut
-short. A token the listing names with a balance that cannot be read keeps the
+USDC, 18 places as the coin, are 6 as the token), and ZKsync's indexer lists
+ETH as a token at the network's base token contract. That face is the
+network's coin row and never a token: discovery leaves it out of an indexer's
+listing, and adding it as a custom token is refused as a duplicate. Discovery
+reads a Blockscout-compatible indexer, whose whole list is one answer:
+Routescan's holds up to 10,000 tokens and 0G's up to 100, and a holder of more
+is refused rather than cut short. A token the listing names with a balance that cannot be read keeps the
 balance it had rather than reading as none.
 
 **Token approvals.** A wallet lists what it has let others move: its ERC-20
@@ -1553,11 +1642,15 @@ which is then not shown. 2⁹⁶−1 or more counts as unlimited. Revoking is
 `approve(spender, 0)`, Permit2's `approve(token, spender, 0, 0)`, a single
 NFT's `approve(0x0, tokenId)` or `setApprovalForAll(operator, false)`, refused
 when the approval no longer stands; its history row is the token's or the
-collection's. A network with no indexer refuses the list.
+collection's. A network with no indexer that finds logs by their topics
+refuses the list: 0G's wants a contract named, and ZKsync's answers whatever
+topic was asked for.
 
 **History.** A Blockscout-compatible indexer: native transactions, tracked
-tokens' transfers and every ERC-721 and ERC-1155 transfer. A history row's fee
-is gas price times gas used. A network with no built-in indexer takes a
+tokens' transfers and every ERC-721 and ERC-1155 transfer; ZKsync's lists no
+ERC-1155 ones. A page asks for no more rows than each of the network's
+indexers answers, which is 100 on 0G. A history row's fee is gas price times
+gas used. A network with no built-in indexer takes a
 configured one; without one, native transfers, tracked token balances and
 transfers and submitted receipts still work, but history, token discovery, NFT
 listing and token approvals do not. A confirmed send's actual fee adds the
@@ -1570,8 +1663,10 @@ is left unknown while the execution outcome stands.
 
 Each network's departures from the rules above. The last column is its
 built-in indexer: a Blockscout one also lists NFTs; Routescan gives NFT history
-but no inventory, so listing NFTs there is refused; where there is none,
-history, token discovery, NFT listing and approvals need a configured one.
+but no inventory, so listing NFTs there is refused; 0G's and ZKsync's own
+explorers give history and token discovery, but neither an inventory nor
+approvals; where there is none, history, token discovery, NFT listing and
+approvals need a configured one.
 Manta Pacific's gives history and token history alone: token discovery and NFT
 listing there need a configured one.
 
@@ -1597,13 +1692,13 @@ listing there need a configured one.
 | Mantle | — | EIP-1559 | Fjord bound at the oracle's `tokenRatio`, and operator fee | — | Routescan |
 | Scroll | — | EIP-1559 | `getL1Fee` of its oracle at `0x5300…0002`, at a signed transaction's length | — | Blockscout |
 | Flare, Somnia | — | EIP-1559 | — | — | Blockscout |
-| ZKsync Era, ZKsync Era Testnet | — | EIP-1559 | — | — | none |
+| ZKsync Era, ZKsync Era Testnet | — | EIP-1559 | — | ETH (`0x…800a`) | ZKsync's explorer |
 | Chiliz Chain | 1 gwei | EIP-1559 | — | — | Blockscout |
 | Stable | — | EIP-1559 | — | USDT0 | none |
 | Arc | — | EIP-1559 | — | USDC | none |
 | peaq | — | EIP-1559 | — | PEAQ (balances precompile) | none |
-| 0G | 4 gwei | EIP-1559 | — | — | none |
-| 0G Galileo | 2,000 gwei | EIP-1559 | — | — | none |
+| 0G | 4 gwei | EIP-1559 | — | — | 0G's explorer |
+| 0G Galileo | 2,000 gwei | EIP-1559 | — | — | 0G's explorer |
 | BNB testnet | 0.1 gwei | EIP-1559 | — | — | none |
 | BNB Smart Chain, HyperEVM, Polygon PoS, Linea, Sei, Cronos EVM, Sonic, Berachain, X Layer, Plasma, Monad, Kaia, XDC Network | — | EIP-1559 | — | — | none |
 | Polygon Amoy, HyperEVM Testnet, Linea Sepolia, Cronos EVM Testnet, Sonic Testnet, X Layer Testnet | — | EIP-1559 | — | — | none |
@@ -1637,11 +1732,11 @@ NFT is a holding, a price or part of the portfolio total.
 | The NFTs a wallet holds | A Blockscout explorer's inventory (`/api/v2/addresses/{address}/nft`), up to 20 pages of 50, marked incomplete past that |
 | The standard | The contract's own ERC-165 answer |
 | Ownership and quantity | `ownerOf` and ERC-1155 `balanceOf`, read live before building and again before signing |
-| History | `tokennfttx` and `token1155tx`, from Blockscout or Routescan |
+| History | `tokennfttx` and `token1155tx`, from the network's indexer; ZKsync's serves the first alone |
 | Transfer | The collection's `safeTransferFrom`, from the wallet, with no value |
 
-A network whose only explorer is Routescan (Avalanche, Fuji and Mantle) has NFT
-history but no inventory, so listing a wallet's NFTs there is refused rather
+A network whose only explorer is Routescan (Avalanche, Fuji and Mantle), 0G's
+or ZKsync's has NFT history but no inventory, so listing a wallet's NFTs there is refused rather
 than answered empty; a Blockscout endpoint added for it lists them. A transfer
 is refused before anything is built when the contract reports neither standard,
 reports both, or claims every interface; when the wallet does not own the
@@ -1670,8 +1765,15 @@ and guard, which can move or block funds outside the threshold. Owner wallets
 sign the `SafeTx`; an EIP-712 or `eth_sign` signature from another owner is
 accepted, an approved-hash or contract signature refused. An owner wallet
 executes it in a send of its own, whose review states the most its gas costs;
-one submitted is not executed again. A session built here sends the coin; one
-read from another owner may call another contract. `transfer` and
+one submitted is not executed again.
+
+A session built here sends the coin or a token the wallet tracks, or changes
+the owners; one read from another owner may call another contract. A token
+payment is the token's `transfer` called by the Safe with no coin. It is
+refused where the token states other decimals than the wallet's list, where the
+Safe's balance does not cover it beside what sessions still to run pay of the
+same token, and where the token, called from the Safe's address, reverts or
+answers anything but true or nothing. `transfer` and
 `transferFrom` show who is paid and how much of the token, `approve` and
 `increaseAllowance` the spender and the allowance, with a warning for one of
 2⁹⁶ − 1 or more, for one that adds to another and for tokens taken from another
@@ -1683,18 +1785,45 @@ contracts (1.3.0 and 1.4.1) shows each call it makes as a single one is shown;
 one that is not written as the contract's ABI has it is refused.
 `setApprovalForAll` granting a collection is warned of by its operator. Any
 other call, or one whose arguments are not exactly the standard's, shows its
-contract, coin and data in hex with a warning that it is not decoded. A call
-to the Safe itself that carries data is refused, whatever its selector:
-changing owners, threshold, modules, guard or fallback handler is the Safe
-calling itself, and any other data reaches its fallback handler as the Safe.
+contract, coin and data in hex with a warning that it is not decoded.
+
+A call to the Safe itself is refused unless it changes the owners or the
+threshold: `enableModule`, `disableModule`, `setGuard` and
+`setFallbackHandler` are refused by name, and any other data as undecoded.
 One with no data, which pays the Safe or cancels a nonce, is reviewed like any
-other. An open session says when the Safe already used its nonce, and then
+other. `addOwnerWithThreshold`, `removeOwner`, `swapOwner` and
+`changeThreshold`, alone or in a batch, are run in order on the session's
+owners as the contract runs them, and the review shows the owners and
+threshold they leave, beside whatever else the batch pays. One the contract
+would revert is refused: a wrong previous owner, an owner already there, a
+threshold the owners cannot meet, or the zero address, the list's sentinel or
+the Safe itself as an owner. A change built here is the fewest such calls, the
+threshold within reach after each. Several go through Safe's
+`MultiSendCallOnly`, of the Safe's version if the network has it with the
+official code, else of the other version; with neither, the change is refused. Once a change runs, sessions
+built before it are refused, which its review warns of. The execution is in
+its owner's history as a change of signers.
+
+An open session says when the Safe already used its nonce, and then
 takes no signature, and when earlier transactions wait before it; where the
-Safe cannot be read, it is shown without that. Safe deployment is not offered,
-and any other delegate call, one within a batch included, is refused. So is a
-gas refund out of the Safe: a transaction with any of `safeTxGas`, `baseGas`,
+Safe cannot be read, it is shown without that. Any other delegate call, one
+within a batch included, is refused. So is a gas refund out of the Safe: a transaction with any of `safeTxGas`, `baseGas`,
 `gasPrice`, `gasToken` or `refundReceiver` set, which would pay
 `refundReceiver` beyond the call its review shows.
+
+A Safe 1.4.1 is deployed by any wallet with a key on the network, an owner or
+not, through Safe's own proxy factory (`build_safe_deployment`): `Safe` on
+Ethereum and `SafeL2` elsewhere, as Safe's SDK chooses, with the official
+fallback handler, no module and no payment. Its address follows from the
+network, the owners in their order and the threshold, so the same ones give
+the same Safe and a second is refused as already deployed. The factory,
+singleton and handler must have the official code, and the factory, asked
+first, must answer the address core derived. All of it is checked when the
+deployment is built, before it is signed and before it is broadcast. The
+review warns where no owner is a wallet on this device that can sign
+(`ReviewWarning::NoOwnerHere`). Once a node first takes the transaction, core
+adds the Safe to the wallets as a watched one, unless one there already has its
+address. No Safe is deployed on ZKsync Era, which derives addresses another way.
 
 ## Solana
 
@@ -1876,12 +2005,15 @@ their 1:1000 denomination.
 
 **Multisig.** An account's owner and active permissions, with their weighted
 keys, are read from the network; wallets holding the keys sign, and the
-transaction names its permission (`Permission_id`). A session built here pays
-TRX; one read from another signer's TronWeb transaction may pay a TRC-10 or
-TRC-20 token that the wallet's token list names, built in or added, and one
-paying any other contract or asset is refused when read in and again before
-every signature and the broadcast. A transaction read so must be one transfer
-as an ordinary send writes it: one contract, no memo, provider or other field,
+transaction names its permission (`Permission_id`). A session pays TRX, or a
+TRC-10 or TRC-20 token that the wallet's token list names, built in or added,
+under a permission that covers its contract, or changes the signers of one
+permission. One paying any other contract or asset is refused when built or
+read in and again before every signature and the broadcast. A token's amount is
+scaled by the list's decimals, which must be the ones the network states when
+the session is built. A transaction read from another signer must be one
+permission change as described below, or one transfer as an ordinary send
+writes it: one contract, no memo, provider or other field,
 a TRC-20 call of `transfer(address,uint256)` alone with nothing sent beside it,
 and an expiration within a day of its timestamp. A TRC-20 transfer read so is
 refused when its `fee_limit` is above the 100 TRX an ordinary token transfer is
@@ -1901,7 +2033,26 @@ creation and activation fees, and for a TRC-20 transfer its whole `fee_limit`
 in place of the energy. A session that would cost more than that, which only a
 raised network price or fee makes it, is neither signed nor broadcast. An
 ordinary send is refused before signing when no permission the wallet's key
-meets alone covers the contract. `AccountPermissionUpdate` is not offered.
+meets alone covers the contract.
+
+A change of signers is an `AccountPermissionUpdateContract`, which writes every
+permission of the account anew: the one changed with its new keys and
+threshold, the others, a super representative's witness permission among them,
+as the network holds them. A permission takes 1 to 5 keys, the account's own
+address among them if named. A session built here is signed under the owner
+permission, so an account of a single key sets up multisig with its own
+wallet's signature. The review is read from the bytes and shows each permission
+before and after. It warns where the account's own key no longer meets a
+permission alone, where another permission still lets fewer signers move the
+funds than the changed one needs, and where an active permission's signers can
+themselves change permissions. An update that leaves out the owner permission,
+gives a witness permission to an account that is no super representative or
+takes one's away, adds or removes a permission, renames one, changes what one
+covers, or carries any other field is refused, as is one built when the
+account's permissions were others. It costs the network's update fee
+(`getUpdateAccountPermissionFee`) and its bandwidth, and `getMultiSignFee` once
+more than one key signs; the review states the sum with bandwidth at full
+price, and an account that does not hold it is refused.
 
 **Sends that never land.** A transaction no status read finds is closed as
 failed, as expired, once its expiration is a minute behind the device's clock
@@ -1997,8 +2148,11 @@ the issuer back takes none. A wallet that is an asset's issuer does not send
 it.
 
 **Multisig.** A signer list (signers, weights, quorum) is read from the
-network; signer accounts' master keys sign, and the payment is multi-signed
-with a `LastLedgerSequence`. Its fee is the open ledger fee once for the
+network; signer accounts' master keys sign, and the transaction is multi-signed
+with a `LastLedgerSequence`. A session pays XRP or an issued currency the
+wallet tracks, or changes the signer list. A payment of an issued currency is
+held to what a single-key one is, and its review names the most that leaves the
+account where the issuer takes a transfer fee. A session's fee is the open ledger fee once for the
 transaction and once for each entry on the list, since every listed signer may
 sign and the fee is fixed before the first signature; a total above 2 XRP, a
 single payment's ceiling, is refused. A session, and a blob imported from
@@ -2008,7 +2162,19 @@ would not create its destination or lacks a tag the destination requires, or
 the account's balance above its reserve, from one read of the validated ledger,
 does not cover the amount and fee. A submitted one no status read finds is
 closed as a send is. An ordinary send is refused before signing when the master
-key is disabled. `SignerListSet` is not offered.
+key is disabled.
+
+A change of signers is a `SignerListSet`: a list of 1 to 32 other accounts with
+weights and a quorum they meet, or none, which removes the list. The present
+list signs it; where there is none, the account's own master key does, for the
+open ledger fee once. The account must hold its reserve, an owner reserve more
+for a first list, and the fee. The review shows the list before and after, and
+warns that the master key, where it is enabled, and a regular key still sign
+for the account alone. A list naming the account itself, removing a list that
+does not exist, and removing one from an account whose master key is disabled
+and that has no regular key are refused, as is a change on an account that only
+its regular key signs for. A session is refused once the account's list, or for
+a change its master or regular key, is no longer what it was built under.
 
 ## Stellar
 
@@ -2081,13 +2247,25 @@ and merges are not listed.
 thresholds are read from the network; signer keys' wallets sign, and the
 envelope carries every signature and time bounds. An ordinary send is refused
 before signing when the wallet's key weight is below the operation's threshold.
-`SetOptions` is not offered. An imported envelope is one payment of lumens
-that expires and states no earliest time, which a review would not show. A
-session, and an envelope imported from another signer, is refused when it is
-built or imported and again before each signature and the submission when its
-fee is above 1 XLM (the most a send bids for its one operation), its
-destination does not exist or requires a memo the payment lacks, or the
-account's available balance does not cover the amount and fee.
+A session pays lumens or an issued asset, or changes the signers. An asset
+payment is held to what a single-key one is: an authorized trustline on both
+sides, the balance its open offers leave and the room under the recipient's
+limit. A change is one `SetOptions` for each signer it writes, at the high
+threshold: signers are removed, then given other weights, then added. Its
+threshold is the medium one, its high threshold the high one, and the low one
+stays unless it would pass the medium. The account's own key counts as a
+signer; left out, its weight becomes 0. Signers that are hashes or
+pre-authorized transactions stay with their weights, each named in a warning,
+and a change under which they alone could pay is refused. An imported envelope
+is one of these as Spectra writes it, expires, and states no earliest time,
+which a review would not show. A session, and an envelope imported from another
+signer, is refused when it is built or imported and again before each signature
+and the submission when its fee is above 1 XLM an operation (the most a send
+bids for one), when a payment's destination does not exist or requires a memo
+the payment lacks, when the available balance does not cover the amount and
+fee, or when it does not hold a base reserve for each signer added. The
+envelope submitted carries no signature beyond those that meet the threshold,
+since the network refuses one it did not need.
 
 **Messages.** SEP-53.
 
@@ -2234,19 +2412,24 @@ native-script JSON (`sig`, `all`, `any`, `atLeast`, `after`, `before`), and its
 address is an enterprise script address, with no stake credential. Phrase
 wallets sign with their CIP-1854 keys (`m/1854'/1815'/0'/0/i`), a cosigner's
 key found among its phrase's first twenty; the transaction carries the script
-and every vkey witness. A session pays ADA alone, from any of the script's
-outputs: outputs of ADA alone are spent first, then those holding native
-assets, and the change returns every native asset they hold to the script's
-address with at least the ADA the ledger asks of it; a review shows each asset
-as a row of its own, beside the ADA of the input that holds it and of the
-change that returns it, in the asset's unit where the wallet's token list
-names it. Each output pays a payment
+and every vkey witness. A session pays ADA or one native asset the wallet
+tracks, from any of the script's outputs. An asset goes out with the least ADA
+its output must hold, which the recipient keeps, planned as a single-key asset
+send plans it; a CIP-113 token is refused. Outputs holding the asset paid are
+spent first, then those of ADA alone, then the others, and the change returns
+every other native asset they hold to the script's address with at least the
+ADA the ledger asks of it. A review shows each asset as a row of its own, in
+the asset's unit where the wallet's token list names it: a payment's asset
+comes before the ADA of the same output, which says the token goes with it.
+Each output pays a payment
 address of the account's network as the recipient rule takes it, a Shelley one
 (CIP-19 types 0 to 7) in bech32 and a Byron one (type 8) in base58: an output
 of another network, a Byron one naming another network's magic included, is
-refused as another network's, and a reward or malformed address as unread. A transaction read from another cosigner is refused when it mints or
-burns a native asset, pays one to any address but the script's, or does not
-return every input's value, and a stored session that would is refused before
+refused as another network's, and a reward or malformed address as unread. A
+transaction read from another cosigner may pay native assets to any payment
+address. It is refused when it mints or burns one, or when its outputs and fee
+are not exactly what its inputs hold, in ADA and in every asset, and a stored
+session that would is refused before
 it is reviewed, witnessed or submitted.
 
 A script's time bounds bind only the branch they sit in, read as the ledger's
@@ -2307,8 +2490,8 @@ cardano-serialization-lib.
 ### Cardano dApps
 
 A Cardano wallet that signs, and is not a multisig account, connects to dApps
-through CIP-30 (`apiVersion` 1, no extensions), on Cardano and its test
-networks. The front ends open a page in a browser of their own and inject
+through CIP-30 (`apiVersion` 1), with CIP-95's governance as its one extension,
+on Cardano and its test networks. The front ends open a page in a browser of their own and inject
 core's provider (`dapp_provider_script`) into each https page's main frame as
 `window.cardano.spectra`; every call goes to core with the page's origin as the
 browser reports it, and core decides every answer. A frame inside a page is
@@ -2317,7 +2500,11 @@ as is every call to a wallet that does not connect.
 
 A page reads nothing until the user connects its origin to the wallet; the
 connection is core's, per wallet and origin, lasts until the user disconnects
-it and goes with the wallet.
+it and goes with the wallet. A page that asks `enable` for CIP-95 is given it
+only if the user approves that too, and is asked about again when it was
+connected without it; the extension is stored with the connection and goes with
+it. Only a phrase wallet's account has a DRep key, so a page asking a raw-key
+wallet for CIP-95 is connected without it.
 
 While Tor is on the browser does not open, and a browser open when Tor turns on
 closes (`dapp_browser_opens`). A web view's WebRTC reaches the network over UDP,
@@ -2326,9 +2513,9 @@ learn the device's IP address around Tor.
 
 | Call | Answer |
 | --- | --- |
-| `enable` | The API, once the user approves connecting the origin |
+| `enable` | The API, once the user approves connecting the origin, with `api.cip95` where the page asked for CIP-95 and was given it |
 | `isEnabled` | Whether the origin is connected, connected or not |
-| `getExtensions` | None |
+| `getExtensions` | `[{cip: 95}]` where the page asked for CIP-95 and has it, else none |
 | `getNetworkId` | 1 on mainnet, 0 on a testnet |
 | `getUtxos` | The account's unspent outputs; with an amount, those holding an asset still short first and then the largest, until they cover it, `null` when they cannot; paginated |
 | `getCollateral` | The smallest pure-ADA output that covers the amount asked, else the three largest together, `null` when those fall short; 5 ADA when no amount is given, and more than 5 ADA is refused |
@@ -2339,6 +2526,9 @@ learn the device's IP address around Tor.
 | `getRewardAddresses` | Its stake key's reward address; none for an enterprise address |
 | `signTx` | The vkey witness set of the wallet's keys, after the user approves its review |
 | `signData` | A CIP-8 `COSE_Sign1` and `COSE_Key`, after the user approves it |
+| `cip95.getPubDRepKey` | The public key at `m/1852'/1815'/account'/3/0` (CIP-105) |
+| `cip95.getRegisteredPubStakeKeys`, `cip95.getUnregisteredPubStakeKeys` | The account's stake key, under the one its registration puts it in; unregistered when no node says |
+| `cip95.signData` | As `signData`, and by the DRep key for its DRep id, over its enterprise address |
 | `submitTx` | Its id, once a broadcast endpoint accepts it; no approval, and refused for whatever `signTx` refuses on reading it |
 
 A transaction to sign is read in full or refused: its body is hashed as the
@@ -2369,13 +2559,30 @@ certificate, withdrawal or required signer names it (a Shelley stake
 registration needs none); a key only another wallet holds needs `partialSign`,
 and a transaction the wallet holds no key for is refused.
 
+For a page given CIP-95, a transaction's votes, proposals and DRep certificates
+are read whole and each is an item of the review: a vote's DRep, governance
+action (CIP-129), choice and anchor; a proposal's kind with what it asks for,
+its deposit, the address the deposit returns to and whether that is this
+wallet's, and its anchor; a DRep's registration, update or retirement with its
+deposit or refund and anchor; and the treasury value the body states and the
+ADA it donates. A cost model in a parameter change is shown as the number of
+its costs and the start of their hash. The DRep key witnesses only a vote or
+certificate of its own DRep, never because the body only requires its
+signature. A transaction is refused where that key also locks an input,
+collateral, rewards or a stake credential, or where the wallet's payment or
+stake key stands as a DRep. A transaction without governance is held to the
+same balance rule: inputs, withdrawals and refunds must equal outputs, fee,
+deposits and donation in ADA, and inputs and mint must equal outputs in every
+asset. With a Shelley stake certificate, which leaves its deposit unstated,
+only the assets are checked.
+
 The user approves a digest of the request and its review, and core reviews the
 request again before signing: one whose inputs were spent or whose review
 changed since is refused. Refused before any review: a transaction marked
-invalid, a body field other than 0–5, 7–9, 11 and 13–18 (Conway's treasury
-value and donation among them), governance votes and proposals (CIP-95, which
-Spectra does not offer), pool, committee and DRep certificates, metadata other
-than the one its body names, and a transaction, output or withdrawal for
+invalid, a body field other than 0–5, 7–9, 11 and 13–22, fields 19–22 and DRep
+certificates from a page not given CIP-95, a committee member's or stake pool's
+vote, pool and committee certificates, the certificates Conway took out (5 and
+6), metadata other than the one its body names, and a transaction, output or withdrawal for
 another network; a Byron output is not checked against the network. `signData` signs with the payment
 key of one of the wallet's addresses or with its stake key for its reward
 address, and refuses a script's address. Outside a dApp, a wallet signs a message in
@@ -2585,15 +2792,24 @@ jetton's confirmation also checks the token-delivery action.
 wallet, whose signers and threshold are read from the contract: the first
 signer's wallet proposes the order, attaching 0.2 TON, and the others approve
 it on chain, attaching 0.1 TON each; the approval meeting the threshold
-executes it, and is confirmed once its trace shows the multisig paying the
-recipient. Only the order is passed between signers. The review states the
+executes it, and is confirmed once its trace shows what the order does: the
+multisig paying the recipient, its jetton wallet transferring to the
+recipient's, or the multisig taking its new parameters. Only the order is passed between signers. The review states the
 forwarding fee the multisig pays and what the next signer's own wallet attaches
 beside its network fee. An order that the multisig's balance does not cover,
 amount and fee, is refused when it is built, when it is proposed at a threshold
 of one and at the last approval, since the contract would execute it and send
 nothing. An order lasts from ten minutes to a year, seven days by default.
-`update_multisig_params` and multisigs that take orders by arbitrary number are
-not offered.
+
+A jetton order pays from the wallet the jetton's own master names for the
+multisig, attaching 0.1 TON whose rest comes back; an order from another signer
+is shown as paying a jetton only when that wallet and the master name each
+other, the wallet names the multisig and the token list has the jetton. A
+change of signers is an `update_multisig_params` order: signers that stay keep
+their order, new ones follow, and the proposers stay, each named in a warning.
+The contract ends every order already proposed when its signers change or its
+threshold rises: the review warns of it, and such an order takes no approval
+here. Multisigs that take orders by arbitrary number are not offered.
 
 **Test network.** No built-in history of TON itself (its TON Center archive
 answered no request on 2026-11-26); jetton history is built in.

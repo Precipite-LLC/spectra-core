@@ -18,6 +18,19 @@
 // the call, two contracts, a memo, a provider, a lifetime past a day,
 // TronWeb's default 150 TRX fee_limit, and a transfer on a contract no
 // token list names.
+// `permission_updates` holds AccountPermissionUpdateContract transactions
+// (type 46) over the same account, each signed by all three keys: its
+// active permission changed under the owner permission it holds, the first
+// change of an account that has only its own key, a super representative's
+// with its witness permission and two active ones, and one with the ids
+// left out, as TronWeb's TransactionBuilder.updateAccountPermissions writes
+// it. Each is read back through TronWebProto (`decoded`). An account's
+// default active permission is java-tron's
+// AccountCapsule.createDefaultActivePermission with the operations
+// DynamicPropertiesStore starts ACTIVE_DEFAULT_OPERATIONS with.
+// `malformed_updates` breaks each rule AccountPermissionUpdateActuator
+// holds an update to that its bytes alone show, and adds what no review
+// reads.
 // The operations bitmap follows java-tron's
 // chainbase/src/main/java/org/tron/common/utils/WalletUtil.java
 // checkPermissionOperations: contract type n is bit (n % 8) of byte n / 8.
@@ -314,6 +327,112 @@ check(utils.transaction.DeserializeTransaction('TriggerSmartContract', malformed
   .contract[0].parameter.value.call_value === 1, 'call_value read back');
 
 const activeOperations = operations(Object.values(ACTIVE_CONTRACT_TYPES));
+
+// AccountPermissionUpdateContract. A key's address is hex in TronWeb's JSON;
+// the owner permission's type (0) and id (0) are proto3 defaults.
+const PERMISSION_UPDATE = 46;
+const DEFAULT_OPERATIONS = '7fff1fc0033e0000000000000000000000000000000000000000000000000000';
+const THIRD_PARTY = NOT_A_TOKEN; // an address no key here holds
+const hexAddress = (address) => TronWeb.address.toHex(address).toLowerCase();
+const weights = (...pairs) => pairs.map(([address, weight]) => ({ address: hexAddress(address), weight }));
+const [K0, K1, K2] = keys.map((key) => key.address);
+const ownerPermission = (threshold, list, more = {}) =>
+  ({ type: 'Owner', id: 0, permission_name: 'owner', threshold, keys: list, ...more });
+const activePermission = (id, name, threshold, ops, list, more = {}) =>
+  ({ type: 'Active', id, permission_name: name, threshold, operations: ops, keys: list, ...more });
+const witnessPermission = (list, more = {}) =>
+  ({ type: 'Witness', id: 1, permission_name: 'witness', threshold: 1, keys: list, ...more });
+const heldOwner = ownerPermission(2, weights([K0, 1], [K1, 1], [K2, 1]));
+const changedActive = activePermission(2, 'active', 3, activeOperations, weights([K1, 2], [K2, 1], [THIRD_PARTY, 1]));
+const ownActive = activePermission(2, 'active', 1, DEFAULT_OPERATIONS, weights([K0, 1]));
+
+function serializeUpdate(value, { permission_id = 0, memo, fee_limit, edit } = {}) {
+  const type = 'AccountPermissionUpdateContract';
+  const contract = { type, parameter: { value: { owner_address: owner.hex, ...value }, type_url: `type.googleapis.com/protocol.${type}` } };
+  if (permission_id) contract.Permission_id = permission_id;
+  const rawData = { ...reference, expiration: BLOCK.timestamp_ms + 3600000, contract: [contract], timestamp: BLOCK.timestamp_ms };
+  if (fee_limit) rawData.fee_limit = fee_limit;
+  if (memo) rawData.data = Buffer.from(memo).toString('hex');
+  const pb = utils.transaction.txJsonToPb({ visible: false, raw_data: rawData });
+  if (edit) {
+    const raw = pb.getRawData();
+    edit(raw);
+    pb.setRawData(raw);
+  }
+  return { rawData, rawHex: utils.transaction.txPbToRawDataHex(pb).toLowerCase() };
+}
+
+function decodedPermission(permission) {
+  return { type: permission.getType(), id: permission.getId(), name: permission.getPermissionName(),
+    threshold: permission.getThreshold(), parent_id: permission.getParentId(),
+    operations: Buffer.from(permission.getOperations_asU8()).toString('hex'),
+    keys: permission.getKeysList().map((key) => ({
+      address: TronWeb.address.fromHex(Buffer.from(key.getAddress_asU8()).toString('hex')), weight: key.getWeight() })) };
+}
+function decodedUpdate(rawHex) {
+  const raw = globalThis.TronWebProto.Transaction.raw.deserializeBinary(Buffer.from(rawHex, 'hex'));
+  const contract = raw.getContractList()[0];
+  check(raw.getContractList().length === 1 && contract.getType() === PERMISSION_UPDATE, 'one permission update');
+  const update = globalThis.TronWebProto.AccountPermissionUpdateContract.deserializeBinary(contract.getParameter().getValue());
+  return { expiration: raw.getExpiration(), timestamp: raw.getTimestamp(), fee_limit: raw.getFeeLimit(),
+    permission_id: contract.getPermissionId(),
+    owner_address: TronWeb.address.fromHex(Buffer.from(update.getOwnerAddress_asU8()).toString('hex')),
+    owner: decodedPermission(update.getOwner()),
+    witness: update.hasWitness() ? decodedPermission(update.getWitness()) : null,
+    actives: update.getActivesList().map(decodedPermission) };
+}
+
+const withoutIds = ({ id, ...permission }) => permission;
+const permissionUpdates = [
+  ['change_active', { owner: heldOwner, actives: [changedActive] }],
+  ['first_owner_list', { owner: ownerPermission(2, weights([K0, 1], [K1, 1], [K2, 1])), actives: [ownActive] }],
+  ['witness_account', { owner: heldOwner, witness: witnessPermission(weights([K1, 1])),
+    actives: [changedActive, activePermission(3, 'votes', 1, operations([4]), weights([K2, 1]))] }],
+  ['tronweb_builder', { owner: withoutIds(heldOwner), actives: [withoutIds(changedActive)] }],
+].map(([name, value]) => {
+  const { rawData, rawHex } = serializeUpdate(value);
+  const txID = crypto.createHash('sha256').update(Buffer.from(rawHex, 'hex')).digest('hex');
+  const raw = fields(rawHex);
+  check(JSON.stringify(raw.map((f) => f.number)) === '[1,4,8,11,14]', `${name}: raw_data fields`);
+  const inner = fields(raw[3].hex);
+  check(inner[0].value === BigInt(PERMISSION_UPDATE) && inner.length === 2, `${name}: type 46, no Permission_id`);
+  const signatures = keys.map((key) => {
+    const signature = utils.crypto.signTransaction(key.private_key, { txID, raw_data: rawData, raw_data_hex: rawHex }).signature[0].toLowerCase();
+    check(utils.crypto.ecRecover(txID, signature).toLowerCase() === key.hex, 'recovery');
+    return { address: key.address, signature };
+  });
+  return { name, raw_data: rawData, raw_data_hex: rawHex, txID, signatures, decoded: decodedUpdate(rawHex) };
+});
+
+const updateMalformed = (name, why, value, options) =>
+  ({ name, why, raw_data_hex: serializeUpdate({ owner: heldOwner, actives: [changedActive], ...value }, options).rawHex });
+const six = Array.from({ length: 6 }, (_, i) =>
+  [TronWeb.address.fromHex('41' + crypto.createHash('sha256').update(`key ${i}`).digest('hex').slice(0, 40)), 1]);
+const malformedUpdates = [
+  updateMalformed('no_owner', 'the owner permission left out', { owner: undefined }),
+  updateMalformed('owner_typed_active', 'an owner permission of type Active', { owner: { ...heldOwner, type: 'Active' } }),
+  updateMalformed('owner_operations', 'an owner permission naming operations', { owner: { ...heldOwner, operations: activeOperations } }),
+  updateMalformed('no_actives', 'no active permission', { actives: [] }),
+  updateMalformed('nine_actives', 'nine active permissions',
+    { actives: Array.from({ length: 9 }, (_, i) => ({ ...changedActive, id: i + 2 })) }),
+  updateMalformed('active_typed_witness', 'an active permission of type Witness', { actives: [{ ...changedActive, type: 'Witness' }] }),
+  updateMalformed('active_id', 'an active permission stating an id its place does not give it', { actives: [{ ...changedActive, id: 3 }] }),
+  updateMalformed('active_no_operations', 'an active permission naming no operations', { actives: [{ ...changedActive, operations: undefined }] }),
+  updateMalformed('active_short_operations', 'operations of 31 bytes', { actives: [{ ...changedActive, operations: activeOperations.slice(2) }] }),
+  updateMalformed('parent_id', 'a permission under a parent', { actives: [{ ...changedActive, parentId: 1 }] }),
+  updateMalformed('six_keys', 'six keys in one permission', { owner: ownerPermission(1, weights(...six)) }),
+  updateMalformed('no_keys', 'a permission with no key', { owner: ownerPermission(1, []) }),
+  updateMalformed('key_twice', 'a key named twice', { owner: ownerPermission(2, weights([K1, 1], [K1, 1])) }),
+  updateMalformed('zero_weight', 'a key weighing nothing', { owner: ownerPermission(1, weights([K1, 1], [K2, 0])) }),
+  updateMalformed('zero_threshold', 'a threshold of zero', { owner: ownerPermission(0, weights([K1, 1])) }),
+  updateMalformed('threshold_past_weights', 'a threshold its keys cannot meet', { owner: ownerPermission(3, weights([K1, 1], [K2, 1])) }),
+  updateMalformed('long_name', 'a name of 33 characters', { actives: [{ ...changedActive, permission_name: 'a'.repeat(33) }] }),
+  updateMalformed('witness_two_keys', 'a witness permission of two keys', { witness: witnessPermission(weights([K1, 1], [K2, 1])) }),
+  updateMalformed('memo', 'raw_data.data, a memo', {}, { memo: 'hi' }),
+  updateMalformed('fee_limit', 'a fee_limit', {}, { fee_limit: 1 }),
+  updateMalformed('two_contracts', 'two contracts in one transaction', {}, { edit: secondContract }),
+];
+for (const vector of malformedUpdates.filter((v) => v.name !== 'two_contracts' && v.name !== 'no_owner')) decodedUpdate(vector.raw_data_hex);
 const account = {
   address: owner.address,
   balance: 50000000,
@@ -344,6 +463,10 @@ fs.writeFileSync('core/tests/fixtures/tron-multisig.json', JSON.stringify({
     'https://github.com/tronprotocol/java-tron/blob/develop/protocol/src/main/protos/core/contract/smart_contract.proto',
     'https://github.com/tronprotocol/java-tron/blob/develop/framework/src/main/java/org/tron/core/db/Manager.java',
     'https://github.com/tronprotocol/java-tron/blob/develop/common/src/main/java/org/tron/core/Constant.java',
+    'https://github.com/tronprotocol/java-tron/blob/develop/protocol/src/main/protos/core/contract/account_contract.proto',
+    'https://github.com/tronprotocol/java-tron/blob/develop/actuator/src/main/java/org/tron/core/actuator/AccountPermissionUpdateActuator.java',
+    'https://github.com/tronprotocol/java-tron/blob/develop/chainbase/src/main/java/org/tron/core/capsule/AccountCapsule.java',
+    'https://github.com/tronprotocol/java-tron/blob/develop/chainbase/src/main/java/org/tron/core/store/DynamicPropertiesStore.java',
   ],
   phrases: PHRASES,
   path: PATH,
@@ -364,4 +487,8 @@ fs.writeFileSync('core/tests/fixtures/tron-multisig.json', JSON.stringify({
   transactions,
   untracked_contract: NOT_A_TOKEN,
   malformed,
+  default_operations: DEFAULT_OPERATIONS,
+  third_party: THIRD_PARTY,
+  permission_updates: permissionUpdates,
+  malformed_updates: malformedUpdates,
 }, null, 2) + '\n');

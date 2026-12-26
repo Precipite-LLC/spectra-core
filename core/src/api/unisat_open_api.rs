@@ -132,8 +132,20 @@ pub(crate) struct OutputDetail {
     pub value: u64,
     pub script_pubkey: Vec<u8>,
     pub confirmed: bool,
+    /// The block holding it, where one does.
+    pub height: Option<u64>,
     pub spent: bool,
     pub inscriptions: Vec<OutputInscription>,
+}
+
+/// An output in a block the indexer has indexed, with what it carries.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct IndexedOutput {
+    pub output: OutputDetail,
+    /// How many inscriptions it carries, those `output` leaves out (spent
+    /// BRC-20 mints and transfers) among them; `None` where it is not stated.
+    pub inscriptions_count: Option<u64>,
+    pub runes: Vec<RuneBalance>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -167,6 +179,7 @@ impl UtxoDetail {
                     .ok()
                     .or_decode("UniSat script")?,
                 confirmed: in_a_block(self.height),
+                height: Some(self.height).filter(|height| in_a_block(*height)),
                 spent: self.is_spent,
                 inscriptions: self
                     .inscriptions
@@ -184,6 +197,17 @@ struct InscriptionInfo {
     inscription_id: String,
     inscription_number: i64,
     utxo: UtxoDetail,
+    #[serde(default)]
+    brc20: Option<InscribedBrc20>,
+}
+
+/// What a BRC-20 inscription says it does; a deployment has no amount.
+#[derive(Debug, Deserialize)]
+struct InscribedBrc20 {
+    #[serde(default)]
+    op: String,
+    #[serde(default)]
+    tick: String,
 }
 
 /// Where an inscription sits now.
@@ -195,6 +219,10 @@ pub(crate) struct InscriptionLocation {
     pub txid: Txid,
     pub vout: u32,
     pub output: OutputDetail,
+    /// The ticker of the BRC-20 token it is a transfer of, where it is one.
+    /// Whether the transfer is valid is its address's list to say
+    /// ([`UnisatOpenApiClient::fetch_brc20_transfers`]).
+    pub brc20_transfer: Option<String>,
 }
 
 /// `text` as an inscription id, `<txid>i<index>` in lowercase, or `None`.
@@ -291,6 +319,8 @@ pub(crate) struct Brc20Balance {
     /// Everything held, in the token's smallest unit: what can be
     /// inscribed for transfer and what already is.
     pub overall: u128,
+    /// What of it transfer inscriptions the address holds set aside.
+    pub transferable: u128,
 }
 
 #[derive(Debug, Deserialize)]
@@ -299,23 +329,30 @@ struct ListedBrc20 {
     ticker: String,
     decimal: u8,
     overall_balance: String,
+    transferable_balance: String,
 }
 
 impl Brc20Balance {
     fn read(listed: ListedBrc20) -> Result<Self, ApiError> {
-        if listed.decimal > 18 {
+        if listed.decimal > MAX_BRC20_DECIMALS {
             return Err(ApiError::decode("UniSat BRC-20 decimals"));
         }
         Ok(Self {
+            overall: brc20_units(&listed.overall_balance, listed.decimal)?,
+            transferable: brc20_units(&listed.transferable_balance, listed.decimal)?,
             ticker: listed.ticker,
             decimals: listed.decimal,
-            overall: listed
-                .overall_balance
-                .parse()
-                .ok()
-                .or_decode("UniSat BRC-20 balance")?,
         })
     }
+}
+
+/// The most places a BRC-20 token has.
+const MAX_BRC20_DECIMALS: u8 = 18;
+
+/// An amount of a BRC-20 token of `decimals` places, which the indexer
+/// states in whole tokens (`1784860.87027751`), in the smallest unit.
+fn brc20_units(text: &str, decimals: u8) -> Result<u128, ApiError> {
+    crate::amount::decimal::to_units(text, u32::from(decimals)).or_decode("UniSat BRC-20 amount")
 }
 
 #[derive(Debug, Deserialize)]
@@ -323,6 +360,60 @@ struct Brc20Info {
     ticker: String,
     decimal: u8,
 }
+
+/// A BRC-20 token the indexer lists.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Brc20Token {
+    /// As deployed, its case and all.
+    pub ticker: String,
+    pub decimals: u8,
+}
+
+/// What an address can still inscribe of one BRC-20 token. `safe` leaves out
+/// what an unconfirmed transaction touches.
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct Brc20Holding {
+    ticker: String,
+    available_balance: String,
+    available_balance_safe: String,
+}
+
+/// An unspent transfer inscription the indexer calls valid.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Brc20Transfer {
+    pub inscription: String,
+    pub number: i64,
+    /// What it moves, in the token's smallest unit.
+    pub amount: u128,
+    pub confirmed: bool,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ListedBrc20Transfer {
+    data: Brc20TransferData,
+    inscription_id: String,
+    inscription_number: i64,
+    confirmations: u64,
+}
+
+#[derive(Debug, Deserialize)]
+struct Brc20TransferData {
+    op: String,
+    tick: String,
+    amt: String,
+}
+
+/// Whether the indexer's `found` names the BRC-20 token `asked`: tickers are
+/// one token in any case.
+fn same_ticker(found: &str, asked: &str) -> bool {
+    found.to_lowercase() == asked.to_lowercase()
+}
+
+/// What the indexer answers for a ticker it does not list, as
+/// [`UnisatOpenApiClient::get`] words it.
+const UNKNOWN_TICKER: &str = "UniSat: ticker invalid";
 
 /// `text` as one segment of a URL path: every byte but RFC 3986's
 /// unreserved characters percent-encoded.
@@ -344,6 +435,8 @@ pub(crate) struct InscribedOutput {
     pub vout: u32,
     pub value: u64,
     pub confirmed: bool,
+    /// The block holding it, where one does.
+    pub height: Option<u64>,
     pub inscriptions: Vec<OutputInscription>,
 }
 
@@ -559,15 +652,95 @@ impl UnisatOpenApiClient {
         })
     }
 
-    /// A BRC-20 ticker's places.
-    pub(crate) async fn fetch_brc20_decimals(&self, ticker: &str) -> Result<u8, ApiError> {
-        let info: Brc20Info = self
-            .get(&format!("/brc20/{}/info", path_segment(ticker)))
-            .await?;
-        if !info.ticker.eq_ignore_ascii_case(ticker) || info.decimal > 18 {
+    /// The BRC-20 token `ticker` names, in any case; `None` for one the
+    /// indexer does not list.
+    pub(crate) async fn fetch_brc20_token(
+        &self,
+        ticker: &str,
+    ) -> Result<Option<Brc20Token>, ApiError> {
+        let read = self
+            .get::<Brc20Info>(&format!("/brc20/{}/info", path_segment(ticker)))
+            .await;
+        let info = match read {
+            Ok(info) => info,
+            Err(ApiError::Rejected(reason)) if reason == UNKNOWN_TICKER => return Ok(None),
+            Err(error) => return Err(error),
+        };
+        if !same_ticker(&info.ticker, ticker) || info.decimal > MAX_BRC20_DECIMALS {
             return Err(ApiError::decode("UniSat answered another BRC-20 token"));
         }
-        Ok(info.decimal)
+        Ok(Some(Brc20Token {
+            ticker: info.ticker,
+            decimals: info.decimal,
+        }))
+    }
+
+    /// A BRC-20 ticker's places.
+    pub(crate) async fn fetch_brc20_decimals(&self, ticker: &str) -> Result<u8, ApiError> {
+        self.fetch_brc20_token(ticker)
+            .await?
+            .map(|token| token.decimals)
+            .ok_or_else(|| ApiError::Rejected(UNKNOWN_TICKER.into()))
+    }
+
+    /// What `address` holds of `token` and no transfer inscription has set
+    /// aside, in the token's smallest unit: what it can still inscribe,
+    /// without what an unconfirmed transaction touches.
+    pub(crate) async fn fetch_brc20_available(
+        &self,
+        address: &str,
+        token: &Brc20Token,
+    ) -> Result<u128, ApiError> {
+        let address = self.address(address)?;
+        let held: Brc20Holding = self
+            .get(&format!(
+                "/address/{address}/brc20/{}/info",
+                path_segment(&token.ticker)
+            ))
+            .await?;
+        if !same_ticker(&held.ticker, &token.ticker) {
+            return Err(ApiError::decode("UniSat answered another BRC-20 token"));
+        }
+        Ok(brc20_units(&held.available_balance, token.decimals)?
+            .min(brc20_units(&held.available_balance_safe, token.decimals)?))
+    }
+
+    /// The transfer inscriptions of `token` that `address` holds and the
+    /// indexer calls valid and unspent, as far as it pages.
+    pub(crate) async fn fetch_brc20_transfers(
+        &self,
+        address: &str,
+        token: &Brc20Token,
+    ) -> Result<Listed<Brc20Transfer>, ApiError> {
+        let address = self.address(address)?;
+        let listed = self
+            .pages::<ListedBrc20Transfer>(
+                &format!(
+                    "/address/{address}/brc20/{}/transferable-inscriptions",
+                    path_segment(&token.ticker)
+                ),
+                "detail",
+            )
+            .await?;
+        Ok(Listed {
+            items: listed
+                .items
+                .into_iter()
+                .map(|item| {
+                    if item.data.op != "transfer" || !same_ticker(&item.data.tick, &token.ticker) {
+                        return Err(ApiError::decode("UniSat listed another inscription"));
+                    }
+                    Ok(Brc20Transfer {
+                        inscription: inscription_id(&item.inscription_id)
+                            .or_decode("UniSat inscription id")?,
+                        number: item.inscription_number,
+                        amount: brc20_units(&item.data.amt, token.decimals)?,
+                        confirmed: item.confirmations > 0,
+                    })
+                })
+                .collect::<Result<_, _>>()?,
+            complete: listed.complete,
+        })
     }
 
     /// Every item of the list at `route` (paged by `start` and `limit`,
@@ -623,6 +796,10 @@ impl UnisatOpenApiClient {
             txid,
             vout,
             output,
+            brc20_transfer: info
+                .brc20
+                .filter(|inscribed| inscribed.op == "transfer")
+                .map(|inscribed| inscribed.tick),
         }))
     }
 
@@ -639,33 +816,56 @@ impl UnisatOpenApiClient {
             .collect()
     }
 
-    /// Whether the indexer states that the output `vout` of `txid` carries
-    /// no inscription and no rune, in a block at or below `indexed`, a
-    /// [`Self::fetch_indexed_height`] read before. An output an unconfirmed
-    /// transaction spends is still answered for, with what it carries; one a
-    /// confirmed transaction has spent is not, and is not stated plain. An
+    /// What the output `vout` of `txid` carries, in a block at or below
+    /// `indexed`, a [`Self::fetch_indexed_height`] read before; `None` for
+    /// one in no such block, whose assets the indexer has yet to index, and
+    /// for one a confirmed transaction has spent. An output an unconfirmed
+    /// transaction spends is still answered for, with what it carries. An
     /// unconfirmed output has a height above any block's.
-    pub(crate) async fn is_indexed_plain_output(
+    pub(crate) async fn fetch_indexed_output(
         &self,
         txid: Txid,
         vout: u32,
         indexed: u64,
-    ) -> Result<bool, ApiError> {
+    ) -> Result<Option<IndexedOutput>, ApiError> {
         let path = format!("/utxo/{txid}/{vout}");
         let (detail, runes) = futures::try_join!(
             self.get_maybe::<UtxoDetail>(&path),
             self.fetch_output_runes(txid, vout),
         )?;
         let Some(detail) = detail else {
-            return Ok(false);
+            return Ok(None);
         };
-        if detail.txid.parse::<Txid>().ok() != Some(txid) || detail.vout != vout {
+        let (height, inscriptions_count) = (detail.height, detail.inscriptions_count);
+        let (outpoint, output) = detail.read()?;
+        if outpoint != (txid, vout) {
             return Err(ApiError::decode("UniSat answered another output"));
         }
-        Ok((1..=indexed).contains(&detail.height)
-            && detail.inscriptions_count == Some(0)
-            && detail.inscriptions.is_empty()
-            && runes.is_empty())
+        Ok((1..=indexed).contains(&height).then_some(IndexedOutput {
+            output,
+            inscriptions_count,
+            runes,
+        }))
+    }
+
+    /// Whether the indexer states that the output `vout` of `txid` carries
+    /// no inscription and no rune, in a block at or below `indexed`
+    /// ([`Self::fetch_indexed_output`]). One it does not answer for is not
+    /// stated plain.
+    pub(crate) async fn is_indexed_plain_output(
+        &self,
+        txid: Txid,
+        vout: u32,
+        indexed: u64,
+    ) -> Result<bool, ApiError> {
+        Ok(self
+            .fetch_indexed_output(txid, vout, indexed)
+            .await?
+            .is_some_and(|held| {
+                held.inscriptions_count == Some(0)
+                    && held.output.inscriptions.is_empty()
+                    && held.runes.is_empty()
+            }))
     }
 
     /// `address` as the indexer is asked for it: one of the network's own.
@@ -859,6 +1059,7 @@ impl UnisatOpenApiClient {
                         vout: utxo.vout,
                         value: utxo.satoshi,
                         confirmed: utxo.confirmations > 0 || in_a_block(utxo.height),
+                        height: Some(utxo.height).filter(|height| in_a_block(*height)),
                         inscriptions: utxo
                             .inscriptions
                             .into_iter()

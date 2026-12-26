@@ -8,6 +8,7 @@ work:
 ```sh
 make lint         # Formatting, clippy and the source scan
 make check-icons  # SVG formatting of the icon library
+make check-advisories  # Published advisories of the crates in Cargo.lock
 make apple        # The SpectraCore package spectra-apple links
 make android      # The core package spectra-android links
 ```
@@ -39,6 +40,14 @@ prints its findings and a count, and exits non-zero when it found anything.
 | `uncalled-core-fns.py` | Finds public Rust core functions below the FFI surface with no detected callers. |
 | `source_scan.py` | What a scan shares: production-source selection for Rust (test code does not count as a runtime caller), the UniFFI exports, call text with comments and declarations removed, and the report and exit status. |
 | `test-source-scan.py` | Tests the shared helpers: production/test source selection, Rust module paths, export detection, call text and reporting. |
+
+`make check-advisories` is apart from these: it needs the network, and its
+answer changes as advisories are published. Run it when `Cargo.lock` changes
+and before a release.
+
+| File | Purpose |
+|---|---|
+| `check-advisories.py` | Asks [OSV](https://osv.dev), which carries RustSec's and GitHub's advisories, about every registry crate in `Cargo.lock`, sending names and versions alone. It fails on an advisory that its `ACCEPTED` list does not excuse with a reason, and on an excuse that no longer applies; crates that are only unmaintained are printed. |
 
 The function scan matches names rather than resolving receiver types or building
 a call graph. An unrelated method with the same name can hide an unused method;

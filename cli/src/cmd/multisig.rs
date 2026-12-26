@@ -2,13 +2,17 @@
 //! a signer or another coordinator wrote (joining its signatures to an
 //! open session of the same transaction), sign it as one of the signers,
 //! finalize and submit it, build the transaction in which a Safe's owner
-//! executes it, or the one that cancels a Substrate multisig's. Core reviews every session against the account's policy;
-//! this only forwards.
+//! executes it, the one that deploys a new Safe, or the one that cancels a
+//! Substrate multisig's. Core reviews every session against the account's
+//! policy; this only forwards.
 
 use clap::{Args, Subcommand};
 use serde::Serialize;
 use spectra_core::send::stages::ReviewWarning;
-use spectra_core::service::{MultisigAccount, MultisigSession, MultisigSigner, MultisigSpend};
+use spectra_core::service::{
+    MultisigAccount, MultisigPolicyChange, MultisigSession, MultisigSigner, MultisigSignerChange,
+    MultisigSignerWeight, MultisigSpend,
+};
 
 use crate::ctx::{Ctx, PasswordArgs, WalletArg};
 use crate::error::{CliError, CliResult};
@@ -20,6 +24,9 @@ pub enum MultisigCommand {
     Account(WalletArg),
     /// Spend from a multisig account: a session for its signers to sign.
     Create(CreateArgs),
+    /// Change who signs for the account: the whole set it is to have, as a
+    /// session its present signers sign.
+    ChangeSigners(ChangeSignersArgs),
     /// Read a session a signer or coordinator wrote; one of a transaction
     /// an open session holds joins it.
     Import(ImportArgs),
@@ -41,6 +48,10 @@ pub enum MultisigCommand {
     /// session, paying its gas: review it, then `send sign` and
     /// `send broadcast-signed`.
     Execute(ExecuteArgs),
+    /// Build the transaction that deploys a new Safe on the deployer's
+    /// network, whose address it names: review it, then `send sign` and
+    /// `send broadcast-signed`, which adds the new Safe as a watched wallet.
+    DeploySafe(DeploySafeArgs),
     /// Build the transaction that cancels a Substrate multisig's transfer
     /// while its approvals are pending, from the wallet of the signatory
     /// whose approval came first, whose deposit it returns: review it, then
@@ -60,9 +71,13 @@ pub struct CreateArgs {
     wallet: String,
     #[arg(long)]
     to: String,
-    /// Amount in the network's coin.
+    /// Amount in the coin or token paid.
     #[arg(long)]
     amount: String,
+    /// The token to pay, by its contract or id, one the wallet tracks
+    /// (default: the network's coin).
+    #[arg(long)]
+    asset: Option<String>,
     /// A UTXO network's fee rate per virtual byte (default: the network's).
     #[arg(long)]
     fee_rate: Option<String>,
@@ -72,6 +87,45 @@ pub struct CreateArgs {
     expires_in: Option<u64>,
     #[command(flatten)]
     memo: super::send::MemoArgs,
+}
+
+#[derive(Args)]
+pub struct ChangeSignersArgs {
+    /// Multisig wallet id, name or address.
+    wallet: String,
+    /// The permission to change, as `multisig account` names it, where the
+    /// account has several.
+    #[arg(long)]
+    permission: Option<String>,
+    /// A signer the account is to have, and its weight (default: 1). Give
+    /// one for each; none, with a threshold of 0, removes the set where the
+    /// network lets an account have none.
+    #[arg(long = "signer", value_name = "ADDRESS[:WEIGHT]")]
+    signers: Vec<String>,
+    /// The weight a payment is to need.
+    #[arg(long)]
+    threshold: u64,
+    /// The weight a later change of signers is to need, where the network
+    /// keeps one apart (default: the threshold).
+    #[arg(long)]
+    high_threshold: Option<u64>,
+    /// As for `create`.
+    #[arg(long)]
+    expires_in: Option<u64>,
+}
+
+/// A `--signer`: an address, and the weight after its last colon where that
+/// is a short number, which the hash of a raw TON address never is.
+fn signer_weight(text: &str) -> MultisigSignerWeight {
+    let (signer, weight) = text
+        .rsplit_once(':')
+        .filter(|(_, weight)| weight.len() <= 10)
+        .and_then(|(signer, weight)| Some((signer, weight.parse().ok()?)))
+        .unwrap_or((text, 1));
+    MultisigSignerWeight {
+        signer: signer.to_string(),
+        weight,
+    }
 }
 
 #[derive(Args)]
@@ -106,6 +160,20 @@ pub struct ExecuteArgs {
     /// The owner's wallet that executes the session and pays its gas.
     #[arg(long)]
     executor: String,
+}
+
+#[derive(Args)]
+pub struct DeploySafeArgs {
+    /// The wallet that deploys the Safe and pays its gas, an owner or not.
+    #[arg(long)]
+    deployer: String,
+    /// An owner's address. Give one for each: their order is part of what
+    /// the Safe's address follows from.
+    #[arg(long = "owner", value_name = "ADDRESS", required = true)]
+    owners: Vec<String>,
+    /// How many owners sign each of the Safe's transactions.
+    #[arg(long)]
+    threshold: u64,
 }
 
 fn signer_line(signer: &MultisigSigner) -> String {
@@ -172,6 +240,41 @@ impl Report for AccountReport {
     }
 }
 
+/// What a session makes of the account's signers: each permission it writes,
+/// and every signer's weight before and after.
+fn render_change(change: &MultisigPolicyChange) {
+    let count = |count: Option<u64>| count.map_or("none".to_string(), |count| count.to_string());
+    for permission in &change.permissions {
+        println!(
+            "  changes  {}  threshold {} -> {}",
+            permission.name,
+            count(permission.threshold_before),
+            count(permission.threshold)
+        );
+        for signer in &permission.signers {
+            println!(
+                "    {}  {}  weight {} -> {}{}",
+                match (signer.weight_before, signer.weight) {
+                    (0, _) => "+",
+                    (_, 0) => "-",
+                    (before, after) if before != after => "~",
+                    _ => " ",
+                },
+                signer.signer,
+                signer.weight_before,
+                signer.weight,
+                signer
+                    .wallet_id
+                    .as_ref()
+                    .map_or(String::new(), |id| format!("  (wallet {id})"))
+            );
+        }
+    }
+    for warning in &change.warnings {
+        println!("  {} {warning}", out::accent("!"));
+    }
+}
+
 /// A session as core reviews it against the account's policy, or why it
 /// cannot be reviewed.
 #[derive(Serialize)]
@@ -230,6 +333,9 @@ impl Report for SessionReport {
             for warning in &output.warnings {
                 println!("       {} {warning}", out::accent("!"));
             }
+        }
+        if let Some(change) = &session.change {
+            render_change(change);
         }
         println!("  fee  {}", session.fee);
         if let Some(attached) = &session.attached {
@@ -345,6 +451,7 @@ pub fn run(ctx: &Ctx, out: Out, command: MultisigCommand) -> CliResult<()> {
             ctx.rt.block_on(service.create_multisig(
                 wallet.id,
                 MultisigSpend {
+                    asset: args.asset,
                     to_address: args.to,
                     amount: args.amount,
                     fee_rate: args.fee_rate,
@@ -352,6 +459,22 @@ pub fn run(ctx: &Ctx, out: Out, command: MultisigCommand) -> CliResult<()> {
                     memo: args.memo.memo(),
                 },
             ))?
+        }
+        MultisigCommand::ChangeSigners(args) => {
+            let wallet = ctx.find_wallet(&args.wallet)?;
+            let change = MultisigSignerChange {
+                permission: args.permission,
+                signers: args
+                    .signers
+                    .iter()
+                    .map(|text| signer_weight(text))
+                    .collect(),
+                threshold: args.threshold,
+                high_threshold: args.high_threshold,
+                expires_in_secs: args.expires_in,
+            };
+            ctx.rt
+                .block_on(service.create_multisig_signer_change(wallet.id, change))?
         }
         MultisigCommand::Import(args) => {
             let wallet = ctx.find_wallet(&args.wallet)?;
@@ -400,6 +523,15 @@ pub fn run(ctx: &Ctx, out: Out, command: MultisigCommand) -> CliResult<()> {
             let artifact = ctx
                 .rt
                 .block_on(service.build_safe_execution(args.id, executor.id))?;
+            return out.report(&super::send::ArtifactReport { artifact });
+        }
+        MultisigCommand::DeploySafe(args) => {
+            let deployer = ctx.find_wallet(&args.deployer)?;
+            let artifact = ctx.rt.block_on(service.build_safe_deployment(
+                deployer.id,
+                args.owners,
+                args.threshold,
+            ))?;
             return out.report(&super::send::ArtifactReport { artifact });
         }
         MultisigCommand::Cancel { id } => {

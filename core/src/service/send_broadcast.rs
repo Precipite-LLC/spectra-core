@@ -3,6 +3,18 @@ use super::*;
 use crate::api::endpoint::EndpointApi;
 use crate::send::payload::SignedPayload;
 
+/// The indexers `urls` of `chain`, all serving `api`.
+fn utxo_client(chain: Chain, api: EndpointApi, urls: &[String]) -> crate::api::utxo::UtxoClient {
+    let endpoints = urls
+        .iter()
+        .map(|url| crate::api::endpoint::Endpoint {
+            api,
+            url: url.clone(),
+        })
+        .collect();
+    crate::api::utxo::UtxoClient::new(chain, endpoints)
+}
+
 impl WalletService {
     /// Submit `payload` to every broadcast endpoint of `chain` and answer the
     /// transaction id of the first, in endpoint order, that accepted it.
@@ -58,17 +70,31 @@ impl WalletService {
                 | SignedPayload::BabylonStake {
                     staking_tx: raw, ..
                 },
-            ) if api.is_utxo_indexer() => {
-                let endpoints = eps
-                    .iter()
-                    .map(|url| crate::api::endpoint::Endpoint {
-                        api,
-                        url: url.clone(),
-                    })
-                    .collect();
-                crate::api::utxo::UtxoClient::new(chain, endpoints)
-                    .broadcast(raw)
-                    .await?
+            ) if api.is_utxo_indexer() => utxo_client(chain, api, &eps).broadcast(raw).await?,
+            // The commit, and the reveal once the server has it. A commit the
+            // server refuses because it holds it already, from an earlier
+            // attempt or another server, is listed there, and the reveal
+            // goes out all the same. A refusal of the reveal leaves the
+            // commit's output to it: the signed reveal is stored, and sending
+            // the transaction again submits it again.
+            (api, SignedPayload::Inscription { commit, reveal }) if api.is_utxo_indexer() => {
+                let client = utxo_client(chain, api, &eps);
+                if let Err(error) = client.broadcast(commit).await {
+                    let txid = crate::send::payload::bitcoin_transaction_id(commit)
+                        .and_then(|txid| txid.parse().ok())
+                        .ok_or_else(|| {
+                            SpectraBridgeError::failure("Transaction identity was altered")
+                        })?;
+                    if !matches!(client.fetch_listing(txid).await, Ok(Some(_))) {
+                        return Err(error.into());
+                    }
+                }
+                client.broadcast(reveal).await.map_err(|error| {
+                    SpectraBridgeError::failed(
+                        "The first transaction was accepted; the second, which makes the inscription, was refused. Send this transaction again to submit it again: %@",
+                        [error],
+                    )
+                })?
             }
             (Api::Lightwalletd, Hex(raw)) => {
                 let raw = hex::decode(raw)?;

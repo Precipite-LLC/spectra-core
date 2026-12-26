@@ -1,8 +1,8 @@
 //! A Cardano native script watched at its address (`cardano-multisig.json`,
 //! CSL's 2-of-3): the transfer a session builds from its outputs, the
 //! wallets that may witness it, the outputs and slot read again before a
-//! witness and a submission, and the native assets every session returns to
-//! the script; and scripts of its cosigners' keys with time bounds, whose
+//! witness and a submission, and the native assets a session pays or returns
+//! to the script; and scripts of its cosigners' keys with time bounds, whose
 //! thresholds count each key once within a session's validity.
 
 use super::*;
@@ -230,6 +230,7 @@ async fn try_create(service: &WalletService) -> Result<MultisigSession, SpectraB
         .create_multisig(
             "vault".into(),
             MultisigSpend {
+                asset: None,
                 to_address: recipient(),
                 amount: "2".into(),
                 fee_rate: None,
@@ -425,19 +426,13 @@ async fn a_session_returns_every_native_asset_to_the_script() {
         change >= crate::send::cardano::minimum_ada(&script_address(), &[token], &params).unwrap()
     );
     // Once the wallet tracks the token, both sides read in its unit.
-    service
-        .apply_state_command(crate::store::state::StateCommand::AddCustomToken {
-            standard: Some(crate::registry::TokenStandard::CardanoNativeToken),
-            chain_id: Chain::Cardano,
-            symbol: "TEST".into(),
-            name: "Test".into(),
-            contract: format!("{POLICY}.746f6b656e"),
-            coingecko_id: String::new(),
-            coinpaprika_id: String::new(),
-            decimals: Some(1),
-        })
-        .await
-        .unwrap();
+    track(
+        &service,
+        crate::registry::TokenStandard::CardanoNativeToken,
+        1,
+    )
+    .await
+    .unwrap();
     let created = service.multisig_session(created.id).await.unwrap();
     for (amount, symbol, decimals) in [
         {
@@ -463,11 +458,194 @@ async fn a_session_returns_every_native_asset_to_the_script() {
     );
 }
 
-/// A transaction that pays the token out, or leaves it out of the change,
-/// is not imported; a stored one that pays it out is neither reviewed nor
-/// witnessed.
+/// The token the script's output holds, `decimals` places to its unit, added
+/// to the wallet's list as one of `standard`.
+async fn track(
+    service: &WalletService,
+    standard: crate::registry::TokenStandard,
+    decimals: u32,
+) -> Result<(), SpectraBridgeError> {
+    service
+        .apply_state_command(crate::store::state::StateCommand::AddCustomToken {
+            standard: Some(standard),
+            chain_id: Chain::Cardano,
+            symbol: "TEST".into(),
+            name: "Test".into(),
+            contract: format!("{POLICY}.746f6b656e"),
+            coingecko_id: String::new(),
+            coinpaprika_id: String::new(),
+            decimals: Some(decimals),
+        })
+        .await
+        .map(|_| ())
+}
+
+/// A session of `amount` of the token.
+async fn pay_token(
+    service: &WalletService,
+    amount: &str,
+) -> Result<MultisigSession, SpectraBridgeError> {
+    service
+        .create_multisig(
+            "vault".into(),
+            MultisigSpend {
+                asset: Some(format!("{POLICY}.746f6b656e")),
+                to_address: recipient(),
+                amount: amount.into(),
+                fee_rate: None,
+                expires_in_secs: None,
+                memo: Some(crate::send::payment_memo::PaymentMemo {
+                    kind: crate::registry::PaymentMemoKind::MemoText,
+                    value: "Payroll".into(),
+                }),
+            },
+        )
+        .await
+}
+
+/// A token payment lists the token first, the session's message on it, then
+/// the least ADA its output holds, said to go with it; the rest of the token
+/// and the ADA come back to the script. Another cosigner's copy reads the
+/// same.
 #[tokio::test]
-async fn a_transaction_paying_out_or_dropping_a_native_asset_is_refused() {
+async fn a_session_pays_a_tracked_token_with_the_ada_its_output_holds() {
+    let (server, live) = koios().await;
+    live.lock().unwrap().token = true;
+    let (service, _database) = wallets(server.uri()).await;
+    track(
+        &service,
+        crate::registry::TokenStandard::CardanoNativeToken,
+        1,
+    )
+    .await
+    .unwrap();
+    let created = pay_token(&service, "0.3").await.unwrap();
+    let token = Some(format!("{POLICY}.746f6b656e"));
+    let [paid, carried, change, returned] = created.outputs.as_slice() else {
+        panic!("{created:?}");
+    };
+    assert_eq!(
+        (
+            paid.address.clone(),
+            paid.value.as_str(),
+            paid.amount.as_deref(),
+            paid.asset.clone(),
+            paid.is_change,
+            paid.memo.as_deref(),
+        ),
+        (
+            recipient(),
+            "3",
+            Some("0.3"),
+            token.clone(),
+            false,
+            Some("Payroll")
+        )
+    );
+    let params = crate::api::koios::CardanoProtocolParams {
+        fee_per_byte: 44,
+        fee_fixed: 155_381,
+        fee_per_script_byte: 15,
+        coins_per_utxo_byte: 4_310,
+        max_tx_size: 16_384,
+        max_value_size: 5_000,
+        stake_key_deposit: 2_000_000,
+    };
+    let least = crate::send::cardano::minimum_ada(
+        &recipient(),
+        &[crate::send::cardano::CardanoAssetAmount {
+            asset: format!("{POLICY}.746f6b656e"),
+            quantity: 3,
+        }],
+        &params,
+    )
+    .unwrap();
+    assert_eq!(
+        (
+            carried.address.clone(),
+            carried.value.clone(),
+            carried.asset.clone(),
+            carried.memo.clone()
+        ),
+        (recipient(), least.to_string(), None, None)
+    );
+    let [note] = carried.warnings.as_slice() else {
+        panic!("{carried:?}");
+    };
+    assert_eq!(
+        note.to_string(),
+        format!(
+            "The token goes with {} ADA, which the recipient keeps.",
+            crate::amount::decimal::from_units(u128::from(least), 6)
+        )
+    );
+    assert!(paid.warnings.is_empty());
+    assert_eq!(
+        (
+            change.is_change,
+            returned.is_change,
+            returned.value.as_str(),
+            returned.asset.clone()
+        ),
+        (true, true, "2", token)
+    );
+    let fee: u64 = created.fee.parse().unwrap();
+    assert_eq!(change.value, (INPUT - least - fee).to_string());
+
+    let by_c0 = sign(&service, &created, "cosigner0").await.unwrap();
+    let (other, _other_database) = wallets(server.uri()).await;
+    let read = other
+        .import_multisig("vault".into(), by_c0.data.clone())
+        .await
+        .unwrap();
+    assert_eq!(read.transaction_id, created.transaction_id);
+    // The other wallet's list lacks the token, and says so of what is paid.
+    assert_eq!(read.outputs[0].value, "3");
+    assert_eq!(read.outputs[0].amount, None);
+    assert_eq!(read.outputs[0].warnings.len(), 1);
+    assert!(sign(&other, &read, "cosigner2").await.unwrap().complete);
+}
+
+/// No session is built of a token the list lacks, of one whose standard has
+/// no transfer core builds, or of more than the outputs hold.
+#[tokio::test]
+async fn a_token_that_cannot_be_paid_is_refused() {
+    let (server, live) = koios().await;
+    live.lock().unwrap().token = true;
+    let (service, _database) = wallets(server.uri()).await;
+    let refusal = async |amount: &str| pay_token(&service, amount).await.unwrap_err().to_string();
+    let untracked = refusal("3").await;
+    assert!(
+        untracked.contains("is not a token this wallet tracks"),
+        "{untracked}"
+    );
+    track(
+        &service,
+        crate::registry::TokenStandard::CardanoNativeToken,
+        0,
+    )
+    .await
+    .unwrap();
+    assert_eq!(refusal("6").await, "Insufficient token balance");
+    assert_eq!(refusal("0").await, "Invalid amount");
+    assert_eq!(refusal("0.5").await, "Invalid amount");
+    pay_token(&service, "5").await.unwrap();
+
+    let (service, _database) = wallets(server.uri()).await;
+    track(&service, crate::registry::TokenStandard::Cip113, 0)
+        .await
+        .unwrap();
+    let programmable = pay_token(&service, "3").await.unwrap_err().to_string();
+    assert_eq!(
+        programmable,
+        "Sending CIP-113 tokens is not supported on Cardano."
+    );
+}
+
+/// A transaction that leaves the token out of its outputs is neither
+/// imported, nor, stored, reviewed or witnessed.
+#[tokio::test]
+async fn a_transaction_dropping_a_native_asset_is_refused() {
     let (server, live) = koios().await;
     let (service, _database) = wallets(server.uri()).await;
     let fixture = fixture();
@@ -488,31 +666,22 @@ async fn a_transaction_paying_out_or_dropping_a_native_asset_is_refused() {
         assets: Vec::new(),
         script_size: 0,
     };
-    let token = crate::send::cardano::CardanoAssetAmount {
+    let mut dropping = cardano::decode(&raw, &s1, Chain::Cardano)
+        .unwrap()
+        .prepared(&s1, &[input], &raw)
+        .unwrap();
+    dropping.inputs[0].assets = vec![crate::send::cardano::CardanoAssetAmount {
         asset: format!("{POLICY}.746f6b656e"),
         quantity: 5,
-    };
-    let mut paying = cardano::decode(&raw, &s1, Chain::Cardano)
-        .unwrap()
-        .prepared(&s1, Chain::Cardano, &[input], &raw)
-        .unwrap();
-    paying.inputs[0].assets = vec![token.clone()];
-    paying.outputs[0].assets = vec![token];
+    }];
+    let expected = "does not return every input's value";
     live.lock().unwrap().token = true;
-    for (transaction, expected) in [
-        (&raw, "does not return every input's value"),
-        (
-            &paying.encode_signed(&[]).unwrap(),
-            "pays out native assets",
-        ),
-    ] {
-        let refusal = service
-            .import_multisig("vault".into(), hex::encode(transaction))
-            .await
-            .unwrap_err()
-            .to_string();
-        assert!(refusal.contains(expected), "{refusal}");
-    }
+    let refusal = service
+        .import_multisig("vault".into(), hex::encode(&raw))
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(refusal.contains(expected), "{refusal}");
     assert!(
         service
             .multisig_sessions("vault".into())
@@ -528,14 +697,14 @@ async fn a_transaction_paying_out_or_dropping_a_native_asset_is_refused() {
     let stored = StoredSession::new(
         &service.stored_wallet("vault").await.unwrap(),
         SessionBody::Cardano(CardanoSession {
-            transaction: paying,
+            transaction: dropping,
             witnesses: Vec::new(),
         }),
     );
     service.multisig_save(&stored).await.unwrap();
     let shown = service.multisig_session(stored.id.clone()).await.unwrap();
     let problem = shown.problem.unwrap().to_string();
-    assert!(problem.contains("pays out native assets"), "{problem}");
+    assert!(problem.contains(expected), "{problem}");
     for refusal in [
         service
             .finalize_multisig(stored.id.clone())
@@ -552,7 +721,7 @@ async fn a_transaction_paying_out_or_dropping_a_native_asset_is_refused() {
             .unwrap_err(),
     ] {
         let refusal = refusal.to_string();
-        assert!(refusal.contains("pays out native assets"), "{refusal}");
+        assert!(refusal.contains(expected), "{refusal}");
     }
 }
 

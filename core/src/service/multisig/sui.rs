@@ -88,6 +88,7 @@ pub(super) fn review(
     let (policy, bytes, transfer, signatures) = read(wallet, session)?;
     let (signed, weight) = sui::signed_weight(&policy, &signatures)?;
     Ok(SessionReview {
+        change: None,
         transaction_id: sui::transaction_digest(&bytes),
         digest: hex::encode(sui::intent_digest(&bytes)),
         threshold: u64::from(policy.threshold),
@@ -126,6 +127,9 @@ pub(super) fn account(wallet: &WalletState) -> Result<MultisigAccount, SpectraBr
         }],
         warnings: Vec::new(),
         submission: MultisigScheme::SuiMultisig.submission(),
+        pays_tokens: MultisigScheme::SuiMultisig.pays_tokens(),
+        signer_rules: MultisigScheme::SuiMultisig.signer_rules(),
+        signer_sets: Vec::new(),
         signer_wallet_ids: Vec::new(),
     })
 }

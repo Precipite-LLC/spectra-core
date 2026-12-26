@@ -120,7 +120,8 @@ pub(crate) enum CardanoDrep {
 impl CardanoDrep {
     /// The id Koios and CIP-129 name it by: `drep1…` with a header byte
     /// (0x22 a key, 0x23 a script), or a predefined DRep's name. CIP-105's
-    /// 28-byte `drep1…` key ids and `drep_script1…` are read too.
+    /// 28-byte ids are read too: `drep_vkh1…` and its older `drep1…` for a
+    /// key, and `drep_script1…`.
     pub(crate) fn parse(id: &str) -> Result<Self, SendError> {
         match id {
             "drep_always_abstain" => return Ok(Self::AlwaysAbstain),
@@ -132,7 +133,7 @@ impl CardanoDrep {
         match (hrp.as_str(), data.as_slice()) {
             ("drep", [0x22, hash @ ..]) if hash.len() == 28 => Ok(Self::Key(hex::encode(hash))),
             ("drep", [0x23, hash @ ..]) if hash.len() == 28 => Ok(Self::Script(hex::encode(hash))),
-            ("drep", hash) if hash.len() == 28 => Ok(Self::Key(hex::encode(hash))),
+            ("drep" | "drep_vkh", hash) if hash.len() == 28 => Ok(Self::Key(hex::encode(hash))),
             ("drep_script", hash) if hash.len() == 28 => Ok(Self::Script(hex::encode(hash))),
             _ => Err(invalid()),
         }

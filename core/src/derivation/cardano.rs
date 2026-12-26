@@ -430,8 +430,9 @@ pub(crate) fn derive_cardano_base_keys(
 
 /// A CIP-1852 account's extended public key, `m/1852'/1815'/account'`:
 /// every address of the account follows from it without the phrase, the
-/// payment keys at role 0 (receive) and 1 (change) and the stake key at
-/// role 2, index 0. Written as CIP-5's `acct_xvk` bech32.
+/// payment keys at role 0 (receive) and 1 (change), the stake key at role 2
+/// and CIP-105's DRep key at role 3, each at index 0. Written as CIP-5's
+/// `acct_xvk` bech32.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct CardanoAccountKey {
     public: [u8; 32],
@@ -488,10 +489,21 @@ impl CardanoAccountKey {
         Ok(derive_public_child(&role_key, &role_chain, index, KHOVRATOVICH_BITS)?.0)
     }
 
+    /// The account's public stake key.
+    pub(crate) fn stake_public_key(&self) -> Result<[u8; 32], DerivationError> {
+        self.public_key((2, 0))
+    }
+
+    /// The account's public DRep key, `m/1852'/1815'/account'/3/0`
+    /// (CIP-105).
+    pub(crate) fn drep_public_key(&self) -> Result<[u8; 32], DerivationError> {
+        self.public_key((3, 0))
+    }
+
     /// The reward address of the account's stake key, where its rewards and
     /// delegation live (CIP-19 type 14).
     pub(crate) fn stake_address(&self, is_mainnet: bool) -> Result<String, DerivationError> {
-        let stake = Credential::Key(verification_key_hash(&self.public_key((2, 0))?));
+        let stake = Credential::Key(verification_key_hash(&self.stake_public_key()?));
         address_text(&reward_account(stake, is_mainnet))
     }
 
@@ -509,7 +521,7 @@ impl CardanoAccountKey {
         }
         cardano_base_address(
             &self.public_key(path)?,
-            &self.public_key((2, 0))?,
+            &self.stake_public_key()?,
             is_mainnet,
         )
     }
@@ -556,6 +568,15 @@ pub(crate) fn stake_signing_key(
     account: &[u8; 96],
 ) -> Result<(Zeroizing<[u8; 64]>, [u8; 32]), DerivationError> {
     let (private, public) = derive_icarus_child_key(account, &[2, 0])?;
+    Ok((Zeroizing::new(private), public))
+}
+
+/// The account's DRep signing key, at role 3 index 0 as CIP-105 places it,
+/// and its public key.
+pub(crate) fn drep_signing_key(
+    account: &[u8; 96],
+) -> Result<(Zeroizing<[u8; 64]>, [u8; 32]), DerivationError> {
+    let (private, public) = derive_icarus_child_key(account, &[3, 0])?;
     Ok((Zeroizing::new(private), public))
 }
 

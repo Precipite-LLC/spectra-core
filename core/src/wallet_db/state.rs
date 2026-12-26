@@ -197,6 +197,8 @@ impl AppStateChanges {
                     "utxo_discoveries",
                     "multisig_sessions",
                     "dapp_connections",
+                    "dapp_extensions",
+                    "dapp_genesis_wallets",
                     "frozen_coins",
                     "history_pagination",
                 ] {
@@ -206,6 +208,11 @@ impl AppStateChanges {
                     )
                     .map_err(DbError::from)?;
                 }
+                tx.execute(
+                    "DELETE FROM dapp_genesis_wallets WHERE genesis_wallet_id = ?1",
+                    params![id],
+                )
+                .map_err(DbError::from)?;
                 tx.execute(
                     "DELETE FROM history_records WHERE wallet_id = ?1",
                     params![id],

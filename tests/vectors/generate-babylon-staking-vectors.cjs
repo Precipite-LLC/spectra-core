@@ -21,6 +21,9 @@
 // signature is part of the staking transaction's id, so the transaction
 // Babylon registered would not be the one that confirms.
 //
+// Each case keeps the PSBTs and contracts the manager hands the wallet, and
+// `dapp` holds the dashboard's other Genesis transactions, signed by CosmJS.
+//
 // Two cases stake under the mainnet parameters (version 5 as Babylon Genesis
 // gives them) with real finality providers; the covenant's keys are not ours,
 // so their unbonding stops at the staker's signature. Two stake under
@@ -53,11 +56,13 @@ const ecc = require('tiny-secp256k1');
 const bip39 = require('bip39');
 const { BIP32Factory } = require('bip32');
 const { Signer: Bip322Signer, Verifier: Bip322Verifier } = require('bip322-js');
-const { btcstakingtx, btcstakingpop } = require('@babylonlabs-io/babylon-proto-ts');
+const { btcstakingtx, btcstakingpop, epochingtx, incentivetx, txs: babylonTxs } = require('@babylonlabs-io/babylon-proto-ts');
 const { DirectSecp256k1HdWallet, makeAuthInfoBytes, makeSignDoc, makeSignBytes, encodePubkey } = require('@cosmjs/proto-signing');
 const { stringToPath, sha256 } = require('@cosmjs/crypto');
-const { toHex, fromBase64 } = require('@cosmjs/encoding');
+const { toHex, fromBase64, toBech32 } = require('@cosmjs/encoding');
 const { TxBody, TxRaw } = require('cosmjs-types/cosmos/tx/v1beta1/tx');
+const { MsgSend } = require('cosmjs-types/cosmos/bank/v1beta1/tx');
+const { MsgWithdrawDelegatorReward } = require('cosmjs-types/cosmos/distribution/v1beta1/tx');
 const { PubKey } = require('cosmjs-types/cosmos/crypto/secp256k1/keys');
 
 const FIXTURE = path.join(__dirname, '..', '..', 'core', 'tests', 'fixtures', 'babylon-staking.json');
@@ -194,7 +199,7 @@ function wallet(who, seen) {
   const tweaked = who.pair.tweak(bitcoin.crypto.taggedHash('TapTweak', xOnly(who.pair.publicKey)));
   return {
     async signPsbt(psbtHex, options) {
-      seen.push({ action: options.action.name, psbt: psbtHex });
+      seen.push({ action: options.action.name, psbt: psbtHex, contracts: options.contracts });
       const psbt = bitcoin.Psbt.fromHex(psbtHex, { network });
       psbt.data.inputs.forEach((input, i) => {
         if (input.tapLeafScript && input.tapLeafScript.length) psbt.signTaprootInput(i, who.pair);
@@ -428,6 +433,12 @@ async function runCase(spec, paramSets) {
   }
 
   const psbtFor = (action) => seen.filter((s) => s.action === action).map((s) => s.psbt);
+  // What the manager hands a wallet for the two the staker signs last.
+  unbonding.psbt = psbtFor('sign-btc-unbonding-transaction')[0];
+  Object.keys(withdrawals).forEach((kind, index) => {
+    withdrawals[kind].psbt = psbtFor('sign-btc-withdraw-transaction')[index];
+  });
+  const contracts = Object.fromEntries(seen.map((s) => [s.action, s.contracts]));
   return {
     name: spec.name,
     params: spec.params,
@@ -470,6 +481,7 @@ async function runCase(spec, paramSets) {
     },
     unbonding,
     withdrawals,
+    contracts,
     pop,
     babylon: {
       derivation_path: account.derivationPath,
@@ -481,6 +493,46 @@ async function runCase(spec, paramSets) {
       ...signedBabylon,
     },
   };
+}
+
+// The other transactions Babylon's dashboard has its Genesis wallet sign,
+// built by babylon-proto-ts's own message builders, and one it never does.
+async function dappDocuments() {
+  const account = await babylonAccount(0);
+  const { address } = account;
+  const validator = toBech32('bbnvaloper', Buffer.alloc(20, 7));
+  const send = { typeUrl: '/cosmos.bank.v1beta1.MsgSend', value: { fromAddress: address, toAddress: address, amount: [{ denom: 'ubbn', amount: '1' }] } };
+  const encoded = ({ typeUrl, value }) => ({
+    typeUrl,
+    value: (typeUrl === send.typeUrl ? MsgSend : {
+      '/babylon.incentive.MsgWithdrawReward': incentivetx.MsgWithdrawReward,
+      '/babylon.epoching.v1.MsgWrappedDelegate': epochingtx.MsgWrappedDelegate,
+      '/babylon.epoching.v1.MsgWrappedUndelegate': epochingtx.MsgWrappedUndelegate,
+      '/cosmos.distribution.v1beta1.MsgWithdrawDelegatorReward': MsgWithdrawDelegatorReward,
+    }[typeUrl]).encode(value).finish(),
+  });
+  const delegation = { delegatorAddress: address, validatorAddress: validator, amount: 1500000 };
+  const documents = [];
+  for (const [name, messages] of [
+    ['claim of a Bitcoin stake\'s rewards', [babylonTxs.btc.createClaimRewardMsg({ address })]],
+    ['delegation', [babylonTxs.baby.createStakeMsg(delegation)]],
+    ['undelegation', [babylonTxs.baby.createUnstakeMsg(delegation)]],
+    ['claims of a delegation\'s rewards', [babylonTxs.baby.createClaimRewardMsg(delegation), babylonTxs.baby.createClaimRewardMsg(delegation)]],
+    ['send', [send]],
+  ]) {
+    const bodyBytes = TxBody.encode(TxBody.fromPartial({ messages: messages.map(encoded), memo: '' })).finish();
+    const pubkey = encodePubkey({ type: 'tendermint/PubKeySecp256k1', value: Buffer.from(account.pubkey).toString('base64') });
+    const authInfoBytes = makeAuthInfoBytes([{ pubkey, sequence: 9n }], [{ denom: 'ubbn', amount: '700' }], 200000);
+    const { signature } = await account.signer.signDirect(address, makeSignDoc(bodyBytes, authInfoBytes, BABYLON_CHAIN_ID, 418219));
+    documents.push({
+      name,
+      body_bytes: hex(bodyBytes),
+      auth_info_bytes: hex(authInfoBytes),
+      account_number: 418219,
+      signature: hex(fromBase64(signature.signature)),
+    });
+  }
+  return { address, public_key: hex(account.pubkey), validator, amount: String(delegation.amount), fee: '700', documents };
 }
 
 async function getJson(route) {
@@ -636,6 +688,7 @@ async function main() {
     covenant_keys: COVENANTS.map((pair) => ({ public_key: hex(xOnly(pair.publicKey)), private_key: hex(pair.privateKey) })),
     synthetic_finality_provider: syntheticFp,
     timelock_scripts: timelockScripts(),
+    dapp: await dappDocuments(),
     cases,
     captured,
     captured_rebuilt: capturedChecks,

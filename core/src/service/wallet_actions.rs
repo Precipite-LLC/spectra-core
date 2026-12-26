@@ -52,10 +52,15 @@ pub enum WalletAction {
     TokenApprovals,
     /// The ERC-721 and ERC-1155 tokens an EVM wallet holds, and sending one.
     Nfts,
+    /// The BRC-20 transfer inscriptions a Bitcoin wallet holds, inscribing
+    /// one and sending it.
+    Brc20Transfers,
     /// Dapps opened in the front end's browser and connected to the wallet
     /// through CIP-30: the sites it is connected to, and approving what
     /// they ask it to sign.
     Dapps,
+    /// Deploy a new Safe multisig account, paid for by an EVM wallet.
+    DeploySafe,
     /// A Zcash wallet's shielded funds: scanning for them, the address that
     /// receives them, shielding transparent funds and sending.
     ShieldedFunds,
@@ -114,7 +119,7 @@ pub enum WalletActionSection {
 
 impl WalletAction {
     /// Every action, in the order a wallet's page offers them.
-    pub(crate) const ALL: [Self; 33] = [
+    pub(crate) const ALL: [Self; 35] = [
         Self::Send,
         Self::Multisig,
         Self::Receive,
@@ -130,7 +135,9 @@ impl WalletAction {
         Self::HeldTokens,
         Self::TokenApprovals,
         Self::Nfts,
+        Self::Brc20Transfers,
         Self::Dapps,
+        Self::DeploySafe,
         Self::ShieldedFunds,
         Self::MwebFunds,
         Self::NetworkAccount,
@@ -165,7 +172,9 @@ impl WalletAction {
             | Self::HeldTokens
             | Self::TokenApprovals
             | Self::Nfts
+            | Self::Brc20Transfers
             | Self::Dapps
+            | Self::DeploySafe
             | Self::ShieldedFunds
             | Self::MwebFunds
             | Self::NetworkAccount
@@ -236,6 +245,12 @@ impl WalletAction {
                 "Contracts this wallet has let spend its tokens, and taking that back."
             }
             Self::Nfts => "The NFTs this wallet holds, and sending one.",
+            Self::Brc20Transfers => {
+                "Send BRC-20 tokens in two steps: inscribe the amount to this wallet, then send the inscription."
+            }
+            Self::DeploySafe => {
+                "Set up a new Safe multisig account on this network, with this wallet paying the network fee."
+            }
             Self::Dapps => {
                 "Open dapps in Spectra's browser, connect this wallet to them and approve what they ask it to sign."
             }
@@ -353,6 +368,12 @@ pub(crate) fn offers(wallet: &WalletState, action: WalletAction) -> bool {
         WalletAction::HeldTokens => chain.lists_held_tokens(),
         WalletAction::TokenApprovals => chain.is_evm(),
         WalletAction::Nfts => chain.holds_nfts(),
+        WalletAction::Brc20Transfers => {
+            chain.allows_token_standard(crate::registry::TokenStandard::Brc20)
+        }
+        WalletAction::DeploySafe => {
+            signs && wallet.multisig_policy.is_none() && chain.deploys_safes()
+        }
         // A Bitcoin dapp is handed the public key of the wallet's address,
         // which only a phrase wallet's stored account key derives.
         WalletAction::Dapps => {

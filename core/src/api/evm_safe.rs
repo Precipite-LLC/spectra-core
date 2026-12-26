@@ -2,7 +2,9 @@
 //! singleton it delegates to (storage slot 0), the guard (its own storage
 //! slot), and what the Safe answers for its owners, threshold, nonce,
 //! version and enabled modules. One JSON-RPC batch, each answer decoded
-//! strictly; `send::safe` judges what it means.
+//! strictly; `send::safe` judges what it means. Beside it, the code of
+//! Safe's own contracts and what a contract answers a caller, which a
+//! deployment and a Safe's token payment are checked by.
 
 use serde_json::{Value, json};
 
@@ -76,8 +78,8 @@ const SEL_GET_MODULES: &str = "cc2f8452";
 /// The modules read in one page; a Safe with more is reported as having
 /// more.
 const MODULE_PAGE: u64 = 50;
-/// The modules list's sentinel, where it starts and ends.
-const SENTINEL: EvmAddress = {
+/// Where a Safe's lists of modules and of owners start and end.
+pub(crate) const SENTINEL: EvmAddress = {
     let mut sentinel = [0; 20];
     sentinel[19] = 1;
     sentinel
@@ -151,6 +153,11 @@ fn called(answer: &Result<Value, ApiError>) -> Result<Vec<u8>, ApiError> {
     }
 }
 
+/// The address a call answered, alone in a word.
+pub(crate) fn answered_address(answer: &[u8]) -> Option<EvmAddress> {
+    (answer.len() == 32).then(|| address(answer).ok()).flatten()
+}
+
 /// What a call of `execTransaction` runs, and the signatures it gives for
 /// it. The rest of its arguments are not read: the caller builds the call
 /// again from these and compares.
@@ -183,6 +190,46 @@ pub(crate) fn executed_call(calldata: &[u8]) -> Option<ExecutedCall> {
 }
 
 impl EvmClient {
+    /// Keccak-256 of the code at each of `addresses`, `None` where there is
+    /// none, at the latest block.
+    pub(crate) async fn fetch_code_hashes(
+        &self,
+        addresses: &[String],
+    ) -> Result<Vec<Option<[u8; 32]>>, ApiError> {
+        let requests = addresses
+            .iter()
+            .map(|address| ("eth_getCode", json!([address, "latest"])))
+            .collect();
+        self.call_batch_each(requests)
+            .await?
+            .iter()
+            .map(|answer| {
+                let code = decode_hex(text(answer)?)?;
+                Ok((!code.is_empty()).then(|| keccak256(&code)))
+            })
+            .collect()
+    }
+
+    /// What `to` answers `from` calling it with `data`, or `None` where it
+    /// reverts, at the latest block.
+    pub(crate) async fn fetch_answer(
+        &self,
+        from: &str,
+        to: &str,
+        data: &[u8],
+    ) -> Result<Option<Vec<u8>>, ApiError> {
+        let call = json!([
+            {"from": from, "to": to, "data": format!("0x{}", hex::encode(data))},
+            "latest"
+        ]);
+        match self.call("eth_call", call).await {
+            Ok(answer) => Ok(Some(decode_hex(text(&Ok(answer))?)?)),
+            // A node's error object for a call is the call reverting.
+            Err(ApiError::Rejected(_)) => Ok(None),
+            Err(error) => Err(error),
+        }
+    }
+
     /// What `safe`'s proxy and singleton say, at the latest block.
     pub(crate) async fn fetch_safe(&self, safe: &str) -> Result<SafeState, ApiError> {
         let call = |selector: &str| {

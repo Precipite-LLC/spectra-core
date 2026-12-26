@@ -75,9 +75,12 @@ impl WalletService {
                 .action_wallet(&wallet_id, WalletAction::TokenApprovals, APPROVALS_REFUSAL)
                 .await?;
             let owner = owner.to_ascii_lowercase();
-            let indexers = this
+            let indexers: Vec<String> = this
                 .api_endpoints(chain, EndpointApi::Blockscout, &[EndpointCapability::History])
-                .await?;
+                .await?
+                .into_iter()
+                .filter(|base| crate::api::blockscout::serves_approval_logs(base))
+                .collect();
             if indexers.is_empty() {
                 return Err(SpectraBridgeError::refused(
                     "%@ needs an address indexer to find token approvals. Add a Blockscout-compatible endpoint for it.",

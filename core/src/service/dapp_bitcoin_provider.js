@@ -7,8 +7,9 @@
 //   where no other wallet set it, and an entry in `window.btc_providers`.
 //   It resolves with a JSON-RPC response, an error included, as Xverse's
 //   does.
-// - Babylon's `window.btcwallet`, where no other wallet set it, whose
-//   promises reject with an error.
+// - Babylon's `window.btcwallet` and `window.bbnwallet`, where no other
+//   wallet set them, whose promises reject with an error. The second is one
+//   of the user's Babylon Genesis wallets, picked when it connects.
 //
 // Each turns its call into core's, `{id, method, params}`, posted as JSON
 // to the front end, which hands it to core and posts core's answer back:
@@ -184,11 +185,16 @@
   const first = () => rejecting(call('getAccounts', [])).then((accounts) => accounts[0]);
   const signPsbt = (psbtHex, options) => {
     const asked = options || {};
-    const indices = Array.isArray(asked.toSignInputs)
-      ? asked.toSignInputs.map((input) => input.index)
-      : null;
-    return rejecting(call('signPsbt', [psbtHex, indices, asked.autoFinalized !== false, false]))
-      .then((signed) => signed.hex);
+    const inputs = asked.signInputs || asked.toSignInputs;
+    const indices = Array.isArray(inputs) ? inputs.map((input) => input.index) : null;
+    const contracts = Array.isArray(asked.contracts) ? asked.contracts : null;
+    return rejecting(call('signPsbt', [
+      psbtHex,
+      indices,
+      asked.autoFinalized !== false,
+      false,
+      contracts,
+    ])).then((signed) => signed.hex);
   };
   const btcwallet = Object.freeze({
     connectWallet: () => rejecting(call('connect', [])).then(() => undefined),
@@ -226,5 +232,46 @@
   });
   if (!window.btcwallet) {
     Object.defineProperty(window, 'btcwallet', { value: btcwallet, configurable: true });
+  }
+
+  // ── Babylon's `window.bbnwallet`, on Bitcoin's own network alone
+
+  const toHex = (bytes) => Array.from(bytes, (byte) => byte.toString(16).padStart(2, '0')).join('');
+  // The Genesis wallet picked: core answers a page loaded again with the one
+  // it has.
+  let genesis = null;
+  const connected = async () => {
+    if (!genesis) throw new Error('This page is not connected to a Babylon Genesis wallet');
+    return genesis;
+  };
+  const offlineSigner = Object.freeze({
+    chainId: 'bbn-1',
+    getAccounts: () => connected().then((account) => [{
+      address: account.address,
+      algo: 'secp256k1',
+      pubkey: Uint8Array.from(account.publicKey.match(/../g), (byte) => parseInt(byte, 16)),
+    }]),
+    signDirect: (address, signDoc) => rejecting(call('signGenesis', [{
+      bodyBytes: toHex(signDoc.bodyBytes),
+      authInfoBytes: toHex(signDoc.authInfoBytes),
+      chainId: signDoc.chainId,
+      accountNumber: String(signDoc.accountNumber),
+    }, address])).then((signature) => ({ signed: signDoc, signature })),
+  });
+  const bbnwallet = Object.freeze({
+    connectWallet: async () => {
+      if (!genesis) genesis = await rejecting(call('connectGenesis', []));
+    },
+    getAddress: () => connected().then((account) => account.address),
+    getPublicKeyHex: () => connected().then((account) => account.publicKey),
+    getOfflineSigner: () => connected().then(() => offlineSigner),
+    getOfflineSignerAuto: () => connected().then(() => offlineSigner),
+    getWalletProviderName: async () => 'Spectra',
+    getWalletProviderIcon: async () => ICON,
+    on: () => {},
+    off: () => {},
+  });
+  if (NETWORK === 'mainnet' && !window.bbnwallet) {
+    Object.defineProperty(window, 'bbnwallet', { value: bbnwallet, configurable: true });
   }
 })();

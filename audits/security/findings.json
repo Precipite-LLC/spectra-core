@@ -3542,6 +3542,20 @@
    "checked": "2026-12-23"
   },
   {
+   "id": "CTIS-16",
+   "area": "Cardano, TON, Internet Computer and Starknet",
+   "finding": "A TON or Cardano multisig payment of a token was scaled by the wallet's token list alone, so a token added by hand with other decimals than its own paid another amount than was meant; every scheme now refuses a token whose network states other decimals than the list.",
+   "where": [
+    "core/src/service/multisig/mod.rs",
+    "core/src/service/multisig/ton.rs",
+    "core/src/service/multisig/cardano.rs"
+   ],
+   "severity": "funds",
+   "state": "fixed",
+   "open_item": null,
+   "checked": "2026-12-26"
+  },
+  {
    "id": "SUBCOS-1",
    "area": "Substrate and Cosmos SDK networks",
    "finding": "A Cosmos SDK transfer's fee was simulated gas at a fee-market price, both a node's answers without a ceiling, a fee above the reviewed one was signed and the review kept the quote's figure, so a wrong node could have the spendable balance paid as fee; a gas price and a transfer's gas now have ceilings and the review states the built fee, a built fee above the quote is still not refused, and a Babylon registration's simulated gas is under \"Bound the fees that have no ceiling\" (`prepare_cosmos`, `price_transfer` in `core/src/service/send_stage/cosmos.rs`; `core/src/service/staking_babylon.rs`). A Cosmos SDK build now signs the lower of its priced fee and the reviewed one, and is refused where the review is below what the node takes; a Babylon registration's gas has its own ceiling.",

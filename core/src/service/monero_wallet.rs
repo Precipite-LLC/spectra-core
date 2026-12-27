@@ -69,8 +69,10 @@ impl WalletService {
                 return Ok(None);
             }
             let spends_known = !wallet.is_watch_only();
-            let db = this.bound_database().await?;
-            if crate::wallet_db::scan_cache_load(&db, &wallet_id, chain)?.is_none() {
+            if !matches!(
+                this.monero_cache(&wallet_id, chain).await?,
+                Some((_, Some(_), _))
+            ) {
                 // Not scanned yet: the scan will start at the restore height
                 // the wallet was imported with.
                 return Ok(Some(MoneroSyncStatus {
@@ -140,33 +142,30 @@ impl WalletService {
                 ));
             }
             let _guard = this.lock_sender(chain, &address).await?;
-            let db = this.bound_database().await?;
-            let (revision, mut cached, key) =
-                if crate::wallet_db::scan_cache_load(&db, &wallet_id, chain)?.is_some() {
-                    let (r, w, k) = this.load_monero(&wallet_id).await?;
-                    (Some(r), w, k)
-                } else {
-                    (
-                        None,
-                        LocalWallet {
-                            wallet_id: wallet_id.clone(),
-                            chain_id: chain,
-                            sender: address.clone(),
-                            restore_height,
-                            next_height: restore_height,
-                            timestamps: Vec::new(),
-                            last_hash: None,
-                            target_height: 0,
-                            outputs: Vec::new(),
-                            transfers: Vec::new(),
-                            used_subaddresses: Default::default(),
-                            pool: Vec::new(),
-                            in_use: Vec::new(),
-                            imported_key_images: Default::default(),
-                        },
-                        cache_key(&wallet_id, keys.view.view.as_slice()),
-                    )
-                };
+            let (revision, scanned) = match this.monero_cache(&wallet_id, chain).await? {
+                Some((revision, scanned, _)) => (Some(revision), scanned),
+                None => (None, None),
+            };
+            let key = cache_key(&wallet_id, keys.view.view.as_slice());
+            let mut cached = scanned.unwrap_or_else(|| LocalWallet {
+                wallet_id: wallet_id.clone(),
+                chain_id: chain,
+                sender: address.clone(),
+                restore_height,
+                next_height: restore_height,
+                timestamps: Vec::new(),
+                last_hash: None,
+                target_height: 0,
+                outputs: Vec::new(),
+                transfers: Vec::new(),
+                used_subaddresses: Default::default(),
+                pool: Vec::new(),
+                in_use: Vec::new(),
+                imported_key_images: Default::default(),
+            });
+            if cached.sender != address {
+                return Err(cache_mismatch());
+            }
             let daemons = this.monero_daemons(chain).await?;
             let handed_out = this.monero_handed_out(&wallet_id, chain).await?;
             monero_local::scan(&mut cached, &daemons, &keys, handed_out).await?;
@@ -179,7 +178,10 @@ impl WalletService {
         .await
     }
 }
-pub(super) fn cache_key(wallet_id: &str, view: &[u8]) -> Zeroizing<Vec<u8>> {
+fn cache_mismatch() -> SpectraBridgeError {
+    SpectraBridgeError::failure("Monero scan cache identity mismatch")
+}
+pub(crate) fn cache_key(wallet_id: &str, view: &[u8]) -> Zeroizing<Vec<u8>> {
     let mut hash = Sha256::new();
     hash.update(b"Spectra Monero local cache v1");
     hash.update(wallet_id.as_bytes());
@@ -354,11 +356,40 @@ impl WalletService {
     /// [`Self::load_monero`], where the sends this device signed that spend
     /// one of `cancelled`'s key images hold nothing: their cancel spends the
     /// same.
-    async fn load_monero_but(
+    pub(super) async fn load_monero_but(
         &self,
         wallet_id: &str,
         cancelled: &[String],
     ) -> Result<(u64, LocalWallet, Zeroizing<Vec<u8>>), SpectraBridgeError> {
+        let owner = self.stored_wallet(wallet_id).await?;
+        let chain = owner.chain_id;
+        let Some((revision, Some(mut wallet), key)) = self.monero_cache(wallet_id, chain).await?
+        else {
+            return Err(SpectraBridgeError::failure("Sync this Monero wallet first"));
+        };
+        if owner.address_on(chain) != Some(wallet.sender.as_str()) {
+            return Err(cache_mismatch());
+        }
+        self.hold_signed_monero(&mut wallet, cancelled).await?;
+        Ok((revision, wallet, key))
+    }
+
+    /// What the wallet's last scan saved, its revision and the key that
+    /// seals it; `None` before the first scan. The wallet is `None` where
+    /// the cache is not one this build reads: the next scan starts over.
+    async fn monero_cache(
+        &self,
+        wallet_id: &str,
+        chain: Chain,
+    ) -> Result<Option<(u64, Option<LocalWallet>, Zeroizing<Vec<u8>>)>, SpectraBridgeError> {
+        let Some((revision, payload)) = crate::wallet_db::scan_cache_load(
+            self.bound_database().await?.as_ref(),
+            wallet_id,
+            chain,
+        )?
+        else {
+            return Ok(None);
+        };
         let view = crate::secrets::wallet::load_scan_key(&*self.secrets()?, wallet_id)?
             .ok_or_else(|| SpectraBridgeError::failure("This Monero wallet has no view key"))?;
         let view = Zeroizing::new(hex::decode(view.as_str())?);
@@ -366,35 +397,18 @@ impl WalletService {
             return Err(SpectraBridgeError::failure("Invalid Monero local view key"));
         }
         let key = cache_key(wallet_id, &view);
-        let state = self.app_state().await;
-        let owner = state
-            .wallets
-            .iter()
-            .find(|w| w.id == wallet_id)
-            .ok_or_else(|| SpectraBridgeError::failure("Wallet removed"))?;
-        let chain = owner.chain_id;
-        let (revision, payload) = crate::wallet_db::scan_cache_load(
-            self.bound_database().await?.as_ref(),
-            wallet_id,
-            chain,
-        )?
-        .ok_or_else(|| SpectraBridgeError::failure("Sync this Monero wallet first"))?;
         let plaintext = Zeroizing::new(crate::secrets::seed_envelope::decrypt(
             payload.as_bytes(),
             &key,
         )?);
-        let mut wallet: LocalWallet = serde_json::from_str(&plaintext)?;
-
-        if wallet.wallet_id != wallet_id
-            || wallet.chain_id != owner.chain_id
-            || owner.address_on(chain) != Some(wallet.sender.as_str())
+        let wallet = serde_json::from_str::<LocalWallet>(&plaintext).ok();
+        if wallet
+            .as_ref()
+            .is_some_and(|wallet| wallet.wallet_id != wallet_id || wallet.chain_id != chain)
         {
-            return Err(SpectraBridgeError::failure(
-                "Monero scan cache identity mismatch",
-            ));
+            return Err(cache_mismatch());
         }
-        self.hold_signed_monero(&mut wallet, cancelled).await?;
-        Ok((revision, wallet, key))
+        Ok(Some((revision, wallet, key)))
     }
     pub(super) async fn save_monero(
         &self,
@@ -600,12 +614,26 @@ impl WalletService {
         wallet_id: &str,
         private: &str,
     ) -> Result<(String, String), SpectraBridgeError> {
+        let chain = self.stored_wallet(wallet_id).await?.chain_id;
+        let keys = monero_local::ScanKeys::signing(chain, private)?;
+        let (wallet, key) = self.synced_monero(wallet_id, cancelled, &keys).await?;
+        Ok(prepared.sign(private, &key, &wallet)?)
+    }
+
+    /// The wallet with the chain's new blocks scanned, and its cache key, to
+    /// spend what it holds; called under the sender lock. What `cancelled`
+    /// names is spent again.
+    pub(super) async fn synced_monero(
+        &self,
+        wallet_id: &str,
+        cancelled: &[String],
+        keys: &monero_local::ScanKeys,
+    ) -> Result<(LocalWallet, Zeroizing<Vec<u8>>), SpectraBridgeError> {
         let (revision, mut wallet, key) = self.load_monero_but(wallet_id, cancelled).await?;
         let chain = wallet.chain_id;
         let daemons = self.monero_daemons(chain).await?;
-        let keys = monero_local::ScanKeys::signing(chain, private)?;
         let handed_out = self.monero_handed_out(wallet_id, chain).await?;
-        monero_local::scan(&mut wallet, &daemons, &keys, handed_out).await?;
+        monero_local::scan(&mut wallet, &daemons, keys, handed_out).await?;
         self.save_monero(Some(revision), &wallet, &key).await?;
         self.rotate_monero_receive(wallet_id, chain, &wallet)
             .await?;
@@ -615,7 +643,26 @@ impl WalletService {
                 "Monero sync is behind; finish syncing before signing",
             ));
         }
-        Ok(prepared.sign(private, &key, &wallet)?)
+        Ok((wallet, key))
+    }
+
+    /// Remember the key images of outputs a view-only wallet has yet to
+    /// find: each output's key and its key image, in hex. One it knows
+    /// already stays.
+    pub(super) async fn keep_monero_key_images(
+        &self,
+        wallet_id: &str,
+        images: Vec<(String, String)>,
+    ) -> Result<(), SpectraBridgeError> {
+        let chain = self.stored_wallet(wallet_id).await?.chain_id;
+        let Some((revision, Some(mut wallet), key)) = self.monero_cache(wallet_id, chain).await?
+        else {
+            return Err(SpectraBridgeError::failure("Sync this Monero wallet first"));
+        };
+        for (key, image) in images {
+            wallet.imported_key_images.entry(key).or_insert(image);
+        }
+        self.save_monero(Some(revision), &wallet, &key).await
     }
 }
 
@@ -630,13 +677,17 @@ pub(super) struct SignedMonero {
 
 impl WalletService {
     /// The send this device signed as `txid`, checked against its signed
-    /// bytes; `None` for a transaction it did not sign.
+    /// bytes; `None` for a transaction it did not sign, as every one of a
+    /// view-only wallet is: the device that signed it has its keys.
     pub(super) async fn signed_monero(
         &self,
         wallet_id: &str,
         chain: Chain,
         txid: &str,
     ) -> Result<Option<SignedMonero>, SpectraBridgeError> {
+        if self.stored_wallet(wallet_id).await?.is_watch_only() {
+            return Ok(None);
+        }
         let db = self.bound_database().await?;
         let id = wallet_id.to_string();
         let sends = tokio::task::spawn_blocking(move || {
@@ -787,4 +838,4 @@ impl WalletService {
 
 #[cfg(test)]
 #[path = "tests/monero_wallet.rs"]
-mod tests;
+pub(super) mod tests;

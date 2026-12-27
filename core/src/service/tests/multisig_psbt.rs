@@ -486,9 +486,12 @@ async fn p2sh_change_past_the_addresses_the_wallet_reads_is_shown_as_a_payment()
         let spend = crate::send::p2sh_multisig::build(
             &policy,
             chain,
-            &[(outpoint, 100_000, (0, 0))],
+            vec![(
+                outpoint,
+                crate::send::p2sh_multisig::SpentInput::new(100_000, (0, 0), None),
+            )],
             &[(recipient.clone(), 30_000)],
-            Some((place, 69_000)),
+            &[(place, 69_000, None)],
         )
         .unwrap();
         let session = service
@@ -506,6 +509,206 @@ async fn p2sh_change_past_the_addresses_the_wallet_reads_is_shown_as_a_payment()
         );
         service.discard_multisig(session.id).await.unwrap();
     }
+}
+
+/// A Bitcoin Cash session pays a CashToken as a single-key wallet does: from
+/// the outputs that hold it, the rest of them back to the account's change
+/// address, the fee from its coin. A cosigner opening the PSBT reads what the
+/// tokens are and that the coin beside them goes with them; one whose
+/// indexer lists an output with another amount of the token refuses it, as
+/// the session does an address that takes no tokens and an output holding an
+/// NFT.
+#[tokio::test]
+async fn a_bitcoin_cash_session_pays_a_cash_token() {
+    use crate::derivation::utxo_address::cash_token_address;
+    use crate::registry::cash_token::{CashNft, CashToken, category_identifier};
+    let chain = Chain::BitcoinCash;
+    let account = Account::p2sh(chain);
+    let category = [0xa1; 32];
+    let token = |amount| CashToken::fungible(category, amount).unwrap();
+    let nft = CashToken {
+        nft: Some(CashNft {
+            capability: 0,
+            commitment: Vec::new(),
+        }),
+        ..token(10_000)
+    };
+    let place = |index| account.at(0, index);
+    let ledger = |first: u64| {
+        vec![
+            (place(0), 1u8, 1_000, Some(token(first))),
+            (place(1), 2, 1_000, Some(token(300))),
+            (place(1), 3, 1_000, Some(nft.clone())),
+            (place(2), 4, 50_000, None),
+        ]
+    };
+    let server = token_indexer(chain, ledger(600)).await;
+    let (coordinator, _database) = service(chain, &server).await;
+    let vault = account.watch(&coordinator).await;
+    coordinator
+        .discover_utxo_addresses(vault.clone(), chain)
+        .await
+        .unwrap();
+    assert!(
+        coordinator
+            .multisig_account(vault.clone())
+            .await
+            .unwrap()
+            .pays_tokens
+    );
+    let name = category_identifier(&category);
+    coordinator
+        .apply_state_command(StateCommand::AddCustomToken {
+            standard: Some(crate::registry::TokenStandard::CashToken),
+            chain_id: chain,
+            symbol: "TEST".into(),
+            name: "Test".into(),
+            contract: name.clone(),
+            coingecko_id: String::new(),
+            coinpaprika_id: String::new(),
+            decimals: Some(2),
+        })
+        .await
+        .unwrap();
+    let paying = |to: &str, amount: &str| MultisigSpend {
+        asset: Some(name.clone()),
+        ..spend(to, amount, Some("1"))
+    };
+    let to = cash_token_address(chain, &account.recipient).unwrap();
+    let refused = coordinator
+        .create_multisig(vault.clone(), paying(&account.recipient, "8"))
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(
+        refused.contains("is not an address for CashTokens"),
+        "{refused}"
+    );
+    // The NFT's output holds more, and is not spent.
+    let refused = coordinator
+        .create_multisig(vault.clone(), paying(&to, "9.01"))
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(refused.contains("Insufficient funds"), "{refused}");
+
+    let session = coordinator
+        .create_multisig(vault, paying(&to, "8"))
+        .await
+        .unwrap();
+    let name = Some(name.clone());
+    let inputs: Vec<_> = session
+        .inputs
+        .iter()
+        .map(|input| {
+            (
+                input.address.clone(),
+                input.value.as_str(),
+                input.asset.clone(),
+            )
+        })
+        .collect();
+    assert_eq!(
+        inputs,
+        [
+            (place(0), "1000", None),
+            (place(0), "600", name.clone()),
+            (place(1), "1000", None),
+            (place(1), "300", name.clone()),
+            (place(2), "50000", None),
+        ]
+    );
+    let outputs: Vec<_> = session
+        .outputs
+        .iter()
+        .map(|paid| (paid.value.as_str(), paid.is_change, paid.asset.clone()))
+        .collect();
+    let [payment, beside, rest_coin, rest, change] = outputs.as_slice() else {
+        panic!("{outputs:?}")
+    };
+    assert_eq!(*payment, ("800", false, name.clone()));
+    assert_eq!((beside.1, &beside.2), (false, &None));
+    assert_eq!(session.outputs[1].warnings.len(), 1);
+    assert_eq!((rest_coin.1, &rest_coin.2), (true, &None));
+    assert_eq!(*rest, ("100", true, name));
+    assert_eq!((change.1, &change.2), (true, &None));
+
+    let opened = |first| {
+        let (account, data) = (&account, session.data.clone());
+        async move {
+            let server = token_indexer(chain, ledger(first)).await;
+            let (cosigner, _database) = service(chain, &server).await;
+            let wallet = account.cosigner(&cosigner, 1).await;
+            let session = cosigner.import_multisig(wallet, data).await?;
+            cosigner
+                .sign_multisig(session.id, session.review_digest, None, None)
+                .await
+        }
+    };
+    let signed = opened(600).await.unwrap();
+    assert_eq!(signed_by(&signed), [account.fingerprints[1].clone()]);
+    assert_eq!(signed.transaction_id, session.transaction_id);
+    assert!(opened(601).await.is_err());
+}
+
+/// A Blockbook of `outputs`, (address, serial, value, the CashToken it
+/// carries), each the first of a transaction of its own, and under `/bcmr`
+/// a registry dividing every token to 2 places.
+async fn token_indexer(
+    chain: Chain,
+    outputs: Vec<(
+        String,
+        u8,
+        u64,
+        Option<crate::registry::cash_token::CashToken>,
+    )>,
+) -> MockServer {
+    use crate::service::send_stage_support::{funding, node, same_utxo_address};
+    let outputs: Vec<_> = outputs
+        .into_iter()
+        .map(|(address, serial, value, token)| {
+            let script = crate::send::account_utxo::recipient_script(chain, &address).unwrap();
+            let field = token.map_or(script.clone(), |token| token.before(&script));
+            let (txid, raw) = funding(serial, 0, field, value);
+            (address, txid, raw, value)
+        })
+        .collect();
+    node(move |path, _| {
+        let parts: Vec<&str> = path.trim_matches('/').split('/').collect();
+        let at = |address: &str| {
+            outputs
+                .iter()
+                .filter(|(held, ..)| same_utxo_address(chain, held, address))
+                .collect::<Vec<_>>()
+        };
+        Some(match parts.as_slice() {
+            ["bcmr", "api", "registries", category, "latest"] => {
+                json!({"identities": {"id": {"2026-01-01T00:00:00.000Z": {"name": "Test",
+                    "token": {"category": category, "symbol": "TEST", "decimals": 2}}}}})
+            }
+            ["api", "v2", "block-index", _] => {
+                json!({"blockHash": chain.identity_block().unwrap().1})
+            }
+            ["api", "v2", "address", address] => {
+                let balance: u64 = at(address).iter().map(|held| held.3).sum();
+                json!({"address": address, "balance": balance.to_string(),
+                    "unconfirmedBalance": "0", "txs": at(address).len(), "unconfirmedTxs": 0})
+            }
+            ["api", "v2", "utxo", address] => json!(
+                at(address)
+                    .iter()
+                    .map(|(_, txid, _, value)| json!({"txid": txid, "vout": 0,
+                        "value": value.to_string(), "confirmations": 6, "height": 900_000}))
+                    .collect::<Vec<_>>()
+            ),
+            ["api", "v2", "tx", txid] => {
+                let (_, _, raw, _) = outputs.iter().find(|held| held.1 == *txid)?;
+                json!({"txid": txid, "hex": raw, "confirmations": 6, "blockHeight": 900_000})
+            }
+            _ => return None,
+        })
+    })
+    .await
 }
 
 /// A Bitcoin Cash session of nothing but coins from before a split says, as

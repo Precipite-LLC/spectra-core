@@ -117,6 +117,9 @@ pub fn actions(ctx: &Ctx, out: Out, args: WalletArg) -> CliResult<()> {
 #[derive(Serialize)]
 struct ReceiveReport {
     address: String,
+    /// Where the network's tokens are sent to another form of it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    token_address: Option<String>,
     chain: Chain,
     symbol: &'static str,
 }
@@ -126,6 +129,9 @@ impl Report for ReceiveReport {
         println!();
         println!("  {}", self.address.bold());
         println!();
+        if let Some(address) = &self.token_address {
+            out::field("tokens", &out::info(address).to_string());
+        }
         out::field("chain", &out::chain(self.chain).to_string());
         out::field("symbol", self.symbol);
     }
@@ -148,6 +154,10 @@ pub fn receive(ctx: &Ctx, out: Out, args: WalletArg) -> CliResult<()> {
             ))
         })?;
     out.report(&ReceiveReport {
+        token_address: spectra_core::amount::presentation::token_receive_address(
+            chain,
+            address.clone(),
+        ),
         address,
         chain,
         symbol: chain.coin_symbol(),

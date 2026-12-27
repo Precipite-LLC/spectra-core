@@ -860,17 +860,14 @@ fn wallets_for_display(state: &ResidentState) -> Vec<crate::store::state::Wallet
 
 fn derive_wallet_state(
     state: &ResidentState,
-    signing_material_wallet_ids: Vec<String>,
+    sending_wallet_ids: Vec<String>,
 ) -> Result<WalletDerivedState, SpectraBridgeError> {
     use std::collections::{BTreeMap, HashSet};
     let wallets = &state.wallets;
     let token_preferences = &state.token_preferences;
     // The network the user picked for a holding's family, and whether that
     // network is quoted at all.
-    let signing: HashSet<&str> = signing_material_wallet_ids
-        .iter()
-        .map(String::as_str)
-        .collect();
+    let sending: HashSet<&str> = sending_wallet_ids.iter().map(String::as_str).collect();
 
     let mut included_portfolio_holdings = Vec::new();
     let mut unique_price_request_coins = Vec::new();
@@ -886,7 +883,7 @@ fn derive_wallet_state(
     let mut receive_enabled_wallet_ids = Vec::new();
 
     for wallet in wallets {
-        let has_signing_material = signing.contains(wallet.id.as_str());
+        let sends = sending.contains(wallet.id.as_str());
         let mut send_coins = Vec::new();
         let mut receive_coins = Vec::new();
 
@@ -931,11 +928,7 @@ fn derive_wallet_state(
                 != selected.mainnet_counterpart()
                 || network == selected;
             if on_selected_network
-                && crate::send::transfer::can_send_coin(
-                    holding,
-                    has_signing_material,
-                    token_preferences,
-                )
+                && crate::send::transfer::can_send_coin(holding, sends, token_preferences)
             {
                 send_coins.push(holding.clone());
             }
@@ -1225,13 +1218,13 @@ impl WalletService {
     ) -> Result<WalletDerivedState, SpectraBridgeError> {
         // What a wallet signs with is recorded on it, so the projection reads
         // no secret store.
-        let signing_material_wallet_ids: Vec<String> = state
+        let sending_wallet_ids: Vec<String> = state
             .wallets
             .iter()
-            .filter(|wallet| !wallet.is_watch_only())
+            .filter(|wallet| super::wallet_actions::sends(wallet))
             .map(|wallet| wallet.id.clone())
             .collect();
-        derive_wallet_state(state, signing_material_wallet_ids)
+        derive_wallet_state(state, sending_wallet_ids)
     }
 }
 

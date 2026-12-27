@@ -57,6 +57,12 @@ pub struct PreparedAssetTransfer {
     pub decimals: u8,
 }
 
+impl PreparedAssetTransfer {
+    pub(crate) fn call_data(&self, call: AssetTransferCall) -> Vec<u8> {
+        asset_transfer_call(call, self.id, &self.recipient, self.amount)
+    }
+}
+
 impl PreparedSubstrateTransaction {
     /// `call_data` from `sender` at `nonce`, under `context`'s runtime and
     /// born at its finalized head, its era `ERA_PERIOD` long or the longest
@@ -248,7 +254,7 @@ impl PreparedSubstrateTransaction {
             if state.decimals != asset.decimals {
                 return Err(SendError::invalid("Asset precision changed; review again"));
             }
-            if asset_transfer_call(state.call, asset) != self.call_data {
+            if asset.call_data(state.call) != self.call_data {
                 return Err(SendError::invalid(
                     "Substrate runtime changed; build and review again",
                 ));
@@ -426,24 +432,26 @@ pub async fn prepare_call(
     Ok(prepared)
 }
 
-/// `Assets.transfer` of `asset` at the runtime's indices: the asset id, the
-/// recipient as `MultiAddress::Id`, the amount.
+/// `Assets.transfer` at the runtime's indices: the asset id, the recipient as
+/// `MultiAddress::Id`, the amount.
 pub(crate) fn asset_transfer_call(
     call: AssetTransferCall,
-    asset: &PreparedAssetTransfer,
+    id: u32,
+    recipient: &[u8; 32],
+    amount: u128,
 ) -> Vec<u8> {
     let mut bytes = vec![call.pallet, call.call];
-    bytes.extend(Compact(asset.id).encode());
+    bytes.extend(Compact(id).encode());
     bytes.push(0);
-    bytes.extend(asset.recipient);
-    bytes.extend(Compact(asset.amount).encode());
+    bytes.extend(recipient);
+    bytes.extend(Compact(amount).encode());
     bytes
 }
 
 /// Refuse what the runtime would reject, and what it would take but lose:
 /// a holding left below the asset's minimum balance is removed, and what it
 /// held is gone with it.
-fn check_asset_transfer(
+pub(crate) fn check_asset_transfer(
     runtime: &SubstrateRuntime,
     state: &AssetTransferState,
     amount: u128,
@@ -538,7 +546,7 @@ pub async fn prepare_asset_transfer(
     let mut prepared = PreparedSubstrateTransaction::new(
         context,
         sender_key,
-        asset_transfer_call(state.call, &asset),
+        asset.call_data(state.call),
         client.fetch_nonce(sender).await?,
         0,
         Some(asset),
@@ -573,7 +581,7 @@ pub async fn preview_asset_transfer(
     let prepared = PreparedSubstrateTransaction::new(
         context,
         sender,
-        asset_transfer_call(state.call, &asset),
+        asset.call_data(state.call),
         client.fetch_nonce(address).await?,
         0,
         Some(asset),
@@ -661,15 +669,7 @@ mod asset_tests {
                 call: vectors["transfer"]["call"].as_u64().unwrap() as u8,
             };
             for (name, id, amount) in [("usdt", 1984, 1_234_567), ("max", u32::MAX, u128::MAX)] {
-                let encoded = asset_transfer_call(
-                    call,
-                    &PreparedAssetTransfer {
-                        id,
-                        recipient,
-                        amount,
-                        decimals: 6,
-                    },
-                );
+                let encoded = asset_transfer_call(call, id, &recipient, amount);
                 assert_eq!(
                     format!("0x{}", hex::encode(encoded)),
                     vectors["calls"][name],

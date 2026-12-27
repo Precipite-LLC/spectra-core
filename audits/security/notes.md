@@ -2,6 +2,146 @@
 
 What each read of the code for fund safety covered, found correct and found wrong, newest first. The per-area table is in [README.md](README.md); the rows as data are in [findings.json](findings.json).
 
+## Monero offline signing, 2026-12-27
+
+Checked: 2026-12-27: what a view-only wallet and the device that holds its
+spend key can do to each other through the files they exchange was read
+against wallet2's handling of the same files, and tried with the official
+v0.18.5.5 wallet and daemon on a private regtest chain, each side Spectra and
+the official wallet in turn.
+
+**Found correct.**
+
+- The device that signs reads no chain and trusts nothing the file says of
+  itself. Each output spent is its own by its keys, opens the commitment shown
+  with it and is spent once; the payments, the change and the fee add up to
+  those outputs; the change goes to address 0 of the account spent from. The
+  recipients shown are the addresses the outputs are made from, not the text
+  beside them.
+- What it signs is what it reviewed: the digest covers the file, and the
+  transaction is built from the review's own amounts and refused where its fee
+  comes out as another.
+- Extra data is refused but for the transaction's keys and one encrypted
+  payment ID, which has to belong to an integrated recipient.
+- The view-only wallet verifies every CLSAG over the ring it chose, the range
+  proof and the fee, and finds its change with the view key, before it stores
+  the transaction. One made for another send, or with less change, is refused.
+- A signature that is taken back holds its outputs as one made on the device
+  does, so the same outputs are not offered to a second send.
+- Files are encrypted and signed with the view key, so whoever holds that key
+  can write one. Nothing in a file is taken for granted on that ground.
+
+**Findings.** None is new.
+
+**Not covered.** The view-only wallet cannot see whom a signed transaction
+pays: a dishonest signer that keeps the change, fee and number of outputs is
+not noticed. The device that signs cannot check that a ring's other members are
+real outputs, which costs privacy, nor compare the fee with the network's; it
+shows the fee and warns of none. No transaction was broadcast to a real network.
+
+## Cosmos SDK staking, 2026-12-27
+
+Checked: 2026-12-27: what a delegation, an undelegation and a payout can do to
+an account was read against cosmos-sdk's `x/staking` and `x/distribution`
+protobuf definitions, CosmJS's encoding of the three messages, and the nodes
+of twelve mainnets and three test networks, whose simulations ran each message
+for an account that holds a stake.
+
+**Found correct.**
+
+- Each message names the delegator, which core writes from the wallet's own
+  address; the network takes no other, since the signature is checked against
+  that account. The bytes are CosmJS's, on SDK and Ethermint keys.
+- A validator's address differs from an account's only in its prefix. Core
+  takes one under the network's own `valoper` prefix, so an account's address
+  or another network's validator is refused before anything is read.
+- A stake is refused unless the validator is bonded and not jailed, at the
+  build and again before signing and the first broadcast. Consensus would take
+  a delegation to a validator outside the active set, which earns nothing.
+- A payout goes to the address the account last named for its rewards. Core
+  reads it and refuses the claim where it is another.
+- Delegating to a validator, or undelegating from it, pays its rewards out to
+  that same address, whatever it is; core does not read it for those two. The
+  account named it by its own signature, and the stake itself never goes there.
+- The network counts the unbondings waiting at one validator and refuses one
+  past `max_entries`, after charging the fee. Core counts them first.
+
+**Findings.** None is new.
+
+**Not covered.** Nothing was signed for or broadcast to a real network.
+A liquid-staking module's limits on a validator, which Cosmos Hub has had, are
+the simulation's to refuse. Slashing between the review and the transaction's
+block is not seen: an undelegation of the whole stake then fails and its fee is
+paid.
+
+## CashTokens, 2026-12-27
+
+Checked: 2026-12-27: what a Bitcoin Cash transaction can do to the tokens it
+spends was read against CHIP-2022-02 with its own test vectors, Bitcoin Cash
+Node's `policy.cpp`, `psbt.h` and `transaction.h`, and `@bitauth/libauth`
+3.0.0, whose virtual machine ran every signed vector.
+
+**Found correct.**
+
+- Consensus lets a transaction pay out fewer fungible tokens than it spends and
+  destroys the difference: libauth's machine takes such a spend. Core compares
+  the tokens of each category in and out and refuses a transfer where they
+  differ, at the build, at signing and, of a multisig's, in every review and
+  signature, whoever built it.
+- A wallet that knows no CashTokens destroys them with the first coin it
+  spends. The CHIP has senders insist on a token-aware address, and core pays
+  tokens to no other: not a plain CashAddr or Base58 of the same key.
+- The signature hash holds the spent output's token prefix before the script it
+  covers. Libauth's machine refuses each vector when the output spent holds
+  another amount than was signed for.
+- An output that holds an NFT is never an input, of a token's send or of the
+  coin's, and a multisig transaction that moves one is refused.
+- A payment of the coin spends no output with a token, and its balance leaves
+  their coin out.
+- A PSBT's tokens are read from the spent outputs it carries, and an input is
+  signed only while the indexer lists the same output: outpoint, amount, script
+  and token.
+
+**Findings.** None is new.
+
+**Not covered.** Nothing was broadcast to a real network. A category's decimal
+places are what one indexer says of its issuer's registry, which core does not
+check against the hash committed on chain: a wrong number there scales an
+amount wrongly.
+
+## Tokens on Sui, Aptos and Asset Hub multisig accounts, 2026-12-26
+
+Checked: 2026-12-26: what a token transfer names of its token on each of the
+three networks, and so what its review can say, was read against
+`@mysten/sui`'s transaction builder and Sui's transaction format, the Aptos TS
+SDK 5.1.1's entry functions, and polkadot.js's `Assets.transfer` with the
+`Assets` pallet's storage.
+
+**Found correct.**
+
+- A Sui transfer names the coin objects it spends by id, version and digest and
+  never their type, so nothing in the bytes says which token it pays. Core asks
+  the network for the objects' type and never takes the member's file's word:
+  a file that names one is refused, and so is a transaction whose objects are
+  not all the account's, of one type, at the versions it names. An object keeps
+  its type for as long as it exists, so what was proven stays true.
+- An Aptos transfer names the coin type in the call's type argument, or the
+  fungible asset's metadata object in its first argument. Both are signed.
+- An `Assets.transfer` names the asset by its id in the call, which every
+  signatory approves by its hash.
+- Every transaction read from another member is encoded again from what the
+  review shows and refused unless it is the same byte for byte, a token's as
+  the coin's.
+- An asset's transfer that would leave the account or the recipient below the
+  minimum balance is refused, since the pallet removes what is left below it;
+  so is one of a frozen asset, when it is built and again before the approval
+  that executes it.
+
+**Findings.** One is new: CTIS-16.
+
+**Not covered.** Nothing was broadcast to a real network, and no token session
+was read from a live node: the network's answers are the recorded shapes.
+
 ## Tokens, signer changes and new Safes on multisig accounts, dApps' listings, stakes and votes, and BRC-20 sends, 2026-12-26
 
 Checked: 2026-12-26: what each new transaction can do beyond what its review
@@ -2422,6 +2562,7 @@ signing on the four networks: their modules in `core/src/derivation/`,
 | CTIS-13 | Koios's DRep list stopped without notice after 10,000 rows, a balance asked about every address in one request that answers 1,000 rows, and pages of one list could come from different nodes; a list is now read from one node and refused past its bound, and a balance asks 1,000 addresses at a time. (`core/src/api/koios.rs`). | Fixed |
 | CTIS-14 | A Cardano quote priced the longest Byron address whatever recipient was entered, so a quoted maximum left 2,420 lovelace unsent and a token's carried ADA ran 237,050 high; the quote now prices the transaction the build makes of the recipient, amount and memo entered. (`core/src/send/cardano.rs`, `core/src/service/send_preview.rs`) | Fixed |
 | CTIS-15 | A TON multisig order was approved without comparing the multisig's balance with the amount and the forwarding fee, whose review stated 0: an order short of either executes and sends nothing. It is now refused when built, when proposed at a threshold of one and at the last approval. (`core/src/service/multisig/ton.rs`) | Fixed |
+| CTIS-16 | A TON or Cardano multisig payment of a token was scaled by the wallet's token list alone, so a token added by hand with other decimals than its own paid another amount than was meant; every scheme now refuses a token whose network states other decimals than the list. (`core/src/service/multisig/mod.rs`, `core/src/service/multisig/ton.rs`, `core/src/service/multisig/cardano.rs`) | Fixed |
 
 **Not covered.**
 

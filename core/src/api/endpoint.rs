@@ -33,6 +33,7 @@ pub enum EndpointApi {
     Insight,
     KaspaRest,
     BchRestV2,
+    Bcmr,
     Lightwalletd,
     LitecoinP2p,
     CosmosRest,
@@ -80,6 +81,7 @@ impl EndpointApi {
             Self::Insight => "insight",
             Self::KaspaRest => "kaspa-rest",
             Self::BchRestV2 => "bch-rest-v2",
+            Self::Bcmr => "bcmr",
             Self::Lightwalletd => "lightwalletd",
             Self::LitecoinP2p => "litecoin-p2p",
             Self::CosmosRest => "cosmos-rest",
@@ -389,6 +391,8 @@ pub fn endpoint_capability_options(
         IcpReplica => &[Broadcast, Verification, Staking],
         TrongridV1 => &[History, TokenHistory, TokenDiscovery],
         Nearblocks => &[History, TokenHistory, TokenDiscovery],
+        // How the issuer of a CashToken divides it.
+        Bcmr => &[TokenBalance],
         Fastnear => &[Staking],
         // A node's transaction index answers an address's history, where the
         // node keeps one; a node of the network another's stakes register on

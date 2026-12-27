@@ -12,12 +12,16 @@ use super::{
 };
 use crate::api::utxo::{Txid, UtxoInput};
 use crate::derivation::multisig::{MultisigPolicy, Place, UtxoMultisigScript};
+use crate::registry::cash_token::{CashToken, parse_category};
 use crate::send::account_utxo::valid_beside;
 use crate::send::p2sh_multisig::{self as p2sh, P2shSpend};
 use crate::send::payload::SignedPayload;
 use crate::send::psbt;
 use crate::send::stages::{ReviewWarning, UtxoPreparedInput, UtxoSendSource};
-use crate::service::send_stage::utxo::{FeePolicy, LeftOut, Unlisted, fee_or_static, select};
+use crate::service::send_stage::cash_tokens::covering;
+use crate::service::send_stage::utxo::{
+    FeePolicy, LeftOut, PaidInputs, Unlisted, fee_or_static, select,
+};
 use crate::store::state::{WalletSigning, WalletState};
 
 fn policy(wallet: &WalletState) -> Result<MultisigPolicy, SpectraBridgeError> {
@@ -61,7 +65,7 @@ pub(super) fn account(wallet: &WalletState) -> Result<MultisigAccount, SpectraBr
         }],
         warnings: Vec::new(),
         submission: MultisigScheme::SortedMulti.submission(),
-        pays_tokens: MultisigScheme::SortedMulti.pays_tokens(),
+        pays_tokens: MultisigScheme::SortedMulti.pays_tokens(wallet.chain_id),
         signer_rules: MultisigScheme::SortedMulti.signer_rules(),
         signer_sets: Vec::new(),
         signer_wallet_ids: Vec::new(),
@@ -82,7 +86,12 @@ pub(super) fn review(
     let decoded = psbt::decode(encoded)?;
     let mut review = psbt::review(&policy, wallet.chain_id, &decoded)?;
     change_within(&mut review, tracked);
-    Ok(session_review(&policy, review, encoded.to_string()))
+    Ok(session_review(
+        wallet.chain_id,
+        &policy,
+        review,
+        encoded.to_string(),
+    ))
 }
 
 /// A P2SH spend reviewed against the wallet's descriptor, its change
@@ -96,7 +105,7 @@ pub(super) fn review_p2sh(
     let mut review = p2sh::review(&policy, wallet.chain_id, spend)?;
     change_within(&mut review, tracked);
     let data = p2sh::encode(&policy, wallet.chain_id, spend)?;
-    Ok(session_review(&policy, review, data))
+    Ok(session_review(wallet.chain_id, &policy, review, data))
 }
 
 /// The warning that a session's transaction is valid on another network too,
@@ -123,7 +132,46 @@ fn change_within(review: &mut psbt::Review, tracked: [u32; 2]) {
     }
 }
 
-fn session_review(policy: &MultisigPolicy, review: psbt::Review, data: String) -> SessionReview {
+/// An output as a signer reads it. One that pays a CashToken is a payment of
+/// it, and the coin beside it says that it goes with the token; change that
+/// holds one is its coin, then the token.
+fn output_rows(chain: Chain, output: &psbt::ReviewedOutput) -> Vec<MultisigOutput> {
+    let mut coin = MultisigOutput {
+        address: output.address.clone(),
+        value: output.value.to_string(),
+        is_change: output.change.is_some(),
+        ..Default::default()
+    };
+    let Some(token) = &output.token else {
+        return vec![coin];
+    };
+    let token = MultisigOutput {
+        value: token.amount.to_string(),
+        asset: Some(token.identifier()),
+        ..coin.clone()
+    };
+    if output.change.is_some() {
+        return vec![coin, token];
+    }
+    coin.warnings.push(crate::error::LocalizableMessage::new(
+        "The token goes with %@ %@, which the recipient keeps.",
+        [
+            crate::amount::decimal::from_units(
+                u128::from(output.value),
+                u32::from(chain.native_decimals()),
+            ),
+            chain.coin_symbol().to_string(),
+        ],
+    ));
+    vec![token, coin]
+}
+
+fn session_review(
+    chain: Chain,
+    policy: &MultisigPolicy,
+    review: psbt::Review,
+    data: String,
+) -> SessionReview {
     SessionReview {
         change: None,
         transaction_id: review.txid.clone(),
@@ -133,26 +181,27 @@ fn session_review(policy: &MultisigPolicy, review: psbt::Review, data: String) -
         inputs: review
             .inputs
             .iter()
-            .map(|input| MultisigInput {
-                outpoint: input.outpoint.to_string(),
-                address: input.address.clone(),
-                value: input.value.to_string(),
-                signatures: input.signed_by.len() as u32,
-                ..Default::default()
+            .flat_map(|input| {
+                // The coin, then the CashToken the output holds.
+                let row = MultisigInput {
+                    outpoint: input.outpoint.to_string(),
+                    address: input.address.clone(),
+                    value: input.value.to_string(),
+                    signatures: input.signed_by.len() as u32,
+                    ..Default::default()
+                };
+                let token = input.token.as_ref().map(|token| MultisigInput {
+                    value: token.amount.to_string(),
+                    asset: Some(token.identifier()),
+                    ..row.clone()
+                });
+                std::iter::once(row).chain(token)
             })
             .collect(),
         outputs: review
             .outputs
             .iter()
-            .map(|output| MultisigOutput {
-                address: output.address.clone(),
-                value: output.value.to_string(),
-                is_change: output.change.is_some(),
-                data: None,
-                asset: None,
-                memo: None,
-                ..Default::default()
-            })
+            .flat_map(|output| output_rows(chain, output))
             .collect(),
         fee: review.fee.to_string(),
         sequence: None,
@@ -257,6 +306,28 @@ type Holdings = (
     std::collections::HashMap<bitcoin::OutPoint, (u64, Place)>,
     std::collections::HashMap<Vec<u8>, Place>,
 );
+
+/// The CashToken a Bitcoin Cash output's script field carries.
+fn token_of(field: &[u8]) -> Result<Option<CashToken>, SpectraBridgeError> {
+    Ok(CashToken::read(field)?.0)
+}
+
+/// The coin a reviewed input says it spends.
+fn spent_coin(
+    policy: &MultisigPolicy,
+    input: &psbt::ReviewedInput,
+) -> Result<UtxoInput, SpectraBridgeError> {
+    let script = policy.script_pubkey(input.place)?.into_bytes();
+    Ok(UtxoInput {
+        txid: input.outpoint.txid.into(),
+        vout: input.outpoint.vout,
+        value: input.value,
+        script_pubkey: match &input.token {
+            Some(token) => token.before(&script),
+            None => script,
+        },
+    })
+}
 
 /// The smallest output the network relays to `script`.
 fn dust(chain: Chain, script: &[u8]) -> Result<u64, SpectraBridgeError> {
@@ -436,13 +507,13 @@ impl WalletService {
             .map(|(source, place)| (source.address.clone(), *place))
             .collect();
         let mut held_outputs = std::collections::HashMap::new();
-        let (inputs, _) = self
+        let held = self
             .inputs_paying(
                 chain,
                 sources.into_iter().map(|(source, _)| source).collect(),
             )
             .await?;
-        for input in inputs {
+        for input in held.plain {
             let outpoint = bitcoin::OutPoint {
                 txid: input.utxo.txid.into(),
                 vout: input.utxo.vout,
@@ -453,7 +524,8 @@ impl WalletService {
     }
 
     /// The confirmed outputs the indexer lists at the addresses of the
-    /// inputs reviewed, and those of them the Ordinals indexer does not.
+    /// inputs reviewed, those that carry CashTokens among them, and those of
+    /// them the Ordinals indexer does not list.
     async fn listed_at_inputs(
         &self,
         wallet: &WalletState,
@@ -466,11 +538,18 @@ impl WalletService {
                 sources.push(multisig_source(wallet.chain_id, policy, input.place)?);
             }
         }
-        self.inputs_paying(wallet.chain_id, sources).await
+        let PaidInputs {
+            mut plain,
+            unlisted,
+            tokens,
+        } = self.inputs_paying(wallet.chain_id, sources).await?;
+        plain.extend(tokens);
+        Ok((plain, unlisted))
     }
 
     /// Every input still a confirmed output of its address, of the amount
-    /// reviewed: what an indexer says, not what the PSBT claims.
+    /// and CashToken reviewed: what an indexer says, not what the PSBT
+    /// claims.
     async fn psbt_inputs_unspent(
         &self,
         wallet: &WalletState,
@@ -486,12 +565,10 @@ impl WalletService {
             .map(|input| (input.outpoint.txid.into(), input.outpoint.vout))
             .collect();
         listed.extend(self.read_unlisted(&mut unlisted, &reviewed).await?);
-        let unspent: std::collections::HashSet<(bitcoin::Txid, u32, u64)> = listed
-            .into_iter()
-            .map(|input| (input.utxo.txid.into(), input.utxo.vout, input.utxo.value))
-            .collect();
+        let unspent: std::collections::HashSet<UtxoInput> =
+            listed.into_iter().map(|input| input.utxo).collect();
         for input in &review.inputs {
-            if !unspent.contains(&(input.outpoint.txid, input.outpoint.vout, input.value)) {
+            if !unspent.contains(&spent_coin(policy, input)?) {
                 return Err(SpectraBridgeError::invalid(
                     "An input is spent, unconfirmed or not of the amount the PSBT says; build it again.",
                 ));
@@ -503,8 +580,11 @@ impl WalletService {
     /// A PSBT paying `spend` from the wallet's confirmed outputs, largest
     /// first and none another open session spends, its change to the
     /// account's next change address, at the spend's fee rate or the
-    /// network's. With it, the block the newest coin it spends was confirmed
-    /// in.
+    /// network's. A CashToken is paid from the outputs that hold its
+    /// category, what is left of them back to the same change address, as a
+    /// single-key wallet's send pays one
+    /// ([`crate::send::cash_tokens::transfer_outputs`]). With it, the block
+    /// the newest coin it spends was confirmed in.
     pub(super) async fn create_psbt(
         &self,
         wallet: &WalletState,
@@ -520,21 +600,11 @@ impl WalletService {
                 "A PSBT cannot pay an MWEB address; pay its owner's transparent address.",
             ));
         }
-        let recipient = bitcoin::ScriptBuf::from(crate::send::account_utxo::recipient_script(
-            chain, to_address,
-        )?);
-        let amount = crate::amount::decimal::to_units(
-            spend.amount.trim(),
-            u32::from(chain.native_decimals()),
-        )
-        .and_then(|units| u64::try_from(units).ok())
-        .filter(|units| *units > 0)
-        .ok_or_else(|| SpectraBridgeError::invalid("Invalid amount"))?;
-        if amount < dust(chain, recipient.as_bytes())? {
-            return Err(SpectraBridgeError::invalid(
-                "The amount is below the network's dust threshold",
-            ));
+        let recipient = crate::send::account_utxo::recipient_script(chain, to_address)?;
+        if spend.asset.is_some() {
+            crate::send::cash_tokens::require_token_address(chain, to_address)?;
         }
+        let (token, units) = self.spent_units(wallet, spend).await?;
         // A P2SH network without a requested rate pays its static fee per
         // started kilobyte, as its ordinary sends do.
         let fee = FeePolicy::Multisig {
@@ -546,7 +616,16 @@ impl WalletService {
             }),
             account: policy.clone(),
         };
-        let change_script = policy.script_pubkey((1, 0))?;
+        let change_place = (
+            1,
+            u32::try_from(
+                self.keypool_state(wallet.id.clone(), chain)
+                    .await?
+                    .next_change_index,
+            )
+            .map_err(|_| SpectraBridgeError::failure("change index is out of range"))?,
+        );
+        let change_script = policy.script_pubkey(change_place)?;
         let change_dust = dust(chain, change_script.as_bytes())?;
         let pending: std::collections::HashSet<bitcoin::OutPoint> = self
             .multisig_open_sessions(&wallet.id)
@@ -559,7 +638,11 @@ impl WalletService {
             .iter()
             .map(|(source, place)| (source.address.clone(), *place))
             .collect();
-        let (mut listed, unlisted) = self
+        let PaidInputs {
+            plain: mut listed,
+            unlisted,
+            mut tokens,
+        } = self
             .inputs_paying(
                 chain,
                 sources.into_iter().map(|(source, _)| source).collect(),
@@ -568,17 +651,53 @@ impl WalletService {
         let mut left_out = LeftOut {
             signed: Default::default(),
             unlisted,
+            tokens: Vec::new(),
         };
         let outpoint = |input: &UtxoPreparedInput| bitcoin::OutPoint {
             txid: input.utxo.txid.into(),
             vout: input.utxo.vout,
         };
-        let payments = [(recipient.to_bytes(), amount)];
+        tokens.retain(|input| !pending.contains(&outpoint(input)));
+        // What must be spent; the payment and, of a token, the rest of it
+        // back to the account.
+        let (forced, payments) = match &token {
+            Some(token) => {
+                let id = parse_category(&token.contract)
+                    .ok_or_else(|| SpectraBridgeError::invalid("invalid CashToken category"))?;
+                let (forced, held) = covering(tokens, &id, units)
+                    .ok_or_else(crate::send::error::SendError::insufficient_funds)?;
+                let payments = crate::send::cash_tokens::transfer_outputs(
+                    chain,
+                    &token.contract,
+                    units,
+                    held,
+                    to_address,
+                    change_script.as_bytes(),
+                )?
+                .into_iter()
+                .map(|field| {
+                    let least = dust(chain, &field)?;
+                    Ok((field, least))
+                })
+                .collect::<Result<Vec<_>, SpectraBridgeError>>()?;
+                (forced, payments)
+            }
+            None => {
+                let amount = u64::try_from(units)
+                    .map_err(|_| SpectraBridgeError::invalid("Invalid amount"))?;
+                if amount < dust(chain, &recipient)? {
+                    return Err(SpectraBridgeError::invalid(
+                        "The amount is below the network's dust threshold",
+                    ));
+                }
+                (Vec::new(), vec![(recipient, amount)])
+            }
+        };
         let spend = self
             .select_reading_unlisted(&mut listed, &mut left_out, |mut coins| {
                 coins.retain(|input| !pending.contains(&outpoint(input)));
                 select(
-                    Vec::new(),
+                    forced.clone(),
                     coins,
                     &payments,
                     &fee,
@@ -603,33 +722,44 @@ impl WalletService {
             .collect();
         let coins: Vec<UtxoInput> = spend.inputs.into_iter().map(|input| input.utxo).collect();
         self.prove_coins(chain, &coins).await?;
-        let change = (spend.change > 0).then_some(spend.change);
-        let change_place = (
-            1,
-            u32::try_from(
-                self.keypool_state(wallet.id.clone(), chain)
-                    .await?
-                    .next_change_index,
-            )
-            .map_err(|_| SpectraBridgeError::failure("change index is out of range"))?,
-        );
-        let change = change.map(|value| (change_place, value));
+        // The first output pays the recipient; a token's second is the
+        // account's own.
+        let mut change = Vec::new();
+        let mut paid = Vec::new();
+        for (index, (field, value)) in payments.into_iter().enumerate() {
+            if index == 0 {
+                paid.push((bitcoin::ScriptBuf::from(field), value));
+            } else {
+                change.push((change_place, value, token_of(&field)?));
+            }
+        }
+        if spend.change > 0 {
+            change.push((change_place, spend.change, None));
+        }
         let body = match policy.script {
             UtxoMultisigScript::Wsh => SessionBody::Psbt {
                 psbt: psbt::encode(&psbt::build(
                     &policy,
                     &selected,
-                    &[(recipient, amount)],
-                    change,
+                    &paid,
+                    change.first().map(|(place, value, _)| (*place, *value)),
                 )?),
             },
-            UtxoMultisigScript::Sh => SessionBody::P2sh(p2sh::build(
-                &policy,
-                chain,
-                &selected,
-                &[(recipient, amount)],
-                change,
-            )?),
+            UtxoMultisigScript::Sh => {
+                let inputs = selected
+                    .into_iter()
+                    .zip(&coins)
+                    .map(|((outpoint, value, place), coin)| {
+                        let token = if chain.carries_cash_tokens() {
+                            token_of(&coin.script_pubkey)?
+                        } else {
+                            None
+                        };
+                        Ok((outpoint, p2sh::SpentInput::new(value, place, token)))
+                    })
+                    .collect::<Result<Vec<_>, SpectraBridgeError>>()?;
+                SessionBody::P2sh(p2sh::build(&policy, chain, inputs, &paid, &change)?)
+            }
         };
         Ok((body, self.agreed_newest_block(chain, &heights).await))
     }
@@ -661,15 +791,8 @@ impl WalletService {
         let coins = review
             .inputs
             .iter()
-            .map(|input| {
-                Ok(UtxoInput {
-                    txid: input.outpoint.txid.into(),
-                    vout: input.outpoint.vout,
-                    value: input.value,
-                    script_pubkey: policy.script_pubkey(input.place)?.into_bytes(),
-                })
-            })
-            .collect::<Result<Vec<_>, SpectraBridgeError>>()?;
+            .map(|input| spent_coin(&policy, input))
+            .collect::<Result<Vec<_>, _>>()?;
         self.prove_coins(stored.chain, &coins).await?;
         let mnemonic = crate::secrets::wallet::load_mnemonic(
             &*self.secrets()?,

@@ -38,6 +38,7 @@ pub mod algorand_indexer;
 pub mod aptos_indexer;
 pub mod aptos_rest;
 pub mod bch_rest_v2;
+pub(crate) mod bcmr;
 pub mod blockbook;
 pub mod blockcypher;
 pub mod blockscout;

@@ -19,12 +19,28 @@ fn number(vector: &serde_json::Value, field: &str) -> u64 {
 
 fn prepared(vector: &serde_json::Value) -> (Chain, PreparedCosmosTransaction) {
     let chain = Chain::parse(vector["chain"].as_str().unwrap()).unwrap();
-    let message = match vector["recipient"].as_str() {
-        Some(recipient) => CosmosMessage::Send {
-            recipient: recipient.into(),
-            amount: vector["amount"].as_str().unwrap().parse().unwrap(),
+    let amount = || vector["amount"].as_str().unwrap().parse().unwrap();
+    let validator = || vector["validator"].as_str().unwrap().to_string();
+    let message = match vector["action"].as_str() {
+        Some("delegate") => CosmosMessage::Delegate {
+            validator: validator(),
+            amount: amount(),
         },
-        None => CosmosMessage::WithdrawStakingRewards,
+        Some("undelegate") => CosmosMessage::Undelegate {
+            validator: validator(),
+            amount: amount(),
+        },
+        Some("withdraw_reward") => CosmosMessage::WithdrawReward {
+            validator: validator(),
+        },
+        Some(other) => panic!("{other}"),
+        None => match vector["recipient"].as_str() {
+            Some(recipient) => CosmosMessage::Send {
+                recipient: recipient.into(),
+                amount: amount(),
+            },
+            None => CosmosMessage::WithdrawStakingRewards,
+        },
     };
     let transaction = prepare(
         chain,
@@ -47,13 +63,14 @@ fn key(vector: &serde_json::Value) -> SecretKey {
     SecretKey::from_slice(&hex::decode(vector["private_key"].as_str().unwrap()).unwrap()).unwrap()
 }
 
-/// The bank transfers CosmJS writes, and the reward claim whose message
-/// Babylon's own client does.
+/// The bank transfers and the staking messages CosmJS writes, and the reward
+/// claim whose message Babylon's own client does.
 #[test]
 fn transactions_sign_to_the_bytes_and_hash_cosmjs_signs() {
     let claims = vectors_of("reward_claims");
-    assert!(!claims.is_empty());
-    for vector in vectors().into_iter().chain(claims) {
+    let stakes = vectors_of("stakes");
+    assert!(!claims.is_empty() && stakes.len() == 4);
+    for vector in vectors().into_iter().chain(stakes).chain(claims) {
         let (chain, transfer) = prepared(&vector);
         assert_eq!(
             transfer.chain_id,
@@ -153,4 +170,43 @@ fn a_simulation_carries_no_key_and_one_empty_signature() {
     let auth = proto::AuthInfo::decode(raw.auth_info_bytes.as_slice()).unwrap();
     assert!(auth.signer_infos[0].public_key.is_none());
     assert_eq!(auth.signer_infos[0].sequence, transfer.sequence);
+}
+
+/// A staking message names a validator of its own network and moves
+/// something, on a network whose stake is the module's: Babylon Genesis's is
+/// not.
+#[test]
+fn a_staking_message_the_network_would_refuse_is_not_built() {
+    use crate::derivation::cosmos::encode_address;
+    let hub = "cosmosvaloper1tehv5km5e9y706rc2gzk9yyun9dljjjnfslysu";
+    let built = |chain: Chain, message| {
+        let sender = encode_address(chain, &[5; 20]).unwrap();
+        prepare(
+            chain,
+            CosmosTerms {
+                sender: &sender,
+                message,
+                memo: "",
+                account_number: 1,
+                sequence: 1,
+                gas_limit: 1,
+                fee: 1,
+                timeout_height: 1,
+            },
+        )
+    };
+    let delegate = |validator: &str, amount| CosmosMessage::Delegate {
+        validator: validator.into(),
+        amount,
+    };
+    built(Chain::CosmosHub, delegate(hub, 1)).unwrap();
+    assert!(built(Chain::CosmosHub, delegate(hub, 0)).is_err());
+    assert!(built(Chain::CosmosHub, delegate(&hub.to_uppercase(), 1)).is_err());
+    assert!(built(Chain::Osmosis, delegate(hub, 1)).is_err());
+    let account = encode_address(Chain::CosmosHub, &[5; 20]).unwrap();
+    let paid = CosmosMessage::WithdrawReward { validator: account };
+    assert!(built(Chain::CosmosHub, paid).is_err());
+    let babylon = "bbnvaloper1qtzq2dx69pwftwykzn02nuesjp5sdpvpeacdp3";
+    crate::derivation::cosmos::decode_validator_address(Chain::Babylon, babylon).unwrap();
+    assert!(built(Chain::Babylon, delegate(babylon, 1)).is_err());
 }

@@ -8,7 +8,7 @@ use crate::derivation::import::{WalletImportCommit, WalletImportKind, WalletImpo
 use crate::secrets::backends::InMemorySecretStore;
 use wiremock::{Mock, MockServer, ResponseTemplate, matchers::any};
 
-const PASSWORD: &str = "monero-password";
+pub(in crate::service) const PASSWORD: &str = "monero-password";
 
 fn fixture() -> serde_json::Value {
     serde_json::from_str(include_str!(
@@ -17,7 +17,11 @@ fn fixture() -> serde_json::Value {
     .unwrap()
 }
 
-fn commit(chain: Chain, kind: WalletImportKind, name: &str) -> WalletImportCommit {
+pub(in crate::service) fn commit(
+    chain: Chain,
+    kind: WalletImportKind,
+    name: &str,
+) -> WalletImportCommit {
     WalletImportCommit {
         password: None,
         request: WalletImportRequest {
@@ -48,7 +52,9 @@ fn phrase(restore_height: u64) -> WalletImportCommit {
 }
 
 /// A service whose Monero daemon is `daemon`.
-async fn service(daemon: &MockServer) -> (Arc<WalletService>, crate::test_support::TempPath) {
+pub(in crate::service) async fn service(
+    daemon: &MockServer,
+) -> (Arc<WalletService>, crate::test_support::TempPath) {
     let service = WalletService::serving(vec![ChainEndpoints {
         capabilities: EndpointCapability::ALL.to_vec(),
         chain_id: Chain::Monero,
@@ -527,6 +533,7 @@ fn a_send_spends_the_fewest_outputs_that_cover_it_and_its_fee_bound() {
         .map(|output| LocalOutput {
             encoded: hex::encode(output.serialize()),
             key_image: None,
+            tx_key: String::new(),
             received_height: 0,
             spent: false,
         })

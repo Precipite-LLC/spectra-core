@@ -18,7 +18,7 @@
 //! reserved receive address found used is moved past.
 
 use super::*;
-use crate::api::utxo::PREFIX_TOKEN;
+use crate::registry::cash_token::PREFIX_TOKEN;
 
 pub use crate::wallet_db::AddressBranch;
 

@@ -160,3 +160,82 @@ fn foreign_signatures_and_unread_transactions_are_refused() {
     assert!(decode(&during).is_err());
     assert!(decode(&bytes[..bytes.len() - 1]).is_err());
 }
+
+/// A transfer of another coin, held in one object and in two, decodes as the
+/// SDK built it, and its members' signatures and their combination are the
+/// SDK's; one with an object swapped, dropped or added after them is another
+/// transaction, and one whose commands do anything else is not read.
+#[test]
+fn coin_transfers_decode_and_combine_as_the_sdk_does() {
+    let fixture = fixture();
+    let policy = policy(&fixture, &[1, 1, 2], 2);
+    let seed = crate::send::keys::Ed25519Seed::from_hex(
+        fixture["keys"][0]["secret_key"].as_str().unwrap(),
+    )
+    .unwrap();
+    let vectors = fixture["token_transfers"].as_array().unwrap();
+    assert_eq!(vectors.len(), 2);
+    for vector in vectors {
+        let base64 = &base64::engine::general_purpose::STANDARD;
+        let bytes = base64
+            .decode(vector["raw_base64"].as_str().unwrap())
+            .unwrap();
+        let transfer = decode(&bytes).unwrap();
+        assert_eq!(
+            transfer.amount.to_string(),
+            vector["amount"].as_str().unwrap()
+        );
+        let objects = vector["objects"].as_array().unwrap();
+        assert_eq!(
+            transfer
+                .tokens
+                .iter()
+                .map(|(id, version, digest)| (
+                    format!("0x{}", hex::encode(id)),
+                    version.to_string(),
+                    bs58::encode(digest).into_string()
+                ))
+                .collect::<Vec<_>>(),
+            objects
+                .iter()
+                .map(|object| {
+                    let text = |name: &str| object[name].as_str().unwrap().to_string();
+                    (text("objectId"), text("version"), text("digest"))
+                })
+                .collect::<Vec<_>>()
+        );
+        assert_eq!(transfer.gas.len(), 1);
+        assert_eq!(
+            transaction_digest(&bytes),
+            vector["digest"].as_str().unwrap()
+        );
+        let partial = vector["partial_signatures"].as_array().unwrap();
+        assert_eq!(sign_ed25519(&bytes, &seed), partial[0].as_str().unwrap());
+        let signatures: Vec<MemberSignature> = partial
+            .iter()
+            .map(|signature| {
+                member_signature(&policy, &bytes, signature.as_str().unwrap()).unwrap()
+            })
+            .collect();
+        assert_eq!(
+            base64.encode(combine(&policy, &signatures).unwrap()),
+            vector["combined_signature"].as_str().unwrap()
+        );
+        let mut other = transfer.clone();
+        other.tokens[0].1 += 1;
+        assert!(member_signature(&policy, &other.bytes(), partial[0].as_str().unwrap()).is_err());
+        // The transfer's recipient, by its input, is the last command's last
+        // byte but one: the amount's input in its place.
+        let end = encode_transfer_kind(
+            &transfer.recipient,
+            transfer.amount,
+            &coins(&transfer.tokens),
+        )
+        .len();
+        let mut elsewhere = bytes.clone();
+        assert_eq!(elsewhere[end - 2], 1);
+        elsewhere[end - 2] = 0;
+        assert!(decode(&elsewhere).is_err());
+        assert!(decode(&bytes[..end]).is_err());
+    }
+}

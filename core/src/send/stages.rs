@@ -21,6 +21,20 @@ pub(crate) struct UtxoPreparedInput {
     pub height: Option<u64>,
 }
 
+impl UtxoPreparedInput {
+    /// Whether the coin pays its source's script: with `tokens`, on a
+    /// network that carries CashTokens, behind any the coin holds.
+    pub(crate) fn pays_source(&self, tokens: bool) -> bool {
+        let field = self.utxo.script_pubkey.as_slice();
+        let script = if tokens {
+            crate::registry::cash_token::locking_script(field)
+        } else {
+            Some(field)
+        };
+        script == Some(self.source.script_pubkey.as_slice())
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub(crate) struct PreparedAccountUtxoTransaction {
     pub inputs: Vec<UtxoPreparedInput>,
@@ -1262,8 +1276,8 @@ impl StoredSend {
     }
 
     /// What the asset's rules do to the transfer, read from the payload as
-    /// the build reads it. A rune's send carries the least output to its
-    /// recipient, which its first output holds.
+    /// the build reads it. A rune's or a CashToken's send carries the least
+    /// output to its recipient, which its first output holds.
     fn expected_transfer_terms(&self) -> Option<AssetTransferTerms> {
         let decimals = self.request.token_decimals;
         match (&self.prepared, &self.request.contract_address, decimals) {
@@ -1389,6 +1403,10 @@ impl StoredSend {
             PreparedPayload::AccountTransfer(prepared) => match contract {
                 None => {
                     self.pays_as_reviewed(prepared)? && self.fee_exact(u128::from(prepared.fee))
+                }
+                Some(category) if chain.carries_cash_tokens() => {
+                    self.sends_cash_token_as_viewed(prepared, category, amount)?
+                        && self.fee_exact(u128::from(prepared.fee))
                 }
                 Some(rune) => {
                     self.sends_rune_as_viewed(prepared, rune, amount)?
@@ -1693,12 +1711,11 @@ impl StoredSend {
                             && prepared.amount == 0 =>
                     {
                         match prepared.call_data.as_slice() {
-                            [pallet, call, ..] => Some(super::substrate::asset_transfer_call(
+                            [pallet, call, ..] => Some(asset.call_data(
                                 crate::api::substrate_json_rpc::AssetTransferCall {
                                     pallet: *pallet,
                                     call: *call,
                                 },
-                                asset,
                             )),
                             _ => None,
                         }
@@ -1755,6 +1772,56 @@ impl StoredSend {
                 }
                 _ => false,
             })
+    }
+
+    /// Whether a CashToken's send is the view's: every token it spends is of
+    /// that category, the amount in its recipient's output first, the rest
+    /// in the wallet's, then at most change to the wallet.
+    fn sends_cash_token_as_viewed(
+        &self,
+        prepared: &super::account_utxo::PreparedAccountTransfer,
+        category: &str,
+        amount: u128,
+    ) -> Result<bool, SendError> {
+        use crate::registry::cash_token::{fungible_totals, parse_category};
+        let chain = self.view.chain_id;
+        let own = super::account_utxo::source_script(chain, &self.view.sender)?;
+        let spent = fungible_totals(
+            prepared
+                .inputs
+                .iter()
+                .map(|input| input.utxo.script_pubkey.as_slice()),
+        );
+        let (Some(spent), Some(id)) = (spent, parse_category(category)) else {
+            return Ok(false);
+        };
+        let (Some(held), 1) = (spent.get(&id), spent.len()) else {
+            return Ok(false);
+        };
+        let paid = super::cash_tokens::transfer_outputs(
+            chain,
+            category,
+            amount,
+            *held,
+            &self.view.recipient,
+            &own,
+        )?;
+        let fields: Vec<&[u8]> = prepared
+            .outputs
+            .iter()
+            .map(|(field, _)| field.as_slice())
+            .collect();
+        Ok(self.view.memo.is_none()
+            && self.view.additional_payments.is_empty()
+            && prepared.silent_payments.is_empty()
+            && fields
+                .strip_prefix(
+                    paid.iter()
+                        .map(Vec::as_slice)
+                        .collect::<Vec<_>>()
+                        .as_slice(),
+                )
+                .is_some_and(|rest| matches!(rest, []) || *rest == [own.as_slice()]))
     }
 
     /// Whether a Solana transfer's message is the one the view makes: SOL

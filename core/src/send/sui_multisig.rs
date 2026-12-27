@@ -1,7 +1,11 @@
-//! A Sui multisig account's transactions: a SUI transfer from the account's
-//! address, each member's signature over its intent digest gathered as
-//! data, verified against the member's key, and combined into one `MultiSig`
-//! signature once the members' weights meet the threshold.
+//! A Sui multisig account's transactions: a transfer of SUI, or of another
+//! coin the account holds in objects, from the account's address, each
+//! member's signature over its intent digest gathered as data, verified
+//! against the member's key, and combined into one `MultiSig` signature once
+//! the members' weights meet the threshold.
+//!
+//! A transfer of another coin names the objects it spends and not their
+//! type: which coin it pays, only the network says.
 //!
 //! A transaction read from elsewhere is decoded and encoded again as
 //! `send::sui` writes a transfer: one that does not come out byte for byte
@@ -14,41 +18,48 @@ use crate::derivation::primitives::ByteReader;
 use crate::derivation::primitives::blake2b;
 use crate::derivation::sui_multisig::{MULTISIG_FLAG, SuiMultisig, SuiScheme};
 use crate::send::error::SendError;
-use crate::send::leb128;
-use crate::send::sui::{GasCoin, encode_transfer};
+use crate::send::sui::{GasCoin, encode_transfer, encode_transfer_kind};
 
-/// A SUI transfer, decoded.
+/// An object by id, version and digest.
+pub(crate) type ObjectRef = ([u8; 32], u64, [u8; 32]);
+
+/// A transfer, decoded.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct SuiTransfer {
     pub sender: [u8; 32],
     pub recipient: [u8; 32],
     pub amount: u64,
-    /// The gas objects by id, version and digest; their balances are not
-    /// part of the transaction.
-    pub gas: Vec<([u8; 32], u64, [u8; 32])>,
+    /// The objects of the coin paid, none for SUI, which the gas objects
+    /// pay. No object's balance is part of the transaction.
+    pub tokens: Vec<ObjectRef>,
+    /// The gas objects.
+    pub gas: Vec<ObjectRef>,
     pub gas_price: u64,
     pub gas_budget: u64,
     /// The last epoch that can include it; `None` where none is the last.
     pub last_epoch: Option<u64>,
 }
 
+fn coins(objects: &[ObjectRef]) -> Vec<GasCoin> {
+    objects
+        .iter()
+        .map(|(id, version, digest)| GasCoin {
+            id: *id,
+            version: *version,
+            digest: *digest,
+            balance: 0,
+        })
+        .collect()
+}
+
 impl SuiTransfer {
     pub(crate) fn bytes(&self) -> Vec<u8> {
-        let coins: Vec<GasCoin> = self
-            .gas
-            .iter()
-            .map(|(id, version, digest)| GasCoin {
-                id: *id,
-                version: *version,
-                digest: *digest,
-                balance: 0,
-            })
-            .collect();
         encode_transfer(
             &self.sender,
             &self.recipient,
             self.amount,
-            &coins,
+            &coins(&self.tokens),
+            &coins(&self.gas),
             self.gas_price,
             self.gas_budget,
             self.last_epoch,
@@ -68,24 +79,30 @@ pub(crate) fn transaction_digest(bytes: &[u8]) -> String {
 }
 
 fn unread() -> SendError {
-    SendError::invalid("The transaction is not a SUI transfer as Spectra writes one.")
+    SendError::invalid("The transaction is not a transfer as Spectra writes one.")
 }
 
-impl<'a> ByteReader<'a, SendError> {
-    fn uleb(&mut self) -> Result<usize, SendError> {
-        let mut rest = self.rest();
-        let value = leb128::read(&mut rest).map_err(|_| unread())?;
-        self.take(self.rest().len() - rest.len())?;
-        usize::try_from(value).map_err(|_| unread())
+/// The most objects one transaction uses.
+const MAX_OBJECTS: usize = 256;
+
+fn object_ref(reader: &mut ByteReader<'_, SendError>) -> Result<ObjectRef, SendError> {
+    let (id, version) = (reader.array()?, reader.u64_le()?);
+    if reader.u8()? != 32 {
+        return Err(unread());
     }
+    Ok((id, version, reader.array()?))
 }
 
-/// `bytes` as a SUI transfer, refused unless encoding it again gives
-/// `bytes` byte for byte.
+/// `bytes` as a transfer, refused unless encoding it again gives `bytes`
+/// byte for byte.
 pub(crate) fn decode(bytes: &[u8]) -> Result<SuiTransfer, SendError> {
     let mut reader = ByteReader::new(bytes, |_| unread());
-    // The fixed head up to the amount.
-    if reader.take(5)? != [0, 0, 2, 0, 8] {
+    if reader.take(2)? != [0, 0] {
+        return Err(unread());
+    }
+    // The amount and the recipient, then the objects of the coin paid.
+    let inputs = reader.uleb()?;
+    if !(2..=2 + MAX_OBJECTS).contains(&inputs) || reader.take(2)? != [0, 8] {
         return Err(unread());
     }
     let amount = reader.u64_le()?;
@@ -93,22 +110,28 @@ pub(crate) fn decode(bytes: &[u8]) -> Result<SuiTransfer, SendError> {
         return Err(unread());
     }
     let recipient = reader.array()?;
-    if reader.take(17)? != [2, 2, 0, 1, 1, 0, 0, 1, 1, 3, 0, 0, 0, 0, 1, 1, 0] {
-        return Err(unread());
+    let mut tokens = Vec::with_capacity(inputs - 2);
+    for _ in 2..inputs {
+        if reader.take(2)? != [1, 0] {
+            return Err(unread());
+        }
+        tokens.push(object_ref(&mut reader)?);
     }
+    // The commands follow from the inputs, and are compared whole below.
+    let read = bytes.len() - reader.rest().len();
+    let commands = encode_transfer_kind(&recipient, amount, &coins(&tokens))
+        .len()
+        .checked_sub(read)
+        .ok_or_else(unread)?;
+    reader.take(commands)?;
     let sender = reader.array()?;
     let count = reader.uleb()?;
-    if count == 0 || count > 256 {
+    if count == 0 || count > MAX_OBJECTS {
         return Err(unread());
     }
     let mut gas = Vec::with_capacity(count);
     for _ in 0..count {
-        let id = reader.array()?;
-        let version = reader.u64_le()?;
-        if reader.take(1)? != [32] {
-            return Err(unread());
-        }
-        gas.push((id, version, reader.array()?));
+        gas.push(object_ref(&mut reader)?);
     }
     let _owner: [u8; 32] = reader.array()?;
     let gas_price = reader.u64_le()?;
@@ -122,6 +145,7 @@ pub(crate) fn decode(bytes: &[u8]) -> Result<SuiTransfer, SendError> {
         sender,
         recipient,
         amount,
+        tokens,
         gas,
         gas_price,
         gas_budget,

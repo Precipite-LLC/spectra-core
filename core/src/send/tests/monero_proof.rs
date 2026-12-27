@@ -380,39 +380,3 @@ fn the_official_wallet_s_reserve_proofs_check_to_what_it_found() {
         assert!(check_reserve_entries(&address, &twice).is_err());
     }
 }
-
-#[test]
-fn the_official_key_image_file_opens_with_the_view_key() {
-    let fixture = official();
-    let images = &fixture["key_images"];
-    let file = hex::decode(text(&images["file"])).unwrap();
-    let view = canonical(&key(text(&fixture["b"]["private_view_key"]))).unwrap();
-    let read = read_key_images(&file, &view).unwrap();
-    let address = mainnet(text(&fixture["b"]["address"]));
-    assert_eq!(read.spend, address.spend().compress().to_bytes());
-    assert_eq!(read.view, address.view().compress().to_bytes());
-    assert_eq!(u64::from(read.offset), images["offset"].as_u64().unwrap());
-    let signed = images["signed"].as_array().unwrap();
-    assert_eq!(read.images.len(), signed.len());
-    for ((image, sig), (official, output)) in read
-        .images
-        .iter()
-        .zip(signed.iter().zip(images["output_keys"].as_array().unwrap()))
-    {
-        assert_eq!(hex::encode(image), text(&official["key_image"]));
-        // Each export signs afresh: the file's signature and wallet-rpc's
-        // both hold for the output.
-        let rpc: Signature = hex::decode(text(&official["signature"]))
-            .unwrap()
-            .try_into()
-            .unwrap();
-        assert!(key_image_signed(&key(text(output)), image, sig));
-        assert!(key_image_signed(&key(text(output)), image, &rpc));
-    }
-    // Another view key, or a changed byte, and the file is refused.
-    assert!(read_key_images(&file, &(view + Scalar::ONE)).is_err());
-    let mut changed = file.clone();
-    let last = changed.len() - 70;
-    changed[last] ^= 1;
-    assert!(read_key_images(&changed, &view).is_err());
-}

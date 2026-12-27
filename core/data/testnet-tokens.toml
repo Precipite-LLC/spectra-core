@@ -654,6 +654,81 @@ chain_id = "0g-galileo"
 decimals = 18
 
 [[tokens]]
+id = "stable-testnet"
+symbol = "tUSDT0"
+name = "Test USDT0"
+coingecko_id = ""
+coinpaprika_id = ""
+color = "green"
+artwork_name = "usdt0"
+tags = ["stablecoin"]
+
+[[deployments]]
+token_id = "stable-testnet"
+chain_id = "stable-testnet"
+decimals = 18
+
+[[tokens]]
+id = "peaq-agung"
+symbol = "tPEAQ"
+name = "Test peaq"
+coingecko_id = ""
+coinpaprika_id = ""
+color = "indigo"
+artwork_name = "peaq"
+tags = []
+
+[[deployments]]
+token_id = "peaq-agung"
+chain_id = "peaq-agung"
+decimals = 18
+
+[[tokens]]
+id = "metis-sepolia"
+symbol = "tMETIS"
+name = "Test Metis"
+coingecko_id = ""
+coinpaprika_id = ""
+color = "teal"
+artwork_name = "metis"
+tags = []
+
+[[deployments]]
+token_id = "metis-sepolia"
+chain_id = "metis-sepolia"
+decimals = 18
+
+[[tokens]]
+id = "monad-testnet"
+symbol = "tMON"
+name = "Test Monad"
+coingecko_id = ""
+coinpaprika_id = ""
+color = "purple"
+artwork_name = "monad"
+tags = []
+
+[[deployments]]
+token_id = "monad-testnet"
+chain_id = "monad-testnet"
+decimals = 18
+
+[[tokens]]
+id = "opbnb-testnet"
+symbol = "tBNB"
+name = "Test BNB"
+coingecko_id = ""
+coinpaprika_id = ""
+color = "yellow"
+artwork_name = "bnb"
+tags = []
+
+[[deployments]]
+token_id = "opbnb-testnet"
+chain_id = "opbnb-testnet"
+decimals = 18
+
+[[tokens]]
 id = "tezos-shadownet"
 symbol = "tXTZ"
 name = "Test Tezos"
@@ -804,6 +879,11 @@ chain_id = "polygon-amoy"
 standard = "ERC-20"
 contract = "0x41e94eb019c0762f9bfcf9fb1e58725bfb0e7582"
 decimals = 6
+
+[[deployments]]
+token_id = "usd-coin-testnet"
+chain_id = "arc-testnet"
+decimals = 18
 
 [[deployments]]
 token_id = "usd-coin-testnet"

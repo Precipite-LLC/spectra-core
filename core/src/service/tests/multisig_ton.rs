@@ -9,6 +9,7 @@ use super::*;
 use crate::derivation::ton::TonWalletVersion;
 use crate::secrets::backends::InMemorySecretStore;
 use crate::secrets::wallet::store_seed_phrase;
+use crate::service::multisig::record_tests::track;
 use base64::engine::general_purpose::STANDARD;
 use serde_json::Value;
 use std::sync::Mutex;
@@ -65,9 +66,11 @@ struct Toncenter {
 }
 
 /// What the loopback's jetton contracts answer: the wallet the master names
-/// for any owner, and the owner, master and balance any jetton wallet names.
+/// for any owner, the decimals it states, and the owner, master and balance
+/// any jetton wallet names.
 struct JettonWallet {
     named: String,
+    decimals: u8,
     owner: String,
     master: String,
     balance: u128,
@@ -128,6 +131,7 @@ async fn toncenter() -> (MockServer, Arc<Mutex<Toncenter>>) {
         data: boc(&fixture()["multisig"]["data_at_next_order_seqno"]),
         jetton: JettonWallet {
             named: jetton_wallet(),
+            decimals: 6,
             owner: fixture()["multisig"]["raw"].as_str().unwrap().into(),
             master: MASTER.into(),
             balance: 1_500_000,
@@ -187,6 +191,8 @@ async fn toncenter() -> (MockServer, Arc<Mutex<Toncenter>>) {
                     )
                 }
                 "/v3/traces" => Some(json!({ "traces": live.traces })),
+                "/v3/jetton/masters" => Some(json!({"jetton_masters": [
+                    {"jetton_content": {"decimals": live.jetton.decimals.to_string()}}]})),
                 _ => None,
             };
             if let Some(answer) = indexed {
@@ -734,20 +740,9 @@ fn a_message_that_writes_many_signers_costs_what_its_cells_do() {
 async fn an_executing_approval_is_followed_through_the_contracts() {
     use crate::service::multisig::record_tests::{poll, record, refused_discard};
     use crate::store::persistence_models::TransactionFailure;
-    use crate::store::state::{AppSettingUpdate, StateCommand};
     use crate::store::wallet_domain::TransactionStatus;
     let (service, server, live, _database) = wallets().await;
-    service
-        .apply_state_command(StateCommand::SetAppSetting {
-            update: AppSettingUpdate::AddCustomEndpoint {
-                chain_id: Chain::Ton,
-                api: crate::api::endpoint::EndpointApi::ToncenterV3,
-                endpoint: format!("{}/v3", server.uri()),
-                capabilities: vec![EndpointCapability::Verification],
-            },
-        })
-        .await
-        .unwrap();
+    serve_index(&service, &server).await;
     let created = service
         .create_multisig("vault".into(), spend(1))
         .await
@@ -824,22 +819,6 @@ async fn an_executing_approval_is_followed_through_the_contracts() {
     assert_eq!(service.fetch_all_history_records().await.unwrap().len(), 1);
 }
 
-async fn track(service: &WalletService, contract: &str) {
-    service
-        .apply_state_command(crate::store::state::StateCommand::AddCustomToken {
-            standard: None,
-            chain_id: Chain::Ton,
-            symbol: "TEST".into(),
-            name: "Test".into(),
-            contract: contract.into(),
-            coingecko_id: String::new(),
-            coinpaprika_id: String::new(),
-            decimals: Some(6),
-        })
-        .await
-        .unwrap();
-}
-
 /// 1.5 of the jetton of [`MASTER`], to the fixture's destination.
 fn jetton_spend() -> MultisigSpend {
     MultisigSpend {
@@ -849,6 +828,26 @@ fn jetton_spend() -> MultisigSpend {
     }
 }
 
+/// Give `service` the index `server` also serves: a jetton's decimals and a
+/// message's trace.
+async fn serve_index(service: &WalletService, server: &MockServer) {
+    use crate::store::state::{AppSettingUpdate, StateCommand};
+    service
+        .apply_state_command(StateCommand::SetAppSetting {
+            update: AppSettingUpdate::AddCustomEndpoint {
+                chain_id: Chain::Ton,
+                api: crate::api::endpoint::EndpointApi::ToncenterV3,
+                endpoint: format!("{}/v3", server.uri()),
+                capabilities: vec![
+                    EndpointCapability::Verification,
+                    EndpointCapability::TokenBalance,
+                ],
+            },
+        })
+        .await
+        .unwrap();
+}
+
 /// The order a session's data hands on.
 fn order_of(session: &MultisigSession) -> Cell {
     let shared: Value = serde_json::from_str(&session.data).unwrap();
@@ -856,21 +855,24 @@ fn order_of(session: &MultisigSession) -> Cell {
 }
 
 /// A jetton order pays from the wallet the jetton's own master names for the
-/// multisig, once that wallet names the multisig and the master back and
-/// holds the amount, and the multisig the TON it attaches.
+/// multisig, once the master states the decimals the amount is scaled by,
+/// that wallet names the multisig and the master back and holds the amount,
+/// and the multisig the TON it attaches.
 #[tokio::test]
 async fn a_jetton_order_pays_from_the_multisigs_own_jetton_wallet() {
-    let (service, _server, live, _database) = wallets().await;
+    let (service, server, live, _database) = wallets().await;
+    serve_index(&service, &server).await;
     let create = || service.create_multisig("vault".into(), jetton_spend());
     let refusal = create().await.unwrap_err().to_string();
     assert!(
         refusal.contains("not a token this wallet tracks"),
         "{refusal}"
     );
-    track(&service, MASTER).await;
+    track(&service, Chain::Ton, MASTER, 6).await;
     let flat = Chain::Ton.static_fee_units().unwrap();
     let attached = u128::from(crate::send::ton::JETTON_ATTACHED_NANOTONS);
-    let gaps: [(fn(&mut Toncenter), &str); 4] = [
+    let gaps: [(fn(&mut Toncenter), &str); 5] = [
+        (|live| live.jetton.decimals = 9, "decimals do not match"),
         (
             |live| live.jetton.owner = format!("0:{}", "55".repeat(32)),
             "owner or master mismatch",
@@ -898,6 +900,7 @@ async fn a_jetton_order_pays_from_the_multisigs_own_jetton_wallet() {
         live.jetton.owner = fixture()["multisig"]["raw"].as_str().unwrap().into();
         live.jetton.master = MASTER.into();
         live.jetton.balance = 1_500_000;
+        live.jetton.decimals = 6;
     }
     let created = create().await.unwrap();
     assert_eq!(created.fee, (flat + attached).to_string());
@@ -934,8 +937,9 @@ async fn a_jetton_order_pays_from_the_multisigs_own_jetton_wallet() {
 /// signature.
 #[tokio::test]
 async fn an_imported_jetton_order_is_proven_before_it_is_shown() {
-    let (service, _server, live, _database) = wallets().await;
-    track(&service, MASTER).await;
+    let (service, server, live, _database) = wallets().await;
+    serve_index(&service, &server).await;
+    track(&service, Chain::Ton, MASTER, 6).await;
     let created = service
         .create_multisig("vault".into(), jetton_spend())
         .await
@@ -960,6 +964,7 @@ async fn an_imported_jetton_order_is_proven_before_it_is_shown() {
     let whole = |live: &mut Toncenter| {
         live.jetton = JettonWallet {
             named: jetton_wallet(),
+            decimals: 6,
             owner: fixture()["multisig"]["raw"].as_str().unwrap().into(),
             master: MASTER.into(),
             balance: 1_500_000,
@@ -1320,21 +1325,10 @@ fn jetton_trace(hash: &str, accounts: &[TonAccount], amount: u128) -> Value {
 #[tokio::test]
 async fn jetton_orders_and_changes_settle_on_what_they_do() {
     use crate::service::multisig::record_tests::{poll, record};
-    use crate::store::state::{AppSettingUpdate, StateCommand};
     use crate::store::wallet_domain::{TransactionKind, TransactionStatus};
     let (service, server, live, _database) = wallets().await;
-    track(&service, MASTER).await;
-    service
-        .apply_state_command(StateCommand::SetAppSetting {
-            update: AppSettingUpdate::AddCustomEndpoint {
-                chain_id: Chain::Ton,
-                api: crate::api::endpoint::EndpointApi::ToncenterV3,
-                endpoint: format!("{}/v3", server.uri()),
-                capabilities: vec![EndpointCapability::Verification],
-            },
-        })
-        .await
-        .unwrap();
+    track(&service, Chain::Ton, MASTER, 6).await;
+    serve_index(&service, &server).await;
     let [s0, _, s2] = signers();
     let multisig = account(fixture()["multisig"]["raw"].as_str().unwrap());
     let way = [

@@ -85,6 +85,12 @@ pub enum SendCommand {
     Inspect { transaction_id: String },
     /// Sign exactly the reviewed transaction and persist it without broadcasting.
     Sign(stages::SignArgs),
+    /// Write a view-only Monero wallet's reviewed transaction, for the wallet
+    /// that holds its spend key to sign on a device of its own.
+    ExportUnsigned(stages::ExportUnsignedArgs),
+    /// Take back a transaction `export-unsigned` wrote, signed: it is checked
+    /// against the one reviewed here, and saved without broadcasting.
+    ImportSigned(stages::ImportSignedArgs),
     /// Broadcast the same saved signed payload to explicitly selected endpoints.
     BroadcastSigned(stages::BroadcastArgs),
     /// Delete a transaction that will not be sent and give back the coins or
@@ -185,6 +191,8 @@ pub fn run(ctx: &Ctx, out: Out, command: SendCommand) -> CliResult<()> {
         SendCommand::List => stages::list(ctx, out),
         SendCommand::Inspect { transaction_id } => stages::inspect(ctx, out, transaction_id),
         SendCommand::Sign(args) => stages::sign(ctx, out, args),
+        SendCommand::ExportUnsigned(args) => stages::export_unsigned(ctx, out, args),
+        SendCommand::ImportSigned(args) => stages::import_signed(ctx, out, args),
         SendCommand::BroadcastSigned(args) => stages::broadcast(ctx, out, args),
         SendCommand::Discard {
             transaction_id,

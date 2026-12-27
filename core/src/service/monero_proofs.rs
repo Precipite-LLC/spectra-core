@@ -3,11 +3,12 @@
 //! wallet imports from the wallet that holds its spend key.
 use super::*;
 use crate::api::monero_daemon_rpc as rpc;
+use crate::send::monero_files as files;
 use crate::send::monero_local::{self, LocalWallet};
 use crate::send::monero_proof as proof;
 use ::monero_wallet::{
     WalletOutput,
-    address::{MoneroAddress, SubaddressIndex},
+    address::MoneroAddress,
     transaction::{Input, Pruned, Transaction},
 };
 use curve25519_dalek::{constants::ED25519_BASEPOINT_TABLE, scalar::Scalar};
@@ -73,38 +74,13 @@ fn output(encoded: &str) -> Result<WalletOutput, SpectraBridgeError> {
     WalletOutput::read(&mut hex::decode(encoded)?.as_slice()).map_err(SpectraBridgeError::failure)
 }
 
-/// `Hs("SubAddr\0" ‖ a ‖ account ‖ address)`, what a subaddress adds to the
-/// spend key; zero for the primary address.
-fn subaddress_secret(view: &[u8; 32], index: (u32, u32)) -> Scalar {
-    if index == (0, 0) {
-        return Scalar::ZERO;
-    }
-    let mut data = b"SubAddr\0".to_vec();
-    data.extend(view);
-    data.extend(index.0.to_le_bytes());
-    data.extend(index.1.to_le_bytes());
-    Scalar::from_bytes_mod_order(::monero_wallet::primitives::keccak256(data))
-}
-
-fn subaddress_index(output: &WalletOutput) -> (u32, u32) {
-    output
-        .subaddress()
-        .map_or((0, 0), |index| (index.account(), index.address()))
-}
-
 /// A wallet's keys: its view keys, and its spend key where it holds one.
-struct Keys {
-    view: crate::derivation::monero::ViewKeys,
-    spend: Option<Zeroizing<Scalar>>,
+pub(super) struct Keys {
+    pub view: crate::derivation::monero::ViewKeys,
+    pub spend: Option<Zeroizing<Scalar>>,
 }
 
 impl Keys {
-    fn view_scalar(&self) -> Result<Zeroizing<Scalar>, SpectraBridgeError> {
-        Option::<Scalar>::from(Scalar::from_canonical_bytes(*self.view.view))
-            .map(Zeroizing::new)
-            .ok_or_else(|| SpectraBridgeError::failure("Invalid Monero view key"))
-    }
-
     fn spend(&self) -> Result<&Scalar, SpectraBridgeError> {
         self.spend.as_deref().ok_or_else(|| {
             SpectraBridgeError::invalid("A view-only Monero wallet cannot make this proof")
@@ -115,7 +91,7 @@ impl Keys {
     /// integrated one) or a subaddress, whose view key is `a` times its
     /// spend key.
     fn owns(&self, address: &MoneroAddress) -> Result<bool, SpectraBridgeError> {
-        let view = self.view_scalar()?;
+        let view = self.view.scalar()?;
         let spend = address.spend().compress().to_bytes();
         Ok(spend == self.view.address.spend().compress().to_bytes()
             || (address.is_subaddress()
@@ -126,15 +102,9 @@ impl Keys {
     /// The spend secret of subaddress `index`, checked against the
     /// subaddress the view pair derives.
     fn subaddress_spend(&self, index: (u32, u32)) -> Result<Zeroizing<Scalar>, SpectraBridgeError> {
-        let secret = Zeroizing::new(self.spend()? + subaddress_secret(&self.view.view, index));
-        let expected = match SubaddressIndex::new(index.0, index.1) {
-            Some(index) => self
-                .view
-                .pair()?
-                .subaddress(self.view.address.network(), index)
-                .spend(),
-            None => self.view.address.spend(),
-        };
+        let view = self.view.scalar()?;
+        let secret = Zeroizing::new(self.spend()? + proof::subaddress_secret(&view, index));
+        let expected = self.view.address_at(index)?.spend();
         if (&*secret * ED25519_BASEPOINT_TABLE).compress().to_bytes()
             != expected.compress().to_bytes()
         {
@@ -165,7 +135,7 @@ impl Keys {
 impl WalletService {
     /// The wallet's keys: its spend key only when `password` unseals it, a
     /// view-only wallet never.
-    async fn monero_keys(
+    pub(super) async fn monero_keys(
         &self,
         wallet_id: &str,
         password: Option<&str>,
@@ -208,31 +178,23 @@ impl WalletService {
         Ok((chain, keys))
     }
 
-    /// The transactions `hashes` name, from the first of `chain`'s daemons
-    /// that holds them: a hash commits to the whole of its transaction, so
-    /// one daemon is enough where no more than that is read.
-    async fn monero_transactions(
-        &self,
-        chain: Chain,
-        hashes: &[[u8; 32]],
-    ) -> Result<Vec<Transaction<Pruned>>, SpectraBridgeError> {
-        let daemons = self.monero_daemons(chain).await?;
-        let placed = monero_local::first_daemon(&daemons, |daemon| async move {
-            Ok(rpc::placed_transactions(&daemon, hashes).await?)
-        })
-        .await?;
-        Ok(placed.into_iter().map(|(tx, _)| tx).collect())
-    }
-
-    /// [`Self::monero_transactions`], of one.
+    /// The transaction `txid`, from the first of `chain`'s daemons that
+    /// holds it: a hash commits to the whole of its transaction, so one
+    /// daemon is enough where no more than that is read.
     async fn monero_transaction(
         &self,
         chain: Chain,
         txid: &[u8; 32],
     ) -> Result<Transaction<Pruned>, SpectraBridgeError> {
-        self.monero_transactions(chain, &[*txid])
-            .await?
-            .pop()
+        let daemons = self.monero_daemons(chain).await?;
+        let placed = monero_local::first_daemon(&daemons, |daemon| async move {
+            Ok(rpc::placed_transactions(&daemon, &[*txid]).await?)
+        })
+        .await?;
+        placed
+            .into_iter()
+            .next()
+            .map(|(tx, _)| tx)
             .ok_or_else(|| SpectraBridgeError::failure("The daemon does not know this transaction"))
     }
 
@@ -319,7 +281,7 @@ impl WalletService {
                 _ => None,
             };
             let Some(signed) = signed else {
-                let view = keys.view_scalar()?;
+                let view = keys.view.scalar()?;
                 return Ok(proof::in_proof(
                     &txid_bytes,
                     tx.prefix(),
@@ -532,25 +494,18 @@ impl WalletService {
                 })
                 .transpose()?;
             let selected = reserve_outputs(&wallet, minimum)?;
-            let hashes: Vec<[u8; 32]> = selected.iter().map(|o| o.transaction()).collect();
-            let transactions = this.monero_transactions(chain, &hashes).await?;
-            let view = keys.view_scalar()?;
+            let view = keys.view.scalar()?;
             let mut outputs = Vec::with_capacity(selected.len());
             let mut indexes = std::collections::BTreeSet::from([(0, 0)]);
-            for (held, tx) in selected.iter().zip(&transactions) {
-                let index = subaddress_index(held);
-                indexes.insert(index);
-                let receiver = (&*keys.subaddress_spend(index)? * ED25519_BASEPOINT_TABLE)
-                    .compress()
-                    .to_bytes();
-                let tx_key = deriving_key(tx, held, &view, &receiver)?;
+            for (held, tx_key) in &selected {
+                indexes.insert(monero_local::index_of(held));
                 let secret = keys.output_secret(held)?;
                 let key = held.key().compress().to_bytes();
                 outputs.push(proof::ReserveOutput {
                     txid: held.transaction(),
                     index: held.index_in_transaction(),
                     key,
-                    tx_key,
+                    tx_key: *tx_key,
                     key_image: proof::key_image(&key, &secret),
                     secret,
                 });
@@ -643,11 +598,9 @@ impl WalletService {
                 ));
             }
             let (chain, keys) = this.monero_keys(&wallet_id, None, false).await?;
-            let view = keys.view_scalar()?;
-            let file = proof::read_key_images(&file, &view)?;
-            if file.spend != keys.view.address.spend().compress().to_bytes()
-                || file.view != keys.view.address.view().compress().to_bytes()
-            {
+            let view = keys.view.scalar()?;
+            let file = files::read_key_images(&file, &view)?;
+            if file.account != files::Account::of(&keys.view.address) {
                 return Err(SpectraBridgeError::invalid(
                     "These key images belong to another wallet",
                 ));
@@ -667,22 +620,27 @@ impl WalletService {
     }
 }
 
-/// The outputs a reserve proof covers: the wallet's unspent ones, as
-/// [`reserve_selection`] picks them.
+/// The outputs a reserve proof covers, each with the transaction key that
+/// derived it: the wallet's unspent ones, as [`reserve_selection`] picks
+/// them.
 fn reserve_outputs(
     wallet: &LocalWallet,
     minimum: Option<(u32, u64)>,
-) -> Result<Vec<WalletOutput>, SpectraBridgeError> {
+) -> Result<Vec<(WalletOutput, [u8; 32])>, SpectraBridgeError> {
     let mut unspent = wallet
         .outputs
         .iter()
         .filter(|o| !o.spent && o.key_image.is_some())
-        .map(|o| output(&o.encoded).map(Some))
-        .collect::<Result<Vec<_>, _>>()?;
+        .map(|o| {
+            let mut tx_key = [0; 32];
+            hex::decode_to_slice(&o.tx_key, &mut tx_key)?;
+            Ok(Some((output(&o.encoded)?, tx_key)))
+        })
+        .collect::<Result<Vec<_>, SpectraBridgeError>>()?;
     let held: Vec<(u32, u64)> = unspent
         .iter()
         .flatten()
-        .map(|o| (subaddress_index(o).0, o.commitment().amount))
+        .map(|(o, _)| (monero_local::index_of(o).0, o.commitment().amount))
         .collect();
     Ok(reserve_selection(&held, minimum)?
         .into_iter()
@@ -742,40 +700,6 @@ fn reserve_selection(
     Ok(selected)
 }
 
-/// The transaction key, torsion cleared, that derived `output` for the
-/// subaddress spend key `receiver`: a main key, else the output's
-/// additional key.
-fn deriving_key(
-    tx: &Transaction<Pruned>,
-    output: &WalletOutput,
-    view: &Scalar,
-    receiver: &[u8; 32],
-) -> Result<[u8; 32], SpectraBridgeError> {
-    let keys = proof::TransactionKeys::of(tx.prefix())?;
-    let index = output.index_in_transaction();
-    let key: curve25519_dalek::EdwardsPoint = output.key().into();
-    let candidates = keys.main.iter().chain(
-        keys.additional
-            .get(usize::try_from(index).unwrap_or(usize::MAX)),
-    );
-    for candidate in candidates {
-        let Some(point) = curve25519_dalek::edwards::CompressedEdwardsY(*candidate).decompress()
-        else {
-            continue;
-        };
-        let cleared = proof::clear_torsion(point);
-        let derivation = (view * cleared).mul_by_cofactor();
-        let shared = proof::output_shared_secret(&derivation, index);
-        let derived: curve25519_dalek::EdwardsPoint = key - &shared * ED25519_BASEPOINT_TABLE;
-        if derived.compress().to_bytes() == *receiver {
-            return Ok(cleared.compress().to_bytes());
-        }
-    }
-    Err(SpectraBridgeError::failure(
-        "No transaction key derives this Monero output",
-    ))
-}
-
 /// Give each output of `wallet` the key image the file signs for it, and
 /// count those found: record `n` belongs to output `offset + n` in the
 /// exporting wallet's order, which is the scan's unless the two wallets
@@ -783,7 +707,7 @@ fn deriving_key(
 /// output is matched against the others.
 fn match_key_images(
     wallet: &mut LocalWallet,
-    file: &proof::SignedKeyImages,
+    file: &files::SignedKeyImages,
 ) -> Result<u32, SpectraBridgeError> {
     let keys = wallet
         .outputs

@@ -169,3 +169,66 @@ fn foreign_signatures_and_unread_transactions_are_refused() {
     assert!(decode(&fungible).is_err());
     assert!(decode(&raw[..raw.len() - 1]).is_err());
 }
+
+/// A transfer of another coin type and one of a fungible asset decode as the
+/// SDK built them, name their token, and are signed and assembled as the SDK
+/// does; one whose call or token was changed is not the transfer signed, or
+/// is not read.
+#[test]
+fn token_transfers_decode_and_assemble_as_the_sdk_does() {
+    let fixture = fixture();
+    let policy = policy(&fixture);
+    let vectors = fixture["token_transfers"].as_array().unwrap();
+    assert_eq!(vectors.len(), 2);
+    for vector in vectors {
+        let name = vector["name"].as_str().unwrap();
+        let raw = hex::decode(vector["raw"].as_str().unwrap()).unwrap();
+        let transfer = decode(&raw).unwrap();
+        assert_eq!(
+            transfer.token.as_deref(),
+            vector["token"].as_str(),
+            "{name}"
+        );
+        assert_eq!(
+            transfer.amount.to_string(),
+            vector["amount"].as_str().unwrap()
+        );
+        let signatures: Vec<MemberSignature> = vector["signatures"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .enumerate()
+            .map(|(member, signature)| {
+                let signature = hex::decode(signature.as_str().unwrap()).unwrap();
+                member_signature(&policy, &transfer, member, &signature).unwrap()
+            })
+            .collect();
+        let signed = signed_transaction(&policy, &transfer, &signatures).unwrap();
+        assert_eq!(
+            hex::encode(&signed),
+            vector["signed_transaction"].as_str().unwrap(),
+            "{name}"
+        );
+        assert_eq!(
+            transaction_hash(&signed),
+            vector["transaction_hash"].as_str().unwrap()
+        );
+        let first = hex::decode(vector["signatures"][0].as_str().unwrap()).unwrap();
+        for token in [None, Some("0x7::other::Other".to_string())] {
+            let other = AptosTransfer {
+                token,
+                ..transfer.clone()
+            };
+            assert!(member_signature(&policy, &other, 0, &first).is_err());
+        }
+        // The function's account, the first byte of its module's name and the
+        // last of its own.
+        let module = if name == "coin" { 4 } else { 22 };
+        for place in [41, 74, 74 + module + "transfer".len()] {
+            let mut other = raw.clone();
+            other[place] ^= 1;
+            assert!(decode(&other).is_err(), "{name} {place}");
+        }
+        assert!(decode(&raw[..raw.len() - 1]).is_err());
+    }
+}

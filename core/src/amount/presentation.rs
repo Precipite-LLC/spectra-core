@@ -117,9 +117,48 @@ pub fn display_address(chain: crate::registry::Chain, address: String) -> String
     address
 }
 
+/// The form of a wallet's own `address` a sender of its tokens needs, where
+/// it is not the address itself: on Bitcoin Cash the token-aware CashAddr,
+/// which says that the wallet knows CashTokens and which a sender must insist
+/// on (CHIP-2022-02). It pays the same output, but some senders of the coin
+/// alone do not read it. `None` where one address serves both.
+#[uniffi::export]
+pub fn token_receive_address(chain: crate::registry::Chain, address: String) -> Option<String> {
+    crate::derivation::utxo_address::cash_token_address(chain, &address).ok()
+}
+
 #[cfg(test)]
 mod amount_text_tests {
-    use super::format_asset_amount;
+    use super::{format_asset_amount, token_receive_address};
+    use crate::registry::Chain;
+
+    /// A wallet is shown a second address only where its tokens need one.
+    #[test]
+    fn only_bitcoin_cash_receives_tokens_at_another_address() {
+        let shown = |chain, address: &str| token_receive_address(chain, address.into());
+        assert_eq!(
+            shown(
+                Chain::BitcoinCash,
+                "bitcoincash:qr6m7j9njldwwzlg9v7v53unlr4jkmx6eylep8ekg2"
+            )
+            .as_deref(),
+            Some("bitcoincash:zr6m7j9njldwwzlg9v7v53unlr4jkmx6eycnjehshe")
+        );
+        assert_eq!(
+            shown(
+                Chain::Litecoin,
+                "ltc1qw508d6qejxtdg4y5r3zarvary0c5xw7kgmn4n9"
+            ),
+            None
+        );
+        assert_eq!(
+            shown(
+                Chain::Ethereum,
+                "0x52908400098527886E0F7030069857D2E4169EE7"
+            ),
+            None
+        );
+    }
 
     #[test]
     fn a_large_balance_keeps_its_digits_and_a_dust_balance_says_so() {

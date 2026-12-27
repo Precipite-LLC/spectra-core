@@ -124,6 +124,42 @@ async fn transfer_gas_limit(
     gas_limit(used).ok_or_else(|| SpectraBridgeError::failure("Gas overflow"))
 }
 
+/// `message` from `sender`'s `account`, `chain` being at `height`, as a
+/// transaction ready to review: with no memo, the gas a node's simulation
+/// calls for, at most `max_gas`, its fee at the network's price, and a
+/// send's lifetime.
+pub(in crate::service) async fn priced_transaction(
+    client: &CosmosClient,
+    chain: Chain,
+    sender: &str,
+    account: CosmosAccount,
+    height: u64,
+    message: CosmosMessage,
+    max_gas: u64,
+) -> Result<PreparedCosmosTransaction, SpectraBridgeError> {
+    let timeout_height = height + chain.cosmos_timeout_blocks()?;
+    let terms = |gas_limit: u64, fee: u128| CosmosTerms {
+        sender,
+        message: message.clone(),
+        memo: "",
+        account_number: account.account_number,
+        sequence: account.sequence,
+        gas_limit,
+        fee,
+        timeout_height,
+    };
+    let unpriced = crate::send::cosmos::prepare(chain, terms(max_gas, 0))?;
+    let used = client.simulate(&unpriced.simulation_bytes()).await?;
+    if used > max_gas {
+        return Err(SpectraBridgeError::failure(format!(
+            "The node says this transaction uses {used} gas, above the {max_gas} Spectra pays for at most"
+        )));
+    }
+    let limit = gas_limit(used).ok_or_else(|| SpectraBridgeError::failure("Gas overflow"))?;
+    let fee = fee_for(gas_prices(client, chain).await?.paid, limit)?;
+    Ok(crate::send::cosmos::prepare(chain, terms(limit, fee))?)
+}
+
 impl WalletService {
     async fn cosmos_client(
         &self,
@@ -201,7 +237,7 @@ impl WalletService {
     /// Recheck a prepared transaction against the chain: the same network and
     /// account, the sequence still next, the coin to pay for it, and a
     /// timeout height still ahead.
-    pub(super) async fn validate_cosmos_state(
+    pub(in crate::service) async fn validate_cosmos_state(
         &self,
         chain: Chain,
         stored: &StoredSend,

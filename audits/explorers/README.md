@@ -4,7 +4,8 @@ Each network's built-in explorer and the newest check of its address page:
 the page was fetched with a browser user agent, following redirects, for an
 address the CLI derived on that network, and a page refused by bot protection
 was opened in a browser where it allowed it. Transaction pages have not been
-checked.
+checked, but for the test networks checked on 2026-12-26, whose transaction
+page answered as their address page did.
 
 [explorers.json](explorers.json) holds each checked URL and its result.
 
@@ -124,6 +125,12 @@ checked.
 | Osmosis Testnet (`osmosis-testnet`) | Mintscan | — | not checked |
 | Injective Testnet (`injective-testnet`) | Mintscan | — | not checked |
 | 0G Galileo (`0g-galileo`) | 0G Chainscan | — | not checked |
+| Stable Testnet (`stable-testnet`) | Stablescan | 200 | 2026-12-26 |
+| Arc Testnet (`arc-testnet`) | Arc Explorer | 200 | 2026-12-26 |
+| peaq Agung (`peaq-agung`) | Subscan | 200 | 2026-12-26 |
+| Metis Sepolia (`metis-sepolia`) | Metis Explorer | 200 | 2026-12-26 |
+| Monad Testnet (`monad-testnet`) | Monadscan | 403 (not confirmed live: bot protection refused the probe and a browser alike) | 2026-12-26 |
+| opBNB Testnet (`opbnb-testnet`) | opBNBScan | 200 | 2026-12-26 |
 | Tezos Shadownet (`tezos-shadownet`) | TzKT | — | not checked |
 | Algorand TestNet (`algorand-testnet`) | Lora | — | not checked |
 | Hedera Testnet (`hedera-testnet`) | HashScan | — | not checked |

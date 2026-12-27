@@ -1,0 +1,409 @@
+{
+  "provenance": "CHIP-2022-02 (cashtokens/cashtokens, readme.md): its token prefix and token-aware CashAddress test vectors",
+  "valid": [
+    {
+      "name": "no NFT; 1 fungible",
+      "prefix": "efbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb1001"
+    },
+    {
+      "name": "no NFT; 252 fungible",
+      "prefix": "efbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb10fc"
+    },
+    {
+      "name": "no NFT; 253 fungible",
+      "prefix": "efbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb10fdfd00"
+    },
+    {
+      "name": "no NFT; 9223372036854775807 fungible",
+      "prefix": "efbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb10ffffffffffffffff7f"
+    },
+    {
+      "name": "0-byte immutable NFT; 0 fungible",
+      "prefix": "efbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb20"
+    },
+    {
+      "name": "0-byte immutable NFT; 1 fungible",
+      "prefix": "efbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb3001"
+    },
+    {
+      "name": "0-byte immutable NFT; 253 fungible",
+      "prefix": "efbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb30fdfd00"
+    },
+    {
+      "name": "0-byte immutable NFT; 9223372036854775807 fungible",
+      "prefix": "efbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb30ffffffffffffffff7f"
+    },
+    {
+      "name": "1-byte immutable NFT; 0 fungible",
+      "prefix": "efbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb6001cc"
+    },
+    {
+      "name": "1-byte immutable NFT; 252 fungible",
+      "prefix": "efbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb7001ccfc"
+    },
+    {
+      "name": "2-byte immutable NFT; 253 fungible",
+      "prefix": "efbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb7002ccccfdfd00"
+    },
+    {
+      "name": "10-byte immutable NFT; 65535 fungible",
+      "prefix": "efbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb700accccccccccccccccccccfdffff"
+    },
+    {
+      "name": "40-byte immutable NFT; 65536 fungible",
+      "prefix": "efbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb7028ccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccfe00000100"
+    },
+    {
+      "name": "0-byte, mutable NFT; 0 fungible",
+      "prefix": "efbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb21"
+    },
+    {
+      "name": "0-byte, mutable NFT; 4294967295 fungible",
+      "prefix": "efbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb31feffffffff"
+    },
+    {
+      "name": "1-byte, mutable NFT; 0 fungible",
+      "prefix": "efbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb6101cc"
+    },
+    {
+      "name": "1-byte, mutable NFT; 4294967296 fungible",
+      "prefix": "efbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb7101ccff0000000001000000"
+    },
+    {
+      "name": "2-byte, mutable NFT; 9223372036854775807 fungible",
+      "prefix": "efbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb7102ccccffffffffffffffff7f"
+    },
+    {
+      "name": "10-byte, mutable NFT; 1 fungible",
+      "prefix": "efbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb710acccccccccccccccccccc01"
+    },
+    {
+      "name": "40-byte, mutable NFT; 252 fungible",
+      "prefix": "efbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb7128ccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccfc"
+    },
+    {
+      "name": "0-byte, minting NFT; 0 fungible",
+      "prefix": "efbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb22"
+    },
+    {
+      "name": "0-byte, minting NFT; 253 fungible",
+      "prefix": "efbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb32fdfd00"
+    },
+    {
+      "name": "1-byte, minting NFT; 0 fungible",
+      "prefix": "efbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb6201cc"
+    },
+    {
+      "name": "1-byte, minting NFT; 65535 fungible",
+      "prefix": "efbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb7201ccfdffff"
+    },
+    {
+      "name": "2-byte, minting NFT; 65536 fungible",
+      "prefix": "efbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb7202ccccfe00000100"
+    },
+    {
+      "name": "10-byte, minting NFT; 4294967297 fungible",
+      "prefix": "efbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb720accccccccccccccccccccff0100000001000000"
+    },
+    {
+      "name": "40-byte, minting NFT; 9223372036854775807 fungible",
+      "prefix": "efbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb7228ccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccffffffffffffffff7f"
+    }
+  ],
+  "reserved": [
+    {
+      "name": "41-byte immutable NFT; 65536 fungible",
+      "prefix": "efbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb7029ccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccfe00000100"
+    },
+    {
+      "name": "41-byte, mutable NFT; 252 fungible",
+      "prefix": "efbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb7129ccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccfc"
+    },
+    {
+      "name": "41-byte, minting NFT; 9223372036854775807 fungible",
+      "prefix": "efbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb7229ccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccffffffffffffffff7f"
+    },
+    {
+      "name": "253-byte, immutable NFT; 0 fungible",
+      "prefix": "efbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb60fdfd00cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc"
+    }
+  ],
+  "invalid": [
+    {
+      "name": "Token prefix must encode at least one token",
+      "prefix": "efbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb00"
+    },
+    {
+      "name": "Token prefix must encode at least one token (0 fungible)",
+      "prefix": "efbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb1000"
+    },
+    {
+      "name": "Token prefix requires a token category ID",
+      "prefix": "ef"
+    },
+    {
+      "name": "Token category IDs must be 32 bytes",
+      "prefix": "efbbbbbbbb1001"
+    },
+    {
+      "name": "Missing token bitfield",
+      "prefix": "efbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+    },
+    {
+      "name": "Token bitfield sets reserved bit",
+      "prefix": "efbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb9001"
+    },
+    {
+      "name": "Unknown capability (0-byte NFT, capability 3)",
+      "prefix": "efbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb23"
+    },
+    {
+      "name": "Has commitment length without NFT (1 fungible)",
+      "prefix": "efbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb5001"
+    },
+    {
+      "name": "Prefix encodes a capability without an NFT",
+      "prefix": "efbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb1101"
+    },
+    {
+      "name": "Commitment length must be specified (immutable token)",
+      "prefix": "efbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb60"
+    },
+    {
+      "name": "Commitment length must be specified (mutable token)",
+      "prefix": "efbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb61"
+    },
+    {
+      "name": "Commitment length must be specified (minting token)",
+      "prefix": "efbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb62"
+    },
+    {
+      "name": "Commitment length must be minimally-encoded",
+      "prefix": "efbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb60fd0100cc"
+    },
+    {
+      "name": "If specified, commitment length must be greater than 0",
+      "prefix": "efbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb6000"
+    },
+    {
+      "name": "Not enough bytes remaining in locking bytecode to satisfy commitment length (0/1 bytes)",
+      "prefix": "efbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb6001"
+    },
+    {
+      "name": "Not enough bytes remaining in locking bytecode to satisfy commitment length (mutable token, 0/1 bytes)",
+      "prefix": "efbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb6101"
+    },
+    {
+      "name": "Not enough bytes remaining in locking bytecode to satisfy commitment length (mutable token, 1/2 bytes)",
+      "prefix": "efbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb6102cc"
+    },
+    {
+      "name": "Not enough bytes remaining in locking bytecode to satisfy commitment length (minting token, 1/2 bytes)",
+      "prefix": "efbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb6202cc"
+    },
+    {
+      "name": "Not enough bytes remaining in locking bytecode to satisfy token amount (no NFT, 1-byte amount)",
+      "prefix": "efbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb10"
+    },
+    {
+      "name": "Not enough bytes remaining in locking bytecode to satisfy token amount (no NFT, 2-byte amount)",
+      "prefix": "efbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb10fd00"
+    },
+    {
+      "name": "Not enough bytes remaining in locking bytecode to satisfy token amount (no NFT, 4-byte amount)",
+      "prefix": "efbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb10fe000000"
+    },
+    {
+      "name": "Not enough bytes remaining in locking bytecode to satisfy token amount (no NFT, 8-byte amount)",
+      "prefix": "efbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb10ff00000000000000"
+    },
+    {
+      "name": "Not enough bytes remaining in locking bytecode to satisfy token amount (immutable NFT, 1-byte amount)",
+      "prefix": "efbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb7001cc"
+    },
+    {
+      "name": "Not enough bytes remaining in locking bytecode to satisfy token amount (immutable NFT, 2-byte amount)",
+      "prefix": "efbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb7001ccfd00"
+    },
+    {
+      "name": "Not enough bytes remaining in locking bytecode to satisfy token amount (immutable NFT, 4-byte amount)",
+      "prefix": "efbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb7001ccfe000000"
+    },
+    {
+      "name": "Not enough bytes remaining in locking bytecode to satisfy token amount (immutable NFT, 8-byte amount)",
+      "prefix": "efbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb7001ccff00000000000000"
+    },
+    {
+      "name": "Token amount must be specified",
+      "prefix": "efbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb30"
+    },
+    {
+      "name": "If specified, token amount must be greater than 0 (no NFT)",
+      "prefix": "efbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb1000"
+    },
+    {
+      "name": "If specified, token amount must be greater than 0 (0-byte NFT)",
+      "prefix": "efbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb3000"
+    },
+    {
+      "name": "Token amount must be minimally-encoded",
+      "prefix": "efbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb10fd0100"
+    },
+    {
+      "name": "Token amount (9223372036854775808) may not exceed 9223372036854775807",
+      "prefix": "efbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb30ff0000000000000080"
+    }
+  ],
+  "addresses": [
+    {
+      "address": "bitcoincash:qr7fzmep8g7h7ymfxy74lgc0v950j3r2959lhtxxsl",
+      "type": 0,
+      "hash": "fc916f213a3d7f1369313d5fa30f6168f9446a2d"
+    },
+    {
+      "address": "bitcoincash:zr7fzmep8g7h7ymfxy74lgc0v950j3r295z4y4gq0v",
+      "type": 2,
+      "hash": "fc916f213a3d7f1369313d5fa30f6168f9446a2d"
+    },
+    {
+      "address": "bchtest:qr7fzmep8g7h7ymfxy74lgc0v950j3r295pdnvy3hr",
+      "type": 0,
+      "hash": "fc916f213a3d7f1369313d5fa30f6168f9446a2d"
+    },
+    {
+      "address": "bchtest:zr7fzmep8g7h7ymfxy74lgc0v950j3r295x8qj2hgs",
+      "type": 2,
+      "hash": "fc916f213a3d7f1369313d5fa30f6168f9446a2d"
+    },
+    {
+      "address": "bitcoincash:qpagr634w55t4wp56ftxx53xukhqgl24yse53qxdge",
+      "type": 0,
+      "hash": "7a81ea357528bab834d256635226e5ae047d5524"
+    },
+    {
+      "address": "bitcoincash:zpagr634w55t4wp56ftxx53xukhqgl24ys77z7gth2",
+      "type": 2,
+      "hash": "7a81ea357528bab834d256635226e5ae047d5524"
+    },
+    {
+      "address": "bitcoincash:qq9l9e2dgkx0hp43qm3c3h252e9euugrfc6vlt3r9e",
+      "type": 0,
+      "hash": "0bf2e54d458cfb86b106e388dd54564b9e71034e"
+    },
+    {
+      "address": "bitcoincash:zq9l9e2dgkx0hp43qm3c3h252e9euugrfcaxv4l962",
+      "type": 2,
+      "hash": "0bf2e54d458cfb86b106e388dd54564b9e71034e"
+    },
+    {
+      "address": "bitcoincash:qre24q38ghy6k3pegpyvtxahu8q8hqmxmqqn28z85p",
+      "type": 0,
+      "hash": "f2aa822745c9ab44394048c59bb7e1c07b8366d8"
+    },
+    {
+      "address": "bitcoincash:zre24q38ghy6k3pegpyvtxahu8q8hqmxmq8eeevptj",
+      "type": 2,
+      "hash": "f2aa822745c9ab44394048c59bb7e1c07b8366d8"
+    },
+    {
+      "address": "bitcoincash:qz7xc0vl85nck65ffrsx5wvewjznp9lflgktxc5878",
+      "type": 0,
+      "hash": "bc6c3d9f3d278b6a8948e06a399974853097e9fa"
+    },
+    {
+      "address": "bitcoincash:zz7xc0vl85nck65ffrsx5wvewjznp9lflg3p4x6pp5",
+      "type": 2,
+      "hash": "bc6c3d9f3d278b6a8948e06a399974853097e9fa"
+    },
+    {
+      "address": "bitcoincash:ppawqn2h74a4t50phuza84kdp3794pq3ccvm92p8sh",
+      "type": 1,
+      "hash": "7ae04d57f57b55d1e1bf05d3d6cd0c7c5a8411c6"
+    },
+    {
+      "address": "bitcoincash:rpawqn2h74a4t50phuza84kdp3794pq3cct3k50p0y",
+      "type": 3,
+      "hash": "7ae04d57f57b55d1e1bf05d3d6cd0c7c5a8411c6"
+    },
+    {
+      "address": "bitcoincash:pqv53dwyatxse2xh7nnlqhyr6ryjgfdtagkd4vc388",
+      "type": 1,
+      "hash": "1948b5c4eacd0ca8d7f4e7f05c83d0c92425abea"
+    },
+    {
+      "address": "bitcoincash:rqv53dwyatxse2xh7nnlqhyr6ryjgfdtag38xjkhc5",
+      "type": 3,
+      "hash": "1948b5c4eacd0ca8d7f4e7f05c83d0c92425abea"
+    },
+    {
+      "address": "bitcoincash:prseh0a4aejjcewhc665wjqhppgwrz2lw5txgn666a",
+      "type": 1,
+      "hash": "e19bbfb5ee652c65d7c6b54748170850e1895f75"
+    },
+    {
+      "address": "bitcoincash:rrseh0a4aejjcewhc665wjqhppgwrz2lw5vvmd5u9w",
+      "type": 3,
+      "hash": "e19bbfb5ee652c65d7c6b54748170850e1895f75"
+    },
+    {
+      "address": "bitcoincash:pzltaslh7xnrsxeqm7qtvh0v53n3gfk0v5wwf6d7j4",
+      "type": 1,
+      "hash": "bebec3f7f1a6381b20df80b65deca4671426cf65"
+    },
+    {
+      "address": "bitcoincash:rzltaslh7xnrsxeqm7qtvh0v53n3gfk0v5fy6yrcdx",
+      "type": 3,
+      "hash": "bebec3f7f1a6381b20df80b65deca4671426cf65"
+    },
+    {
+      "address": "bitcoincash:pvqqqqqqqqqqqqqqqqqqqqqqzg69v7ysqqqqqqqqqqqqqqqqqqqqqpkp7fqn0",
+      "type": 1,
+      "hash": "0000000000000000000000000000123456789000000000000000000000000000"
+    },
+    {
+      "address": "bitcoincash:rvqqqqqqqqqqqqqqqqqqqqqqzg69v7ysqqqqqqqqqqqqqqqqqqqqqn9alsp2y",
+      "type": 3,
+      "hash": "0000000000000000000000000000123456789000000000000000000000000000"
+    },
+    {
+      "address": "bitcoincash:pdzyg3zyg3zyg3zyg3zyg3zyg3zyg3zyg3zyg3zyg3zyg3zyg3zyg3jh2p5nn",
+      "type": 1,
+      "hash": "4444444444444444444444444444444444444444444444444444444444444444"
+    },
+    {
+      "address": "bitcoincash:rdzyg3zyg3zyg3zyg3zyg3zyg3zyg3zyg3zyg3zyg3zyg3zyg3zygrpttc42c",
+      "type": 3,
+      "hash": "4444444444444444444444444444444444444444444444444444444444444444"
+    },
+    {
+      "address": "bitcoincash:pwyg3zyg3zyg3zyg3zyg3zyg3zyg3zyg3zyg3zyg3zyg3zyg3zygsh3sujgcr",
+      "type": 1,
+      "hash": "8888888888888888888888888888888888888888888888888888888888888888"
+    },
+    {
+      "address": "bitcoincash:rwyg3zyg3zyg3zyg3zyg3zyg3zyg3zyg3zyg3zyg3zyg3zyg3zygs9zvatfpg",
+      "type": 3,
+      "hash": "8888888888888888888888888888888888888888888888888888888888888888"
+    },
+    {
+      "address": "bitcoincash:p0xvenxvenxvenxvenxvenxvenxvenxvenxvenxvenxvenxvenxvcm6gz4t77",
+      "type": 1,
+      "hash": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc"
+    },
+    {
+      "address": "bitcoincash:r0xvenxvenxvenxvenxvenxvenxvenxvenxvenxvenxvenxvenxvcff5rv284",
+      "type": 3,
+      "hash": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc"
+    },
+    {
+      "address": "bitcoincash:p0llllllllllllllllllllllllllllllllllllllllllllllllll7x3vthu35",
+      "type": 1,
+      "hash": "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff"
+    },
+    {
+      "address": "bitcoincash:r0llllllllllllllllllllllllllllllllllllllllllllllllll75zs2wagl",
+      "type": 3,
+      "hash": "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff"
+    }
+  ]
+}

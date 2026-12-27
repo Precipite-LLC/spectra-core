@@ -51,27 +51,46 @@ pub(crate) fn address_from_public_key(
 /// network's own prefix and a classic bech32 checksum (bech32m is another
 /// checksum, which no Cosmos address uses), and is written in one case.
 pub(crate) fn decode_address(chain: Chain, address: &str) -> Result<Vec<u8>, DerivationError> {
-    let network = chain.cosmos_network()?;
-    let invalid = || {
+    let hrp = chain.cosmos_network()?.hrp;
+    decode_under(hrp, address).ok_or_else(|| {
         DerivationError::refused(
             "Not a %@ address.",
             [chain.chain_display_name().to_string()],
         )
-    };
+    })
+}
+
+/// The bytes a validator's operator address on `chain` names: an account's,
+/// under the network's prefix and `valoper`. Refused in any case but lower,
+/// the one a node writes and matches.
+pub(crate) fn decode_validator_address(
+    chain: Chain,
+    address: &str,
+) -> Result<Vec<u8>, DerivationError> {
+    let hrp = format!("{}valoper", chain.cosmos_network()?.hrp);
+    decode_under(&hrp, address)
+        .filter(|_| !address.chars().any(|c| c.is_ascii_uppercase()))
+        .ok_or_else(|| {
+            DerivationError::refused(
+                "Not a %@ validator address.",
+                [chain.chain_display_name().to_string()],
+            )
+        })
+}
+
+/// The account bytes `address` holds under the prefix `hrp`.
+fn decode_under(hrp: &str, address: &str) -> Option<Vec<u8>> {
     if address.chars().any(|c| c.is_ascii_uppercase())
         && address.chars().any(|c| c.is_ascii_lowercase())
     {
-        return Err(invalid());
+        return None;
     }
-    let checked = CheckedHrpstring::new::<Bech32>(address).map_err(|_| invalid())?;
-    if !checked.hrp().as_str().eq_ignore_ascii_case(network.hrp) {
-        return Err(invalid());
+    let checked = CheckedHrpstring::new::<Bech32>(address).ok()?;
+    if !checked.hrp().as_str().eq_ignore_ascii_case(hrp) {
+        return None;
     }
     let bytes: Vec<u8> = checked.byte_iter().collect();
-    if bytes.len() != 20 && bytes.len() != 32 {
-        return Err(invalid());
-    }
-    Ok(bytes)
+    (bytes.len() == 20 || bytes.len() == 32).then_some(bytes)
 }
 
 /// Derive a Cosmos account from a seed phrase along a BIP-32 path, as Keplr

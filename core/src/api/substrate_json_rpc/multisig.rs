@@ -6,6 +6,29 @@
 use super::*;
 use parity_scale_codec::Encode;
 
+/// Where a runtime's transfer calls sit, by pallet and call index.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct TransferCalls {
+    /// `Balances.transfer_keep_alive`.
+    pub coin: (u8, u8),
+    /// `Assets.transfer`, on a network whose tokens are its assets.
+    pub asset: Option<AssetTransferCall>,
+}
+
+impl PinnedRuntime {
+    pub fn transfer_calls(&self, chain: Chain) -> Result<TransferCalls, ApiError> {
+        let runtime = &self.context.runtime;
+        Ok(TransferCalls {
+            coin: (runtime.transfer_pallet, runtime.transfer_call),
+            asset: chain
+                .hosts_tokens()
+                .then(|| self.metadata.asset_transfer_call())
+                .transpose()?,
+        })
+    }
+}
+
 /// The runtime's Multisig pallet: where its calls sit, and what an
 /// operation's first approval reserves.
 #[derive(Debug, Clone, PartialEq, Eq)]

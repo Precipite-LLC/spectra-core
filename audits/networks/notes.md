@@ -2,6 +2,79 @@
 
 What each network check found and the registry encodes, newest first. The per-network table is in [README.md](README.md); the data is in the JSON files beside it.
 
+## Six EVM test networks, 2026-12-26
+
+Checked: 2026-12-26, read-only. The checks behind `Chain::StableTestnet`,
+`ArcTestnet`, `PeaqAgung`, `MetisSepolia`, `MonadTestnet` and `OpBnbTestnet`,
+whose mainnets run code no test network exercised. Nothing was signed or
+broadcast.
+
+### Identity and coin
+
+Each project's documentation gives the chain id, the nodes, the explorer and
+the faucet; `eth_chainId` answered it at every built-in endpoint. The
+coin's ERC-20 was held against `eth_getBalance` at a block's senders: its
+`balanceOf`, scaled by its places, was the same balance at every account
+sampled with one.
+
+| Network | Chain id | Source | Coin's ERC-20 | Accounts compared |
+|---|---|---|---|---|
+| Stable Testnet | 2201 | stable.xyz/docs, testnet information | USDT0 `0x78cf2437…c9a9`, 18 places; mainnet's is at another address | 2 |
+| Arc Testnet | 5042002 | docs.arc.io, connect to Arc and contract addresses | USDC `0x36000000…0000`, 6 places | 7 |
+| peaq Agung | 9990 | docs.peaq.xyz, connecting to peaq | the balances precompile, `0x00000000…0809` | 4 |
+| Metis Sepolia | 59902 | docs.metis.io, network details | METIS `0xdeaddead…0000` | 2 |
+| Monad Testnet | 10143 | docs.monad.xyz, testnet; its chain began again at genesis on 2025-12-16 | none | |
+| opBNB Testnet | 5611 | docs.bnbchain.org, network information | none | |
+
+- **Rollup fees.** opBNB Testnet's oracle answers `isFjord` true and
+  `getL1FeeUpperBound`, and reverts `isIsthmus`, so it charges no operator fee.
+  Metis Sepolia's answers `getL1Fee` and neither `isEcotone` nor `isFjord`. Both
+  are their mainnets' models.
+- **Gas.** A plain transfer estimates 21,000 at each. Monad's testnet charges
+  the gas limit, as its mainnet does.
+
+### Fees
+
+| Network | Base fee, now | Highest seen | Highest four-block median tip | Ceilings: base fee, tip |
+|---|---|---|---|---|
+| Stable Testnet | 10 gwei | 10, in 169 headers since 2026-06-17 | 0 | 500, 500 gwei |
+| Arc Testnet | 20 gwei, its protocol's least | 16,468 gwei, 2026-09-08 | 45,832 gwei, the same day | 20,000, 500,000 |
+| peaq Agung | 1,024 wei | 1,024 wei, in 3,142 headers | 0 | 500, 500 |
+| Metis Sepolia | none: legacy, at 0.001 gwei | | 8 gwei, a gas price of 2024 | 500 for the gas price |
+| Monad Testnet | 100 gwei, its protocol's least | 57,220 gwei, 2026-04-20 | 110 gwei | 1,000,000, 2,000 |
+| opBNB Testnet | 0 | 8 wei, 2024-08 | 0.001 gwei | 500, 500 |
+
+The figures are in [evm-base-fees.json](evm-base-fees.json) and
+[evm-tips.json](evm-tips.json).
+
+- **One day set Arc's and Monad's.** Of Arc Testnet's headers, 600 at even
+  steps showed 160 gwei at most and 4,000 showed 16,146; of Monad Testnet's,
+  600 showed 100 and 3,000 showed 50,422. Fee history around each gave the
+  figures above.
+- **Arc bounds its base fee** at 20,000 gwei (docs.arc.io, gas and fees), which
+  is the ceiling. Monad's controller has no bound.
+- **opBNB Testnet's floor** is the 1,001 wei its documentation gives both of
+  opBNB's networks ([below](#opbnb-and-bnb-testnet-tip-floors--2026-11-29)).
+
+### Through the CLI
+
+`endpoints probe` reached all fifteen endpoints. A watched public account's
+balance was read on each network, and `send build` of 0.000001 built at each
+node, named by `--endpoint`:
+
+| Network | Max fee | Tip | Added rollup fee |
+|---|---|---|---|
+| Stable Testnet | 20 gwei | 0 | |
+| Arc Testnet | 40 gwei; 45 at dRPC's node | 0; 5 gwei at dRPC's | |
+| peaq Agung | 2,048 wei | 0 | |
+| Metis Sepolia | 0.001 gwei, one price | | 389,700 wei |
+| Monad Testnet | 200 gwei | 0 | |
+| opBNB Testnet | 1,001 wei | 1,001 wei | 10,880,000,065 wei |
+
+`history` and `wallet held-tokens` read Arc Testnet and Metis Sepolia from
+their Blockscouts, and neither listed the coin's ERC-20 as a token or counted
+a transfer twice. The other four have no keyless indexer.
+
 ## Tips from old blocks, and the Sponsor amendment, 2026-12-25
 
 Checked: 2026-12-25, read-only: the built-in endpoints of six networks and

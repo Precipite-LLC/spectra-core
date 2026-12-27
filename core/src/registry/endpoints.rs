@@ -77,6 +77,9 @@ impl Chain {
             // What each output carries, inscriptions and runes, which no
             // Esplora indexes.
             Chain::Bitcoin => &[Api::UnisatOpenApi],
+            // An output states a CashToken's category and amount; how it is
+            // divided, its issuer's registry.
+            Chain::BitcoinCash => &[Api::Bcmr],
             _ => &[],
         };
         self.endpoint_apis()

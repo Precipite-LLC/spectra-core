@@ -150,6 +150,12 @@ newest check; the column before it lists each check with its date.
 | Osmosis Testnet (`osmosis-testnet`) | chain id, keys, fees, parameters (network-facts.json) 2026-11-30 | 2026-11-30 |
 | Injective Testnet (`injective-testnet`) | chain id, keys, fees, parameters (network-facts.json) 2026-11-30 | 2026-11-30 |
 | 0G Galileo (`0g-galileo`) | base fees (evm-base-fees.json) 2026-12-16; suggested tips and gas prices (evm-tips.json) 2026-12-25; identity, protocol, fees (notes.md) 2026-11-30 | 2026-12-25 |
+| Stable Testnet (`stable-testnet`) | base fees (evm-base-fees.json) 2026-12-26; suggested tips (evm-tips.json) 2026-12-26; identity, coin, fees (notes.md) 2026-12-26 | 2026-12-26 |
+| Arc Testnet (`arc-testnet`) | base fees (evm-base-fees.json) 2026-12-26; suggested tips (evm-tips.json) 2026-12-26; identity, coin, fees (notes.md) 2026-12-26 | 2026-12-26 |
+| peaq Agung (`peaq-agung`) | base fees (evm-base-fees.json) 2026-12-26; suggested tips (evm-tips.json) 2026-12-26; identity, coin, fees (notes.md) 2026-12-26 | 2026-12-26 |
+| Metis Sepolia (`metis-sepolia`) | gas prices (evm-tips.json) 2026-12-26; identity, coin, fees (notes.md) 2026-12-26 | 2026-12-26 |
+| Monad Testnet (`monad-testnet`) | base fees (evm-base-fees.json) 2026-12-26; suggested tips (evm-tips.json) 2026-12-26; identity, fees (notes.md) 2026-12-26 | 2026-12-26 |
+| opBNB Testnet (`opbnb-testnet`) | base fees (evm-base-fees.json) 2026-12-26; suggested tips (evm-tips.json) 2026-12-26; identity, fees (notes.md) 2026-12-26 | 2026-12-26 |
 | Tezos Shadownet (`tezos-shadownet`) | forging on three nodes (notes.md) 2026-12-25; identity, protocol, fees (notes.md) 2026-11-30; protocol 026 read (notes.md) 2026-12-12 | 2026-12-25 |
 | Algorand TestNet (`algorand-testnet`) | identity and parameters (notes.md) 2026-11-30 | 2026-11-30 |
 | Hedera Testnet (`hedera-testnet`) | identity and parameters (notes.md) 2026-11-30 | 2026-11-30 |

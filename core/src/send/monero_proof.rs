@@ -2,7 +2,7 @@
 //! monero-wallet-cli makes and checks them: a payment's `OutProofV2` (by the
 //! sender, with the transaction key) or `InProofV2` (by the recipient, with
 //! its view key), a transaction's `SpendProofV1`, a holding's
-//! `ReserveProofV2`, and the signed key images `export_key_images` writes.
+//! `ReserveProofV2`, and the key images `export_key_images` signs.
 //!
 //! The functions here take the transactions and ring members a daemon gave;
 //! `service::monero_proofs` fetches them.
@@ -64,6 +64,40 @@ pub(crate) fn key_image_generator(key: &[u8; 32]) -> EdwardsPoint {
 /// `pubkey_clear_torsion`: the prime-order part of a point.
 pub(crate) fn clear_torsion(point: EdwardsPoint) -> EdwardsPoint {
     point.mul_by_cofactor() * Scalar::from(8u8).invert()
+}
+
+/// `Hs("SubAddr\0" ‖ a ‖ account ‖ address)`, what the subaddress at `index`
+/// adds to the spend key; zero for the primary address.
+pub(crate) fn subaddress_secret(view: &Scalar, index: (u32, u32)) -> Scalar {
+    if index == (0, 0) {
+        return Scalar::ZERO;
+    }
+    let mut data = Zeroizing::new(b"SubAddr\0".to_vec());
+    data.extend(view.as_bytes());
+    data.extend(index.0.to_le_bytes());
+    data.extend(index.1.to_le_bytes());
+    hash_to_scalar(&data)
+}
+
+/// Which of `tx_keys` derived the output `key`, the `index`th of its
+/// transaction, for one of `receivers`, each a subaddress's index and spend
+/// key: that key with its torsion cleared, the shared secret it gives, and
+/// the receiver's index.
+pub(crate) fn derived_for<'a>(
+    view: &Scalar,
+    key: &[u8; 32],
+    index: u64,
+    tx_keys: impl IntoIterator<Item = &'a [u8; 32]>,
+    receivers: &[((u32, u32), [u8; 32])],
+) -> Option<([u8; 32], Scalar, (u32, u32))> {
+    let output = point(key)?;
+    tx_keys.into_iter().find_map(|tx_key| {
+        let cleared = clear_torsion(point(tx_key)?);
+        let shared = output_shared_secret(&(view * cleared).mul_by_cofactor(), index);
+        let receiver = bytes(output - &shared * ED25519_BASEPOINT_TABLE);
+        let (at, _) = receivers.iter().find(|(_, spend)| *spend == receiver)?;
+        Some((bytes(cleared), shared, *at))
+    })
 }
 
 /// What a payment or spend proof signs: `H(txid ‖ message)`.
@@ -358,6 +392,15 @@ impl TransactionKeys {
             main: encode(main),
             additional: additional.map(encode).unwrap_or_default(),
         })
+    }
+
+    /// The keys that may derive the transaction's `index`th output: each
+    /// main key, then the output's additional one.
+    pub(crate) fn of_output(&self, index: u64) -> impl Iterator<Item = &[u8; 32]> {
+        let additional = usize::try_from(index)
+            .ok()
+            .and_then(|index| self.additional.get(index));
+        self.main.iter().chain(additional)
     }
 }
 
@@ -1095,69 +1138,6 @@ pub(crate) fn check_reserve_entries(
         ));
     }
     Ok(())
-}
-
-/// What `export_key_images` writes: the offset of the first output it
-/// covers in the wallet's order, the account's keys, and each output's key
-/// image with its signature.
-pub(crate) struct SignedKeyImages {
-    pub offset: u32,
-    pub spend: [u8; 32],
-    pub view: [u8; 32],
-    pub images: Vec<([u8; 32], Signature)>,
-}
-
-const KEY_IMAGE_MAGIC: &[u8] = b"Monero key image export\x03";
-
-/// Read a key-image file with the account's private view key: wallet2
-/// encrypts it with ChaCha20 under `cn_slow_hash(view key)` and signs the
-/// ciphertext with the view key.
-pub(crate) fn read_key_images(file: &[u8], view: &Scalar) -> Result<SignedKeyImages, SendError> {
-    let not_a_file = || SendError::invalid("This is not a Monero key image file");
-    let ciphertext = file.strip_prefix(KEY_IMAGE_MAGIC).ok_or_else(not_a_file)?;
-    if ciphertext.len() < 8 + 64 {
-        return Err(not_a_file());
-    }
-    let (signed, sig) = ciphertext.split_at(ciphertext.len() - 64);
-    let public = bytes(view * ED25519_BASEPOINT_TABLE);
-    let sig: Signature = sig.try_into().map_err(|_| not_a_file())?;
-    if !verify(&keccak256(signed), &public, &sig) {
-        return Err(SendError::invalid(
-            "This key image file was not written for this wallet",
-        ));
-    }
-    let key = Zeroizing::new(cuprate_cryptonight::cryptonight_hash_v0(view.as_bytes()));
-    let (iv, encrypted) = signed.split_at(8);
-    let mut plain = Zeroizing::new(encrypted.to_vec());
-    {
-        use chacha20::cipher::{KeyIvInit, StreamCipher};
-        let mut cipher = chacha20::ChaCha20Legacy::new(
-            (&*key).into(),
-            <&[u8; 8]>::try_from(iv).map_err(|_| not_a_file())?.into(),
-        );
-        cipher.apply_keystream(&mut plain);
-    }
-    const HEADER: usize = 4 + 64;
-    const RECORD: usize = 32 + 64;
-    if plain.len() < HEADER || !(plain.len() - HEADER).is_multiple_of(RECORD) {
-        return Err(not_a_file());
-    }
-    let offset = u32::from_le_bytes(plain[..4].try_into().map_err(|_| not_a_file())?);
-    let images = plain[HEADER..]
-        .chunks(RECORD)
-        .map(|record| {
-            Ok((
-                record[..32].try_into().map_err(|_| not_a_file())?,
-                record[32..].try_into().map_err(|_| not_a_file())?,
-            ))
-        })
-        .collect::<Result<Vec<_>, SendError>>()?;
-    Ok(SignedKeyImages {
-        offset,
-        spend: plain[4..36].try_into().map_err(|_| not_a_file())?,
-        view: plain[36..68].try_into().map_err(|_| not_a_file())?,
-        images,
-    })
 }
 
 /// Whether `sig` proves `image` is the key image of the output `key`:

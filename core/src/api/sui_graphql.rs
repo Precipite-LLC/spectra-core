@@ -968,6 +968,15 @@ impl SuiClient {
             .collect()
     }
 
+    /// The coin type `owner`'s coin object `id` is of, which an object keeps
+    /// for as long as it exists.
+    pub(crate) async fn owned_coin_type(&self, id: &str, owner: &str) -> Result<String, ApiError> {
+        let object = self.object(id).await?;
+        coin_of(&object.type_)
+            .filter(|_| object.id == long_address(id) && object.held_by(owner))
+            .ok_or_else(|| ApiError::invalid("Sui object is not a coin this account holds"))
+    }
+
     pub(crate) async fn validate_owned_sui_coin(
         &self,
         id: &str,

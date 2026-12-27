@@ -293,3 +293,67 @@ fn account_scripts_follow_each_networks_signer() {
     assert!(recipient_script(Chain::Ecash, &address(Chain::BitcoinCash, P2pkh)).is_err());
     assert!(recipient_script(Chain::BitcoinCash, &ecash).is_err());
 }
+
+/// A transfer pays out every CashToken it spends, as libauth's token spends
+/// do. Consensus would take one that pays out fewer, which destroys the
+/// difference; an NFT is not moved at all, and no other network's transfer
+/// takes an output whose script is not its source's to the byte.
+#[test]
+fn a_transfer_that_would_destroy_cash_tokens_is_refused() {
+    use crate::registry::cash_token::{CashNft, CashToken, locking_script};
+    let chain = Chain::BitcoinCash;
+    let fixture = crate::send::legacy_p2pkh::tests::cash_fixtures();
+    for vector in fixture["tokens"].as_array().unwrap() {
+        let (mut prepared, keys) = transfer(vector, AccountProtocol::for_chain(chain).unwrap());
+        for input in &mut prepared.inputs {
+            input.source.script_pubkey =
+                locking_script(&input.utxo.script_pubkey).unwrap().to_vec();
+        }
+        let signed = prepared.sign(chain, &keys).unwrap();
+        assert_eq!(
+            signed.payload.raw_hex().unwrap(),
+            vector["raw"].as_str().unwrap()
+        );
+        assert_eq!(signed.transaction_hash.as_deref(), vector["txid"].as_str());
+
+        let field = prepared.outputs[0].0.clone();
+        let (token, script) = CashToken::read(&field).unwrap();
+        let token = token.unwrap();
+        let paying = |token: Option<CashToken>| PreparedAccountTransfer {
+            outputs: std::iter::once((
+                token.map_or(script.to_vec(), |token| token.before(script)),
+                prepared.outputs[0].1,
+            ))
+            .chain(prepared.outputs[1..].iter().cloned())
+            .collect(),
+            ..prepared.clone()
+        };
+        assert!(paying(Some(token.clone())).validate().is_ok());
+        for refused in [
+            None,
+            Some(CashToken {
+                amount: token.amount - 1,
+                ..token.clone()
+            }),
+            Some(CashToken {
+                category: [9; 32],
+                ..token.clone()
+            }),
+            Some(CashToken {
+                nft: Some(CashNft {
+                    capability: 0,
+                    commitment: Vec::new(),
+                }),
+                ..token.clone()
+            }),
+        ] {
+            assert!(paying(refused.clone()).validate().is_err(), "{refused:?}");
+            assert!(paying(refused).sign(chain, &keys).is_err());
+        }
+        let elsewhere = PreparedAccountTransfer {
+            protocol: AccountProtocol::for_chain(Chain::BitcoinSV).unwrap(),
+            ..prepared.clone()
+        };
+        assert!(elsewhere.validate().is_err());
+    }
+}

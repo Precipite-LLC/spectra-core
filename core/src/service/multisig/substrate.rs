@@ -38,7 +38,7 @@ use super::{
 };
 use crate::api::substrate_json_rpc::SubstrateFinalizedOutcome;
 use crate::api::substrate_json_rpc::multisig::{
-    ApprovalOutcome, MultisigSnapshot, PendingMultisig,
+    ApprovalOutcome, MultisigSnapshot, PendingMultisig, TransferCalls,
 };
 use crate::derivation::substrate_multisig::SubstrateMultisig;
 use crate::error::LocalizableMessage;
@@ -46,7 +46,7 @@ use crate::send::payload::SignedPayload;
 use crate::send::stages::{
     NewArtifact, PreparedPayload, SendArtifact, SendArtifactReview, StoredSend, WalletOperation,
 };
-use crate::send::substrate::PreparedSubstrateTransaction;
+use crate::send::substrate::{PreparedSubstrateTransaction, check_asset_transfer};
 use crate::send::substrate_multisig::{self as substrate, MultisigTransfer, Timepoint};
 use crate::service::pending_status::UnlandedSend;
 use crate::store::state::WalletState;
@@ -61,9 +61,8 @@ const OUTCOME_BLOCKS: u64 = 64;
 pub(crate) struct SubstrateSession {
     /// The transfer the account makes, hex, as its runtime encodes it.
     pub call: String,
-    /// The runtime's `Balances` pallet and `transfer_keep_alive` indices the
-    /// call was encoded under.
-    pub indices: (u8, u8),
+    /// Where the runtime the call was encoded under has its transfer calls.
+    pub calls: TransferCalls,
     /// The operation's timepoint, once its first approval is on chain. Kept
     /// once the network no longer holds the operation: it ended, executed
     /// or cancelled, and takes no further approval.
@@ -278,7 +277,7 @@ fn read(
 ) -> Result<(SubstrateMultisig, Vec<u8>, MultisigTransfer), SpectraBridgeError> {
     let policy = policy(wallet)?;
     let call = decode_call(&session.call)?;
-    let transfer = substrate::decode_transfer(&call, session.indices)?;
+    let transfer = substrate::decode_transfer(&call, &session.calls)?;
     Ok((policy, call, transfer))
 }
 
@@ -334,7 +333,7 @@ pub(super) fn review(
             value: transfer.amount.to_string(),
             is_change: false,
             data: None,
-            asset: None,
+            asset: transfer.asset.map(|id| id.to_string()),
             memo: None,
             ..Default::default()
         }],
@@ -415,7 +414,7 @@ pub(super) fn account(wallet: &WalletState) -> Result<MultisigAccount, SpectraBr
         }],
         warnings: Vec::new(),
         submission: MultisigScheme::SubstrateMultisig.submission(),
-        pays_tokens: MultisigScheme::SubstrateMultisig.pays_tokens(),
+        pays_tokens: MultisigScheme::SubstrateMultisig.pays_tokens(wallet.chain_id),
         signer_rules: MultisigScheme::SubstrateMultisig.signer_rules(),
         signer_sets: Vec::new(),
         signer_wallet_ids: Vec::new(),
@@ -621,7 +620,7 @@ async fn observed(
     snapshot: &MultisigSnapshot,
     policy: &SubstrateMultisig,
     call: &[u8],
-    indices: (u8, u8),
+    calls: TransferCalls,
     prior: Option<&SubstrateSession>,
     in_flight: InFlight,
 ) -> Result<SubstrateSession, SpectraBridgeError> {
@@ -649,7 +648,7 @@ async fn observed(
     }
     Ok(SubstrateSession {
         call: format!("0x{}", hex::encode(call)),
-        indices,
+        calls,
         cost: quote(client, snapshot, policy, call, approvals.len(), timepoint).await?,
         timepoint,
         reserved,
@@ -662,6 +661,45 @@ async fn observed(
             .notice
             .or_else(|| prior.and_then(|prior| prior.notice)),
     })
+}
+
+/// Refuse a transfer the runtime would turn away as `snapshot` has it, or
+/// take and lose part of: one of the coin beyond what the account can spend
+/// and keep its existential deposit, or leaving the recipient less than that
+/// deposit; one of an asset as [`check_asset_transfer`] refuses a single
+/// key's. The account pays no fee: the approvals' signatories do.
+async fn require_payable(
+    client: &SubstrateClient,
+    snapshot: &MultisigSnapshot,
+    account: &[u8; 32],
+    transfer: &MultisigTransfer,
+) -> Result<(), SpectraBridgeError> {
+    let runtime = &snapshot.pinned.context.runtime;
+    if let Some(id) = transfer.asset {
+        let state = client
+            .asset_transfer_state(&snapshot.pinned, id, account, &transfer.recipient)
+            .await?;
+        return Ok(check_asset_transfer(runtime, &state, transfer.amount)?);
+    }
+    let existential = runtime.existential_deposit;
+    if transfer.amount > snapshot.balance.keep_alive_spendable(existential) {
+        return Err(SpectraBridgeError::invalid(
+            "The account cannot pay this and keep its existential deposit.",
+        ));
+    }
+    let destination = client
+        .pinned_balance(&snapshot.pinned, &transfer.recipient)
+        .await?;
+    if destination
+        .free
+        .checked_add(transfer.amount)
+        .is_none_or(|total| total < existential)
+    {
+        return Err(SpectraBridgeError::invalid(
+            "The recipient would hold less than the existential deposit.",
+        ));
+    }
+    Ok(())
 }
 
 /// What one read of the network made of a session's approvals in flight.
@@ -708,9 +746,9 @@ impl WalletService {
             .await
     }
 
-    /// A transfer from the account the runtime would accept now: within
-    /// what the account can spend and keep its existential deposit, leaving
-    /// the recipient at least that deposit.
+    /// A transfer from the account of the network's coin, or of the token
+    /// `spend` names, one of the wallet's token list, that the runtime would
+    /// accept now ([`require_payable`]).
     pub(super) async fn create_substrate(
         &self,
         wallet: &WalletState,
@@ -728,27 +766,30 @@ impl WalletService {
                     [chain.chain_display_name(), to],
                 )
             })?;
-        let amount = crate::amount::decimal::to_units(
-            spend.amount.trim(),
-            u32::from(chain.native_decimals()),
-        )
-        .filter(|units| *units > 0)
-        .filter(|units| {
-            chain.substrate_balance_bytes() != Some(8) || *units <= u128::from(u64::MAX)
-        })
-        .ok_or_else(|| SpectraBridgeError::invalid("Invalid amount"))?;
+        let (token, amount) = self.spent_units(wallet, spend).await?;
+        if token.is_none()
+            && chain.substrate_balance_bytes() == Some(8)
+            && amount > u128::from(u64::MAX)
+        {
+            return Err(SpectraBridgeError::invalid("Invalid amount"));
+        }
+        let transfer = MultisigTransfer {
+            recipient,
+            amount,
+            asset: token
+                .map(|token| crate::service::network_tokens::asset_id(&token.contract))
+                .transpose()?,
+        };
         let account = policy.account_id();
-        let (policy, account) = (&policy, &account);
+        let (policy, account, transfer) = (&policy, &account, &transfer);
         let body = crate::api::http::race(
             &self.substrate_endpoints(chain).await?,
             |endpoint| async move {
                 let client = SubstrateClient::new(Arc::new(vec![endpoint]));
                 let pinned = client.pinned_runtime(chain).await?;
-                let runtime = &pinned.context.runtime;
-                let indices = (runtime.transfer_pallet, runtime.transfer_call);
-                let existential = runtime.existential_deposit;
-                let transfer = MultisigTransfer { recipient, amount };
-                let call = substrate::transfer_call(indices, &transfer);
+                let calls = pinned.transfer_calls(chain)?;
+                let call = substrate::transfer_call(&calls, transfer)
+                    .ok_or_else(|| SpectraBridgeError::failure("No asset transfers here"))?;
                 let snapshot = client
                     .multisig_snapshot(pinned, chain, account, &substrate::call_hash(&call))
                     .await?;
@@ -757,27 +798,13 @@ impl WalletService {
                         "The runtime takes fewer signatories than this account has.",
                     ));
                 }
-                if amount > snapshot.balance.keep_alive_spendable(existential) {
-                    return Err(SpectraBridgeError::invalid(
-                        "The account cannot pay this and keep its existential deposit.",
-                    ));
-                }
-                let destination = client.pinned_balance(&snapshot.pinned, &recipient).await?;
-                if destination
-                    .free
-                    .checked_add(amount)
-                    .is_none_or(|total| total < existential)
-                {
-                    return Err(SpectraBridgeError::invalid(
-                        "The recipient would hold less than the existential deposit.",
-                    ));
-                }
+                require_payable(&client, &snapshot, account, transfer).await?;
                 observed(
                     &client,
                     &snapshot,
                     policy,
                     &call,
-                    indices,
+                    calls,
                     None,
                     InFlight::default(),
                 )
@@ -833,9 +860,8 @@ impl WalletService {
             |endpoint| async move {
                 let client = SubstrateClient::new(Arc::new(vec![endpoint]));
                 let pinned = client.pinned_runtime(chain).await?;
-                let runtime = &pinned.context.runtime;
-                let indices = (runtime.transfer_pallet, runtime.transfer_call);
-                substrate::decode_transfer(call, indices)?;
+                let calls = pinned.transfer_calls(chain)?;
+                substrate::decode_transfer(call, &calls)?;
                 let snapshot = client
                     .multisig_snapshot(pinned, chain, account, hash)
                     .await?;
@@ -845,7 +871,7 @@ impl WalletService {
                     }
                     None => InFlight::default(),
                 };
-                observed(&client, &snapshot, policy, call, indices, prior, in_flight).await
+                observed(&client, &snapshot, policy, call, calls, prior, in_flight).await
             },
         )
         .await?;
@@ -921,8 +947,8 @@ impl WalletService {
         let hash = substrate::call_hash(&call);
         let account = policy.account_id();
         let threshold = usize::from(policy.threshold);
-        let (session_ref, policy_ref, call_ref, account_ref, sender_ref) =
-            (session, &policy, &call, &account, &sender);
+        let (session_ref, policy_ref, call_ref, account_ref, sender_ref, transfer_ref) =
+            (session, &policy, &call, &account, &sender, &transfer);
         let plan =
             crate::api::http::race(&self.substrate_endpoints(chain).await?, |endpoint| async move {
                 let client = SubstrateClient::new(Arc::new(vec![endpoint]));
@@ -931,9 +957,7 @@ impl WalletService {
                     .multisig_snapshot(pinned, chain, account_ref, &hash)
                     .await?;
                 let context = &snapshot.pinned.context;
-                if (context.runtime.transfer_pallet, context.runtime.transfer_call)
-                    != session_ref.indices
-                {
+                if snapshot.pinned.transfer_calls(chain)? != session_ref.calls {
                     return Err(SpectraBridgeError::invalid(
                         "The runtime changed since the transfer was built; build it again.",
                     ));
@@ -964,15 +988,8 @@ impl WalletService {
                     ));
                 }
                 let executes = approved.len() + usize::from(!already) >= threshold;
-                if executes
-                    && transfer.amount
-                        > snapshot
-                            .balance
-                            .keep_alive_spendable(context.runtime.existential_deposit)
-                {
-                    return Err(SpectraBridgeError::invalid(
-                        "The account cannot pay this and keep its existential deposit.",
-                    ));
+                if executes {
+                    require_payable(&client, &snapshot, account_ref, transfer_ref).await?;
                 }
                 let (approval, reserve) = approval(
                     &client, &snapshot, policy_ref, &signatory, call_ref, executes, timepoint,
@@ -1001,7 +1018,7 @@ impl WalletService {
                             &snapshot,
                             policy_ref,
                             call_ref,
-                            session_ref.indices,
+                            session_ref.calls,
                             Some(session_ref),
                             InFlight {
                                 kept: carried,
@@ -1068,7 +1085,7 @@ impl WalletService {
         let signed = format!("0x{}", hex::encode(&raw));
         let mut current = SubstrateSession {
             call: session.call.clone(),
-            indices: session.indices,
+            calls: session.calls,
             timepoint,
             reserved,
             approvals,
@@ -1234,7 +1251,7 @@ impl WalletService {
                         &snapshot,
                         policy,
                         call,
-                        session.indices,
+                        session.calls,
                         prior,
                         in_flight,
                     )

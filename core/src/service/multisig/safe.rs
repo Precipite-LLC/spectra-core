@@ -524,7 +524,7 @@ impl WalletService {
             }],
             warnings: safe::warnings(&state),
             submission: MultisigScheme::Safe.submission(),
-            pays_tokens: MultisigScheme::Safe.pays_tokens(),
+            pays_tokens: MultisigScheme::Safe.pays_tokens(wallet.chain_id),
             signer_rules: MultisigScheme::Safe.signer_rules(),
             signer_sets: Vec::new(),
             signer_wallet_ids: Vec::new(),
@@ -548,13 +548,7 @@ impl WalletService {
                 [chain.chain_display_name(), to],
             ));
         }
-        let token = self.spend_token(wallet, spend).await?;
-        let places = token
-            .as_ref()
-            .map_or(u32::from(chain.native_decimals()), |token| token.decimals);
-        let amount = crate::amount::decimal::to_units(spend.amount.trim(), places)
-            .filter(|amount| *amount > 0)
-            .ok_or_else(|| SpectraBridgeError::invalid("Invalid amount"))?;
+        let (token, amount) = self.spent_units(wallet, spend).await?;
         let to = safe::parse_address(to)?;
         let state = self.safe_state(chain, &safe).await?;
         let policy = safe::policy(&state)?;
@@ -583,36 +577,25 @@ impl WalletService {
                 let needed =
                     amount.saturating_add(committed(&|call| token_sent(&safe, &contract, call)));
                 let tx = SafeTx::call(contract, 0, data, nonce);
-                self.check_safe_transfer(chain, &safe, &tx, token.decimals, needed)
-                    .await?;
+                self.check_safe_transfer(chain, &safe, &tx, needed).await?;
                 tx
             }
         };
         safe_session(&safe, chain, policy, &tx)
     }
 
-    /// Refuse the token transfer `tx` where a single key's would be: the
-    /// contract states other decimals than `places`, which its amount was
-    /// scaled by; the Safe holds less than `needed` of it; or the contract,
-    /// called by the Safe, refuses it. A Safe's transaction succeeds even
-    /// where the contract only answers that the transfer did not.
+    /// Refuse the token transfer `tx` where a single key's would be: the Safe
+    /// holds less than `needed` of it, or the contract, called by the Safe,
+    /// refuses it. A Safe's transaction succeeds even where the contract only
+    /// answers that the transfer did not.
     async fn check_safe_transfer(
         &self,
         chain: Chain,
         safe: &EvmAddress,
         tx: &SafeTx,
-        places: u32,
         needed: u128,
     ) -> Result<(), SpectraBridgeError> {
         let (holder, contract) = (&safe::address_text(safe), &safe::address_text(&tx.to));
-        let stated = self
-            .token_decimals(chain, contract, crate::service::MetadataRead::Fresh)
-            .await?;
-        if u32::from(stated) != places {
-            return Err(SpectraBridgeError::failure(
-                "Token decimals do not match the selected network",
-            ));
-        }
         let covered = self
             .agreed_evm_read(
                 chain,

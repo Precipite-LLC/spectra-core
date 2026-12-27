@@ -56,6 +56,12 @@ that each test network's faucet is the one listed there.
 | Osmosis Testnet (`osmosis-testnet`) | https://faucet.testnet.osmosis.zone/ | Osmosis | 2026-11-30 |
 | Injective Testnet (`injective-testnet`) | https://cloud.google.com/application/web3/faucet/injective/testnet | Google Cloud Web3 | 2026-11-30 |
 | 0G Galileo (`0g-galileo`) | https://cloud.google.com/application/web3/faucet/0g/galileo | Google Cloud Web3 | 2026-11-30 |
+| Stable Testnet (`stable-testnet`) | https://www.stable.xyz/faucet | Stable | 2026-12-26 |
+| Arc Testnet (`arc-testnet`) | https://faucet.circle.com | Circle | 2026-12-26 |
+| peaq Agung (`peaq-agung`) | https://docs.peaq.xyz/peaqchain/build/getting-started/get-test-tokens | peaq | 2026-12-26 |
+| Metis Sepolia (`metis-sepolia`) | https://faucet.metis.io | Metis | 2026-12-26 |
+| Monad Testnet (`monad-testnet`) | https://faucet.monad.xyz | Monad Foundation | 2026-12-26 |
+| opBNB Testnet (`opbnb-testnet`) | https://docs.bnbchain.org/bnb-opbnb/developers/network-faucet/ | BNB Chain: BNB Smart Chain Testnet's faucet, then opBNB's testnet bridge | 2026-12-26 |
 | Tezos Shadownet (`tezos-shadownet`) | https://faucet.shadownet.teztnets.com/ | tacoinfra, for teztnets.com | 2026-11-30 |
 | Algorand TestNet (`algorand-testnet`) | https://lora.algokit.io/testnet/fund | Algorand Foundation (AlgoKit Lora) | 2026-11-30 |
 | Hedera Testnet (`hedera-testnet`) | https://portal.hedera.com/faucet | Hedera | 2026-11-30 |

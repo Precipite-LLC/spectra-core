@@ -520,8 +520,9 @@ impl WalletService {
             derivation_path: None,
             script_pubkey,
         };
-        let (coins, _) = self.inputs_paying(chain, vec![source]).await?;
+        let coins = self.inputs_paying(chain, vec![source]).await?;
         Ok(coins
+            .plain
             .into_iter()
             .map(|coin| coin.utxo)
             .filter(|coin| coin.value > POSTAGE)

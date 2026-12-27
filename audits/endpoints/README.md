@@ -16,7 +16,11 @@ limits on 2026-12-23. The endpoints added or replaced on 2026-12-25, so
 that networks have two servers of two operators, were asked everything core
 reads from them; no broadcast route was, so none of them is known to relay. Nor was
 Dash testnet's, added on 2026-12-26 after the same reads. ZKsync's and 0G's
-explorers, which broadcast nothing, were added that day too.
+explorers, which broadcast nothing, were added that day too, and so were the
+fifteen endpoints of six EVM test networks, whose nodes were sent bytes that
+are no transaction, to see them refused, and Paytaca's index of CashToken
+registries. The Cosmos SDK networks' staking reads were asked of every
+endpoint that claims them on 2026-12-27.
 
 | File | What it holds |
 |---|---|
@@ -109,6 +113,7 @@ explorers, which broadcast nothing, were added that day too.
 | BSV Testnet | `api.whatsonchain.com/v1/bsv/test` | whatsonchain | balance, history, utxo, verification unchecked (no sample: no address with a short history and an unspent output); the other claims pass; network answered; its API cannot name its network (2026-11-26) | 2026-12-10 |
 | Bitcoin Cash | `rest.bch.actorforth.org/v2` | bch-rest-v2 | all claims pass; network answered; its API cannot name its network (2026-11-26) | 2026-12-10 |
 | Bitcoin Cash | `blockbook.bch.zelcore.io` | blockbook | all claims pass; network answered; its API cannot name its network (2026-11-26) | 2026-12-10 |
+| Bitcoin Cash | `bcmr.paytaca.com` | bcmr | a category's registry answers, and HTTP 404 for one it does not know; its tip was the network's; its API cannot name its network (notes.md 2026-12-26) | 2026-12-26 |
 | Litecoin | `litecoinspace.org/api` | esplora | all claims pass; network verified (2026-11-26) | 2026-12-10 |
 | Litecoin | `api.blockcypher.com/v1/ltc/main` | blockcypher | all claims pass; network: all 3 attempts failed: HTTP 429 (2026-11-26) | 2026-12-10 |
 | Litecoin | `blockbook.ltc.zelcore.io` | blockbook | all claims pass; network verified (2026-11-26) | 2026-12-10 |
@@ -269,6 +274,21 @@ explorers, which broadcast nothing, were added that day too.
 | 0G Galileo | `0g-galileo-testnet.drpc.org` | evm-json-rpc | dRPC; balance, fee and verification pass; broadcast failed for want of a sample (2026-12-10); no longer claims token-balance (a batch of ten calls is refused: dRPC takes three); network check and reads with its network (../networks/notes.md, 2026-11-30) | 2026-12-25 |
 | 0G Galileo | `16602.rpc.thirdweb.com` | evm-json-rpc | failed: balance, token-balance, verification (no sample: no funded sender in recent blocks); network check and reads with its network (../networks/notes.md, 2026-11-30) | 2026-12-10 |
 | 0G Galileo | `chainscan-galileo.0g.ai/open/api` | blockscout | history, token history and the token list answer, 100 rows at most; no NFT inventory, and `getLogs` wants a contract; its API cannot name its network, and its rows match the blocks of the network's own node (notes.md 2026-12-26) | 2026-12-26 |
+| Stable Testnet | `rpc.testnet.stable.xyz` | evm-json-rpc | chain id, a balance, a batch of ten calls and the reads of an unsigned build answer; an invalid transaction is refused; fee history for the latest blocks alone (../networks/notes.md 2026-12-26) | 2026-12-26 |
+| Stable Testnet | `2201.rpc.thirdweb.com` | evm-json-rpc | thirdweb; chain id, a balance, a batch of ten calls and the reads of an unsigned build answer; an invalid transaction is refused; fee history for the latest blocks alone (../networks/notes.md 2026-12-26) | 2026-12-26 |
+| Arc Testnet | `rpc.testnet.arc.io` | evm-json-rpc | chain id, a balance, a batch of ten calls and the reads of an unsigned build answer; an invalid transaction is refused; fee history back a year (../networks/notes.md 2026-12-26) | 2026-12-26 |
+| Arc Testnet | `rpc.drpc.testnet.arc.io` | evm-json-rpc | dRPC, under Arc's own name; chain id, a balance, a batch of ten calls and the reads of an unsigned build answer; an invalid transaction is refused; more than ten calls a batch are refused (../networks/notes.md 2026-12-26) | 2026-12-26 |
+| Arc Testnet | `arc-testnet-rpc.publicnode.com` | evm-json-rpc | chain id, a balance, a batch of ten calls and the reads of an unsigned build answer; an invalid transaction is refused (../networks/notes.md 2026-12-26) | 2026-12-26 |
+| Arc Testnet | `explorer.testnet.arc.io` | blockscout | history, token history, the token list, NFTs and logs by topic answer (../networks/notes.md 2026-12-26) | 2026-12-26 |
+| peaq Agung | `peaq-agung.api.onfinality.io/public` | evm-json-rpc | chain id, a balance, a batch of ten calls and the reads of an unsigned build answer; an invalid transaction is refused; fee history for the latest blocks alone (../networks/notes.md 2026-12-26) | 2026-12-26 |
+| peaq Agung | `wss-async-agung.peaq.xyz` | evm-json-rpc | chain id, a balance, a batch of ten calls and the reads of an unsigned build answer; an invalid transaction is refused (../networks/notes.md 2026-12-26) | 2026-12-26 |
+| Metis Sepolia | `sepolia.metisdevops.link` | evm-json-rpc | chain id, a balance, a batch of ten calls and the reads of an unsigned build answer; an invalid transaction is refused; no `eth_feeHistory`, which a legacy network does not need (../networks/notes.md 2026-12-26) | 2026-12-26 |
+| Metis Sepolia | `metis-sepolia-rpc.publicnode.com` | evm-json-rpc | chain id, a balance, a batch of ten calls and the reads of an unsigned build answer; an invalid transaction is refused; no `eth_feeHistory`, which a legacy network does not need (../networks/notes.md 2026-12-26) | 2026-12-26 |
+| Metis Sepolia | `sepolia-explorer-api.metisdevops.link` | blockscout | history, token history, the token list, NFTs and logs by topic answer (../networks/notes.md 2026-12-26) | 2026-12-26 |
+| Monad Testnet | `testnet-rpc.monad.xyz` | evm-json-rpc | chain id, a balance, a batch of ten calls and the reads of an unsigned build answer; an invalid transaction is HTTP 503 "screening unavailable", as on Monad's mainnet; fee history back a year (../networks/notes.md 2026-12-26) | 2026-12-26 |
+| Monad Testnet | `rpc-testnet.monadinfra.com` | evm-json-rpc | chain id, a balance, a batch of ten calls and the reads of an unsigned build answer; an invalid transaction is HTTP 503 "screening unavailable", as on Monad's mainnet; fee history back a year (../networks/notes.md 2026-12-26) | 2026-12-26 |
+| opBNB Testnet | `opbnb-testnet-rpc.bnbchain.org` | evm-json-rpc | chain id, a balance, a batch of ten calls and the reads of an unsigned build answer; an invalid transaction is refused; fee history back a year (../networks/notes.md 2026-12-26) | 2026-12-26 |
+| opBNB Testnet | `opbnb-testnet-rpc.publicnode.com` | evm-json-rpc | chain id, a balance, a batch of ten calls and the reads of an unsigned build answer; an invalid transaction is refused (../networks/notes.md 2026-12-26) | 2026-12-26 |
 | Decred | `dcrdata.decred.org/insight/api` | insight | failed: broadcast (timed out, then a TLS error); balance, history, utxo, verification unchecked (no sample: TLS handshakes refused with a decode error, and timeouts); core and curl reach it, so the refusals are the probe's own TLS; network answered; its API cannot name its network (2026-11-26) | 2026-12-10 |
 | Kaspa | `api.kaspa.org` | kaspa-rest | balance, history, utxo, verification unchecked (no sample: no address with a short history and an unspent output); the other claims pass; network answered; its API cannot name its network (2026-11-26) | 2026-12-10 |
 | Kaspa Testnet 10 | `api-tn10.kaspa.org` | kaspa-rest | all claims pass; network answered; its API cannot name its network (2026-11-26) | 2026-12-10 |
@@ -324,51 +344,51 @@ explorers, which broadcast nothing, were added that day too.
 | Aptos Testnet | `api.testnet.aptoslabs.com/v1/graphql` | aptos-indexer | all claims pass; network verified (2026-11-26) | 2026-12-10 |
 | Algorand | `mainnet-idx.4160.nodely.dev` | algorand-indexer | all claims pass; network verified (2026-11-26) | 2026-12-10 |
 | Algorand | `mainnet-idx.algonode.cloud` | algorand-indexer | all claims pass; network verified (2026-11-26) | 2026-12-10 |
-| Cosmos Hub | `cosmos-rest.publicnode.com` | cosmos-rest | all claims pass; network verified (2026-11-26) | 2026-12-10 |
-| Cosmos Hub | `cosmos-api.polkachu.com` | cosmos-rest | all claims pass; network verified (2026-11-26) | 2026-12-10 |
-| Celestia | `celestia-api.polkachu.com` | cosmos-rest | all claims pass; network verified (2026-11-26) | 2026-12-10 |
-| Celestia | `api.celestia.nodestake.org` | cosmos-rest | NodeStake; `node_info` names celestia; balance, fee and verification pass; broadcast not exercised; four spaced rounds of the proof's reads all answered; serves a block 5,000 back | 2026-12-25 |
-| Celestia | `public-celestia-lcd.numia.xyz` | cosmos-rest | all claims pass; network verified (2026-11-26) | 2026-12-10 |
-| dYdX Chain | `dydx-rest.publicnode.com` | cosmos-rest | all claims pass; network verified (2026-11-26) | 2026-12-10 |
-| dYdX Chain | `dydx-api.polkachu.com` | cosmos-rest | all claims pass; network verified (2026-11-26) | 2026-12-10 |
-| dYdX Chain | `dydx-rest.kingnodes.com` | cosmos-rest | failed: fee (the simulation's timeout height a block behind the node); all claims pass; network verified (2026-11-26) | 2026-12-10 |
-| Terra | `terra-rest.publicnode.com` | cosmos-rest | all claims pass; network verified (2026-11-26) | 2026-12-10 |
-| Terra | `terra-api.polkachu.com` | cosmos-rest | all claims pass; network verified (2026-11-26) | 2026-12-10 |
-| Kava | `kava-rest.publicnode.com` | cosmos-rest | all claims pass; network verified (2026-11-26) | 2026-12-10 |
-| Kava | `kava-api.polkachu.com` | cosmos-rest | all claims pass; network verified (2026-11-26) | 2026-12-10 |
-| Injective | `injective-rest.publicnode.com` | cosmos-rest | all claims pass; network verified (2026-11-26) | 2026-12-10 |
-| Injective | `injective-api.polkachu.com` | cosmos-rest | all claims pass; network verified (2026-11-26) | 2026-12-10 |
-| Injective | `sentry.lcd.injective.network` | cosmos-rest | failed: history (a search below the node's lowest kept block, HTTP 500 code 13); network verified (2026-11-26) | 2026-12-10 |
-| Akash | `akash-rest.publicnode.com` | cosmos-rest | all claims pass; network verified (2026-11-26) | 2026-12-10 |
-| Akash | `akash-api.polkachu.com` | cosmos-rest | all claims pass; network verified (2026-11-26) | 2026-12-10 |
-| Akash | `api.akashnet.net` | cosmos-rest | all claims pass; network verified (2026-11-26) | 2026-12-10 |
-| Akash | `rest-akash.ecostake.com` | cosmos-rest | all claims pass; network verified (2026-11-26) | 2026-12-10 |
+| Cosmos Hub | `cosmos-rest.publicnode.com` | cosmos-rest | staking reads pass (2026-12-27); all claims pass; network verified (2026-11-26) | 2026-12-10 |
+| Cosmos Hub | `cosmos-api.polkachu.com` | cosmos-rest | staking reads pass (2026-12-27); all claims pass; network verified (2026-11-26) | 2026-12-10 |
+| Celestia | `celestia-api.polkachu.com` | cosmos-rest | staking reads pass (2026-12-27); all claims pass; network verified (2026-11-26) | 2026-12-10 |
+| Celestia | `api.celestia.nodestake.org` | cosmos-rest | staking reads pass (2026-12-27); NodeStake; `node_info` names celestia; balance, fee and verification pass; broadcast not exercised; four spaced rounds of the proof's reads all answered; serves a block 5,000 back | 2026-12-25 |
+| Celestia | `public-celestia-lcd.numia.xyz` | cosmos-rest | staking reads pass (2026-12-27); all claims pass; network verified (2026-11-26) | 2026-12-10 |
+| dYdX Chain | `dydx-rest.publicnode.com` | cosmos-rest | staking reads pass (2026-12-27); all claims pass; network verified (2026-11-26) | 2026-12-10 |
+| dYdX Chain | `dydx-api.polkachu.com` | cosmos-rest | staking reads pass (2026-12-27); all claims pass; network verified (2026-11-26) | 2026-12-10 |
+| dYdX Chain | `dydx-rest.kingnodes.com` | cosmos-rest | staking reads pass (2026-12-27); failed: fee (the simulation's timeout height a block behind the node); all claims pass; network verified (2026-11-26) | 2026-12-10 |
+| Terra | `terra-rest.publicnode.com` | cosmos-rest | staking reads pass (2026-12-27); all claims pass; network verified (2026-11-26) | 2026-12-10 |
+| Terra | `terra-api.polkachu.com` | cosmos-rest | staking reads pass (2026-12-27); all claims pass; network verified (2026-11-26) | 2026-12-10 |
+| Kava | `kava-rest.publicnode.com` | cosmos-rest | staking reads pass (2026-12-27); all claims pass; network verified (2026-11-26) | 2026-12-10 |
+| Kava | `kava-api.polkachu.com` | cosmos-rest | staking reads pass (2026-12-27); all claims pass; network verified (2026-11-26) | 2026-12-10 |
+| Injective | `injective-rest.publicnode.com` | cosmos-rest | staking reads pass (2026-12-27); all claims pass; network verified (2026-11-26) | 2026-12-10 |
+| Injective | `injective-api.polkachu.com` | cosmos-rest | staking reads pass (2026-12-27); all claims pass; network verified (2026-11-26) | 2026-12-10 |
+| Injective | `sentry.lcd.injective.network` | cosmos-rest | staking reads pass (2026-12-27); failed: history (a search below the node's lowest kept block, HTTP 500 code 13); network verified (2026-11-26) | 2026-12-10 |
+| Akash | `akash-rest.publicnode.com` | cosmos-rest | staking reads pass (2026-12-27); all claims pass; network verified (2026-11-26) | 2026-12-10 |
+| Akash | `akash-api.polkachu.com` | cosmos-rest | staking reads pass (2026-12-27); all claims pass; network verified (2026-11-26) | 2026-12-10 |
+| Akash | `api.akashnet.net` | cosmos-rest | staking reads pass (2026-12-27); all claims pass; network verified (2026-11-26) | 2026-12-10 |
+| Akash | `rest-akash.ecostake.com` | cosmos-rest | staking reads pass (2026-12-27); all claims pass; network verified (2026-11-26) | 2026-12-10 |
 | Babylon Genesis | `babylon-rest.publicnode.com` | cosmos-rest | staking passes (notes.md 2026-12-09); the other claims pass; network verified (2026-12-09) | 2026-12-10 |
 | Babylon Genesis | `api.babylon.validatus.com` | cosmos-rest | staking passes (notes.md 2026-12-09); the other claims pass; network verified (2026-12-09) | 2026-12-10 |
-| Osmosis | `lcd.osmosis.zone` | cosmos-rest | all claims pass; network verified (2026-11-26) | 2026-12-10 |
-| Osmosis | `osmosis-rest.publicnode.com` | cosmos-rest | all claims pass; network verified (2026-11-26) | 2026-12-10 |
-| Osmosis | `osmosis-api.polkachu.com` | cosmos-rest | all claims pass; network verified (2026-11-26) | 2026-12-10 |
-| Dymension | `dymension-api.polkachu.com` | cosmos-rest | all claims pass; network verified (2026-11-26) | 2026-12-10 |
-| Dymension | `api.dymension.nodestake.org` | cosmos-rest | all claims pass; network verified (2026-11-26) | 2026-12-10 |
-| Dymension | `dymension-mainnet-api.crouton.digital` | cosmos-rest | failed: history (a search below the node's lowest kept block, HTTP 500 code 13); network verified (2026-11-26) | 2026-12-10 |
-| Saga | `saga-rest.publicnode.com` | cosmos-rest | all claims pass; network verified (2026-11-26) | 2026-12-10 |
-| Saga | `saga-api.polkachu.com` | cosmos-rest | all claims pass; network verified (2026-11-26) | 2026-12-10 |
-| Saga | `api.saga.nodestake.org` | cosmos-rest | all claims pass; network verified (2026-11-26) | 2026-12-10 |
-| Allora | `allora-api.polkachu.com` | cosmos-rest | all claims pass; network verified (2026-11-26) | 2026-12-10 |
-| Allora | `allora-api.mainnet.allora.network` | cosmos-rest | failed: history (a search below the node's lowest kept block, HTTP 500 code 13); network verified (2026-11-26) | 2026-12-10 |
-| BandChain | `band-api.polkachu.com` | cosmos-rest | all claims pass; network verified (2026-11-26) | 2026-12-10 |
-| BandChain | `laozi1.bandchain.org/api` | cosmos-rest | all claims pass; network verified (2026-11-26) | 2026-12-10 |
-| Cosmos Hub Testnet | `rest.provider-sentry-01.hub-testnet.polypore.xyz` | cosmos-rest | failed: history (the sent search timed out); network, balance and send build through the CLI (services.json, 2026-11-30) | 2026-12-10 |
-| Cosmos Hub Testnet | `rest.provider-sentry-02.hub-testnet.polypore.xyz` | cosmos-rest | failed: history (the sent search timed out); network, balance and send build through the CLI (services.json, 2026-11-30) | 2026-12-10 |
-| Cosmos Hub Testnet | `cosmos-testnet-api.polkachu.com` | cosmos-rest | failed: fee (the simulation's sequence one behind the account's); all claims pass; network, balance and send build through the CLI (services.json, 2026-11-30) | 2026-12-10 |
-| Cosmos Hub Testnet | `cosmos-testnet-api.itrocket.net` | cosmos-rest | failed: history (the sent search timed out); network, balance and send build through the CLI (services.json, 2026-11-30) | 2026-12-10 |
-| Cosmos Hub Testnet | `cosmos.api.testnet.cumulo.me` | cosmos-rest | all claims pass; network, balance and send build through the CLI (services.json, 2026-11-30) | 2026-12-10 |
-| Osmosis Testnet | `lcd.osmotest5.osmosis.zone` | cosmos-rest | all claims pass; network, balance and send build through the CLI (services.json, 2026-11-30) | 2026-12-10 |
-| Osmosis Testnet | `lcd.testnet.osmosis.zone` | cosmos-rest | all claims pass; network, balance and send build through the CLI (services.json, 2026-11-30) | 2026-12-10 |
-| Injective Testnet | `testnet.sentry.lcd.injective.network` | cosmos-rest | failed: history (a search below the node's lowest kept block, HTTP 500 code 13); network, balance and send build through the CLI (services.json, 2026-11-30) | 2026-12-10 |
-| Injective Testnet | `k8s.testnet.lcd.injective.network` | cosmos-rest | failed: history (a search below the node's lowest kept block, HTTP 500 code 13); network, balance and send build through the CLI (services.json, 2026-11-30) | 2026-12-10 |
-| Injective Testnet | `injective-testnet-rest.publicnode.com` | cosmos-rest | all claims pass; network, balance and send build through the CLI (services.json, 2026-11-30) | 2026-12-10 |
-| Injective Testnet | `injective-testnet-api.polkachu.com` | cosmos-rest | all claims pass; network, balance and send build through the CLI (services.json, 2026-11-30) | 2026-12-10 |
+| Osmosis | `lcd.osmosis.zone` | cosmos-rest | staking reads pass (2026-12-27); all claims pass; network verified (2026-11-26) | 2026-12-10 |
+| Osmosis | `osmosis-rest.publicnode.com` | cosmos-rest | staking reads pass (2026-12-27); all claims pass; network verified (2026-11-26) | 2026-12-10 |
+| Osmosis | `osmosis-api.polkachu.com` | cosmos-rest | staking reads pass (2026-12-27); all claims pass; network verified (2026-11-26) | 2026-12-10 |
+| Dymension | `dymension-api.polkachu.com` | cosmos-rest | HTTP 502 to every request on 2026-12-27, so its staking reads are unchecked; all claims pass; network verified (2026-11-26) | 2026-12-10 |
+| Dymension | `api.dymension.nodestake.org` | cosmos-rest | staking reads pass (2026-12-27); all claims pass; network verified (2026-11-26) | 2026-12-10 |
+| Dymension | `dymension-mainnet-api.crouton.digital` | cosmos-rest | staking reads pass (2026-12-27); failed: history (a search below the node's lowest kept block, HTTP 500 code 13); network verified (2026-11-26) | 2026-12-10 |
+| Saga | `saga-rest.publicnode.com` | cosmos-rest | staking reads pass (2026-12-27); all claims pass; network verified (2026-11-26) | 2026-12-10 |
+| Saga | `saga-api.polkachu.com` | cosmos-rest | staking reads pass (2026-12-27); all claims pass; network verified (2026-11-26) | 2026-12-10 |
+| Saga | `api.saga.nodestake.org` | cosmos-rest | staking reads pass (2026-12-27); all claims pass; network verified (2026-11-26) | 2026-12-10 |
+| Allora | `allora-api.polkachu.com` | cosmos-rest | staking reads pass (2026-12-27); all claims pass; network verified (2026-11-26) | 2026-12-10 |
+| Allora | `allora-api.mainnet.allora.network` | cosmos-rest | staking reads pass (2026-12-27); failed: history (a search below the node's lowest kept block, HTTP 500 code 13); network verified (2026-11-26) | 2026-12-10 |
+| BandChain | `band-api.polkachu.com` | cosmos-rest | staking reads pass (2026-12-27); all claims pass; network verified (2026-11-26) | 2026-12-10 |
+| BandChain | `laozi1.bandchain.org/api` | cosmos-rest | staking reads pass (2026-12-27); all claims pass; network verified (2026-11-26) | 2026-12-10 |
+| Cosmos Hub Testnet | `rest.provider-sentry-01.hub-testnet.polypore.xyz` | cosmos-rest | staking reads pass (2026-12-27); failed: history (the sent search timed out); network, balance and send build through the CLI (services.json, 2026-11-30) | 2026-12-10 |
+| Cosmos Hub Testnet | `rest.provider-sentry-02.hub-testnet.polypore.xyz` | cosmos-rest | staking reads pass (2026-12-27); failed: history (the sent search timed out); network, balance and send build through the CLI (services.json, 2026-11-30) | 2026-12-10 |
+| Cosmos Hub Testnet | `cosmos-testnet-api.polkachu.com` | cosmos-rest | staking reads pass (2026-12-27); failed: fee (the simulation's sequence one behind the account's); all claims pass; network, balance and send build through the CLI (services.json, 2026-11-30) | 2026-12-10 |
+| Cosmos Hub Testnet | `cosmos-testnet-api.itrocket.net` | cosmos-rest | staking reads pass (2026-12-27); failed: history (the sent search timed out); network, balance and send build through the CLI (services.json, 2026-11-30) | 2026-12-10 |
+| Cosmos Hub Testnet | `cosmos.api.testnet.cumulo.me` | cosmos-rest | staking reads pass (2026-12-27); all claims pass; network, balance and send build through the CLI (services.json, 2026-11-30) | 2026-12-10 |
+| Osmosis Testnet | `lcd.osmotest5.osmosis.zone` | cosmos-rest | staking reads pass (2026-12-27); all claims pass; network, balance and send build through the CLI (services.json, 2026-11-30) | 2026-12-10 |
+| Osmosis Testnet | `lcd.testnet.osmosis.zone` | cosmos-rest | staking reads pass (2026-12-27); all claims pass; network, balance and send build through the CLI (services.json, 2026-11-30) | 2026-12-10 |
+| Injective Testnet | `testnet.sentry.lcd.injective.network` | cosmos-rest | staking reads pass (2026-12-27); failed: history (a search below the node's lowest kept block, HTTP 500 code 13); network, balance and send build through the CLI (services.json, 2026-11-30) | 2026-12-10 |
+| Injective Testnet | `k8s.testnet.lcd.injective.network` | cosmos-rest | staking reads pass (2026-12-27); failed: history (a search below the node's lowest kept block, HTTP 500 code 13); network, balance and send build through the CLI (services.json, 2026-11-30) | 2026-12-10 |
+| Injective Testnet | `injective-testnet-rest.publicnode.com` | cosmos-rest | staking reads pass (2026-12-27); all claims pass; network, balance and send build through the CLI (services.json, 2026-11-30) | 2026-12-10 |
+| Injective Testnet | `injective-testnet-api.polkachu.com` | cosmos-rest | staking reads pass (2026-12-27); all claims pass; network, balance and send build through the CLI (services.json, 2026-11-30) | 2026-12-10 |
 | Peercoin | `blockbook.peercoin.net` | blockbook | all claims pass; network verified (2026-11-26) | 2026-12-10 |
 | Peercoin Testnet | `tblockbook.peercoin.net` | blockbook | balance, history, utxo, verification unchecked (no sample: no address with a short history and an unspent output); the other claims pass; network verified (2026-11-26) | 2026-12-10 |
 | Filecoin | `api.node.glif.io/rpc/v1` | lotus-json-rpc | all claims pass; network verified (2026-11-26) | 2026-12-10 |

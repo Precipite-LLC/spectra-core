@@ -10,14 +10,19 @@
 // Pure(address recipient)], SplitCoins(GasCoin, [Input(0)]) then
 // TransferObjects([NestedResult(0, 0)], Input(1)), one gas coin, the
 // multisig address as sender and gas owner, expiring after epoch 11; the same
-// transfer with no expiration is recorded beside it. Each member signs
+// transfer with no expiration is recorded beside it, and transfers of
+// another coin held in one object and in two, which core's
+// send::sui::prepare_coin_transfer lays out: inputs [Pure(u64 amount),
+// Pure(address recipient), the coin's objects], a MergeCoins of the second
+// object into the first, SplitCoins(Input(2), [Input(0)]) and
+// TransferObjects, each signed by the first two members. Each member signs
 // blake2b-256([0, 0, 0] || bytes); secp256k1/r1 hash that digest with SHA-256
 // and sign RFC 6979, low-S, so every signature is deterministic. The SDK
 // combines partial signatures in the order given, which must be ascending
 // member index. A second policy (threshold 3, weights [1, 1, 1]) is recorded
 // by address only, for refusal tests.
 const fs = require('node:fs');
-const { Transaction } = require('@mysten/sui/transactions');
+const { Transaction, Inputs } = require('@mysten/sui/transactions');
 const { Ed25519Keypair } = require('@mysten/sui/keypairs/ed25519');
 const { Secp256k1Keypair } = require('@mysten/sui/keypairs/secp256k1');
 const { Secp256r1Keypair } = require('@mysten/sui/keypairs/secp256r1');
@@ -44,6 +49,10 @@ const GAS = { objectId: '0x' + '33'.repeat(32), version: '7', digest: '111111111
 const GAS_PRICE = 1000;
 const GAS_BUDGET = 10000000;
 const LAST_EPOCH = 11;
+const TOKEN_AMOUNT = 2500000;
+const TOKENS = ['44', '55'].map((byte, index) => ({
+  objectId: '0x' + byte.repeat(32), version: String(8 + index), digest: '11111111111111111111111111111111',
+}));
 
 async function main() {
   const keys = MEMBERS.map(([scheme, Keypair, path, phrase, weight]) => {
@@ -86,6 +95,28 @@ async function main() {
   const unendingBytes = await unending.build();
   const intentDigest = blake2b(messageWithIntent('TransactionData', bytes), { dkLen: 32 });
 
+  const tokenTransfers = [];
+  for (const objects of [TOKENS.slice(0, 1), TOKENS]) {
+    const token = new Transaction();
+    token.setSender(sender); token.setGasPrice(GAS_PRICE); token.setGasBudget(GAS_BUDGET);
+    token.setGasPayment([GAS]); token.setExpiration({ Epoch: LAST_EPOCH });
+    const amount = token.pure.u64(TOKEN_AMOUNT);
+    const recipient = token.pure.address(RECIPIENT);
+    const held = objects.map((object) => token.object(Inputs.ObjectRef(object)));
+    if (held.length > 1) token.mergeCoins(held[0], held.slice(1));
+    const [paid] = token.splitCoins(held[0], [amount]);
+    token.transferObjects([paid], recipient);
+    const raw = await token.build();
+    const signatures = [];
+    for (const { keypair } of keys.slice(0, 2)) signatures.push((await keypair.signTransaction(raw)).signature);
+    const combined = multisig.combinePartialSignatures(signatures);
+    if (!await multisig.verifyTransaction(raw, combined)) throw new Error('token transfer signature does not verify');
+    tokenTransfers.push({
+      objects, amount: String(TOKEN_AMOUNT), raw_base64: Buffer.from(raw).toString('base64'),
+      digest: await token.getDigest(), partial_signatures: signatures, combined_signature: combined,
+    });
+  }
+
   const partials = [];
   for (const { keypair } of keys) partials.push((await keypair.signTransaction(bytes)).signature);
   const combinations = [];
@@ -123,6 +154,7 @@ async function main() {
     unending_transaction: {
       raw_base64: Buffer.from(unendingBytes).toString('base64'), digest: await unending.getDigest(),
     },
+    token_transfers: tokenTransfers,
     partial_signatures: keys.map(({ record }, index) => ({ scheme: record.scheme, signature: partials[index] })),
     combined_signatures: combinations,
   }, null, 2) + '\n');

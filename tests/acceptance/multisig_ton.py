@@ -26,6 +26,9 @@ CODE = (FIXTURES / 'ton-multisig-code.boc').read_bytes()
 ORDER_CODE_HASH = bytes.fromhex(FIXTURE['order_code_hash'])
 ZERO_STATE = {'workchain': -1, 'seqno': 0, 'root_hash': 'F6OpKZKqvqeFp6CQmFomXNMfMj2EnaUSOXN+Mh+wVWk=',
               'file_hash': 'XplPz01CXAps5qeSWUtxcyBfdAo5zVb1N979KLSKD24='}
+FIRST_BLOCK = {'workchain': -1, 'shard': '8000000000000000', 'seqno': 1, 'global_id': -239,
+               'root_hash': '8GYhhrigd8CwZGrRT59iulLDcgiTYuvOAzFJxugc0Ts=',
+               'file_hash': 'V+XzykEwun4yePZhAEPZk77RbMfMOgS/S4GiJkSKY6s='}
 TON = 10 ** 9
 DESTINATION = '0:' + '55' * 32
 MASTER = '0:' + '77' * 32
@@ -271,6 +274,10 @@ class Toncenter(Handler):
     def do_GET(self):
         url = urllib.parse.urlparse(self.path)
         query = dict(urllib.parse.parse_qsl(url.query))
+        if url.path == '/v3/masterchainInfo': return self.reply(dict(first=FIRST_BLOCK))
+        if url.path == '/v3/jetton/masters':
+            assert raw_of(query['address']) == MASTER, query
+            return self.reply(dict(jetton_masters=[dict(jetton_content=dict(decimals='6'))]))
         if url.path.endswith('/getMasterchainInfo'): return self.answer(dict(init=ZERO_STATE))
         if url.path.endswith('/getAddressInformation'): return self.answer(state_of(self.state, query['address']))
         assert url.path.endswith('/getAddressBalance'), self.path
@@ -306,6 +313,8 @@ if __name__ == '__main__':
         for signer, name, index in [(a, 'T0', 0), (b, 'T1', 1)]:
             signer.run('endpoints', 'add', '--chain', 'ton', '--api', 'toncenter-v2', '--capabilities',
                        'balance,verification,broadcast', node.url)
+            signer.run('endpoints', 'add', '--chain', 'ton', '--api', 'toncenter-v3', '--capabilities',
+                       'verification,token-balance', node.url + '/v3')
             signer.run('endpoints', 'custom-only', '--chain', 'ton', 'true')
             signer.run('wallet', 'watch', '--chain', 'ton', '--name', 'Vault', '--address', FIXTURE['multisig']['address'])
             signer.run('wallet', 'import', '--chain', 'ton', '--name', name, '--no-password',

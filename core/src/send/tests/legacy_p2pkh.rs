@@ -1,6 +1,6 @@
 //! Legacy and SIGHASH_FORKID account spends against bitcoinjs-lib
 //! (`account-utxo-transactions.json`), and Bitcoin Cash's with SIGHASH_UTXOS
-//! against libauth (`bitcoin-cash-transactions.json`).
+//! and its CashTokens against libauth (`bitcoin-cash-transactions.json`).
 
 use super::*;
 use crate::send::bitcoin::tests::{fixtures, spend};
@@ -86,6 +86,38 @@ fn bitcoin_cash_spends_match_libauth_byte_for_byte() {
         assert_ne!(
             raw[first_signature.clone()],
             hex::encode(other)[first_signature],
+            "{}",
+            vector["name"]
+        );
+    }
+}
+
+/// Spends of outputs that carry CashTokens, part of one, two whole, and the
+/// most a category holds: the bytes libauth signs and its machine runs. The
+/// signature holds the token spent, so one signed for another amount of it
+/// is another signature; no other network's signer takes such an output.
+#[test]
+fn cash_token_spends_match_libauth_byte_for_byte() {
+    use crate::registry::cash_token::{CashToken, locking_script};
+    let fixture = cash_fixtures();
+    let tokens = fixture["tokens"].as_array().unwrap();
+    assert_eq!(tokens.len(), 3);
+    for vector in tokens {
+        let raw = hex::encode(sign_vector(vector, LegacyHash::ForkIdUtxos, false).unwrap());
+        assert_eq!(raw, vector["raw"].as_str().unwrap(), "{}", vector["name"]);
+        assert!(sign_vector(vector, LegacyHash::ForkId(0), false).is_err());
+
+        let field = hex::decode(vector["inputs"][0]["script"].as_str().unwrap()).unwrap();
+        let mut token = CashToken::read(&field).unwrap().0.unwrap();
+        token.amount -= 1;
+        let mut misstated = vector.clone();
+        misstated["inputs"][0]["script"] =
+            hex::encode(token.before(locking_script(&field).unwrap())).into();
+        let other = hex::encode(sign_vector(&misstated, LegacyHash::ForkIdUtxos, false).unwrap());
+        let first_signature = 84..84 + 140;
+        assert_ne!(
+            raw[first_signature.clone()],
+            other[first_signature],
             "{}",
             vector["name"]
         );

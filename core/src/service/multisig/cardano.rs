@@ -266,7 +266,7 @@ pub(super) fn account(wallet: &WalletState) -> Result<MultisigAccount, SpectraBr
         }],
         warnings,
         submission: MultisigScheme::CardanoNativeScript.submission(),
-        pays_tokens: MultisigScheme::CardanoNativeScript.pays_tokens(),
+        pays_tokens: MultisigScheme::CardanoNativeScript.pays_tokens(wallet.chain_id),
         signer_rules: MultisigScheme::CardanoNativeScript.signer_rules(),
         signer_sets: Vec::new(),
         signer_wallet_ids: Vec::new(),
@@ -354,16 +354,9 @@ impl WalletService {
                 [chain.chain_display_name(), to],
             ));
         }
-        let token = self.spend_token(wallet, spend).await?;
-        let units = crate::amount::decimal::to_units(
-            spend.amount.trim(),
-            token
-                .as_ref()
-                .map_or(u32::from(chain.native_decimals()), |token| token.decimals),
-        )
-        .and_then(|units| u64::try_from(units).ok())
-        .filter(|units| *units > 0)
-        .ok_or_else(|| SpectraBridgeError::invalid("Invalid amount"))?;
+        let (token, units) = self.spent_units(wallet, spend).await?;
+        let units =
+            u64::try_from(units).map_err(|_| SpectraBridgeError::invalid("Invalid amount"))?;
         let transfer = match &token {
             Some(token) => CardanoTransfer::Asset {
                 asset: sent_asset(chain, token)?,

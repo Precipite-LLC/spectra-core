@@ -2,16 +2,19 @@
 // Spectra lists, test networks included, and bank MsgSend transfers, three of
 // them under a test network's chain id, built, signed and hashed by CosmJS
 // (SDK secp256k1) and by CosmJS's protobuf with ethers.js's signing key
-// (Ethermint eth_secp256k1, as Injective and Dymension take it); and Babylon
-// Genesis's claim of Bitcoin staking rewards, its message built by Babylon's
-// own babylon-proto-ts.
+// (Ethermint eth_secp256k1, as Injective and Dymension take it); the staking
+// module's delegation and undelegation and the distribution module's payout,
+// signed alike; and Babylon Genesis's claim of Bitcoin staking rewards, its
+// message built by Babylon's own babylon-proto-ts.
 // node tests/vectors/generate-cosmos-vectors.cjs
 const fs = require('node:fs');
 const { DirectSecp256k1HdWallet, makeAuthInfoBytes, makeSignDoc, makeSignBytes, encodePubkey } = require('@cosmjs/proto-signing');
 const { Slip10, Slip10Curve, Secp256k1, Bip39, EnglishMnemonic, sha256, stringToPath } = require('@cosmjs/crypto');
-const { toBech32, toHex, toBase64 } = require('@cosmjs/encoding');
+const { fromBech32, toBech32, toHex, toBase64 } = require('@cosmjs/encoding');
 const { TxBody, TxRaw } = require('cosmjs-types/cosmos/tx/v1beta1/tx');
 const { MsgSend } = require('cosmjs-types/cosmos/bank/v1beta1/tx');
+const { MsgDelegate, MsgUndelegate } = require('cosmjs-types/cosmos/staking/v1beta1/tx');
+const { MsgWithdrawDelegatorReward } = require('cosmjs-types/cosmos/distribution/v1beta1/tx');
 const { PubKey } = require('cosmjs-types/cosmos/crypto/secp256k1/keys');
 const { incentivetx, txs: babylonTxs } = require('@babylonlabs-io/babylon-proto-ts');
 const { SigningKey, computeAddress, keccak256, getBytes } = require('ethers');
@@ -68,6 +71,25 @@ function send(transfer) {
       amount: [{ denom: transfer.denom, amount: transfer.amount }],
     })).finish(),
   };
+}
+
+const STAKING = {
+  delegate: ['/cosmos.staking.v1beta1.MsgDelegate', MsgDelegate],
+  undelegate: ['/cosmos.staking.v1beta1.MsgUndelegate', MsgUndelegate],
+  withdraw_reward: ['/cosmos.distribution.v1beta1.MsgWithdrawDelegatorReward', MsgWithdrawDelegatorReward],
+};
+
+function stake(terms) {
+  const [typeUrl, type] = STAKING[terms.action];
+  const message = { delegatorAddress: terms.sender, validatorAddress: terms.validator };
+  if (terms.amount) message.amount = { denom: terms.denom, amount: terms.amount };
+  return { typeUrl, value: type.encode(type.fromPartial(message)).finish() };
+}
+
+/** The operator address the second account of the phrase would validate as. */
+async function staking(network, terms) {
+  const { data } = fromBech32((await address(network, 1)).address, 90);
+  return signed(network, { validator: toBech32(`${network.hrp}valoper`, data), ...terms }, stake);
 }
 
 function rewardClaim(claim) {
@@ -158,6 +180,24 @@ async function signed(network, terms, message) {
       gas_limit: 128805, fee: '64402500000000', timeout_height: '150982073',
     }),
   ];
+  const stakes = [
+    await staking(byChain['cosmos-hub'], {
+      action: 'delegate', chain_id: 'cosmoshub-4', denom: 'uatom', amount: '2500000', memo: '', account_number: 789012, sequence: 43,
+      gas_limit: 497355, fee: '4974', timeout_height: '34400000',
+    }),
+    await staking(byChain.injective, {
+      action: 'undelegate', chain_id: 'injective-1', denom: 'inj', amount: '750000000000000000', memo: '', account_number: 31337, sequence: 10,
+      gas_limit: 377312, fee: '188656000000000', timeout_height: '160000000',
+    }),
+    await staking(byChain.dymension, {
+      action: 'withdraw_reward', chain_id: 'dymension_1100-1', denom: 'adym', memo: '', account_number: 4, sequence: 2,
+      gas_limit: 349847, fee: '6996940000000000', timeout_height: '9100000',
+    }),
+    await staking(byChain['osmosis-testnet'], {
+      action: 'delegate', chain_id: 'osmo-test-5', denom: 'uosmo', amount: '1', memo: '', account_number: 93695, sequence: 691,
+      gas_limit: 316678, fee: '9501', timeout_height: '82000000',
+    }),
+  ];
   const rewardClaims = [
     await signed(byChain.babylon, {
       chain_id: 'bbn-1', denom: 'ubbn', memo: '', account_number: 20417, sequence: 5,
@@ -169,6 +209,7 @@ async function signed(network, terms, message) {
     mnemonic: MNEMONIC,
     addresses,
     transfers,
+    stakes,
     reward_claims: rewardClaims,
   };
   fs.writeFileSync('core/tests/fixtures/cosmos-vectors.json', JSON.stringify(fixture, null, 2) + '\n');

@@ -11,7 +11,7 @@
 mod account;
 mod change;
 mod create;
-mod monero;
+pub mod monero;
 mod private;
 mod secrets;
 mod setup;
@@ -195,6 +195,19 @@ pub enum WalletCommand {
     /// into a view-only Monero wallet, which then sees what it spends; it
     /// scans again from its restore height.
     ImportKeyImages(monero::ImportKeyImagesArgs),
+    /// Write the outputs a view-only Monero wallet has found, as
+    /// monero-wallet-cli's `export_outputs` does, for the wallet that holds
+    /// its spend key to make their key images from.
+    ExportOutputs(monero::ExportOutputsArgs),
+    /// Write the key images of a view-only copy's outputs, as
+    /// monero-wallet-cli's `export_key_images` does. Needs no network.
+    ExportKeyImages(monero::ExportKeyImagesArgs),
+    /// Show what an unsigned Monero transaction pays: a file a view-only
+    /// copy of this wallet wrote. Needs no network.
+    ReviewUnsigned(monero::ReviewUnsignedArgs),
+    /// Sign the unsigned Monero transaction reviewed and write the file the
+    /// view-only copy submits. Needs no network.
+    SignUnsigned(monero::SignUnsignedArgs),
     /// Scan a Zcash wallet's shielded pools from a lightwalletd server, a
     /// batch at a time until the scan is complete (one batch with `--once`).
     /// The first batch creates the shielded account from the seed.
@@ -285,6 +298,10 @@ pub fn run(ctx: &Ctx, out: Out, command: WalletCommand) -> CliResult<()> {
         W::ProveReserve(args) => monero::prove_reserve(ctx, out, args),
         W::CheckReserveProof(args) => monero::check_reserve(ctx, out, args),
         W::ImportKeyImages(args) => monero::import_key_images(ctx, out, args),
+        W::ExportOutputs(args) => monero::export_outputs(ctx, out, args),
+        W::ExportKeyImages(args) => monero::export_key_images(ctx, out, args),
+        W::ReviewUnsigned(args) => monero::review_unsigned(ctx, out, args),
+        W::SignUnsigned(args) => monero::sign_unsigned(ctx, out, args),
         W::ZcashSync(args) => private::zcash_sync(ctx, out, args),
         W::ZcashStatus(args) => private::zcash_status(ctx, out, args),
         W::Shield(args) => private::shield(ctx, out, args),

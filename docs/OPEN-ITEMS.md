@@ -126,15 +126,6 @@ in it. An absent feature is not a supported capability.
   refuse a policy the registry does not list and a transfer its logic rejects,
   prove the transaction bytes against the reference implementation and the
   transfer and refusal paths through the CLI.
-- [ ] **Sign a Monero view-only wallet's send on a cold device.** A view-only
-  wallet imports key images, so its balance is complete, but it cannot send.
-  In wallet2's offline flow the view-only wallet exports its outputs
-  (`export_outputs`) to a cold wallet holding the spend key, which returns
-  their key images; the view-only wallet writes an unsigned transaction
-  (`transfer` to `unsigned_monero_tx`), the cold wallet signs it
-  (`sign_transfer`) and the view-only wallet broadcasts it (`submit_transfer`).
-  Implement each step with the official wallet's files on regtest as
-  reference, and drive them through the CLI.
 - [ ] **Follow Monero's FCMP++ and Carrot hard fork.** A daemon not on hard
   fork 16 is refused, so once mainnet forks, scanning and sending stop.
   Sending needs FCMP++ membership proofs in place of CLSAG rings, and scanning
@@ -152,13 +143,11 @@ before they count, and sessions that survive a restart. None depends on a
 coordination service that needs an API key; signatures travel between
 cosigners as data, as PSBTs do. What remains:
 
-- [ ] **Spend tokens from the other multisig accounts.** A multisig account on
-  Sui, Aptos or a Substrate network pays the network's own coin alone
-  (`MultisigAccount.pays_tokens`), as does a UTXO account, whose coins hold
-  CashTokens, SLP tokens, inscriptions and runes back. A Sui `Coin<T>`, an
-  Aptos fungible asset and an `Assets` pallet transfer each need encoding in
-  the session, decoding back on review and a check against the token's
-  identity, as the other networks' sessions do.
+- [ ] **Spend runes, inscriptions and SLP tokens from a UTXO multisig account.**
+  It pays the network's own coin, and on Bitcoin Cash its CashTokens
+  (`MultisigAccount.pays_tokens`), and holds back coins with anything else.
+  Each needs its inputs and outputs named in the session's review, and an SLP
+  token and a rune their message decoded from the transaction.
 
 ### History and provider coverage
 
@@ -206,32 +195,16 @@ cosigners as data, as PSBTs do. What remains:
   history, fee/status reads and submission routing, and retain no failed
   endpoint as a fallback.
 
-### Test networks
-
-- [ ] **Add test networks for the EVM chains whose own code no test network
-  exercises.** Today's EVM test networks run paths the Sepolia networks
-  already cover. Stable's and Arc's coin is the balance behind a 6-place
-  ERC-20, peaq's behind its balances precompile and Metis's behind
-  `0xdead…0000` (`Chain::evm_native_coin_contract`, a fact of one concrete
-  network: each test network names its own address or none). Metis also
-  takes only legacy transactions and prices its rollup fee with Bedrock's
-  oracle (`evm_legacy_transactions`, `evm_rollup_fee_model`, which a test
-  network takes from its mainnet). Monad's gas buffer is 750 basis points
-  rather than 2,000 (`evm_gas_buffer_bps`, which names Monad alone). opBNB
-  has a documented tip floor (`evm_min_priority_fee_wei`, measured on each
-  concrete network) and Fjord's fee oracle. For each test network, verify
-  its chain id, keyless RPC nodes, fee behaviour and the fact above live,
-  and its faucet, as [the 0G Galileo audit](../audits/networks/notes.md#0g-galileo-2026-11-30)
-  did.
-
 ### Staking and governance
 
-- [ ] **Extend staking beyond the seven supported mainnets and enable supported
-  testnets.** Only SOL, SUI, APT, NEAR, DOT, ICP and ADA mainnets currently
-  have adapters; all testnets are refused. Add other staking integrations one
-  protocol at a time, with owned positions, exact action prerequisites,
-  preparation/signing, explicit broadcast, final execution proof and durable
-  recovery. Prove the whole action lifecycle and wrong-owner/network refusal
+- [ ] **Extend staking to more protocols and to the other test networks.** SOL,
+  SUI, APT, NEAR, DOT, ICP and ADA mainnets, Bitcoin through Babylon and the
+  Cosmos SDK networks but Babylon Genesis have adapters; of the test networks
+  only the Cosmos SDK ones stake. Tezos, Tron, Hedera, Algorand, VeChain,
+  Starknet, Babylon Genesis's own BABY and the EVM networks' staking contracts
+  have none. Add one protocol at a time, with owned positions, exact action
+  prerequisites, preparation/signing, explicit broadcast, final execution proof
+  and durable recovery. Prove the whole action lifecycle and wrong-owner/network refusal
   through the CLI before enabling a network in the registry.
 - [ ] **Implement Peercoin minting if it is brought into product scope.**
   Minting is explicitly excluded today. It needs an online node and its own

@@ -10,7 +10,8 @@
 // repo: a Balances.transfer_keep_alive as the inner call, and the
 // approve_as_multi, as_multi and cancel_as_multi calls a 2-of-3 approval
 // round makes around it, with other_signatories sorted and the submitter
-// left out. The Multisig.Multisigs storage key is built by polkadot.js's
+// left out; on Asset Hub, an Assets.transfer as well, with the first
+// approval of its hash and the one that carries it. The Multisig.Multisigs storage key is built by polkadot.js's
 // decorated storage and checked against the hashers the metadata declares;
 // a sample stored value is encoded with the metadata's own type, and so are
 // the System.Events of a block holding the approval that completes a round.
@@ -45,6 +46,7 @@ const RUNTIMES = [
   {
     name: 'polkadot-asset-hub', network: 'polkadot', metadata: 'core/tests/fixtures/asset-hub-polkadot-metadata.scale', value: '12345678900',
     genesis: '0x68d56f15f85d3136970ec16946040bc1752654e906147f7e43e9d539d7c3de2f',
+    asset: { id: 1984, value: '2500000' },
   },
   {
     name: 'bittensor', network: 'bittensor', metadata: 'core/tests/fixtures/bittensor-finney-metadata.scale', value: '1234567890',
@@ -71,7 +73,7 @@ function multiAccount(keys, threshold) {
   return { account_id: u8aToHex(id), polkadot: encodeAddress(id, 0), substrate: encodeAddress(id, 42) };
 }
 
-function runtime({ name, network, metadata: file, value, genesis }, signatories) {
+function runtime({ name, network, metadata: file, value, genesis, asset }, signatories) {
   const raw = fs.readFileSync(file);
   const hashed = HASHES[network];
   check(file.endsWith(`/${hashed.metadata}`) && hashed.metadataSha256 === crypto.createHash('sha256').update(raw).digest('hex'), `${name}: metadata hash is over other metadata`);
@@ -182,6 +184,23 @@ function runtime({ name, network, metadata: file, value, genesis }, signatories)
     },
   };
 
+  const assetRound = () => {
+    const paid = call('Assets', 'transfer', asset.id, { Id: RECIPIENT }, asset.value);
+    const paidHash = blake2AsU8a(paid.toU8a(), 256);
+    return {
+      call: 'Assets.transfer',
+      pallet_index: pallet('Assets').index.toNumber(),
+      call_index: callIndices('Assets', ['transfer']).transfer,
+      id: asset.id,
+      dest: RECIPIENT,
+      value: asset.value,
+      hex: paid.toHex(),
+      call_hash: u8aToHex(paidHash),
+      approve_as_multi_first: call('Multisig', 'approve_as_multi', 2, others(0), null, paidHash, { refTime: 0, proofSize: 0 }).toHex(),
+      as_multi_final: call('Multisig', 'as_multi', 2, others(1), TIMEPOINT, paid, MAX_WEIGHT).toHex(),
+    };
+  };
+
   const version = constant('System', 'Version');
   // P1's approval that completes the round, as the extrinsic it submits.
   const approval = call('Multisig', 'as_multi', 2, others(1), TIMEPOINT, inner, MAX_WEIGHT);
@@ -224,6 +243,7 @@ function runtime({ name, network, metadata: file, value, genesis }, signatories)
       hex: inner.toHex(),
       call_hash: u8aToHex(callHash),
     },
+    ...(asset && { asset_transfer: assetRound() }),
     calls: {
       // P0 opens the round with only the call hash.
       approve_as_multi_first: {

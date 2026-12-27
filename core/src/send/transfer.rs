@@ -80,15 +80,14 @@ impl SendAsset {
     }
 }
 
-/// Whether the send button offers a holding: a wallet with something to sign
-/// with, and an asset core can send.
+/// Whether the send button offers a holding: a wallet that sends, and an
+/// asset core can send.
 pub(crate) fn can_send_coin(
     coin: &AssetHolding,
-    has_signing_material: bool,
+    wallet_sends: bool,
     token_preferences: &[TokenPreferenceEntry],
 ) -> bool {
-    has_signing_material
-        && SendAsset::of(coin, token_preferences).is_some_and(|asset| asset.is_sendable())
+    wallet_sends && SendAsset::of(coin, token_preferences).is_some_and(|asset| asset.is_sendable())
 }
 
 #[cfg(test)]

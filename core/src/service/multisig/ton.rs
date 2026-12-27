@@ -621,7 +621,7 @@ impl WalletService {
             }],
             warnings,
             submission: MultisigScheme::TonMultisig.submission(),
-            pays_tokens: MultisigScheme::TonMultisig.pays_tokens(),
+            pays_tokens: MultisigScheme::TonMultisig.pays_tokens(wallet.chain_id),
             signer_rules: MultisigScheme::TonMultisig.signer_rules(),
             signer_sets: Vec::new(),
             signer_wallet_ids: Vec::new(),
@@ -756,14 +756,7 @@ impl WalletService {
                     [chain.chain_display_name(), to],
                 )
             })?;
-        let token = self.spend_token(wallet, spend).await?;
-        let decimals = match &token {
-            Some(token) => token.decimals,
-            None => u32::from(chain.native_decimals()),
-        };
-        let units = crate::amount::decimal::to_units(spend.amount.trim(), decimals)
-            .filter(|units| *units > 0)
-            .ok_or_else(|| SpectraBridgeError::invalid("Invalid amount"))?;
+        let (token, units) = self.spent_units(wallet, spend).await?;
         let lifetime = lifetime(spend.expires_in_secs)?;
         let comment = crate::send::payment_memo::PaymentMemo::ton_comment(spend.memo.as_ref())?
             .map(str::to_string);

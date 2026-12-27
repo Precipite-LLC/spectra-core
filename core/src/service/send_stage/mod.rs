@@ -8,6 +8,7 @@ use zeroize::Zeroizing;
 mod algorand;
 mod aptos;
 pub(super) mod cardano;
+pub(super) mod cash_tokens;
 pub(super) mod cosmos;
 mod evm;
 mod evm_replacement;
@@ -48,6 +49,10 @@ mod tests;
 pub enum SendNextStep {
     /// Built, and waiting for its signature.
     Sign,
+    /// Built by a view-only Monero wallet: the device that holds the spend
+    /// key signs it, from the file `export_monero_unsigned` gives, and
+    /// `import_monero_signed` takes the answer back.
+    SignOffline,
     /// Signed and never submitted: nodes are chosen and it is broadcast.
     Broadcast,
     /// Submitted, and no node accepted it: the same signed transaction goes
@@ -165,7 +170,15 @@ impl SendProgress {
         let next = if status.is_some_and(|status| status != TransactionStatus::Pending) {
             SendNextStep::Done
         } else if !signed {
-            SendNextStep::Sign
+            let offline = artifact.chain_id.scans_for_balance()
+                && wallets
+                    .iter()
+                    .any(|wallet| wallet.id == artifact.wallet_id && wallet.is_watch_only());
+            if offline {
+                SendNextStep::SignOffline
+            } else {
+                SendNextStep::Sign
+            }
         } else if accepted {
             SendNextStep::Done
         } else if submitted {
@@ -459,14 +472,8 @@ impl WalletService {
                 }
                 _ => this.sign_staged_protocol(chain, &stored, &signer).await?,
             };
-            stored.view.stage = SendStage::Signed;
-            stored.view.signed_payload = Some(submission.payload.to_string());
-            stored.view.transaction_hash = submission.transaction_hash.clone();
-            stored.submission = Some(submission);
-            stored.view.revision += 1;
-            // Frees what an expired one held; any other holder refuses the save.
-            this.reserved_by(chain, &reservations).await?;
-            this.save_send_artifact(&stored, &reservations).await?;
+            this.store_signed(&mut stored, submission, &reservations)
+                .await?;
             Ok(stored.view)
         })
         .await
@@ -574,6 +581,24 @@ impl WalletService {
         )
     }
 
+    /// Store `stored` as signed with `submission`, which consumes
+    /// `reservations`.
+    pub(super) async fn store_signed(
+        &self,
+        stored: &mut StoredSend,
+        submission: crate::send::payload::PreparedSubmission,
+        reservations: &[crate::send::reservation::Reservation],
+    ) -> Result<(), SpectraBridgeError> {
+        stored.view.stage = SendStage::Signed;
+        stored.view.signed_payload = Some(submission.payload.to_string());
+        stored.view.transaction_hash = submission.transaction_hash.clone();
+        stored.submission = Some(submission);
+        stored.view.revision += 1;
+        // Frees what an expired one held; any other holder refuses the save.
+        self.reserved_by(stored.view.chain_id, reservations).await?;
+        self.save_send_artifact(stored, reservations).await
+    }
+
     /// Store a newly prepared artifact and return what a front end reviews.
     pub(super) async fn save_prepared_send(
         &self,
@@ -646,7 +671,7 @@ impl WalletService {
     /// consume one resource, as a replacement and what it replaces do: only
     /// one of those can land. A Monero send with a signed cancel counts as
     /// unknown until one of the two settles.
-    async fn refuse_unresolved_repeat(
+    pub(super) async fn refuse_unresolved_repeat(
         &self,
         stored: &StoredSend,
         reservations: &[crate::send::reservation::Reservation],

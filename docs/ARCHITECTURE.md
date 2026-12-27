@@ -103,11 +103,12 @@ prepared payload. A transfer built without a quote states the fee its prepared
 payload carries. A fee of a tenth or more of everything sent is one of the
 warnings, decided by `ReviewWarning::high_fee`. Every page that reviews an
 artifact words that list and that fee the same way. What may be done next is
-`send_progress`: the next step (sign, broadcast, rebroadcast or done) and
-whether a rebroadcast, a staking repair, a status recheck or a stake's
-registration password applies, read from the artifact and its history record
-together. It names what the send does by its history record's kind. Front ends
-adopt it with every artifact they take and never derive a step from the stage.
+`send_progress`: the next step (sign, sign on another device, broadcast,
+rebroadcast or done) and whether a rebroadcast, a staking repair, a status
+recheck or a stake's registration password applies, read from the artifact and
+its history record together. It names what the send does by its history record's
+kind. Front ends adopt it with every artifact they take and never derive a step
+from the stage.
 
 The platform registers a cache directory with `configure_network_runtime`.
 Thereafter core reconciles Tor transports on committed settings changes and
@@ -476,10 +477,11 @@ when broken, since a broken embedded file is a build defect.
   BRC-20 transfers, trust lines) fetch their wallet through `action_wallet`, which asks it
   again.
 - Staking: `registry::StakingModel` says how a network stakes — delegation
-  (Solana, Sui, Aptos, NEAR), nomination pools (Polkadot), neurons (ICP) or
-  a stake key (Cardano). `service/staking.rs` dispatches each operation once
-  on it, to `staking_protocols.rs`, `staking_substrate.rs`, `staking_icp.rs`
-  or `staking_cardano.rs`; `staking::fetch_validators` reads each network's
+  (Solana, Sui, Aptos, NEAR), the Cosmos SDK's module, nomination pools
+  (Polkadot), neurons (ICP) or a stake key (Cardano). `service/staking.rs`
+  dispatches each operation once on it, to `staking_protocols.rs`,
+  `staking_cosmos.rs`, `staking_substrate.rs`, `staking_icp.rs` or
+  `staking_cardano.rs`; `staking::fetch_validators` reads each network's
   validator directory, and `staking::fetch_vote_delegates` Cardano's DReps.
   What Bitcoin stakes earn a Babylon Genesis account is no position of that
   network's: `service/wallet_staking_rewards.rs` reads and claims it.

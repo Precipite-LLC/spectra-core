@@ -685,7 +685,7 @@ impl WalletService {
             permissions,
             warnings,
             submission: MultisigScheme::XrplSignerList.submission(),
-            pays_tokens: MultisigScheme::XrplSignerList.pays_tokens(),
+            pays_tokens: MultisigScheme::XrplSignerList.pays_tokens(wallet.chain_id),
             signer_rules: MultisigScheme::XrplSignerList.signer_rules(),
             signer_sets: Vec::new(),
             signer_wallet_ids: Vec::new(),

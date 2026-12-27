@@ -1088,11 +1088,6 @@ mod staking_table_tests {
         assert!(!staking.is_empty());
         assert_eq!(rows.iter().map(|r| r.chain).collect::<Vec<_>>(), staking);
         for row in &rows {
-            assert!(
-                !row.chain.is_testnet(),
-                "{} is a testnet",
-                row.chain.str_id()
-            );
             for field in [
                 &row.short_mechanic,
                 &row.unbonding_period,

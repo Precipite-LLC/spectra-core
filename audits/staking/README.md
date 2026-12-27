@@ -17,3 +17,4 @@ names.
 | Polkadot Asset Hub (`polkadot`) | — | not checked |
 | Internet Computer (`internet-computer`) | `internet_computer` | 2026-10-04 |
 | Bitcoin through Babylon Genesis (`bitcoin`) | `babylon` | 2026-12-09 |
+| Cosmos SDK networks: twelve mainnets and three test networks | `cosmos_sdk` | 2026-12-27 |

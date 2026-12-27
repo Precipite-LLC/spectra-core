@@ -2,6 +2,35 @@
 
 What each endpoint check found, newest first. The per-endpoint table is in [README.md](README.md).
 
+## Staking reads of the Cosmos SDK networks, 2026-12-27
+
+Checked: 2026-12-27, read-only and without credentials, at every `cosmos-rest`
+endpoint but Babylon Genesis's: the staking parameters, the bonded validators,
+and an account's delegations, unbondings, rewards and withdraw address. What
+each network answered is in [staking.json](../staking/staking.json).
+
+- 42 of the 43 endpoints answered all of them.
+- `dymension-api.polkachu.com` answered HTTP 502 to every request in two checks
+  that day, the second asking its latest block as well. It keeps its claims;
+  Dymension's two other servers answered.
+
+## Paytaca's index of CashToken registries, 2026-12-26
+
+Checked: 2026-12-26, read-only and without credentials: `bcmr.paytaca.com`,
+which runs [paytaca/bcmr-indexer](https://github.com/paytaca/bcmr-indexer), as
+core reads it, by `/api/registries/<category>/latest/`.
+
+- Its tip (`/api/status/latest-block/`) was block 983,222, the network's own.
+- Moria USD (`b38a33f7…87f366`) answers two snapshots, both of 2 decimal
+  places, and Spice (`de980d12…17200d`) one of 8.
+- A category it does not know is HTTP 404 with
+  `{"error":"category not found"}`.
+- It is the one keyless server of its kind found, so a CashToken's decimal
+  places rest on one operator's reading of the issuer's registry. The registry
+  itself is committed on chain by its hash, which core does not check.
+- Its counterpart for chipnet (`bcmr-chipnet.paytaca.com`) answers for that
+  network alone, which core does not have.
+
 ## ZKsync's and 0G's own explorers, 2026-12-26
 
 Checked: 2026-12-26, read-only and without credentials. Each explorer's lists

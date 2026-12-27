@@ -9,10 +9,10 @@
 //! claims only to the account. The claim goes through the ordinary send
 //! stages under [`WalletOperation::ClaimStakingRewards`].
 
-use super::send_stage::cosmos::{existing_account, gas_limit, gas_price};
+use super::send_stage::cosmos::{existing_account, priced_transaction};
 use super::*;
 use crate::api::cosmos_rest::CosmosClient;
-use crate::send::cosmos::{CosmosMessage, CosmosTerms};
+use crate::send::cosmos::CosmosMessage;
 use crate::send::stages::{
     NewArtifact, PreparedPayload, SendArtifact, SendArtifactReview, StoredSend, WalletOperation,
 };
@@ -115,19 +115,7 @@ impl WalletService {
             let client = this.reward_client(chain).await?;
             let rewards = claimable_rewards(&client, chain, &account).await?;
             let held = existing_account(&client, chain, &account).await?;
-            let timeout_height =
-                client.fetch_latest_height().await? + chain.cosmos_timeout_blocks()?;
-            let terms = |gas_limit: u64, fee: u128| CosmosTerms {
-                sender: &account,
-                message: CosmosMessage::WithdrawStakingRewards,
-                memo: "",
-                account_number: held.account_number,
-                sequence: held.sequence,
-                gas_limit,
-                fee,
-                timeout_height,
-            };
-            let unpriced = crate::send::cosmos::prepare(chain, terms(MAX_CLAIM_GAS, 0))?;
+            let height = client.fetch_latest_height().await?;
             let fees = CosmosClient::new(
                 this.endpoints_for(
                     chain,
@@ -135,18 +123,17 @@ impl WalletService {
                 )
                 .await?,
             );
-            let used = fees.simulate(&unpriced.simulation_bytes()).await?;
-            if used > MAX_CLAIM_GAS {
-                return Err(SpectraBridgeError::failure(format!(
-                    "The node says a claim uses {used} gas, above the {MAX_CLAIM_GAS} Spectra pays for at most"
-                )));
-            }
-            let limit =
-                gas_limit(used).ok_or_else(|| SpectraBridgeError::failure("Gas overflow"))?;
-            let fee = gas_price(&fees, chain)
-                .await?
-                .fee_for(limit)
-                .ok_or_else(|| SpectraBridgeError::failure("Fee overflow"))?;
+            let prepared = priced_transaction(
+                &fees,
+                chain,
+                &account,
+                held,
+                height,
+                CosmosMessage::WithdrawStakingRewards,
+                MAX_CLAIM_GAS,
+            )
+            .await?;
+            let fee = prepared.fee;
             let decimals = u32::from(chain.native_decimals());
             let network_fee = crate::amount::decimal::from_units(fee, decimals);
             if fees.fetch_spendable(chain, &account).await? < fee {
@@ -155,7 +142,6 @@ impl WalletService {
                     [network_fee.as_str()],
                 ));
             }
-            let prepared = crate::send::cosmos::prepare(chain, terms(limit, fee))?;
             let rewards = crate::amount::decimal::from_units(rewards, decimals);
             let mut request = super::multisig::coin_request(&wallet_id, chain, account.clone());
             request.amount_str = rewards.clone();

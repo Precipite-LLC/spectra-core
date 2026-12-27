@@ -295,7 +295,10 @@ impl WalletService {
             | Chain::FractalBitcoin
             | Chain::Ecash
             | Chain::Digibyte => {
-                if request.contract_address.is_some() {
+                if request.contract_address.is_some() && chain.carries_cash_tokens() {
+                    self.prepare_cash_token_transfer(chain, request, sender, amount)
+                        .await?
+                } else if request.contract_address.is_some() {
                     self.prepare_rune_transfer(chain, request, sender, amount)
                         .await?
                 } else {

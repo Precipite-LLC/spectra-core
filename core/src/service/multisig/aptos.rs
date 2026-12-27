@@ -148,7 +148,7 @@ pub(super) fn review(
             value: transfer.amount.to_string(),
             is_change: false,
             data: None,
-            asset: None,
+            asset: transfer.token.clone(),
             memo: None,
             ..Default::default()
         }],
@@ -181,7 +181,7 @@ pub(super) fn account(wallet: &WalletState) -> Result<MultisigAccount, SpectraBr
         }],
         warnings: Vec::new(),
         submission: MultisigScheme::AptosMultiKey.submission(),
-        pays_tokens: MultisigScheme::AptosMultiKey.pays_tokens(),
+        pays_tokens: MultisigScheme::AptosMultiKey.pays_tokens(wallet.chain_id),
         signer_rules: MultisigScheme::AptosMultiKey.signer_rules(),
         signer_sets: Vec::new(),
         signer_wallet_ids: Vec::new(),
@@ -254,7 +254,8 @@ impl WalletService {
         .await
     }
 
-    /// An APT transfer from the account at its next sequence, expiring
+    /// A transfer from the account of APT, or of the token `spend` names, one
+    /// of the wallet's token list, at its next sequence, expiring
     /// `spend.expires_in_secs` from now: its gas measured by simulating it
     /// with no account paying, half as much again signed for at the node's
     /// gas unit price, the amount and that budget held to what the account
@@ -272,16 +273,23 @@ impl WalletService {
                 [chain.chain_display_name(), to],
             ));
         }
-        let octas = crate::amount::decimal::to_units(
-            spend.amount.trim(),
-            u32::from(chain.native_decimals()),
-        )
-        .and_then(|units| u64::try_from(units).ok())
-        .filter(|units| *units > 0)
-        .ok_or_else(|| SpectraBridgeError::invalid("Invalid amount"))?;
+        let (token, units) = self.spent_units(wallet, spend).await?;
+        let amount =
+            u64::try_from(units).map_err(|_| SpectraBridgeError::invalid("Invalid amount"))?;
+        let token = token.map(|token| token.contract);
         let policy = policy(wallet)?;
         let client = self.aptos_verified_client(chain).await?;
         let sequence = self.aptos_sequence(&client, &policy).await?;
+        if let Some(token) = &token
+            && client
+                .fetch_token_balance(&policy.authentication_key(), token)
+                .await?
+                < amount
+        {
+            return Err(SpectraBridgeError::failure(
+                "Insufficient Aptos token balance",
+            ));
+        }
         let gas_price = single::gas_unit_price(&client).await?;
         let lifetime = spend
             .expires_in_secs
@@ -299,7 +307,8 @@ impl WalletService {
             sender,
             sequence,
             recipient,
-            amount: octas,
+            amount,
+            token: token.clone(),
             max_gas,
             gas_price,
             expiration,
@@ -314,6 +323,7 @@ impl WalletService {
             .fetch_balance(&policy.authentication_key())
             .await?
             .octas;
+        let octas = if token.is_none() { amount } else { 0 };
         if u128::from(balance) < u128::from(octas) + u128::from(max_gas) * u128::from(gas_price) {
             return Err(crate::send::error::SendError::insufficient_funds().into());
         }

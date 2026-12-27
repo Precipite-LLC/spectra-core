@@ -528,5 +528,249 @@
   },
   "meta_rent_exempt_reserve_seen": 2282880,
   "simulations": "On three public accounts the network accepted a withdrawal of exactly the computed amount and refused one lamport more."
+ },
+ "cosmos_sdk": {
+  "checked_at": "2026-12-27",
+  "scope": "Read-only: GET requests and transaction simulations. No key was used, nothing was signed or broadcast.",
+  "sources": [
+   "https://github.com/cosmos/cosmos-sdk/blob/main/proto/cosmos/staking/v1beta1/tx.proto",
+   "https://github.com/cosmos/cosmos-sdk/blob/main/proto/cosmos/staking/v1beta1/query.proto",
+   "https://github.com/cosmos/cosmos-sdk/blob/main/proto/cosmos/distribution/v1beta1/tx.proto",
+   "https://github.com/cosmos/cosmos-sdk/blob/main/proto/cosmos/distribution/v1beta1/query.proto"
+  ],
+  "independent_sdk": "CosmJS 0.39.0 with cosmjs-types, through tests/vectors/generate-cosmos-vectors.cjs",
+  "facts": [
+   "Every network answers the staking params, the bonded validators, and an account's delegations, unbondings, rewards and withdraw address; an account with no stake answers empty lists with HTTP 200.",
+   "Every network lets one delegator and validator have seven unbondings at once.",
+   "dYdX pays part of its rewards in USDC and Terra in several other coins; one payout brings them all.",
+   "Babylon Genesis wraps a delegation in messages of its epoching module, so it is left out."
+  ],
+  "simulated_gas": {
+   "about": "Lowest and highest gas each message used where a node simulated it for an account that holds a stake there.",
+   "mainnets": {
+    "MsgDelegate": [
+     148603,
+     384950
+    ],
+    "MsgUndelegate": [
+     187534,
+     420729
+    ],
+    "MsgWithdrawDelegatorReward": [
+     103560,
+     320910
+    ]
+   },
+   "test_networks": {
+    "MsgDelegate": [
+     179869,
+     304412
+    ],
+    "MsgUndelegate": [
+     225143,
+     342311
+    ],
+    "MsgWithdrawDelegatorReward": [
+     120462,
+     246885
+    ]
+   }
+  },
+  "networks": {
+   "cosmos-hub": {
+    "answered": [
+     "https://cosmos-rest.publicnode.com",
+     "https://cosmos-api.polkachu.com"
+    ],
+    "refused": [],
+    "bond_denom": "uatom",
+    "unbonding_seconds": 1814400,
+    "max_validators": 180,
+    "max_entries": 7,
+    "bonded_validators": 180
+   },
+   "celestia": {
+    "answered": [
+     "https://celestia-api.polkachu.com",
+     "https://api.celestia.nodestake.org",
+     "https://public-celestia-lcd.numia.xyz"
+    ],
+    "refused": [],
+    "bond_denom": "utia",
+    "unbonding_seconds": 1213200,
+    "max_validators": 100,
+    "max_entries": 7,
+    "bonded_validators": 96
+   },
+   "dydx": {
+    "answered": [
+     "https://dydx-rest.publicnode.com",
+     "https://dydx-api.polkachu.com",
+     "https://dydx-rest.kingnodes.com"
+    ],
+    "refused": [],
+    "bond_denom": "adydx",
+    "unbonding_seconds": 1814400,
+    "max_validators": 21,
+    "max_entries": 7,
+    "bonded_validators": 21
+   },
+   "terra": {
+    "answered": [
+     "https://terra-rest.publicnode.com",
+     "https://terra-api.polkachu.com"
+    ],
+    "refused": [],
+    "bond_denom": "uluna",
+    "unbonding_seconds": 1814400,
+    "max_validators": 100,
+    "max_entries": 7,
+    "bonded_validators": 100
+   },
+   "kava": {
+    "answered": [
+     "https://kava-rest.publicnode.com",
+     "https://kava-api.polkachu.com"
+    ],
+    "refused": [],
+    "bond_denom": "ukava",
+    "unbonding_seconds": 1814400,
+    "max_validators": 100,
+    "max_entries": 7,
+    "bonded_validators": 46
+   },
+   "injective": {
+    "answered": [
+     "https://injective-rest.publicnode.com",
+     "https://injective-api.polkachu.com",
+     "https://sentry.lcd.injective.network"
+    ],
+    "refused": [],
+    "bond_denom": "inj",
+    "unbonding_seconds": 1814400,
+    "max_validators": 43,
+    "max_entries": 7,
+    "bonded_validators": 43
+   },
+   "akash": {
+    "answered": [
+     "https://akash-rest.publicnode.com",
+     "https://akash-api.polkachu.com",
+     "https://api.akashnet.net",
+     "https://rest-akash.ecostake.com"
+    ],
+    "refused": [],
+    "bond_denom": "uakt",
+    "unbonding_seconds": 1814400,
+    "max_validators": 100,
+    "max_entries": 7,
+    "bonded_validators": 70
+   },
+   "osmosis": {
+    "answered": [
+     "https://lcd.osmosis.zone",
+     "https://osmosis-rest.publicnode.com",
+     "https://osmosis-api.polkachu.com"
+    ],
+    "refused": [],
+    "bond_denom": "uosmo",
+    "unbonding_seconds": 1209600,
+    "max_validators": 30,
+    "max_entries": 7,
+    "bonded_validators": 30
+   },
+   "dymension": {
+    "answered": [
+     "https://api.dymension.nodestake.org",
+     "https://dymension-mainnet-api.crouton.digital"
+    ],
+    "refused": [
+     "https://dymension-api.polkachu.com"
+    ],
+    "bond_denom": "adym",
+    "unbonding_seconds": 1814400,
+    "max_validators": 125,
+    "max_entries": 7,
+    "bonded_validators": 50
+   },
+   "saga": {
+    "answered": [
+     "https://saga-rest.publicnode.com",
+     "https://saga-api.polkachu.com",
+     "https://api.saga.nodestake.org"
+    ],
+    "refused": [],
+    "bond_denom": "usaga",
+    "unbonding_seconds": 1814400,
+    "max_validators": 21,
+    "max_entries": 7,
+    "bonded_validators": 15
+   },
+   "allora": {
+    "answered": [
+     "https://allora-api.polkachu.com",
+     "https://allora-api.mainnet.allora.network"
+    ],
+    "refused": [],
+    "bond_denom": "uallo",
+    "unbonding_seconds": 1814400,
+    "max_validators": 17,
+    "max_entries": 7,
+    "bonded_validators": 14
+   },
+   "band": {
+    "answered": [
+     "https://band-api.polkachu.com",
+     "https://laozi1.bandchain.org/api"
+    ],
+    "refused": [],
+    "bond_denom": "uband",
+    "unbonding_seconds": 1814400,
+    "max_validators": 53,
+    "max_entries": 7,
+    "bonded_validators": 47
+   },
+   "cosmos-hub-testnet": {
+    "answered": [
+     "https://rest.provider-sentry-01.hub-testnet.polypore.xyz",
+     "https://rest.provider-sentry-02.hub-testnet.polypore.xyz",
+     "https://cosmos-testnet-api.polkachu.com",
+     "https://cosmos-testnet-api.itrocket.net",
+     "https://cosmos.api.testnet.cumulo.me"
+    ],
+    "refused": [],
+    "bond_denom": "uatom",
+    "unbonding_seconds": 1814400,
+    "max_validators": 180,
+    "max_entries": 7,
+    "bonded_validators": 121
+   },
+   "osmosis-testnet": {
+    "answered": [
+     "https://lcd.osmotest5.osmosis.zone",
+     "https://lcd.testnet.osmosis.zone"
+    ],
+    "refused": [],
+    "bond_denom": "uosmo",
+    "unbonding_seconds": 432000,
+    "max_validators": 100,
+    "max_entries": 7,
+    "bonded_validators": 5
+   },
+   "injective-testnet": {
+    "answered": [
+     "https://testnet.sentry.lcd.injective.network",
+     "https://k8s.testnet.lcd.injective.network",
+     "https://injective-testnet-rest.publicnode.com",
+     "https://injective-testnet-api.polkachu.com"
+    ],
+    "refused": [],
+    "bond_denom": "inj",
+    "unbonding_seconds": 1814400,
+    "max_validators": 100,
+    "max_entries": 7,
+    "bonded_validators": 4
+   }
+  }
  }
 }

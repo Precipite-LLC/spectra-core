@@ -319,9 +319,10 @@ impl Chain {
     /// amount: wherever a signature spending it would not commit to the
     /// amount, so that one the indexer understated would go to the fee, on a
     /// network whose staking rewards mature, and on Bitcoin Cash, where an
-    /// output of the address may carry a CashToken: its script is then the
-    /// address's behind the token prefix (`PREFIX_TOKEN`, 0xef), which the
-    /// signature must commit and no signer here writes. Bitcoin's legacy
+    /// output of the address may carry a CashToken: its script field is then
+    /// the address's script behind the token's prefix
+    /// ([`super::cash_token`]), which the signature commits and no listing
+    /// shows. Bitcoin's legacy
     /// signature hash, which P2PKH and P2SH spend under on the Bitcoin-format
     /// networks and every spend on Dogecoin, Dash and Peercoin, commits no
     /// amount, and nor does Decred's; BIP143's and BIP341's commit a native

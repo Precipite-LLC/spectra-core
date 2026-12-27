@@ -534,6 +534,66 @@
    "confirmed_by": "Title 'VeChain TestNet Faucet'",
    "notes": "JS-rendered; a claim needs a wallet-signed certificate (VeWorld or Sync2) and reCAPTCHA. Its balance display reads a dead node and shows '--'.",
    "checked": "2026-11-30"
+  },
+  {
+   "chain": "stable-testnet",
+   "network": "Stable Testnet (2201)",
+   "url": "https://www.stable.xyz/faucet",
+   "operator": "Stable",
+   "authority": "Stable docs, Testnet information",
+   "confirmed_by": "\"Faucet https://www.stable.xyz/faucet Get test tokens\"",
+   "notes": "",
+   "checked": "2026-12-26"
+  },
+  {
+   "chain": "arc-testnet",
+   "network": "Arc Testnet (5042002)",
+   "url": "https://faucet.circle.com",
+   "operator": "Circle",
+   "authority": "Arc docs, Connect to Arc",
+   "confirmed_by": "\"Testnet USDC is available from the Circle Faucet\"",
+   "notes": "",
+   "checked": "2026-12-26"
+  },
+  {
+   "chain": "peaq-agung",
+   "network": "agung (9990)",
+   "url": "https://docs.peaq.xyz/peaqchain/build/getting-started/get-test-tokens",
+   "operator": "peaq",
+   "authority": "peaq docs, Get test tokens",
+   "confirmed_by": "\"receive 3 AGUNG per day to a low funded EVM or Substrate wallet\"",
+   "notes": "The form is on the page itself.",
+   "checked": "2026-12-26"
+  },
+  {
+   "chain": "metis-sepolia",
+   "network": "Metis Sepolia (59902)",
+   "url": "https://faucet.metis.io",
+   "operator": "Metis",
+   "authority": "Metis docs, Faucets",
+   "confirmed_by": "\"Metis Sepolia Testnet Faucet\" https://faucet.metis.io",
+   "notes": "The docs call the coin sMETIS, tMETIS and tMetis.",
+   "checked": "2026-12-26"
+  },
+  {
+   "chain": "monad-testnet",
+   "network": "Monad Testnet (10143)",
+   "url": "https://faucet.monad.xyz",
+   "operator": "Monad Foundation",
+   "authority": "Monad docs, Network Information - Testnet",
+   "confirmed_by": "\"Faucet https://faucet.monad.xyz\"",
+   "notes": "Answered HTTP 429 to a script.",
+   "checked": "2026-12-26"
+  },
+  {
+   "chain": "opbnb-testnet",
+   "network": "opBNB Testnet (5611)",
+   "url": "https://docs.bnbchain.org/bnb-opbnb/developers/network-faucet/",
+   "operator": "BNB Chain",
+   "authority": "opBNB docs, and the opBNB Faucet link in bnbchain.org's menu",
+   "confirmed_by": "\"After you claim your tokens, you can transfer your testing assets to opBNB to start testing through testnet bridge\"",
+   "notes": "No faucet pays opBNB's testnet itself: the page sends to BNB Smart Chain Testnet's faucet and opBNB's testnet bridge (https://opbnb-testnet-bridge.bnbchain.org).",
+   "checked": "2026-12-26"
   }
  ]
 }

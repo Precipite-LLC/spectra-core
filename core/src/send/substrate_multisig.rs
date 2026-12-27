@@ -1,5 +1,5 @@
 //! A Substrate multisig account's calls (`pallet-multisig`): the transfer
-//! the account makes, and the approvals its signatories submit for it, each
+//! the account makes, of the network's coin or of an asset, and the approvals its signatories submit for it, each
 //! from its own account. Every approval but the one that meets the
 //! threshold names the transfer by its hash (`approve_as_multi`); that one
 //! carries the call itself, and the weight it may dispatch with
@@ -11,48 +11,66 @@
 
 use parity_scale_codec::{Compact, Decode, Encode};
 
-use crate::api::substrate_json_rpc::multisig::MultisigPallet;
+use crate::api::substrate_json_rpc::multisig::{MultisigPallet, TransferCalls};
 use crate::send::error::SendError;
-use crate::send::substrate::transfer_call_at;
+use crate::send::substrate::{asset_transfer_call, transfer_call_at};
 
 /// Where an operation's first approval landed: block height and extrinsic
 /// index.
 pub(crate) type Timepoint = (u32, u32);
 
-/// The transfer a call makes: `Balances.transfer_keep_alive` as the
-/// runtime's pallet and call indices lay it out.
+/// The transfer a call makes: `Balances.transfer_keep_alive`, or
+/// `Assets.transfer` of an asset, as the runtime's pallet and call indices
+/// lay them out.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct MultisigTransfer {
     pub recipient: [u8; 32],
     pub amount: u128,
+    /// The asset's id; `None` for the network's coin.
+    pub asset: Option<u32>,
 }
 
-/// `call` as a transfer under `(pallet, call)` indices, refused unless it
-/// encodes back byte for byte.
+/// `call` as a transfer by one of `calls`, refused unless it encodes back
+/// byte for byte.
 pub(crate) fn decode_transfer(
     call: &[u8],
-    indices: (u8, u8),
+    calls: &TransferCalls,
 ) -> Result<MultisigTransfer, SendError> {
     let unread = || SendError::invalid("The call is not a transfer as Spectra writes one.");
-    let [pallet, index, 0, rest @ ..] = call else {
+    let (index, mut input) = call.split_at_checked(2).ok_or_else(unread)?;
+    let index = (index[0], index[1]);
+    let asset = if index == calls.coin {
+        None
+    } else if calls
+        .asset
+        .is_some_and(|asset| index == (asset.pallet, asset.call))
+    {
+        Some(Compact::<u32>::decode(&mut input).map_err(|_| unread())?.0)
+    } else {
         return Err(unread());
     };
-    if (*pallet, *index) != indices || rest.len() < 32 {
-        return Err(unread());
-    }
-    let recipient: [u8; 32] = rest[..32].try_into().map_err(|_| unread())?;
-    let mut input = &rest[32..];
-    let amount = Compact::<u128>::decode(&mut input).map_err(|_| unread())?.0;
-    let transfer = MultisigTransfer { recipient, amount };
-    if transfer_call(indices, &transfer) != call || amount == 0 {
+    // `MultiAddress::Id`, then the amount.
+    let (_, recipient, amount) =
+        <(u8, [u8; 32], Compact<u128>)>::decode(&mut input).map_err(|_| unread())?;
+    let transfer = MultisigTransfer {
+        recipient,
+        amount: amount.0,
+        asset,
+    };
+    if transfer.amount == 0 || transfer_call(calls, &transfer).as_deref() != Some(call) {
         return Err(unread());
     }
     Ok(transfer)
 }
 
-/// The call making `transfer`.
-pub(crate) fn transfer_call(indices: (u8, u8), transfer: &MultisigTransfer) -> Vec<u8> {
-    transfer_call_at(indices, &transfer.recipient, transfer.amount)
+/// The call making `transfer`; `None` for an asset's where the network has
+/// none.
+pub(crate) fn transfer_call(calls: &TransferCalls, transfer: &MultisigTransfer) -> Option<Vec<u8>> {
+    let (to, amount) = (&transfer.recipient, transfer.amount);
+    Some(match transfer.asset {
+        None => transfer_call_at(calls.coin, to, amount),
+        Some(id) => asset_transfer_call(calls.asset?, id, to, amount),
+    })
 }
 
 /// A call's hash, which names its operation: `blake2_256(call)`.

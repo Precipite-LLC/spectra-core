@@ -570,7 +570,7 @@ impl WalletService {
             ],
             warnings,
             submission: MultisigScheme::StellarSigners.submission(),
-            pays_tokens: MultisigScheme::StellarSigners.pays_tokens(),
+            pays_tokens: MultisigScheme::StellarSigners.pays_tokens(wallet.chain_id),
             signer_rules: MultisigScheme::StellarSigners.signer_rules(),
             signer_sets: Vec::new(),
             signer_wallet_ids: Vec::new(),
@@ -634,15 +634,9 @@ impl WalletService {
                 [chain.chain_display_name(), to],
             ));
         }
-        let token = self.spend_token(wallet, spend).await?;
-        let decimals = match &token {
-            Some(token) => token.decimals,
-            None => u32::from(chain.native_decimals()),
-        };
-        let stroops = crate::amount::decimal::to_units(spend.amount.trim(), decimals)
-            .and_then(|units| i64::try_from(units).ok())
-            .filter(|units| *units > 0)
-            .ok_or_else(|| SpectraBridgeError::invalid("Invalid amount"))?;
+        let (token, units) = self.spent_units(wallet, spend).await?;
+        let stroops =
+            i64::try_from(units).map_err(|_| SpectraBridgeError::invalid("Invalid amount"))?;
         let payment = StellarPayment {
             destination: crate::derivation::stellar::decode_stellar_address(to)?,
             asset: token

@@ -15,7 +15,10 @@ use crate::registry::Chain;
 /// Internet Computer replica's, whose answers are certified under the
 /// network's root key instead.
 pub(crate) fn asks_network(api: EndpointApi) -> bool {
-    !matches!(api, EndpointApi::Fastnear | EndpointApi::IcpReplica)
+    !matches!(
+        api,
+        EndpointApi::Fastnear | EndpointApi::IcpReplica | EndpointApi::Bcmr
+    )
 }
 
 /// Check that `url`, speaking `api`, answers as `chain`.
@@ -220,7 +223,9 @@ pub(crate) async fn verify_network(
         Api::Filfox => {
             return filfox::FilfoxClient::new(urls).verify_network(chain).await;
         }
-        Api::Fastnear | Api::IcpReplica => return Ok(false),
+        // A category is a transaction of one network: a registry of another
+        // knows none of this one's.
+        Api::Fastnear | Api::IcpReplica | Api::Bcmr => return Ok(false),
     }
     Ok(true)
 }

@@ -1,11 +1,11 @@
-//! An Aptos MultiKey account's transactions: an APT transfer from the
-//! account, each member's signature over its signing message gathered as
-//! data and verified against the member's key, then one `MultiKey`
-//! authenticator carrying the required signatures with a bitmap of who
-//! signed.
+//! An Aptos MultiKey account's transactions: a transfer of APT, or of
+//! another coin or fungible asset, from the account, each member's signature
+//! over its signing message gathered as data and verified against the
+//! member's key, then one `MultiKey` authenticator carrying the required
+//! signatures with a bitmap of who signed.
 //!
 //! A transaction read from elsewhere is decoded and encoded again as
-//! `send::aptos` writes an APT transfer: one that does not come out byte for
+//! `send::aptos` writes a transfer: one that does not come out byte for
 //! byte the same carries something no review here shows, and is refused.
 
 use sha2::Digest as _;
@@ -15,16 +15,19 @@ use crate::derivation::aptos_multikey::{AptosKey, AptosMultiKey};
 use crate::derivation::primitives::ByteReader;
 use crate::send::error::SendError;
 
-/// The APT coin type every transfer here names.
+/// The APT coin type.
 pub(crate) const APT: &str = "0x1::aptos_coin::AptosCoin";
 
-/// An APT transfer, decoded.
+/// A transfer, decoded.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct AptosTransfer {
     pub sender: [u8; 32],
     pub sequence: u64,
     pub recipient: [u8; 32],
     pub amount: u64,
+    /// The coin type or the fungible asset's metadata object paid; `None`
+    /// for APT.
+    pub token: Option<String>,
     pub max_gas: u64,
     pub gas_price: u64,
     pub expiration: u64,
@@ -44,7 +47,7 @@ impl AptosTransfer {
             self.max_gas,
             self.expiration,
             self.chain_id,
-            APT,
+            self.token.as_deref().unwrap_or(APT),
         )?
         .message)
     }
@@ -56,32 +59,60 @@ impl AptosTransfer {
 }
 
 fn unread() -> SendError {
-    SendError::invalid("The transaction is not an APT transfer as Spectra writes one.")
+    SendError::invalid("The transaction is not a transfer as Spectra writes one.")
 }
 
-/// `raw` as an APT transfer, refused unless encoding it again gives `raw`
-/// byte for byte.
+/// `raw` as a transfer, refused unless encoding it again gives `raw` byte for
+/// byte: what is skipped here is compared whole there.
 pub(crate) fn decode(raw: &[u8]) -> Result<AptosTransfer, SendError> {
-    /// The entry function `0x1::coin::transfer<APT>` and its first
-    /// argument's length: the payload's variant, the function's account,
-    /// module and name, the one struct type argument's account, module, name
-    /// and no arguments of its own, the count of arguments and the length.
-    const CALL: usize = 1 + (32 + 5 + 9) + 2 + (32 + 11 + 10 + 1) + 1 + 1;
+    fn text(reader: &mut ByteReader<'_, SendError>) -> Result<String, SendError> {
+        let length = reader.uleb()?;
+        String::from_utf8(reader.take(length)?.to_vec()).map_err(|_| unread())
+    }
+    /// An argument of `N` bytes, after its length.
+    fn argument<const N: usize>(
+        reader: &mut ByteReader<'_, SendError>,
+    ) -> Result<[u8; N], SendError> {
+        if reader.uleb()? != N {
+            return Err(unread());
+        }
+        reader.array()
+    }
     let mut reader = ByteReader::new(raw, |_| unread());
     let sender = reader.array()?;
     let sequence = reader.u64_le()?;
-    // The call is the same in every transfer, so what it says is compared
-    // whole below.
-    reader.take(CALL)?;
-    let recipient = reader.array()?;
-    if reader.u8()? != 8 {
-        return Err(unread());
-    }
+    // The payload's variant and the function's account, module and name, then
+    // one type argument, a struct's account, module and name, with none of
+    // its own.
+    reader.take(1 + 32)?;
+    let module = text(&mut reader)?;
+    text(&mut reader)?;
+    reader.take(2)?;
+    let account: [u8; 32] = reader.array()?;
+    let (holder, name) = (text(&mut reader)?, text(&mut reader)?);
+    reader.take(1)?;
+    // A coin is named by its type, a fungible asset by the first argument.
+    let arguments = reader.uleb()?;
+    let token = match (module.as_str(), arguments) {
+        ("coin", 2) => {
+            let coin_type = format!("0x{}::{holder}::{name}", hex::encode(account));
+            Some(crate::catalog::tokens::normalize_move_identifier(
+                &coin_type,
+            ))
+            .filter(|coin_type| coin_type != APT)
+        }
+        ("primary_fungible_store", 3) => {
+            let metadata = format!("0x{}", hex::encode(argument::<32>(&mut reader)?));
+            Some(crate::catalog::tokens::normalize_move_identifier(&metadata))
+        }
+        _ => return Err(unread()),
+    };
     let transfer = AptosTransfer {
         sender,
         sequence,
-        recipient,
-        amount: reader.u64_le()?,
+        recipient: argument(&mut reader)?,
+        amount: u64::from_le_bytes(argument(&mut reader)?),
+        token,
         max_gas: reader.u64_le()?,
         gas_price: reader.u64_le()?,
         expiration: reader.u64_le()?,

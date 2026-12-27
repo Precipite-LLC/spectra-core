@@ -1,11 +1,13 @@
 //! Monero's proofs, made from a wallet and checked against the network's
-//! daemon as monero-wallet-cli makes and checks them, and the key images a
-//! view-only wallet imports.
+//! daemon as monero-wallet-cli makes and checks them, the key images a
+//! view-only wallet imports, and the files it passes to the wallet that signs
+//! its sends.
 
 use clap::Args;
 use serde::Serialize;
 use spectra_core::service::{
-    MoneroKeyImageImport, MoneroPaymentCheck, MoneroReserve, MoneroReserveCheck,
+    MoneroKeyImageImport, MoneroOfflineReview, MoneroOfflineSignature, MoneroPaymentCheck,
+    MoneroReserve, MoneroReserveCheck,
 };
 
 use crate::cmd::resolve_chain;
@@ -301,10 +303,175 @@ pub fn check_reserve(ctx: &Ctx, out: Out, args: CheckReserveArgs) -> CliResult<(
 
 pub fn import_key_images(ctx: &Ctx, out: Out, args: ImportKeyImagesArgs) -> CliResult<()> {
     let wallet = args.wallet.find(ctx)?;
-    let file = std::fs::read(&args.file)
-        .map_err(|error| CliError::usage(format!("cannot read {}: {error}", args.file)))?;
+    let file = read(&args.file)?;
     let import = ctx
         .rt
         .block_on(ctx.service()?.import_monero_key_images(wallet.id, file))?;
     out.report(&KeyImageReport { import })
+}
+
+/// The bytes of a file another wallet wrote.
+pub fn read(path: &str) -> CliResult<Vec<u8>> {
+    std::fs::read(path).map_err(|error| CliError::usage(format!("cannot read {path}: {error}")))
+}
+
+/// Write a file for another wallet; one that exists is left as it is.
+pub fn write(path: &str, bytes: &[u8]) -> CliResult<()> {
+    std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(path)
+        .and_then(|mut file| std::io::Write::write_all(&mut file, bytes))
+        .map_err(|error| CliError::usage(format!("cannot write {path}: {error}")))
+}
+
+#[derive(Args)]
+pub struct ExportOutputsArgs {
+    #[command(flatten)]
+    wallet: WalletArg,
+    /// Where to write the file; it must not exist.
+    #[arg(long, value_name = "PATH")]
+    out: String,
+}
+
+#[derive(Args)]
+pub struct ExportKeyImagesArgs {
+    #[command(flatten)]
+    wallet: WalletArg,
+    /// The view-only wallet's outputs: what `export-outputs`, or
+    /// monero-wallet-cli's `export_outputs`, wrote.
+    #[arg(long, value_name = "PATH")]
+    outputs: String,
+    /// Where to write the file; it must not exist.
+    #[arg(long, value_name = "PATH")]
+    out: String,
+    #[command(flatten)]
+    password: PasswordArgs,
+}
+
+#[derive(Args)]
+pub struct ReviewUnsignedArgs {
+    #[command(flatten)]
+    wallet: WalletArg,
+    /// The unsigned transaction: what `send export-unsigned`, or a view-only
+    /// monero-wallet-cli's `transfer`, wrote.
+    #[arg(long, value_name = "PATH")]
+    file: String,
+}
+
+#[derive(Args)]
+pub struct SignUnsignedArgs {
+    #[command(flatten)]
+    wallet: WalletArg,
+    /// The unsigned transaction, as it was reviewed.
+    #[arg(long, value_name = "PATH")]
+    file: String,
+    /// What `review-unsigned` gave for the file.
+    #[arg(long)]
+    review_digest: String,
+    /// Where to write the signed transaction; it must not exist.
+    #[arg(long, value_name = "PATH")]
+    out: String,
+    #[command(flatten)]
+    password: PasswordArgs,
+}
+
+/// A file written for another wallet.
+#[derive(Serialize)]
+pub struct FileReport {
+    pub file: String,
+}
+
+impl Report for FileReport {
+    fn render(&self) {
+        println!("{}", self.file);
+    }
+}
+
+#[derive(Serialize)]
+struct OfflineReviewReport {
+    #[serde(skip)]
+    symbol: &'static str,
+    review: MoneroOfflineReview,
+}
+
+impl Report for OfflineReviewReport {
+    fn render(&self) {
+        let symbol = self.symbol;
+        for transaction in &self.review.transactions {
+            for payment in &transaction.payments {
+                out::field("pays", &format!("{} {symbol}", payment.amount));
+                out::field("to", &payment.address);
+            }
+            out::field("fee", &format!("{} {symbol}", transaction.fee));
+            out::field("change", &format!("{} {symbol}", transaction.change));
+            out::field("account", &transaction.account.to_string());
+        }
+        out::field("review digest", &self.review.review_digest);
+    }
+}
+
+#[derive(Serialize)]
+struct OfflineSignedReport {
+    file: String,
+    transactions: Vec<MoneroOfflineSignature>,
+}
+
+impl Report for OfflineSignedReport {
+    fn render(&self) {
+        out::field("file", &self.file);
+        for signed in &self.transactions {
+            out::field("transaction", &signed.txid);
+            // It proves what was paid, and nothing keeps it.
+            out::field("transaction key", &signed.tx_key);
+        }
+    }
+}
+
+pub fn export_outputs(ctx: &Ctx, out: Out, args: ExportOutputsArgs) -> CliResult<()> {
+    let wallet = args.wallet.find(ctx)?;
+    let file = ctx
+        .rt
+        .block_on(ctx.service()?.export_monero_outputs(wallet.id))?;
+    write(&args.out, &file)?;
+    out.report(&FileReport { file: args.out })
+}
+
+pub fn export_key_images(ctx: &Ctx, out: Out, args: ExportKeyImagesArgs) -> CliResult<()> {
+    let wallet = args.wallet.find(ctx)?;
+    let outputs = read(&args.outputs)?;
+    let password = args.password.for_wallet(&wallet)?;
+    let file = ctx.rt.block_on(
+        ctx.service()?
+            .export_monero_key_images(wallet.id, outputs, password),
+    )?;
+    write(&args.out, &file)?;
+    out.report(&FileReport { file: args.out })
+}
+
+pub fn review_unsigned(ctx: &Ctx, out: Out, args: ReviewUnsignedArgs) -> CliResult<()> {
+    let wallet = args.wallet.find(ctx)?;
+    let symbol = wallet.chain_id.coin_symbol();
+    let file = read(&args.file)?;
+    let review = ctx
+        .rt
+        .block_on(ctx.service()?.review_monero_unsigned(wallet.id, file))?;
+    out.report(&OfflineReviewReport { symbol, review })
+}
+
+pub fn sign_unsigned(ctx: &Ctx, out: Out, args: SignUnsignedArgs) -> CliResult<()> {
+    let wallet = args.wallet.find(ctx)?;
+    let file = read(&args.file)?;
+    let password = args.password.for_wallet(&wallet)?;
+    let signed = ctx.rt.block_on(ctx.service()?.sign_monero_unsigned(
+        wallet.id,
+        file,
+        args.review_digest,
+        password,
+    ))?;
+    write(&args.out, &signed.file)?;
+    out.report(&OfflineSignedReport {
+        file: args.out,
+        transactions: signed.transactions,
+    })
 }

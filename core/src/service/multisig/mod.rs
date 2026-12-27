@@ -360,17 +360,11 @@ impl MultisigScheme {
         }
     }
 
-    /// Whether its sessions pay tokens.
-    pub(crate) fn pays_tokens(self) -> bool {
-        matches!(
-            self,
-            Self::Safe
-                | Self::TronPermissions
-                | Self::XrplSignerList
-                | Self::StellarSigners
-                | Self::CardanoNativeScript
-                | Self::TonMultisig
-        )
+    /// Whether its sessions pay tokens on `chain`: wherever there are any,
+    /// but for a UTXO account's, which pay Bitcoin Cash's CashTokens and on
+    /// another network the coin alone.
+    pub(crate) fn pays_tokens(self, chain: Chain) -> bool {
+        chain.hosts_tokens() && (self != Self::SortedMulti || chain.carries_cash_tokens())
     }
 
     /// What its network holds a signer set to, where a session changes one.
@@ -771,7 +765,10 @@ fn payment_request(
 /// What the history record of a session's submission says it pays: what
 /// [`payment_request`] reads, or the first output alone where that is
 /// nothing it can name, as of a transfer between the account's own
-/// addresses. A change of signers pays nothing, to the account itself.
+/// addresses. A token the wallet's list lacks is recorded by its id and in
+/// its smallest unit, as its review states it: a signer who does not track it
+/// still submits the session. A change of signers pays nothing, to the
+/// account itself.
 fn recorded_payment(
     wallet: &WalletState,
     outputs: &[MultisigOutput],
@@ -785,7 +782,10 @@ fn recorded_payment(
     payment_request(wallet, outputs).or_else(|| {
         let output = paid(outputs).next().or_else(|| outputs.first())?;
         let mut request = coin_request(&wallet.id, wallet.chain_id, output.address.clone());
-        request.amount_str = output.amount.clone()?;
+        request.amount_str = output
+            .amount
+            .clone()
+            .unwrap_or_else(|| output.value.clone());
         request.contract_address = output.asset.clone();
         Some(request)
     })
@@ -1449,6 +1449,37 @@ impl WalletService {
                 )
             })
     }
+
+    /// The token `spend` pays ([`Self::spend_token`]), and how much, in its
+    /// smallest unit or in the network's coin's. Refused where the network
+    /// states other decimals for the token than the wallet's list, which the
+    /// amount is scaled by.
+    async fn spent_units(
+        &self,
+        wallet: &WalletState,
+        spend: &MultisigSpend,
+    ) -> Result<(Option<crate::catalog::tokens::TokenDeploymentEntry>, u128), SpectraBridgeError>
+    {
+        let chain = wallet.chain_id;
+        let token = self.spend_token(wallet, spend).await?;
+        let decimals = token
+            .as_ref()
+            .map_or(u32::from(chain.native_decimals()), |token| token.decimals);
+        let units = crate::amount::decimal::to_units(spend.amount.trim(), decimals)
+            .filter(|units| *units > 0)
+            .ok_or_else(|| SpectraBridgeError::invalid("Invalid amount"))?;
+        if let Some(token) = &token {
+            let stated = self
+                .token_decimals(chain, &token.contract, crate::service::MetadataRead::Fresh)
+                .await?;
+            if u32::from(stated) != token.decimals {
+                return Err(SpectraBridgeError::failure(
+                    "Token decimals do not match the selected network",
+                ));
+            }
+        }
+        Ok((token, units))
+    }
 }
 
 /// The address a signer signs from, for the schemes whose signers are
@@ -1562,7 +1593,7 @@ impl WalletService {
                 .transpose()?;
             let (chain, to) = (wallet.chain_id, spend.to_address.trim());
             crate::send::flow::refuse_unspendable(chain, to)?;
-            if spend.asset.is_some() && !scheme.pays_tokens() {
+            if spend.asset.is_some() && !scheme.pays_tokens(chain) {
                 return Err(SpectraBridgeError::refused(
                     "A multisig account on %@ pays only the network's own coin.",
                     [chain.chain_display_name()],
@@ -1683,7 +1714,7 @@ impl WalletService {
                 MultisigScheme::StellarSigners => {
                     this.import_stellar(&wallet, open, data.trim()).await?
                 }
-                MultisigScheme::SuiMultisig => this.import_sui(&wallet, open, data.trim())?,
+                MultisigScheme::SuiMultisig => this.import_sui(&wallet, open, data.trim()).await?,
                 MultisigScheme::AptosMultiKey => this.import_aptos(&wallet, open, data.trim())?,
                 MultisigScheme::CardanoNativeScript => {
                     this.import_cardano(&wallet, open, data.trim()).await?

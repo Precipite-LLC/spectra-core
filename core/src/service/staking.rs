@@ -108,7 +108,12 @@ impl WalletService {
             }
             let mut resolved_amount = request.amount.clone();
             if resolved_amount.is_none()
-                && !matches!(model, StakingModel::StakeKey | StakingModel::BtcDelegation)
+                && !matches!(
+                    model,
+                    StakingModel::StakeKey
+                        | StakingModel::BtcDelegation
+                        | StakingModel::CosmosDelegation
+                )
             {
                 let targets = this
                     .stored_staking_targets(&request.wallet_id, chain)
@@ -182,6 +187,14 @@ impl WalletService {
                         .await?;
                     resolved_amount = Some(crate::amount::decimal::from_units(
                         u128::from(sats),
+                        u32::from(chain.native_decimals()),
+                    ));
+                    prepared
+                }
+                StakingModel::CosmosDelegation => {
+                    let (prepared, units) = this.prepare_cosmos_staking(&request, &owner).await?;
+                    resolved_amount = Some(crate::amount::decimal::from_units(
+                        units,
                         u32::from(chain.native_decimals()),
                     ));
                     prepared
@@ -331,7 +344,9 @@ impl WalletService {
                         })
                         .unwrap_or(crate::api::transaction_status::TransactionStatus::Pending)
                 }
-                StakingModel::Delegation | StakingModel::StakeKey => {
+                StakingModel::Delegation
+                | StakingModel::StakeKey
+                | StakingModel::CosmosDelegation => {
                     let api = chain.default_api().ok_or_else(|| {
                         SpectraBridgeError::invalid("Missing staking verification API")
                     })?;
@@ -452,6 +467,9 @@ impl WalletService {
                 self.fetch_icp_staking_positions(identity).await
             }
             StakingModel::StakeKey => self.fetch_cardano_staking_positions(chain, owner).await,
+            StakingModel::CosmosDelegation => {
+                self.fetch_cosmos_staking_positions(chain, owner).await
+            }
             StakingModel::BtcDelegation => {
                 self.fetch_babylon_staking_positions(wallet_id, chain, owner, targets)
                     .await
@@ -505,6 +523,7 @@ impl WalletService {
             StakingModel::Neuron => self.validate_icp_staking_state(stored).await,
             StakingModel::StakeKey => self.validate_cardano_staking_state(stored).await,
             StakingModel::BtcDelegation => self.validate_babylon_staking_state(stored).await,
+            StakingModel::CosmosDelegation => self.validate_cosmos_staking_state(stored).await,
         }
     }
 
@@ -604,6 +623,7 @@ fn staking_review(
                 }),
         ),
         PreparedPayload::Babylon(p) => (u128::from(p.network_fee()), Exact, None),
+        PreparedPayload::Cosmos(p) => (p.fee, Exact, None),
         _ => return Err(invalid()),
     };
     let decimals = u32::from(request.chain_id.native_decimals());

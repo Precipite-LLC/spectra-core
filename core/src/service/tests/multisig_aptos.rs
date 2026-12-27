@@ -18,7 +18,7 @@ fn fixture() -> Value {
 }
 
 /// What the loopback node holds: the account's sequence and authentication
-/// key, its gas unit price, what a simulation of a transfer uses and
+/// key, what it has of every token and the decimals each states, its gas unit price, what a simulation of a transfer uses and
 /// whether it executes, every request made, as `METHOD path`, every
 /// simulation asked for, as its BCS, the hash a submission is accepted as,
 /// unanswered without one, the hash and success of the transaction it
@@ -26,6 +26,8 @@ fn fixture() -> Value {
 struct Node {
     sequence: u64,
     key: String,
+    tokens: u64,
+    decimals: u8,
     gas_price: u64,
     gas_used: u64,
     executes: bool,
@@ -44,6 +46,8 @@ async fn node() -> (MockServer, Arc<Mutex<Node>>) {
             .as_str()
             .unwrap()
             .into(),
+        tokens: 3_000_000,
+        decimals: 6,
         gas_price: 100,
         gas_used: 1_000,
         executes: true,
@@ -63,7 +67,17 @@ async fn node() -> (MockServer, Arc<Mutex<Node>>) {
             let body = match path.as_str() {
                 "/" => json!({"chain_id": 2, "ledger_version": "9"}),
                 "/estimate_gas_price" => json!({"gas_estimate": live.gas_price}),
-                "/view" => json!(["10000000000"]),
+                "/view" => {
+                    let call: Value = serde_json::from_slice(&request.body).unwrap();
+                    let function = call["function"].as_str().unwrap();
+                    if function.ends_with("::decimals") {
+                        json!([live.decimals])
+                    } else if call["type_arguments"][0] == crate::send::aptos_multikey::APT {
+                        json!(["10000000000"])
+                    } else {
+                        json!([live.tokens.to_string()])
+                    }
+                }
                 "/transactions/simulate" => {
                     assert_eq!(request.url.query(), None, "no estimate replaces its terms");
                     live.simulations.push(request.body.clone());
@@ -618,4 +632,122 @@ async fn resign(service: &WalletService, stored: &mut StoredSession, expiration:
     record.transaction_hash = Some(crate::send::aptos_multikey::transaction_hash(&signed));
     service.save_send_record(record).await.unwrap();
     service.multisig_save(stored).await.unwrap();
+}
+
+/// A coin and a fungible asset are paid as APT is: the bytes name the token,
+/// so another member's copy reads it from them, and the transfer is
+/// simulated and signed as it is reviewed. Refused: a token the wallet does
+/// not track, one whose network states other decimals than the list, and
+/// more than the account holds.
+#[tokio::test]
+async fn a_session_pays_a_tracked_token() {
+    use crate::service::multisig::record_tests::{record, submit_unanswered, track};
+    for vector in fixture()["token_transfers"].as_array().unwrap() {
+        let token = vector["token"].as_str().unwrap();
+        let (server, live) = node().await;
+        let (service, _database) = wallets(server.uri()).await;
+        let pay = async |amount: &str| {
+            service
+                .create_multisig(
+                    "vault".into(),
+                    MultisigSpend {
+                        asset: Some(token.into()),
+                        amount: amount.into(),
+                        ..spend()
+                    },
+                )
+                .await
+                .map_err(|error| error.to_string())
+        };
+        let untracked = pay("1").await.unwrap_err();
+        assert!(
+            untracked.contains("is not a token this wallet tracks"),
+            "{untracked}"
+        );
+        track(&service, CHAIN, token, 8).await;
+        let decimals = pay("0.01").await.unwrap_err();
+        assert!(decimals.contains("decimals do not match"), "{decimals}");
+        track(&service, CHAIN, token, 6).await;
+        assert_eq!(
+            pay("3.000001").await.unwrap_err(),
+            "Insufficient Aptos token balance"
+        );
+        assert!(live.lock().unwrap().simulations.is_empty());
+
+        let created = pay("2.5").await.unwrap();
+        let transfer = transfer_of(&created);
+        assert_eq!(transfer.token.as_deref(), Some(token));
+        assert_eq!(json!(transfer.amount.to_string()), vector["amount"]);
+        // But for its expiration, the transfer the SDK built.
+        let mut built = crate::send::aptos_multikey::decode(
+            &hex::decode(vector["raw"].as_str().unwrap()).unwrap(),
+        )
+        .unwrap();
+        built.expiration = transfer.expiration;
+        built.max_gas = transfer.max_gas;
+        built.gas_price = transfer.gas_price;
+        assert_eq!(built, transfer);
+        let [output] = created.outputs.as_slice() else {
+            panic!("{created:?}");
+        };
+        assert_eq!(output.asset.as_deref(), Some(token));
+        assert_eq!(output.symbol.as_deref(), Some("TEST"));
+        assert_eq!(live.lock().unwrap().simulations.len(), 2);
+
+        service.discard_multisig(created.id.clone()).await.unwrap();
+        let read = service
+            .import_multisig("vault".into(), created.data.clone())
+            .await
+            .unwrap();
+        assert_eq!(read.outputs, created.outputs);
+        assert_eq!(read.transaction_id, created.transaction_id);
+        let by_p0 = sign(&service, &read, "signer0").await.unwrap();
+        let session = sign(&service, &by_p0, "signer1").await.unwrap();
+        assert!(session.complete);
+        submit_unanswered(&service, &session).await;
+        let sent = record(&service, &session).await;
+        assert_eq!(
+            (sent.symbol.as_str(), sent.amount.as_str()),
+            ("TEST", "2.5")
+        );
+    }
+}
+
+/// A member whose list lacks the token submits the session all the same: the
+/// history names it by its id, in the base units the review states.
+#[tokio::test]
+async fn a_member_who_does_not_track_the_token_submits_the_session() {
+    use crate::service::multisig::record_tests::{record, submit_unanswered, track, untrack};
+    let token = fixture()["token_transfers"][0]["token"].clone();
+    let token = token.as_str().unwrap();
+    let (server, _live) = node().await;
+    let (service, _database) = wallets(server.uri()).await;
+    track(&service, CHAIN, token, 6).await;
+    let paying = MultisigSpend {
+        asset: Some(token.into()),
+        amount: "2.5".into(),
+        ..spend()
+    };
+    let created = service
+        .create_multisig("vault".into(), paying)
+        .await
+        .unwrap();
+    untrack(&service, CHAIN, token).await;
+    let read = service.multisig_session(created.id.clone()).await.unwrap();
+    assert_eq!(
+        (
+            read.outputs[0].symbol.as_ref(),
+            read.outputs[0].value.as_str()
+        ),
+        (None, "2500000")
+    );
+    let by_p0 = sign(&service, &read, "signer0").await.unwrap();
+    let session = sign(&service, &by_p0, "signer1").await.unwrap();
+    assert!(session.complete);
+    submit_unanswered(&service, &session).await;
+    let sent = record(&service, &session).await;
+    assert_eq!(
+        (sent.symbol.as_str(), sent.amount.as_str()),
+        (token, "2500000")
+    );
 }

@@ -65,6 +65,12 @@ impl Chain {
             Chain::XLayerTestnet => 1952,
             Chain::EthereumClassicMordor => 63,
             Chain::ZeroGGalileo => 16602,
+            Chain::StableTestnet => 2201,
+            Chain::ArcTestnet => 5042002,
+            Chain::PeaqAgung => 9990,
+            Chain::MetisSepolia => 59902,
+            Chain::MonadTestnet => 10143,
+            Chain::OpBnbTestnet => 5611,
             _ => return Err(self.not_in("EVM")),
         })
     }
@@ -74,10 +80,14 @@ impl Chain {
         Self::all().find(|chain| chain.evm_chain_id().ok() == Some(id))
     }
 
-    /// Gas-estimate headroom in basis points. Monad charges the entire gas
-    /// limit, so its default buffer is smaller than other EVM networks'.
+    /// Gas-estimate headroom in basis points. Monad and its test network
+    /// charge the entire gas limit, so their default buffer is smaller than
+    /// other EVM networks'.
     pub fn evm_gas_buffer_bps(self) -> u32 {
-        if self == Self::Monad { 750 } else { 2000 }
+        match self.mainnet_counterpart() {
+            Self::Monad => 750,
+            _ => 2000,
+        }
     }
 
     /// Networks whose nodes take only legacy (EIP-155 type 0) transactions:
@@ -97,8 +107,8 @@ impl Chain {
     /// lowest reward is zero and would price a transfer that is never
     /// included: Chiliz documents a 1 gwei minimum, and 0G includes no
     /// transaction tipping under 4 gwei (audits/networks/notes.md#sixteen-evm-mainnets-2026-11-24);
-    /// BNB Chain documents 1,001 wei on opBNB and 0.1 gwei on BNB testnet,
-    /// whose base fee is zero (audits/networks/notes.md#opbnb-and-bnb-testnet-tip-floors--2026-11-29). BNB
+    /// BNB Chain documents 1,001 wei on opBNB and its test network and 0.1
+    /// gwei on BNB testnet, whose base fees are zero (audits/networks/notes.md#opbnb-and-bnb-testnet-tip-floors--2026-11-29). BNB
     /// Chain, which documents 0.05 gwei, needs none: its blocks' lowest tip
     /// is not under it. 0G Galileo includes no transaction tipping under
     /// 2,000 gwei, where 0G's own node quotes it, while another node quotes
@@ -106,7 +116,7 @@ impl Chain {
     /// one concrete network.
     pub(crate) fn evm_min_priority_fee_wei(self) -> u128 {
         match self {
-            Self::OpBnb => 1_001,
+            Self::OpBnb | Self::OpBnbTestnet => 1_001,
             Self::Chiliz => 1_000_000_000,
             Self::ZeroG => 4_000_000_000,
             Self::BnbChainTestnet => 100_000_000,
@@ -131,6 +141,7 @@ impl Chain {
     pub(crate) fn evm_max_priority_fee_wei(self) -> u128 {
         const GWEI: u128 = 1_000_000_000;
         GWEI * match self {
+            Self::ArcTestnet => 500_000,
             Self::Cronos | Self::Peaq | Self::Sei => 100_000,
             Self::Chiliz | Self::Flare => 50_000,
             Self::ZeroGGalileo => 20_000,
@@ -142,7 +153,7 @@ impl Chain {
             | Self::PolygonAmoy
             | Self::KavaEvm
             | Self::EthereumClassicMordor => 5_000,
-            Self::Avalanche | Self::Arc | Self::ZeroG => 2_000,
+            Self::Avalanche | Self::Arc | Self::ZeroG | Self::MonadTestnet => 2_000,
             _ => 500,
         }
     }
@@ -155,14 +166,15 @@ impl Chain {
     /// (audits/networks/evm-base-fees.json). Base fees spike far above their
     /// usual figure: Ethereum's reached 8,629 gwei in May 2022, Cronos's
     /// 118,249 gwei in December 2023 and HyperEVM's 9,929 gwei in February
-    /// 2025, while Kaia's governance holds its to 750 gwei. A legacy
-    /// network's one gas price is held to [`Chain::evm_max_priority_fee_wei`]
-    /// instead. A fee the caller sets is not held to it. A ceiling is a fact
-    /// of one concrete network.
+    /// 2025, while Kaia's governance holds its to 750 gwei and Arc's protocol its
+    /// to 20,000. A legacy network's one gas price is held to
+    /// [`Chain::evm_max_priority_fee_wei`] instead. A fee the caller sets is not
+    /// held to it. A ceiling is a fact of one concrete network.
     pub(crate) fn evm_max_base_fee_wei(self) -> u128 {
         const GWEI: u128 = 1_000_000_000;
         GWEI * match self {
             Self::Cronos => 2_000_000,
+            Self::MonadTestnet => 1_000_000,
             Self::Flare => 500_000,
             Self::EthereumSepolia => 200_000,
             Self::Ethereum
@@ -171,6 +183,7 @@ impl Chain {
             | Self::Polygon
             | Self::CronosTestnet => 100_000,
             Self::Chiliz | Self::PolygonAmoy => 50_000,
+            Self::ArcTestnet => 20_000,
             Self::Celo | Self::Arc | Self::EthereumHoodi => 5_000,
             Self::Monad
             | Self::Peaq
@@ -189,14 +202,16 @@ impl Chain {
     /// places behind a 6-place ERC-20), Metis's `0xdead…0000`, peaq's
     /// balances precompile and ZKsync's base token contract, which logs every
     /// move of ETH as a `Transfer`. An address is a fact of one concrete
-    /// network, so a test network names its own or none.
+    /// network, so a test network names its own or none: Stable's test
+    /// network keeps USDT0 at another.
     pub(crate) fn evm_native_coin_contract(self) -> Option<&'static str> {
         match self {
             Self::Celo => Some("0x471ece3750da237f93b8e339c536989b8978a438"),
             Self::Stable => Some("0x779ded0c9e1022225f8e0630b35a9b54be713736"),
-            Self::Arc => Some("0x3600000000000000000000000000000000000000"),
-            Self::Metis => Some("0xdeaddeaddeaddeaddeaddeaddeaddeaddead0000"),
-            Self::Peaq => Some("0x0000000000000000000000000000000000000809"),
+            Self::StableTestnet => Some("0x78cf24370174180738c5b8e352b6d14c83a6c9a9"),
+            Self::Arc | Self::ArcTestnet => Some("0x3600000000000000000000000000000000000000"),
+            Self::Metis | Self::MetisSepolia => Some("0xdeaddeaddeaddeaddeaddeaddeaddeaddead0000"),
+            Self::Peaq | Self::PeaqAgung => Some("0x0000000000000000000000000000000000000809"),
             Self::ZkSyncEra | Self::ZkSyncEraTestnet => {
                 Some("0x000000000000000000000000000000000000800a")
             }

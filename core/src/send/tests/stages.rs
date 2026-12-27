@@ -3011,8 +3011,7 @@ mod transfer_binding_tests {
     fn a_substrate_transfer_pays_what_its_view_shows() {
         use crate::api::substrate_json_rpc::AssetTransferCall;
         use crate::send::substrate::{
-            PreparedAssetTransfer, PreparedSubstrateTransaction, asset_transfer_call,
-            native_transfer_call,
+            PreparedAssetTransfer, PreparedSubstrateTransaction, native_transfer_call,
         };
         let chain = Chain::Polkadot;
         let address = |key: [u8; 32]| {
@@ -3070,7 +3069,7 @@ mod transfer_binding_tests {
                 pallet: 50,
                 call: 8,
             };
-            payload(asset_transfer_call(call, &asset), 0, Some(asset))
+            payload(asset.call_data(call), 0, Some(asset))
         };
         let stored = transfer(
             chain,

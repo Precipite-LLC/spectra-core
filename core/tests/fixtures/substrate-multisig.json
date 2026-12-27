@@ -78,6 +78,18 @@
         "hex": "0x0a0300dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd07341cdcdf02",
         "call_hash": "0xe810ea77832ea503386cb6906b75de39248c6d790c59fe795a8e273033c675da"
       },
+      "asset_transfer": {
+        "call": "Assets.transfer",
+        "pallet_index": 50,
+        "call_index": 8,
+        "id": 1984,
+        "dest": "0xdddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd",
+        "value": "2500000",
+        "hex": "0x3208011f00dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd82969800",
+        "call_hash": "0xec960892b7fb766b8a7c36ba6a2c908db344efcb50c7fc9dae37a7a5da89bbbf",
+        "approve_as_multi_first": "0x2902020008625e25364c7b68e0a83065ccb40afed43f8fe933e669b24f3d69a57eddb3b7157cfc381486c8de5731bdd63ced8f36da5dd700bfb9b1b02a4f1d212a84fdb41400ec960892b7fb766b8a7c36ba6a2c908db344efcb50c7fc9dae37a7a5da89bbbf0000",
+        "as_multi_final": "0x290102000866933bd1f37070ef87bd1198af3dacceb095237f803f3d32b173e6b425ed79727cfc381486c8de5731bdd63ced8f36da5dd700bfb9b1b02a4f1d212a84fdb414017b000000020000003208011f00dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd8296980002286bee821a0600"
+      },
       "calls": {
         "approve_as_multi_first": {
           "submitter": 0,

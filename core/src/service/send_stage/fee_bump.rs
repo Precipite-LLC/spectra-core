@@ -415,7 +415,10 @@ fn returned_whole(
 fn signed_vsize(prepared: &PreparedAccountTransfer) -> Result<u64, SpectraBridgeError> {
     match prepared.protocol {
         AccountProtocol::Bitcoin => estimated_vsize(prepared),
-        _ => super::utxo::legacy_size(prepared.inputs.len(), prepared.outputs.len()),
+        _ => super::utxo::legacy_size(
+            prepared.inputs.len(),
+            prepared.outputs.iter().map(|(script, _)| script.len()),
+        ),
     }
 }
 

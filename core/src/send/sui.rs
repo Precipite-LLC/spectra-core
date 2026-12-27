@@ -265,19 +265,20 @@ pub(crate) fn prepare_transfer(
     })
 }
 
-/// The `TransactionData` of a SUI transfer: `amount` split from the gas
-/// coin to `to`, gas paid with `coins` by `sender`, expiring after
-/// `last_epoch`.
+/// The `TransactionData` of a transfer of `amount` to `to`, split from
+/// `tokens`, objects of one coin type, or from the gas coin with none: gas
+/// paid with `coins` by `sender`, expiring after `last_epoch`.
 pub(crate) fn encode_transfer(
     sender: &[u8; 32],
     to: &[u8; 32],
     amount: u64,
+    tokens: &[GasCoin],
     coins: &[GasCoin],
     gas_price: u64,
     gas_budget: u64,
     last_epoch: Option<u64>,
 ) -> Vec<u8> {
-    let mut bytes = transfer_kind(to, amount);
+    let mut bytes = encode_transfer_kind(to, amount, tokens);
     Gas {
         sender,
         coins,
@@ -290,6 +291,16 @@ pub(crate) fn encode_transfer(
     bytes
 }
 
+/// What a transfer does, before who pays its gas: the start of
+/// [`encode_transfer`]'s bytes.
+pub(crate) fn encode_transfer_kind(to: &[u8; 32], amount: u64, tokens: &[GasCoin]) -> Vec<u8> {
+    if tokens.is_empty() {
+        transfer_kind(to, amount)
+    } else {
+        coin_transfer_kind(to, amount, tokens)
+    }
+}
+
 fn transfer_kind(to: &[u8; 32], amount: u64) -> Vec<u8> {
     let mut bytes = vec![0, 0]; // TransactionData::V1, TransactionKind::ProgrammableTransaction
     bcs::uleb(2, &mut bytes); // inputs: Pure(amount), Pure(recipient)
@@ -298,6 +309,34 @@ fn transfer_kind(to: &[u8; 32], amount: u64) -> Vec<u8> {
     bcs::uleb(2, &mut bytes); // commands
     bytes.extend_from_slice(&[2, 0, 1, 1, 0, 0]); // SplitCoins(GasCoin, [Input(0)])
     bytes.extend_from_slice(&[1, 1, 3, 0, 0, 0, 0, 1, 1, 0]); // TransferObjects([NestedResult(0,0)], Input(1))
+    bytes
+}
+
+/// `amount` split from the first of `tokens`, once the others are merged
+/// into it, and sent to `to`.
+fn coin_transfer_kind(to: &[u8; 32], amount: u64, tokens: &[GasCoin]) -> Vec<u8> {
+    let mut bytes = vec![0, 0];
+    bcs::uleb(2 + tokens.len(), &mut bytes);
+    pure(&amount.to_le_bytes(), &mut bytes);
+    pure(to, &mut bytes);
+    for coin in tokens {
+        owned_object(coin, &mut bytes);
+    }
+    let merged = tokens.len() > 1;
+    bcs::uleb(if merged { 3 } else { 2 }, &mut bytes);
+    if merged {
+        bytes.push(3);
+        input(2, &mut bytes); // MergeCoins
+        bcs::uleb(tokens.len() - 1, &mut bytes);
+        for i in 1..tokens.len() {
+            input((i + 2) as u16, &mut bytes);
+        }
+    }
+    bytes.push(2);
+    input(2, &mut bytes); // SplitCoins
+    bcs::uleb(1, &mut bytes);
+    input(0, &mut bytes);
+    transfer_split(u16::from(merged), 1, &mut bytes);
     bytes
 }
 
@@ -375,11 +414,13 @@ impl PreparedSuiTransfer {
     }
 }
 
-/// A transfer of `amount` of `coin_type`, or of SUI with none, on `chain`,
-/// expiring after `last_epoch`.
+/// A transfer of `amount` of `coin_type`, or of SUI with none, expiring
+/// after `last_epoch`. `draws_on` is the network whose address balance adds
+/// what the coin objects lack; with none the coin objects alone pay, as for a
+/// multisig account, whose members may sign later than a reservation lasts.
 pub(crate) async fn prepare_any_transfer(
     client: &SuiClient,
-    chain: Chain,
+    draws_on: Option<Chain>,
     from: &str,
     to: &str,
     amount: u64,
@@ -388,20 +429,12 @@ pub(crate) async fn prepare_any_transfer(
     last_epoch: u64,
 ) -> Result<PreparedSuiTransfer, SendError> {
     let Some(coin_type) = coin_type else {
-        return prepare_native_transfer(
-            client,
-            from,
-            to,
-            amount,
-            gas_budget,
-            last_epoch,
-            Some(chain),
-        )
-        .await;
+        return prepare_native_transfer(client, from, to, amount, gas_budget, last_epoch, draws_on)
+            .await;
     };
     let gas_price = client.fetch_reference_gas_price().await?;
-    let gas = select_funds(client, from, SUI_COIN_TYPE, gas_budget).await?;
-    let tokens = select_funds(client, from, coin_type, amount).await?;
+    let gas = select_payment(client, from, SUI_COIN_TYPE, gas_budget, draws_on).await?;
+    let tokens = select_payment(client, from, coin_type, amount, draws_on).await?;
     prepare_coin_transfer(
         from,
         to,
@@ -412,15 +445,12 @@ pub(crate) async fn prepare_any_transfer(
         coin_type,
         &tokens.coins,
         Some(last_epoch),
-        AddressDraw::new(chain, last_epoch, gas.drawn, tokens.drawn)?,
+        address_draw(draws_on, last_epoch, gas.drawn, tokens.drawn)?,
     )
 }
 
-/// A transfer of `mist` of SUI. `draws_on` is the network whose address
-/// balance adds what the coin objects lack; with none the coin objects alone
-/// pay, as for a multisig account, whose members may sign later than a
-/// reservation lasts.
-pub(crate) async fn prepare_native_transfer(
+/// A transfer of `mist` of SUI.
+async fn prepare_native_transfer(
     client: &SuiClient,
     from: &str,
     to: &str,
@@ -440,32 +470,59 @@ pub(crate) async fn prepare_native_transfer(
         .checked_add(gas_budget)
         .ok_or_else(|| SendError::Invalid("Sui amount plus gas overflow".into()))?;
     let gas_price = client.fetch_reference_gas_price().await?;
-    let (coins, draw) = match draws_on {
-        Some(chain) => {
-            let gas = select_funds(client, from, SUI_COIN_TYPE, required).await?;
-            let draw = AddressDraw::new(chain, last_epoch, gas.drawn, 0)?;
-            (gas.coins, draw)
-        }
-        None => {
-            let (coins, held) = select_coins(client, from, SUI_COIN_TYPE, required).await?;
-            if held < required {
-                return Err(SendError::InsufficientFunds(
-                    "A multisig account pays only with SUI in coin objects, and this one's hold too little.".into(),
-                ));
-            }
-            (coins, None)
-        }
-    };
+    let gas = select_payment(client, from, SUI_COIN_TYPE, required, draws_on).await?;
     prepare_transfer(
         from,
         to,
         mist,
         gas_budget,
         gas_price,
-        &coins,
+        &gas.coins,
         Some(last_epoch),
-        draw,
+        address_draw(draws_on, last_epoch, gas.drawn, 0)?,
     )
+}
+
+/// What a transfer on `draws_on` takes from the address balance; nothing
+/// where it takes from none.
+fn address_draw(
+    draws_on: Option<Chain>,
+    last_epoch: u64,
+    gas: u64,
+    coin: u64,
+) -> Result<Option<AddressDraw>, SendError> {
+    draws_on.map_or(Ok(None), |chain| {
+        AddressDraw::new(chain, last_epoch, gas, coin)
+    })
+}
+
+/// `owner`'s funds in `coin_type` for `required`: [`select_funds`], or coin
+/// objects alone where a transfer draws on no address balance.
+async fn select_payment(
+    client: &SuiClient,
+    owner: &str,
+    coin_type: &str,
+    required: u64,
+    draws_on: Option<Chain>,
+) -> Result<Funds, SendError> {
+    if draws_on.is_some() {
+        return select_funds(client, owner, coin_type, required).await;
+    }
+    let (coins, held) = select_coins(client, owner, coin_type, required).await?;
+    if held < required {
+        let name = if coin_type == SUI_COIN_TYPE {
+            "SUI"
+        } else {
+            coin_type
+        };
+        return Err(SendError::InsufficientFunds(
+            crate::error::LocalizableMessage::new(
+                "A multisig account pays only with %@ in coin objects, and this one's hold too little.",
+                [name],
+            ),
+        ));
+    }
+    Ok(Funds { coins, drawn: 0 })
 }
 
 /// The first `limit` of `owner`'s objects of `coin_type` the node lists,
@@ -631,34 +688,15 @@ pub(crate) fn prepare_coin_transfer(
             "Insufficient Sui token or gas balance".into(),
         ));
     }
-    let mut bytes = vec![0, 0];
-    if drawn == 0 {
-        bcs::uleb(2 + tokens.len(), &mut bytes);
-        pure(&amount.to_le_bytes(), &mut bytes);
-        pure(&recipient, &mut bytes);
-        for coin in tokens {
-            owned_object(coin, &mut bytes);
-        }
-        let merged = tokens.len() > 1;
-        bcs::uleb(if merged { 3 } else { 2 }, &mut bytes);
-        if merged {
-            bytes.push(3);
-            input(2, &mut bytes); // MergeCoins
-            bcs::uleb(tokens.len() - 1, &mut bytes);
-            for i in 1..tokens.len() {
-                input((i + 2) as u16, &mut bytes);
-            }
-        }
-        bytes.push(2);
-        input(2, &mut bytes); // SplitCoins
-        bcs::uleb(1, &mut bytes);
-        input(0, &mut bytes);
-        transfer_split(u16::from(merged), 1, &mut bytes);
+    let mut bytes = if drawn == 0 {
+        coin_transfer_kind(&recipient, amount, tokens)
     } else {
+        let mut bytes = vec![0, 0];
         redeemed_transfer(
             &sender, &recipient, amount, drawn, coin_type, tokens, &mut bytes,
         )?;
-    }
+        bytes
+    };
     payment.encode(&mut bytes);
     Ok(PreparedSuiTransfer {
         sender,

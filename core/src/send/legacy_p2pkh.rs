@@ -7,7 +7,9 @@
 //! (`fork_id << 8 | 0x41`), and the signature ends in `0x41` alone. Bitcoin
 //! Gold's fork id is 79; the other two keep 0. Bitcoin Cash signs with
 //! SIGHASH_UTXOS as well (`0x61`, CHIP-2022-02), whose preimage holds the
-//! hash of every output the transaction spends.
+//! hash of every output the transaction spends. An output that carries a
+//! CashToken is signed for with the token: its prefix goes before the script
+//! in the preimage.
 
 use secp256k1::{Message, PublicKey, Secp256k1, SecretKey};
 
@@ -41,7 +43,8 @@ pub(crate) struct LegacyInput<'a> {
 
 /// Sign `inputs` into a version-1 transaction paying `outputs` in order.
 /// `sequence` is every input's, which says whether another may take its
-/// place. Every input must pay its key's P2PKH script.
+/// place. Every input must pay its key's P2PKH script, behind the token it
+/// carries under [`LegacyHash::ForkIdUtxos`].
 pub(crate) fn sign(
     inputs: &[LegacyInput<'_>],
     outputs: &[(Vec<u8>, u64)],
@@ -54,13 +57,25 @@ pub(crate) fn sign(
             "transaction must have inputs and outputs".into(),
         ));
     }
+    // A script field as the token before the locking script, and that.
+    let split = |field: &'_ [u8]| -> Result<usize, SendError> {
+        if hash != LegacyHash::ForkIdUtxos {
+            return Ok(0);
+        }
+        crate::registry::cash_token::locking_script(field)
+            .map(|script| field.len() - script.len())
+            .ok_or_else(|| SendError::Invalid("an input's CashToken cannot be read".into()))
+    };
     let secp = Secp256k1::new();
     let mut keys = Vec::with_capacity(inputs.len());
     let mut outpoints = std::collections::HashSet::new();
     for input in inputs {
         let secret = SecretKey::from_slice(input.private_key).map_err(SendError::invalid)?;
         let public = PublicKey::from_secret_key(&secp, &secret).serialize();
-        if input.utxo.script_pubkey != ParsedUtxoAddress::P2pkh(hash160(&public)).script_pubkey() {
+        let token = split(&input.utxo.script_pubkey)?;
+        if input.utxo.script_pubkey[token..]
+            != ParsedUtxoAddress::P2pkh(hash160(&public)).script_pubkey()
+        {
             return Err(SendError::Invalid(
                 "Input script does not match the supplied private key".into(),
             ));
@@ -68,7 +83,7 @@ pub(crate) fn sign(
         if !outpoints.insert((input.utxo.txid, input.utxo.vout)) {
             return Err(SendError::Invalid("duplicate input".into()));
         }
-        keys.push((secret, public));
+        keys.push((secret, public, token));
     }
     let serialize_output = |bytes: &mut Vec<u8>, script: &[u8], value: u64| {
         bytes.extend_from_slice(&value.to_le_bytes());
@@ -116,9 +131,9 @@ pub(crate) fn sign(
     });
 
     let mut signed = Vec::with_capacity(inputs.len());
-    for (index, (input, (secret, public))) in inputs.iter().zip(&keys).enumerate() {
+    for (index, (input, (secret, public, token))) in inputs.iter().zip(&keys).enumerate() {
         let utxo = input.utxo;
-        let script = &utxo.script_pubkey;
+        let (token, script) = utxo.script_pubkey.split_at(*token);
         let (digest, hash_type) = match &bip143 {
             Some((committed, hashed_outputs, (hash_type, flags))) => {
                 let mut preimage = Vec::new();
@@ -126,6 +141,7 @@ pub(crate) fn sign(
                 preimage.extend_from_slice(committed);
                 preimage.extend_from_slice(&utxo.txid.wire_bytes());
                 preimage.extend_from_slice(&utxo.vout.to_le_bytes());
+                preimage.extend_from_slice(token);
                 preimage.extend_from_slice(&varint(script.len()));
                 preimage.extend_from_slice(script);
                 preimage.extend_from_slice(&utxo.value.to_le_bytes());

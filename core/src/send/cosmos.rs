@@ -1,5 +1,6 @@
-//! Cosmos SDK: a bank `MsgSend` of the network's own coin with its memo, or
-//! Babylon Genesis's `MsgWithdrawReward`, encoded as the SDK's protobuf and
+//! Cosmos SDK: a bank `MsgSend` of the network's own coin with its memo, a
+//! message of its staking module, or Babylon Genesis's `MsgWithdrawReward`,
+//! encoded as the SDK's protobuf and
 //! signed in `SIGN_MODE_DIRECT`. Reads and submission are
 //! `api::cosmos_rest`.
 //!
@@ -15,7 +16,7 @@ use serde::{Deserialize, Serialize};
 use sha2::Digest as _;
 
 use crate::amount::units_u128;
-use crate::registry::{Chain, CosmosKey};
+use crate::registry::{Chain, CosmosKey, StakingModel};
 use crate::send::error::SendError;
 
 /// The SDK's protobuf messages a transaction is written in, field for field.
@@ -39,6 +40,27 @@ pub(crate) mod proto {
         pub to_address: String,
         #[prost(message, repeated, tag = "3")]
         pub amount: Vec<Coin>,
+    }
+
+    /// `cosmos.staking.v1beta1.MsgDelegate` and `MsgUndelegate`, whose
+    /// fields are the same.
+    #[derive(Clone, PartialEq, prost::Message)]
+    pub struct MsgStake {
+        #[prost(string, tag = "1")]
+        pub delegator_address: String,
+        #[prost(string, tag = "2")]
+        pub validator_address: String,
+        #[prost(message, optional, tag = "3")]
+        pub amount: Option<Coin>,
+    }
+
+    /// `cosmos.distribution.v1beta1.MsgWithdrawDelegatorReward`.
+    #[derive(Clone, PartialEq, prost::Message)]
+    pub struct MsgWithdrawDelegatorReward {
+        #[prost(string, tag = "1")]
+        pub delegator_address: String,
+        #[prost(string, tag = "2")]
+        pub validator_address: String,
     }
 
     /// `babylon.incentive.MsgWithdrawReward`.
@@ -147,6 +169,10 @@ pub(crate) mod proto {
 pub(crate) const SIGN_MODE_DIRECT: i32 = 1;
 
 const MSG_SEND: &str = "/cosmos.bank.v1beta1.MsgSend";
+const MSG_DELEGATE: &str = "/cosmos.staking.v1beta1.MsgDelegate";
+const MSG_UNDELEGATE: &str = "/cosmos.staking.v1beta1.MsgUndelegate";
+const MSG_WITHDRAW_DELEGATOR_REWARD: &str =
+    "/cosmos.distribution.v1beta1.MsgWithdrawDelegatorReward";
 pub(crate) const MSG_WITHDRAW_REWARD: &str = "/babylon.incentive.MsgWithdrawReward";
 
 /// The stakeholder a claim names: Babylon's `incentive` module withdraws
@@ -164,6 +190,21 @@ pub(crate) enum CosmosMessage {
         #[serde(with = "units_u128")]
         amount: u128,
     },
+    /// Stakes the network's own coin with a validator.
+    Delegate {
+        validator: String,
+        #[serde(with = "units_u128")]
+        amount: u128,
+    },
+    /// Takes a stake back, which returns once the unbonding time passes.
+    Undelegate {
+        validator: String,
+        #[serde(with = "units_u128")]
+        amount: u128,
+    },
+    /// Withdraws everything a stake has earned, whatever it is when it
+    /// lands, to the address the network pays the sender's rewards to.
+    WithdrawReward { validator: String },
     /// Withdraws the rewards of the Bitcoin stakes the sender registered on
     /// Babylon Genesis: all of them, whatever they are when it lands, to
     /// the address the module pays them to.
@@ -174,12 +215,25 @@ impl CosmosMessage {
     /// What it takes from the sender beside the fee.
     pub(crate) fn spends(&self) -> u128 {
         match self {
-            Self::Send { amount, .. } => *amount,
-            Self::WithdrawStakingRewards => 0,
+            Self::Send { amount, .. } | Self::Delegate { amount, .. } => *amount,
+            Self::Undelegate { .. }
+            | Self::WithdrawReward { .. }
+            | Self::WithdrawStakingRewards => 0,
         }
     }
 
     fn encoded(&self, sender: &str, denom: &str) -> proto::Any {
+        let stake = |validator: &str, amount: u128| {
+            proto::MsgStake {
+                delegator_address: sender.into(),
+                validator_address: validator.into(),
+                amount: Some(proto::Coin {
+                    denom: denom.into(),
+                    amount: amount.to_string(),
+                }),
+            }
+            .encode_to_vec()
+        };
         match self {
             Self::Send { recipient, amount } => proto::Any {
                 type_url: MSG_SEND.into(),
@@ -190,6 +244,22 @@ impl CosmosMessage {
                         denom: denom.into(),
                         amount: amount.to_string(),
                     }],
+                }
+                .encode_to_vec(),
+            },
+            Self::Delegate { validator, amount } => proto::Any {
+                type_url: MSG_DELEGATE.into(),
+                value: stake(validator, *amount),
+            },
+            Self::Undelegate { validator, amount } => proto::Any {
+                type_url: MSG_UNDELEGATE.into(),
+                value: stake(validator, *amount),
+            },
+            Self::WithdrawReward { validator } => proto::Any {
+                type_url: MSG_WITHDRAW_DELEGATOR_REWARD.into(),
+                value: proto::MsgWithdrawDelegatorReward {
+                    delegator_address: sender.into(),
+                    validator_address: validator.clone(),
                 }
                 .encode_to_vec(),
             },
@@ -257,6 +327,26 @@ pub(crate) fn prepare(
                 recipient: recipient.to_ascii_lowercase(),
                 amount,
             }
+        }
+        message @ (CosmosMessage::Delegate { .. }
+        | CosmosMessage::Undelegate { .. }
+        | CosmosMessage::WithdrawReward { .. }) => {
+            if chain.staking_model() != Some(StakingModel::CosmosDelegation) {
+                return Err(SendError::invalid(
+                    "Staking is unavailable for this network",
+                ));
+            }
+            let (validator, amount) = match &message {
+                CosmosMessage::Delegate { validator, amount }
+                | CosmosMessage::Undelegate { validator, amount } => (validator, Some(*amount)),
+                CosmosMessage::WithdrawReward { validator } => (validator, None),
+                _ => unreachable!("matched above"),
+            };
+            crate::derivation::cosmos::decode_validator_address(chain, validator)?;
+            if amount == Some(0) {
+                return Err(SendError::invalid("Amount must be greater than zero"));
+            }
+            message
         }
         CosmosMessage::WithdrawStakingRewards if chain.registers_staking() => {
             CosmosMessage::WithdrawStakingRewards

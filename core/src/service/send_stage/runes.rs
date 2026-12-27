@@ -204,7 +204,7 @@ impl WalletService {
                 u32::from(chain.native_decimals()),
             ),
             fee_basis: Some(crate::error::LocalizableMessage::sentence(
-                "Network fee and the least output that carries the rune",
+                "Network fee and the least output that carries the token",
             )),
             terms: SendFeeTerms::Utxo {
                 fee_rate_sat_vb: crate::amount::decimal::to_f64(rate).ceil() as u64,

@@ -55,7 +55,7 @@ fn spend(
     vector: &serde_json::Value,
     inputs: &serde_json::Value,
 ) -> P2shSpend {
-    let inputs: Vec<(OutPoint, u64, Place)> = inputs
+    let inputs = inputs
         .as_array()
         .unwrap()
         .iter()
@@ -65,8 +65,7 @@ fn spend(
                     txid: input["txid"].as_str().unwrap().parse().unwrap(),
                     vout: input["vout"].as_u64().unwrap() as u32,
                 },
-                input["value"].as_u64().unwrap(),
-                place(input),
+                SpentInput::new(input["value"].as_u64().unwrap(), place(input), None),
             )
         })
         .collect();
@@ -74,15 +73,16 @@ fn spend(
     build(
         policy,
         chain,
-        &inputs,
+        inputs,
         &[(
             ScriptBuf::from(hex::decode(recipient["script_pubkey"].as_str().unwrap()).unwrap()),
             recipient["value"].as_u64().unwrap(),
         )],
-        Some((
+        &[(
             place(&vector["change"]),
             vector["change"]["value"].as_u64().unwrap(),
-        )),
+            None,
+        )],
     )
     .unwrap()
 }
@@ -159,7 +159,8 @@ fn spends_sign_and_travel_as_each_network_does() {
                         &unsigned.transaction,
                         index,
                         &redeem,
-                        input["value"].as_u64().unwrap()
+                        input["value"].as_u64().unwrap(),
+                        None,
                     )
                     .unwrap()
                 ),
@@ -372,5 +373,130 @@ fn a_dogecoin_spend_of_coins_the_wallet_does_not_hold_there_is_refused() {
     assert_eq!(
         read(&first_elsewhere),
         Err("Input 0's script is not the wallet's script at its place.".into())
+    );
+}
+
+/// A 2-of-3 account's spend of outputs that carry CashTokens, against
+/// libauth (`bitcoin-cash-transactions.json`): the transaction, BCHN's PSBT
+/// with each token in the output it spends, and the finished transaction,
+/// which libauth's machine runs. A spend that would leave tokens unpaid, or
+/// states another amount of them than was signed for, is refused.
+#[test]
+fn a_cash_token_spend_matches_libauth_and_pays_out_every_token() {
+    let fixture = fixture();
+    let chain = Chain::BitcoinCash;
+    let policy = policy(network(&fixture, "bitcoin-cash"), chain);
+    let cash: serde_json::Value = serde_json::from_str(include_str!(
+        "../../../tests/fixtures/bitcoin-cash-transactions.json"
+    ))
+    .unwrap();
+    let vector = &cash["multisig"];
+    let field = |row: &serde_json::Value| hex::decode(row["script"].as_str().unwrap()).unwrap();
+    let token = |row: &serde_json::Value| CashToken::read(&field(row)).unwrap().0;
+    let value = |row: &serde_json::Value| row["value"].as_u64().unwrap();
+    let inputs: Vec<_> = vector["inputs"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|input| {
+            (
+                OutPoint {
+                    txid: input["txid"].as_str().unwrap().parse().unwrap(),
+                    vout: input["vout"].as_u64().unwrap() as u32,
+                },
+                SpentInput::new(value(input), place(input), token(input)),
+            )
+        })
+        .collect();
+    let change: Vec<_> = vector["change"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|output| (place(output), value(output), token(output)))
+        .collect();
+    let recipient = &vector["recipient"];
+    let paid = [(ScriptBuf::from(field(recipient)), value(recipient))];
+    let unsigned = build(&policy, chain, inputs.clone(), &paid, &change).unwrap();
+    assert_eq!(
+        hex::encode(bitcoin::consensus::serialize(&unsigned.transaction)),
+        vector["unsigned_tx"].as_str().unwrap()
+    );
+    let psbt = vector["psbt_unsigned"].as_str().unwrap();
+    assert_eq!(encode(&policy, chain, &unsigned).unwrap(), psbt);
+    let nothing = Holdings {
+        unspent: &|_| None,
+        change: &|_| None,
+    };
+    assert_eq!(decode(&policy, chain, psbt, &nothing).unwrap(), unsigned);
+
+    let keys = cosigners(&fixture, &policy, chain);
+    let mut signed = unsigned.clone();
+    for phrase in [1, 0] {
+        let (cosigner, account) = &keys[phrase];
+        sign(&policy, chain, &mut signed, *cosigner, account).unwrap();
+    }
+    let finished = finalize(&policy, &signed).unwrap();
+    assert_eq!(
+        hex::encode(bitcoin::consensus::serialize(&finished)),
+        vector["final_p0_p1"].as_str().unwrap()
+    );
+    let reviewed = review(&policy, chain, &signed).unwrap();
+    assert!(reviewed.complete && reviewed.txid == vector["txid"].as_str().unwrap());
+    let amounts = |tokens: Vec<&Option<CashToken>>| {
+        tokens
+            .into_iter()
+            .map(|token| token.as_ref().map_or(0, |token| token.amount))
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(
+        amounts(reviewed.inputs.iter().map(|input| &input.token).collect()),
+        [600, 300, 0]
+    );
+    assert_eq!(
+        amounts(reviewed.outputs.iter().map(|paid| &paid.token).collect()),
+        [800, 100, 0]
+    );
+    // A session keeps the tokens it spends.
+    let kept: P2shSpend = serde_json::from_str(&serde_json::to_string(&signed).unwrap()).unwrap();
+    assert_eq!(kept, signed);
+
+    // The signature is for the token spent, and what a signer reviews names
+    // it too.
+    let mut misstated = signed.clone();
+    for (index, by) in [(0, 1i64), (1, -1)] {
+        let token = misstated.inputs[index].token.as_mut().unwrap();
+        token.amount = token.amount.checked_add_signed(by).unwrap();
+    }
+    assert!(review(&policy, chain, &misstated).is_err());
+    for input in &mut misstated.inputs {
+        input.signatures.clear();
+    }
+    assert_ne!(
+        review(&policy, chain, &misstated).unwrap().digest,
+        review(&policy, chain, &unsigned).unwrap().digest
+    );
+
+    for refused in [&change[1..], &change[..0]] {
+        let burns = build(&policy, chain, inputs.clone(), &paid, refused).unwrap();
+        assert!(
+            review(&policy, chain, &burns)
+                .unwrap_err()
+                .to_string()
+                .contains("exactly the CashTokens it spends")
+        );
+        let (cosigner, account) = &keys[0];
+        assert!(sign(&policy, chain, &mut burns.clone(), *cosigner, account).is_err());
+    }
+    let mut nft = inputs;
+    nft[0].1.token.as_mut().unwrap().nft = Some(cash_token::CashNft {
+        capability: 2,
+        commitment: Vec::new(),
+    });
+    let moved = build(&policy, chain, nft, &paid, &change).unwrap();
+    assert!(
+        review(&policy, chain, &moved)
+            .unwrap_err()
+            .to_string()
+            .contains("NFT")
     );
 }

@@ -1,10 +1,48 @@
-//! What every scheme's tests of a recorded submission share: it is in the
-//! history before it is sent, holds its session until what became of it is
-//! known, and settles there.
+//! What every scheme's tests share: a token added to the wallet's list, and
+//! a recorded submission, which is in the history before it is sent, holds
+//! its session until what became of it is known, and settles there.
 
 use super::*;
 use crate::store::persistence_models::{TransactionFailure, TransactionRecord};
 use crate::store::wallet_domain::TransactionStatus;
+
+/// Take `contract` off the wallet's token list, where it is there.
+pub(super) async fn untrack(service: &WalletService, chain: Chain, contract: &str) {
+    let _ = service
+        .apply_state_command(crate::store::state::StateCommand::RemoveCustomToken {
+            chain_id: chain,
+            contract: contract.into(),
+        })
+        .await;
+}
+
+/// Put `contract` on the wallet's token list as `TEST`, `decimals` places to
+/// its unit, in place of what the list has for it.
+pub(super) async fn track(service: &WalletService, chain: Chain, contract: &str, decimals: u32) {
+    use crate::store::state::{StateCommand, StateEvent};
+    untrack(service, chain, contract).await;
+    let added = service
+        .apply_state_command(StateCommand::AddCustomToken {
+            standard: chain.token_standard_for_identifier(contract),
+            chain_id: chain,
+            symbol: "TEST".into(),
+            name: "Test".into(),
+            contract: contract.into(),
+            coingecko_id: String::new(),
+            coinpaprika_id: String::new(),
+            decimals: Some(decimals),
+        })
+        .await
+        .unwrap();
+    assert!(
+        added
+            .events
+            .iter()
+            .any(|event| matches!(event, StateEvent::TokenPreferencesChanged { .. })),
+        "{:?}",
+        added.events
+    );
+}
 
 /// Poll `chain`'s records now, whatever their schedule: the status changes
 /// made.

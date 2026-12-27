@@ -6,6 +6,7 @@
 use super::*;
 use crate::api::utxo::{Txid, UtxoInput};
 use crate::derivation::multisig::{MultisigPolicy, UtxoMultisigScript};
+use crate::registry::cash_token::CashToken;
 use crate::send::account_utxo::{AccountProtocol, PreparedAccountTransfer, newest_block};
 use crate::send::payload::{PreparedSubmission, SignedPayload};
 use crate::send::reservation::Reservation;
@@ -22,9 +23,18 @@ pub(super) struct AddressOutput {
     pub(super) value: u64,
     /// The block it is in, where the indexer says.
     height: Option<u64>,
+    /// The CashToken it carries.
+    token: Option<CashToken>,
 }
 
 impl AddressOutput {
+    /// Its script field, `script` being its address's.
+    fn field(&self, script: &[u8]) -> Vec<u8> {
+        self.token
+            .as_ref()
+            .map_or_else(|| script.to_vec(), |token| token.before(script))
+    }
+
     /// An indexer's output, its txid refused unless it is one.
     fn read(
         txid: &str,
@@ -39,6 +49,7 @@ impl AddressOutput {
             vout,
             value,
             height,
+            token: None,
         })
     }
 }
@@ -74,11 +85,11 @@ impl OutputReader {
     /// output's amount, where staking rewards mature, and where an output may
     /// carry a CashToken ([`Chain::reads_outputs_from_transactions`]), each
     /// output is read from its hash-verified transaction: an amount the
-    /// indexer misstates is refused, and an output whose transaction pays
-    /// another script than the address's (a reward paying its key, the
-    /// address's script behind a token prefix) is passed over. A Kaspa
-    /// output the indexer reports with another script is refused rather than
-    /// signed for.
+    /// indexer misstates is refused, an output whose transaction pays
+    /// another script than the address's (a reward paying its key) is passed
+    /// over, and one that carries a CashToken comes with it. A Kaspa output
+    /// the indexer reports with another script is refused rather than signed
+    /// for.
     pub(super) async fn confirmed(
         &self,
         chain: Chain,
@@ -87,16 +98,24 @@ impl OutputReader {
         let verified = |outputs: Vec<crate::api::utxo::VerifiedOutput>| {
             outputs
                 .into_iter()
-                .filter(|output| {
-                    output.confirmed
-                        && output.mature
-                        && output.input.script_pubkey == source.script_pubkey
-                })
-                .map(|output| AddressOutput {
-                    txid: output.input.txid,
-                    vout: output.input.vout,
-                    value: output.input.value,
-                    height: output.block_height,
+                .filter(|output| output.confirmed && output.mature)
+                .filter_map(|output| {
+                    let field = output.input.script_pubkey;
+                    let token = if field == source.script_pubkey {
+                        None
+                    } else {
+                        let (token, script) = chain
+                            .carries_cash_tokens()
+                            .then(|| CashToken::read(&field).ok())??;
+                        Some(token.filter(|_| script == source.script_pubkey)?)
+                    };
+                    Some(AddressOutput {
+                        txid: output.input.txid,
+                        vout: output.input.vout,
+                        value: output.input.value,
+                        height: output.block_height,
+                        token,
+                    })
                 })
                 .collect()
         };
@@ -178,6 +197,19 @@ pub(in crate::service) type HeldOutpoints = BTreeMap<(Txid, u32), String>;
 pub(in crate::service) struct LeftOut {
     pub(in crate::service) signed: HeldOutpoints,
     pub(in crate::service) unlisted: Unlisted,
+    /// Those that carry fungible CashTokens: only a send of the token
+    /// spends them.
+    pub(in crate::service) tokens: Vec<UtxoPreparedInput>,
+}
+
+/// The confirmed outputs of some addresses, by what may spend them.
+pub(in crate::service) struct PaidInputs {
+    /// What any send may.
+    pub(in crate::service) plain: Vec<UtxoPreparedInput>,
+    pub(in crate::service) unlisted: Unlisted,
+    /// Those that carry fungible CashTokens, each with its token prefix
+    /// before its script.
+    pub(in crate::service) tokens: Vec<UtxoPreparedInput>,
 }
 
 /// The coins an Ordinals indexer paged too short to list
@@ -348,13 +380,19 @@ struct Shape<'a> {
 
 /// An upper bound of the signed size of a legacy-format P2PKH spend: its
 /// version, counts and locktime; an outpoint, a 107-byte signature script
-/// and a sequence for each input; a value and a 25-byte script for each
-/// output.
-pub(super) fn legacy_size(inputs: usize, outputs: usize) -> Result<u64, SpectraBridgeError> {
-    let bytes = |count: usize, each: u64| u64::try_from(count).ok()?.checked_mul(each);
-    bytes(inputs, 148)
-        .and_then(|size| size.checked_add(bytes(outputs, 34)?))
-        .and_then(|size| size.checked_add(10))
+/// and a sequence for each input; a value and a script field, of `outputs`'
+/// lengths, for each output.
+pub(super) fn legacy_size(
+    inputs: usize,
+    outputs: impl IntoIterator<Item = usize>,
+) -> Result<u64, SpectraBridgeError> {
+    let outputs = outputs.into_iter().try_fold(10usize, |size, length| {
+        size.checked_add(8 + crate::send::bitcoin_wire::varint(length).len())?
+            .checked_add(length)
+    });
+    outputs
+        .and_then(|size| size.checked_add(inputs.checked_mul(148)?))
+        .and_then(|size| u64::try_from(size).ok())
         .ok_or_else(|| SpectraBridgeError::invalid("transaction size overflow"))
 }
 
@@ -387,7 +425,7 @@ impl FeePolicy {
                 )?);
             }
             Self::PerKilobyte(_) => {
-                return legacy_size(shape.inputs.len(), shape.outputs.len());
+                return legacy_size(shape.inputs.len(), shape.outputs.iter().copied());
             }
             Self::Zip317 => (40, 150, 34),
             // Prefix and witness halves of each input; a script version on
@@ -695,7 +733,7 @@ impl WalletService {
 
     /// [`Self::account_inputs`], and beside them the outputs left out: those
     /// a signed send spends, each with its id, and those of the rest that the
-    /// Ordinals indexer did not list.
+    /// Ordinals indexer did not list or that carry a CashToken.
     pub(in crate::service) async fn free_and_held_inputs(
         &self,
         chain: Chain,
@@ -703,8 +741,12 @@ impl WalletService {
     ) -> Result<(Vec<UtxoPreparedInput>, LeftOut), SpectraBridgeError> {
         let sources = self.account_utxo_send_sources(wallet_id, chain).await?;
         let frozen = self.frozen_outpoints(wallet_id, chain).await?;
-        let (mut inputs, mut unlisted) = self.inputs_paying(chain, sources).await?;
-        for coins in [&mut inputs, &mut unlisted.coins] {
+        let PaidInputs {
+            plain: mut inputs,
+            mut unlisted,
+            mut tokens,
+        } = self.inputs_paying(chain, sources).await?;
+        for coins in [&mut inputs, &mut unlisted.coins, &mut tokens] {
             coins.retain(|input| !frozen.contains(&(input.utxo.txid.to_string(), input.utxo.vout)));
         }
         let signed = self
@@ -713,13 +755,21 @@ impl WalletService {
                 inputs
                     .iter()
                     .chain(&unlisted.coins)
+                    .chain(&tokens)
                     .map(|input| (input.utxo.txid, input.utxo.vout)),
             )
             .await?;
-        for coins in [&mut inputs, &mut unlisted.coins] {
+        for coins in [&mut inputs, &mut unlisted.coins, &mut tokens] {
             coins.retain(|input| !signed.contains_key(&(input.utxo.txid, input.utxo.vout)));
         }
-        Ok((inputs, LeftOut { signed, unlisted }))
+        Ok((
+            inputs,
+            LeftOut {
+                signed,
+                unlisted,
+                tokens,
+            },
+        ))
     }
 
     /// What `spend` selects from `listed`; and where those are too few, from
@@ -839,12 +889,14 @@ impl WalletService {
     /// inscriptions and no indexer says which, none as small as an
     /// inscription's postage ([`Chain::inscription_postage_limit`]). Of
     /// eCash's, none a second server lists carrying an eToken
-    /// ([`crate::api::utxo::UtxoClient::fetch_token_outpoints`]).
+    /// ([`crate::api::utxo::UtxoClient::fetch_token_outpoints`]). Bitcoin
+    /// Cash's that carry fungible CashTokens come apart, and none that
+    /// carries an NFT comes at all.
     pub(in crate::service) async fn inputs_paying(
         &self,
         chain: Chain,
         sources: Vec<UtxoSendSource>,
-    ) -> Result<(Vec<UtxoPreparedInput>, Unlisted), SpectraBridgeError> {
+    ) -> Result<PaidInputs, SpectraBridgeError> {
         let reader = OutputReader::new(self, chain).await?;
         let ordinals = if chain.carries_ordinals() {
             Some(self.ordinals_client(chain).await?)
@@ -859,6 +911,7 @@ impl WalletService {
         let postage = chain.inscription_postage_limit().unwrap_or(0);
         let mut indexed = None;
         let mut inputs = Vec::new();
+        let mut tokens_held = Vec::new();
         let mut unlisted = Unlisted {
             chain,
             coins: Vec::new(),
@@ -898,7 +951,7 @@ impl WalletService {
                 if output.value <= postage {
                     continue;
                 }
-                let input = UtxoPreparedInput {
+                let mut input = UtxoPreparedInput {
                     utxo: UtxoInput {
                         txid: output.txid,
                         vout: output.vout,
@@ -908,6 +961,13 @@ impl WalletService {
                     source: source.clone(),
                     height: output.height,
                 };
+                if let Some(token) = &output.token {
+                    if token.nft.is_none() {
+                        input.utxo.script_pubkey = output.field(&source.script_pubkey);
+                        tokens_held.push(input);
+                    }
+                    continue;
+                }
                 match &plain {
                     Some((plain, complete)) if !plain.contains(&(output.txid, output.vout)) => {
                         if !complete {
@@ -919,7 +979,11 @@ impl WalletService {
             }
         }
         largest_first(&mut unlisted.coins);
-        Ok((inputs, unlisted))
+        Ok(PaidInputs {
+            plain: inputs,
+            unlisted,
+            tokens: tokens_held,
+        })
     }
 
     /// Refuse `coins`, all that one transaction spends, unless each is of the
@@ -1408,7 +1472,7 @@ impl WalletService {
                 .ok_or_else(|| {
                     SpectraBridgeError::invalid("Input source changed; build and review again")
                 })?;
-            if input.utxo.script_pubkey != input.source.script_pubkey
+            if !input.pays_source(chain.carries_cash_tokens())
                 || !outpoints.insert((input.utxo.txid, input.utxo.vout))
             {
                 return Err(SpectraBridgeError::invalid("Invalid or duplicate input"));
@@ -1425,6 +1489,7 @@ impl WalletService {
                 output.txid == input.utxo.txid
                     && output.vout == input.utxo.vout
                     && output.value == input.utxo.value
+                    && output.field(&input.source.script_pubkey) == input.utxo.script_pubkey
             }) {
                 return Err(SpectraBridgeError::failure(
                     "Input changed or was spent; build and review again",

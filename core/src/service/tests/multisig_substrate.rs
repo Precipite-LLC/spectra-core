@@ -43,6 +43,8 @@ const PHRASES: [(&str, &str); 4] = [
 const SYSTEM_ACCOUNT: &str = "26aa394eea5630e07c48ae0c9558cef7b99d880ec681799c0cf30e8886371da9";
 /// `twox128("System") ++ twox128("Events")`.
 const SYSTEM_EVENTS: &str = "26aa394eea5630e07c48ae0c9558cef780d41e5e16056765bc8461851072c9d7";
+/// `twox128("Assets")`.
+const ASSETS: &str = "682a59d51ab9e48a8c8cc418ff9708d2";
 /// The transfer the polkadot.js vectors' events execute: 1.23456789 DOT to
 /// `0xdd…dd`, approved last by the second signatory, `s1`.
 const VECTOR_AMOUNT: &str = "1.23456789";
@@ -70,6 +72,8 @@ struct Pallet {
     finalized: u64,
     block: Vec<String>,
     events: Option<String>,
+    /// The `Assets` pallet's storage, by key.
+    assets: HashMap<String, String>,
 }
 
 fn block_hash() -> String {
@@ -92,6 +96,7 @@ async fn node() -> (MockServer, Arc<Mutex<Pallet>>) {
         finalized: 200,
         block: Vec::new(),
         events: None,
+        assets: HashMap::new(),
     }));
     let state = live.clone();
     let server = MockServer::start().await;
@@ -137,6 +142,8 @@ async fn node() -> (MockServer, Arc<Mutex<Pallet>>) {
                         hex::decode(params[0].as_str().unwrap().trim_start_matches("0x")).unwrap();
                     if hex::encode(&key) == SYSTEM_EVENTS {
                         json!(live.events)
+                    } else if hex::encode(&key).starts_with(ASSETS) {
+                        json!(live.assets.get(params[0].as_str().unwrap()))
                     } else if hex::encode(&key).starts_with(SYSTEM_ACCOUNT) {
                         let account: [u8; 32] = key[key.len() - 32..].try_into().unwrap();
                         let free = live.free.get(&account).copied().unwrap_or(0);
@@ -443,6 +450,52 @@ async fn a_transfer_the_runtime_would_refuse_is_not_built() {
             .unwrap()
             .is_empty()
     );
+}
+
+/// What the runtime takes when the transfer is built it may refuse by the
+/// approval that carries it, which would then pay its fee for nothing: the
+/// account's own balance and the recipient's are read again before it.
+#[tokio::test]
+async fn an_approval_that_would_execute_a_refused_transfer_is_not_signed() {
+    let account = account().await;
+    let (vault, recipient) = (account.policy.account_id(), [0xdd; 32]);
+    let hold = |of: [u8; 32], free: u128| {
+        account.live.lock().unwrap().free.insert(of, free);
+    };
+    hold(recipient, DOT);
+    // Below the deposit, which the recipient already holds.
+    let created = account
+        .service
+        .create_multisig("vault".into(), account.spend("0.001"))
+        .await
+        .unwrap();
+    account.sign(&created, "s0").await.unwrap();
+    account.live.lock().unwrap().pending = Some(Pending {
+        when: (123, 2),
+        depositor: account.keys["s0"],
+        approvals: vec![account.keys["s0"]],
+    });
+    let read = account
+        .service
+        .import_multisig("vault".into(), created.data.clone())
+        .await
+        .unwrap();
+    hold(recipient, 0);
+    let refusal = account.sign(&read, "s1").await.unwrap_err();
+    assert!(
+        refusal.contains("less than the existential deposit"),
+        "{refusal}"
+    );
+    hold(recipient, DOT);
+    hold(vault, 0);
+    let refusal = account.sign(&read, "s1").await.unwrap_err();
+    assert!(
+        refusal.contains("keep its existential deposit"),
+        "{refusal}"
+    );
+    assert_eq!(account.submitted(), [account.keys["s0"]]);
+    hold(vault, 10 * DOT);
+    assert!(account.sign(&read, "s1").await.unwrap().complete);
 }
 
 #[tokio::test]
@@ -987,7 +1040,10 @@ async fn a_session_that_cannot_be_reviewed_is_listed_and_only_discarded() {
         &wallet,
         SessionBody::Substrate(SubstrateSession {
             call: "0xzz".into(),
-            indices: (10, 3),
+            calls: TransferCalls {
+                coin: (10, 3),
+                asset: None,
+            },
             timepoint: None,
             approvals: Vec::new(),
             cost: ApprovalCost::default(),
@@ -1304,4 +1360,134 @@ async fn an_executing_transfer_is_not_cancelled() {
         refusal.contains("not in a finalized block yet"),
         "{refusal}"
     );
+}
+
+/// Asset Hub's USDT, as the polkadot.js vectors of the `Assets` pallet's
+/// storage have it: `status` an entry of the asset's own, `decimals` one of
+/// its metadata's, `held` what the account has of it.
+fn hold_usdt(account: &Account, status: &str, decimals: &str, held: u128) {
+    let fixture: Value = serde_json::from_str(include_str!(
+        "../../../tests/fixtures/asset-hub-assets.json"
+    ))
+    .unwrap();
+    let state = &fixture["polkadot"]["state"];
+    let text = |value: &Value| value.as_str().unwrap().to_string();
+    let owner = account.policy.account_id();
+    // The vector's key up to the account, whose own hash goes before it.
+    let mut key = text(&state["account"]["key"]);
+    key.truncate(key.len() - 2 * (16 + 32));
+    let hash = blake2b_simd::Params::new().hash_length(16).hash(&owner);
+    key.push_str(&hex::encode([hash.as_bytes(), &owner].concat()));
+    let holding = text(&state["account"]["hex"]);
+    let holding = format!("0x{}{}", hex::encode(held.to_le_bytes()), &holding[34..]);
+    account.live.lock().unwrap().assets = [
+        (text(&state[status]["key"]), text(&state[status]["hex"])),
+        (text(&state[decimals]["key"]), text(&state[decimals]["hex"])),
+        (key, holding),
+    ]
+    .into();
+}
+
+/// An asset is paid by `Assets.transfer`, the call polkadot.js writes, and
+/// approved as a transfer of DOT is; what the runtime would refuse of it is
+/// refused before it is built, and again before the approval that carries
+/// it. The review and the history name the token.
+#[tokio::test]
+async fn a_session_pays_an_asset() {
+    let account = account().await;
+    let service = &account.service;
+    let pay = async |amount: &str| {
+        service
+            .create_multisig(
+                "vault".into(),
+                MultisigSpend {
+                    asset: Some("1984".into()),
+                    ..account.spend(amount)
+                },
+            )
+            .await
+            .map_err(|error| error.to_string())
+    };
+    assert!(
+        service
+            .multisig_account("vault".into())
+            .await
+            .unwrap()
+            .pays_tokens
+    );
+    hold_usdt(&account, "asset", "metadata_eight", 5_000_000);
+    let decimals = pay("2.5").await.unwrap_err();
+    assert!(decimals.contains("decimals do not match"), "{decimals}");
+    for (status, held, amount, expected) in [
+        ("asset_frozen", 5_000_000, "2.5", "This asset is frozen"),
+        ("asset", 2_499_999, "2.5", "Insufficient asset balance"),
+        // Its minimum balance is 0.7: what is left below it is lost.
+        ("asset", 3_000_000, "2.5", "minimum balance"),
+        ("asset", 5_000_000, "0.6", "send at least its minimum"),
+        (
+            "asset_insufficient",
+            5_000_000,
+            "2.5",
+            "cannot open an account",
+        ),
+    ] {
+        hold_usdt(&account, status, "metadata", held);
+        let refusal = pay(amount).await.unwrap_err();
+        assert!(refusal.contains(expected), "{status} {amount}: {refusal}");
+    }
+
+    hold_usdt(&account, "asset", "metadata", 5_000_000);
+    let created = pay("2.5").await.unwrap();
+    let fixture: Value = serde_json::from_str(include_str!(
+        "../../../tests/fixtures/substrate-multisig.json"
+    ))
+    .unwrap();
+    let vector = &fixture["runtimes"]["polkadot-asset-hub"]["asset_transfer"];
+    assert!(
+        created.data.contains(vector["hex"].as_str().unwrap()),
+        "{}",
+        created.data
+    );
+    let [output] = created.outputs.as_slice() else {
+        panic!("{created:?}");
+    };
+    assert_eq!(output.asset.as_deref(), Some("1984"));
+    assert_eq!(output.symbol.as_deref(), Some("USDT"));
+    assert_eq!(output.value, "2500000");
+    account.sign(&created, "s0").await.unwrap();
+    account.live.lock().unwrap().pending = Some(Pending {
+        when: (123, 2),
+        depositor: account.keys["s0"],
+        approvals: vec![account.keys["s0"]],
+    });
+    let read = service
+        .import_multisig("vault".into(), created.data.clone())
+        .await
+        .unwrap();
+    assert_eq!(read.outputs, created.outputs);
+    hold_usdt(&account, "asset_frozen", "metadata", 5_000_000);
+    let refusal = account.sign(&read, "s1").await.unwrap_err();
+    assert!(refusal.contains("This asset is frozen"), "{refusal}");
+    assert_eq!(account.submitted(), [account.keys["s0"]]);
+    hold_usdt(&account, "asset", "metadata", 5_000_000);
+    let executing = account.sign(&read, "s1").await.unwrap();
+    assert!(executing.complete);
+    assert_eq!(
+        account.submitted(),
+        [account.keys["s0"], account.keys["s1"]]
+    );
+    let sent = record(service, &executing).await;
+    assert_eq!(
+        (sent.symbol.as_str(), sent.amount.as_str()),
+        ("USDT", "2.5")
+    );
+}
+
+/// Bittensor has no tokens, so a multisig account there pays TAO alone.
+#[test]
+fn an_account_pays_tokens_where_its_network_has_them() {
+    let scheme = MultisigScheme::SubstrateMultisig;
+    assert!(scheme.pays_tokens(Chain::Polkadot));
+    assert!(!scheme.pays_tokens(Chain::Bittensor));
+    assert!(!MultisigScheme::SortedMulti.pays_tokens(Chain::Bitcoin));
 }

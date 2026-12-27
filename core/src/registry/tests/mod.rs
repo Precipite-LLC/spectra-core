@@ -258,6 +258,12 @@ fn evm_chains_carry_their_eip155_ids() {
         (Chain::Somnia, 5031),
         (Chain::ZeroG, 16661),
         (Chain::ZeroGGalileo, 16602),
+        (Chain::StableTestnet, 2201),
+        (Chain::ArcTestnet, 5_042_002),
+        (Chain::PeaqAgung, 9990),
+        (Chain::MetisSepolia, 59902),
+        (Chain::MonadTestnet, 10143),
+        (Chain::OpBnbTestnet, 5611),
     ] {
         assert_eq!(chain.evm_chain_id().unwrap(), id, "{chain}");
         assert_eq!(Chain::from_evm_chain_id(id), Some(chain));
@@ -616,14 +622,14 @@ fn rollup_fees_follow_deployed_oracle_methods() {
         Chain::CeloSepolia.evm_rollup_fee_model(),
         Some(RollupFeeModel::Fjord)
     );
-    assert_eq!(
-        Chain::OpBnb.evm_rollup_fee_model(),
-        Some(RollupFeeModel::Fjord)
-    );
-    assert_eq!(
-        Chain::Metis.evm_rollup_fee_model(),
-        Some(RollupFeeModel::Bedrock)
-    );
+    for (chain, model) in [
+        (Chain::OpBnb, RollupFeeModel::Fjord),
+        (Chain::OpBnbTestnet, RollupFeeModel::Fjord),
+        (Chain::Metis, RollupFeeModel::Bedrock),
+        (Chain::MetisSepolia, RollupFeeModel::Bedrock),
+    ] {
+        assert_eq!(chain.evm_rollup_fee_model(), Some(model), "{chain}");
+    }
     assert_eq!(
         Chain::Mantle.evm_rollup_fee_model(),
         Some(RollupFeeModel::MantleArsia)
@@ -636,8 +642,14 @@ fn rollup_fees_follow_deployed_oracle_methods() {
     assert_eq!(Chain::RobinhoodChain.evm_rollup_fee_model(), None);
     assert_eq!(Chain::Plasma.evm_rollup_fee_model(), None);
     assert_eq!(Chain::Monad.evm_rollup_fee_model(), None);
-    assert_eq!(Chain::Monad.evm_gas_buffer_bps(), 750);
-    assert_eq!(Chain::WorldChain.evm_gas_buffer_bps(), 2000);
+    let small_buffers: Vec<_> = Chain::all()
+        .filter(|c| c.is_evm() && c.evm_gas_buffer_bps() != 2000)
+        .map(|c| (c, c.evm_gas_buffer_bps()))
+        .collect();
+    assert_eq!(
+        small_buffers,
+        [(Chain::Monad, 750), (Chain::MonadTestnet, 750)]
+    );
 }
 
 /// Each network's own facts: whose nodes decode no typed envelope, whose
@@ -657,7 +669,8 @@ fn per_network_evm_transaction_rules() {
             Chain::KavaEvm,
             Chain::Metis,
             Chain::Merlin,
-            Chain::EthereumClassicMordor
+            Chain::EthereumClassicMordor,
+            Chain::MetisSepolia
         ]
     );
     let floors: Vec<_> = Chain::all()
@@ -671,7 +684,8 @@ fn per_network_evm_transaction_rules() {
             (Chain::Chiliz, 1_000_000_000),
             (Chain::ZeroG, 4_000_000_000),
             (Chain::BnbChainTestnet, 100_000_000),
-            (Chain::ZeroGGalileo, 2_000_000_000_000)
+            (Chain::ZeroGGalileo, 2_000_000_000_000),
+            (Chain::OpBnbTestnet, 1_001)
         ]
     );
     let gwei = 1_000_000_000;
@@ -699,7 +713,9 @@ fn per_network_evm_transaction_rules() {
             (Chain::ZeroG, 2_000),
             (Chain::PolygonAmoy, 5_000),
             (Chain::EthereumClassicMordor, 5_000),
-            (Chain::ZeroGGalileo, 20_000)
+            (Chain::ZeroGGalileo, 20_000),
+            (Chain::ArcTestnet, 500_000),
+            (Chain::MonadTestnet, 2_000)
         ]
     );
     let base_fee_ceilings: Vec<_> = Chain::all()
@@ -729,7 +745,9 @@ fn per_network_evm_transaction_rules() {
             (Chain::ArbitrumSepolia, 2_000),
             (Chain::OptimismSepolia, 2_000),
             (Chain::PolygonAmoy, 50_000),
-            (Chain::CronosTestnet, 100_000)
+            (Chain::CronosTestnet, 100_000),
+            (Chain::ArcTestnet, 20_000),
+            (Chain::MonadTestnet, 1_000_000)
         ]
     );
     for chain in Chain::all().filter(|c| c.evm_native_coin_contract().is_some()) {
@@ -753,7 +771,11 @@ fn per_network_evm_transaction_rules() {
             Chain::Arc,
             Chain::Metis,
             Chain::Peaq,
-            Chain::ZkSyncEraTestnet
+            Chain::ZkSyncEraTestnet,
+            Chain::StableTestnet,
+            Chain::ArcTestnet,
+            Chain::PeaqAgung,
+            Chain::MetisSepolia
         ]
     );
 }
@@ -1046,6 +1068,7 @@ mod catalog_agreement_tests {
             (Chain::BitcoinTestnet4, "bitcoin-testnet-4"),
             (Chain::BnbChainTestnet, "bnb-testnet"),
             (Chain::ZeroGGalileo, "0g-galileo"),
+            (Chain::OpBnbTestnet, "opbnb-testnet"),
         ];
         if let Some((_, id)) = EXCEPTIONS.iter().find(|(c, _)| *c == chain) {
             return (*id).to_string();

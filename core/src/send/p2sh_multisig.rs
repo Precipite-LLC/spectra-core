@@ -12,6 +12,11 @@
 //! signature is verified against the key the account has at the input's
 //! place before it counts; Bitcoin Cash's Schnorr multisig signatures are
 //! refused, since a scriptSig cannot mix them with ECDSA ones.
+//!
+//! A Bitcoin Cash output may carry fungible CashTokens, whose prefix comes
+//! before its script in the PSBT's `CTxOut` and in the digest. A spend whose
+//! outputs do not hold every token its inputs do is refused, and so is one
+//! that moves an NFT.
 
 use std::collections::BTreeMap;
 
@@ -22,6 +27,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::derivation::multisig::{MultisigPolicy, Place, UtxoMultisigScript};
 use crate::registry::Chain;
+use crate::registry::cash_token::{self, CashToken};
 use crate::send::bitcoin_wire::{dsha256, varint};
 use crate::send::error::SendError;
 use crate::send::psbt::{Review, ReviewedInput, ReviewedOutput};
@@ -48,10 +54,52 @@ pub(crate) struct P2shSpend {
 pub(crate) struct SpentInput {
     pub value: u64,
     pub place: Place,
+    /// The CashToken the output carries, kept as its prefix, hex.
+    #[serde(with = "token_hex")]
+    pub token: Option<CashToken>,
     /// Kept as `[cosigner, signature]` pairs: a session is stored inside an
     /// internally tagged enum, which cannot read numeric map keys back.
     #[serde(with = "signature_pairs")]
     pub signatures: BTreeMap<usize, String>,
+}
+
+impl SpentInput {
+    pub(crate) fn new(value: u64, place: Place, token: Option<CashToken>) -> Self {
+        Self {
+            value,
+            place,
+            token,
+            signatures: BTreeMap::new(),
+        }
+    }
+}
+
+mod token_hex {
+    use super::CashToken;
+    use serde::{Deserialize, Deserializer, Serialize, Serializer};
+
+    pub fn serialize<S: Serializer>(
+        token: &Option<CashToken>,
+        serializer: S,
+    ) -> Result<S::Ok, S::Error> {
+        token
+            .as_ref()
+            .map(|token| hex::encode(token.prefix()))
+            .serialize(serializer)
+    }
+
+    pub fn deserialize<'de, D: Deserializer<'de>>(
+        deserializer: D,
+    ) -> Result<Option<CashToken>, D::Error> {
+        let Some(text) = Option::<String>::deserialize(deserializer)? else {
+            return Ok(None);
+        };
+        let bytes = hex::decode(text).map_err(serde::de::Error::custom)?;
+        match CashToken::read(&bytes).map_err(serde::de::Error::custom)? {
+            (Some(token), []) => Ok(Some(token)),
+            _ => Err(serde::de::Error::custom("not a CashToken's prefix")),
+        }
+    }
 }
 
 mod signature_pairs {
@@ -124,13 +172,15 @@ fn serialize_output(output: &TxOut) -> Vec<u8> {
     out
 }
 
-/// The digest input `index` signs, its scriptCode the redeem script.
+/// The digest input `index` signs, its scriptCode the redeem script and
+/// `token` what the output it spends carries.
 fn sighash(
     chain: Chain,
     tx: &Transaction,
     index: usize,
     redeem: &ScriptBuf,
     value: u64,
+    token: Option<&CashToken>,
 ) -> Result<[u8; 32], SendError> {
     match chain.sighash_fork_id() {
         Some(fork) => {
@@ -146,6 +196,7 @@ fn sighash(
             preimage.extend(dsha256(&prevouts));
             preimage.extend(dsha256(&sequences));
             preimage.extend(bitcoin::consensus::serialize(&input.previous_output));
+            preimage.extend(token.map(CashToken::prefix).unwrap_or_default());
             preimage.extend(varint(redeem.len()));
             preimage.extend(redeem.as_bytes());
             preimage.extend(value.to_le_bytes());
@@ -201,7 +252,14 @@ fn signer_of(
         return Err(invalid());
     }
     let redeem = policy.witness_script(input.place)?;
-    let message = Message::from_digest(sighash(chain, tx, index, &redeem, input.value)?);
+    let message = Message::from_digest(sighash(
+        chain,
+        tx,
+        index,
+        &redeem,
+        input.value,
+        input.token.as_ref(),
+    )?);
     let secp = Secp256k1::verification_only();
     policy
         .keys(input.place)?
@@ -210,14 +268,15 @@ fn signer_of(
         .ok_or_else(invalid)
 }
 
-/// The unsigned transaction spending `inputs` (outpoint, amount, place) to
-/// `payments`, then change to `change`, as the network's wallet writes one.
+/// The unsigned transaction spending `inputs` to `payments`, then each of
+/// `change` (place, amount, CashToken) to the account, as the network's
+/// wallet writes one.
 pub(crate) fn build(
     policy: &MultisigPolicy,
     chain: Chain,
-    inputs: &[(OutPoint, u64, Place)],
+    inputs: Vec<(OutPoint, SpentInput)>,
     payments: &[(ScriptBuf, u64)],
-    change: Option<(Place, u64)>,
+    change: &[(Place, u64, Option<CashToken>)],
 ) -> Result<P2shSpend, SendError> {
     require_p2sh(policy)?;
     let mut output: Vec<TxOut> = payments
@@ -228,21 +287,26 @@ pub(crate) fn build(
         })
         .collect();
     let mut places = vec![None; output.len()];
-    if let Some((place, value)) = change {
+    for (place, value, token) in change {
+        let script = policy.script_pubkey(*place)?;
         output.push(TxOut {
-            value: bitcoin::Amount::from_sat(value),
-            script_pubkey: policy.script_pubkey(place)?,
+            value: bitcoin::Amount::from_sat(*value),
+            script_pubkey: match token {
+                Some(token) => ScriptBuf::from(token.before(script.as_bytes())),
+                None => script,
+            },
         });
-        places.push(Some(place));
+        places.push(Some(*place));
     }
+    let (outpoints, inputs): (Vec<OutPoint>, Vec<SpentInput>) = inputs.into_iter().unzip();
     Ok(P2shSpend {
         transaction: Transaction {
             version: version(chain),
             lock_time: bitcoin::absolute::LockTime::ZERO,
-            input: inputs
-                .iter()
-                .map(|(outpoint, _, _)| TxIn {
-                    previous_output: *outpoint,
+            input: outpoints
+                .into_iter()
+                .map(|previous_output| TxIn {
+                    previous_output,
                     script_sig: ScriptBuf::new(),
                     sequence: Sequence::MAX,
                     witness: Witness::new(),
@@ -250,20 +314,22 @@ pub(crate) fn build(
                 .collect(),
             output,
         },
-        inputs: inputs
-            .iter()
-            .map(|(_, value, place)| SpentInput {
-                value: *value,
-                place: *place,
-                signatures: BTreeMap::new(),
-            })
-            .collect(),
+        inputs,
         change: places,
     })
 }
 
+/// The CashToken an output's script field carries on `chain`, and the script
+/// it pays.
+fn split_field(chain: Chain, field: &[u8]) -> Result<(Option<CashToken>, &[u8]), SendError> {
+    if !chain.carries_cash_tokens() {
+        return Ok((None, field));
+    }
+    CashToken::read(field).map_err(|_| SendError::invalid("An output's CashToken cannot be read."))
+}
+
 /// `spend` as the account's: every input its own, change its own script,
-/// every signature valid; the transaction id is the finished transaction's
+/// every CashToken spent paid out, every signature valid; the transaction id is the finished transaction's
 /// once complete, since its scriptSigs are part of it.
 pub(crate) fn review(
     policy: &MultisigPolicy,
@@ -310,27 +376,48 @@ pub(crate) fn review(
             place: input.place,
             address: crate::derivation::utxo_address::script_address(chain, script.as_bytes())
                 .ok_or_else(|| SendError::invalid("The network has no address for this script."))?,
+            token: input.token.clone(),
             signed_by,
         });
     }
     let mut outputs = Vec::with_capacity(tx.output.len());
     for (txout, change) in tx.output.iter().zip(&spend.change) {
+        let (token, script) = split_field(chain, txout.script_pubkey.as_bytes())?;
         if let Some(place) = change
-            && txout.script_pubkey != policy.script_pubkey(*place)?
+            && script != policy.script_pubkey(*place)?.as_bytes()
         {
             return Err(SendError::invalid(
                 "An output claims to be the wallet's change but pays another script.",
             ));
         }
         outputs.push(ReviewedOutput {
-            address: crate::derivation::utxo_address::script_address(
-                chain,
-                txout.script_pubkey.as_bytes(),
-            )
-            .unwrap_or_else(|| format!("script {}", txout.script_pubkey.to_hex_string())),
+            address: crate::derivation::utxo_address::script_address(chain, script)
+                .unwrap_or_else(|| format!("script {}", hex::encode(script))),
             value: txout.value.to_sat(),
+            token,
             change: *change,
         });
+    }
+    let moved = [
+        inputs
+            .iter()
+            .filter_map(|input| input.token.as_ref())
+            .collect::<Vec<_>>(),
+        outputs
+            .iter()
+            .filter_map(|output| output.token.as_ref())
+            .collect(),
+    ];
+    if moved.iter().flatten().any(|token| token.nft.is_some()) {
+        return Err(SendError::invalid(
+            "The transaction moves a CashToken NFT, which Spectra does not sign for.",
+        ));
+    }
+    let [spent, paid] = moved.map(cash_token::totals);
+    if spent.is_none() || spent != paid {
+        return Err(SendError::invalid(
+            "The transaction does not pay out exactly the CashTokens it spends.",
+        ));
     }
     let spent = inputs
         .iter()
@@ -349,6 +436,12 @@ pub(crate) fn review(
         hash.update(bitcoin::consensus::serialize(tx));
         for input in &inputs {
             hash.update(input.value.to_le_bytes());
+        }
+        for (index, input) in (0u64..).zip(&inputs) {
+            if let Some(token) = &input.token {
+                hash.update(index.to_le_bytes());
+                hash.update(token.prefix());
+            }
         }
         hex::encode(hash.finalize())
     };
@@ -408,7 +501,14 @@ pub(crate) fn sign(
             ));
         }
         let redeem = policy.witness_script(input.place)?;
-        let digest = sighash(chain, &spend.transaction, index, &redeem, input.value)?;
+        let digest = sighash(
+            chain,
+            &spend.transaction,
+            index,
+            &redeem,
+            input.value,
+            input.token.as_ref(),
+        )?;
         let mut signature = secp
             .sign_ecdsa(&Message::from_digest(digest), &key)
             .serialize_der()
@@ -437,7 +537,9 @@ pub(crate) fn combine(
             .inputs
             .iter()
             .zip(&incoming.inputs)
-            .any(|(own, other)| own.value != other.value || own.place != other.place)
+            .any(|(own, other)| {
+                own.value != other.value || own.place != other.place || own.token != other.token
+            })
     {
         return Err(SendError::invalid(
             "The transactions differ; they cannot be joined.",
@@ -608,11 +710,7 @@ fn decode_partial(
                 "A Dogecoin transaction carries no witness.",
             ));
         }
-        inputs.push(SpentInput {
-            value,
-            place,
-            signatures: BTreeMap::new(),
-        });
+        inputs.push(SpentInput::new(value, place, None));
     }
     for (index, script) in scripts.iter().enumerate() {
         if script.is_empty() {
@@ -717,9 +815,15 @@ mod bch_psbt {
         );
         out.push(0x00);
         for input in &spend.inputs {
+            let mut field = input
+                .token
+                .as_ref()
+                .map(CashToken::prefix)
+                .unwrap_or_default();
+            field.extend(policy.script_pubkey(input.place)?.as_bytes());
             let utxo = TxOut {
                 value: bitcoin::Amount::from_sat(input.value),
-                script_pubkey: policy.script_pubkey(input.place)?,
+                script_pubkey: ScriptBuf::from(field),
             };
             record(&mut out, &[0x00], &serialize_output(&utxo));
             let keys = policy.keys(input.place)?;
@@ -899,18 +1003,15 @@ mod bch_psbt {
                 }
             }
             let utxo = utxo.ok_or_else(foreign)?;
-            if utxo.script_pubkey != policy.script_pubkey(place)? {
+            let (token, script) = split_field(chain, utxo.script_pubkey.as_bytes())?;
+            if script != policy.script_pubkey(place)?.as_bytes() {
                 return Err(SendError::refused(
                     "Input %@'s script is not the wallet's script at its key origins.",
                     [index.to_string()],
                 ));
             }
             inputs.push((
-                SpentInput {
-                    value: utxo.value.to_sat(),
-                    place,
-                    signatures: BTreeMap::new(),
-                },
+                SpentInput::new(utxo.value.to_sat(), place, token),
                 raw_signatures,
             ));
         }

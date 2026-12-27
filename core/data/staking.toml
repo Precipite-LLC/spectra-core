@@ -69,3 +69,108 @@ short_mechanic = "Lock BTC to a Babylon Genesis finality provider; the stake is 
 unbonding_period = "The current unbonding time (about 2 days); a stake also unlocks by itself when its staking time ends"
 minimum_stake = "Current Babylon minimum stake"
 explanation = "Native SegWit and Taproot wallets stake from plain coins only. The bitcoin goes to a Taproot output that only the wallet's key can spend once the lock ends; while it is staked, unbonding also needs Babylon's covenant committee. A double-signing finality provider can have part of the stake slashed. Babylon Genesis holds the registration: one of your Babylon Genesis wallets signs it, pays its BABY fee and receives the rewards. The stake runs for the longest staking time Babylon allows, unless it is unbonded first. Unbonding costs a fixed fee; withdrawing returns the bitcoin to the wallet once its lock has passed."
+
+[[chains]]
+chain = "cosmos-hub"
+short_mechanic = "Delegate to a validator; it earns every block, and you claim the rewards when you choose."
+unbonding_period = "21 days, then the coins return by themselves"
+minimum_stake = "None"
+explanation = "Staked coins stay in your account's name and cannot be sent until they are unstaked. Unstaking earns nothing while it waits, then returns the coins by itself. Staking more with a validator, or unstaking from it, also pays out the rewards earned there. Part of a stake can be slashed when its validator signs twice or stays offline."
+
+[[chains]]
+chain = "celestia"
+short_mechanic = "Delegate to a validator; it earns every block, and you claim the rewards when you choose."
+unbonding_period = "14 days, then the coins return by themselves"
+minimum_stake = "None"
+explanation = "Staked coins stay in your account's name and cannot be sent until they are unstaked. Unstaking earns nothing while it waits, then returns the coins by itself. Staking more with a validator, or unstaking from it, also pays out the rewards earned there. Part of a stake can be slashed when its validator signs twice or stays offline."
+
+[[chains]]
+chain = "dydx"
+short_mechanic = "Delegate to a validator; it earns every block, and you claim the rewards when you choose."
+unbonding_period = "21 days, then the coins return by themselves"
+minimum_stake = "None"
+explanation = "Staked coins stay in your account's name and cannot be sent until they are unstaked. Unstaking earns nothing while it waits, then returns the coins by itself. Staking more with a validator, or unstaking from it, also pays out the rewards earned there. Part of a stake can be slashed when its validator signs twice or stays offline. Validators here also earn other coins, which a payout brings and Spectra does not show."
+
+[[chains]]
+chain = "terra"
+short_mechanic = "Delegate to a validator; it earns every block, and you claim the rewards when you choose."
+unbonding_period = "21 days, then the coins return by themselves"
+minimum_stake = "None"
+explanation = "Staked coins stay in your account's name and cannot be sent until they are unstaked. Unstaking earns nothing while it waits, then returns the coins by itself. Staking more with a validator, or unstaking from it, also pays out the rewards earned there. Part of a stake can be slashed when its validator signs twice or stays offline. Validators here also earn other coins, which a payout brings and Spectra does not show."
+
+[[chains]]
+chain = "kava"
+short_mechanic = "Delegate to a validator; it earns every block, and you claim the rewards when you choose."
+unbonding_period = "21 days, then the coins return by themselves"
+minimum_stake = "None"
+explanation = "Staked coins stay in your account's name and cannot be sent until they are unstaked. Unstaking earns nothing while it waits, then returns the coins by itself. Staking more with a validator, or unstaking from it, also pays out the rewards earned there. Part of a stake can be slashed when its validator signs twice or stays offline."
+
+[[chains]]
+chain = "injective"
+short_mechanic = "Delegate to a validator; it earns every block, and you claim the rewards when you choose."
+unbonding_period = "21 days, then the coins return by themselves"
+minimum_stake = "None"
+explanation = "Staked coins stay in your account's name and cannot be sent until they are unstaked. Unstaking earns nothing while it waits, then returns the coins by itself. Staking more with a validator, or unstaking from it, also pays out the rewards earned there. Part of a stake can be slashed when its validator signs twice or stays offline."
+
+[[chains]]
+chain = "akash"
+short_mechanic = "Delegate to a validator; it earns every block, and you claim the rewards when you choose."
+unbonding_period = "21 days, then the coins return by themselves"
+minimum_stake = "None"
+explanation = "Staked coins stay in your account's name and cannot be sent until they are unstaked. Unstaking earns nothing while it waits, then returns the coins by itself. Staking more with a validator, or unstaking from it, also pays out the rewards earned there. Part of a stake can be slashed when its validator signs twice or stays offline."
+
+[[chains]]
+chain = "osmosis"
+short_mechanic = "Delegate to a validator; it earns every block, and you claim the rewards when you choose."
+unbonding_period = "14 days, then the coins return by themselves"
+minimum_stake = "None"
+explanation = "Staked coins stay in your account's name and cannot be sent until they are unstaked. Unstaking earns nothing while it waits, then returns the coins by itself. Staking more with a validator, or unstaking from it, also pays out the rewards earned there. Part of a stake can be slashed when its validator signs twice or stays offline."
+
+[[chains]]
+chain = "dymension"
+short_mechanic = "Delegate to a validator; it earns every block, and you claim the rewards when you choose."
+unbonding_period = "21 days, then the coins return by themselves"
+minimum_stake = "None"
+explanation = "Staked coins stay in your account's name and cannot be sent until they are unstaked. Unstaking earns nothing while it waits, then returns the coins by itself. Staking more with a validator, or unstaking from it, also pays out the rewards earned there. Part of a stake can be slashed when its validator signs twice or stays offline."
+
+[[chains]]
+chain = "saga"
+short_mechanic = "Delegate to a validator; it earns every block, and you claim the rewards when you choose."
+unbonding_period = "21 days, then the coins return by themselves"
+minimum_stake = "None"
+explanation = "Staked coins stay in your account's name and cannot be sent until they are unstaked. Unstaking earns nothing while it waits, then returns the coins by itself. Staking more with a validator, or unstaking from it, also pays out the rewards earned there. Part of a stake can be slashed when its validator signs twice or stays offline."
+
+[[chains]]
+chain = "allora"
+short_mechanic = "Delegate to a validator; it earns every block, and you claim the rewards when you choose."
+unbonding_period = "21 days, then the coins return by themselves"
+minimum_stake = "None"
+explanation = "Staked coins stay in your account's name and cannot be sent until they are unstaked. Unstaking earns nothing while it waits, then returns the coins by itself. Staking more with a validator, or unstaking from it, also pays out the rewards earned there. Part of a stake can be slashed when its validator signs twice or stays offline."
+
+[[chains]]
+chain = "band"
+short_mechanic = "Delegate to a validator; it earns every block, and you claim the rewards when you choose."
+unbonding_period = "21 days, then the coins return by themselves"
+minimum_stake = "None"
+explanation = "Staked coins stay in your account's name and cannot be sent until they are unstaked. Unstaking earns nothing while it waits, then returns the coins by itself. Staking more with a validator, or unstaking from it, also pays out the rewards earned there. Part of a stake can be slashed when its validator signs twice or stays offline."
+
+[[chains]]
+chain = "cosmos-hub-testnet"
+short_mechanic = "Delegate to a validator; it earns every block, and you claim the rewards when you choose."
+unbonding_period = "21 days, then the coins return by themselves"
+minimum_stake = "None"
+explanation = "Staked coins stay in your account's name and cannot be sent until they are unstaked. Unstaking earns nothing while it waits, then returns the coins by itself. Staking more with a validator, or unstaking from it, also pays out the rewards earned there. Part of a stake can be slashed when its validator signs twice or stays offline."
+
+[[chains]]
+chain = "osmosis-testnet"
+short_mechanic = "Delegate to a validator; it earns every block, and you claim the rewards when you choose."
+unbonding_period = "5 days, then the coins return by themselves"
+minimum_stake = "None"
+explanation = "Staked coins stay in your account's name and cannot be sent until they are unstaked. Unstaking earns nothing while it waits, then returns the coins by itself. Staking more with a validator, or unstaking from it, also pays out the rewards earned there. Part of a stake can be slashed when its validator signs twice or stays offline."
+
+[[chains]]
+chain = "injective-testnet"
+short_mechanic = "Delegate to a validator; it earns every block, and you claim the rewards when you choose."
+unbonding_period = "21 days, then the coins return by themselves"
+minimum_stake = "None"
+explanation = "Staked coins stay in your account's name and cannot be sent until they are unstaked. Unstaking earns nothing while it waits, then returns the coins by itself. Staking more with a validator, or unstaking from it, also pays out the rewards earned there. Part of a stake can be slashed when its validator signs twice or stays offline."

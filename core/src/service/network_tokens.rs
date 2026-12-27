@@ -102,6 +102,7 @@ fn metadata_source(chain: Chain) -> Option<(EndpointApi, &'static [EndpointCapab
     use EndpointCapability as Serves;
     Some(match chain.mainnet_counterpart() {
         _ if chain.carries_ordinals() => (EndpointApi::UnisatOpenApi, &[Serves::Ordinals]),
+        Chain::BitcoinCash => (EndpointApi::Bcmr, &[Serves::TokenBalance]),
         Chain::Ton => (
             EndpointApi::ToncenterV3,
             &[Serves::Verification, Serves::TokenBalance],
@@ -130,6 +131,11 @@ async fn stated_decimals(
         _ if chain.carries_ordinals() => {
             let client = crate::api::unisat_open_api::UnisatOpenApiClient::new(servers, chain);
             super::ordinals_tokens::stated_decimals(&client, standard, contract).await
+        }
+        Chain::BitcoinCash => {
+            crate::api::bcmr::BcmrClient::new(servers)
+                .fetch_decimals(contract)
+                .await
         }
         Chain::Tron => {
             let client = match shared {
@@ -279,6 +285,43 @@ impl WalletService {
         self.api_endpoints(chain, api, required).await
     }
 
+    /// The fungible CashTokens `address` holds, summed over the addresses of
+    /// the wallet whose address it is (or `address` alone for one no wallet
+    /// holds); `None` with no server that lists its outputs. What sits
+    /// beside an NFT is left out, as no send spends it.
+    async fn cash_held_tokens(
+        &self,
+        chain: Chain,
+        address: &str,
+    ) -> Result<Option<Vec<crate::api::HeldToken>>, SpectraBridgeError> {
+        let servers = self
+            .chain_endpoints(chain, &[EndpointCapability::Utxo])
+            .await?;
+        if servers.is_empty() {
+            return Ok(None);
+        }
+        let client = crate::api::utxo::UtxoClient::new(chain, servers);
+        let mut held = std::collections::BTreeMap::<String, u128>::new();
+        for address in self.owner_utxo_addresses(chain, address).await? {
+            for token in client.fetch_cash_tokens(&address).await? {
+                let sum = held.entry(token.identifier()).or_default();
+                *sum = sum
+                    .checked_add(u128::from(token.amount))
+                    .ok_or_else(|| SpectraBridgeError::failure("token balance overflow"))?;
+            }
+        }
+        Ok(Some(
+            held.into_iter()
+                .map(|(contract, balance_raw)| crate::api::HeldToken {
+                    standard: Some(TokenStandard::CashToken),
+                    contract,
+                    balance_raw,
+                    decimals: None,
+                })
+                .collect(),
+        ))
+    }
+
     /// Every token `address` holds on `chain`, from one listing read to its
     /// end, or `None` when no configured service can list it. A listing
     /// that cannot be read whole is an error, never a shorter list.
@@ -297,6 +340,12 @@ impl WalletService {
         if chain.carries_ordinals() {
             return Ok(self
                 .ordinals_held_tokens(chain, address)
+                .await?
+                .map(Holdings::from));
+        }
+        if chain.carries_cash_tokens() {
+            return Ok(self
+                .cash_held_tokens(chain, address)
                 .await?
                 .map(Holdings::from));
         }
@@ -777,6 +826,18 @@ impl WalletService {
                     "No Ordinals indexer is enabled for this network, so Spectra cannot read its runes or BRC-20 tokens",
                 )
             })?;
+            return Ok(self
+                .balances_from_holdings(chain, held.into(), &tokens)
+                .await);
+        }
+        // CashTokens are read off the outputs that carry them.
+        if chain.carries_cash_tokens() {
+            let held = self
+                .cash_held_tokens(chain, &address)
+                .await?
+                .ok_or_else(|| {
+                    SpectraBridgeError::failure("No enabled server lists this network's coins")
+                })?;
             return Ok(self
                 .balances_from_holdings(chain, held.into(), &tokens)
                 .await);

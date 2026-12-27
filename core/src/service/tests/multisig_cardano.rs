@@ -45,11 +45,13 @@ fn key_hash(index: usize) -> String {
 }
 
 /// What the loopback Koios holds: the tip's slot, whether the script's one
-/// output is unspent and whether it holds a token, and every path asked.
+/// output is unspent and whether it holds a token, the decimals the token's
+/// registry entry states, and every path asked.
 struct Koios {
     slot: u64,
     unspent: bool,
     token: bool,
+    decimals: u8,
     paths: Vec<String>,
 }
 
@@ -66,6 +68,7 @@ async fn koios_at(address: String) -> (MockServer, Arc<Mutex<Koios>>) {
         slot: 1_000,
         unspent: true,
         token: false,
+        decimals: 0,
         paths: Vec::new(),
     }));
     let state = live.clone();
@@ -82,6 +85,8 @@ async fn koios_at(address: String) -> (MockServer, Arc<Mutex<Koios>>) {
                 // the script's output, in block 7.
                 "/submittx" => return ResponseTemplate::new(400),
                 "/tx_info" => json!([]),
+                "/asset_info" => json!([{"policy_id": POLICY, "asset_name": "746f6b656e",
+                    "token_registry_metadata": {"decimals": live.decimals}}]),
                 "/utxo_info" => json!([{"address": address, "tx_hash": "aa".repeat(32),
                     "tx_index": 0, "value": INPUT.to_string(), "is_spent": !live.unspent,
                     "asset_list": [], "block_height": 7}]),
@@ -511,6 +516,7 @@ async fn pay_token(
 async fn a_session_pays_a_tracked_token_with_the_ada_its_output_holds() {
     let (server, live) = koios().await;
     live.lock().unwrap().token = true;
+    live.lock().unwrap().decimals = 1;
     let (service, _database) = wallets(server.uri()).await;
     track(
         &service,
@@ -606,8 +612,9 @@ async fn a_session_pays_a_tracked_token_with_the_ada_its_output_holds() {
     assert!(sign(&other, &read, "cosigner2").await.unwrap().complete);
 }
 
-/// No session is built of a token the list lacks, of one whose standard has
-/// no transfer core builds, or of more than the outputs hold.
+/// No session is built of a token the list lacks, of one the registry gives
+/// other decimals than the list, of one whose standard has no transfer core
+/// builds, or of more than the outputs hold.
 #[tokio::test]
 async fn a_token_that_cannot_be_paid_is_refused() {
     let (server, live) = koios().await;
@@ -626,6 +633,12 @@ async fn a_token_that_cannot_be_paid_is_refused() {
     )
     .await
     .unwrap();
+    live.lock().unwrap().decimals = 2;
+    assert_eq!(
+        refusal("3").await,
+        "Token decimals do not match the selected network"
+    );
+    live.lock().unwrap().decimals = 0;
     assert_eq!(refusal("6").await, "Insufficient token balance");
     assert_eq!(refusal("0").await, "Invalid amount");
     assert_eq!(refusal("0.5").await, "Invalid amount");

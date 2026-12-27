@@ -131,7 +131,7 @@ state_model = "UTXO set"
 [[chains]]
 id = "bitcoin-cash"
 name = "Bitcoin Cash"
-token_standards = []
+token_standards = ["CashToken"]
 derivation_path = [
   { tag = "standard", path = "m/44'/145'/{account}'/0/0", is_default = true },
   { tag = "legacy", path = "m/44'/0'/{account}'/0/0" },
@@ -1638,7 +1638,7 @@ id = "bitcoin-cash-testnet"
 name = "Bitcoin Cash Testnet 3"
 mainnet = "bitcoin-cash"
 faucet = "https://tbch.googol.cash/"
-token_standards = []
+token_standards = ["CashToken"]
 derivation_path = [
   { tag = "standard", path = "m/44'/1'/{account}'/0/0", is_default = true },
 ]
@@ -2164,6 +2164,90 @@ derivation_path = [
 ]
 search_keywords = ["0G Galileo", "Galileo", "t0G"]
 color = "gray"
+address_prefix_hint = "0x…"
+
+[[chains]]
+id = "stable-testnet"
+name = "Stable Testnet"
+mainnet = "stable"
+faucet = "https://www.stable.xyz/faucet"
+token_standards = ["ERC-20"]
+derivation_path = [
+  { tag = "standard", path = "m/44'/60'/{account}'/0/0", is_default = true },
+  { tag = "evm", path = "m/44'/60'/0'/0/{account}" },
+]
+search_keywords = ["Stable Testnet", "tUSDT0", "USDT0"]
+color = "teal"
+address_prefix_hint = "0x…"
+
+[[chains]]
+id = "arc-testnet"
+name = "Arc Testnet"
+mainnet = "arc"
+faucet = "https://faucet.circle.com"
+token_standards = ["ERC-20"]
+derivation_path = [
+  { tag = "standard", path = "m/44'/60'/{account}'/0/0", is_default = true },
+  { tag = "evm", path = "m/44'/60'/0'/0/{account}" },
+]
+search_keywords = ["Arc Testnet", "Circle", "tUSDC"]
+color = "indigo"
+address_prefix_hint = "0x…"
+
+[[chains]]
+id = "peaq-agung"
+name = "peaq Agung"
+mainnet = "peaq"
+faucet = "https://docs.peaq.xyz/peaqchain/build/getting-started/get-test-tokens"
+token_standards = ["ERC-20"]
+derivation_path = [
+  { tag = "standard", path = "m/44'/60'/{account}'/0/0", is_default = true },
+  { tag = "evm", path = "m/44'/60'/0'/0/{account}" },
+]
+search_keywords = ["peaq Agung", "AGUNG", "AGNG", "tPEAQ"]
+color = "indigo"
+address_prefix_hint = "0x…"
+
+[[chains]]
+id = "metis-sepolia"
+name = "Metis Sepolia"
+mainnet = "metis"
+faucet = "https://faucet.metis.io"
+token_standards = ["ERC-20"]
+derivation_path = [
+  { tag = "standard", path = "m/44'/60'/{account}'/0/0", is_default = true },
+  { tag = "evm", path = "m/44'/60'/0'/0/{account}" },
+]
+search_keywords = ["Metis Sepolia", "sMETIS", "tMETIS"]
+color = "teal"
+address_prefix_hint = "0x…"
+
+[[chains]]
+id = "monad-testnet"
+name = "Monad Testnet"
+mainnet = "monad"
+faucet = "https://faucet.monad.xyz"
+token_standards = ["ERC-20"]
+derivation_path = [
+  { tag = "standard", path = "m/44'/60'/{account}'/0/0", is_default = true },
+  { tag = "evm", path = "m/44'/60'/0'/0/{account}" },
+]
+search_keywords = ["Monad Testnet", "tMON"]
+color = "purple"
+address_prefix_hint = "0x…"
+
+[[chains]]
+id = "opbnb-testnet"
+name = "opBNB Testnet"
+mainnet = "opbnb"
+faucet = "https://docs.bnbchain.org/bnb-opbnb/developers/network-faucet/"
+token_standards = ["ERC-20", "BEP-20"]
+derivation_path = [
+  { tag = "standard", path = "m/44'/60'/{account}'/0/0", is_default = true },
+  { tag = "evm", path = "m/44'/60'/0'/0/{account}" },
+]
+search_keywords = ["opBNB Testnet", "BNB L2", "tBNB"]
+color = "yellow"
 address_prefix_hint = "0x…"
 
 [[chains]]

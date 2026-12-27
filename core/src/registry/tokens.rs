@@ -3,7 +3,7 @@
 use super::*;
 
 impl TokenStandard {
-    pub const ALL: [Self; 19] = [
+    pub const ALL: [Self; 20] = [
         Self::Erc20,
         Self::Bep20,
         Self::Arc20,
@@ -23,6 +23,7 @@ impl TokenStandard {
         Self::Vip180,
         Self::Rune,
         Self::Brc20,
+        Self::CashToken,
     ];
 
     /// The protocol's name, as the catalogs, the store and a person spell it.
@@ -47,6 +48,7 @@ impl TokenStandard {
             Self::Vip180 => "VIP-180",
             Self::Rune => "Rune",
             Self::Brc20 => "BRC-20",
+            Self::CashToken => "CashToken",
         }
     }
 
@@ -76,6 +78,7 @@ impl TokenStandard {
             Self::AssetHubAsset => "Asset ID",
             Self::Rune => "Rune ID (BLOCK:TX)",
             Self::Brc20 => "Ticker",
+            Self::CashToken => "Token Category",
         }
     }
 
@@ -128,6 +131,7 @@ impl Chain {
                     | Self::Stellar
                     | Self::Bitcoin
                     | Self::FractalBitcoin
+                    | Self::BitcoinCash
             )
     }
 
@@ -165,6 +169,7 @@ impl Chain {
                 TokenStandard::Rune
             }
             Self::Bitcoin | Self::FractalBitcoin => TokenStandard::Brc20,
+            Self::BitcoinCash => TokenStandard::CashToken,
             _ => return None,
         })
     }
@@ -199,7 +204,8 @@ impl Chain {
             | Chain::Vechain
             | Chain::Starknet
             | Chain::Bitcoin
-            | Chain::FractalBitcoin => true,
+            | Chain::FractalBitcoin
+            | Chain::BitcoinCash => true,
             _ => chain.is_evm(),
         }
     }

@@ -150,6 +150,7 @@ const EVM_CHAINS = [
   'unichain', 'ink', 'ink-sepolia', 'x-layer', 'x-layer-testnet', 'plasma', 'monad', 'world-chain',
   'kaia', 'xdc', 'robinhood-chain', 'kava-evm', 'chiliz', 'stable', 'arc', 'manta-pacific', 'metis', 'flare',
   'katana', 'megaeth', 'merlin', 'peaq', 'somnia', '0g', '0g-galileo',
+  'stable-testnet', 'arc-testnet', 'peaq-agung', 'metis-sepolia', 'monad-testnet', 'opbnb-testnet',
 ];
 const PROFILES = {
   'bitcoin': BTC_PROFILES(0, 'bitcoin'),

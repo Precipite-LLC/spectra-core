@@ -119,12 +119,20 @@ fn calls_encode_as_polkadot_js_does() {
     );
     for runtime in ["polkadot-asset-hub", "bittensor"] {
         let vector = &fixture["runtimes"][runtime];
-        let indices = (
-            vector["balances"]["pallet_index"].as_u64().unwrap() as u8,
-            vector["balances"]["calls"]["transfer_keep_alive"]
-                .as_u64()
-                .unwrap() as u8,
-        );
+        let calls = TransferCalls {
+            coin: (
+                vector["balances"]["pallet_index"].as_u64().unwrap() as u8,
+                vector["balances"]["calls"]["transfer_keep_alive"]
+                    .as_u64()
+                    .unwrap() as u8,
+            ),
+            asset: vector["asset_transfer"].as_object().map(|vector| {
+                crate::api::substrate_json_rpc::AssetTransferCall {
+                    pallet: vector["pallet_index"].as_u64().unwrap() as u8,
+                    call: vector["call_index"].as_u64().unwrap() as u8,
+                }
+            }),
+        };
         let pallet = MultisigPallet {
             index: vector["multisig"]["pallet_index"].as_u64().unwrap() as u8,
             as_multi: vector["multisig"]["calls"]["as_multi"].as_u64().unwrap() as u8,
@@ -144,12 +152,13 @@ fn calls_encode_as_polkadot_js_does() {
                 .as_u64()
                 .map(u128::from)
                 .unwrap_or_else(|| vector["inner"]["value"].as_str().unwrap().parse().unwrap()),
+            asset: None,
         };
-        let call = transfer_call(indices, &transfer);
+        let call = transfer_call(&calls, &transfer).unwrap();
         assert_eq!(call, unhex(&vector["inner"]["hex"]));
         let hash = call_hash(&call);
         assert_eq!(hash, bytes32(&vector["inner"]["call_hash"]));
-        assert_eq!(decode_transfer(&call, indices).unwrap(), transfer);
+        assert_eq!(decode_transfer(&call, &calls).unwrap(), transfer);
         let others = |name: &str| -> Vec<[u8; 32]> {
             vector["calls"][name]["other_signatories"]
                 .as_array()
@@ -190,6 +199,57 @@ fn calls_encode_as_polkadot_js_does() {
             approve
         );
 
+        // An asset's transfer, on the network that has them, and the
+        // approvals of it; one that has none makes and reads no such call.
+        let paid = MultisigTransfer {
+            amount: 2_500_000,
+            asset: Some(1984),
+            ..transfer
+        };
+        let asset = &vector["asset_transfer"];
+        assert_eq!(asset.is_object(), runtime == "polkadot-asset-hub");
+        let paid_call = transfer_call(&calls, &paid);
+        assert_eq!(paid_call.is_some(), asset.is_object());
+        if let Some(paid_call) = paid_call {
+            assert_eq!(paid_call, unhex(&asset["hex"]));
+            assert_eq!(decode_transfer(&paid_call, &calls).unwrap(), paid);
+            let paid_hash = call_hash(&paid_call);
+            assert_eq!(paid_hash, bytes32(&asset["call_hash"]));
+            assert_eq!(
+                approve_as_multi(
+                    &pallet,
+                    2,
+                    &others("approve_as_multi_first"),
+                    None,
+                    &paid_hash
+                ),
+                unhex(&asset["approve_as_multi_first"])
+            );
+            assert_eq!(
+                as_multi(
+                    &pallet,
+                    2,
+                    &others("as_multi_final"),
+                    Some(timepoint),
+                    &paid_call,
+                    max_weight
+                ),
+                unhex(&asset["as_multi_final"])
+            );
+            let coin_only = TransferCalls {
+                asset: None,
+                ..calls
+            };
+            assert!(decode_transfer(&paid_call, &coin_only).is_err());
+            // A recipient that is no plain account, and bytes after the end.
+            let mut indexed = paid_call.clone();
+            let kind = paid_call.len() - 32 - 4 - 1;
+            assert_eq!(indexed[kind], 0);
+            indexed[kind] = 1;
+            assert!(decode_transfer(&indexed, &calls).is_err());
+            assert!(decode_transfer(&[&paid_call[..], &[0]].concat(), &calls).is_err());
+        }
+
         let others = others("cancel_as_multi");
         let cancel = cancel_as_multi(&pallet, 2, &others, timepoint, &hash);
         assert_eq!(
@@ -219,22 +279,14 @@ fn calls_encode_as_polkadot_js_does() {
 
         let mut other = call.clone();
         other[0] ^= 1;
-        assert!(decode_transfer(&other, indices).is_err());
+        assert!(decode_transfer(&other, &calls).is_err());
         let mut longer = call.clone();
         longer.push(0);
-        assert!(decode_transfer(&longer, indices).is_err());
-        assert!(
-            decode_transfer(
-                &transfer_call(
-                    indices,
-                    &MultisigTransfer {
-                        amount: 0,
-                        ..transfer
-                    }
-                ),
-                indices
-            )
-            .is_err()
-        );
+        assert!(decode_transfer(&longer, &calls).is_err());
+        let nothing = MultisigTransfer {
+            amount: 0,
+            ..transfer
+        };
+        assert!(decode_transfer(&transfer_call(&calls, &nothing).unwrap(), &calls).is_err());
     }
 }

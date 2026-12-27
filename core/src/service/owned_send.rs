@@ -535,6 +535,17 @@ impl WalletService {
                     )
                     .await?
                 }
+                Chain::BitcoinCash => {
+                    self.preview_cash_token_send(
+                        chain,
+                        &wallet_id,
+                        &address,
+                        &token.contract,
+                        crate::amount::input::parse_raw_amount(&amount, u32::from(real_decimals))?,
+                        &destination,
+                    )
+                    .await?
+                }
                 _ => {
                     self.fetch_shared_send_preview(chain, address.clone())
                         .await?
@@ -836,13 +847,15 @@ impl WalletService {
             .iter()
             .find(|h| h.deployment_id() == holding_key)
             .ok_or_else(|| SpectraBridgeError::failure("holding was removed"))?;
-        // A rune's send pays the quoted rate over the coins that hold the
-        // rune, which it is built from, so it carries no fee of its own.
-        let rune = chain.carries_ordinals() && preflight.token_contract_address.is_some();
+        // A send of a token that coins hold, a rune or a CashToken, pays the
+        // network's rate over those it is built from, so it carries no fee of
+        // its own.
+        let coins_hold_token = preflight.token_contract_address.is_some()
+            && (chain.carries_ordinals() || chain.carries_cash_tokens());
         let fee_rate_svb = match preview.as_ref().map(|preview| &preview.terms) {
             Some(SendFeeTerms::Utxo {
                 fee_rate_sat_vb, ..
-            }) if rune
+            }) if (coins_hold_token && chain.carries_ordinals())
                 || matches!(
                     chain.mainnet_counterpart(),
                     Chain::Bitcoin | Chain::Litecoin
@@ -867,12 +880,12 @@ impl WalletService {
             contract_address: preflight.token_contract_address,
             token_decimals: preflight.token_decimals,
             fee_rate_svb,
-            // Where a send chooses its coins (Bitcoin, Zcash, a rune's),
-            // its fee follows what it spends and pays: the build prices
+            // Where a send chooses its coins (Bitcoin, Zcash, a rune's or a
+            // CashToken's), its fee follows what it spends and pays: the build prices
             // it rather than paying the preview's.
             fee_sat: if shape.fee_field == SendFeeField::FeeSats
                 && !chain.send_options_offered().coins
-                && !rune
+                && !coins_hold_token
             {
                 Some(crate::send::payload::fee_units(
                     &fee,

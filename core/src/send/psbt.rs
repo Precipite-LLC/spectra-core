@@ -24,6 +24,7 @@ use bitcoin::{
 
 use crate::derivation::multisig::{MultisigPolicy, Place};
 use crate::registry::Chain;
+use crate::registry::cash_token::CashToken;
 use crate::send::error::SendError;
 
 /// One input as a cosigner reviews it.
@@ -33,6 +34,8 @@ pub(crate) struct ReviewedInput {
     pub value: u64,
     pub place: Place,
     pub address: String,
+    /// The CashToken a Bitcoin Cash output carries.
+    pub token: Option<CashToken>,
     /// The cosigners (by their order in the policy) whose valid signature
     /// the input carries.
     pub signed_by: Vec<usize>,
@@ -43,6 +46,8 @@ pub(crate) struct ReviewedInput {
 pub(crate) struct ReviewedOutput {
     pub address: String,
     pub value: u64,
+    /// As in [`ReviewedInput`].
+    pub token: Option<CashToken>,
     pub change: Option<Place>,
 }
 
@@ -301,6 +306,7 @@ pub(crate) fn review(
                 script_pubkey.as_bytes(),
             )
             .ok_or_else(|| SendError::invalid("The network has no address for this script."))?,
+            token: None,
             signed_by: {
                 signed_by.sort_unstable();
                 signed_by
@@ -333,6 +339,7 @@ pub(crate) fn review(
             )
             .unwrap_or_else(|| format!("script {}", txout.script_pubkey.to_hex_string())),
             value: txout.value.to_sat(),
+            token: None,
             change,
         });
     }

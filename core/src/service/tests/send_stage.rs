@@ -92,6 +92,35 @@ fn each_stage_has_one_next_step() {
     }
 }
 
+/// Only a view-only Monero wallet's send goes to another device for its
+/// signature, and it comes back signed like any other.
+#[test]
+fn a_view_only_monero_send_is_signed_on_another_device() {
+    use crate::store::state::{WalletSigning, WalletState};
+    let next = |chain, signing, stage| {
+        let mut wallet =
+            WalletState::single_address("wallet", "Main", chain, "sender", None, false);
+        wallet.signing = signing;
+        let mut artifact = artifact(stage, &[]);
+        artifact.chain_id = chain;
+        SendProgress::of(artifact, None, &[wallet]).next
+    };
+    let key = || WalletSigning::PrivateKey {
+        password_protected: true,
+    };
+    for chain in [Chain::Monero, Chain::MoneroStagenet] {
+        assert_eq!(
+            next(chain, WalletSigning::WatchOnly, SendStage::Prepared),
+            SendNextStep::SignOffline
+        );
+        assert_eq!(
+            next(chain, WalletSigning::WatchOnly, SendStage::Signed),
+            SendNextStep::Broadcast
+        );
+        assert_eq!(next(chain, key(), SendStage::Prepared), SendNextStep::Sign);
+    }
+}
+
 /// One status for every page: a settled record first, then the stage, then
 /// what the nodes said, an acceptance over any other answer.
 #[test]

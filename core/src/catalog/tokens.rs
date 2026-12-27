@@ -497,6 +497,12 @@ pub fn validate_protocol_identifier(
             .then(|| identifier.to_lowercase())
             .ok_or_else(|| E::invalid("invalid BRC-20 ticker"));
         }
+        // A transaction id: 32 bytes in the order explorers write them.
+        S::CashToken => {
+            return crate::registry::cash_token::parse_category(&identifier)
+                .map(|category| crate::registry::cash_token::category_identifier(&category))
+                .ok_or_else(|| E::invalid("invalid CashToken category"));
+        }
         // An `Assets` pallet id: a `u32`, in canonical decimal.
         S::AssetHubAsset => {
             let id = identifier

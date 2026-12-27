@@ -481,6 +481,21 @@ impl ChainEndpoints {
                 capabilities: vec![EndpointCapability::Ordinals],
             }));
         }
+        // The registry that states what a CashToken's amounts are divided
+        // into, likewise under `/bcmr`.
+        if self.chain_id.carries_cash_tokens()
+            && self
+                .capabilities
+                .contains(&EndpointCapability::TokenBalance)
+        {
+            records.extend(self.endpoints.iter().map(|url| EndpointRecord {
+                id: format!("test:{}:bcmr:{url}", self.chain_id),
+                api: crate::api::endpoint::EndpointApi::Bcmr,
+                chain_id: self.chain_id,
+                endpoint: format!("{}/bcmr", url.trim_end_matches('/')),
+                capabilities: vec![EndpointCapability::TokenBalance],
+            }));
+        }
         records
     }
 }

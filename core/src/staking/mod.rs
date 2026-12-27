@@ -7,13 +7,14 @@ pub use types::*;
 mod aptos;
 pub(crate) mod babylon;
 mod cardano;
+mod cosmos;
 mod icp;
 mod near;
 mod polkadot;
 mod solana;
 mod sui;
 
-use crate::registry::Chain;
+use crate::registry::{Chain, StakingModel};
 
 /// A validator's or pool's id cut to its first eight characters after any
 /// `0x`, for the name of one that gives none.
@@ -38,6 +39,9 @@ pub(crate) async fn fetch_validators(
         Chain::Icp => icp::fetch_validators(endpoints).await,
         Chain::Cardano => cardano::fetch_validators(endpoints).await,
         Chain::Bitcoin => babylon::fetch_validators(endpoints).await,
+        _ if chain.staking_model() == Some(StakingModel::CosmosDelegation) => {
+            cosmos::fetch_validators(endpoints).await
+        }
         _ => return None,
     })
 }
@@ -82,13 +86,19 @@ mod tests {
         }
     }
 
-    /// A testnet never stakes, even where its mainnet does: the clients are
-    /// built against mainnet programs and pools, so routing Solana Devnet to
-    /// the Solana client would report mainnet validators for a devnet wallet.
+    /// A testnet stakes only through the Cosmos SDK's own module: the other
+    /// clients are built against mainnet programs and pools, so routing
+    /// Solana Devnet to the Solana client would report mainnet validators
+    /// for a devnet wallet.
     #[test]
-    fn staking_is_a_mainnet_answer() {
+    fn a_testnet_stakes_only_through_the_cosmos_sdks_module() {
         for chain in Chain::all().filter(|c| c.is_testnet()) {
-            assert!(!chain.supports_staking(), "{}", chain.str_id());
+            assert_eq!(
+                chain.supports_staking(),
+                chain.is_cosmos(),
+                "{}",
+                chain.str_id()
+            );
         }
         assert!(Chain::Solana.supports_staking());
         assert!(!Chain::SolanaDevnet.supports_staking());

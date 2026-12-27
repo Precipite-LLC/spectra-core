@@ -1241,6 +1241,116 @@
    "highest_seen_wei": 7,
    "ceiling_wei": 500000000000,
    "ceiling_rule": "default"
+  },
+  {
+   "network": "stable-testnet",
+   "eip155": 2201,
+   "legacy": false,
+   "checked": "2026-12-26",
+   "endpoint_host": "rpc.testnet.stable.xyz",
+   "fee_history_blocks": 100,
+   "fee_history_back_days": 0,
+   "fee_history_base_fee_min_wei": 10000000000,
+   "fee_history_base_fee_max_wei": 10000000000,
+   "header_hosts": [
+    "rpc.testnet.stable.xyz"
+   ],
+   "headers_read": 169,
+   "header_step_blocks": 135795,
+   "oldest_header_block": 58392272,
+   "highest_seen_block": 81477422,
+   "highest_seen_date": "2026-12-26",
+   "highest_seen_wei": 10000000000,
+   "ceiling_wei": 500000000000,
+   "ceiling_rule": "default"
+  },
+  {
+   "network": "arc-testnet",
+   "eip155": 5042002,
+   "legacy": false,
+   "checked": "2026-12-26",
+   "endpoint_host": "rpc.testnet.arc.io",
+   "fee_history_blocks": 36864,
+   "fee_history_back_days": 365,
+   "fee_history_base_fee_min_wei": 20000000000,
+   "fee_history_base_fee_max_wei": 16468009126297,
+   "header_hosts": [
+    "rpc.testnet.arc.io"
+   ],
+   "headers_read": 4172,
+   "header_step_blocks": 19844,
+   "oldest_header_block": 21265,
+   "highest_seen_block": 61057607,
+   "highest_seen_date": "2026-09-08",
+   "highest_seen_wei": 16468009126297,
+   "ceiling_wei": 20000000000000,
+   "ceiling_rule": "the protocol's bound, 20,000 gwei (docs.arc.io, gas and fees)"
+  },
+  {
+   "network": "peaq-agung",
+   "eip155": 9990,
+   "legacy": false,
+   "checked": "2026-12-26",
+   "endpoint_host": "peaq-agung.api.onfinality.io",
+   "fee_history_blocks": 1024,
+   "fee_history_back_days": 0,
+   "fee_history_base_fee_min_wei": 1024,
+   "fee_history_base_fee_max_wei": 1024,
+   "header_hosts": [
+    "peaq-agung.api.onfinality.io"
+   ],
+   "headers_read": 3142,
+   "header_step_blocks": 4071,
+   "oldest_header_block": 6166,
+   "highest_seen_block": 12215095,
+   "highest_seen_date": "2026-12-26",
+   "highest_seen_wei": 1024,
+   "ceiling_wei": 500000000000,
+   "ceiling_rule": "default"
+  },
+  {
+   "network": "monad-testnet",
+   "eip155": 10143,
+   "legacy": false,
+   "checked": "2026-12-26",
+   "endpoint_host": "testnet-rpc.monad.xyz",
+   "fee_history_blocks": 36864,
+   "fee_history_back_days": 365,
+   "fee_history_base_fee_min_wei": 100000000000,
+   "fee_history_base_fee_max_wei": 57220247311985,
+   "header_hosts": [
+    "rpc-testnet.monadinfra.com"
+   ],
+   "headers_read": 3168,
+   "header_step_blocks": 30512,
+   "oldest_header_block": 32823,
+   "highest_seen_block": 26656593,
+   "highest_seen_date": "2026-04-20",
+   "highest_seen_wei": 57220247311985,
+   "ceiling_wei": 1000000000000000,
+   "ceiling_rule": "ten times the highest seen"
+  },
+  {
+   "network": "opbnb-testnet",
+   "eip155": 5611,
+   "legacy": false,
+   "checked": "2026-12-26",
+   "endpoint_host": "opbnb-testnet-rpc.bnbchain.org",
+   "fee_history_blocks": 15360,
+   "fee_history_back_days": 365,
+   "fee_history_base_fee_min_wei": 0,
+   "fee_history_base_fee_max_wei": 0,
+   "header_hosts": [
+    "opbnb-testnet-rpc.publicnode.com"
+   ],
+   "headers_read": 3204,
+   "header_step_blocks": 79318,
+   "oldest_header_block": 81035,
+   "highest_seen_block": 36805269,
+   "highest_seen_date": "2024-08-15",
+   "highest_seen_wei": 8,
+   "ceiling_wei": 500000000000,
+   "ceiling_rule": "default"
   }
  ]
 }

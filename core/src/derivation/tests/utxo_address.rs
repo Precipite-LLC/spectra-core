@@ -61,3 +61,41 @@ fn a_script_no_address_names_has_none() {
         assert_eq!(script_address(Chain::Bitcoin, &script), None);
     }
 }
+
+/// The CHIP's CashAddresses, plain and token-aware, on both networks'
+/// prefixes: each names its hash, says whether it takes CashTokens, and is
+/// written back from the other form. One of a 32-byte hash is not read, and
+/// eCash reads no token-aware version.
+#[test]
+fn token_aware_addresses_are_the_chips() {
+    let fixture = crate::registry::cash_token::tests::chip();
+    let mut read = 0;
+    for row in fixture["addresses"].as_array().unwrap() {
+        let address = row["address"].as_str().unwrap();
+        let chain = match address.split(':').next().unwrap() {
+            "bitcoincash" => Chain::BitcoinCash,
+            "bchtest" => Chain::BitcoinCashTestnet,
+            other => panic!("{other}"),
+        };
+        let kind = row["type"].as_u64().unwrap();
+        let hash = hex::decode(row["hash"].as_str().unwrap()).unwrap();
+        let Ok(hash) = <[u8; 20]>::try_from(hash) else {
+            assert!(parse_utxo_address(chain, address).is_err(), "{address}");
+            assert!(!takes_cash_tokens(chain, address), "{address}");
+            continue;
+        };
+        let expected = match kind {
+            0 | 2 => ParsedUtxoAddress::P2pkh(hash),
+            _ => ParsedUtxoAddress::P2sh(hash),
+        };
+        assert_eq!(parse_utxo_address(chain, address).unwrap(), expected);
+        assert_eq!(takes_cash_tokens(chain, address), kind >= 2, "{address}");
+        let aware = cash_token_address(chain, address).unwrap();
+        assert!(takes_cash_tokens(chain, &aware), "{aware}");
+        if kind >= 2 {
+            assert_eq!(aware, address);
+        }
+        read += 1;
+    }
+    assert_eq!(read, 20);
+}

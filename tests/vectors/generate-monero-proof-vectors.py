@@ -20,11 +20,11 @@ material with no value: B's keys are in the fixture.
 
 Usage: generate-monero-proof-vectors.py --monerod /path/to/verified/monerod
 """
-import argparse, json, pathlib, subprocess, sys, tempfile, urllib.request
+import argparse, json, pathlib, sys, tempfile, urllib.request
 
 ROOT = pathlib.Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / 'tests/acceptance'))
-from monero_regtest import official_wallet, regtest, rpc  # noqa: E402
+from monero_regtest import official_cli, official_wallet, regtest, rpc  # noqa: E402
 
 FIXTURE = ROOT / 'core/tests/fixtures/monero-proofs.json'
 PICONEROS = 10 ** 12
@@ -64,7 +64,6 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--monerod', required=True, help='the official daemon, verified')
     monerod = str(pathlib.Path(parser.parse_args().monerod).resolve())
-    cli = pathlib.Path(monerod).with_name('monero-wallet-cli')
     with tempfile.TemporaryDirectory(prefix='spectra-monero-proofs-') as scratch:
         directory = pathlib.Path(scratch)
         with regtest(monerod, directory) as daemon:
@@ -127,10 +126,7 @@ def main():
                 wallet('close_wallet')
 
             key_images = directory / 'key-images'
-            subprocess.run([str(cli), '--wallet-file', str(directory / 'official' / 'b'), '--password', '',
-                            '--offline', '--shared-ringdb-dir', str(directory / 'ringdb'),
-                            '--log-file', str(directory / 'cli.log'), 'export_key_images', 'all', str(key_images)],
-                           stdin=subprocess.DEVNULL, capture_output=True, check=True, timeout=120)
+            official_cli(monerod, directory, 'b', 'export_key_images', 'all', key_images)
 
             fixture.update(
                 a=a,

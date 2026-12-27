@@ -26,12 +26,19 @@ pub(crate) enum StakingModel {
     /// the registration and receives the rewards: Bitcoin through Babylon
     /// Genesis.
     BtcDelegation,
+    /// The Cosmos SDK's own staking module: the account delegates the
+    /// network's coin to a validator, undelegates it, which returns it by
+    /// itself once the unbonding time passes, and withdraws its rewards.
+    CosmosDelegation,
 }
 
 impl Chain {
     /// How this network stakes; `None` where Spectra does not. Exact: a
-    /// testnet never stakes, since every staking client is built against
-    /// its mainnet's programs and pools.
+    /// testnet stakes only where staking is the network's own module, as in
+    /// the Cosmos SDK; every other staking client is built against its
+    /// mainnet's programs and pools. Babylon Genesis is left out: its
+    /// `epoching` module queues a delegation to the end of an epoch, in
+    /// messages of its own.
     pub(crate) fn staking_model(self) -> Option<StakingModel> {
         match self {
             Chain::Solana | Chain::Sui | Chain::Aptos | Chain::Near => {
@@ -41,6 +48,8 @@ impl Chain {
             Chain::Icp => Some(StakingModel::Neuron),
             Chain::Cardano => Some(StakingModel::StakeKey),
             Chain::Bitcoin => Some(StakingModel::BtcDelegation),
+            Chain::Babylon => None,
+            _ if self.is_cosmos() => Some(StakingModel::CosmosDelegation),
             _ => None,
         }
     }

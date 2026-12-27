@@ -129,6 +129,7 @@ mod send_records;
 mod staking;
 mod staking_babylon;
 mod staking_cardano;
+mod staking_cosmos;
 mod staking_icp;
 mod staking_protocols;
 mod staking_substrate;
@@ -350,8 +351,14 @@ impl WalletService {
     }
 }
 
+#[cfg(test)]
+pub(crate) use monero_wallet::cache_key as monero_cache_key;
+mod monero_offline;
 mod monero_proofs;
 mod monero_wallet;
+pub use monero_offline::{
+    MoneroOfflineReview, MoneroOfflineSignature, MoneroOfflineSigned, MoneroOfflineTransaction,
+};
 pub use monero_proofs::{
     MoneroKeyImageImport, MoneroPaymentCheck, MoneroReserve, MoneroReserveCheck,
 };

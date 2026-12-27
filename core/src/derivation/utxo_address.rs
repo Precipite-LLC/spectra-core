@@ -74,12 +74,44 @@ impl ParsedUtxoAddress {
 /// script hash.
 const CASHADDR_P2PKH: u8 = 0x00;
 const CASHADDR_P2SH: u8 = 0x08;
+/// What a token-aware address adds to either: its owner's wallet knows
+/// CashTokens and does not spend one unknowingly (CHIP-2022-02). The output
+/// it pays is the same.
+const CASHADDR_TOKENS: u8 = 0x10;
 
 /// `address` in `chain`'s CashAddr encoding, with its prefix: a P2PKH or
 /// P2SH hash. Kaspa's address codec is CashAddr's, with its own versions.
 pub(crate) fn encode_cashaddr(
     chain: Chain,
     address: &ParsedUtxoAddress,
+) -> Result<String, DerivationError> {
+    encode_cashaddr_version(chain, address, 0)
+}
+
+/// `address` as its owner gives it to be paid CashTokens: the token-aware
+/// form, on a network that carries them.
+pub(crate) fn cash_token_address(chain: Chain, address: &str) -> Result<String, DerivationError> {
+    if !chain.carries_cash_tokens() {
+        return Err(DerivationError::invalid("network carries no CashTokens"));
+    }
+    encode_cashaddr_version(chain, &parse_utxo_address(chain, address)?, CASHADDR_TOKENS)
+}
+
+/// Whether `address` is one its owner takes CashTokens at. A wallet must
+/// not pay them to any other: one that knows no tokens burns them with the
+/// first coin it spends.
+pub(crate) fn takes_cash_tokens(chain: Chain, address: &str) -> bool {
+    chain.carries_cash_tokens()
+        && chain
+            .cashaddr_prefix()
+            .and_then(|prefix| decode_cashaddr(address.trim(), prefix))
+            .is_some_and(|(_, tokens)| tokens)
+}
+
+fn encode_cashaddr_version(
+    chain: Chain,
+    address: &ParsedUtxoAddress,
+    tokens: u8,
 ) -> Result<String, DerivationError> {
     let prefix = chain
         .cashaddr_prefix()
@@ -91,7 +123,7 @@ pub(crate) fn encode_cashaddr(
             return Err(DerivationError::invalid("CashAddr has no witness programs"));
         }
     };
-    crate::derivation::kaspa::encode_kaspa_address(version, hash, prefix)
+    crate::derivation::kaspa::encode_kaspa_address(version | tokens, hash, prefix)
 }
 
 /// `script` as an address on `chain`: P2PKH and P2SH in the network's
@@ -157,14 +189,18 @@ pub(crate) fn parse_utxo_address(
         });
     }
     if let Some(prefix) = chain.cashaddr_prefix() {
-        return decode_cashaddr(address, prefix).ok_or_else(invalid);
+        return decode_cashaddr(address, prefix)
+            .filter(|(_, tokens)| !tokens || chain.carries_cash_tokens())
+            .map(|(output, _)| output)
+            .ok_or_else(invalid);
     }
     Err(invalid())
 }
 
 /// CashAddr's version is an eight-bit byte in the decoded payload, not the
 /// first five-bit character. Restrict supported outputs to HASH160 P2PKH/P2SH.
-fn decode_cashaddr(address: &str, expected_prefix: &str) -> Option<ParsedUtxoAddress> {
+/// Beside the output, whether the address is a token-aware one.
+fn decode_cashaddr(address: &str, expected_prefix: &str) -> Option<(ParsedUtxoAddress, bool)> {
     const CHARSET: &[u8] = b"qpzry9x8gf2tvdw0s3jn54khce6mua7l";
     const GENERATORS: [u64; 5] = [
         0x98f2bc8e61,
@@ -223,11 +259,13 @@ fn decode_cashaddr(address: &str, expected_prefix: &str) -> Option<ParsedUtxoAdd
         return None;
     }
     let hash = decoded.get(1..)?.try_into().ok()?;
-    match *decoded.first()? {
-        CASHADDR_P2PKH => Some(ParsedUtxoAddress::P2pkh(hash)),
-        CASHADDR_P2SH => Some(ParsedUtxoAddress::P2sh(hash)),
-        _ => None,
-    }
+    let version = *decoded.first()?;
+    let output = match version & !CASHADDR_TOKENS {
+        CASHADDR_P2PKH => ParsedUtxoAddress::P2pkh(hash),
+        CASHADDR_P2SH => ParsedUtxoAddress::P2sh(hash),
+        _ => return None,
+    };
+    Some((output, version & CASHADDR_TOKENS != 0))
 }
 
 #[cfg(test)]

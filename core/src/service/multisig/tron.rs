@@ -783,7 +783,7 @@ impl WalletService {
                 .collect(),
             warnings,
             submission: MultisigScheme::TronPermissions.submission(),
-            pays_tokens: MultisigScheme::TronPermissions.pays_tokens(),
+            pays_tokens: MultisigScheme::TronPermissions.pays_tokens(wallet.chain_id),
             signer_rules: MultisigScheme::TronPermissions.signer_rules(),
             signer_sets: Vec::new(),
             signer_wallet_ids: Vec::new(),
@@ -822,15 +822,9 @@ impl WalletService {
             ));
         }
         let lifetime_ms = lifetime_ms(spend.expires_in_secs)?;
-        let token = self.spend_token(wallet, spend).await?;
-        let decimals = token
-            .as_ref()
-            .map_or(u32::from(chain.native_decimals()), |token| token.decimals);
-        let invalid = || SpectraBridgeError::invalid("Invalid amount");
-        let units = crate::amount::decimal::to_units(spend.amount.trim(), decimals)
-            .filter(|units| *units > 0)
-            .ok_or_else(invalid)?;
-        let in_u64 = || u64::try_from(units).map_err(|_| invalid());
+        let (token, units) = self.spent_units(wallet, spend).await?;
+        let in_u64 =
+            || u64::try_from(units).map_err(|_| SpectraBridgeError::invalid("Invalid amount"));
         let (transfer, contract_type) = match &token {
             None => (
                 Transfer::Native {
@@ -857,16 +851,6 @@ impl WalletService {
                 tron::TRIGGER_SMART_CONTRACT,
             ),
         };
-        if let Some(token) = &token {
-            let stated = self
-                .token_decimals(chain, &token.contract, crate::service::MetadataRead::Fresh)
-                .await?;
-            if u32::from(stated) != token.decimals {
-                return Err(SpectraBridgeError::failure(
-                    "Token decimals do not match the selected network",
-                ));
-            }
-        }
         let policy = self.tron_policy(chain, &address, true).await?;
         let permission = policy.permissions.for_contract(contract_type).clone();
         let prepared = prepare_transfer_under(

@@ -68,6 +68,9 @@ class Koios(Handler):
             self.state['submitted'].append(body)
             return self.reply(transaction_id(body), 202)
         request = json.loads(body)
+        if self.path.endswith('/asset_info'):
+            return self.reply([dict(policy_id=TOKEN['policy_id'], asset_name=TOKEN['asset_name'],
+                                    token_registry_metadata=dict(decimals=0))])
         assert self.path.split('?')[0].endswith('/address_utxos') and request['_addresses'] == [ADDRESS], request
         self.koios_list([dict(address=ADDRESS, tx_hash='aa' * 32, tx_index=0, value='10000000', is_spent=False,
                               asset_list=[TOKEN])])
@@ -80,7 +83,7 @@ if __name__ == '__main__':
         a, b = spectra / 'a', spectra / 'b'
         for signer, name, cosigner in [(a, 'Cosigner0', COSIGNERS[0]), (b, 'Cosigner2', COSIGNERS[2])]:
             signer.run('endpoints', 'add', '--chain', 'cardano', '--api', 'koios', '--capabilities',
-                       'balance,utxo,fee,verification,broadcast', node.url)
+                       'balance,utxo,fee,verification,broadcast,token-balance', node.url)
             signer.run('endpoints', 'custom-only', '--chain', 'cardano', 'true')
             signer.run('wallet', 'watch', '--chain', 'cardano', '--name', 'Vault', '--multisig',
                        json.dumps(SCRIPT['json']))

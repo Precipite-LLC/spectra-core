@@ -198,6 +198,22 @@ impl ViewKeys {
         ViewPair::new(self.address.spend(), Zeroizing::new(view))
             .map_err(|error| DerivationError::invalid(error.to_string()))
     }
+
+    /// The private view key as a scalar.
+    pub(crate) fn scalar(&self) -> Result<Zeroizing<DalekScalar>, DerivationError> {
+        canonical(*self.view)
+            .map(Zeroizing::new)
+            .ok_or_else(|| DerivationError::invalid("Not a private view key"))
+    }
+
+    /// The wallet's address at `(account, index)`: its primary address at
+    /// `(0, 0)`, a subaddress anywhere else.
+    pub(crate) fn address_at(&self, at: (u32, u32)) -> Result<MoneroAddress, DerivationError> {
+        Ok(match SubaddressIndex::new(at.0, at.1) {
+            Some(index) => self.pair()?.subaddress(self.address.network(), index),
+            None => self.address,
+        })
+    }
 }
 
 /// `address` and `view_key` (64 hex digits) as one wallet's scan keys on
@@ -239,20 +255,13 @@ pub(crate) fn view_keys(
     })
 }
 
-/// The address at `(account, index)` of the wallet `keys` scans: its
-/// primary address at `(0, 0)`, a subaddress anywhere else.
+/// [`ViewKeys::address_at`], as text.
 pub(crate) fn subaddress(
     keys: &ViewKeys,
     account: u32,
     index: u32,
 ) -> Result<String, DerivationError> {
-    let Some(subaddress) = SubaddressIndex::new(account, index) else {
-        return Ok(keys.address.to_string());
-    };
-    Ok(keys
-        .pair()?
-        .subaddress(keys.address.network(), subaddress)
-        .to_string())
+    Ok(keys.address_at((account, index))?.to_string())
 }
 
 #[cfg(test)]

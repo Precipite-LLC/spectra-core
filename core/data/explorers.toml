@@ -693,6 +693,42 @@ tx_url = "https://chainscan-galileo.0g.ai/tx/{hash}"
 address_url = "https://chainscan-galileo.0g.ai/address/{address}"
 
 [[explorers]]
+chain_id = "stable-testnet"
+name = "Stablescan"
+tx_url = "https://testnet.stablescan.xyz/tx/{hash}"
+address_url = "https://testnet.stablescan.xyz/address/{address}"
+
+[[explorers]]
+chain_id = "arc-testnet"
+name = "Arc Explorer"
+tx_url = "https://explorer.testnet.arc.io/tx/{hash}"
+address_url = "https://explorer.testnet.arc.io/address/{address}"
+
+[[explorers]]
+chain_id = "peaq-agung"
+name = "Subscan"
+tx_url = "https://agung-testnet.subscan.io/tx/{hash}"
+address_url = "https://agung-testnet.subscan.io/account/{address}"
+
+[[explorers]]
+chain_id = "metis-sepolia"
+name = "Metis Explorer"
+tx_url = "https://sepolia-explorer.metisdevops.link/tx/{hash}"
+address_url = "https://sepolia-explorer.metisdevops.link/address/{address}"
+
+[[explorers]]
+chain_id = "monad-testnet"
+name = "Monadscan"
+tx_url = "https://testnet.monadscan.com/tx/{hash}"
+address_url = "https://testnet.monadscan.com/address/{address}"
+
+[[explorers]]
+chain_id = "opbnb-testnet"
+name = "opBNBScan"
+tx_url = "https://testnet.opbnbscan.com/tx/{hash}"
+address_url = "https://testnet.opbnbscan.com/address/{address}"
+
+[[explorers]]
 chain_id = "tezos-shadownet"
 name = "TzKT"
 tx_url = "https://shadownet.tzkt.io/{hash}"

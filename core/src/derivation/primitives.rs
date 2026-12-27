@@ -310,6 +310,17 @@ impl<'a, E> ByteReader<'a, E> {
         self.bytes = rest;
         Ok(value.0)
     }
+
+    /// A length in ULEB128, as BCS writes one.
+    pub(crate) fn uleb(&mut self) -> Result<usize, E> {
+        let mut rest = self.bytes;
+        let value = crate::send::leb128::read(&mut rest)
+            .ok()
+            .and_then(|value| usize::try_from(value).ok())
+            .ok_or_else(|| (self.refuse)("an unreadable length"))?;
+        self.bytes = rest;
+        Ok(value)
+    }
 }
 
 /// BLAKE2b with an `N`-byte digest of `chunks` in order: every plain BLAKE2b

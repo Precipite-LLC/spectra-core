@@ -36,9 +36,13 @@ pub enum WalletAction {
     StakingRewards,
     /// Scan blocks on this device for the wallet's funds (Monero).
     ScanBlocks,
-    /// Import the key images a view-only wallet's own software exports, so
-    /// it sees what it spent (Monero).
+    /// Exchange files with the wallet that holds a view-only wallet's spend
+    /// key: its outputs out, and their key images back, so it sees what it
+    /// spent and can send (Monero).
     ImportKeyImages,
+    /// Sign what a view-only copy of this wallet built on another device, and
+    /// make the key images it asks for, from files alone (Monero).
+    SignOffline,
     /// Make and check proofs that a transaction paid an address, that the
     /// wallet sent it, or what the wallet holds (Monero).
     Proofs,
@@ -119,7 +123,7 @@ pub enum WalletActionSection {
 
 impl WalletAction {
     /// Every action, in the order a wallet's page offers them.
-    pub(crate) const ALL: [Self; 35] = [
+    pub(crate) const ALL: [Self; 36] = [
         Self::Send,
         Self::Multisig,
         Self::Receive,
@@ -130,6 +134,7 @@ impl WalletAction {
         Self::StakingRewards,
         Self::ScanBlocks,
         Self::ImportKeyImages,
+        Self::SignOffline,
         Self::Proofs,
         Self::Coins,
         Self::HeldTokens,
@@ -167,6 +172,7 @@ impl WalletAction {
             | Self::StakingRewards
             | Self::ScanBlocks
             | Self::ImportKeyImages
+            | Self::SignOffline
             | Self::Proofs
             | Self::Coins
             | Self::HeldTokens
@@ -215,7 +221,10 @@ impl WalletAction {
             }
             Self::ScanBlocks => "Scan blocks on this device for this wallet's funds.",
             Self::ImportKeyImages => {
-                "Import the key images this wallet's own software exports, so this view-only wallet sees what it spent."
+                "Exchange files with the wallet that holds the spend key, so this view-only wallet sees what it spent and can send."
+            }
+            Self::SignOffline => {
+                "Sign what a view-only copy of this wallet built on another device. Files pass between the two, and this device needs no network."
             }
             Self::Proofs => {
                 "Prove that a transaction paid an address, that this wallet sent it, or what it holds, and check such proofs."
@@ -315,6 +324,13 @@ pub(crate) fn offered_actions(wallet: &WalletState) -> Vec<WalletAction> {
         .collect()
 }
 
+/// Whether `wallet` can send: it holds a key to sign with, or it is a
+/// view-only Monero wallet, whose sends another device signs
+/// (`export_monero_unsigned`).
+pub(crate) fn sends(wallet: &WalletState) -> bool {
+    !wallet.signing.is_watch_only() || wallet.chain_id.scans_for_balance()
+}
+
 /// Whether `wallet`'s page offers `action`: the one gate the page and the
 /// operation behind it both ask.
 pub(crate) fn offers(wallet: &WalletState, action: WalletAction) -> bool {
@@ -326,7 +342,7 @@ pub(crate) fn offers(wallet: &WalletState, action: WalletAction) -> bool {
             .and_then(|address| crate::send::message::scheme_for(chain, address))
     };
     match action {
-        WalletAction::Send => signs && wallet.multisig_policy.is_none(),
+        WalletAction::Send => sends(wallet) && wallet.multisig_policy.is_none(),
         WalletAction::Multisig => super::multisig::MultisigScheme::of(wallet).is_some(),
         WalletAction::Receive
         | WalletAction::History
@@ -344,8 +360,7 @@ pub(crate) fn offers(wallet: &WalletState, action: WalletAction) -> bool {
         // only through a stake key it names, a Bitcoin one only where it is
         // native SegWit or Taproot.
         WalletAction::Stake => {
-            !chain.is_testnet()
-                && chain.supports_staking()
+            chain.supports_staking()
                 && (chain != Chain::Cardano
                     || wallet.address_on(chain).is_some_and(|address| {
                         matches!(
@@ -363,6 +378,7 @@ pub(crate) fn offers(wallet: &WalletState, action: WalletAction) -> bool {
         // wallet's view key.
         WalletAction::ScanBlocks => chain.scans_for_balance(),
         WalletAction::ImportKeyImages => chain.scans_for_balance() && !signs,
+        WalletAction::SignOffline => chain.scans_for_balance() && signs,
         WalletAction::Proofs => chain.scans_for_balance(),
         WalletAction::Coins => chain.lists_account_coins(),
         WalletAction::HeldTokens => chain.lists_held_tokens(),

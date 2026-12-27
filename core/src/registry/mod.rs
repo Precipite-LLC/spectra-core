@@ -50,6 +50,7 @@ mod vechain;
 pub(crate) use vechain::{THOR_BLOCK_INTERVAL_SECS, THOR_EXPIRATION_BLOCKS};
 
 pub(crate) mod cardano_asset;
+pub(crate) mod cash_token;
 pub(crate) mod cip113;
 pub(crate) mod stellar_asset;
 pub(crate) mod xrpl_amount;
@@ -212,6 +213,12 @@ declare_chains! {
     OsmosisTestnet,
     InjectiveTestnet,
     ZeroGGalileo,
+    StableTestnet,
+    ArcTestnet,
+    PeaqAgung,
+    MetisSepolia,
+    MonadTestnet,
+    OpBnbTestnet,
     TezosShadownet,
     AlgorandTestnet,
     HederaTestnet,
@@ -394,6 +401,11 @@ pub enum TokenStandard {
     /// inscriptions, identified by its ticker.
     #[serde(rename = "BRC-20")]
     Brc20,
+    /// A fungible CashToken on Bitcoin Cash: a balance its outputs hold,
+    /// written before their scripts. Identified by its category, the
+    /// transaction whose output it was minted from.
+    #[serde(rename = "CashToken")]
+    CashToken,
 }
 
 /// The signature scheme a chain's raw private key belongs to.

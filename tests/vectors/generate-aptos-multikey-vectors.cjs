@@ -8,6 +8,9 @@
 // authentication key sha3-256(bcs || 0x03), and the account address that key.
 // The RawTransaction is the APT transfer core's send::aptos::prepare_transfer
 // builds: 0x1::coin::transfer<0x1::aptos_coin::AptosCoin>(recipient, amount).
+// Beside it are a transfer of another coin type and one of a fungible asset,
+// 0x1::primary_fungible_store::transfer<0x1::fungible_asset::Metadata>(metadata,
+// recipient, amount), each signed by the first two members.
 // Every member signs sha3-256("APTOS::RawTransaction") || raw; Secp256k1
 // signs sha3-256 of that message, RFC 6979, low-S, so every signature is
 // deterministic. MultiKeyAccount signs as each pair of members; the
@@ -45,6 +48,9 @@ const MAX_GAS = 10000n;
 const GAS_PRICE = 100n;
 const EXPIRATION = 1760000600n;
 const CHAIN_ID = 2;
+const TOKEN_COIN = '0x' + 'a1'.repeat(32) + '::moon_coin::MoonCoin';
+const TOKEN_ASSET = '0x' + 'b2'.repeat(32);
+const TOKEN_AMOUNT = 2500000n;
 
 function main() {
   const keys = MEMBERS.map(([scheme, PrivateKey, path, phrase]) => {
@@ -117,6 +123,31 @@ function main() {
     });
   }
 
+  const tokenTransfers = [
+    ['coin', TOKEN_COIN, '0x1::coin', TOKEN_COIN, []],
+    ['fungible_asset', TOKEN_ASSET, '0x1::primary_fungible_store', '0x1::fungible_asset::Metadata',
+      [apt.AccountAddress.fromString(TOKEN_ASSET)]],
+  ].map(([name, token, module, type, leading]) => {
+    const tokenRaw = new apt.RawTransaction(sender, SEQUENCE, new apt.TransactionPayloadEntryFunction(apt.EntryFunction.build(
+      module, 'transfer', [apt.parseTypeTag(type)],
+      [...leading, apt.AccountAddress.fromString(RECIPIENT), new apt.U64(TOKEN_AMOUNT)])),
+    MAX_GAS, GAS_PRICE, EXPIRATION, new apt.ChainId(CHAIN_ID));
+    const tokenTransaction = new apt.SimpleTransaction(tokenRaw);
+    const tokenMessage = apt.generateSigningMessageForTransaction(tokenTransaction);
+    const account = new apt.MultiKeyAccount({ multiKey, signers: [keys[0].account, keys[1].account] });
+    const authenticator = account.signTransactionWithAuthenticator(tokenTransaction);
+    if (!multiKey.verifySignature({ message: tokenMessage, signature: authenticator.signatures })) {
+      throw new Error(`${name} transfer signature does not verify`);
+    }
+    return {
+      name, token, amount: TOKEN_AMOUNT.toString(),
+      raw: hex(tokenRaw.bcsToBytes()),
+      signatures: [0, 1].map((index) => hex(keys[index].privateKey.sign(tokenMessage).toUint8Array())),
+      signed_transaction: hex(apt.generateSignedTransaction({ transaction: tokenTransaction, senderAuthenticator: authenticator })),
+      transaction_hash: apt.generateUserTransactionHash({ transaction: tokenTransaction, senderAuthenticator: authenticator }),
+    };
+  });
+
   const simulation = {
     single_sender: hex(apt.generateSignedTransactionForSimulation({ transaction, signerPublicKey: multiKey })),
     fee_payer: hex(apt.generateSignedTransactionForSimulation({
@@ -154,6 +185,7 @@ function main() {
     },
     signatures: keys.map(({ record }, index) => ({ scheme: record.scheme, signature: hex(signatures[index].toUint8Array()) })),
     signers,
+    token_transfers: tokenTransfers,
     simulation,
     rest_account: {
       path: `/v1/accounts/${sender.toStringLong()}`,

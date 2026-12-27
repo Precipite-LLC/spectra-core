@@ -15,7 +15,8 @@ approval is refused, and so is a discard until its history record is polled to
 confirmed. A session stored in a form no longer read is listed with why,
 refused a signature and discarded by its id. A second transfer's approval is
 cancelled by the signatory who gave it, in a send of its own that only the
-directory holding that signatory's wallet builds. The rules each step is held to are
+directory holding that signatory's wallet builds. An asset, USDT, is paid by
+the same two approvals of an `Assets.transfer`. The rules each step is held to are
 core's tests (service::multisig_substrate, send::substrate_multisig, the
 Substrate API's).
 """
@@ -31,6 +32,7 @@ SCALE = 10 ** 10
 GENESIS = '0x68d56f15f85d3136970ec16946040bc1752654e906147f7e43e9d539d7c3de2f'
 METADATA = metadata_v15('asset-hub-polkadot-metadata.scale')
 VECTORS = fixture('substrate-multisig.json')['runtimes']['polkadot-asset-hub']
+ASSET, ASSETS = VECTORS['asset_transfer'], fixture('asset-hub-assets.json')['polkadot']['state']
 BALANCES, MULTISIG = VECTORS['balances']['pallet_index'], VECTORS['multisig']['pallet_index']
 DEPOSIT = int(VECTORS['multisig']['deposit_base']) + 2 * int(VECTORS['multisig']['deposit_factor'])
 # The transfer the vectors' events execute, approved last by the second
@@ -61,6 +63,19 @@ def read_compact(raw):
     return int.from_bytes(raw[:count], 'little') >> 2, raw[count:]
 
 
+def read_transfer(call):
+    """The asset (`None` for DOT), recipient and amount of a transfer, and
+    what follows it."""
+    asset, rest = None, call[2:]
+    if call[:2] == bytes([ASSET['pallet_index'], ASSET['call_index']]):
+        asset, rest = read_compact(rest)
+    else:
+        assert call[:2] == bytes([BALANCES, 3]), call[:2]
+    assert rest[0] == 0, rest[0]
+    amount, tail = read_compact(rest[33:])
+    return (asset, rest[1:33], amount), tail
+
+
 def apply(live, sender, call):
     """pallet-multisig's dispatch of an approval or a cancellation, as the
     mock keeps it."""
@@ -82,8 +97,7 @@ def apply(live, sender, call):
         call_hash, rest, inner = rest[:32], rest[32:], None
     else:
         assert index == VECTORS['multisig']['calls']['as_multi'], index
-        assert rest[:3] == bytes([BALANCES, 3, 0]), rest[:3]
-        _, tail = read_compact(rest[35:])
+        transfer, tail = read_transfer(rest)
         inner, rest = rest[:len(rest) - len(tail)], tail
         call_hash = hashlib.blake2b(inner, digest_size=32).digest()
     ref_time, rest = read_compact(rest)
@@ -97,7 +111,7 @@ def apply(live, sender, call):
     assert timepoint == pending['when'] and sender not in pending['approvals'], (timepoint, pending)
     assert inner is not None and (ref_time, proof_size) >= WEIGHT, 'MaxWeightTooLow'
     del live['pending'][call_hash]
-    live['executed'].append((inner[3:35], read_compact(inner[35:])[0]))
+    live['executed'].append(transfer)
 
 
 class Node(JsonRpc):
@@ -121,6 +135,8 @@ class Node(JsonRpc):
             key = bytes.fromhex(params[0][2:])
             if key.startswith(ACCOUNT_PREFIX):
                 return '0x' + (bytes(16) + (10 * SCALE).to_bytes(16, 'little') + bytes(48)).hex()
+            if params[0] in live['assets']: return live['assets'][params[0]]
+            if params[0].startswith(ASSETS['asset']['key'][:34]): return None
             assert key.startswith(MULTISIGS_PREFIX), key.hex()
             pending = live['pending'].get(key[88:120])
             return None if pending is None else '0x' + (
@@ -153,7 +169,7 @@ class Node(JsonRpc):
 
 
 if __name__ == '__main__':
-    with serve(Node, pending={}, height=200, submitted=[], executed=[], blocks={}, events={}) as node, \
+    with serve(Node, pending={}, height=200, submitted=[], executed=[], blocks={}, events={}, assets={}) as node, \
             scratch('substrate-multisig') as directory:
         live = node.state
         spectra = Spectra(directory)
@@ -166,7 +182,7 @@ if __name__ == '__main__':
         policy = json.dumps(dict(threshold=2, signatories=[addresses['S2'], addresses['S0'], addresses['S1']]))
         for signer in [a, b]:
             signer.run('endpoints', 'add', '--chain', 'polkadot', '--api', 'substrate-json-rpc', '--capabilities',
-                       'balance,fee,verification,broadcast', node.url)
+                       'balance,fee,verification,broadcast,token-balance', node.url)
             signer.run('endpoints', 'custom-only', '--chain', 'polkadot', 'true')
             signer.run('wallet', 'watch', '--chain', 'polkadot', '--name', 'Vault', '--multisig', policy)
 
@@ -182,7 +198,7 @@ if __name__ == '__main__':
         assert at_b['fee'] == str(SCALE // 1000) and at_b['deposit'] is None, at_b
         executed = b.sign(at_b, 'S1')
         assert executed['complete'] and not executed['submittedTxid'] and executed['fee'] == '0', executed
-        assert live['executed'] == [(RECIPIENT, AMOUNT)] and not live['pending'], live
+        assert live['executed'] == [(None, RECIPIENT, AMOUNT)] and not live['pending'], live
         executing = live['blocks'][live['height']][1]
         [sent] = b.run('multisig', 'list', 'Vault')['sessions']
         assert sent['submittedTxid'] == '0x' + hashlib.blake2b(bytes.fromhex(executing[2:]), digest_size=32).hexdigest(), sent
@@ -233,6 +249,25 @@ if __name__ == '__main__':
             assert not ended['takesSignatures'] and ended['cancellerWalletId'] is None, ended
             signer.run('multisig', 'discard', session['id'], '--yes')
         assert len(live['executed']) == 1, live['executed']
+
+        # Five USDT, which the account holds under its own key in the storage.
+        vault = account_of(a.run('wallet', 'show', 'Vault')['wallet']['address'])
+        hashed = hashlib.blake2b(vault, digest_size=16).digest() + vault
+        live['assets'] = {ASSETS[name]['key']: ASSETS[name]['hex'] for name in ['asset', 'metadata']}
+        live['assets'][ASSETS['account']['key'][:-96] + hashed.hex()] = (
+            '0x' + (5_000_000).to_bytes(16, 'little').hex() + ASSETS['account']['hex'][34:])
+        pay = ['multisig', 'create', 'Vault', '--to', ss58(RECIPIENT), '--asset', str(ASSET['id'])]
+        a.fail(*pay, '--amount', '5.000001')
+        paid = a.run(*pay, '--amount', '2.5')['session']
+        [output] = paid['outputs']
+        assert (output['asset'], output['value'], output['symbol']) == (str(ASSET['id']), ASSET['value'], 'USDT'), paid
+        assert ASSET['hex'] in paid['data'], paid
+        by_s0 = a.sign(paid, 'S0')
+        at_b = b.run('multisig', 'import', 'Vault', '--data', by_s0['data'])['session']
+        assert at_b['transactionId'] == paid['transactionId'], at_b
+        assert b.sign(at_b, 'S1')['complete']
+        assert live['executed'][1:] == [(ASSET['id'], RECIPIENT, int(ASSET['value']))] and not live['pending'], live
     print('PASS asset hub multisig: a transfer approved by hash in one data directory and with its call in '
           'another, executed once, its session there sent once its block showed it succeeded; one no longer read listed '
-          'with why and only discarded; another transfer cancelled by the signatory who approved it first')
+          'with why and only discarded; another transfer cancelled by the signatory who approved it first; '
+          'an asset paid by the same two approvals')

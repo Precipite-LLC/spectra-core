@@ -142,6 +142,19 @@ async fn sending_needs_signing_material_on_a_live_chain() {
     );
 }
 
+/// A view-only Monero wallet sends what another device signs.
+#[tokio::test]
+async fn a_view_only_monero_wallet_is_offered_to_send_from() {
+    let monero = crate::registry::Chain::Monero;
+    let service = service_with(vec![("w1", monero, vec![coin("XMR", monero, 1.0)], true)]).await;
+    let mut wallet = service.app_state().await.wallets[0].clone();
+    wallet.signing = crate::store::state::WalletSigning::WatchOnly;
+    service.upsert_wallet(wallet).await.expect("upsert");
+    let derived = service.wallet_derived_state().await.expect("derived");
+    assert_eq!(derived.send_enabled_wallet_ids, ["w1"]);
+    assert_eq!(derived.send_coins_by_wallet_id["w1"].len(), 1);
+}
+
 #[tokio::test]
 async fn an_untracked_token_on_ethereum_cannot_be_sent() {
     let service = service_with(vec![(

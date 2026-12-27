@@ -562,6 +562,42 @@
    "url": "https://tblockbook.peercoin.net/address/mkpZhYtJu2r87Js3pDiWJDmPte2NRZ8bJV",
    "result": "200",
    "checked": "2026-10-07"
+  },
+  {
+   "chain": "stable-testnet",
+   "url": "https://testnet.stablescan.xyz/address/0x000000000000000000000000000000000000dead",
+   "result": "200",
+   "checked": "2026-12-26"
+  },
+  {
+   "chain": "arc-testnet",
+   "url": "https://explorer.testnet.arc.io/address/0x000000000000000000000000000000000000dead",
+   "result": "200",
+   "checked": "2026-12-26"
+  },
+  {
+   "chain": "peaq-agung",
+   "url": "https://agung-testnet.subscan.io/account/0x000000000000000000000000000000000000dead",
+   "result": "200",
+   "checked": "2026-12-26"
+  },
+  {
+   "chain": "metis-sepolia",
+   "url": "https://sepolia-explorer.metisdevops.link/address/0x000000000000000000000000000000000000dead",
+   "result": "200",
+   "checked": "2026-12-26"
+  },
+  {
+   "chain": "monad-testnet",
+   "url": "https://testnet.monadscan.com/address/0x000000000000000000000000000000000000dead",
+   "result": "403",
+   "checked": "2026-12-26"
+  },
+  {
+   "chain": "opbnb-testnet",
+   "url": "https://testnet.opbnbscan.com/address/0x000000000000000000000000000000000000dead",
+   "result": "200",
+   "checked": "2026-12-26"
   }
  ]
 }

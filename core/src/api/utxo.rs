@@ -21,6 +21,7 @@ use crate::api::{
     unisat_open_api::UnisatOpenApiClient, whatsonchain::WhatsonchainClient,
 };
 use crate::registry::Chain;
+use crate::registry::cash_token::{CashToken, PREFIX_TOKEN};
 
 /// A transaction id: 32 bytes in the order explorers display them, always
 /// spelled in lowercase hex. Parsing accepts either case, so two spellings of
@@ -87,8 +88,9 @@ impl<'de> Deserialize<'de> for Txid {
     }
 }
 
-/// An output to spend: its outpoint, amount and output script.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+/// An output to spend: its outpoint, amount and script field, which on
+/// Bitcoin Cash holds the CashToken it carries before its script.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub(crate) struct UtxoInput {
     pub txid: Txid,
     pub vout: u32,
@@ -317,7 +319,7 @@ impl UtxoClient {
 
     /// The confirmed balance and the mempool's net change to it. Where
     /// outputs carry CashTokens, what those outputs hold is left out: no
-    /// send spends them. The same endpoint lists them.
+    /// payment of the coin spends them. The same endpoint lists them.
     pub async fn fetch_balance(&self, address: &str) -> Result<UtxoBalance, ApiError> {
         let chain = self.chain;
         self.race(|adapter| async move {
@@ -418,6 +420,30 @@ impl UtxoClient {
         let chain = self.chain;
         self.race(|adapter| async move { adapter.verified_outputs(chain, address).await })
             .await
+    }
+
+    /// The fungible CashTokens of `address`'s unspent outputs that hold no
+    /// NFT: each output's category and amount, in the mempool or a block.
+    pub(crate) async fn fetch_cash_tokens(
+        &self,
+        address: &str,
+    ) -> Result<Vec<CashToken>, ApiError> {
+        let chain = self.chain;
+        let script = crate::derivation::utxo_address::parse_utxo_address(chain, address)
+            .map_err(ApiError::invalid)?
+            .script_pubkey();
+        let outputs = self
+            .race(|adapter| async move { adapter.cash_token_outputs(chain, address).await })
+            .await?;
+        Ok(outputs
+            .iter()
+            .filter_map(|(_, field)| match CashToken::read(field) {
+                Ok((Some(token), locking)) if locking == script && token.nft.is_none() => {
+                    Some(token)
+                }
+                _ => None,
+            })
+            .collect())
     }
 
     pub async fn fetch_history_page(
@@ -864,18 +890,41 @@ impl Adapter {
     }
 
     /// `balance` less what the listed outputs of `address` carrying a
-    /// CashToken hold. Which do is read from their transactions, each once:
-    /// it never changes.
+    /// CashToken hold.
     async fn without_cash_tokens(
         &self,
         chain: Chain,
         address: &str,
         mut balance: UtxoBalance,
     ) -> Result<UtxoBalance, ApiError> {
-        use futures::{StreamExt, TryStreamExt};
         if balance.confirmed_sats == 0 && balance.unconfirmed_sats == 0 {
             return Ok(balance);
         }
+        for (token, _) in self.cash_token_outputs(chain, address).await? {
+            if token.status.confirmed {
+                balance.confirmed_sats = balance
+                    .confirmed_sats
+                    .checked_sub(token.value)
+                    .or_decode("a balance less than an output it holds")?;
+            } else {
+                balance.unconfirmed_sats = i64::try_from(token.value)
+                    .ok()
+                    .and_then(|value| balance.unconfirmed_sats.checked_sub(value))
+                    .or_decode("an unconfirmed balance overflow")?;
+            }
+        }
+        Ok(balance)
+    }
+
+    /// The listed outputs of `address` carrying a CashToken, each with its
+    /// script field, token prefix first. Which do is read from their
+    /// transactions, each once: it never changes.
+    async fn cash_token_outputs(
+        &self,
+        chain: Chain,
+        address: &str,
+    ) -> Result<Vec<(Utxo, Vec<u8>)>, ApiError> {
+        use futures::{StreamExt, TryStreamExt};
         let mut listed: std::collections::BTreeMap<Txid, Vec<Utxo>> = Default::default();
         for utxo in self.fetch_utxos(address).await? {
             let txid = utxo
@@ -884,21 +933,21 @@ impl Adapter {
                 .map_err(|_| ApiError::decode("an invalid outpoint"))?;
             listed.entry(txid).or_default().push(utxo);
         }
-        let mut reads = futures::stream::iter(listed)
+        let outputs: Vec<Vec<(Utxo, Vec<u8>)>> = futures::stream::iter(listed)
             .map(|(txid, utxos)| async move {
                 let known = CASH_TOKEN_OUTPUTS.lock().get(&txid).cloned();
                 let carrying = match known {
                     Some(carrying) => carrying,
                     None => {
                         let raw = self.fetch_raw_transaction(txid).await?;
-                        let carrying: Vec<u32> = decode_transaction(chain, &raw, txid)?
+                        let carrying: Vec<(u32, Vec<u8>)> = decode_transaction(chain, &raw, txid)?
                             .output
-                            .iter()
+                            .into_iter()
                             .zip(0u32..)
                             .filter(|(output, _)| {
                                 output.script_pubkey.as_bytes().first() == Some(&PREFIX_TOKEN)
                             })
-                            .map(|(_, vout)| vout)
+                            .map(|(output, vout)| (vout, output.script_pubkey.into_bytes()))
                             .collect();
                         let mut known = CASH_TOKEN_OUTPUTS.lock();
                         if known.len() >= MAX_KNOWN_TRANSACTIONS {
@@ -911,27 +960,18 @@ impl Adapter {
                 Ok::<_, ApiError>(
                     utxos
                         .into_iter()
-                        .filter(|utxo| carrying.contains(&utxo.vout))
-                        .collect::<Vec<_>>(),
+                        .filter_map(|utxo| {
+                            let (_, field) =
+                                carrying.iter().find(|(vout, _)| *vout == utxo.vout)?;
+                            Some((utxo, field.clone()))
+                        })
+                        .collect(),
                 )
             })
-            .buffer_unordered(4);
-        while let Some(tokens) = reads.try_next().await? {
-            for token in tokens {
-                if token.status.confirmed {
-                    balance.confirmed_sats = balance
-                        .confirmed_sats
-                        .checked_sub(token.value)
-                        .or_decode("a balance less than an output it holds")?;
-                } else {
-                    balance.unconfirmed_sats = i64::try_from(token.value)
-                        .ok()
-                        .and_then(|value| balance.unconfirmed_sats.checked_sub(value))
-                        .or_decode("an unconfirmed balance overflow")?;
-                }
-            }
-        }
-        Ok(balance)
+            .buffer_unordered(4)
+            .try_collect()
+            .await?;
+        Ok(outputs.into_iter().flatten().collect())
     }
 
     /// [`UtxoClient::fetch_verified_outputs`] from this endpoint alone.
@@ -1164,15 +1204,11 @@ fn agreed_descendants(txid: Txid, walks: &[Vec<Descendant>], needed: usize) -> V
         .collect()
 }
 
-/// The first byte of the script field of a Bitcoin Cash output carrying a
-/// CashToken, before the token's category and amount and then the locking
-/// script (`PREFIX_TOKEN`, CHIP-2022-02).
-pub(crate) const PREFIX_TOKEN: u8 = 0xef;
-
-/// Which outputs of each transaction read so far carry a CashToken, so a
-/// refresh reads a coin's transaction only the first time it sees it.
+/// The outputs of each transaction read so far that carry a CashToken, by
+/// index and with their script field, so a refresh reads a coin's
+/// transaction only the first time it sees it.
 static CASH_TOKEN_OUTPUTS: std::sync::LazyLock<
-    parking_lot::Mutex<std::collections::HashMap<Txid, Vec<u32>>>,
+    parking_lot::Mutex<std::collections::HashMap<Txid, Vec<(u32, Vec<u8>)>>>,
 > = std::sync::LazyLock::new(Default::default);
 
 /// The most transactions [`CASH_TOKEN_OUTPUTS`] keeps before it starts over.

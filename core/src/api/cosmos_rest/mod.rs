@@ -1,7 +1,7 @@
 //! The Cosmos SDK REST adapter (the gRPC gateway a node serves): the node's
 //! network, an account's number and sequence, balances, gas prices,
-//! simulation, submission of a signed transaction, its status and an
-//! address's history.
+//! simulation, submission of a signed transaction, its status, an
+//! address's history and what it stakes.
 
 use std::sync::Arc;
 
@@ -16,6 +16,8 @@ use crate::registry::{Chain, CosmosFeeMarket, CosmosNetwork, CosmosTxSearch, Gas
 
 mod babylon;
 pub(crate) use babylon::*;
+mod staking;
+pub(crate) use staking::{CosmosStake, CosmosValidator};
 
 /// An account's number and its next sequence, which a sign document binds.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

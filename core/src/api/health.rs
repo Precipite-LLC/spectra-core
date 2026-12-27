@@ -107,6 +107,7 @@ fn reads(chain: Chain, endpoint: &Endpoint, capabilities: &[EndpointCapability])
         .collect(),
         TrongridV1 => vec![get(&format!("/{ZERO_TRON}"), "/data")],
         Nearblocks => vec![get("/stats", "/data/total_txns")],
+        Bcmr => vec![get("/api/status/latest-block/", "/height")],
         Fastnear => vec![get(
             "/v1/account/0000000000000000000000000000000000000000000000000000000000000000/staking",
             "/pools",

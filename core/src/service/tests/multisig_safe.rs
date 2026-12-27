@@ -1814,27 +1814,8 @@ fn shown(value: u128, data: Vec<u8>) -> Vec<MultisigOutput> {
 
 impl Wallets {
     async fn track_unlisted(&self, decimals: u32) {
-        use crate::store::state::StateCommand;
-        let _ = self
-            .service
-            .apply_state_command(StateCommand::RemoveCustomToken {
-                chain_id: CHAIN,
-                contract: UNLISTED.into(),
-            })
+        crate::service::multisig::record_tests::track(&self.service, CHAIN, UNLISTED, decimals)
             .await;
-        self.service
-            .apply_state_command(StateCommand::AddCustomToken {
-                standard: None,
-                chain_id: CHAIN,
-                symbol: "TEST".into(),
-                name: "Test".into(),
-                contract: UNLISTED.into(),
-                coingecko_id: String::new(),
-                coinpaprika_id: String::new(),
-                decimals: Some(decimals),
-            })
-            .await
-            .unwrap();
     }
 
     /// Read in a call to `to` that another owner wrote.

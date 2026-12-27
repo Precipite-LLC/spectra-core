@@ -413,7 +413,7 @@ impl WalletService {
         let client = self.sui_transfer_client(chain).await?;
         let prepared = crate::send::sui::prepare_any_transfer(
             &client,
-            chain,
+            Some(chain),
             sender,
             &request.to_address,
             protocol_u64(staged.amount)?,
@@ -458,7 +458,7 @@ impl WalletService {
             sent => {
                 crate::send::sui::prepare_any_transfer(
                     &client,
-                    chain,
+                    Some(chain),
                     address,
                     recipient.unwrap_or(address),
                     protocol_u64(sent)?,

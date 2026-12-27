@@ -22,6 +22,7 @@ blake2s_simd.opt-level = 3
 blake3.opt-level = 3
 bls12_381.opt-level = 3
 crypto-bigint.opt-level = 3
+cuprate-cryptonight-mirror.opt-level = 3
 curve25519-dalek.opt-level = 3
 ed25519-dalek.opt-level = 3
 elliptic-curve.opt-level = 3

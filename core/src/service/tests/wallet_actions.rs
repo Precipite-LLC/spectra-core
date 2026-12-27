@@ -10,7 +10,18 @@ async fn performs(service: &WalletService, wallet: &WalletState, action: WalletA
     let id = wallet.id.clone();
     let chain = wallet.chain_id;
     match action {
-        WalletAction::Send => service.send_identity_address(id, chain, None).await.is_ok(),
+        // It signs, or it is a view-only Monero wallet, whose sends another
+        // device signs from the outputs a scan finds.
+        WalletAction::Send => {
+            service
+                .send_identity_address(id.clone(), chain, None)
+                .await
+                .is_ok()
+                || service
+                    .export_monero_outputs(id)
+                    .await
+                    .is_err_and(|error| error.to_string().contains("Sync this Monero wallet first"))
+        }
         WalletAction::Receive => {
             matches!(service.receive_address(id, chain, false).await, Ok(Some(_)))
         }
@@ -28,6 +39,11 @@ async fn performs(service: &WalletService, wallet: &WalletState, action: WalletA
             .import_monero_key_images(id, Vec::new())
             .await
             .is_err_and(|error| error.to_string().contains("not a Monero key image file")),
+        // The file is read only once the wallet's spend key is.
+        WalletAction::SignOffline => service
+            .export_monero_key_images(id, Vec::new(), None)
+            .await
+            .is_err_and(|error| error.to_string().contains("not a Monero output file")),
         // A transaction ID is read only once the wallet's Monero keys are.
         WalletAction::Proofs => service
             .monero_transaction_proof(id, "zz".into(), String::new(), String::new())
@@ -234,31 +250,32 @@ fn position(action: WalletAction) -> usize {
         WalletAction::StakingRewards => 7,
         WalletAction::ScanBlocks => 8,
         WalletAction::ImportKeyImages => 9,
-        WalletAction::Proofs => 10,
-        WalletAction::Coins => 11,
-        WalletAction::HeldTokens => 12,
-        WalletAction::TokenApprovals => 13,
-        WalletAction::Nfts => 14,
-        WalletAction::Brc20Transfers => 15,
-        WalletAction::Dapps => 16,
-        WalletAction::DeploySafe => 17,
-        WalletAction::ShieldedFunds => 18,
-        WalletAction::MwebFunds => 19,
-        WalletAction::NetworkAccount => 20,
-        WalletAction::AccessKeys => 21,
-        WalletAction::TokenStorage => 22,
-        WalletAction::CoinObjects => 23,
-        WalletAction::TokenAccounts => 24,
-        WalletAction::TrustLines => 25,
-        WalletAction::GetTestCoins => 26,
-        WalletAction::SignMessage => 27,
-        WalletAction::VerifyMessage => 28,
-        WalletAction::AddToNetwork => 29,
-        WalletAction::Rename => 30,
-        WalletAction::RevealPhrase => 31,
-        WalletAction::RevealPassphrase => 32,
-        WalletAction::ExportKeys => 33,
-        WalletAction::Delete => 34,
+        WalletAction::SignOffline => 10,
+        WalletAction::Proofs => 11,
+        WalletAction::Coins => 12,
+        WalletAction::HeldTokens => 13,
+        WalletAction::TokenApprovals => 14,
+        WalletAction::Nfts => 15,
+        WalletAction::Brc20Transfers => 16,
+        WalletAction::Dapps => 17,
+        WalletAction::DeploySafe => 18,
+        WalletAction::ShieldedFunds => 19,
+        WalletAction::MwebFunds => 20,
+        WalletAction::NetworkAccount => 21,
+        WalletAction::AccessKeys => 22,
+        WalletAction::TokenStorage => 23,
+        WalletAction::CoinObjects => 24,
+        WalletAction::TokenAccounts => 25,
+        WalletAction::TrustLines => 26,
+        WalletAction::GetTestCoins => 27,
+        WalletAction::SignMessage => 28,
+        WalletAction::VerifyMessage => 29,
+        WalletAction::AddToNetwork => 30,
+        WalletAction::Rename => 31,
+        WalletAction::RevealPhrase => 32,
+        WalletAction::RevealPassphrase => 33,
+        WalletAction::ExportKeys => 34,
+        WalletAction::Delete => 35,
     }
 }
 

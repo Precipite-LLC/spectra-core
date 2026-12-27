@@ -150,7 +150,7 @@ pub fn staking_input_rules(
     chain: crate::registry::Chain,
     action: StakingAction,
 ) -> StakingInputRules {
-    use crate::registry::Chain;
+    use crate::registry::{Chain, StakingModel};
     // A Cardano stake key stakes everything it holds: no action takes an
     // amount.
     let amount_required = match chain {
@@ -160,7 +160,10 @@ pub fn staking_input_rules(
             action,
             StakingAction::ClaimRewards | StakingAction::DelegateVote
         ),
-        _ => false,
+        _ => {
+            chain.staking_model() == Some(StakingModel::CosmosDelegation)
+                && matches!(action, StakingAction::Stake | StakingAction::Unstake)
+        }
     };
     StakingInputRules {
         amount_required,

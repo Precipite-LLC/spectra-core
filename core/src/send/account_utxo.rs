@@ -12,7 +12,7 @@ use super::payload::SignedPayload;
 use super::stages::UtxoPreparedInput;
 use super::zcash::ZcashNetworkUpgrade;
 use crate::derivation::utxo_address::parse_utxo_address;
-use crate::registry::Chain;
+use crate::registry::{Chain, cash_token};
 use crate::send::error::SendError;
 
 /// How a network serializes and signs an account transfer.
@@ -143,16 +143,23 @@ impl PreparedAccountTransfer {
 
     /// The transfer's own arithmetic: inputs on distinct outpoints, each
     /// paying its source's script, and the inputs' total exactly the outputs'
-    /// plus the fee.
+    /// plus the fee; of CashTokens, which pay no fee, the inputs' exactly the
+    /// outputs', and no NFT.
     pub(crate) fn validate(&self) -> Result<(), SendError> {
         if self.inputs.is_empty() || self.outputs.is_empty() {
             return Err(SendError::Invalid(
                 "transfer must have inputs and outputs".into(),
             ));
         }
+        let carries_tokens = matches!(
+            self.protocol,
+            AccountProtocol::LegacyP2pkh {
+                hash: LegacyHash::ForkIdUtxos
+            }
+        );
         let mut outpoints = std::collections::HashSet::new();
         for input in &self.inputs {
-            if input.utxo.script_pubkey != input.source.script_pubkey
+            if !input.pays_source(carries_tokens)
                 || !outpoints.insert((&input.utxo.txid, input.utxo.vout))
             {
                 return Err(SendError::Invalid("Invalid prepared input".into()));
@@ -170,6 +177,28 @@ impl PreparedAccountTransfer {
             return Err(SendError::Invalid(
                 "Inputs do not pay the outputs and fee".into(),
             ));
+        }
+        // Consensus takes a transaction that pays out fewer CashTokens than it
+        // spends, which destroys them.
+        if carries_tokens {
+            let fields = |scripts: Vec<&[u8]>| cash_token::fungible_totals(scripts);
+            let spent = fields(
+                self.inputs
+                    .iter()
+                    .map(|input| input.utxo.script_pubkey.as_slice())
+                    .collect(),
+            );
+            let paid = fields(
+                self.outputs
+                    .iter()
+                    .map(|(script, _)| script.as_slice())
+                    .collect(),
+            );
+            if spent.is_none() || spent != paid {
+                return Err(SendError::Invalid(
+                    "The CashTokens spent are not all paid out".into(),
+                ));
+            }
         }
         // Exactly the silent payments' outputs wait for their keys, and only
         // Bitcoin's signer derives them.

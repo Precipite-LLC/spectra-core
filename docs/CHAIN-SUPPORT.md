@@ -1,6 +1,6 @@
 # Supported chain scope
 
-Spectra has 90 mainnets and 50 test networks. A chain entry identifies a
+Spectra has 90 mainnets and 56 test networks. A chain entry identifies a
 network; it does not promise every asset protocol or an address indexer. Chain
 facts live in `registry::Chain` and `core/data/chains.toml`, provider claims in
 `core/data/endpoints.toml`, and every operation refuses a missing capability
@@ -11,8 +11,8 @@ The [overview](#overview) shows what each network offers, and
 them. Then each network has its own section; networks that share one
 implementation (the UTXO, EVM, Substrate and Cosmos SDK networks) share one
 section, which names where each differs. A test network works as its mainnet
-does, bound to its own network, and never stakes; where it differs otherwise,
-its mainnet's section says so.
+does, bound to its own network, and stakes only where it is a Cosmos SDK
+network; where it differs otherwise, its mainnet's section says so.
 
 ## Overview
 
@@ -25,7 +25,7 @@ elsewhere a receiving wallet's code is the address alone.
 |---|---|---|---|---|---|---|---|
 | [Bitcoin](#bitcoin) | Testnet 3, Testnet 4, Signet | Runes, BRC-20, Ordinals inscriptions | P2WSH | [Babylon](#bitcoin-staking) | OP_RETURN text | P2PKH; BIP-322 | `bitcoin:` |
 | [Litecoin](#litecoin) | Testnet | — | P2WSH | — | — | P2PKH | `litecoin:` |
-| [Bitcoin Cash](#bitcoin-cash) | Testnet 3 | — | P2SH | — | — | P2PKH | `bitcoincash:` |
+| [Bitcoin Cash](#bitcoin-cash) | Testnet 3 | CashTokens | P2SH | — | — | P2PKH | `bitcoincash:` |
 | [BSV](#bsv) | Testnet | — | — | — | — | P2PKH | — |
 | [Bitcoin Gold](#bitcoin-gold) | — | — | — | — | — | P2PKH | — |
 | [Dogecoin](#dogecoin) | Testnet | — | P2SH | — | — | P2PKH | `dogecoin:` |
@@ -39,7 +39,7 @@ elsewhere a receiving wallet's code is the address alone.
 | [Decred](#decred) | Testnet 3 | — | — | — | — | — | — |
 | [Kaspa](#kaspa) | Testnet 10 | — | — | — | — | Schnorr | — |
 | [Monero](#monero) | Stagenet | — | — | — | — | `SigV2` | `monero:` |
-| [EVM networks](#evm-networks) (41) | 18 | ERC-20; ERC-721, ERC-1155 | Safe | — | — | EIP-191 | EIP-681 |
+| [EVM networks](#evm-networks) (41) | 24 | ERC-20; ERC-721, ERC-1155 | Safe | — | — | EIP-191 | EIP-681 |
 | [Solana](#solana) | Devnet | SPL, Token-2022 | — | stake accounts | — | `signMessage` | Solana Pay |
 | [Tron](#tron) | Nile | TRC-10, TRC-20 | permissions | — | — | TIP-191 | — |
 | [XRP Ledger](#xrp-ledger) | Testnet | trust lines | signer list | — | destination tag | — | `ripple:` |
@@ -54,7 +54,7 @@ elsewhere a receiving wallet's code is the address alone.
 | [Kusama Asset Hub](#substrate-networks) | — | — | — | — | — | `signRaw` | — |
 | [Astar](#substrate-networks) | — | — | — | — | — | `signRaw` | — |
 | [Bittensor](#substrate-networks) | — | — | `pallet-multisig` | — | — | `signRaw` | — |
-| [Cosmos SDK networks](#cosmos-sdk-networks) (13) | 3 | — | — | — | memo | — | — |
+| [Cosmos SDK networks](#cosmos-sdk-networks) (13) | 3 | — | — | [delegation](#cosmos-sdk-staking), except Babylon Genesis | memo | — | — |
 | [Algorand](#algorand) | TestNet | — | — | — | note | — | — |
 | [VeChainThor](#vechainthor) | Testnet | VIP-180 | — | — | — | — | — |
 | [Filecoin](#filecoin) | Calibration | — | — | — | — | — | — |
@@ -275,8 +275,11 @@ no expiration, has no such proof and stays pending until it is found. A session 
 and a TON order or Substrate transfer whose approval came to nothing takes
 another.
 
-Safe, Tron, XRP, Stellar, TON and Cardano accounts pay tokens the wallet
-tracks as well as the coin. The others pay the coin alone.
+An account pays the tokens the wallet tracks as well as the coin wherever its
+network has tokens. A UTXO account pays the coin alone, and on Bitcoin Cash its
+CashTokens too. A token whose network states other decimals for it than the
+wallet's list, which the amount is scaled by, is refused, except an issued asset
+of the XRP Ledger or Stellar, which has none of its own.
 
 A Safe's, a Tron, XRP or Stellar account's and a TON multisig's signers and
 thresholds are changed in a session of their own (`MultisigSignerChange`),
@@ -297,8 +300,9 @@ The overview names each network's scheme, and its section the details.
 ### Staking
 
 The Solana, Sui, Aptos, NEAR, Polkadot, Internet Computer and Cardano mainnets,
-and Bitcoin through Babylon, expose owned live positions and real transaction preparation, signing and
-explicit broadcast. Core derives each action from current ownership, stake and
+Bitcoin through Babylon, and every Cosmos SDK network but Babylon Genesis,
+test networks included, expose owned live positions and real transaction
+preparation, signing and explicit broadcast. Core derives each action from current ownership, stake and
 unlock state. Watch-only wallets cannot sign. Unknown yield or reward amounts
 remain unknown. Reviews include exact amounts, fees or fee budgets. Artifacts,
 signed payloads and execution receipts survive a restart; late UI reads cannot
@@ -996,17 +1000,36 @@ alone.
 
 **Addresses.** A wallet's address is legacy Base58 (`1…`). A recipient may be
 legacy or CashAddr, with or without its `bitcoincash:` or `bchtest:` prefix; a
-CashAddr is a 20-byte P2PKH or P2SH, and P2SH32 and token-aware types are
-refused.
+CashAddr is a 20-byte P2PKH or P2SH, plain or token-aware, and P2SH32 is
+refused. The token-aware form (`z…` or `r…`) names the same output and says
+that its owner's wallet knows CashTokens: it is what a wallet gives to be paid
+them (`token_receive_address`, `spectra wallet receive`).
 
 **Sends.** P2PKH under BIP-143 with `SIGHASH_FORKID` at fork id 0 and
 `SIGHASH_UTXOS` (hash type `0x61`, CHIP-2022-02), so each signature commits
 every output the transaction spends. Each output is read from its transaction,
 whose bytes hash to its txid, and one carrying a CashToken (its script behind
-the token prefix, CHIP-2022-02) is not spent, and the balance leaves out what
-it holds; the coins page shows it as carrying other assets. A scanned code that
-asks for a CashToken (CHIP PayPro's `c`, `f` or `n`) is refused, since plain
-BCH paid for it would be lost.
+the token prefix, CHIP-2022-02) is not spent by a payment of the coin, and the
+balance leaves out what it holds; the coins page shows it as carrying other
+assets. A scanned code that asks for a CashToken (CHIP PayPro's `c`, `f` or
+`n`) is refused, since plain BCH paid for it would be lost.
+
+**CashTokens.** A wallet's fungible CashTokens, named by their category, are
+read from the outputs at its addresses, each in its own transaction's bytes. An
+output that also holds an NFT is not counted and never spent, and an NFT is not
+listed. An output states no divisibility: a category's decimal places are read
+from the registry its issuer publishes (BCMR), through Paytaca's indexer of
+those registries, and a category with none, or whose registry gives it
+different places at different times, cannot be added to the token list. A send
+is paid only to a token-aware address, since another wallet would destroy the
+tokens with the first coin it spends. It spends the outputs holding the
+category, the most first, until they cover the amount, and the fee and what the
+outputs need from the coin; it pays the amount to the recipient and the rest
+back to the wallet, each in the least output the network relays with it.
+Consensus takes a transaction that pays out fewer tokens than it spends, which
+destroys the difference, so core refuses any whose tokens do not come out
+equal, category by category, when it builds, signs and reviews one. A send
+carries no memo, coin choice or further recipient.
 
 **Replay.** Bitcoin Cash, BSV and eCash were one chain to block 556,766, and
 Bitcoin Cash and eCash to block 661,647. A Bitcoin Cash wallet's send is valid
@@ -1033,9 +1056,13 @@ any of the three, nor theirs on it.
 
 **Multisig.** A `sh(sortedmulti(k, …))` descriptor, up to 15 keys; a spend is a
 BCHN PSBT (`SIGHASH_ALL|FORKID`: Bitcoin Cash Node completes no PSBT signed
-with `SIGHASH_UTXOS`). A custom Bitcoin Cash indexer cannot prove
-its network (Bitcoin Cash shares Bitcoin's genesis), so a session is submitted
-only through a catalog endpoint. Schnorr multisig signatures are not offered.
+with `SIGHASH_UTXOS`). A session is submitted, as a single key's send is,
+through a built-in endpoint or a custom one that serves Bitcoin Cash's own
+block at 661,648, where eCash split from it: the two share Bitcoin's genesis
+block. A session pays a CashToken by the same rules as a single key's send: each
+signature commits the token of the output it spends, the PSBT carries it in the
+spent output under input key 0, and a review names every token spent, paid and
+returned, refusing an NFT. Schnorr multisig signatures are not offered.
 
 ### BSV
 
@@ -1466,14 +1493,53 @@ from (a subaddress or an integrated address is refused). It scans with the view
 key alone and takes no password, but no key image is known without the spend
 key: its balance is what it received, and a spend made elsewhere does not lower
 it (`MoneroSyncStatus.spends_known` says so), nor does it record outgoing
-transfers. It cannot send. Importing a key image file the wallet's own
-software exports (monero-wallet-cli's `export_key_images`, which encrypts it
-under the view key and signs it with it) gives it what was spent: each key
-image whose signature holds for one of its outputs is kept, the wallet scans
-again, and once every output has its key image the balance and history are
-complete. A file for another wallet, one that is not a key image file, and an
-import into a wallet with its spend key are refused. Importing the wallet's
-phrase or spend key upgrades it in place and scans again with the spend key.
+transfers. Importing a key image file the wallet's own software exports
+(monero-wallet-cli's `export_key_images`, which encrypts it under the view key
+and signs it with it) gives it what was spent: each key image whose signature
+holds for one of its outputs is kept, the wallet scans again, and once every
+output has its key image the balance and history are complete. A file for
+another wallet, one that is not a key image file, and an import into a wallet
+with its spend key are refused. Importing the wallet's phrase or spend key
+upgrades it in place and scans again with the spend key.
+
+**Offline signing.** A view-only wallet sends through a device that holds the
+spend key and never connects, in wallet2's own files, so either side can be
+the official wallet. In the apps the view-only wallet has Send and Key Images,
+and the one with the spend key has Offline Signing; the CLI's commands are:
+
+| Step | View-only wallet | Wallet with the spend key | Official command |
+|---|---|---|---|
+| Outputs out | `wallet export-outputs` | | `export_outputs`, `import_outputs` |
+| Key images back | `wallet import-key-images` | `wallet export-key-images` | `export_key_images`, `import_key_images` |
+| Transaction out | `send build`, `send export-unsigned` | `wallet review-unsigned` | `transfer`, `sweep_all` |
+| Signature back | `send import-signed`, `send broadcast-signed` | `wallet sign-unsigned` | `sign_transfer`, `submit_transfer` |
+
+Each file is encrypted and signed with the view key, and one of another
+wallet, of another kind, changed or with bytes left over is refused.
+
+The spending side reads no chain: it goes by the file, and signs only what the
+file proves. The amounts and recipients shown add up to the outputs made and
+the fee, the change returns to the account spent from, each output spent is
+this wallet's, opens its commitment and stands where the ring says, and the
+transaction carries nothing but its keys and one encrypted payment ID. It is
+signed to the digest of the review, under the wallet's password, in the form
+Spectra's own sends have: CLSAG, Bulletproofs+ and rings of 16, with no unlock
+time. What the outputs in the ring's other places are, and what the network's
+fee is, only the view-only side can check.
+
+The view-only wallet takes back the signature of the send it exported and of
+no other: the same outputs in the same rings, the same number of outputs and
+the fee reviewed, every signature and range proof valid, and the change it
+asked for back in its own account. That the rest went to the recipients
+reviewed only the spending side can tell, so its review is the one to read. A
+signed file is taken once, after a scan, and holds what it spends as a send
+signed here does; it also names the key image of the change, so the balance
+stays complete. The transaction's key, which a payment proof to
+another address needs, stays with the wallet that signed.
+
+A payment with an integrated address beside another recipient is signed by
+Spectra but refused by the official wallet, which encrypts a payment ID only
+for a transaction of one recipient.
 
 **Proofs.** Spectra makes and checks wallet2's proofs, as
 monero-wallet-cli's `get_tx_proof`, `get_spend_proof` and `get_reserve_proof`
@@ -1515,7 +1581,7 @@ BNB Smart Chain, HyperEVM, Polygon PoS, Linea, Scroll, Mantle, Sei, Celo,
 Cronos EVM, opBNB, ZKsync Era, Sonic, Berachain, Unichain, Ink, X Layer,
 Plasma, Monad, World Chain, Kaia, XDC Network, Robinhood Chain, Kava EVM,
 Chiliz Chain, Stable, Arc, Manta Pacific, Metis Andromeda, Flare, Katana,
-MegaETH, Merlin Chain, peaq, Somnia and 0G, and their 18 test networks. The
+MegaETH, Merlin Chain, peaq, Somnia and 0G, and their 24 test networks. The
 [table below](#evm-network-differences) gives each network's differences from
 what this section says.
 
@@ -1550,21 +1616,23 @@ network's base-fee ceiling, and the max fee is twice it plus the tip. Up to
 three servers are asked, and the tip and the base fee are each the middle of
 three answers, the lower of two or the only one. The nonce is the highest two
 servers count, or the only one that answers. A gas estimate is padded by a
-fifth (7.5% on Monad, which charges the whole gas limit); a plain 21,000-gas
+fifth (7.5% on Monad and its testnet, which charge the whole gas limit); a plain 21,000-gas
 transfer is not padded.
 A network that takes only legacy transactions gets an EIP-155 transaction at
 `eth_gasPrice`, chosen as a tip is, which fills both reviewed fee fields, with
 no access list; a zero gas price, or one above the network's ceiling, is
 refused. The ceiling on a suggested tip or gas price is 500 gwei, the most
 go-ethereum's own oracle suggests, except where a network's history asks more:
-Cronos EVM, peaq and Sei 100,000 gwei; Chiliz Chain and Flare 50,000; 0G
-Galileo 20,000; XDC and Polygon PoS 10,000; Kaia, Mantle, Berachain, Monad,
-Polygon Amoy, Kava EVM and Mordor 5,000; Avalanche C-Chain, Arc and 0G 2,000
+Arc Testnet 500,000 gwei; Cronos EVM, peaq and Sei 100,000 gwei; Chiliz Chain
+and Flare 50,000; 0G Galileo 20,000; XDC and Polygon PoS 10,000; Kaia, Mantle,
+Berachain, Monad, Polygon Amoy, Kava EVM and Mordor 5,000; Avalanche C-Chain,
+Arc, 0G and Monad Testnet 2,000
 ([audits/networks](../audits/networks/evm-tips.json)). The ceiling on a base
 fee is ten times the highest the network's blocks have shown and at least 500
-gwei: Cronos EVM 2,000,000 gwei; Flare 500,000; Ethereum Sepolia 200,000;
-Ethereum, Avalanche C-Chain, HyperEVM, Polygon PoS and Cronos EVM Testnet
-100,000; Chiliz Chain and Polygon Amoy 50,000; Celo, Arc and Ethereum Hoodi
+gwei: Cronos EVM 2,000,000 gwei; Monad Testnet 1,000,000; Flare 500,000;
+Ethereum Sepolia 200,000; Ethereum, Avalanche C-Chain, HyperEVM, Polygon PoS
+and Cronos EVM Testnet 100,000; Chiliz Chain and Polygon Amoy 50,000; Arc
+Testnet, whose protocol bounds it there, 20,000; Celo, Arc and Ethereum Hoodi
 5,000; Monad, peaq, 0G, Arbitrum Sepolia and OP Sepolia 2,000; Sei, Sonic and
 Kaia, whose governance bounds it at 750, 1,000; every other network 500
 ([audits/networks](../audits/networks/evm-base-fees.json)). A rollup's data
@@ -1682,8 +1750,8 @@ listing there need a configured one.
 | Manta Pacific | — | EIP-1559 | Fjord bound and operator fee | — | History only |
 | MegaETH | — | EIP-1559 | Fjord bound and operator fee | — | Blockscout |
 | Katana | — | EIP-1559 | Fjord bound and operator fee | — | none |
-| opBNB | 1,001 wei | EIP-1559 | Fjord bound | — | none |
-| Metis Andromeda | — | legacy | Bedrock `getL1Fee` | METIS (`0xdead…0000`) | Blockscout |
+| opBNB, opBNB Testnet | 1,001 wei | EIP-1559 | Fjord bound | — | none |
+| Metis Andromeda, Metis Sepolia | — | legacy | Bedrock `getL1Fee` | METIS (`0xdead…0000`) | Blockscout |
 | Robinhood Chain | — | EIP-1559 | in gas (Arbitrum Orbit) | — | none |
 | Ethereum Classic, Mordor | — | legacy | — | — | Blockscout |
 | Kava EVM | — | legacy | — | — | none |
@@ -1694,14 +1762,15 @@ listing there need a configured one.
 | Flare, Somnia | — | EIP-1559 | — | — | Blockscout |
 | ZKsync Era, ZKsync Era Testnet | — | EIP-1559 | — | ETH (`0x…800a`) | ZKsync's explorer |
 | Chiliz Chain | 1 gwei | EIP-1559 | — | — | Blockscout |
-| Stable | — | EIP-1559 | — | USDT0 | none |
+| Stable, Stable Testnet | — | EIP-1559 | — | USDT0, at its own address on each | none |
 | Arc | — | EIP-1559 | — | USDC | none |
-| peaq | — | EIP-1559 | — | PEAQ (balances precompile) | none |
+| Arc Testnet | — | EIP-1559 | — | USDC | Blockscout |
+| peaq, peaq Agung | — | EIP-1559 | — | PEAQ (balances precompile) | none |
 | 0G | 4 gwei | EIP-1559 | — | — | 0G's explorer |
 | 0G Galileo | 2,000 gwei | EIP-1559 | — | — | 0G's explorer |
 | BNB testnet | 0.1 gwei | EIP-1559 | — | — | none |
 | BNB Smart Chain, HyperEVM, Polygon PoS, Linea, Sei, Cronos EVM, Sonic, Berachain, X Layer, Plasma, Monad, Kaia, XDC Network | — | EIP-1559 | — | — | none |
-| Polygon Amoy, HyperEVM Testnet, Linea Sepolia, Cronos EVM Testnet, Sonic Testnet, X Layer Testnet | — | EIP-1559 | — | — | none |
+| Polygon Amoy, HyperEVM Testnet, Linea Sepolia, Cronos EVM Testnet, Sonic Testnet, X Layer Testnet, Monad Testnet | — | EIP-1559 | — | — | none |
 
 ### ENS names
 
@@ -2649,7 +2718,12 @@ coin type it moved read from the transaction's balance changes, gas aside.
 `{"threshold", "publicKeys": [{"publicKey", "weight"}]}`, up to 10 Ed25519,
 secp256k1 or secp256r1 keys; Spectra's wallets sign with Ed25519, another
 member's signature is taken as data and verified, and one combined `MultiSig`
-signature reaches the network. A session's review states the last epoch that
+signature reaches the network. A token is paid out of the account's own coin
+objects of it. The transaction names those objects and not their type, so which
+token a session read from another member pays is what the network says the
+objects are, never what the member's file says; every object it spends has to
+be the account's, of that type and unchanged, before a signature and before
+submission. A session's review states the last epoch that
 can include it: the first that leaves a day to gather signatures, or as long as
 was asked for. It is neither signed nor sent after that epoch.
 
@@ -2712,7 +2786,8 @@ transactions, with fullnode network verification.
 "publicKeys": ["ed25519-pub-0x…", …]}`, up to 32 Ed25519 or uncompressed
 secp256k1 (`secp256k1-pub-0x…`) keys; Spectra's wallets sign with Ed25519,
 another member's signature is taken as data and verified, and one MultiKey
-authenticator is submitted as BCS. A session read from another member is
+authenticator is submitted as BCS. A coin or a fungible asset is paid by the
+call a single key's transfer makes, which names it. A session read from another member is
 refused when its transaction names another Aptos network's chain id. So is one
 carrying more than 20,000 gas units or more than 10,000 octas a unit; the
 review states the most a session pays, its gas times its price. The on-chain
@@ -3004,7 +3079,11 @@ offered.
 …]}`, of 2 to 100 signatories (the runtime's `MaxSignatories` read again) and a
 threshold of at least 2: each signatory's wallet submits its approval, and the
 approval meeting the threshold executes the call. A threshold of one is not
-offered. Each review
+offered. On the Asset Hubs the call can be an `Assets.transfer`, held to what a
+single key's is: refused where the asset or a holding is frozen, or where what
+is left, or what the recipient gets, would be below the minimum balance. What
+the account pays is checked when the session is built and again before the
+approval that executes it. Each review
 states what the next approval costs its signatory: the fee, quoted as an
 ordinary transfer's, and for the first approval the deposit the pallet reserves
 until the operation ends (`DepositBase` + threshold × `DepositFactor`, read
@@ -3158,10 +3237,45 @@ direction, and the cut moves to that block. The mark holds until a read reaches
 the end of the history on a node that keeps every block. A page past a node's
 last ends a direction.
 
-**Not offered.** Tokens (IBC denominations, CW-20s), staking and multisig. A
+### Cosmos SDK staking
+
+Every network above but Babylon Genesis, and the three test networks, stakes
+its own coin through the SDK's staking module. A stake is one `MsgDelegate` to
+a validator, an unstake one `MsgUndelegate` and a claim one
+`MsgWithdrawDelegatorReward`, each alone in a transaction with no memo that is
+priced, expires and is followed as a transfer is; a simulation of more than
+2,100,000 gas is refused.
+
+A position is what the account has at one validator: its delegation, what is
+unbonding and when the next of it returns, and the rewards earned, in whole
+units of the network's coin. The validators offered are the bonded ones that
+are not jailed, the largest first, and a stake with any other is refused. An
+unstake takes all or part of a delegation and is refused while the validator
+holds as many unbondings of the account as the network allows (`max_entries`).
+Unbonded coins return to the account by themselves, so nothing is withdrawn.
+
+A claim takes everything one validator owes, whatever it is when it lands. It
+is refused where the network pays the account's rewards to another address.
+Staking more with a validator, or unstaking from it, pays out its rewards too.
+Rewards in other coins (USDC on dYdX, several on Terra) come with the same
+payout and are not shown. What a review states is read again before signing:
+the validator, the delegation, the rewards, which may only have grown, and the
+balance.
+
+**Not offered.** Redelegation, a claim over several validators in one
+transaction, changing the address rewards go to and compounding.
+
+The messages are checked against CosmJS's, and the reads against every
+network's nodes ([audit](../audits/staking/README.md)).
+
+### What Cosmos SDK networks do not offer
+
+Tokens (IBC denominations, CW-20s) and multisig. A
 Babylon Genesis wallet signs and pays for the registration of a Bitcoin stake,
 claims what the stake earns ([Bitcoin staking](#bitcoin-staking)), and stakes
-no BABY of its own.
+no BABY of its own: Babylon queues a delegation in messages of its `epoching`
+module.
+
 Evidence is in [the 2026-11-24 audit](../audits/networks/notes.md#thirteen-cosmos-sdk-mainnets-2026-11-24),
 and for the test networks [the 2026-11-30 one](../audits/networks/notes.md#three-cosmos-sdk-test-networks-2026-11-30).
 

@@ -35,7 +35,7 @@ fn subaddress_spend_keys_are_wallet2_s() {
     // wallet2's own subaddresses, compiled by monero-ts.
     for network in subaddress_fixture()["networks"].as_array().unwrap() {
         let view = hex::decode(network["private_view_key"].as_str().unwrap()).unwrap();
-        let view: [u8; 32] = view.try_into().unwrap();
+        let view = Scalar::from_canonical_bytes(view.try_into().unwrap()).unwrap();
         let spend = curve25519_dalek::edwards::CompressedEdwardsY(
             hex::decode(network["public_spend_key"].as_str().unwrap())
                 .unwrap()
@@ -53,7 +53,7 @@ fn subaddress_spend_keys_are_wallet2_s() {
                 subaddress["encoded"].as_str().unwrap(),
             )
             .unwrap();
-            let derived = spend + &subaddress_secret(&view, index) * ED25519_BASEPOINT_TABLE;
+            let derived = spend + &proof::subaddress_secret(&view, index) * ED25519_BASEPOINT_TABLE;
             assert_eq!(
                 derived.compress().to_bytes(),
                 address.spend().compress().to_bytes(),
@@ -157,10 +157,12 @@ fn imported_key_images_find_their_outputs_wherever_the_file_lists_them() {
         .map(|(_, image, sig)| (*image, *sig))
         .collect();
     images.push((signed[0].1, signed[1].2));
-    let file = proof::SignedKeyImages {
+    let file = files::SignedKeyImages {
         offset: 1,
-        spend: [0; 32],
-        view: [0; 32],
+        account: files::Account {
+            spend: [0; 32],
+            view: [0; 32],
+        },
         images,
     };
     wallet.imported_key_images.clear();

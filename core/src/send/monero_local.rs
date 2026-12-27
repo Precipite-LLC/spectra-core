@@ -5,6 +5,7 @@ use crate::api::error::ApiError;
 use crate::api::monero_daemon_rpc::{self as rpc, BlockState, Daemon, DecoySource};
 use crate::derivation::monero::ViewKeys;
 use crate::send::error::SendError;
+use crate::send::monero_proof as proof;
 use monero_wallet::{
     OutputWithDecoys, Scanner, ViewPair, WalletOutput,
     address::{MoneroAddress, SubaddressIndex},
@@ -26,6 +27,10 @@ pub(crate) const LOOKAHEAD_ADDRESSES: u32 = 200;
 #[derive(Clone, Serialize, Deserialize, Zeroize, ZeroizeOnDrop)]
 pub(crate) struct LocalOutput {
     pub encoded: String,
+    /// The transaction key that derived it, its torsion cleared, in hex:
+    /// what the wallet that holds the spend key finds its key image with,
+    /// and what a reserve proof shows of it.
+    pub tx_key: String,
     /// `None` for a wallet scanned without its spend key, which cannot
     /// know it.
     pub key_image: Option<String>,
@@ -298,8 +303,8 @@ pub(crate) async fn scan(
     Ok(())
 }
 
-/// The key images of the outputs `inputs` spend, in hex.
-fn key_images(inputs: &[Input]) -> impl Iterator<Item = String> {
+/// The key images of the outputs `inputs` spend, in hex and their order.
+pub(crate) fn key_images(inputs: &[Input]) -> impl Iterator<Item = String> {
     inputs.iter().filter_map(|input| match input {
         Input::ToKey { key_image, .. } => Some(hex::encode(key_image.to_bytes())),
         Input::Gen(_) => None,
@@ -469,6 +474,47 @@ fn spendable_twin(held_spent: bool, held_amount: u64, found_amount: u64) -> Twin
     }
 }
 
+/// An output's subaddress index: its account, then the address within it;
+/// `(0, 0)` for the primary address.
+pub(crate) fn index_of(output: &WalletOutput) -> (u32, u32) {
+    output
+        .subaddress()
+        .map_or((0, 0), |index| (index.account(), index.address()))
+}
+
+/// The transaction key, its torsion cleared, that derived `output`, one the
+/// wallet of `keys` found in `block`: a main key of its transaction, else
+/// the output's additional key.
+fn deriving_key(
+    block: &ScannableBlock,
+    keys: &ViewKeys,
+    output: &WalletOutput,
+) -> Result<[u8; 32], SendError> {
+    let id = output.transaction();
+    let miner = block.block.miner_transaction();
+    let prefix = if miner.hash() == id {
+        miner.prefix()
+    } else {
+        std::iter::zip(&block.block.transactions, &block.transactions)
+            .find(|(hash, _)| **hash == id)
+            .map(|(_, tx)| tx.prefix())
+            .ok_or_else(|| ApiError::decode("Monero output of no transaction"))?
+    };
+    let tx_keys = proof::TransactionKeys::of(prefix)?;
+    let index = output.index_in_transaction();
+    let at = index_of(output);
+    let receiver = keys.address_at(at)?.spend().compress().to_bytes();
+    proof::derived_for(
+        &*keys.scalar()?,
+        &output.key().compress().to_bytes(),
+        index,
+        tx_keys.of_output(index),
+        &[(at, receiver)],
+    )
+    .map(|(tx_key, ..)| tx_key)
+    .ok_or_else(|| ApiError::decode("No transaction key derives this Monero output").into())
+}
+
 /// How many RingCT outputs `block` makes: all those of its version 2
 /// transactions, the miner's included.
 fn ringct_outputs(block: &ScannableBlock) -> u64 {
@@ -551,9 +597,7 @@ async fn scan_blocks(
                 }) {
                     continue;
                 }
-                let (account, address) = output
-                    .subaddress()
-                    .map_or((0, 0), |index| (index.account(), index.address()));
+                let (account, address) = index_of(&output);
                 let used = wallet.used_subaddresses.entry(account).or_insert(address);
                 *used = (*used).max(address);
                 found.push(output);
@@ -566,6 +610,7 @@ async fn scan_blocks(
             window = wider;
         }
         for output in found {
+            let tx_key = hex::encode(deriving_key(&block, &keys.view, &output)?);
             let image = match keys.spend.as_ref() {
                 Some(spend) => {
                     let offset: curve25519_dalek::scalar::Scalar = output.key_offset().into();
@@ -605,6 +650,7 @@ async fn scan_blocks(
                 None => {
                     wallet.outputs.push(LocalOutput {
                         encoded,
+                        tx_key,
                         key_image: image,
                         received_height: height,
                         spent: false,
@@ -622,6 +668,7 @@ async fn scan_blocks(
                         Twin::Held => 0,
                         Twin::Found { credit } => {
                             held.encoded = encoded;
+                            held.tx_key = tx_key;
                             held.received_height = height;
                             credit
                         }
@@ -679,7 +726,7 @@ pub(crate) struct MoneroPayment {
 pub(crate) const MAX_PAYMENTS: usize = 15;
 
 /// The ring size Monero's consensus requires.
-const RING: u8 = 16;
+pub(crate) const RING: u8 = 16;
 
 /// A ring member's offset as wide as one can be: a varint of 5 bytes,
 /// room for 2^35 outputs, which the chain is far from.
@@ -751,11 +798,6 @@ fn daemon_priority(priority: crate::send::FeePriority) -> FeePriority {
     }
 }
 
-/// The account an output belongs to; the primary address's is 0.
-fn account_of(output: &WalletOutput) -> u32 {
-    output.subaddress().map_or(0, |index| index.account())
-}
-
 /// The wallet's unlocked outputs by account, each account's largest first.
 pub(crate) fn accounts(
     wallet: &LocalWallet,
@@ -763,7 +805,7 @@ pub(crate) fn accounts(
     let mut accounts = std::collections::BTreeMap::<u32, Vec<WalletOutput>>::new();
     for output in wallet.unlocked()? {
         accounts
-            .entry(account_of(&output))
+            .entry(index_of(&output).0)
             .or_default()
             .push(output);
     }
@@ -786,7 +828,7 @@ fn total_paid(payments: &[(MoneroAddress, u64)]) -> u128 {
 }
 
 /// `payments` with their addresses parsed, as `chain`'s.
-fn addressed(
+pub(crate) fn addressed(
     chain: crate::registry::Chain,
     payments: &[MoneroPayment],
 ) -> Result<Vec<(MoneroAddress, u64)>, SendError> {
@@ -830,7 +872,7 @@ fn too_many_outputs() -> SendError {
 }
 
 /// A send's refusal for what monero-wallet refuses to build.
-fn refusal(error: monero_wallet::send::SendError) -> SendError {
+pub(crate) fn refusal(error: monero_wallet::send::SendError) -> SendError {
     use monero_wallet::send::SendError as Build;
     match error {
         Build::NotEnoughFunds { .. } => SendError::insufficient_funds(),
@@ -1271,8 +1313,11 @@ async fn build(
     let mut inputs = Vec::with_capacity(outputs.len());
     let mut images = Vec::with_capacity(outputs.len());
     for output in &outputs {
-        let image = key_image_of(wallet, output)
-            .ok_or_else(|| SendError::invalid("A view-only Monero wallet cannot spend."))?;
+        let image = key_image_of(wallet, output).ok_or_else(|| {
+            SendError::invalid(
+                "Import the key images of this wallet's outputs before spending them",
+            )
+        })?;
         images.push(image);
         inputs.push(rings.of(output, wallet.next_height - 1).await?);
     }
@@ -1328,6 +1373,10 @@ async fn build(
     }))
 }
 
+fn changed() -> SendError {
+    SendError::Invalid("Monero reviewed content changed".into())
+}
+
 impl PreparedMoneroTransaction {
     /// The transaction key `r` the plan's transaction is built with, and
     /// the `count` keys after it, which a transaction that carries
@@ -1366,18 +1415,39 @@ impl PreparedMoneroTransaction {
         Plan::read(&Zeroizing::new(hex::decode(&private.encoded)?))
     }
 
-    /// Sign the plan, refused unless it is what was reviewed. Only the
-    /// fields beside it are reviewed and bound to the stored send's digest,
-    /// so the transaction is built again from them, with the plan's rings
-    /// and the wallet's own change, and has to come out the same; and what
-    /// it spends has to be the outputs named and still held.
+    /// Sign the plan, refused unless it is what was reviewed
+    /// ([`Self::reviewed`]) and what it spends is what is named and still
+    /// held.
     pub(crate) fn sign(
         &self,
         private: &str,
         encryption_key: &[u8],
         wallet: &LocalWallet,
     ) -> Result<(String, String), SendError> {
-        let changed = || SendError::Invalid("Monero reviewed content changed".into());
+        self.refuse_unavailable(wallet)?;
+        let (spend, pair) = keys(private)?;
+        let Plan {
+            transaction: plan, ..
+        } = self.reviewed(wallet.chain_id, &pair, encryption_key)?;
+        let transaction = plan
+            .sign(&mut rand::rngs::OsRng, &spend)
+            .map_err(SendError::invalid)?;
+        let mut spent: Vec<String> = key_images(&transaction.prefix().inputs).collect();
+        let mut named = self.input_key_images.clone();
+        spent.sort_unstable();
+        named.sort_unstable();
+        if spent != named {
+            return Err(changed());
+        }
+        Ok((
+            hex::encode(transaction.serialize()),
+            hex::encode(transaction.hash()),
+        ))
+    }
+
+    /// Refuse unless `wallet` is the one the transaction was built from and
+    /// still holds every output it spends, unlocked.
+    pub(crate) fn refuse_unavailable(&self, wallet: &LocalWallet) -> Result<(), SendError> {
         if wallet.sender != self.sender {
             return Err(SendError::Invalid("Monero sender mismatch".into()));
         }
@@ -1395,37 +1465,32 @@ impl PreparedMoneroTransaction {
                 ));
             }
         }
-        let (spend, pair) = keys(private)?;
-        let Plan {
-            transaction: plan,
-            outgoing,
-            inputs,
-        } = self.plan(encryption_key)?;
+        Ok(())
+    }
+
+    /// The plan, refused unless it is what was reviewed. Only the fields
+    /// beside it are reviewed and bound to the stored send's digest, so the
+    /// transaction is built again from them, with the plan's rings and the
+    /// wallet's own change, and has to come out the same.
+    pub(crate) fn reviewed(
+        &self,
+        chain: crate::registry::Chain,
+        pair: &ViewPair,
+        encryption_key: &[u8],
+    ) -> Result<Plan, SendError> {
+        let plan = self.plan(encryption_key)?;
         let reviewed = signable(
-            outgoing,
-            inputs,
-            addressed(wallet.chain_id, &self.payments)?,
-            change_to(&pair, self.account),
-            plan.fee_rate(),
+            plan.outgoing.clone(),
+            plan.inputs.clone(),
+            addressed(chain, &self.payments)?,
+            change_to(pair, self.account),
+            plan.transaction.fee_rate(),
         )
         .map_err(|_| changed())?;
-        if reviewed != plan || reviewed.necessary_fee() != self.fee {
+        if reviewed != plan.transaction || reviewed.necessary_fee() != self.fee {
             return Err(changed());
         }
-        let transaction = plan
-            .sign(&mut rand::rngs::OsRng, &spend)
-            .map_err(SendError::invalid)?;
-        let mut spent: Vec<String> = key_images(&transaction.prefix().inputs).collect();
-        let mut named = self.input_key_images.clone();
-        spent.sort_unstable();
-        named.sort_unstable();
-        if spent != named {
-            return Err(changed());
-        }
-        Ok((
-            hex::encode(transaction.serialize()),
-            hex::encode(transaction.hash()),
-        ))
+        Ok(plan)
     }
 }
 

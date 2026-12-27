@@ -25,6 +25,14 @@ proofs (`OutProof` from the payer, `InProof` from a recipient), the spend
 proof of the payer's send, and reserve proofs of all it holds and of one
 account's amount.
 
+Two more wallets hold one seed made by the official wallet offline, one of
+them view-only and the other never online. The view-only one builds, the
+other signs, and what passes between them are monero-wallet-cli's files:
+Spectra watches while the official cold wallet signs, then the official
+view-only wallet watches while Spectra signs, a sweep with no change among
+them. A file of another transaction, a wrong digest and a second import are
+refused.
+
 Last, the daemon answers that it took a send and holds nothing of it. The
 wallet cancels it: the cancel spends the same output back to the wallet, the
 daemon takes it, and then refuses the send as a double spend. The send is
@@ -92,24 +100,44 @@ def regtest(monerod, directory):
                 process.kill(); process.wait()
 
 
+def daemon_flags(daemon):
+    """What the official wallet is started with to use `daemon`, or none."""
+    if daemon is None:
+        return ['--offline']
+    return ['--daemon-address', daemon.removeprefix('http://'), '--trusted-daemon',
+            '--allow-mismatched-daemon-version']
+
+
+def official_cli(monerod, directory, name, *command, daemon=None):
+    """One command of monero-wallet-cli on the closed wallet `name`: what it
+    prints."""
+    return subprocess.run([str(pathlib.Path(monerod).with_name('monero-wallet-cli')), *daemon_flags(daemon),
+                           '--wallet-file', str(directory / 'official' / name), '--password', '',
+                           '--shared-ringdb-dir', str(directory / 'cli-ringdb'),
+                           '--log-file', str(directory / 'cli.log'), *map(str, command)],
+                          stdin=subprocess.DEVNULL, capture_output=True, check=True, text=True, timeout=120).stdout
+
+
 @contextlib.contextmanager
 def official_wallet(monerod, directory, daemon):
     """The official wallet RPC shipped beside `monerod`, against the daemon,
     for the block's length: a function that calls one of its methods. It
     reads the chain with mainnet rules, which a regtest chain on hard fork
     16 from block 1 breaks, hence the mismatch allowed; its ring database is
-    kept in the scratch directory, never the user's."""
+    kept in the scratch directory, never the user's. Without a daemon it is
+    a cold wallet, which reaches none."""
+    network = daemon_flags(daemon)
+    name = 'official' if daemon else 'official-cold'
     with socket.socket() as port:
         port.bind(('127.0.0.1', 0))
         rpc_port = port.getsockname()[1]
     url = f'http://127.0.0.1:{rpc_port}'
-    with open(directory / 'official.log', 'w') as log:
-        process = subprocess.Popen([str(pathlib.Path(monerod).with_name('monero-wallet-rpc')),
-            '--allow-mismatched-daemon-version', '--shared-ringdb-dir', str(directory / 'ringdb'),
+    with open(directory / f'{name}.log', 'w') as log:
+        process = subprocess.Popen([str(pathlib.Path(monerod).with_name('monero-wallet-rpc')), *network,
+            '--shared-ringdb-dir', str(directory / f'{name}-ringdb'),
             '--wallet-dir', str(directory / 'official'), '--rpc-bind-ip', '127.0.0.1',
             '--rpc-bind-port', str(rpc_port), '--disable-rpc-login', '--non-interactive',
-            '--daemon-address', daemon.removeprefix('http://'), '--trusted-daemon',
-            '--log-file', str(directory / 'official-wallet.log')], stdout=log, stderr=log)
+            '--log-file', str(directory / f'{name}-wallet.log')], stdout=log, stderr=log)
         def call(method, **params):
             request = {'jsonrpc': '2.0', 'id': '0', 'method': method, 'params': params}
             answer = json.load(urllib.request.urlopen(url + '/json_rpc', json.dumps(request).encode(), timeout=120))
@@ -121,7 +149,7 @@ def official_wallet(monerod, directory, daemon):
                     call('get_version')
                     break
                 except OSError:
-                    assert process.poll() is None, (directory / 'official.log').read_text()
+                    assert process.poll() is None, (directory / f'{name}.log').read_text()
                     time.sleep(.1)
             else:
                 raise AssertionError('monero-wallet-rpc did not start')
@@ -147,11 +175,7 @@ def official_keys(monerod, directory, daemon, seed, name):
         official('store')
         official('close_wallet')
     path = directory / f'{name}.key-images'
-    subprocess.run([str(pathlib.Path(monerod).with_name('monero-wallet-cli')),
-                    '--wallet-file', str(directory / 'official' / name), '--password', '', '--offline',
-                    '--shared-ringdb-dir', str(directory / 'ringdb'), '--log-file', str(directory / 'cli.log'),
-                    'export_key_images', 'all', str(path)],
-                   stdin=subprocess.DEVNULL, capture_output=True, check=True, timeout=120)
+    official_cli(monerod, directory, name, 'export_key_images', 'all', path)
     return path, spend_key
 
 
@@ -333,6 +357,203 @@ def most_in_one(wallet, daemon, endpoint, address):
           f'({paid * 100 // spendable}% of its balance), and the daemon accepts that send')
 
 
+def cold_wallets(monerod, directory):
+    """A wallet the official wallet makes offline, as `cold` in its wallet
+    directory: its seed, its address, its view key, and three addresses of
+    others to pay — a subaddress, an integrated and a primary one."""
+    with official_wallet(monerod, directory, None) as cold:
+        cold('create_wallet', filename='payee', password='', language='English')
+        payees = [cold('create_address', account_index=0)['address'],
+                  cold('make_integrated_address')['integrated_address'], cold('get_address')['address']]
+        cold('close_wallet')
+        cold('create_wallet', filename='cold', password='', language='English')
+        keys = {kind: cold('query_key', key_type=kind)['key'] for kind in ('mnemonic', 'view_key')}
+        address = cold('get_address')['address']
+        cold('close_wallet')
+    return keys['mnemonic'], address, keys['view_key'], payees
+
+
+def paid_by_key(official, txid, tx_key, payments):
+    """The official wallet finds each payment with the transaction key."""
+    for target, amount in payments:
+        checked = official('check_tx_key', txid=txid, tx_key=tx_key, address=target)
+        assert checked['received'] == piconeros(amount), (checked, target, amount)
+
+
+def cold_signing(monerod, directory, daemon, endpoint, wallet, miner):
+    """Sends whose spend key stays offline, through monero-wallet-cli's
+    files: Spectra's view-only wallet with the official cold wallet, then the
+    official view-only wallet with Spectra's. `wallet` funds both and holds
+    unlocked funds at `miner`."""
+    seed, address, view, payees = cold_wallets(monerod, directory)
+    subaddress, integrated, primary = payees
+    files = directory / 'offline'
+    files.mkdir()
+
+    def mine(blocks):
+        rpc(daemon, 'generateblocks', {'wallet_address': miner, 'amount_of_blocks': blocks})
+
+    def in_pool(txid):
+        pool = json.load(urllib.request.urlopen(daemon + '/get_transaction_pool', b'{}', timeout=30))
+        assert txid in [tx['id_hash'] for tx in pool['transactions']], (txid, pool)
+
+    hot = Spectra(directory / 'hot', SCAN)
+    hot.run('wallet', 'watch', '--chain', 'monero', '--name', 'Hot', '--address', address,
+            '--view-key-env', 'SPECTRA_KEY', env={'SPECTRA_KEY': view})
+    hot.run('endpoints','add','--chain','monero','--api','monero-daemon-rpc','--capabilities','fee,broadcast,verification',endpoint)
+    # The signer has no endpoint of its own to reach.
+    cold = Spectra(directory / 'cold', SCAN, SPECTRA_SEED=seed, SPECTRA_PASSWORD='fixture-password')
+    cold.run('wallet', 'import', '--chain', 'monero', '--name', 'Cold')
+    receive = hot.run('send', 'sync-monero', 'Hot') and hot.run('wallet', 'receive', 'Hot')['address']
+
+    wallet.run('send', 'sync-monero', 'LocalXmr')
+    wallet.run('refresh', '--wallet', 'LocalXmr')
+    for paid in (('--to', address, '--amount', '3', '--pay', f'{receive}=2'), ('--to', receive, '--amount', '1')):
+        wallet.sign_and_broadcast(build_owned(wallet, 'LocalXmr', *paid), endpoint)
+    mine(11)
+
+    # Spectra watches, the official wallet signs.
+    held = hot.run('send', 'sync-monero', 'Hot')['sync']
+    assert held['unlocked_piconeros'] == 6 * PICONEROS and not held['spends_known'], held
+    hot.run('refresh', '--wallet', 'Hot')
+    outputs = files / 'spectra-outputs'
+    hot.run('wallet', 'export-outputs', 'Hot', '--out', outputs)
+    hot.fail('wallet', 'export-outputs', 'Hot', '--out', outputs)
+    cold.fail('wallet', 'export-outputs', 'Cold', '--out', files / 'none')
+    with official_wallet(monerod, directory, None) as official:
+        official('open_wallet', filename='cold', password='')
+        assert official('import_outputs', outputs_data_hex=outputs.read_bytes().hex())['num_imported'] == 3
+        official('close_wallet')
+    images = files / 'official-images'
+    official_cli(monerod, directory, 'cold', 'export_key_images', 'all', images)
+    imported = hot.run('wallet', 'import-key-images', 'Hot', '--file', images)['import']
+    assert imported['matched'] == imported['inFile'] == 3, imported
+    synced = hot.run('send', 'sync-monero', 'Hot')['sync']
+    assert synced['spends_known'] and synced['unlocked_piconeros'] == 6 * PICONEROS, synced
+    hot.run('refresh', '--wallet', 'Hot')
+
+    def built_and_exported(name, *paid):
+        """Spectra's view-only wallet builds a send of `paid`, twice, and
+        writes the first as `name`: the two artifacts, the file and the
+        fee."""
+        hot.run('refresh', '--wallet', 'Hot')
+        pay = ['--to', paid[0][0], '--amount', paid[0][1], *(word for target, amount in paid[1:]
+                                                             for word in ('--pay', f'{target}={amount}'))]
+        artifacts = [build_owned(hot, 'Hot', *pay) for _ in range(2)]
+        hot.run('send', 'export-unsigned', artifacts[0]['id'], '--out', files / name)
+        return artifacts, files / name, piconeros(artifacts[0]['review']['network_fee']['amount'])
+
+    def taken_back(artifacts, unsigned, signed, txid):
+        """Spectra's view-only wallet takes the signed file back for the send
+        it was made from and no other, once, and submits it."""
+        built, other = artifacts
+        hot.fail('send', 'import-signed', other['id'], '--file', signed)
+        hot.fail('send', 'import-signed', built['id'], '--file', unsigned)
+        taken = hot.run('send', 'import-signed', built['id'], '--file', signed)['artifact']
+        assert (taken['stage'], taken['transaction_hash']) == ('Signed', txid), taken
+        hot.fail('send', 'import-signed', built['id'], '--file', signed)
+        hot.fail('send', 'export-unsigned', built['id'], '--out', files / 'again')
+        hot.run('send', 'broadcast-signed', built['id'], '--endpoint', endpoint, '--yes')
+        in_pool(txid)
+        mine(11)
+        # The change came back with its key image: nothing more to import.
+        after = hot.run('send', 'sync-monero', 'Hot')['sync']
+        assert after['spends_known'], after
+        return after['unlocked_piconeros']
+
+    left, proofs = 6 * PICONEROS, []
+    for name, paid in (('two', [(subaddress, '3.5'), (primary, '0.25')]), ('integrated', [(integrated, '0.2')])):
+        artifacts, unsigned, fee = built_and_exported(f'spectra-{name}', *paid)
+        hot.fail('send', 'sign', artifacts[0]['id'], '--review-digest', artifacts[0]['review_digest'],
+                 '--endpoint', endpoint)
+        with official_wallet(monerod, directory, None) as official:
+            official('open_wallet', filename='cold', password='')
+            [described] = official('describe_transfer', unsigned_txset=unsigned.read_bytes().hex())['desc']
+            assert {row['address']: row['amount'] for row in described['recipients']} == \
+                {target: piconeros(amount) for target, amount in paid}, described
+            assert (described['fee'], described['amount_in'] - described['amount_out']) == (fee, fee), described
+            assert described['change_address'] == address, described
+            answer = official('sign_transfer', unsigned_txset=unsigned.read_bytes().hex(), get_tx_keys=True)
+            official('close_wallet')
+        signed = files / f'official-{name}'
+        signed.write_bytes(bytes.fromhex(answer['signed_txset']))
+        [txid], [tx_key] = answer['tx_hash_list'], answer['tx_key_list']
+        left -= sum(piconeros(amount) for _, amount in paid) + fee
+        assert taken_back(artifacts, unsigned, signed, txid) == left, (name, left)
+        proofs.append((txid, tx_key, paid))
+    # An integrated address beside another recipient, which the official
+    # wallet does not sign: Spectra on both sides.
+    paid = [(integrated, '0.2'), (subaddress, '0.1')]
+    artifacts, unsigned, fee = built_and_exported('spectra-both', *paid)
+    review = cold.run('wallet', 'review-unsigned', 'Cold', '--file', unsigned)['review']
+    signed = files / 'spectra-both-signed'
+    [made] = cold.run('wallet', 'sign-unsigned', 'Cold', '--file', unsigned, '--review-digest', review['reviewDigest'],
+                      '--out', signed)['transactions']
+    left -= piconeros('0.3') + fee
+    assert taken_back(artifacts, unsigned, signed, made['txid']) == left, left
+    proofs.append((made['txid'], made['txKey'], paid))
+
+    # The official wallet watches, Spectra signs.
+    with official_wallet(monerod, directory, daemon) as official:
+        official('generate_from_keys', filename='watch', password='', address=address, viewkey=view, restore_height=0)
+        official('refresh')
+        for proof in proofs:
+            paid_by_key(official, *proof)
+        outputs = files / 'official-outputs'
+        outputs.write_bytes(bytes.fromhex(official('export_outputs', all=True)['outputs_data_hex']))
+        official('store')
+        official('close_wallet')
+        images = files / 'spectra-images'
+        cold.run('wallet', 'export-key-images', 'Cold', '--outputs', outputs, '--out', images)
+        printed = official_cli(monerod, directory, 'watch', 'import_key_images', images, daemon=daemon)
+        assert 'Signed key images imported' in printed, printed
+        official('open_wallet', filename='watch', password='')
+        official('refresh')
+        assert official('get_balance')['unlocked_balance'] == left
+
+        def signed_by_spectra(answer, paid):
+            """The unsigned set of `answer`, reviewed and signed by Spectra,
+            submitted by the official wallet: its transaction key."""
+            sets = [files / f'watch-{len(paid)}-{paid[0][1]}-{kind}' for kind in ('unsigned', 'signed')]
+            sets[0].write_bytes(bytes.fromhex(answer['unsigned_txset']))
+            review = cold.run('wallet', 'review-unsigned', 'Cold', '--file', sets[0])['review']
+            [transaction] = review['transactions']
+            assert piconeros(transaction['fee']) == answer['fee'], (transaction, answer)
+            assert {row['address']: piconeros(row['amount']) for row in transaction['payments']} == \
+                {target: piconeros(amount) for target, amount in paid}, transaction
+            cold.fail('wallet', 'sign-unsigned', 'Cold', '--file', sets[0], '--review-digest', '0' * 64,
+                      '--out', sets[1])
+            signing = cold.run('wallet', 'sign-unsigned', 'Cold', '--file', sets[0],
+                               '--review-digest', review['reviewDigest'], '--out', sets[1])
+            [made] = signing['transactions']
+            submitted = official('submit_transfer', tx_data_hex=sets[1].read_bytes().hex())['tx_hash_list']
+            assert submitted == [made['txid']], (submitted, made)
+            in_pool(made['txid'])
+            mine(11)
+            official('refresh')
+            paid_by_key(official, made['txid'], made['txKey'], paid)
+            return transaction
+
+        for paid in [(subaddress, '0.7'), (primary, '0.05')], [(integrated, '0.1')]:
+            answer = official('transfer', destinations=[
+                {'address': target, 'amount': piconeros(amount)} for target, amount in paid])
+            transaction = signed_by_spectra(answer, paid)
+            assert piconeros(transaction['change']) > 0, transaction
+            left -= sum(piconeros(amount) for _, amount in paid) + answer['fee']
+            assert official('get_balance')['unlocked_balance'] == left
+        # Everything the account holds, with no change.
+        swept = official('sweep_all', address=subaddress)
+        [amount], [fee] = swept['amount_list'], swept['fee_list']
+        whole = f'{amount // PICONEROS}.{amount % PICONEROS:012}'
+        transaction = signed_by_spectra({'fee': fee, 'unsigned_txset': swept['unsigned_txset']},
+                                        [(subaddress, whole)])
+        assert piconeros(transaction['change']) == 0 and amount + fee == left, (transaction, left)
+        assert official('get_balance')['balance'] == 0
+    print('PASS: a Spectra view-only wallet paying through the official cold wallet, and an official view-only '
+          'wallet paying and sweeping through Spectra, each with the other\'s output, key image, unsigned and '
+          'signed files, and nothing but the reviewed transaction taken back')
+
+
 def withheld_then_cancelled(wallet, state, daemon, endpoint, address, receiver):
     """A send the daemon says it took and holds nothing of is cancelled, and
     fails once its cancel is ten blocks deep."""
@@ -405,7 +626,9 @@ if __name__ == '__main__':
         wallet.run('wallet', 'import', '--chain', 'monero', '--name', 'LocalXmr')
         wallet.run('endpoints','add','--chain','monero','--api','monero-daemon-rpc','--capabilities','fee,broadcast,verification',endpoint)
         address = wallet.run('send', 'identity', 'LocalXmr')['address']
-        rpc(daemon, 'generateblocks', {'wallet_address': address, 'amount_of_blocks': 180})
+        # The last 60 blocks' coinbases are locked and decoys are drawn mostly
+        # from the newest: at 180 blocks one ring in five ran out of draws.
+        rpc(daemon, 'generateblocks', {'wallet_address': address, 'amount_of_blocks': 380})
         synced = wallet.run('send', 'sync-monero', 'LocalXmr')['sync']
         assert synced['complete'] and synced['unlocked_piconeros'] > 0
         assert wallet.run('send', 'monero-status', 'LocalXmr')['sync'] == synced
@@ -524,5 +747,6 @@ if __name__ == '__main__':
               'upgrades in place, and the official spend key restoring the wallet and signing')
 
         payer_accounts(monerod, directory, daemon, endpoint, wallet, address, subaddress[(0, 1)])
+        cold_signing(monerod, directory, daemon, endpoint, wallet, address)
         most_in_one(wallet, daemon, endpoint, address)
         withheld_then_cancelled(wallet, proxy.state, daemon, endpoint, address, subaddress[(0, 1)])

@@ -9,6 +9,7 @@ use spectra_core::send::ethereum::{EvmCustomFeeConfiguration, EvmSendOverridesIn
 use spectra_core::service::OwnedReplacementDraft;
 
 use super::{ArtifactReport, BroadcastReport, MemoArgs, StoredSendsReport};
+use crate::cmd::wallet::monero;
 use crate::ctx::{Ctx, PasswordArgs, RegistrationPasswordArgs, WalletArg};
 use crate::error::{CliError, CliResult};
 use crate::out::{self, Out, Report};
@@ -60,6 +61,23 @@ pub struct SignArgs {
 }
 
 #[derive(Args)]
+pub struct ExportUnsignedArgs {
+    transaction_id: String,
+    /// Where to write the file; it must not exist.
+    #[arg(long, value_name = "PATH")]
+    out: String,
+}
+
+#[derive(Args)]
+pub struct ImportSignedArgs {
+    transaction_id: String,
+    /// The signed transaction: what `wallet sign-unsigned`, or
+    /// monero-wallet-cli's `sign_transfer`, wrote.
+    #[arg(long, value_name = "PATH")]
+    file: String,
+}
+
+#[derive(Args)]
 pub struct BroadcastArgs {
     transaction_id: String,
     #[arg(long, required = true)]
@@ -106,6 +124,23 @@ pub fn build(ctx: &Ctx, out: Out, args: BuildArgs) -> CliResult<()> {
         expires_at: args.expires_at,
         references: args.references,
     }))?;
+    out.report(&ArtifactReport { artifact })
+}
+
+pub fn export_unsigned(ctx: &Ctx, out: Out, args: ExportUnsignedArgs) -> CliResult<()> {
+    let file = ctx
+        .rt
+        .block_on(ctx.service()?.export_monero_unsigned(args.transaction_id))?;
+    monero::write(&args.out, &file)?;
+    out.report(&monero::FileReport { file: args.out })
+}
+
+pub fn import_signed(ctx: &Ctx, out: Out, args: ImportSignedArgs) -> CliResult<()> {
+    let file = monero::read(&args.file)?;
+    let artifact = ctx.rt.block_on(
+        ctx.service()?
+            .import_monero_signed(args.transaction_id, file),
+    )?;
     out.report(&ArtifactReport { artifact })
 }
 

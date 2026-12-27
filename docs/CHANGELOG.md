@@ -1,5 +1,145 @@
 # Changelog
 
+## Beta 306: Sign Monero sends on an offline device; hold and pay CashTokens; stake Cosmos coins; pay tokens from more multisig accounts
+
+- **Sui, Aptos and Asset Hub multisig accounts pay the tokens the wallet
+  tracks** (`multisig/sui.rs`, `multisig/aptos.rs`, `multisig/substrate.rs`,
+  `spectra multisig create --asset`; before: the network's own coin alone)
+  - A Sui session pays a `Coin<T>` out of the account's own objects of it. Its
+    bytes do not name the token, so the network does: a file that claims one is
+    refused, and so is a transaction whose objects are not all the account's, of
+    one type and unchanged.
+  - An Aptos session pays a coin type or a fungible asset, read back from the
+    call that is signed.
+  - A session on Polkadot or Westend Asset Hub pays by `Assets.transfer`, held
+    to what a single key's is.
+  - `MultisigAccount.pays_tokens` is true wherever the network has tokens; of
+    the UTXO accounts, on Bitcoin Cash alone.
+  - A Substrate session stored before this does not load.
+- **A multisig payment of a token on TON or Cardano is refused where the network
+  states other decimals for it than the wallet's list** (before: the list alone
+  scaled the amount, so a token added with the wrong decimals paid another one).
+  Every scheme but the XRP Ledger's now reads its amount in one place
+  (`WalletService::spent_units`).
+- **A multisig signer whose token list lacks the token a session pays can submit
+  it** (`multisig/mod.rs`; before: refused as paying nothing). The history names
+  that token by its id, in its smallest unit, as the review does.
+- **The approval that executes a Substrate multisig transfer is refused where the
+  recipient would hold less than the existential deposit** (before: checked only
+  when the session was built, so that approval paid its fee for nothing).
+- **Six EVM test networks: Stable Testnet, Arc Testnet, peaq Agung, Metis
+  Sepolia, Monad Testnet and opBNB Testnet** (`registry/evm.rs`, `core/data/`;
+  before: no test network ran what sets their mainnets apart)
+  - Each has two or three keyless nodes, an explorer and a faucet; Arc Testnet
+    and Metis Sepolia read history, tokens and NFTs from a built-in Blockscout.
+  - Stable Testnet's coin is behind an ERC-20 at its own address; the other
+    three with one have their mainnet's.
+  - Monad's gas buffer of 750 basis points is its test network's too, and
+    opBNB's tip floor of 1,001 wei.
+  - Arc Testnet's ceilings are 500,000 gwei on a tip and 20,000 on the base fee,
+    Monad Testnet's 2,000 and 1,000,000; the other four keep 500.
+- **Bitcoin Cash wallets and P2SH multisig accounts hold and pay fungible
+  CashTokens** (`send/cash_tokens.rs`, `registry/cash_token.rs`,
+  `service/send_stage/cash_tokens.rs`, `api/bcmr.rs`; before: refused)
+  - A payment goes to a token-aware address alone and keeps every other token
+    of the coins it spends; one that would destroy a token is refused, whoever
+    built it.
+  - An output that holds an NFT is never spent, by a token's payment or the
+    coin's.
+  - A token's decimal places come from Paytaca's index of the issuers'
+    registries, `bcmr.paytaca.com`. One with no registry, or whose registry
+    gives it different places at different times, cannot be added.
+  - `token_receive_address` gives an address in its token-aware form, and
+    `spectra wallet receive` prints it.
+  - The size a fee per kilobyte is paid on counts each output's own script
+    (before: 25 bytes for every one, two more than a P2SH output has).
+- **Cosmos SDK networks stake their coin through the SDK's own module**
+  (`staking/cosmos.rs`, `service/staking_cosmos.rs`,
+  `api/cosmos_rest/staking.rs`; before: none staked)
+  - Twelve mainnets do: Cosmos Hub, Celestia, dYdX, Terra, Kava, Injective,
+    Akash, Osmosis, Dymension, Saga, Allora and BandChain. So do the test
+    networks of Cosmos Hub, Osmosis and Injective, the first test networks that
+    stake. Babylon Genesis does not: it queues a delegation in another module.
+  - A position is what the account has at one validator, with stake, unstake and
+    a claim of its rewards; unbonded coins return by themselves.
+  - A stake with a validator that is jailed or outside the active set, an
+    unbonding past the network's limit and a claim whose rewards go to another
+    address are refused at the build and before signing.
+- **A claim of Bitcoin staking rewards on Babylon Genesis and a Cosmos stake are
+  priced by one function** (`send_stage/cosmos.rs`).
+- **A view-only Monero wallet sends through a device that holds its spend key and
+  never connects, in the official wallet's own files** (`send/monero_files.rs`,
+  `send/monero_offline.rs`, `service/monero_offline.rs`; before: it could not
+  send)
+  - `spectra wallet export-outputs`, `send export-unsigned` and
+    `send import-signed` are the view-only side; `wallet export-key-images`,
+    `wallet review-unsigned` and `wallet sign-unsigned` the side that signs.
+    Either can be the official wallet. A send is built once the outputs it
+    spends have their key images.
+  - The side that signs shows whom a file pays, its fee and its change, and signs
+    only that review; a file whose amounts, change, rings or data are not what it
+    states is refused.
+  - The view-only side takes back the signature of the send it exported, once,
+    and only with its change; it cannot see whom a signed file pays, which
+    `CHAIN-SUPPORT.md` says.
+  - Both apps do each step from their own pages: the service's six calls are
+    exported, `WalletAction::SignOffline` is offered to a wallet with the spend
+    key, and Send to a view-only one.
+  - `SendNextStep::SignOffline` is the next step of a send whose wallet holds no
+    spend key (before: `Sign`, which core then refused).
+- **`monero_regtest.py` mines 380 blocks before its first send** (before: 180, on
+  which one ring in five ran out of decoy draws and failed the run).
+- **Debug and test builds optimise the CryptoNight crate** (`Cargo.toml`), which
+  every Monero file's key goes through.
+- **A Monero scan cache this build cannot read is scanned again from the restore
+  height** (`service/monero_wallet.rs`; before: the wallet stayed unreadable).
+  The cache now keeps each output's transaction key, so every wallet scans again
+  once, and a reserve proof no longer asks a daemon for the transactions of the
+  outputs it covers.
+
+- Measured: 2026-12-26, the fifteen endpoints of the six test networks, read-only:
+  all answered what core reads (`audits/networks/`).
+- Measured: 2026-12-27, the Cosmos SDK networks' staking reads at 43 endpoints
+  and simulations of the three messages, read-only: 42 answered, one was down;
+  the most gas a message used was 420,729 against a limit of 2,100,000
+  (`audits/staking/`).
+- Measured: 2026-12-27, the official Monero v0.18.5.5 wallet and daemon on a
+  private regtest chain: sends signed offline both ways round, by the official
+  wallet for Spectra and by Spectra for it, were all mined
+  (`tests/acceptance/monero_regtest.py`).
+- Measured: 2026-12-27, development machine, core's Monero tests with the
+  CryptoNight crate optimised in debug builds: 126 s → 19 s.
+- Tests: 51 new, and the acceptance suites `staking_cosmos.py`,
+  `send_cash_tokens.py` and `monero_offline.py`
+  - Multisig tokens 10: bytes other than each network's own SDK's, a token other
+    than the one the objects are, an object spent since the session was built, a
+    token with other decimals or more of it than is held, a session offered on a
+    network without tokens, and a submission by a signer who does not track the
+    token.
+  - Substrate approvals 1: one that executes a transfer the runtime would refuse.
+  - CashTokens 19: a prefix or address other than the specification's, bytes
+    other than libauth's, a token burnt by a payment of it or of the coin, an NFT
+    spent, and a wallet that offers more than it can send.
+  - Cosmos staking 8: an action the network would refuse, a stake that changed
+    after its review, and a network whose staking is not the SDK's.
+  - Monero offline signing 13: files other than the official wallet's, a
+    transaction that does not say what it does, a signature for another send or
+    without its change, a step taken by the wrong kind of wallet, a scan cache
+    of another shape, and a view-only wallet offered no send or asked to sign
+    one itself.
+- Docs: `CHAIN-SUPPORT.md` (overview, multisig accounts, staking, Bitcoin Cash,
+  EVM networks, Sui, Aptos, Substrate networks, Monero, Cosmos SDK networks),
+  `ARCHITECTURE.md` (ownership, core module boundaries), `OPEN-ITEMS.md` (Monero
+  offline signing and the EVM test networks removed; multisig tokens and staking
+  narrowed to what is left), `tests/README.md`, `audits/` (endpoints, explorers,
+  faucets, networks, security, staking).
+- Total: 115 .rs files changed (18 new), +9,164 −1,267 lines; eight vector
+  generators (1 new) and nine .py acceptance files (3 new) changed; data files:
+  `core/data/` (5 changed), `strings/` (3 changed), nine test fixtures
+  (`cash-tokens.json` and `monero-offline.json` new), `audits/` (6 changed) and
+  `Cargo.toml`; dependencies unchanged; `cargo test` passing 2,764 → 2,815, and
+  104 → 107 in `make test-cli`.
+
 ## Beta 305: Change multisig signers and pay their tokens; deploy Safes; send BRC-20 tokens; sign more for dApps
 
 - **A multisig account's signers and thresholds can be changed** on a Safe, a

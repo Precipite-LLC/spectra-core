@@ -1,16 +1,21 @@
-//! A Sui multisig account's sessions: a SUI transfer from the account's
-//! address with its members' signatures, gathered as data (Sui's own
-//! serialized signatures) and combined into one `MultiSig` signature once
-//! their weights meet the threshold. The policy is the wallet's own, from
-//! which its address derives; the gas objects the transfer pays with and the
-//! network's epoch are read again before a signature and before execution,
-//! so a session whose gas the account spent elsewhere, or whose last epoch
-//! has ended, is refused rather than signed.
+//! A Sui multisig account's sessions: a transfer of SUI or of a token from
+//! the account's address with its members' signatures, gathered as data
+//! (Sui's own serialized signatures) and combined into one `MultiSig`
+//! signature once their weights meet the threshold. The policy is the
+//! wallet's own, from which its address derives; the objects the transfer
+//! spends and the network's epoch are read again before a signature and
+//! before execution, so a session whose objects the account spent elsewhere,
+//! or whose last epoch has ended, is refused rather than signed.
+//!
+//! The transaction names a token's objects and not what they are, so the
+//! network says which token a session pays: when it is built here, and when
+//! it is read from another member, whose word for it is never taken.
 use super::*;
 use super::{
     MultisigAccount, MultisigOutput, MultisigPermission, MultisigScheme, MultisigSigner,
     MultisigSpend, SessionBody, SessionReview, StoredSession,
 };
+use crate::api::sui_graphql::SUI_COIN_TYPE;
 use crate::derivation::sui_multisig::{SuiMultisig, SuiScheme};
 use crate::send::payload::SignedPayload;
 use crate::send::sui_multisig::{self as sui, MemberSignature};
@@ -33,6 +38,17 @@ const EPOCH_SECS: u64 = 24 * 60 * 60;
 pub(crate) struct SuiSession {
     pub transaction: String,
     pub signatures: Vec<String>,
+    /// The type of the objects the transfer pays with, as the network named
+    /// it when the session was built or read. `None` where the gas coin pays.
+    pub coin_type: Option<String>,
+}
+
+/// What one member hands the next.
+#[derive(Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct Shared {
+    transaction: String,
+    signatures: Vec<String>,
 }
 
 fn policy(wallet: &WalletState) -> Result<SuiMultisig, SpectraBridgeError> {
@@ -57,16 +73,25 @@ fn members(policy: &SuiMultisig, signed: &[usize]) -> Vec<MultisigSigner> {
         .collect()
 }
 
+fn transaction_bytes(text: &str) -> Result<Vec<u8>, SpectraBridgeError> {
+    STANDARD
+        .decode(text.trim())
+        .map_err(|_| SpectraBridgeError::invalid("Not a Sui transaction."))
+}
+
 /// The session's transfer and its verified signatures.
 fn read(
     wallet: &WalletState,
     session: &SuiSession,
 ) -> Result<(SuiMultisig, Vec<u8>, sui::SuiTransfer, Vec<MemberSignature>), SpectraBridgeError> {
     let policy = policy(wallet)?;
-    let bytes = STANDARD
-        .decode(session.transaction.trim())
-        .map_err(|_| SpectraBridgeError::invalid("Not a Sui transaction."))?;
+    let bytes = transaction_bytes(&session.transaction)?;
     let transfer = sui::decode(&bytes)?;
+    if transfer.tokens.is_empty() != session.coin_type.is_none() {
+        return Err(SpectraBridgeError::failure(
+            "The session does not say which coin it pays",
+        ));
+    }
     if format!("0x{}", hex::encode(transfer.sender)) != policy.address() {
         return Err(SpectraBridgeError::invalid(
             "This transaction spends another account.",
@@ -99,7 +124,10 @@ pub(super) fn review(
             value: transfer.amount.to_string(),
             is_change: false,
             data: None,
-            asset: None,
+            asset: session
+                .coin_type
+                .clone()
+                .filter(|coin_type| coin_type != SUI_COIN_TYPE),
             memo: None,
             ..Default::default()
         }],
@@ -108,7 +136,10 @@ pub(super) fn review(
         expires_at: None,
         expires_at_height: transfer.last_epoch,
         complete: weight >= u64::from(policy.threshold),
-        data: serde_json::to_string(session)?,
+        data: serde_json::to_string(&Shared {
+            transaction: session.transaction.clone(),
+            signatures: session.signatures.clone(),
+        })?,
     })
 }
 
@@ -127,7 +158,7 @@ pub(super) fn account(wallet: &WalletState) -> Result<MultisigAccount, SpectraBr
         }],
         warnings: Vec::new(),
         submission: MultisigScheme::SuiMultisig.submission(),
-        pays_tokens: MultisigScheme::SuiMultisig.pays_tokens(),
+        pays_tokens: MultisigScheme::SuiMultisig.pays_tokens(wallet.chain_id),
         signer_rules: MultisigScheme::SuiMultisig.signer_rules(),
         signer_sets: Vec::new(),
         signer_wallet_ids: Vec::new(),
@@ -159,13 +190,14 @@ impl WalletService {
         Ok(client)
     }
 
-    /// The transfer can still land: its last epoch has not ended, and every
-    /// gas object it pays with is still the account's, at the version and
-    /// digest the transaction names.
+    /// The transfer can still land, paying `coin_type`: its last epoch has
+    /// not ended, and every object it spends is still the account's, of the
+    /// coin it is spent as, at the version and digest the transaction names.
     async fn sui_unchanged(
         &self,
         wallet: &WalletState,
         transfer: &sui::SuiTransfer,
+        coin_type: Option<&str>,
     ) -> Result<(), SpectraBridgeError> {
         let client = self.sui_verified_client(wallet.chain_id).await?;
         if let Some(last) = transfer.last_epoch
@@ -175,29 +207,34 @@ impl WalletService {
                 "The transaction's expiration has passed; build it again.",
             ));
         }
-        let owned = crate::send::sui::owned_coins(
-            &client,
-            &policy(wallet)?.address(),
-            "0x2::sui::SUI",
-            256,
-        )
-        .await?;
-        for (id, version, digest) in &transfer.gas {
-            if !owned
-                .iter()
-                .any(|coin| coin.id == *id && coin.version == *version && coin.digest == *digest)
-            {
-                return Err(SpectraBridgeError::invalid(
-                    "A gas object the transaction pays with was spent or changed; build it again.",
-                ));
-            }
+        let account = policy(wallet)?.address();
+        let holds = async |coin_type: &str, objects: &[sui::ObjectRef]| {
+            let owned = crate::send::sui::owned_coins(&client, &account, coin_type, 256).await?;
+            Ok::<_, SpectraBridgeError>(objects.iter().all(|(id, version, digest)| {
+                owned.iter().any(|coin| {
+                    coin.id == *id && coin.version == *version && coin.digest == *digest
+                })
+            }))
+        };
+        if !holds(SUI_COIN_TYPE, &transfer.gas).await? {
+            return Err(SpectraBridgeError::invalid(
+                "A gas object the transaction pays with was spent or changed; build it again.",
+            ));
+        }
+        if let Some(coin_type) = coin_type
+            && !holds(coin_type, &transfer.tokens).await?
+        {
+            return Err(SpectraBridgeError::invalid(
+                "A coin object the transaction pays with was spent or changed; build it again.",
+            ));
         }
         Ok(())
     }
 
-    /// A SUI transfer from the account, its gas its own largest coins,
-    /// gathering signatures for at least `spend.expires_in_secs`, or a day,
-    /// to the end of an epoch.
+    /// A transfer from the account of SUI, or of the token `spend` names, one
+    /// of the wallet's token list, out of its own coin objects, gathering
+    /// signatures for at least `spend.expires_in_secs`, or a day, to the end
+    /// of an epoch.
     pub(super) async fn create_sui(
         &self,
         wallet: &WalletState,
@@ -211,52 +248,88 @@ impl WalletService {
                 [chain.chain_display_name(), to],
             ));
         }
-        let mist = crate::amount::decimal::to_units(
-            spend.amount.trim(),
-            u32::from(chain.native_decimals()),
-        )
-        .and_then(|units| u64::try_from(units).ok())
-        .filter(|units| *units > 0)
-        .ok_or_else(|| SpectraBridgeError::invalid("Invalid amount"))?;
+        let (token, units) = self.spent_units(wallet, spend).await?;
+        let amount =
+            u64::try_from(units).map_err(|_| SpectraBridgeError::invalid("Invalid amount"))?;
+        let coin_type = token.and_then(|token| {
+            crate::catalog::tokens::normalize_token_identifier(Some(token.contract), chain)
+        });
         let epochs = spend
             .expires_in_secs
             .map_or(1, |secs| secs.div_ceil(EPOCH_SECS).max(1));
         let client = self.sui_verified_client(chain).await?;
-        let prepared = crate::send::sui::prepare_native_transfer(
+        let prepared = crate::send::sui::prepare_any_transfer(
             &client,
+            None,
             &policy(wallet)?.address(),
             to,
-            mist,
+            amount,
             GAS_BUDGET,
+            coin_type.as_deref(),
             self.sui_last_epoch(chain, epochs).await?,
-            None,
         )
         .await?;
         Ok(SessionBody::Sui(SuiSession {
             transaction: STANDARD.encode(&prepared.bytes),
             signatures: Vec::new(),
+            coin_type,
         }))
     }
 
+    /// The type of the objects `transfer` pays with, `None` where the gas
+    /// coin pays: that of the first, by the network, which every other has
+    /// to be of too ([`Self::sui_unchanged`]).
+    async fn sui_coin_paid(
+        &self,
+        wallet: &WalletState,
+        transfer: &sui::SuiTransfer,
+    ) -> Result<Option<String>, SpectraBridgeError> {
+        let Some((id, _, _)) = transfer.tokens.first() else {
+            return Ok(None);
+        };
+        let coin_type = self
+            .sui_verified_client(wallet.chain_id)
+            .await?
+            .owned_coin_type(
+                &format!("0x{}", hex::encode(id)),
+                &policy(wallet)?.address(),
+            )
+            .await?;
+        self.sui_unchanged(wallet, transfer, Some(&coin_type))
+            .await?;
+        Ok(Some(coin_type))
+    }
+
     /// A session another member wrote: refused unless it spends from this
-    /// account, each signature a member's. A copy of a transaction an open
-    /// session holds joins it.
-    pub(super) fn import_sui(
+    /// account, each signature a member's, and, where it pays a token, the
+    /// account still holds the objects it pays with. A copy of a transaction
+    /// an open session holds joins it.
+    pub(super) async fn import_sui(
         &self,
         wallet: &WalletState,
         open: Vec<StoredSession>,
         data: &str,
     ) -> Result<StoredSession, SpectraBridgeError> {
-        let incoming: SuiSession = serde_json::from_str(data)
+        let shared: Shared = serde_json::from_str(data)
             .map_err(|_| SpectraBridgeError::invalid("Not a Sui multisig session."))?;
-        let (policy, bytes, _, signatures) = read(wallet, &incoming)?;
-        for mut stored in open {
-            let SessionBody::Sui(held) = &stored.body else {
-                continue;
-            };
-            if STANDARD.decode(held.transaction.trim()).ok().as_deref() != Some(bytes.as_slice()) {
-                continue;
-            }
+        let bytes = transaction_bytes(&shared.transaction)?;
+        let held = open.into_iter().find(|stored| {
+            matches!(&stored.body, SessionBody::Sui(held)
+                if transaction_bytes(&held.transaction).is_ok_and(|held| held == bytes))
+        });
+        let coin_type = match held.as_ref().map(|stored| &stored.body) {
+            Some(SessionBody::Sui(held)) => held.coin_type.clone(),
+            _ => self.sui_coin_paid(wallet, &sui::decode(&bytes)?).await?,
+        };
+        let incoming = SuiSession {
+            transaction: shared.transaction,
+            signatures: shared.signatures,
+            coin_type,
+        };
+        let (policy, _, _, signatures) = read(wallet, &incoming)?;
+        if let Some(mut stored) = held
+            && let SessionBody::Sui(held) = &stored.body
+        {
             let (_, _, _, mut known) = read(wallet, held)?;
             let mut merged = held.clone();
             for (signature, serialized) in signatures.iter().zip(&incoming.signatures) {
@@ -294,7 +367,8 @@ impl WalletService {
             ));
         }
         let (policy, bytes, transfer, signatures) = read(wallet, session)?;
-        self.sui_unchanged(wallet, &transfer).await?;
+        self.sui_unchanged(wallet, &transfer, session.coin_type.as_deref())
+            .await?;
         let identity = self
             .resolve_send_identity(
                 wallet.chain_id,
@@ -352,7 +426,8 @@ impl WalletService {
         session: &SuiSession,
     ) -> Result<(SignedPayload, String), SpectraBridgeError> {
         let (_, bytes, transfer, _) = read(wallet, session)?;
-        self.sui_unchanged(wallet, &transfer).await?;
+        self.sui_unchanged(wallet, &transfer, session.coin_type.as_deref())
+            .await?;
         let (transaction, signature) = Self::finalize_sui(wallet, session)?;
         Ok((
             SignedPayload::Sui {

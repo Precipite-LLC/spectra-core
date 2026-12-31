@@ -40,8 +40,8 @@ test-cli:
 # target/core-apple/; copy that directory to the app repository's root. The
 # minimums are spectra-apple's deployment targets. PROFILE (dev or release)
 # and PLATFORMS (a subset of `ios ios-sim macos`) pass through to the script.
-IPHONEOS_DEPLOYMENT_TARGET ?= 26.0
-MACOSX_DEPLOYMENT_TARGET ?= 26.0
+IPHONEOS_DEPLOYMENT_TARGET ?= 17.0
+MACOSX_DEPLOYMENT_TARGET ?= 14.0
 
 apple:
 	IPHONEOS_DEPLOYMENT_TARGET="$(IPHONEOS_DEPLOYMENT_TARGET)" \

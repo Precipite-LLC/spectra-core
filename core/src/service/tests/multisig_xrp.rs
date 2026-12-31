@@ -338,6 +338,16 @@ async fn the_signer_list_and_a_disabled_master_key_read_from_either_api_version(
     }
 }
 
+/// A signer list alone takes nothing from the account's own key: only a
+/// disabled master key does.
+#[tokio::test]
+async fn an_account_whose_master_key_is_disabled_needs_other_keys() {
+    let (service, _server, live, _database) = wallets(false).await;
+    assert!(service.wallet_needs_other_keys("p0".into()).await.unwrap());
+    live.lock().unwrap().flags = 0;
+    assert!(!service.wallet_needs_other_keys("p0".into()).await.unwrap());
+}
+
 #[tokio::test]
 async fn an_ordinary_send_is_refused_before_it_is_built_once_the_master_key_is_disabled() {
     let (service, _server, live, _database) = wallets(false).await;

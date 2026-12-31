@@ -80,6 +80,17 @@ if __name__ == '__main__':
             signer.run('wallet', 'import', '--chain', 'tron', '--name', 'Signer', '--no-password',
                        '--private-key-env', 'KEY', env={'KEY': KEYS[key]['private_key']})
 
+        # The account's own key opens it and no longer spends from it alone: its
+        # receive page says so, and the signer's does not.
+        given = spectra / 'given'
+        given.run('endpoints', 'add', '--chain', 'tron', '--api', 'tron-http', '--capabilities', 'verification',
+                  node.url)
+        given.run('endpoints', 'custom-only', '--chain', 'tron', 'true')
+        given.run('wallet', 'import', '--chain', 'tron', '--name', 'Handed over', '--no-password',
+                  '--private-key-env', 'KEY', env={'KEY': KEYS[0]['private_key']})
+        assert given.run('wallet', 'receive', 'Handed over')['needs_other_keys'] is True
+        assert a.run('wallet', 'receive', 'Signer')['needs_other_keys'] is False
+
         # P1 builds the session and signs; P2 signs P1's copy.
         created = a.run('multisig', 'create', 'Account', '--to', FIXTURE['recipient'], '--amount', '1')['session']
         by_p1 = a.sign(created, 'Signer')

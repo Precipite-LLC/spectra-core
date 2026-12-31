@@ -22,14 +22,14 @@ fn history_sort_key(payload: &TransactionRecord) -> f64 {
     }
 }
 
-/// Whether a stored send on `chain` is one that `counts`, by its asset key,
+/// The recipient of a stored send on `chain` that `counts`, by its asset key,
 /// amount and recipient. Reads those of this chain's sends alone, up to the
 /// first that does.
-pub(crate) fn history_any_send(
+pub(crate) fn history_find_recipient(
     database: &WalletDatabase,
     chain: crate::registry::Chain,
     counts: impl Fn(&str, &str, &str) -> bool,
-) -> Result<bool, DbError> {
+) -> Result<Option<String>, DbError> {
     with_conn(database, |conn| {
         let mut stmt = conn
             .prepare_cached(
@@ -42,11 +42,12 @@ pub(crate) fn history_any_send(
         let mut rows = stmt.query(params![chain]).map_err(DbError::from)?;
         while let Some(row) = rows.next().map_err(DbError::from)? {
             let field = |column: usize| row.get::<_, String>(column).map_err(DbError::from);
-            if counts(&field(0)?, &field(1)?, &field(2)?) {
-                return Ok(true);
+            let recipient = field(2)?;
+            if counts(&field(0)?, &field(1)?, &recipient) {
+                return Ok(Some(recipient));
             }
         }
-        Ok(false)
+        Ok(None)
     })
 }
 

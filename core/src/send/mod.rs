@@ -4,6 +4,7 @@ pub mod ethereum;
 mod evm_overrides;
 pub mod flow;
 pub mod keys;
+pub mod lookalike;
 pub mod message;
 
 pub mod payload;

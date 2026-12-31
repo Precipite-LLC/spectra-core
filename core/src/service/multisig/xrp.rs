@@ -83,13 +83,6 @@ impl XrpOwnKeys {
     }
 }
 
-fn account_address(wallet: &WalletState) -> Result<String, SpectraBridgeError> {
-    Ok(wallet
-        .address_on(wallet.chain_id)
-        .ok_or_else(|| SpectraBridgeError::failure("Wallet has no address on this network"))?
-        .to_string())
-}
-
 fn signers(entries: &[(String, u64)], signed: &[String]) -> Vec<MultisigSigner> {
     entries
         .iter()
@@ -483,7 +476,7 @@ fn joined(held: XrpSignatures, read: &XrpSignatures) -> XrpSignatures {
 }
 
 impl WalletService {
-    async fn xrp_policy(
+    pub(super) async fn xrp_policy(
         &self,
         chain: Chain,
         address: &str,

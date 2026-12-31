@@ -187,6 +187,18 @@ of a listed token counts as having paid one, not a payment received from the
 address, a transfer of nothing to it, nor a transfer an unlisted token's
 contract records.
 
+A new address made to be taken for a known one warns of that instead, and
+names the known one: a contact, one of the user's own wallets, or an address
+they paid before (`send/lookalike.rs`). Two addresses look alike when at least
+three characters match at each end and seven at both together, in either case,
+past what every address of the format begins with; one shorter than 20
+characters is read whole and is never held to look like another. Every
+recipient of a payment to several is held against what the user knows. A
+front end asks for the comparison before it builds, and a build's review
+repeats the warning. A quote also says when a new address is paid a quarter or
+more of the holding on a main network (`RecipientCheck.large_first_payment`),
+which is when a front end asks whether someone told the user to send.
+
 A stored transfer is read back only as it was reviewed. Each time one is
 read, to show, list, sign or broadcast it, core derives from its prepared
 transaction what it pays (the recipient, the amount, the asset or token,
@@ -294,6 +306,17 @@ for good, whether a wallet on this device is among them, and what the network
 adds, such as a key that goes on signing alone. A network where the account's
 address derives from its signers has no such change: other signers make another
 account.
+
+A wallet imported from a key that no longer controls its account shows funds it
+cannot move, which is how a phrase handed out as bait works. On Tron, the XRP
+Ledger and Stellar, where an account can be handed to other keys, core reads
+whether the wallet's key alone still pays from it (`wallet_needs_other_keys`):
+a Tron permission that covers a transfer and that the key meets by itself, an
+XRP Ledger master key that is not disabled, a Stellar signer that weighs the
+payment threshold. Where it does not, a front end warns before it shows the
+address to receive at, which only the owner of a multisig account should fund.
+A watched address is not asked about, and a network that does not answer
+leaves the address as it is.
 
 The overview names each network's scheme, and its section the details.
 

@@ -2,6 +2,7 @@
 //! figures are worth, from owned state.
 use crate::error::SpectraBridgeError;
 use crate::registry::Chain;
+use crate::send::lookalike::{KnownAddress, KnownAddressHolder, looks_alike};
 use crate::service::WalletService;
 
 #[uniffi::export(async_runtime = "tokio")]
@@ -79,8 +80,9 @@ impl WalletService {
 }
 
 /// A send to one of the user's own wallets is not to a stranger. Its review
-/// asks to confirm the self-send; "a new destination with no history" beside
-/// that said the opposite about the same address, so it goes.
+/// asks to confirm the self-send; "a new destination with no history", or one
+/// that only looks like a known one, says the opposite about the same
+/// address, so it goes.
 pub(super) fn without_new_address_for_self_send(
     warnings: Vec<crate::send::flow::HighRiskSendWarning>,
     is_self_send: bool,
@@ -90,7 +92,13 @@ pub(super) fn without_new_address_for_self_send(
     }
     warnings
         .into_iter()
-        .filter(|warning| !matches!(warning, crate::send::flow::HighRiskSendWarning::NewAddress))
+        .filter(|warning| {
+            !matches!(
+                warning,
+                crate::send::flow::HighRiskSendWarning::NewAddress
+                    | crate::send::flow::HighRiskSendWarning::Lookalike { .. }
+            )
+        })
         .collect()
 }
 
@@ -134,6 +142,10 @@ impl WalletService {
             .has_paid(chain_id, &destination_address)
             .await
             .unwrap_or(false);
+        let lookalike = self
+            .known_lookalike(chain_id, &destination_address)
+            .await
+            .unwrap_or_default();
 
         crate::send::flow::evaluate_high_risk_send_reasons(crate::send::flow::HighRiskSendRequest {
             chain_id,
@@ -146,6 +158,7 @@ impl WalletService {
             wallet_chain_id,
             address_book_entries,
             paid_before,
+            lookalike,
         })
     }
 
@@ -327,6 +340,7 @@ impl WalletService {
                 })
                 .collect(),
             paid_before: self.has_paid(chain, &request.to_address).await?,
+            lookalike: self.known_lookalike(chain, &request.to_address).await?,
         });
         let recipient_warnings = if chain.is_evm() {
             let recipient_has_code = self
@@ -353,8 +367,10 @@ impl WalletService {
             Vec::new()
         };
         let own_address = self.is_own_address(chain, &request.to_address).await?;
+        let mut warnings = without_new_address_for_self_send(warnings, own_address);
+        warnings.extend(self.further_lookalikes(request).await?);
         Ok(crate::send::stages::SendArtifactReview::of_transfer(
-            without_new_address_for_self_send(warnings, own_address),
+            warnings,
             recipient_warnings,
             own_address,
         ))
@@ -376,6 +392,22 @@ impl WalletService {
     /// the wallet's signature or its allowance.
     async fn has_paid(&self, chain: Chain, address: &str) -> Result<bool, SpectraBridgeError> {
         use crate::send::flow::account_spelling;
+        let recipient = account_spelling(chain, address);
+        Ok(self
+            .paid_recipient(chain, move |paid| {
+                account_spelling(chain, paid) == recipient
+            })
+            .await?
+            .is_some())
+    }
+
+    /// The first address the user's wallets have paid on `chain`, by the rule
+    /// of [`Self::has_paid`], that `matches`.
+    async fn paid_recipient(
+        &self,
+        chain: Chain,
+        matches: impl Fn(&str) -> bool + Send + 'static,
+    ) -> Result<Option<String>, SpectraBridgeError> {
         let mut assets: std::collections::HashSet<String> = self
             .wallet_state
             .read()
@@ -385,16 +417,91 @@ impl WalletService {
             .map(|entry| entry.token.deployment_id.clone())
             .collect();
         assets.extend(crate::catalog::tokens::deployment_id_for(chain, None));
-        let recipient = account_spelling(chain, address);
         let database = self.bound_database().await?;
         Ok(tokio::task::spawn_blocking(move || {
-            crate::wallet_db::history_any_send(&database, chain, |asset, amount, paid| {
-                assets.contains(asset)
-                    && !crate::amount::decimal::is_zero(amount)
-                    && account_spelling(chain, paid) == recipient
+            crate::wallet_db::history_find_recipient(&database, chain, |asset, amount, paid| {
+                assets.contains(asset) && !crate::amount::decimal::is_zero(amount) && matches(paid)
             })
         })
         .await??)
+    }
+
+    /// The address the user knows on `chain` that `address` looks like: a
+    /// contact's, else one of their wallets', else one their wallets have
+    /// paid. `None` where `address` is itself one they know.
+    async fn known_lookalike(
+        &self,
+        chain: Chain,
+        address: &str,
+    ) -> Result<Option<KnownAddress>, SpectraBridgeError> {
+        use crate::send::flow::account_spelling;
+        let state = self.app_state().await;
+        let contacts = state
+            .address_book
+            .iter()
+            .filter(|entry| entry.chain_id == chain)
+            .map(|entry| {
+                let name = entry.name.clone();
+                (entry.address.as_str(), KnownAddressHolder::Contact { name })
+            });
+        let wallets = state.wallets.iter().filter_map(|wallet| {
+            let name = wallet.name.clone();
+            Some((
+                wallet.address_on(chain)?,
+                KnownAddressHolder::Wallet { name },
+            ))
+        });
+        let account = account_spelling(chain, address);
+        let mut lookalike = None;
+        for (known, holder) in contacts.chain(wallets) {
+            if account_spelling(chain, known) == account {
+                return Ok(None);
+            }
+            if lookalike.is_none() && looks_alike(chain, known, address) {
+                lookalike = Some(KnownAddress {
+                    address: known.to_string(),
+                    holder,
+                });
+            }
+        }
+        if lookalike.is_none() {
+            let typed = address.to_string();
+            lookalike = self
+                .paid_recipient(chain, move |paid| looks_alike(chain, paid, &typed))
+                .await?
+                .map(|address| KnownAddress {
+                    address,
+                    holder: KnownAddressHolder::PaidBefore,
+                });
+        }
+        if lookalike.is_none()
+            || self.has_paid(chain, address).await?
+            || self.is_own_address(chain, address).await?
+        {
+            return Ok(None);
+        }
+        Ok(lookalike)
+    }
+
+    /// The recipients `request` pays after its first that look like an
+    /// address the user knows.
+    pub(super) async fn further_lookalikes(
+        &self,
+        request: &crate::send::SendExecutionRequest,
+    ) -> Result<Vec<crate::send::flow::HighRiskSendWarning>, SpectraBridgeError> {
+        let mut found = Vec::new();
+        for payment in &request.additional_payments {
+            if let Some(known) = self
+                .known_lookalike(request.chain_id, &payment.address)
+                .await?
+            {
+                found.push(crate::send::flow::HighRiskSendWarning::Lookalike {
+                    address: payment.address.clone(),
+                    known,
+                });
+            }
+        }
+        Ok(found)
     }
 }
 
@@ -503,6 +610,13 @@ mod self_send_warning_tests {
     fn a_self_send_is_not_a_new_destination() {
         let warnings = vec![
             HighRiskSendWarning::NewAddress,
+            HighRiskSendWarning::Lookalike {
+                address: "0xa".into(),
+                known: crate::send::lookalike::KnownAddress {
+                    address: "0xb".into(),
+                    holder: crate::send::lookalike::KnownAddressHolder::PaidBefore,
+                },
+            },
             HighRiskSendWarning::LargeSend {
                 percent: 50,
                 symbol: "ETH".into(),

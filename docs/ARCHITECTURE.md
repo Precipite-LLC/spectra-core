@@ -19,7 +19,7 @@ supports and [OPEN-ITEMS.md](OPEN-ITEMS.md) remaining work.
 | `cli/` | Argument parsing, password prompting and each command's report, as text or `--json` |
 | `icons/crypto/` | The SVG library the apps draw coins and tokens with, each mark on a disc, one file per token artwork name in the catalog |
 | `icons/chain/` | The SVG library the apps draw chains and wallets with, each mark on a rounded square, one file per mainnet named by its id and one per testnet that does not draw its mainnet's |
-| `icons/appicon/` | The app icon's sources, which each app exports into its own app icon assets |
+| `icons/appicon/` | The app icon's sources: an Icon Composer document for spectra-apple, and SVGs for spectra-android's launcher icon and for dApps |
 | `strings/` | The string tables both apps read, one per locale, with the manifest naming the locales |
 | `scripts/` | Source-check, icon and runtime-data tools |
 | `tests/` | CLI acceptance suites on one harness (`tests/acceptance/`) and independent SDK test-data generators (`tests/vectors/`) |
@@ -67,6 +67,15 @@ repository's `docs/ARCHITECTURE.md`:
 [spectra-apple's](https://github.com/Precipite-LLC/spectra-apple/blob/main/docs/ARCHITECTURE.md)
 and
 [spectra-android's](https://github.com/Precipite-LLC/spectra-android/blob/main/docs/ARCHITECTURE.md).
+
+The terms of use are on the website alone, and an app links to them in its own
+language (`terms.url` in the string tables). Which version the user accepted,
+and when, is resident state (`StateCommand::AcceptTerms`);
+`CommittedState.asks_for_terms` is true until the current version is accepted,
+and an app shows nothing of itself before that. No reset clears the acceptance,
+and the CLI asks for none. A new version on the website that affects the user's
+rights raises `TERMS_VERSION` (`store/state.rs`) with it, so that everyone is
+asked again.
 
 `ResidentState` holds small resident collections. Unbounded history is a separate
 queryable store so changing a setting does not clone every transaction.
@@ -510,7 +519,8 @@ when broken, since a broken embedded file is a build defect.
   `service/multisig/mod.rs` owns the records, the `multisig_sessions` table
   and the dispatch; each scheme's rules are in its
   `service/multisig/<scheme>.rs` child, which reads the network again before
-  a signature or a submission. `signer_change.rs` there holds what every
+  a signature or a submission. `control.rs` there says whether an account's own
+  key still pays from it alone. `signer_change.rs` there holds what every
   change of a signer set is checked by, and how two sets are compared for its
   review. `submit_recorded` there is the one way a
   session's transaction, or the approval that executes it, is sent: under a

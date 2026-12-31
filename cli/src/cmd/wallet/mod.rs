@@ -382,6 +382,38 @@ fn render_words(seed_phrase: &str) {
     }
 }
 
+/// Printed above `what` wherever a command prints a secret that spends a
+/// wallet's funds: a person being talked into handing theirs over reads it
+/// first.
+fn render_scam_warning(what: &str) {
+    println!();
+    println!(
+        "  {} {}",
+        out::accent("!").bold(),
+        format!("no one from Spectra will ever ask for your {what}").bold()
+    );
+    println!(
+        "    whoever asks for it is almost certainly a scammer: never send it to anyone or type \
+         it into a website"
+    );
+    println!();
+}
+
+/// Printed after an import: a phrase or key with money showing behind it is
+/// handed out to have its finder pay into an account they cannot spend from.
+fn render_foreign_secret_warning() {
+    println!();
+    println!(
+        "  {} {}",
+        out::accent("!").bold(),
+        "use this wallet only if its phrase or key is your own".bold()
+    );
+    println!(
+        "    one that someone sent you or that you found online is a trap: you cannot move the \
+         money it shows, and what you send there is taken"
+    );
+}
+
 /// The warning under anything secret a command prints.
 fn render_secret_warning() {
     println!();

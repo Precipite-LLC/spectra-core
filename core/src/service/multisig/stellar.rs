@@ -304,13 +304,6 @@ fn policy_change(
     }
 }
 
-fn account_address(wallet: &WalletState) -> Result<String, SpectraBridgeError> {
-    Ok(wallet
-        .address_on(wallet.chain_id)
-        .ok_or_else(|| SpectraBridgeError::failure("Wallet has no address on this network"))?
-        .to_string())
-}
-
 fn signer_views(signers: &StellarSigners, signed: &[String]) -> Vec<MultisigSigner> {
     signers
         .keys
@@ -400,7 +393,7 @@ pub(super) fn review(
 }
 
 impl WalletService {
-    async fn stellar_signers(
+    pub(super) async fn stellar_signers(
         &self,
         chain: Chain,
         address: &str,

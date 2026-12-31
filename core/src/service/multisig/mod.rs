@@ -27,6 +27,7 @@ use crate::wallet_db::MultisigSessionRow;
 
 mod aptos;
 mod cardano;
+mod control;
 mod psbt;
 mod safe;
 mod signer_change;
@@ -41,6 +42,14 @@ pub use self::signer_change::{
     MultisigPermissionChange, MultisigPolicyChange, MultisigSignerChange, MultisigSignerRules,
     MultisigSignerWeight, MultisigSignerWeightChange,
 };
+
+/// The wallet's address on its network.
+fn account_address(wallet: &WalletState) -> Result<String, SpectraBridgeError> {
+    Ok(wallet
+        .address_on(wallet.chain_id)
+        .ok_or_else(|| SpectraBridgeError::failure("Wallet has no address on this network"))?
+        .to_string())
+}
 
 /// How an account's signatures combine.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, uniffi::Enum)]

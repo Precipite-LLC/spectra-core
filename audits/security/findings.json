@@ -633,7 +633,7 @@
   {
    "id": "CORE-TD10",
    "area": "Secrets, derivation, amounts and the send flow",
-   "finding": "Every send preflight loads the whole history to find the addresses already paid. A quote now asks the database whether one address was paid (`history_any_send` in `core/src/wallet_db/history.rs`).",
+   "finding": "Every send preflight loads the whole history to find the addresses already paid. A quote now asks the database whether one address was paid (`history_find_recipient` in `core/src/wallet_db/history.rs`).",
    "where": [
     "core/src/service/send_preflight.rs",
     "core/src/wallet_db/history.rs"
@@ -1191,7 +1191,7 @@
   {
    "id": "DEST-TD5",
    "area": "Destination validation, payment codes and the FFI surface",
-   "finding": "The new-address check loads the whole history table on every quote to answer whether the wallet has paid one address (`paid_addresses` in `core/src/service/send_preflight.rs`). A quote now asks the database whether one address was paid on one network (`history_any_send` in `core/src/wallet_db/history.rs`).",
+   "finding": "The new-address check loads the whole history table on every quote to answer whether the wallet has paid one address (`paid_addresses` in `core/src/service/send_preflight.rs`). A quote now asks the database whether one address was paid on one network (`history_find_recipient` in `core/src/wallet_db/history.rs`).",
    "where": [
     "core/src/service/send_preflight.rs",
     "core/src/wallet_db/history.rs"

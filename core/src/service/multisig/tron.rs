@@ -81,13 +81,6 @@ pub(crate) struct TronSession {
     pub signatures: Vec<String>,
 }
 
-fn account_address(wallet: &WalletState) -> Result<String, SpectraBridgeError> {
-    Ok(wallet
-        .address_on(wallet.chain_id)
-        .ok_or_else(|| SpectraBridgeError::failure("Wallet has no address on this network"))?
-        .to_string())
-}
-
 /// The contract types an active permission covers, by name, for display.
 fn covered(permission: &TronPermission) -> Vec<String> {
     if permission.operations.is_none() {
@@ -484,7 +477,7 @@ impl WalletService {
         Ok(reviewed)
     }
 
-    async fn tron_policy(
+    pub(super) async fn tron_policy(
         &self,
         chain: Chain,
         address: &str,

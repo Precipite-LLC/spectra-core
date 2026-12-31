@@ -247,6 +247,9 @@ pub struct HighRiskSendRequest {
     pub address_book_entries: Vec<HighRiskChainAddress>,
     /// Whether the user's wallets have paid the destination on this network.
     pub paid_before: bool,
+    /// The address the user knows that the destination looks like, where it
+    /// is neither that address nor any other they know.
+    pub lookalike: Option<super::lookalike::KnownAddress>,
 }
 
 /// A reason a send looks risky. Front ends word each one; which ones exist,
@@ -264,6 +267,12 @@ pub enum HighRiskSendWarning {
     InvalidFormat { chain: Chain },
     /// Neither the address book nor this wallet's history has sent here.
     NewAddress,
+    /// As [`Self::NewAddress`], and `address` has the ends of `known`, which
+    /// the user does know: how an address is made to be copied by mistake.
+    Lookalike {
+        address: String,
+        known: super::lookalike::KnownAddress,
+    },
     /// An ENS `name` was resolved to `address`.
     EnsResolved { name: String, address: String },
     /// The send is `percent` of the `symbol` holding, at 25% or more.
@@ -281,6 +290,7 @@ impl HighRiskSendWarning {
         match self {
             Self::InvalidFormat { .. } => "invalid_format",
             Self::NewAddress => "new_address",
+            Self::Lookalike { .. } => "lookalike",
             Self::EnsResolved { .. } => "ens_resolved",
             Self::LargeSend { .. } => "large_send",
             Self::EnsOffEthereum { .. } => "ens_off_ethereum",
@@ -316,7 +326,13 @@ pub fn evaluate_high_risk_send_reasons(request: HighRiskSendRequest) -> Vec<High
         .iter()
         .any(|e| e.chain_id == chain && account_spelling(chain, &e.address) == destination);
     if !has_address_book && !request.paid_before {
-        warnings.push(HighRiskSendWarning::NewAddress);
+        warnings.push(match &request.lookalike {
+            Some(known) => HighRiskSendWarning::Lookalike {
+                address: request.destination_address.clone(),
+                known: known.clone(),
+            },
+            None => HighRiskSendWarning::NewAddress,
+        });
     }
 
     // 3. ENS resolution warning.
@@ -502,6 +518,7 @@ mod validating_and_normalising_cannot_disagree {
             wallet_chain_id: chain_id,
             address_book_entries: vec![],
             paid_before: false,
+            lookalike: None,
         })
         .into_iter()
         .map(|warning| warning.code().to_string())
@@ -581,6 +598,7 @@ mod validating_and_normalising_cannot_disagree {
                     address: known.to_string(),
                 }],
                 paid_before: false,
+                lookalike: None,
             })
             .into_iter()
             .map(|warning| warning.code().to_string())
@@ -621,6 +639,7 @@ mod validating_and_normalising_cannot_disagree {
                 address: stored.to_string(),
             }],
             paid_before: false,
+            lookalike: None,
         })
         .into_iter()
         .map(|warning| warning.code().to_string())
@@ -702,6 +721,7 @@ mod high_risk_warning_shape {
             wallet_chain_id: chain_id,
             address_book_entries: vec![],
             paid_before: false,
+            lookalike: None,
         })
     }
 

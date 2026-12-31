@@ -410,6 +410,7 @@ fn app_state_round_trips() {
         token_preferences: crate::store::state::built_in_token_preferences(),
         price_alerts: Vec::new(),
         fiat_rates_from_usd: std::collections::HashMap::new(),
+        terms_acceptance: None,
         address_book: vec![AddressBookEntry {
             id: "ab1".to_string(),
             name: "Cold".to_string(),

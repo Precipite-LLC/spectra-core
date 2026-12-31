@@ -218,6 +218,9 @@ pub fn review(ctx: &Ctx, out: Out, args: ReviewArgs) -> CliResult<()> {
 #[derive(Serialize)]
 struct PreviewReport {
     preview: Option<OwnedSendPreview>,
+    /// The recipient as asked, for what is said of it.
+    #[serde(skip)]
+    destination: String,
 }
 
 impl Report for PreviewReport {
@@ -265,10 +268,28 @@ impl Report for PreviewReport {
             } => out::wide_field(12, "not counted", &unlisted_text(balance, symbol)),
             SendFeeTerms::Flat | SendFeeTerms::Utxo { .. } => {}
         }
-        if let Some(check) = &quote.recipient
-            && check.is_own_address
-        {
-            out::wide_field(12, "recipient", "one of your addresses");
+        if let Some(check) = &quote.recipient {
+            if check.is_own_address {
+                out::wide_field(12, "recipient", "one of your addresses");
+            }
+            if let Some(known) = &check.lookalike {
+                out::wide_field(
+                    12,
+                    "warning",
+                    &super::lookalike_text(&self.destination, known),
+                );
+            }
+            if let Some(large) = &check.large_first_payment {
+                out::wide_field(
+                    12,
+                    "warning",
+                    &format!(
+                        "{}% of the {} held, to an address nothing has been sent to before: if \
+                         someone is telling you to send it, it is a scam",
+                        large.percent, large.symbol
+                    ),
+                );
+            }
         }
         if let Some(refusal) = &quote.amount_refusal {
             println!("  {} {}", out::fail_mark(), refusal);
@@ -290,12 +311,15 @@ pub fn preview(ctx: &Ctx, out: Out, args: PreviewArgs) -> CliResult<()> {
         wallet.id,
         args.holding,
         args.amount,
-        args.to,
+        args.to.clone(),
         None,
         None,
         args.memo.memo(),
     ))?;
-    out.report(&PreviewReport { preview })
+    out.report(&PreviewReport {
+        preview,
+        destination: args.to,
+    })
 }
 
 /// A send resolved and quoted, with what must be confirmed before it goes.

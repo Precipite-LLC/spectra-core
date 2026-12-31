@@ -1,5 +1,93 @@
 # Changelog
 
+## Beta 307: Warn of scams and lookalike addresses; record the terms of use accepted; build for iOS 17 and macOS 14
+
+- **A secret that spends a wallet's funds is printed under the warning that no
+  one from Spectra will ever ask for it, and whoever does is almost certainly a
+  scammer** (`wallet new`, `wallet export`, `wallet salvage`)
+  - It stands above a seed phrase, a passphrase or HMAC key, a private key and a
+    Monero spend key, not above a key that only watches.
+  - Without `--yes`, the refusal to print one says who never asks for it.
+- **The string tables hold the same warning for the apps**
+  (`secret.scam.phrase`, `.passphrase` and `.key`, a title and a detail each)
+  - `secret.reveal.hint` speaks of what is covered (before: of the recovery
+    phrase alone).
+- **A recipient made to look like an address the user knows is warned of by the
+  one it looks like** (`send/lookalike.rs`, `HighRiskSendWarning::Lookalike`;
+  before: as a new address alone)
+  - The known address is a contact's, one of the user's own wallets' or one they
+    paid before.
+  - The quote says it (`RecipientCheck.lookalike`), and so does the build's
+    review, for every recipient of a payment to several.
+  - `spectra send` prints both addresses.
+- **A quote says when a new address is paid a quarter or more of the holding**
+  (`RecipientCheck.large_first_payment`, on main networks), and `spectra send`
+  prints that someone may be behind it.
+- **Core answers whether an account takes keys the wallet does not hold**
+  (`WalletService::wallet_needs_other_keys`, `service/multisig/control.rs`; Tron,
+  XRP Ledger and Stellar)
+  - `spectra wallet receive` warns of it, and its JSON has `needs_other_keys`.
+- **Core records which version of the terms of use the user accepted, and
+  when** (`StateCommand::AcceptTerms`, `store/state.rs`)
+  - `CommittedState.asks_for_terms` is true until the current version
+    (`TERMS_VERSION`) is accepted, and no reset clears the acceptance.
+  - A stored state without an acceptance loads as one that never gave it.
+- **`spectra wallet import` says to use the wallet only if its phrase or key is
+  one's own.**
+- **The string tables hold the apps' words for these** (`send.lookalike`,
+  `send.pressure`, `receive.control`, `terms`)
+  - A new phrase is to be written down (`import_flow.createSeedPhraseNote`), and
+    the passphrase and the HMAC key each say that they are used as typed (before:
+    one sentence for both, under Power-User Overrides).
+- **The app icon of spectra-apple is an Icon Composer document in layers**
+  (`icons/appicon/AppIcon.icon`; before: flat SVGs, which Apple's systems cannot
+  draw as glass)
+  - Its tile is dark grey (before: black), and the bars keep their shapes and
+    colours.
+  - `SpectraLogo-Dark.svg`, a copy of the light one, is removed.
+- **The package spectra-apple links runs from iOS 17 and macOS 14** (`Makefile`;
+  before: iOS 26 and macOS 26).
+- **Three Chinese sentences name the right thing in each place**
+  (`strings/RuntimeStrings.zh-Hans.json` and `.zh-Hant.json`)
+  - A confirmed or failed send reads as sent from the wallet, and a large send as
+    a share of the coin's balance (before: the wallet and the coin, and the
+    share and the coin, stood in each other's place).
+  - Their fields are numbered, in Simplified and Traditional Chinese.
+- **The string tables follow the apps' new pages** (`strings/RuntimeStrings.*.json`)
+  - 55 sentences no app shows any more are gone, most of them explanations beside
+    a control that says as much.
+  - Receive's line that names the network, About's two, the staking form's
+    choices and the sentence for a server that answers with a web page are new.
+  - Two facts on one line are parted by a middle dot (before: by a bullet), and
+    the wallet password's line says only when it is asked for.
+- **The multisig schemes read an account's address in one place**
+  (`multisig/mod.rs`; before: a copy each for Tron, the XRP Ledger and Stellar).
+
+- Measured: 2026-12-28, the three sentences filled with sample values read
+  right in both tables, and both apps' string scans pass.
+- Tests: 12 new, and CLI acceptance for each of these commands
+  - Lookalikes 7: an address with the ends of a known one passed as merely new, a
+    chance likeness or a format's own prefix taken for one, and a payment anyone
+    can put in the history taken for an address the user knows.
+  - Recipient check 1: a small part, the user's own wallet or test coins asked
+    about as a large first payment.
+  - Account control 3: a key that no longer pays on Tron, the XRP Ledger or
+    Stellar taken for one that does, and a failed read taken for an answer.
+  - Terms of use 1: an acceptance lost on a restart or a reset, and one of an
+    older version taken for the current one.
+- Docs: `AGENTS.md` (Funds and keys: the warning wherever a front end shows such
+  a secret; Icons: the app icon's sources); `docs/CHAIN-SUPPORT.md` (Send review,
+  Multisig accounts); `docs/ARCHITECTURE.md` (Workspace, Ownership, Core module
+  boundaries); `docs/OPEN-ITEMS.md` (What a wallet shows: three items);
+  `tests/README.md` (`multisig_tron.py`); `audits/security/` (the name of the
+  function two findings give).
+- Total: 27 .rs files changed (2 new), +897 −84 lines; two .py acceptance files,
+  `Makefile` and `scripts/build-apple-package.sh` changed; data files: the three
+  `strings/RuntimeStrings.*.json`, `icons/appicon/AppIcon.icon` (new),
+  `SpectraLogo-Dark.svg` (removed) and `audits/security/findings.json`;
+  dependencies unchanged; `cargo test` passing 2,815 → 2,827, and 107 → 120 in
+  `make test-cli`.
+
 ## Beta 306: Sign Monero sends on an offline device; hold and pay CashTokens; stake Cosmos coins; pay tokens from more multisig accounts
 
 - **Sui, Aptos and Asset Hub multisig accounts pay the tokens the wallet

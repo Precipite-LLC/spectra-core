@@ -122,6 +122,10 @@ struct ReceiveReport {
     token_address: Option<String>,
     chain: Chain,
     symbol: &'static str,
+    /// Whether spending from the address takes a key the wallet lacks. Absent
+    /// where its network could not be read.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    needs_other_keys: Option<bool>,
 }
 
 impl Report for ReceiveReport {
@@ -134,6 +138,13 @@ impl Report for ReceiveReport {
         }
         out::field("chain", &out::chain(self.chain).to_string());
         out::field("symbol", self.symbol);
+        if self.needs_other_keys == Some(true) {
+            out::field(
+                "warning",
+                "this wallet's key alone cannot spend from this account: other keys control it. \
+                 If someone gave you its phrase, it is a scam and what you send there is lost",
+            );
+        }
     }
 }
 
@@ -143,6 +154,10 @@ impl Report for ReceiveReport {
 pub fn receive(ctx: &Ctx, out: Out, args: WalletArg) -> CliResult<()> {
     let wallet = args.find(ctx)?;
     let chain = wallet.chain_id;
+    let needs_other_keys = ctx
+        .rt
+        .block_on(ctx.service()?.wallet_needs_other_keys(wallet.id.clone()))
+        .ok();
     let address = ctx
         .rt
         .block_on(ctx.service()?.receive_address(wallet.id, chain, true))?
@@ -161,6 +176,7 @@ pub fn receive(ctx: &Ctx, out: Out, args: WalletArg) -> CliResult<()> {
         address,
         chain,
         symbol: chain.coin_symbol(),
+        needs_other_keys,
     })
 }
 

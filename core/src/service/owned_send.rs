@@ -78,7 +78,7 @@ pub fn send_amount_shortcut_percentages() -> Vec<u32> {
 }
 
 /// What a quote knows about its destination before anything is built.
-#[derive(Debug, Clone, serde::Serialize, uniffi::Record)]
+#[derive(Debug, Clone, Default, serde::Serialize, uniffi::Record)]
 #[serde(rename_all = "camelCase")]
 pub struct RecipientCheck {
     /// Whether the destination has been used, from raw smallest-unit
@@ -89,10 +89,57 @@ pub struct RecipientCheck {
     /// not hide it; the build review asks for confirmation on the same fact.
     pub is_own_address: bool,
     /// Neither the address book nor this wallet's history has sent here:
-    /// the build's `NewAddress` warning, known before anything is built.
-    /// Never set for an own address.
+    /// the build's `NewAddress` or `Lookalike` warning, known before anything
+    /// is built. Never set for an own address.
     #[uniffi(default = false)]
     pub is_new_to_wallet: bool,
+    /// The address the user knows that this new one looks like: the build's
+    /// `Lookalike` warning.
+    #[uniffi(default = None)]
+    pub lookalike: Option<crate::send::lookalike::KnownAddress>,
+    /// The send is a large part of what the wallet holds, to an address it
+    /// has never sent to: what a person being told to move their money by a
+    /// scammer does. `None` on a test network, whose coins are worth nothing.
+    #[uniffi(default = None)]
+    pub large_first_payment: Option<LargeFirstPayment>,
+}
+
+/// A first payment to an address that takes much of what the wallet holds.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, uniffi::Record)]
+#[serde(rename_all = "camelCase")]
+pub struct LargeFirstPayment {
+    /// The part of the holding sent, in percent.
+    pub percent: u64,
+    /// The symbol of what is sent.
+    pub symbol: String,
+}
+
+impl RecipientCheck {
+    /// What `warnings` say of a destination on `chain` that is none of the
+    /// user's own.
+    pub(super) fn of_stranger(
+        chain: Chain,
+        warnings: Vec<crate::send::flow::HighRiskSendWarning>,
+    ) -> Self {
+        use crate::send::flow::HighRiskSendWarning as Warning;
+        let mut check = Self::default();
+        let mut large = None;
+        for warning in warnings {
+            match warning {
+                Warning::NewAddress => check.is_new_to_wallet = true,
+                Warning::Lookalike { known, .. } => {
+                    check.is_new_to_wallet = true;
+                    check.lookalike = Some(known);
+                }
+                Warning::LargeSend { percent, symbol } => {
+                    large = Some(LargeFirstPayment { percent, symbol });
+                }
+                _ => {}
+            }
+        }
+        check.large_first_payment = large.filter(|_| check.is_new_to_wallet && !chain.is_testnet());
+        check
+    }
 }
 
 fn owned_preview(
@@ -259,8 +306,9 @@ impl WalletService {
                     holding_key.clone(),
                     destination.clone(),
                 );
-                // Whose address it is, and whether this wallet has sent
-                // here, by the rule the build's review applies.
+                // Whose address it is, whether this wallet has sent here and
+                // how much of the holding goes, by the rules the build's
+                // review applies.
                 let known = async {
                     let (chain, _) = this
                         .destination_probe_target(&wallet_id, &holding_key)
@@ -269,34 +317,33 @@ impl WalletService {
                         .resolve_send_destination(chain, destination.clone())
                         .await?;
                     if this.is_own_address(chain, &resolved.address).await? {
-                        return Ok::<_, SpectraBridgeError>((true, false));
+                        return Ok::<_, SpectraBridgeError>(RecipientCheck {
+                            is_own_address: true,
+                            ..RecipientCheck::default()
+                        });
                     }
                     let warnings = this
                         .high_risk_send_reasons(
                             wallet_id.clone(),
                             holding_key.clone(),
-                            "0".into(),
+                            amount.clone(),
                             resolved.address,
                             destination.clone(),
                             resolved.used_ens,
                         )
                         .await;
-                    let is_new =
-                        warnings.contains(&crate::send::flow::HighRiskSendWarning::NewAddress);
-                    Ok((false, is_new))
+                    Ok(RecipientCheck::of_stranger(chain, warnings))
                 };
                 let (risk, known) = tokio::join!(risk, known);
-                let (is_own_address, is_new_to_wallet) = known.unwrap_or((false, false));
                 Some(RecipientCheck {
                     activity: risk.ok().map(|risk| risk.activity),
-                    is_own_address,
-                    is_new_to_wallet,
+                    ..known.unwrap_or_default()
                 })
             };
             let quote = this.preview_quote_only(
                 wallet_id.clone(),
                 holding_key.clone(),
-                amount,
+                amount.clone(),
                 destination.clone(),
                 explicit_nonce,
                 custom_fees,

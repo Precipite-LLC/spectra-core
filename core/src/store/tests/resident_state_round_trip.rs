@@ -72,6 +72,37 @@ fn alerts_contacts_and_currency_survive_reopening() {
     );
 }
 
+/// Accepting the terms is kept across a restart, with when it was done, and
+/// asked for again only when they change. A store from before anyone was
+/// asked opens as one that never accepted.
+#[tokio::test]
+async fn the_terms_are_accepted_once_for_each_version() {
+    use crate::store::state::TERMS_VERSION;
+    let scratch = tmp_db();
+    let open = async || {
+        let service = crate::service::WalletService::new(vec![]).unwrap();
+        service.opened(scratch.string()).await.unwrap();
+        service
+    };
+    let service = open().await;
+    let accept = async || service.apply_state_command(StateCommand::AcceptTerms).await;
+    assert!(service.app_state().await.committed().asks_for_terms);
+
+    accept().await.unwrap();
+    let accepted = service.app_state().await.terms_acceptance.unwrap();
+    assert_eq!(accepted.version, TERMS_VERSION);
+    assert!(accepted.accepted_at > 1_700_000_000.0);
+    // Saying so again changes nothing about when it was said.
+    accept().await.unwrap();
+    let reopened = open().await.app_state().await;
+    assert_eq!(reopened.terms_acceptance, Some(accepted));
+    assert!(!reopened.committed().asks_for_terms);
+
+    let mut earlier = reopened;
+    earlier.terms_acceptance.as_mut().unwrap().version = TERMS_VERSION - 1;
+    assert!(earlier.committed().asks_for_terms);
+}
+
 /// Resetting puts every field back to core's own default.
 ///
 /// Written by mutating *every* field first, so a new field added to

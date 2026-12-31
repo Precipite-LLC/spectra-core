@@ -17,6 +17,7 @@ use colored::Colorize as _;
 use serde::Serialize;
 use spectra_core::registry::{Chain, PaymentMemoKind};
 use spectra_core::send::flow::{EvmRecipientPreflightWarning, HighRiskSendWarning};
+use spectra_core::send::lookalike::{KnownAddress, KnownAddressHolder};
 use spectra_core::send::payment_memo::PaymentMemo;
 use spectra_core::send::stages::{
     FeeBound, ReviewWarning, SendArtifact, SendStage, SubmissionOutcome, WalletOperation,
@@ -456,6 +457,21 @@ pub(super) fn high_fee_text(
     )
 }
 
+/// That `address` was never paid and only looks like `known`, with both in
+/// full: their middles are all that tells them apart.
+pub fn lookalike_text(address: &str, known: &KnownAddress) -> String {
+    let whose = match &known.holder {
+        KnownAddressHolder::Contact { name } => format!("your contact {name:?}"),
+        KnownAddressHolder::Wallet { name } => format!("your wallet {name:?}"),
+        KnownAddressHolder::PaidBefore => "an address you have paid before".into(),
+    };
+    format!(
+        "{address} is not {whose}, it only looks like it: scammers make such addresses to be \
+         copied by mistake. The one you know is {}",
+        known.address
+    )
+}
+
 /// Core's warning about a send, worded for the terminal.
 pub fn warning_text(warning: &HighRiskSendWarning) -> String {
     use HighRiskSendWarning as W;
@@ -464,6 +480,7 @@ pub fn warning_text(warning: &HighRiskSendWarning) -> String {
             format!("not a {} address", chain.chain_display_name())
         }
         W::NewAddress => "nothing has been sent to this address before".into(),
+        W::Lookalike { address, known } => lookalike_text(address, known),
         W::EnsResolved { name, address } => format!("{name} resolved to {address}"),
         W::LargeSend { percent, symbol } => format!("{percent}% of the {symbol} held"),
         W::EnsOffEthereum { chain } => format!(

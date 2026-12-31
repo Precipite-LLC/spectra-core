@@ -119,6 +119,7 @@ impl AppStateChanges {
         json_field!(price_alerts, META_PRICE_ALERTS);
         json_field!(fiat_rates_from_usd, META_FIAT_RATES);
         json_field!(quotes, "quotes");
+        json_field!(terms_acceptance, "terms_acceptance");
         Ok(changes)
     }
 
@@ -419,6 +420,10 @@ pub fn app_state_load(database: &WalletDatabase) -> Result<ResidentState, DbErro
                 "quotes" => {
                     state.quotes = serde_json::from_str(&value)
                         .map_err(|e| DbError::Corrupt(format!("invalid quotes: {e}")))?
+                }
+                "terms_acceptance" => {
+                    state.terms_acceptance = serde_json::from_str(&value)
+                        .map_err(|e| DbError::Corrupt(format!("invalid terms_acceptance: {e}")))?
                 }
                 META_FIAT_RATES => {
                     state.fiat_rates_from_usd = serde_json::from_str(&value).map_err(|e| {

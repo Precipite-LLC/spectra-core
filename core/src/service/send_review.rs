@@ -125,10 +125,11 @@ impl WalletService {
                 .await;
             let requires_self_send_confirmation =
                 this.is_own_address(chain, &resolved.address).await?;
-            let warnings = super::send_preflight::without_new_address_for_self_send(
+            let mut warnings = super::send_preflight::without_new_address_for_self_send(
                 warnings,
                 requires_self_send_confirmation,
             );
+            warnings.extend(this.further_lookalikes(&quote.request).await?);
             let state = this.app_state().await;
             let wallet = state
                 .wallets

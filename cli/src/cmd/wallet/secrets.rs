@@ -10,7 +10,7 @@ use spectra_core::service::{
 };
 use spectra_core::store::state::WalletSigning;
 
-use super::{render_secret_warning, render_words};
+use super::{render_scam_warning, render_secret_warning, render_words};
 use crate::ctx::{Ctx, PasswordArgs, WalletArg};
 use crate::error::{CliError, CliResult};
 use crate::out::{self, Out, Report};
@@ -74,7 +74,7 @@ struct PhraseReport {
 
 impl Report for PhraseReport {
     fn render(&self) {
-        println!();
+        render_scam_warning("seed phrase");
         render_words(&self.seed_phrase);
         if self.has_passphrase {
             println!();
@@ -100,7 +100,7 @@ struct PassphraseReport {
 
 impl Report for PassphraseReport {
     fn render(&self) {
-        println!();
+        render_scam_warning("passphrase");
         for (label, value) in [
             ("passphrase", &self.passphrase),
             ("hmac key", &self.hmac_key),
@@ -131,12 +131,44 @@ struct KeyReport {
     viewing_key: Option<String>,
     format: WalletSecretFormat,
     #[serde(skip)]
+    kind: WalletKeyKind,
+    #[serde(skip)]
     value: String,
+}
+
+/// What a key is called, and whether it spends the wallet's funds.
+const fn key_name(kind: WalletKeyKind) -> (&'static str, bool) {
+    match kind {
+        WalletKeyKind::PrivateKey => ("private key", true),
+        WalletKeyKind::MoneroSpendKey => ("spend key", true),
+        WalletKeyKind::MoneroViewKey => ("view key", false),
+        WalletKeyKind::AccountPublicKey => ("account key", false),
+        WalletKeyKind::ZcashViewingKey => ("viewing key", false),
+    }
+}
+
+/// Refuse to print `what` until it is confirmed. Of a secret that spends, the
+/// refusal says who never asks for it, before anything is on screen.
+fn confirm_printing(yes: bool, (what, spends): (&str, bool)) -> CliResult<()> {
+    if yes {
+        return Ok(());
+    }
+    let never_asked = if spends {
+        ", which no one from Spectra will ever ask for"
+    } else {
+        ""
+    };
+    Err(CliError::unconfirmed(format!(
+        "prints your {what} in plain text{never_asked}"
+    )))
 }
 
 impl Report for KeyReport {
     fn render(&self) {
-        println!();
+        match key_name(self.kind) {
+            (name, true) => render_scam_warning(name),
+            (_, false) => println!(),
+        }
         println!("  {}", self.value.bold());
         render_secret_warning();
     }
@@ -168,19 +200,11 @@ pub fn export(ctx: &Ctx, out: Out, args: ExportArgs) -> CliResult<()> {
         None => None,
     };
     let what = match key {
-        None if args.passphrase => "passphrase",
-        None => "seed phrase",
-        Some(Kind::PrivateKey) => "private key",
-        Some(Kind::MoneroSpendKey) => "spend key",
-        Some(Kind::MoneroViewKey) => "view key",
-        Some(Kind::AccountPublicKey) => "account key",
-        Some(Kind::ZcashViewingKey) => "viewing key",
+        None if args.passphrase => ("passphrase", true),
+        None => ("seed phrase", true),
+        Some(kind) => key_name(kind),
     };
-    if !args.yes {
-        return Err(CliError::unconfirmed(format!(
-            "prints your {what} in plain text"
-        )));
-    }
+    confirm_printing(args.yes, what)?;
 
     let password = args.password.for_wallet(&wallet)?;
     let service = ctx.service()?;
@@ -213,6 +237,7 @@ fn report_key(
         account_key: named(Kind::AccountPublicKey),
         viewing_key: named(Kind::ZcashViewingKey),
         format,
+        kind,
         value,
     })
 }
@@ -334,11 +359,7 @@ pub fn salvage(ctx: &Ctx, out: Out, args: SalvageArgs) -> CliResult<()> {
             return Err(CliError::rejected("nothing is stored to sign with it"));
         }
     };
-    if !args.yes {
-        return Err(CliError::unconfirmed(format!(
-            "prints your {what} in plain text"
-        )));
-    }
+    confirm_printing(args.yes, (what, true))?;
     let password = signing
         .requires_password()
         .then(|| args.password.resolve())

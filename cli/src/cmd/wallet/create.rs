@@ -12,7 +12,7 @@ use spectra_core::derivation::import::{
 use spectra_core::registry::Chain;
 use spectra_core::store::state::WalletState;
 
-use super::{WalletView, render_words};
+use super::{WalletView, render_foreign_secret_warning, render_scam_warning, render_words};
 use crate::cmd::resolve_chain;
 use crate::ctx::{Ctx, PasswordArgs, SecretSource, WalletArg};
 use crate::error::{CliError, CliResult};
@@ -224,7 +224,7 @@ struct CreatedReport {
 
 impl Report for CreatedReport {
     fn render(&self) {
-        println!();
+        render_scam_warning("seed phrase");
         println!(
             "  {}  {}",
             out::accent("!").bold(),
@@ -261,6 +261,7 @@ impl Report for ImportedReport {
             }
         );
         self.wallet.render();
+        render_foreign_secret_warning();
     }
 }
 

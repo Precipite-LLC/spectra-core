@@ -191,6 +191,14 @@ How to write it:
 - No test broadcasts to a real chain, and a live endpoint probe stays
   read-only.
 - A secret operation goes through `SecretStore`, so the CLI can exercise it.
+- Wherever a front end shows a secret that spends a wallet's funds — a seed
+  phrase, its passphrase, a private or spend key — it says first, before the
+  secret can be seen, that no one from Spectra will ever ask for it and that
+  whoever does is almost certainly a scammer. It says "no one from Spectra", not
+  "Spectra", since the app itself asks for a phrase to restore a wallet and to
+  check a backup. An app's setup is the exception: creating a wallet covers the
+  new phrase and says only to write it down, and importing one warns of
+  nothing, so that a new user is not frightened.
 
 ## Verification
 
@@ -307,13 +315,23 @@ scripts/normalize-icons.sh
   Skia also draws spectra-android's, not in one renderer alone.
 
 `icons/appicon/` holds the app icon's 1024-point sources, which the
-normalizer leaves alone. Both apps export them: spectra-apple renders each as
-a PNG in `AppIcon.appiconset`, and spectra-android writes its launcher icon's
-layers from `SpectraLogo-Light.svg` and `SpectraLogo-Tinted.svg`. Keep each a
-1024-unit square whose first path is the full tile, followed by filled paths
-only: spectra-android's export refuses any other shape. After editing one,
-run both apps' icon exports with this checkout as `SPECTRA`, and change each
-app's `SpectraMark`, which draws the same bars in code, with it.
+normalizer leaves alone:
+
+- `AppIcon.icon` is spectra-apple's, an Icon Composer document that Apple's
+  systems draw as glass: a dark grey tile, and each bar an SVG layer of its own,
+  white in the clear and tinted appearances. spectra-apple copies it whole.
+  Edit it in Icon Composer, whose `ictool` also draws it to a PNG in each
+  appearance.
+- `SpectraLogo-Light.svg` and `SpectraLogo-Tinted.svg` are spectra-android's,
+  which writes its launcher icon's layers from them. Keep each a 1024-unit
+  square whose first path is the full tile, followed by filled paths only: its
+  export refuses any other shape. Core also gives the light one to dApps as the
+  wallet's icon.
+
+The bars have the same shapes and colours in all three. After editing one, change
+the others with it, run both apps' icon exports with this checkout as `SPECTRA`,
+and change each app's `SpectraMark`, which draws the same bars in code, and
+spectra-apple's `SpectraLogo`, which draws the glass.
 
 ## Strings
 

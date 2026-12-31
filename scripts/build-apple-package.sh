@@ -3,7 +3,7 @@
 #
 #   make apple    # into target/core-apple/, for spectra-apple's minimums
 #
-#   IPHONEOS_DEPLOYMENT_TARGET=26.0 MACOSX_DEPLOYMENT_TARGET=26.0 \
+#   IPHONEOS_DEPLOYMENT_TARGET=17.0 MACOSX_DEPLOYMENT_TARGET=14.0 \
 #     scripts/build-apple-package.sh <package-dir>
 #
 # The package is the SpectraCore library: core as a static library per

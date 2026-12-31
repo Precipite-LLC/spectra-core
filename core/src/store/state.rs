@@ -39,6 +39,23 @@ pub struct ResidentState {
     /// network call lands. One front end kept them in its own SQLite blob,
     /// seeded from an older `UserDefaults` key that still won a race at launch.
     pub fiat_rates_from_usd: std::collections::HashMap<String, f64>,
+    /// The terms of use the user accepted, or `None` before they have. No
+    /// reset clears it: it records what was agreed, not a setting.
+    pub terms_acceptance: Option<TermsAcceptance>,
+}
+
+/// The version of the terms of use an acceptance is of, which the website's
+/// page of them names. Raised with it when a change affects the user's
+/// rights, so that everyone is asked again.
+pub(crate) const TERMS_VERSION: u32 = 1;
+
+/// Which version of the terms of use the user accepted, and when.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct TermsAcceptance {
+    pub version: u32,
+    /// Unix seconds.
+    pub accepted_at: f64,
 }
 
 /// The stored state's layout version, kept beside it in the database: a
@@ -58,6 +75,7 @@ impl Default for ResidentState {
             token_preferences: built_in_token_preferences(),
             price_alerts: Vec::new(),
             fiat_rates_from_usd: std::collections::HashMap::new(),
+            terms_acceptance: None,
         }
     }
 }
@@ -172,6 +190,8 @@ pub enum StateCommand {
     RemoveAddressBookEntry {
         id: String,
     },
+    /// The user accepts the terms of use.
+    AcceptTerms,
 }
 
 /// What a state change did, or why it was refused.
@@ -236,6 +256,7 @@ pub enum StateEvent {
     QuotesUpdated,
     FiatRatesChanged,
     DiagnosticsChanged,
+    TermsAccepted,
 }
 
 /// What a front end mirrors of core's state: the parts it shows and edits
@@ -251,9 +272,18 @@ pub struct CommittedState {
     /// included, then the user's, each with every network it is on.
     pub known_tokens: Vec<crate::catalog::tokens::KnownToken>,
     pub price_alerts: Vec<crate::store::PriceAlertRule>,
+    /// Whether to ask for the terms of use before anything else: none were
+    /// accepted, or another version than the current one.
+    pub asks_for_terms: bool,
 }
 
 impl ResidentState {
+    /// Whether the current terms of use are still to be accepted.
+    fn asks_for_terms(&self) -> bool {
+        self.terms_acceptance
+            .is_none_or(|accepted| accepted.version != TERMS_VERSION)
+    }
+
     pub fn committed(&self) -> CommittedState {
         CommittedState {
             revision: self.revision,
@@ -261,6 +291,7 @@ impl ResidentState {
             address_book: self.address_book.clone(),
             known_tokens: super::token_preferences::known_tokens(&self.token_preferences),
             price_alerts: self.price_alerts.clone(),
+            asks_for_terms: self.asks_for_terms(),
         }
     }
 }
@@ -386,6 +417,15 @@ pub fn reduce_state_in_place(state: &mut ResidentState, command: StateCommand) -
         | StateCommand::RemoveCustomToken { .. }
         | StateCommand::ResetTokenPreferences) => {
             super::token_preferences::reduce(state, command, &mut events)
+        }
+        StateCommand::AcceptTerms => {
+            if state.asks_for_terms() {
+                state.terms_acceptance = Some(TermsAcceptance {
+                    version: TERMS_VERSION,
+                    accepted_at: super::now_unix(),
+                });
+                events.push(StateEvent::TermsAccepted);
+            }
         }
     }
 

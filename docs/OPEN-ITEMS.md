@@ -73,6 +73,19 @@ marks one the second pass could not settle from the code alone.
 
 ### What a wallet shows
 
+- [ ] **Complete the terms of use.** The postal address and the telephone
+  number are marked blanks on the website's pages, and the text is a draft a
+  lawyer admitted where the company is registered has not reviewed. The pages
+  go online before the first build that links to them.
+- [ ] **Say that the terms changed when an app asks again.** A new
+  `TERMS_VERSION` shows a user of the last one the welcome page, as on a first
+  launch, and only the website says what changed. There is one version so far.
+- [ ] **Read who controls a NEAR, Aptos or Solana account.** A NEAR account's
+  keys can be replaced, an Aptos account's authentication key rotated and a
+  Solana account assigned to a program, and the wallet that holds the first key
+  still shows the account's funds. `wallet_needs_other_keys`
+  (`core/src/service/multisig/control.rs`) answers for Tron, the XRP Ledger and
+  Stellar alone.
 - [ ] **Recognise Dogecoin and Litecoin inscriptions by more than value.**
   `inscription_postage_limit` (`core/src/registry/utxo.rs`) holds back small
   outputs alone: an inscription in a larger one is spent, and an ordinary

@@ -323,6 +323,29 @@ async fn an_ordinary_send_the_accounts_key_cannot_make_alone_is_refused_when_bui
     assert!(node.lock().unwrap().broadcasts.is_empty());
 }
 
+/// Whether the account is still its wallet's to spend from: not under
+/// permissions its key does not meet, again once it has its own back, and an
+/// address the network does not hold yet is.
+#[tokio::test]
+async fn an_account_handed_to_other_keys_is_told_from_its_own() {
+    let (server, node) = node().await;
+    let wallets = wallets(&server).await;
+    let taken = async |wallet: &String| {
+        wallets
+            .service
+            .wallet_needs_other_keys(wallet.clone())
+            .await
+            .unwrap()
+    };
+    assert!(taken(&wallets.account).await);
+    assert!(!taken(&wallets.signers[0]).await);
+    let address = fixture()["account"].clone();
+    node.lock().unwrap().account = json!({"address": address, "balance": 10_000_000});
+    assert!(!taken(&wallets.account).await);
+    node.lock().unwrap().account = json!({});
+    assert!(!taken(&wallets.account).await);
+}
+
 /// A session's transaction expires within a day of being built: a longer
 /// or empty lifetime is refused before the network is read, and nothing is
 /// kept; a day exactly is built.

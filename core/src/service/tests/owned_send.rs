@@ -883,6 +883,136 @@ mod watch_only_preview {
     }
 }
 
+/// A new address with the ends of one the user knows is named with it, by
+/// what they know best: a contact, then their own wallet, then an address
+/// they have paid. The address itself is not its own lookalike, and what
+/// anyone can put in the history, a payment received, makes no address known.
+#[tokio::test]
+async fn a_recipient_is_held_against_every_address_the_user_knows() {
+    use crate::send::flow::HighRiskSendWarning;
+    use crate::send::lookalike::{KnownAddress, KnownAddressHolder};
+    const CONTACT: &str = "0x5aAeb6053F3E94C9b9A09f33669435E7Ef1BeAed";
+    const PAID: &str = "0x742d35Cc6634C0532925a3b844Bc454e4438f44e";
+    // The middle of an address changed, its ends kept.
+    let imitate = |address: &str| {
+        format!("{}{}{}", &address[..6], "5a".repeat(16), &address[38..]).to_lowercase()
+    };
+    let (service, _database) = wallets(vec![], &format!("0x{}", "44".repeat(20))).await;
+    service
+        .apply_state_command(StateCommand::AddAddressBookEntry {
+            name: "Alice".into(),
+            chain_id: Chain::Ethereum,
+            address: CONTACT.into(),
+            note: String::new(),
+        })
+        .await
+        .unwrap();
+    let received = "0x1234567890123456789012345678901234567890";
+    let mut poison = pending_send("in", received, "1", "0x02");
+    poison.kind = crate::store::wallet_domain::TransactionKind::Receive;
+    service
+        .upsert_history_records(vec![pending_send("out", PAID, "1", "0x01"), poison])
+        .await
+        .unwrap();
+    let warned = async |address: String| {
+        service
+            .high_risk_send_reasons(
+                "source".into(),
+                HOLDING.into(),
+                "1".into(),
+                address.clone(),
+                address,
+                false,
+            )
+            .await
+    };
+    for (known, holder) in [
+        (
+            crate::send::flow::normalize_address(Chain::Ethereum, CONTACT),
+            KnownAddressHolder::Contact {
+                name: "Alice".into(),
+            },
+        ),
+        (
+            OTHER.to_string(),
+            KnownAddressHolder::Wallet {
+                name: "Other".into(),
+            },
+        ),
+        (PAID.to_string(), KnownAddressHolder::PaidBefore),
+    ] {
+        let address = imitate(&known);
+        assert_eq!(
+            warned(address.clone()).await,
+            [HighRiskSendWarning::Lookalike {
+                address,
+                known: KnownAddress {
+                    address: known.clone(),
+                    holder,
+                },
+            }],
+        );
+        assert!(
+            !warned(known.clone())
+                .await
+                .iter()
+                .any(|warning| matches!(warning, HighRiskSendWarning::Lookalike { .. })),
+            "{known}"
+        );
+    }
+    assert_eq!(
+        warned(imitate(received)).await,
+        [HighRiskSendWarning::NewAddress]
+    );
+    // Every EVM network shares one address, so a wallet on another is known
+    // here by it.
+    let elsewhere = format!("0x{}", "44".repeat(20));
+    assert!(matches!(
+        warned(imitate(&elsewhere)).await.as_slice(),
+        [HighRiskSendWarning::Lookalike { known, .. }]
+            if known.address == elsewhere
+                && known.holder == KnownAddressHolder::Wallet { name: "Elsewhere".into() }
+    ));
+}
+
+/// The recipient check says a large part of the holding goes to an address
+/// never sent to, before anything is built; not for a small part, for the
+/// user's own wallet, nor for coins of a test network.
+#[test]
+fn a_large_first_payment_is_told_from_an_ordinary_one() {
+    use super::super::owned_send::{LargeFirstPayment, RecipientCheck};
+    use crate::send::flow::HighRiskSendWarning;
+    let large = HighRiskSendWarning::LargeSend {
+        percent: 82,
+        symbol: "ETH".into(),
+    };
+    let check = |chain, warnings: &[HighRiskSendWarning]| {
+        RecipientCheck::of_stranger(chain, warnings.to_vec())
+    };
+    let first = check(
+        Chain::Ethereum,
+        &[large.clone(), HighRiskSendWarning::NewAddress],
+    );
+    assert!(first.is_new_to_wallet);
+    assert_eq!(
+        first.large_first_payment,
+        Some(LargeFirstPayment {
+            percent: 82,
+            symbol: "ETH".into()
+        })
+    );
+    for (chain, warnings) in [
+        (Chain::Ethereum, vec![HighRiskSendWarning::NewAddress]),
+        (Chain::Ethereum, vec![large.clone()]),
+        (
+            Chain::EthereumSepolia,
+            vec![large, HighRiskSendWarning::NewAddress],
+        ),
+    ] {
+        assert_eq!(check(chain, &warnings).large_first_payment, None);
+    }
+}
+
 /// A send can pick any other of the user's wallets on its network, at the
 /// address that wallet's own: not the sending wallet, not a wallet on another
 /// network that shares the address, and not a contact.

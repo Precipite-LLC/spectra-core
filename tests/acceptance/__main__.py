@@ -182,7 +182,8 @@ def checks(run):
         solana = wallet_id(run, 'Acceptance SOL')
         run.check('its wallets are listed', OK,
                   '--json', 'wallet', 'salvage', data=copy, contains='"name":"Acceptance SOL"')
-        run.check('printing one\'s phrase asks for --yes', USAGE, 'wallet', 'salvage', solana, data=copy)
+        run.check('printing one\'s phrase asks for --yes', USAGE, 'wallet', 'salvage', solana, data=copy,
+                  contains='no one from Spectra will ever ask for')
         run.check('and prints it', OK,
                   '--json', 'wallet', 'salvage', solana, '--yes', data=copy, contains=f'"seedPhrase":"{LEGAL}"')
         run.check('discarding it asks for --yes', USAGE, 'settings', 'discard', data=copy)
@@ -269,12 +270,31 @@ def checks(run):
     run.check('a wallet without one has none to give', REJECTED,
               'wallet', 'export', 'Open SOL', '--yes', '--passphrase', contains='stores no passphrase')
 
+    # Whoever is asked for one of these is being robbed, so each says so before
+    # it is printed: in the refusal without --yes, and above the secret.
+    run.section('who never asks for a secret')
+    for name, what, field, *args in [
+            ('Extra Words', 'seed phrase', 'seedPhrase'),
+            ('Extra Words', 'passphrase', 'passphrase', '--passphrase'),
+            ('Open SOL', 'private key', 'privateKey', '--key', 'private-key')]:
+        run.check(f'a {what} is refused with it', USAGE, 'wallet', 'export', name, *args,
+                  contains=f'your {what} in plain text, which no one from Spectra will ever ask for')
+        export = ('wallet', 'export', name, *args, '--yes')
+        _, report = run.spectra('--json', *export, SPECTRA_PASSWORD='correct horse')
+        secret = json.loads(report)[field].split()[0]
+        warning = f'no one from Spectra will ever ask for your {what}'
+        shown = run.check('and printed with it', OK, *export, SPECTRA_PASSWORD='correct horse', contains=warning)
+        before, _, after = shown.partition(warning)
+        run.holds('the warning first', secret in after and secret not in before, shown)
+    run.check('a new phrase too', OK, 'wallet', 'new', '--chain', 'Solana', '--name', 'Warned SOL', '--no-password',
+              contains='no one from Spectra will ever ask for your seed phrase')
+
     run.section('private-key wallets')
     key_file = run.data / 'pk.hex'
     key_file.write_text('4c0883a69102937d6231471b5dbb6204fe5129617082792ae468d01a3f362318\n')
     run.check('imports a key from a file', OK,
               'wallet', 'import', '--chain', 'Ethereum', '--name', 'PK Wallet', '--private-key-file', str(key_file),
-              SPECTRA_PASSWORD='correct horse')
+              SPECTRA_PASSWORD='correct horse', contains='only if its phrase or key is your own')
 
     # monero-wallet-rpc's wallet B, from the proof vectors: watched by its
     # view key, then given its spend key, which upgrades it in place and
@@ -301,6 +321,11 @@ def checks(run):
     run.check('and the view key derived from it', OK,
               '--json', 'wallet', 'export', 'Watch B', '--key', 'view-key', '--yes',
               contains=f'"viewKey":"{official["private_view_key"]}"')
+    run.check('a spend key is printed under the warning', OK, 'wallet', 'export', 'Watch B', '--yes',
+              contains='no one from Spectra will ever ask for your spend key')
+    shown = run.check('a view key, which spends nothing, is not', OK,
+                      'wallet', 'export', 'Watch B', '--key', 'view-key', '--yes', contains=official['private_view_key'])
+    run.holds('and says nothing of it', 'ask for' not in shown, shown)
     run.check('a spend key at the group order is refused', REJECTED,
               'wallet', 'import', '--chain', 'Monero', '--name', 'Order XMR', '--private-key-env', 'SPECTRA_KEY',
               SPECTRA_KEY='edd3f55c1a631258d69cf7a2def9de1400000000000000000000000000000010')

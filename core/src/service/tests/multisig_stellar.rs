@@ -794,6 +794,34 @@ async fn an_account_with_its_own_key_alone_takes_signers() {
     }
 }
 
+/// The wallet's own key pays alone where it meets the medium threshold: not
+/// in the fixture's account, nor in one whose own key weighs nothing. A
+/// failed read says nothing either way.
+#[tokio::test]
+async fn an_account_whose_key_weighs_too_little_needs_other_keys() {
+    let (service, server, live, _database) = wallets().await;
+    let taken = || service.wallet_needs_other_keys("p0".into());
+    assert!(taken().await.unwrap());
+    live.lock().unwrap().account["thresholds"]["med_threshold"] = json!(1);
+    assert!(!taken().await.unwrap());
+    let own = key("p0", "address");
+    for signer in live.lock().unwrap().account["signers"]
+        .as_array_mut()
+        .unwrap()
+    {
+        if signer["key"] == own.as_str() {
+            signer["weight"] = json!(0);
+        }
+    }
+    assert!(taken().await.unwrap());
+    server.reset().await;
+    Mock::given(any())
+        .respond_with(ResponseTemplate::new(400))
+        .mount(&server)
+        .await;
+    assert!(taken().await.is_err());
+}
+
 /// The reserve a removed signer frees holds an added one, unless something
 /// of the account's is sponsored and may be that signer.
 #[tokio::test]

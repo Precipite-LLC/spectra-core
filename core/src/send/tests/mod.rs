@@ -976,6 +976,7 @@ fn destination_warnings_do_not_guess_a_network_from_letters() {
             wallet_chain_id: chain,
             address_book_entries: Vec::new(),
             paid_before: false,
+            lookalike: None,
         })
         .into_iter()
         .map(|w| w.code().to_string())
